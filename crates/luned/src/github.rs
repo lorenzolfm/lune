@@ -640,10 +640,25 @@ fn find(
         if let (Some(repo), Some(key)) = (&repo_hint, cache_key)
             && let Some(cached) = client().cached_pull_by_branch(repo, key, max_age)
         {
-            return Ok(match cached {
-                client::CachedPull::Found(pulled) => Some(*pulled),
-                client::CachedPull::Missing => None,
-            });
+            return match cached {
+                client::CachedPull::Found {
+                    pulled,
+                    suites_checked,
+                } => {
+                    let pulled = if !suites_checked && suites_may_pend(&pulled) {
+                        let unfinished =
+                            checks::asked_suites_checked(&pulled.pull_request.page, &pulled.head)?;
+                        let resolved = with_unfinished_suites(*pulled, unfinished);
+                        client().cache_pulled(&resolved);
+                        client().cache_branch_pull(repo, key, Some(resolved.clone()));
+                        resolved
+                    } else {
+                        *pulled
+                    };
+                    Ok(Some(pulled))
+                }
+                client::CachedPull::Missing => Ok(None),
+            };
         }
         if let (Some(repo), Some(ViewSelector::Pull(number))) = (&repo_hint, selector)
             && let Ok(page) = PullPage::parse(&format!(
@@ -655,7 +670,18 @@ fn find(
             ))
             && let Some(cached) = client().cached_pull_by_page(&page, max_age)
         {
-            return Ok(Some(cached));
+            let pulled = if !cached.suites_checked && suites_may_pend(&cached.pulled) {
+                let unfinished = checks::asked_suites_checked(
+                    &cached.pulled.pull_request.page,
+                    &cached.pulled.head,
+                )?;
+                let resolved = with_unfinished_suites(cached.pulled, unfinished);
+                client().cache_pulled(&resolved);
+                resolved
+            } else {
+                cached.pulled
+            };
+            return Ok(Some(pulled));
         }
     }
     let mut gh = Command::new("gh");
@@ -2343,8 +2369,8 @@ pub fn follow(
                         };
                         asked.insert(branch, ask);
                     }
+                    ask_issues(&mut issues, &on, (&answer, &wake), rests);
                 }
-                ask_issues(&mut issues, &on, (&answer, &wake), rests);
                 let pulls = asked
                     .values()
                     .filter_map(|ask| ask.asked()?.trouble.clone());
@@ -2358,24 +2384,27 @@ pub fn follow(
                 let now = Instant::now();
                 let plan = Plan::of(&streams, &nudged, rests);
                 let backoff_wait = client().backoff_remaining(Resource::GraphQl);
-                let next = if free(&asked) > 0 {
-                    let next = asked
+                let streams_wait = streams
+                    .next()
+                    .map(|next| next.saturating_duration_since(now));
+                let polls_wait = if free(&asked) > 0 {
+                    let planned = asked
                         .iter()
-                        .filter_map(|(branch, ask)| plan.next(branch, ask));
-                    let planned = next
-                        .chain(streams.next())
+                        .filter_map(|(branch, ask)| plan.next(branch, ask))
                         .map(|next| next.saturating_duration_since(now))
                         .min();
                     match (planned, backoff_wait) {
                         (Some(p), Some(b)) => Some(p.max(b)),
                         (Some(p), None) => Some(p),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
+                        (None, Some(b)) if !issues.is_empty() => Some(b),
+                        (None, _) => None,
                     }
                 } else {
-                    streams
-                        .next()
-                        .map(|next| next.saturating_duration_since(now))
+                    None
+                };
+                let next = match (polls_wait, streams_wait) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
                 };
                 match woken.recv_timeout(next.unwrap_or(rests.settled())) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -2433,6 +2462,7 @@ fn dispatch_follow_batches(
         }
         slots -= 1;
         let mut tasks = Vec::with_capacity(branches.len());
+        let mut batch_branches = Vec::with_capacity(branches.len());
         for branch in branches {
             nudged.remove(&branch);
             let dir = on[&branch][0].clone();
@@ -2444,6 +2474,7 @@ fn dispatch_follow_batches(
                 .is_some_and(|pr| pr.is_open());
             asked.insert(branch.clone(), Ask::Asking(was));
             handled.insert(branch.clone());
+            batch_branches.push(branch.clone());
             tasks.push(BatchBranchTask {
                 branch,
                 dir,
@@ -2467,11 +2498,17 @@ fn dispatch_follow_batches(
                     )))
                 });
                 match batch {
-                    Ok(BatchOutcome::Fetched(open_pulls)) => {
+                    Ok(BatchOutcome::Fetched {
+                        pulls: open_pulls,
+                        has_more,
+                    }) => {
                         for task in tasks {
                             let matched = open_pulls
                                 .iter()
-                                .find(|pulled| pulled.head_name == task.branch.1.as_str())
+                                .find(|pulled| {
+                                    client::is_same_repo_head(pulled)
+                                        && pulled.head_name == task.branch.1.as_str()
+                                })
                                 .cloned();
                             let said = match matched {
                                 Some(pulled) => {
@@ -2493,7 +2530,8 @@ fn dispatch_follow_batches(
                                     }
                                     resolved
                                 }
-                                None if !task.had_known_pr
+                                None if !has_more
+                                    && !task.had_known_pr
                                     && unpoisoned(&forks.of(&task.branch.0))
                                         .as_ref()
                                         .is_some_and(|lineage| lineage.viewed.fork.is_none()) =>
@@ -2579,13 +2617,9 @@ fn dispatch_follow_batches(
             });
         if let Err(error) = spawned {
             let why = format!("gh batch could not be started for {repo}: {error}");
-            for branch in handled.clone() {
-                if let Some(was) = asked.remove(&branch).and_then(Ask::into_asked) {
-                    asked.insert(
-                        branch,
-                        Ask::Resting(answered(Some(was), Err(why.clone()), rests)),
-                    );
-                }
+            for branch in batch_branches {
+                let was = asked.remove(&branch).and_then(Ask::into_asked);
+                asked.insert(branch, Ask::Resting(answered(was, Err(why.clone()), rests)));
             }
         }
     }

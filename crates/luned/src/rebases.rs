@@ -159,43 +159,83 @@ fn rebase(dir: &Dir, expected: Option<&Said>) -> Result<Rebased, Unrebased> {
     rebase_at(dir, expected).outcome
 }
 
-pub(crate) fn rebase_naming_onto(
+pub(crate) fn rebase_naming_onto_checked(
     dir: &Dir,
     expected: Option<&Said>,
-) -> Result<RebasedOnto, Unrebased> {
+) -> Result<Result<RebasedOnto, Unrebased>, github::RateLimitHit> {
     let until = Instant::now() + RUNNING_MAX;
-    let top = toplevel(dir, until).map_err(Unrebased::Refused)?;
-    rebase_in(&top, expected, until)
+    let top = match toplevel(dir, until) {
+        Ok(top) => top,
+        Err(why) => return Ok(Err(Unrebased::Refused(why))),
+    };
+    rebase_in_checked(&top, expected, until)
+}
+
+enum ReadyError {
+    RateLimited(github::RateLimitHit),
+    Failed(String),
+}
+
+impl From<String> for ReadyError {
+    fn from(message: String) -> ReadyError {
+        ReadyError::Failed(message)
+    }
 }
 
 fn rebase_in(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<RebasedOnto, Unrebased> {
+    match rebase_in_checked(top, expected, until) {
+        Ok(result) => result,
+        Err(hit) => Err(Unrebased::Refused(format!(
+            "no telling whether {top} has a pull request open: {hit}"
+        ))),
+    }
+}
+
+fn rebase_in_checked(
+    top: &Dir,
+    expected: Option<&Said>,
+    until: Instant,
+) -> Result<Result<RebasedOnto, Unrebased>, github::RateLimitHit> {
     let Ready {
         branch,
         onto,
         before,
-    } = ready(top, expected, until).map_err(Unrebased::Refused)?;
+    } = match ready(top, expected, until) {
+        Ok(ready) => ready,
+        Err(ReadyError::RateLimited(hit)) => return Err(hit),
+        Err(ReadyError::Failed(why)) => return Ok(Err(Unrebased::Refused(why))),
+    };
     let reference = onto.reference();
     let onto = Said::new(onto.to_string()).expect("what a rebase goes onto names a branch");
     let doubt = |why: String| in_doubt(top, &why);
     let named = branch.as_str();
-    let came = match picked(top, &reference, named, until)? {
-        Picked::Ended if tip(top, named, until).map_err(doubt)? == before => Came::Already,
-        Picked::Ended => Came::Clean {
-            ahead: ahead(top, &reference, named, until).map_err(doubt)?,
+    let came = match picked(top, &reference, named, until) {
+        Ok(Picked::Ended) => match tip(top, named, until).map_err(doubt) {
+            Ok(tip_now) if tip_now == before => Came::Already,
+            Ok(_) => match ahead(top, &reference, named, until).map_err(doubt) {
+                Ok(count) => Came::Clean { ahead: count },
+                Err(err) => return Ok(Err(err)),
+            },
+            Err(err) => return Ok(Err(err)),
         },
-        Picked::Stopped => {
-            let at = stopped_at(top, until).map_err(doubt)?;
-            Came::Stopped(Stopped {
-                at,
-                conflicted: conflicted(top, until).map_err(doubt)?,
-            })
+        Ok(Picked::Stopped) => {
+            let at = match stopped_at(top, until).map_err(doubt) {
+                Ok(at) => at,
+                Err(err) => return Ok(Err(err)),
+            };
+            let conflicted = match conflicted(top, until).map_err(doubt) {
+                Ok(conflicted) => conflicted,
+                Err(err) => return Ok(Err(err)),
+            };
+            Came::Stopped(Stopped { at, conflicted })
         }
+        Err(err) => return Ok(Err(err)),
     };
     assert!(!reference.is_empty(), "a rebase names the ref it went onto");
-    Ok(RebasedOnto {
+    Ok(Ok(RebasedOnto {
         rebased: Rebased { branch, onto, came },
         onto_ref: reference,
-    })
+    }))
 }
 
 fn toplevel(dir: &Dir, until: Instant) -> Result<Dir, String> {
@@ -206,26 +246,28 @@ fn toplevel(dir: &Dir, until: Instant) -> Result<Dir, String> {
     Dir::parse(&top)
 }
 
-fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, String> {
+fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, ReadyError> {
     if let Some(doing) = under_way(top, until)? {
-        return Err(format!(
+        return Err(ReadyError::Failed(format!(
             "{top} is in the middle of {doing}: finish it, or abort it, first"
-        ));
+        )));
     }
     let Some(branch) = branch(top, until)? else {
-        return Err(format!(
+        return Err(ReadyError::Failed(format!(
             "{top} is on no branch, and a rebase moves a branch"
-        ));
+        )));
     };
     if let Some(expected) = expected
         && *expected != branch
     {
-        return Err(format!("{top} is on {branch} now, not {expected}"));
+        return Err(ReadyError::Failed(format!(
+            "{top} is on {branch} now, not {expected}"
+        )));
     }
     if !committed(top, until)? {
-        return Err(format!(
+        return Err(ReadyError::Failed(format!(
             "{top} has changes not committed: commit or stash them first"
-        ));
+        )));
     }
     let onto = onto(top, &branch, until)?;
     if let Some((remote, branch)) = onto.to_fetch() {
@@ -239,37 +281,57 @@ fn ready(top: &Dir, expected: Option<&Said>, until: Instant) -> Result<Ready, St
     })
 }
 
-fn onto(top: &Dir, branch: &Said, until: Instant) -> Result<Onto, String> {
+fn onto(top: &Dir, branch: &Said, until: Instant) -> Result<Onto, ReadyError> {
     let listed = links::remotes(top)?.unwrap_or_default();
     if links::any_on_github(&listed)
         && let Some(pulled) = pulled(top, branch, until)?
     {
-        return based(top, branch.as_str(), &listed, &pulled, until);
+        return based(top, branch.as_str(), &listed, &pulled, until).map_err(ReadyError::Failed);
     }
     let default = git::default_branch(top, left(until, GIT_SAYS)?)
         .map_err(|why| format!("{top} has no default branch to rebase onto: {why}"))?;
     Ok(Onto::Default(default))
 }
 
-fn pulled(top: &Dir, branch: &Said, until: Instant) -> Result<Option<Pulled>, String> {
+fn pulled(top: &Dir, branch: &Said, until: Instant) -> Result<Option<Pulled>, ReadyError> {
     if git::named_head(top, branch.as_str())?.is_none() {
         return Ok(None);
     }
     let repository = match git::common_within(top, left(until, GIT_SAYS)?) {
         Common::Of(common) => common,
-        Common::NoRepository => return Err(format!("{top} is in no repository")),
-        Common::Unsaid(why) => return Err(format!("git did not say whose {top} is: {why}")),
-        Common::BareUnread(bare) => {
-            return Err(format!("{top} is in {}", Common::bare_unread(&bare)));
+        Common::NoRepository => {
+            return Err(ReadyError::Failed(format!("{top} is in no repository")));
         }
-        Common::Gone => return Err(format!("{top} is gone")),
+        Common::Unsaid(why) => {
+            return Err(ReadyError::Failed(format!(
+                "git did not say whose {top} is: {why}"
+            )));
+        }
+        Common::BareUnread(bare) => {
+            return Err(ReadyError::Failed(format!(
+                "{top} is in {}",
+                Common::bare_unread(&bare)
+            )));
+        }
+        Common::Gone => return Err(ReadyError::Failed(format!("{top} is gone"))),
     };
-    let unasked = |why: github::GitHubError| {
-        format!("no telling whether {branch} has a pull request open: {why}")
+    let pulled = match github::Asker::default().pull_of_checked(
+        top,
+        &repository,
+        branch,
+        "rebases::pulled",
+        None,
+    ) {
+        Ok(pulled) => pulled,
+        Err(github::GitHubError::RateLimited(hit)) => {
+            return Err(ReadyError::RateLimited(hit));
+        }
+        Err(github::GitHubError::Failed(why)) => {
+            return Err(ReadyError::Failed(format!(
+                "no telling whether {branch} has a pull request open: {why}"
+            )));
+        }
     };
-    let pulled = github::Asker::default()
-        .pull_of_checked(top, &repository, branch, "rebases::pulled", None)
-        .map_err(unasked)?;
     let open = |pulled: &Pulled| pulled.pull_request.is_open();
     Ok(pulled.filter(open))
 }

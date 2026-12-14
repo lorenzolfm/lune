@@ -723,17 +723,20 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
-fn format_quota(label: &str, quota: &GitHubQuota, now_secs: u64) -> String {
-    if quota.reset_secs > now_secs {
+fn format_quota(label: &str, quota: &GitHubQuota, now_secs: u64) -> Option<String> {
+    if quota.limit == 0 {
+        return None;
+    }
+    let remaining = quota.remaining.min(quota.limit);
+    Some(if quota.reset_secs > now_secs {
         format!(
-            "{label} {}/{} (resets in {})",
-            quota.remaining,
+            "{label} {remaining}/{} (resets in {})",
             quota.limit,
             format_duration_compact(quota.reset_secs - now_secs)
         )
     } else {
-        format!("{label} {}/{}", quota.remaining, quota.limit)
-    }
+        format!("{label} {remaining}/{}", quota.limit)
+    })
 }
 
 fn format_duration_compact(secs: u64) -> String {
@@ -769,11 +772,15 @@ fn format_github_budget(budget: &GitHubBudget, wall: SystemTime) -> Option<Strin
             format_duration_compact(until - now_secs)
         ));
     }
-    if let Some(graphql) = budget.graphql.as_ref() {
-        parts.push(format_quota("GraphQL", graphql, now_secs));
+    if let Some(graphql) = budget.graphql.as_ref()
+        && let Some(formatted) = format_quota("GraphQL", graphql, now_secs)
+    {
+        parts.push(formatted);
     }
-    if let Some(rest) = budget.rest.as_ref() {
-        parts.push(format_quota("REST", rest, now_secs));
+    if let Some(rest) = budget.rest.as_ref()
+        && let Some(formatted) = format_quota("REST", rest, now_secs)
+    {
+        parts.push(formatted);
     }
     if budget.rate_limit_hits > 0 {
         let word = if budget.rate_limit_hits == 1 {

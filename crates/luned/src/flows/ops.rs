@@ -2197,12 +2197,19 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
 
 #[must_use]
 pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
-    match rebases::rebase_naming_onto(dir, None) {
+    match run_rebase_checked(dir) {
+        Ok(outcome) => outcome,
+        Err(hit) => RebaseOutcome::Failed(hit.to_string()),
+    }
+}
+
+pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
+    match rebases::rebase_naming_onto_checked(dir, None)? {
         Ok(rebases::RebasedOnto { rebased, onto_ref }) => match &rebased.came {
-            Came::Already => RebaseOutcome::Already,
+            Came::Already => Ok(RebaseOutcome::Already),
             Came::Clean { .. } => match git::head_oid(dir) {
-                Ok(new_head) => RebaseOutcome::Clean { new_head },
-                Err(why) => RebaseOutcome::Failed(why),
+                Ok(new_head) => Ok(RebaseOutcome::Clean { new_head }),
+                Err(why) => Ok(RebaseOutcome::Failed(why)),
             },
             Came::Stopped(stopped) => {
                 let base_prompt =
@@ -2212,35 +2219,13 @@ pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
                      verify, and complete the rebase with `git rebase --continue`. Leave the \
                      working tree clean and do not push."
                 );
-                RebaseOutcome::Stopped {
+                Ok(RebaseOutcome::Stopped {
                     onto: onto_ref,
                     prompt,
-                }
+                })
             }
         },
-        Err(why) => RebaseOutcome::Failed(why.to_string()),
-    }
-}
-
-pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
-    match run_rebase(dir) {
-        RebaseOutcome::Failed(why) if github::client::is_rate_limit_message(&why) => {
-            let retry_after = github::client()
-                .backoff_remaining(Resource::GraphQl)
-                .unwrap_or(github::client::BACKOFF_INITIAL);
-            let reset_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_add(retry_after.as_secs().max(1)));
-            Err(RateLimitHit {
-                resource: Resource::GraphQl,
-                retry_after,
-                reset_secs,
-                caller: "flows::run_rebase".to_owned(),
-                why,
-            })
-        }
-        other => Ok(other),
+        Err(why) => Ok(RebaseOutcome::Failed(why.to_string())),
     }
 }
 
@@ -2462,6 +2447,19 @@ pub fn retried_while_transient<T>(
     attempt()
 }
 
+pub fn retried_while_transient_checked<T>(
+    mut attempt: impl FnMut() -> Result<Result<T, String>, RateLimitHit>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Result<T, String>, RateLimitHit> {
+    for pause in TRANSIENT_WAITS {
+        match attempt()? {
+            Err(why) if is_transient(&why) => wait(pause),
+            done => return Ok(done),
+        }
+    }
+    attempt()
+}
+
 pub fn merged_unless_lasting(
     mut attempt: impl FnMut() -> MergeOutcome,
     mut wait: impl FnMut(Duration),
@@ -2470,6 +2468,19 @@ pub fn merged_unless_lasting(
         match attempt() {
             MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
             outcome => return outcome,
+        }
+    }
+    attempt()
+}
+
+pub fn merged_unless_lasting_checked(
+    mut attempt: impl FnMut() -> Result<MergeOutcome, RateLimitHit>,
+    mut wait: impl FnMut(Duration),
+) -> Result<MergeOutcome, RateLimitHit> {
+    for pause in TRANSIENT_WAITS {
+        match attempt()? {
+            MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
+            outcome => return Ok(outcome),
         }
     }
     attempt()

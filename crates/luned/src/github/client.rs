@@ -43,6 +43,8 @@ pub const ETAG_BODY_MAX: usize = 512 * 1024;
 pub const ACQUIRE_WAIT_MAX: Duration = Duration::from_secs(10);
 
 const BATCH_PULLS_MAX: usize = 50;
+const BATCH_REPOS_MAX: usize = 256;
+const UNSUPPORTED_HOSTS_MAX: usize = 64;
 
 const _: () = assert!(CONCURRENT_MAX > 0);
 const _: () = assert!(REST_CAPACITY > 0);
@@ -56,6 +58,8 @@ const _: () = assert!(PR_CACHE_MAX > 0);
 const _: () = assert!(ETAG_CACHE_MAX > 0);
 const _: () = assert!(ETAG_BODY_MAX > 0);
 const _: () = assert!(BATCH_PULLS_MAX > 0);
+const _: () = assert!(BATCH_REPOS_MAX > 0);
+const _: () = assert!(UNSUPPORTED_HOSTS_MAX > 0);
 
 const RATE_LIMIT_MARKERS: [&str; 10] = [
     "api rate limit already exceeded",
@@ -74,6 +78,7 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
     rateLimit { limit remaining resetAt cost } \
     repository(owner: $owner, name: $name) { \
         pullRequests(states: [OPEN], first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) { \
+            pageInfo { hasNextPage } \
             nodes { \
                 number \
                 state \
@@ -93,7 +98,8 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                     nodes { \
                         commit { \
                             statusCheckRollup { \
-                                contexts(first: 50) { \
+                                contexts(first: 100) { \
+                                    pageInfo { hasNextPage } \
                                     nodes { \
                                         __typename \
                                         ... on CheckRun { \
@@ -183,6 +189,19 @@ pub struct QuotaInfo {
 }
 
 impl QuotaInfo {
+    #[must_use]
+    pub const fn try_new(limit: u32, remaining: u32, reset_secs: u64) -> Option<QuotaInfo> {
+        if limit == 0 {
+            return None;
+        }
+        let clamped = if remaining > limit { limit } else { remaining };
+        Some(QuotaInfo {
+            limit,
+            remaining: clamped,
+            reset_secs,
+        })
+    }
+
     #[must_use]
     pub fn to_api(self) -> api::GitHubQuota {
         api::GitHubQuota {
@@ -295,6 +314,12 @@ pub struct RawResponse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphQlField {
+    String(String),
+    Int(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestRequest<'a> {
     Get {
         host: &'a str,
@@ -305,7 +330,7 @@ pub enum RestRequest<'a> {
     GraphQl {
         host: &'a str,
         query: &'a str,
-        fields: Vec<(&'a str, String)>,
+        fields: Vec<(&'a str, GraphQlField)>,
     },
 }
 
@@ -341,7 +366,14 @@ impl Transport for GhTransport {
             } => {
                 gh.args(["api", "--hostname", host, "graphql", "-i"]);
                 for (key, value) in fields {
-                    gh.args(["-F", &format!("{key}={value}")]);
+                    match value {
+                        GraphQlField::String(text) => {
+                            gh.args(["-f", &format!("{key}={text}")]);
+                        }
+                        GraphQlField::Int(number) => {
+                            gh.args(["-F", &format!("{key}={number}")]);
+                        }
+                    }
                 }
                 gh.args(["-f", &format!("query={query}")]);
                 format!("gh api --hostname {host} graphql")
@@ -371,13 +403,22 @@ impl Transport for GhTransport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CachedPull {
-    Found(Box<Pulled>),
+    Found {
+        pulled: Box<Pulled>,
+        suites_checked: bool,
+    },
     Missing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedPagePull {
+    pub pulled: Pulled,
+    pub suites_checked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
-    Fetched(Vec<Pulled>),
+    Fetched { pulls: Vec<Pulled>, has_more: bool },
     Unsupported,
 }
 
@@ -442,10 +483,15 @@ impl TokenBucket {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActiveBackoff {
+    until: Instant,
+    until_secs: u64,
+}
+
 #[derive(Default)]
 struct BackoffState {
-    until: Option<Instant>,
-    until_secs: Option<u64>,
+    active: Option<ActiveBackoff>,
     streak: u32,
 }
 
@@ -515,10 +561,8 @@ impl BudgetState {
         ) else {
             return;
         };
-        let info = QuotaInfo {
-            limit,
-            remaining,
-            reset_secs,
+        let Some(info) = QuotaInfo::try_new(limit, remaining, reset_secs) else {
+            return;
         };
         match headers
             .ratelimit_resource
@@ -534,6 +578,15 @@ impl BudgetState {
                 Resource::GraphQl => self.graphql_quota = Some(info),
             },
         }
+    }
+    fn record_batch_unsupported(&mut self, host_lower: String) {
+        if self.batch_unsupported_hosts.contains(&host_lower) {
+            return;
+        }
+        if self.batch_unsupported_hosts.len() < UNSUPPORTED_HOSTS_MAX {
+            self.batch_unsupported_hosts.insert(host_lower);
+        }
+        assert!(self.batch_unsupported_hosts.len() <= UNSUPPORTED_HOSTS_MAX);
     }
 }
 
@@ -555,6 +608,24 @@ impl EtagCache {
         self.entries
             .get(&key)
             .map(|entry| (entry.etag.as_str(), entry.body.as_slice()))
+    }
+
+    fn touch(&mut self, host: &str, path: &str, new_etag: Option<String>) {
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.next_order = self.next_order.wrapping_add(1);
+            entry.order = self.next_order;
+            if let Some(etag) = new_etag
+                && !etag.is_empty()
+            {
+                entry.etag = etag;
+            }
+        }
+    }
+
+    fn remove(&mut self, host: &str, path: &str) {
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        self.entries.remove(&key);
     }
 
     fn insert(&mut self, host: &str, path: &str, etag: String, body: Vec<u8>) {
@@ -588,6 +659,7 @@ impl EtagCache {
 #[derive(Clone)]
 struct CachedBranchPull {
     pulled: Option<Pulled>,
+    suites_checked: bool,
     fetched_at: Instant,
     order: u64,
 }
@@ -595,6 +667,7 @@ struct CachedBranchPull {
 #[derive(Clone)]
 struct CachedNumberPull {
     pulled: Pulled,
+    suites_checked: bool,
     fetched_at: Instant,
     order: u64,
 }
@@ -622,18 +695,24 @@ impl PrCache {
             .by_branch
             .get(&(repo_key.to_owned(), branch_key.to_owned()))?;
         (now.saturating_duration_since(entry.fetched_at) <= max_age).then(|| match &entry.pulled {
-            Some(pulled) => CachedPull::Found(Box::new(pulled.clone())),
+            Some(pulled) => CachedPull::Found {
+                pulled: Box::new(pulled.clone()),
+                suites_checked: entry.suites_checked,
+            },
             None => CachedPull::Missing,
         })
     }
 
-    fn get_page(&self, page: &PullPage, now: Instant, max_age: Duration) -> Option<Pulled> {
+    fn get_page(&self, page: &PullPage, now: Instant, max_age: Duration) -> Option<CachedPagePull> {
         if max_age.is_zero() {
             return None;
         }
         let key = (page_repo_key(page), page.number());
         let entry = self.by_number.get(&key)?;
-        (now.saturating_duration_since(entry.fetched_at) <= max_age).then(|| entry.pulled.clone())
+        (now.saturating_duration_since(entry.fetched_at) <= max_age).then(|| CachedPagePull {
+            pulled: entry.pulled.clone(),
+            suites_checked: entry.suites_checked,
+        })
     }
 
     fn insert_branch(
@@ -641,10 +720,11 @@ impl PrCache {
         repo_key: String,
         branch_key: String,
         pulled: Option<Pulled>,
+        suites_checked: bool,
         now: Instant,
     ) {
         if let Some(found) = &pulled {
-            self.insert_number(found.clone(), now);
+            self.insert_number(found.clone(), suites_checked, now);
         }
         let key = (repo_key, branch_key);
         if !self.by_branch.contains_key(&key)
@@ -662,6 +742,7 @@ impl PrCache {
             key,
             CachedBranchPull {
                 pulled,
+                suites_checked,
                 fetched_at: now,
                 order: self.next_order,
             },
@@ -669,7 +750,7 @@ impl PrCache {
         assert!(self.by_branch.len() <= PR_CACHE_MAX);
     }
 
-    fn insert_number(&mut self, pulled: Pulled, now: Instant) {
+    fn insert_number(&mut self, pulled: Pulled, suites_checked: bool, now: Instant) {
         let key = (
             page_repo_key(&pulled.pull_request.page),
             pulled.pull_request.number(),
@@ -689,6 +770,7 @@ impl PrCache {
             key,
             CachedNumberPull {
                 pulled,
+                suites_checked,
                 fetched_at: now,
                 order: self.next_order,
             },
@@ -696,14 +778,28 @@ impl PrCache {
         assert!(self.by_number.len() <= PR_CACHE_MAX);
     }
 
-    fn insert_pulled(&mut self, pulled: &Pulled, now: Instant) {
+    fn insert_pulled(&mut self, pulled: &Pulled, suites_checked: bool, now: Instant) {
         let repo_key = page_repo_key(&pulled.pull_request.page);
-        self.insert_number(pulled.clone(), now);
-        let bare_key = pulled.head_name.clone();
-        self.insert_branch(repo_key.clone(), bare_key, Some(pulled.clone()), now);
+        self.insert_number(pulled.clone(), suites_checked, now);
+        if is_same_repo_head(pulled) {
+            let bare_key = pulled.head_name.clone();
+            self.insert_branch(
+                repo_key.clone(),
+                bare_key,
+                Some(pulled.clone()),
+                suites_checked,
+                now,
+            );
+        }
         if let Some(head_repo) = &pulled.head_repository {
             let qualified = format!("{}:{}", head_repo.owner(), pulled.head_name);
-            self.insert_branch(repo_key, qualified, Some(pulled.clone()), now);
+            self.insert_branch(
+                repo_key,
+                qualified,
+                Some(pulled.clone()),
+                suites_checked,
+                now,
+            );
         }
     }
 
@@ -739,7 +835,18 @@ impl PrCache {
     }
 
     fn mark_batch_fresh(&mut self, repo_key: String, now: Instant) {
+        if !self.batch_at.contains_key(&repo_key)
+            && self.batch_at.len() >= BATCH_REPOS_MAX
+            && let Some(oldest) = self
+                .batch_at
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+        {
+            self.batch_at.remove(&oldest);
+        }
         self.batch_at.insert(repo_key, now);
+        assert!(self.batch_at.len() <= BATCH_REPOS_MAX);
     }
 }
 
@@ -761,7 +868,7 @@ pub struct GitHubClient {
     config: BudgetConfig,
     transport: Arc<dyn Transport>,
     budget: Mutex<BudgetState>,
-    ready: Condvar,
+    ready: Arc<Condvar>,
     etags: Mutex<EtagCache>,
     pulls: Mutex<PrCache>,
     streams_listening: Mutex<HashSet<String>>,
@@ -779,12 +886,17 @@ impl GitHubClient {
     #[must_use]
     pub fn new(config: BudgetConfig, transport: Arc<dyn Transport>) -> GitHubClient {
         assert!(config.concurrent_max > 0);
+        assert!(config.rest_capacity > 0);
+        assert!(config.rest_refill_per_min > 0);
+        assert!(config.graphql_capacity > 0);
+        assert!(config.graphql_refill_per_min > 0);
+        assert!(config.backoff_initial <= config.backoff_max);
         let now = Instant::now();
         GitHubClient {
             budget: Mutex::new(BudgetState::new(&config, now)),
             config,
             transport,
-            ready: Condvar::new(),
+            ready: Arc::new(Condvar::new()),
             etags: Mutex::new(EtagCache::default()),
             pulls: Mutex::new(PrCache::default()),
             streams_listening: Mutex::new(HashSet::new()),
@@ -803,14 +915,14 @@ impl GitHubClient {
         let state = locked(&self.budget);
         let rest_until = state
             .rest_backoff
-            .until
-            .filter(|until| *until > now)
-            .and(state.rest_backoff.until_secs);
+            .active
+            .filter(|active| active.until > now)
+            .map(|active| active.until_secs);
         let gql_until = state
             .graphql_backoff
-            .until
-            .filter(|until| *until > now)
-            .and(state.graphql_backoff.until_secs);
+            .active
+            .filter(|active| active.until > now)
+            .map(|active| active.until_secs);
         let backoff_until_secs = match (rest_until, gql_until) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -846,8 +958,8 @@ impl GitHubClient {
     pub fn backoff_remaining(&self, resource: Resource) -> Option<Duration> {
         let now = Instant::now();
         let state = locked(&self.budget);
-        let until = state.backoff(resource).until?;
-        (until > now).then(|| until.duration_since(now))
+        let active = state.backoff(resource).active?;
+        (active.until > now).then(|| active.until.duration_since(now))
     }
 
     pub fn acquire(
@@ -857,16 +969,38 @@ impl GitHubClient {
         caller: &str,
         max_wait: Duration,
     ) -> Result<Permit<'_>, RateLimitHit> {
+        match self.acquire_while(resource, cost, caller, max_wait, None)? {
+            Some(permit) => Ok(permit),
+            None => unreachable!("acquire without cancellation token never returns None"),
+        }
+    }
+
+    pub fn acquire_while(
+        &self,
+        resource: Resource,
+        cost: u32,
+        caller: &str,
+        max_wait: Duration,
+        wanted: Option<&Wanted>,
+    ) -> Result<Option<Permit<'_>>, RateLimitHit> {
+        let _watching = wanted.map(|wanted| {
+            let ready = Arc::clone(&self.ready);
+            wanted.on_give_up(move || ready.notify_all())
+        });
         let start = Instant::now();
         let deadline = start + max_wait;
+        let cancel_slice = Duration::from_millis(50);
         let mut state = locked(&self.budget);
         loop {
+            if wanted.is_some_and(|w| !w.still()) {
+                return Ok(None);
+            }
             let now = Instant::now();
-            if let Some(until) = state.backoff(resource).until
-                && until > now
+            if let Some(active) = state.backoff(resource).active
+                && active.until > now
             {
-                let remaining = until.duration_since(now);
-                let reset_secs = state.backoff(resource).until_secs;
+                let remaining = active.until.duration_since(now);
+                let reset_secs = Some(active.until_secs);
                 if now + remaining > deadline {
                     return Err(RateLimitHit {
                         resource,
@@ -876,7 +1010,10 @@ impl GitHubClient {
                         why: format!("waiting out {resource} rate limit backoff"),
                     });
                 }
-                let wait = remaining.min(deadline.saturating_duration_since(now));
+                let mut wait = remaining.min(deadline.saturating_duration_since(now));
+                if wanted.is_some() {
+                    wait = wait.min(cancel_slice);
+                }
                 let (next, _) = self
                     .ready
                     .wait_timeout(state, wait)
@@ -897,9 +1034,12 @@ impl GitHubClient {
                         ),
                     });
                 }
-                let wait = deadline
+                let mut wait = deadline
                     .saturating_duration_since(now)
                     .min(Duration::from_millis(200));
+                if wanted.is_some() {
+                    wait = wait.min(cancel_slice);
+                }
                 let (next, _) = self
                     .ready
                     .wait_timeout(state, wait)
@@ -912,7 +1052,7 @@ impl GitHubClient {
                     state.in_flight += 1;
                     state.requests_total = state.requests_total.saturating_add(1);
                     assert!(state.in_flight <= self.config.concurrent_max);
-                    return Ok(Permit { client: self });
+                    return Ok(Some(Permit { client: self }));
                 }
                 Err(wait_needed) => {
                     if now + wait_needed > deadline {
@@ -926,7 +1066,10 @@ impl GitHubClient {
                             why: format!("local {resource} token bucket empty"),
                         });
                     }
-                    let wait = wait_needed.min(deadline.saturating_duration_since(now));
+                    let mut wait = wait_needed.min(deadline.saturating_duration_since(now));
+                    if wanted.is_some() {
+                        wait = wait.min(cancel_slice);
+                    }
                     let (next, _) = self
                         .ready
                         .wait_timeout(state, wait)
@@ -942,9 +1085,11 @@ impl GitHubClient {
         state.apply_headers(resource, headers);
         let backoff = state.backoff_mut(resource);
         backoff.streak = 0;
-        if backoff.until.is_some_and(|until| until <= Instant::now()) {
-            backoff.until = None;
-            backoff.until_secs = None;
+        if backoff
+            .active
+            .is_some_and(|active| active.until <= Instant::now())
+        {
+            backoff.active = None;
         }
     }
 
@@ -976,9 +1121,8 @@ impl GitHubClient {
         let until_secs = now_secs.saturating_add(wait.as_secs().max(1));
         let reset_secs = headers.ratelimit_reset_secs.or(Some(until_secs));
 
-        if backoff.until.is_none_or(|existing| until > existing) {
-            backoff.until = Some(until);
-            backoff.until_secs = Some(until_secs);
+        if backoff.active.is_none_or(|existing| until > existing.until) {
+            backoff.active = Some(ActiveBackoff { until, until_secs });
         }
         drop(state);
         self.ready.notify_all();
@@ -1030,10 +1174,12 @@ impl GitHubClient {
         if response.status == Some(304)
             && let Some((_, cached_body)) = cached
         {
-            let mut state = locked(&self.budget);
-            state.apply_headers(Resource::Rest, &response.headers);
-            state.etag_304s = state.etag_304s.saturating_add(1);
-            state.rest_backoff.streak = 0;
+            self.record_success(Resource::Rest, &response.headers);
+            {
+                let mut state = locked(&self.budget);
+                state.etag_304s = state.etag_304s.saturating_add(1);
+            }
+            locked(&self.etags).touch(host, path, response.headers.etag);
             return Ok(cached_body);
         }
 
@@ -1056,6 +1202,8 @@ impl GitHubClient {
         self.record_success(Resource::Rest, &response.headers);
         if let Some(etag) = response.headers.etag {
             locked(&self.etags).insert(host, path, etag, response.body.clone());
+        } else if cached.is_some() {
+            locked(&self.etags).remove(host, path);
         }
         Ok(response.body)
     }
@@ -1104,7 +1252,7 @@ impl GitHubClient {
         &self,
         host: &str,
         query: &str,
-        fields: Vec<(&str, String)>,
+        fields: Vec<(&str, GraphQlField)>,
         cost: u32,
         caller: &str,
         limit: Duration,
@@ -1159,10 +1307,11 @@ impl GitHubClient {
             return Ok(BatchOutcome::Unsupported);
         }
         let repo_key = repo_name_key(repo);
+        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
         let fields = vec![
-            ("owner", repo.owner().to_owned()),
-            ("name", repo.name().to_owned()),
-            ("first", BATCH_PULLS_MAX.to_string()),
+            ("owner", GraphQlField::String(repo.owner().to_owned())),
+            ("name", GraphQlField::String(repo.name().to_owned())),
+            ("first", GraphQlField::Int(first)),
         ];
         let raw = match self.graphql(
             repo.host(),
@@ -1176,9 +1325,7 @@ impl GitHubClient {
             Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
             Err(GitHubError::Failed(why)) => {
                 if looks_unsupported_graphql(&why) {
-                    locked(&self.budget)
-                        .batch_unsupported_hosts
-                        .insert(host_lower);
+                    locked(&self.budget).record_batch_unsupported(host_lower);
                     return Ok(BatchOutcome::Unsupported);
                 }
                 return Err(GitHubError::Failed(why));
@@ -1194,12 +1341,6 @@ impl GitHubClient {
                     why,
                 )));
             }
-            Err(BatchParseError::Unsupported) => {
-                locked(&self.budget)
-                    .batch_unsupported_hosts
-                    .insert(host_lower);
-                return Ok(BatchOutcome::Unsupported);
-            }
             Err(BatchParseError::Failed(why)) => return Err(GitHubError::Failed(why)),
         };
         if let Some(quota) = parsed.quota {
@@ -1209,11 +1350,14 @@ impl GitHubClient {
         {
             let mut cache = locked(&self.pulls);
             for pulled in &parsed.pulls {
-                cache.insert_pulled(pulled, now);
+                cache.insert_pulled(pulled, false, now);
             }
             cache.mark_batch_fresh(repo_key, now);
         }
-        Ok(BatchOutcome::Fetched(parsed.pulls))
+        Ok(BatchOutcome::Fetched {
+            pulls: parsed.pulls,
+            has_more: parsed.has_more,
+        })
     }
 
     pub fn batch_is_fresh(&self, repo: &RepositoryName, max_age: Duration) -> bool {
@@ -1238,7 +1382,11 @@ impl GitHubClient {
     }
 
     #[must_use]
-    pub fn cached_pull_by_page(&self, page: &PullPage, max_age: Duration) -> Option<Pulled> {
+    pub fn cached_pull_by_page(
+        &self,
+        page: &PullPage,
+        max_age: Duration,
+    ) -> Option<CachedPagePull> {
         let found = locked(&self.pulls).get_page(page, Instant::now(), max_age);
         if found.is_some() {
             let mut state = locked(&self.budget);
@@ -1254,11 +1402,17 @@ impl GitHubClient {
         pulled: Option<Pulled>,
     ) {
         let repo_key = repo_name_key(repo);
-        locked(&self.pulls).insert_branch(repo_key, branch_key.to_owned(), pulled, Instant::now());
+        locked(&self.pulls).insert_branch(
+            repo_key,
+            branch_key.to_owned(),
+            pulled,
+            true,
+            Instant::now(),
+        );
     }
 
     pub fn cache_pulled(&self, pulled: &Pulled) {
-        locked(&self.pulls).insert_pulled(pulled, Instant::now());
+        locked(&self.pulls).insert_pulled(pulled, true, Instant::now());
     }
 
     pub fn invalidate_pull(&self, page: &PullPage) {
@@ -1295,8 +1449,15 @@ impl GitHubClient {
         limit: Duration,
         wanted: &Wanted,
     ) -> Option<Result<Vec<u8>, GitHubError>> {
-        let _permit = match self.acquire(resource, 1, caller, self.config.acquire_wait_max) {
-            Ok(permit) => permit,
+        let _permit = match self.acquire_while(
+            resource,
+            1,
+            caller,
+            self.config.acquire_wait_max,
+            Some(wanted),
+        ) {
+            Ok(Some(permit)) => permit,
+            Ok(None) => return None,
             Err(hit) => return Some(Err(GitHubError::RateLimited(hit))),
         };
         let ran = match program::run_while(command, limit, wanted) {
@@ -1587,7 +1748,6 @@ fn apply_jitter(base: Duration, jitter_percent: u32, counter: &AtomicU64) -> Dur
 fn looks_unsupported_graphql(why: &str) -> bool {
     let lower = why.to_ascii_lowercase();
     lower.contains("http 404")
-        || lower.contains("not found")
         || lower.contains("unexpected gh args")
         || lower.contains("only views a pull request")
 }
@@ -1636,8 +1796,18 @@ struct BatchRepository {
     pull_requests: Option<BatchPullConnection>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BatchPageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatchPullConnection {
+    #[serde(default)]
+    page_info: BatchPageInfo,
     #[serde(default)]
     nodes: Vec<Option<BatchPullNode>>,
 }
@@ -1719,25 +1889,28 @@ struct BatchRollup {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BatchContextConnection {
+    #[serde(default)]
+    page_info: BatchPageInfo,
     #[serde(default)]
     nodes: Vec<serde_json::Value>,
 }
 
 struct ParsedBatch {
     pulls: Vec<Pulled>,
+    has_more: bool,
     quota: Option<QuotaInfo>,
 }
 
 enum BatchParseError {
     RateLimited(String),
-    Unsupported,
     Failed(String),
 }
 
 fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
-    let envelope: BatchEnvelope =
-        serde_json::from_slice(raw).map_err(|_| BatchParseError::Unsupported)?;
+    let envelope: BatchEnvelope = serde_json::from_slice(raw)
+        .map_err(|error| BatchParseError::Failed(format!("invalid batch GraphQL JSON: {error}")))?;
     if !envelope.errors.is_empty() {
         for err in &envelope.errors {
             let kind = err.kind.as_deref().unwrap_or("");
@@ -1751,41 +1924,49 @@ fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
         return Err(BatchParseError::Failed(envelope.errors[0].message.clone()));
     }
     let Some(data) = envelope.data else {
-        return Err(BatchParseError::Unsupported);
+        return Err(BatchParseError::Failed(
+            "batch GraphQL response omitted data".to_owned(),
+        ));
     };
     let quota = data.rate_limit.and_then(|rl| {
         let reset = parse_rfc3339_utc(&rl.reset_at)?;
         let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        Some(QuotaInfo {
-            limit: rl.limit,
-            remaining: rl.remaining,
-            reset_secs,
-        })
+        QuotaInfo::try_new(rl.limit, rl.remaining, reset_secs)
     });
-    let Some(nodes) = data
-        .repository
-        .and_then(|repo| repo.pull_requests)
-        .map(|conn| conn.nodes)
-    else {
-        return Err(BatchParseError::Unsupported);
+    let Some(conn) = data.repository.and_then(|repo| repo.pull_requests) else {
+        return Err(BatchParseError::Failed(
+            "batch GraphQL response omitted repository pullRequests".to_owned(),
+        ));
     };
+    let has_more = conn.page_info.has_next_page;
+    let nodes = conn.nodes;
     let mut pulls = Vec::with_capacity(nodes.len());
     for node in nodes.into_iter().flatten() {
-        if let Ok(pulled) = convert_batch_node(node) {
+        if let Ok(Some(pulled)) = convert_batch_node(node) {
             pulls.push(pulled);
         }
     }
-    Ok(ParsedBatch { pulls, quota })
+    Ok(ParsedBatch {
+        pulls,
+        has_more,
+        quota,
+    })
 }
 
-fn convert_batch_node(node: BatchPullNode) -> Result<Pulled, String> {
-    let rollup_value = node
+fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
+    let contexts = node
         .commits
         .and_then(|c| c.nodes.into_iter().flatten().next())
         .and_then(|cn| cn.commit)
         .and_then(|c| c.status_check_rollup)
-        .and_then(|r| r.contexts)
-        .map(|ctx| normalize_graphql_contexts(ctx.nodes));
+        .and_then(|r| r.contexts);
+    if contexts
+        .as_ref()
+        .is_some_and(|ctx| ctx.page_info.has_next_page)
+    {
+        return Ok(None);
+    }
+    let rollup_value = contexts.map(|ctx| normalize_graphql_contexts(ctx.nodes));
     let rollup = checks::rolled_up(rollup_value);
     let statuses_pending = rollup.is_none_or(|r| r.statuses_pending);
     let state = match node.state {
@@ -1813,7 +1994,7 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Pulled, String> {
         .unwrap_or_default();
     let closing_refs: Vec<&str> = closing_urls.iter().map(String::as_str).collect();
     let closes = Closes::read(&closing_refs);
-    Ok(Pulled {
+    Ok(Some(Pulled {
         pull_request: PullRequest {
             page,
             state,
@@ -1831,7 +2012,7 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Pulled, String> {
         merge_state,
         closes,
         statuses_pending,
-    })
+    }))
 }
 
 fn normalize_graphql_contexts(nodes: Vec<serde_json::Value>) -> serde_json::Value {
@@ -1857,6 +2038,13 @@ fn normalize_graphql_contexts(nodes: Vec<serde_json::Value>) -> serde_json::Valu
         }
     }
     serde_json::Value::Array(normalized)
+}
+
+#[must_use]
+pub fn is_same_repo_head(pulled: &Pulled) -> bool {
+    pulled.head_repository.as_ref().is_some_and(|head_repo| {
+        repo_name_key(head_repo) == page_repo_key(&pulled.pull_request.page)
+    })
 }
 
 #[must_use]
@@ -2292,22 +2480,30 @@ mod tests {
         let outcome = client
             .batch_open_pulls(&repo, "flows::batch_poll", Duration::from_secs(5))
             .unwrap();
-        let BatchOutcome::Fetched(pulls) = outcome else {
+        let BatchOutcome::Fetched { pulls, has_more } = outcome else {
             panic!("expected BatchOutcome::Fetched");
         };
         assert_eq!(pulls.len(), 40);
+        assert!(!has_more);
         assert_eq!(transport.calls(), 1);
         assert!(client.batch_is_fresh(&repo, Duration::from_secs(15)));
         assert_eq!(client.snapshot().graphql.unwrap().remaining, 4950);
 
         for n in 1..=40_u32 {
             let branch = format!("issue-{n}");
-            let CachedPull::Found(cached) = client
+            let CachedPull::Found {
+                pulled: cached,
+                suites_checked,
+            } = client
                 .cached_pull_by_branch(&repo, &branch, Duration::from_secs(15))
                 .expect("branch must be cached")
             else {
                 panic!("PR must be present");
             };
+            assert!(
+                !suites_checked,
+                "batch GraphQL entries must require suite check"
+            );
             assert_eq!(cached.pull_request.number().get().get(), n);
             assert!(matches!(cached.pull_request.state, State::Open { .. }));
 
@@ -2316,7 +2512,8 @@ mod tests {
             let by_page = client
                 .cached_pull_by_page(&page, Duration::from_secs(15))
                 .expect("PR must also be cached by page");
-            assert_eq!(by_page.head_name, branch);
+            assert!(!by_page.suites_checked);
+            assert_eq!(by_page.pulled.head_name, branch);
         }
         assert_eq!(
             transport.calls(),
@@ -2431,5 +2628,179 @@ mod tests {
         );
         assert_eq!(hit_after_reset.retry_after, Duration::from_secs(10));
         let _ = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    }
+
+    #[test]
+    fn fork_prs_do_not_hijack_bare_branch_cache_and_truncated_contexts_are_skipped() {
+        let oid1 = format!("{:040x}", 1_u32);
+        let oid2 = format!("{:040x}", 2_u32);
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": true },
+                        "nodes": [
+                            {
+                                "number": 1,
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/acme/widget/pull/1",
+                                "baseRefName": "main",
+                                "headRefName": "fix-bug",
+                                "headRefOid": oid1,
+                                "author": { "login": "stranger" },
+                                "headRepository": { "name": "widget" },
+                                "headRepositoryOwner": { "login": "stranger" },
+                                "mergeable": "MERGEABLE",
+                                "mergeStateStatus": "CLEAN",
+                                "reviewDecision": "APPROVED",
+                                "closingIssuesReferences": { "nodes": [] },
+                                "commits": { "nodes": [] }
+                            },
+                            {
+                                "number": 2,
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/acme/widget/pull/2",
+                                "baseRefName": "main",
+                                "headRefName": "big-ci",
+                                "headRefOid": oid2,
+                                "author": { "login": "lorenzo" },
+                                "headRepository": { "name": "widget" },
+                                "headRepositoryOwner": { "login": "acme" },
+                                "mergeable": "MERGEABLE",
+                                "mergeStateStatus": "CLEAN",
+                                "reviewDecision": "APPROVED",
+                                "closingIssuesReferences": { "nodes": [] },
+                                "commits": {
+                                    "nodes": [{
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "pageInfo": { "hasNextPage": true },
+                                                    "nodes": []
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![Box::new(move |req| {
+            let RestRequest::GraphQl { fields, .. } = req else {
+                panic!("expected GraphQL request");
+            };
+            assert!(
+                fields.contains(&("owner", super::GraphQlField::String("acme".to_owned()))),
+                "owner must be sent as raw String field: {fields:?}"
+            );
+            assert!(
+                fields.contains(&("first", super::GraphQlField::Int(50))),
+                "first must be sent as typed Int field: {fields:?}"
+            );
+            Ok(ok_response(&payload, ResponseHeaders::default()))
+        })]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let BatchOutcome::Fetched { pulls, has_more } = client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert!(has_more, "pageInfo.hasNextPage must propagate");
+        assert_eq!(
+            pulls.len(),
+            1,
+            "PR with truncated check contexts must be omitted from batch cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "fix-bug", Duration::from_secs(15))
+                .is_none(),
+            "fork PR must NOT be cached under bare branch name"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "stranger:fix-bug", Duration::from_secs(15))
+                .is_some(),
+            "fork PR must still be cached under qualified owner:branch"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "big-ci", Duration::from_secs(15))
+                .is_none(),
+            "PR with truncated contexts must not enter cache"
+        );
+    }
+
+    #[test]
+    fn single_repo_missing_does_not_disable_batching_for_whole_host() {
+        let missing_repo = r#"{"data":{"repository":null}}"#;
+        let ok_repo = r#"{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#;
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| Ok(ok_response(missing_repo, ResponseHeaders::default()))),
+            Box::new(move |_| Ok(ok_response(ok_repo, ResponseHeaders::default()))),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+        let private_repo = RepositoryName::parse("github.com", "acme", "missing").unwrap();
+        let healthy_repo = RepositoryName::parse("github.com", "acme", "healthy").unwrap();
+
+        let err = client.batch_open_pulls(&private_repo, "test", Duration::from_secs(5));
+        assert!(
+            matches!(err, Err(GitHubError::Failed(_))),
+            "missing repo must fail without poisoning host: {err:?}"
+        );
+        let second = client
+            .batch_open_pulls(&healthy_repo, "test", Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(second, BatchOutcome::Fetched { .. }),
+            "healthy repo on same host must still batch: {second:?}"
+        );
+        assert_eq!(transport.calls(), 2);
+    }
+
+    #[test]
+    fn acquire_while_exits_promptly_when_cancelled() {
+        let transport = ScriptedTransport::new(vec![]);
+        let client = Arc::new(GitHubClient::new(
+            BudgetConfig {
+                concurrent_max: 1,
+                acquire_wait_max: Duration::from_secs(5),
+                ..BudgetConfig::default()
+            },
+            transport,
+        ));
+        let held = client
+            .acquire(Resource::GraphQl, 1, "holder", Duration::from_secs(1))
+            .unwrap();
+        let (cancel, wanted) = crate::program::cancel();
+        let started = Arc::new(Barrier::new(2));
+        let c = Arc::clone(&client);
+        let ready = Arc::clone(&started);
+        let waiter = thread::spawn(move || {
+            ready.wait();
+            c.acquire_while(
+                Resource::GraphQl,
+                1,
+                "waiter",
+                Duration::from_secs(5),
+                Some(&wanted),
+            )
+            .map(|opt| opt.is_some())
+        });
+        started.wait();
+        cancel.give_up();
+        let result = waiter.join().unwrap().unwrap();
+        assert!(!result, "cancelled waiter must return Ok(None) promptly");
+        drop(held);
     }
 }

@@ -293,7 +293,7 @@ struct WorkerDone {
     worktree: WorktreeId,
     generation: NonZeroU64,
     report: WorkerReport,
-    slot: WorkerSlot,
+    slot: Option<WorkerSlot>,
 }
 
 enum WorkerReport {
@@ -2243,9 +2243,7 @@ impl Actor {
             let now_secs = unix_now_secs();
             let wait_secs = hit.retry_after.as_secs().max(1);
             let retry_at = now + hit.retry_after;
-            let retry_at_secs = hit
-                .reset_secs
-                .unwrap_or_else(|| now_secs.saturating_add(wait_secs));
+            let retry_at_secs = now_secs.saturating_add(wait_secs);
             self.say(
                 worktree,
                 &format!(
@@ -2264,6 +2262,18 @@ impl Actor {
                 },
             );
             self.dirty = true;
+            return;
+        }
+        if matches!(report, WorkerReport::PrPoll(None)) {
+            if matches!(
+                self.github_waits.get(&worktree),
+                Some(PendingGitHubRetry {
+                    effect: RetryableGitHub::PollPr,
+                    ..
+                })
+            ) {
+                self.github_waits.remove(&worktree);
+            }
             return;
         }
         self.github_waits.remove(&worktree);
@@ -3124,7 +3134,10 @@ impl Actor {
                     RetryableGitHub::KeepChecks { pr_url: retry_url },
                     worker_tx,
                     move || {
-                        let result = ops::fetch_checks_checked(&pr_url)?;
+                        let result = ops::retried_while_transient_checked(
+                            || ops::fetch_checks_checked(&pr_url),
+                            thread::sleep,
+                        )?;
                         Ok(FlowEvent::ChecksFetched(result))
                     },
                 )
@@ -3170,9 +3183,10 @@ impl Actor {
                 };
                 self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
                     let outcome = match dir {
-                        Ok(dir) => {
-                            ops::merge_pr_checked(&dir, &pr_url, merge_method, &expected_head)?
-                        }
+                        Ok(dir) => ops::merged_unless_lasting_checked(
+                            || ops::merge_pr_checked(&dir, &pr_url, merge_method, &expected_head),
+                            thread::sleep,
+                        )?,
                         Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
                     };
                     let _ = wake_github.try_send(());
@@ -3219,18 +3233,19 @@ impl Actor {
                 break;
             };
             let mut tasks = Vec::with_capacity(items.len());
+            let mut batch_worktrees = Vec::with_capacity(items.len());
             for (worktree, dir) in items {
                 let generation = self.current_generation(worktree);
                 self.pr_poll_in_flight.insert(worktree, generation);
                 self.last_pr_poll.insert(worktree, Instant::now());
-                handled.insert(worktree);
+                batch_worktrees.push(worktree);
                 tasks.push((worktree, generation, dir));
             }
             let tx = worker_tx.clone();
-            let active = Arc::clone(&self.workers_active);
             let spawned = thread::Builder::new()
                 .name("flow-pr-batch".to_owned())
                 .spawn(move || {
+                    let _slot = slot;
                     let batch = panics::contained(|| {
                         github::client().batch_open_pulls(&repo, "flows::batch_poll", github::LIMIT)
                     })
@@ -3239,13 +3254,9 @@ impl Actor {
                             "PR batch poll panicked".to_owned(),
                         ))
                     });
-                    drop(slot);
                     match batch {
                         Ok(_) => {
                             for (worktree, generation, dir) in tasks {
-                                let Some(item_slot) = try_acquire_worker(&active) else {
-                                    break;
-                                };
                                 let polled = panics::contained(|| {
                                     ops::poll_pr_checked(&dir, "flows::batch_poll", Some(ttl))
                                 })
@@ -3258,7 +3269,7 @@ impl Actor {
                                         worktree,
                                         generation,
                                         report,
-                                        slot: item_slot,
+                                        slot: None,
                                     })
                                     .is_err()
                                 {
@@ -3268,9 +3279,6 @@ impl Actor {
                         }
                         Err(github::GitHubError::RateLimited(hit)) => {
                             for (worktree, generation, _) in tasks {
-                                let Some(item_slot) = try_acquire_worker(&active) else {
-                                    break;
-                                };
                                 if tx
                                     .send(WorkerDone {
                                         worktree,
@@ -3279,7 +3287,7 @@ impl Actor {
                                             effect: RetryableGitHub::PollPr,
                                             hit: hit.clone(),
                                         },
-                                        slot: item_slot,
+                                        slot: None,
                                     })
                                     .is_err()
                                 {
@@ -3290,15 +3298,12 @@ impl Actor {
                         Err(github::GitHubError::Failed(why)) => {
                             for (worktree, generation, dir) in tasks {
                                 flow_said(dir.as_str(), &format!("PR batch poll failed: {why}"));
-                                let Some(item_slot) = try_acquire_worker(&active) else {
-                                    break;
-                                };
                                 if tx
                                     .send(WorkerDone {
                                         worktree,
                                         generation,
                                         report: WorkerReport::PrPoll(None),
-                                        slot: item_slot,
+                                        slot: None,
                                     })
                                     .is_err()
                                 {
@@ -3308,10 +3313,13 @@ impl Actor {
                         }
                     }
                 });
-            if let Err(error) = spawned {
-                log::say(&format!("could not spawn PR batch poll worker: {error}"));
-                for worktree in handled.clone() {
-                    self.pr_poll_in_flight.remove(&worktree);
+            match spawned {
+                Ok(_) => handled.extend(batch_worktrees),
+                Err(error) => {
+                    log::say(&format!("could not spawn PR batch poll worker: {error}"));
+                    for worktree in batch_worktrees {
+                        self.pr_poll_in_flight.remove(&worktree);
+                    }
                 }
             }
         }
@@ -3353,7 +3361,7 @@ impl Actor {
                         worktree,
                         generation,
                         report,
-                        slot,
+                        slot: Some(slot),
                     })
                     .is_err()
                 {
@@ -3646,7 +3654,7 @@ impl Actor {
                     worktree,
                     generation,
                     report,
-                    slot,
+                    slot: Some(slot),
                 };
                 if tx.send(done).is_err() {
                     flow_said(&named, "flows actor stopped before the takeover opened");
@@ -3847,7 +3855,7 @@ impl Actor {
                         worktree,
                         generation,
                         report: report(event),
-                        slot,
+                        slot: Some(slot),
                     })
                     .is_err()
                 {
@@ -3911,7 +3919,7 @@ impl Actor {
                         worktree,
                         generation,
                         report,
-                        slot,
+                        slot: Some(slot),
                     })
                     .is_err()
                 {
@@ -4188,8 +4196,10 @@ mod tests {
             worktree: wt(1),
             generation: h.actor.generation(wt(1)).unwrap(),
             report: WorkerReport::Operation(event),
-            slot: try_acquire_worker(&h.actor.workers_active)
-                .expect("test helper acquires a worker slot"),
+            slot: Some(
+                try_acquire_worker(&h.actor.workers_active)
+                    .expect("test helper acquires a worker slot"),
+            ),
         }
     }
 
@@ -6561,7 +6571,7 @@ mod tests {
         let hit = github::RateLimitHit {
             resource: github::Resource::GraphQl,
             retry_after: Duration::from_secs(45),
-            reset_secs: Some(unix_now_secs() + 45),
+            reset_secs: Some(unix_now_secs() + 1800),
             caller: "flows::check_stage_post_conditions".to_owned(),
             why: "GraphQL: API rate limit already exceeded for user ID 38786333.".to_owned(),
         };
@@ -6575,7 +6585,7 @@ mod tests {
                     },
                     hit,
                 },
-                slot,
+                slot: Some(slot),
             },
             &h.worker_tx,
         );
@@ -6584,6 +6594,26 @@ mod tests {
             matches!(h.phase(), FlowPhase::CheckingStage(_)),
             "rate limit must never move flow to Paused/StepFailed, got {:?}",
             h.phase()
+        );
+        let wait_secs_shown = h.actor.github_waits[&wt(1)]
+            .retry_at_secs
+            .saturating_sub(unix_now_secs());
+        assert!(
+            wait_secs_shown <= 46,
+            "retry_at_secs must track actual retry_after (~45s), not distant primary reset_secs: {wait_secs_shown}"
+        );
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::PrPoll(None),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert!(
+            h.actor.github_waits.contains_key(&wt(1)),
+            "PrPoll(None) must not drop a pending non-poll GitHub retry"
         );
         let summaries = h.actor.summaries();
         let summary = &summaries[&wt(1)];

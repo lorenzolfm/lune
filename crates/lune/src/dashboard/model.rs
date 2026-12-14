@@ -191,10 +191,14 @@ pub struct GitHubQuotaView {
 
 impl GitHubQuotaView {
     fn of(quota: &api::GitHubQuota) -> Option<GitHubQuotaView> {
-        (quota.limit > 0).then(|| GitHubQuotaView {
+        if quota.limit == 0 {
+            return None;
+        }
+        let resets_at = UNIX_EPOCH.checked_add(Duration::from_secs(quota.reset_secs))?;
+        Some(GitHubQuotaView {
             limit: quota.limit,
             remaining: quota.remaining.min(quota.limit),
-            resets_at: UNIX_EPOCH + Duration::from_secs(quota.reset_secs),
+            resets_at,
         })
     }
 
@@ -223,7 +227,7 @@ impl GitHubBudgetView {
         let graphql = budget.graphql.as_ref().and_then(GitHubQuotaView::of);
         let backoff_until = budget
             .backoff_until_secs
-            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
         if rest.is_none()
             && graphql.is_none()
             && backoff_until.is_none()
