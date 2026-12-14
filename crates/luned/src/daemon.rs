@@ -328,7 +328,7 @@ pub async fn serve(
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     flows
@@ -340,6 +340,7 @@ pub async fn serve(
         PULL_REQUEST_RESTS,
         wake_fetches,
         Some(watch_wake),
+        Some(flows_wake),
     )?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;

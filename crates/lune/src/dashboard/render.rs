@@ -501,6 +501,11 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
             if view.usage.total_spend.reported > 0 {
                 parts.push(statusbar::format_cost(view.usage.total_spend.micro_usd));
             }
+            if let Some(github) = &view.usage.github_budget
+                && let Some(graphql) = github.graphql
+            {
+                parts.push(format!("gh {}/{}", graphql.remaining, graphql.limit));
+            }
             if parts.is_empty() {
                 "no usage or spend".to_owned()
             } else {
@@ -1624,7 +1629,7 @@ fn pull_summary(item: &PullItem<'_>, wide: bool) -> String {
 }
 
 fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> Vec<RenderedRow> {
-    if !usage.has_agents && usage.quotas.is_empty() {
+    if !usage.has_agents && usage.quotas.is_empty() && usage.github_budget.is_none() {
         return vec![RenderedRow::decorative(vec![Seg::new(
             "no usage or spend",
             mute(),
@@ -1749,6 +1754,51 @@ fn build_usage_full_rows(usage: &UsageView, wall: SystemTime, width: usize) -> V
                 )
             };
             rows.push(RenderedRow::passive(vec![Seg::new(word, mute())]));
+        }
+    }
+
+    if let Some(github) = &usage.github_budget {
+        if !rows.is_empty() {
+            rows.push(RenderedRow::decorative(Vec::new()));
+        }
+        let mut head = vec![Seg::new("GitHub", text().add_modifier(Modifier::BOLD))];
+        if let Some(until) = github.backoff_until
+            && until > wall
+        {
+            let countdown = statusbar::format_countdown(until, wall)
+                .map_or_else(|| "soon".to_owned(), |(label, _)| label);
+            head.push(Seg::new(
+                format!("  waiting for GitHub ({countdown})"),
+                Style::default().fg(moonlight::YELLOW),
+            ));
+        } else if github.rate_limit_hits > 0 {
+            let word = if github.rate_limit_hits == 1 {
+                "limit hit"
+            } else {
+                "limit hits"
+            };
+            head.push(Seg::new(
+                format!("  {} {word}", github.rate_limit_hits),
+                mute(),
+            ));
+        }
+        rows.push(RenderedRow::passive(head));
+        for (label, quota) in [("graphql", github.graphql), ("rest", github.rest)] {
+            let Some(quota) = quota else {
+                continue;
+            };
+            let countdown =
+                statusbar::format_countdown(quota.resets_at, wall).map(|(text, _)| text);
+            let mut segs = vec![Seg::new(format!("{}  ", pad_right(label, 7)), mute())];
+            segs.extend(quota_meter(quota.used_permille(), None, meter_cells));
+            segs.push(Seg::new(
+                format!(" {}/{}", quota.remaining, quota.limit),
+                text(),
+            ));
+            if let Some(countdown) = countdown {
+                segs.push(Seg::new(format!("  {countdown}"), mute()));
+            }
+            rows.push(RenderedRow::passive(segs));
         }
     }
 

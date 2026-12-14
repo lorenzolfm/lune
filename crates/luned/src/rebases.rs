@@ -264,9 +264,11 @@ fn pulled(top: &Dir, branch: &Said, until: Instant) -> Result<Option<Pulled>, St
         }
         Common::Gone => return Err(format!("{top} is gone")),
     };
-    let unasked = |why| format!("no telling whether {branch} has a pull request open: {why}");
+    let unasked = |why: github::GitHubError| {
+        format!("no telling whether {branch} has a pull request open: {why}")
+    };
     let pulled = github::Asker::default()
-        .pull_of(top, &repository, branch)
+        .pull_of_checked(top, &repository, branch, "rebases::pulled", None)
         .map_err(unasked)?;
     let open = |pulled: &Pulled| pulled.pull_request.is_open();
     Ok(pulled.filter(open))

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, StepAt};
@@ -182,9 +182,68 @@ impl MachineWork {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHubQuotaView {
+    pub limit: u32,
+    pub remaining: u32,
+    pub resets_at: SystemTime,
+}
+
+impl GitHubQuotaView {
+    fn of(quota: &api::GitHubQuota) -> Option<GitHubQuotaView> {
+        (quota.limit > 0).then(|| GitHubQuotaView {
+            limit: quota.limit,
+            remaining: quota.remaining.min(quota.limit),
+            resets_at: UNIX_EPOCH + Duration::from_secs(quota.reset_secs),
+        })
+    }
+
+    #[must_use]
+    pub fn used_permille(self) -> UsedPermille {
+        let used = self.limit.saturating_sub(self.remaining);
+        let permille = u64::from(used)
+            .saturating_mul(1000)
+            .div_euclid(u64::from(self.limit.max(1)))
+            .min(1000) as u16;
+        UsedPermille::try_new(permille).expect("github used permille is bounded to 0..=1000")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubBudgetView {
+    pub rest: Option<GitHubQuotaView>,
+    pub graphql: Option<GitHubQuotaView>,
+    pub backoff_until: Option<SystemTime>,
+    pub rate_limit_hits: u64,
+}
+
+impl GitHubBudgetView {
+    fn of(budget: &api::GitHubBudget) -> Option<GitHubBudgetView> {
+        let rest = budget.rest.as_ref().and_then(GitHubQuotaView::of);
+        let graphql = budget.graphql.as_ref().and_then(GitHubQuotaView::of);
+        let backoff_until = budget
+            .backoff_until_secs
+            .map(|secs| UNIX_EPOCH + Duration::from_secs(secs));
+        if rest.is_none()
+            && graphql.is_none()
+            && backoff_until.is_none()
+            && budget.rate_limit_hits == 0
+        {
+            return None;
+        }
+        Some(GitHubBudgetView {
+            rest,
+            graphql,
+            backoff_until,
+            rate_limit_hits: budget.rate_limit_hits,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub machines: Vec<MachineWork>,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 struct Held<'a> {
@@ -276,7 +335,11 @@ impl Work {
             machines.len() <= hardware::MACHINES_MAX,
             "machines stay within hardware polling bound"
         );
-        Work { machines }
+        let github_budget = host.github_budget.as_ref().and_then(GitHubBudgetView::of);
+        Work {
+            machines,
+            github_budget,
+        }
     }
 
     #[must_use]
@@ -552,14 +615,18 @@ pub struct Gauges {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pub(super) machines: Vec<(MachineWork, Gauges)>,
+    pub(super) github_budget: Option<GitHubBudgetView>,
     pub(super) wall: SystemTime,
 }
 
 impl Board {
     #[must_use]
     pub fn new(work: Work, poll: &hardware::Poll, wall: SystemTime) -> Board {
-        let machines = work
-            .machines
+        let Work {
+            machines,
+            github_budget,
+        } = work;
+        let machines = machines
             .into_iter()
             .map(|machine| {
                 let gauges = Gauges {
@@ -569,7 +636,11 @@ impl Board {
                 (machine, gauges)
             })
             .collect();
-        Board { machines, wall }
+        Board {
+            machines,
+            github_budget,
+            wall,
+        }
     }
 
     #[must_use]
@@ -640,6 +711,7 @@ pub(super) struct UsageView {
     pub total_spend: Spend,
     pub project_spend: Vec<ProjectSpend>,
     pub has_agents: bool,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1060,7 +1132,8 @@ impl<'a> BoardView<'a> {
                 .then_with(|| left.machine.cmp(right.machine))
         });
 
-        let usage = build_usage(&all_agents, board.wall);
+        let mut usage = build_usage(&all_agents, board.wall);
+        usage.github_budget.clone_from(&board.github_budget);
         let header_windows = usage
             .quotas
             .iter()
@@ -1224,5 +1297,6 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
         total_spend,
         project_spend: ranked,
         has_agents: !agents.is_empty(),
+        github_budget: None,
     }
 }

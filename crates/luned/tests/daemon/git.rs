@@ -1688,7 +1688,7 @@ fn a_suite_github_has_made_but_not_run_keeps_the_checks_pending() {
             .suited()
             .iter()
             .all(|asked| asked
-                == &format!("api --hostname github.com repos/owner/repo/commits/{HEAD}/check-suites?per_page=100")),
+                == &format!("api --hostname github.com repos/owner/repo/commits/{HEAD}/check-suites?per_page=100 -i")),
         "{:?}",
         host.gh.suited()
     );
