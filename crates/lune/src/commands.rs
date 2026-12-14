@@ -1006,7 +1006,30 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(None) => {}
         Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
+    let quotas = tokio::task::spawn_blocking(|| {
+        luned::github_quota::read_within(luned::github_quota::READ_SOON)
+    });
+    if let Ok(Ok(quotas)) = quotas.await {
+        for line in quotas_low(&quotas) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+fn quotas_low(quotas: &luned::github_quota::Quotas) -> Vec<String> {
+    [("GraphQL", quotas.graphql), ("REST", quotas.core)]
+        .into_iter()
+        .filter(|(_, quota)| quota.is_low())
+        .map(|(named, quota)| {
+            format!(
+                "GitHub {named} quota low: {} of {} left until {} UTC",
+                quota.remaining,
+                quota.limit,
+                lune_domain::flows::utc_clock(quota.reset)
+            )
+        })
+        .collect()
 }
 
 fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {

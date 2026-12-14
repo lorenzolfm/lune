@@ -163,7 +163,8 @@ lune update [--mux]
   paused (with why), resumed, retried, taken over, aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
-  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
+  issues filed, and a `lune start --ship` that started no flow (with why).
+  `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
   `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
@@ -201,7 +202,10 @@ lune update [--mux]
   [Reset lune](#reset-lune).
 - `info` says which luned, lune-mux and lune run, each one's build and
   protocol level, whether luned is too old or too new for this lune, and which
-  of them runs older than the build installed on PATH.
+  of them runs older than the build installed on PATH, and GitHub's GraphQL or
+  REST quota once under a tenth of it is left. A flow that GitHub refuses for
+  its rate limit waits for the reset and goes on by itself; `lune flow list`
+  shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
