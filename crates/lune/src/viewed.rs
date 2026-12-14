@@ -4770,9 +4770,33 @@ mod tests {
             Shows::Narrow(grapheme) | Shows::Wide(grapheme) => grapheme.as_str().as_ptr(),
             Shows::Blank => panic!("expected a grapheme"),
         };
+        let heap_line = |lead: &str, rest: &str| {
+            let mut glyphs = Vec::with_capacity(1 + rest.len());
+            glyphs.push(narrow(lead));
+            glyphs.extend(rest.chars().map(|it| narrow(&it.to_string())));
+            let columns = side(u16::try_from(glyphs.len()).unwrap());
+            Line::new(glyphs, Ending::Here, columns).unwrap()
+        };
+        let row0_lead = format!("a{}", "\u{0301}".repeat(12));
+        let row1_lead = format!("i{}", "\u{0301}".repeat(12));
+        let updated_lead = format!("Q{}", "\u{0301}".repeat(12));
         let mut layout = Layout::new(worktree(1), None);
         assert_eq!(layout.laid_out(laid(halves(), 11, false)), LaidOut::Shown);
-        let first = whole(1, &["abcdefgh", "ijklmnop"], None);
+        let size = frames::Size {
+            columns: side(8),
+            rows: side(2),
+        };
+        let first = Frame::new(
+            key(1),
+            size,
+            Rows::Whole(vec![
+                heap_line(&row0_lead, "bcdefgh"),
+                heap_line(&row1_lead, "jklmnop"),
+            ]),
+            None,
+            false,
+        )
+        .unwrap();
         let Rows::Whole(initial) = first.rows() else {
             unreachable!()
         };
@@ -4780,10 +4804,11 @@ mod tests {
         let row1_ptr = ptr_of(&initial[1].glyphs()[0].shows);
         layout.framed(first).unwrap();
         let screen = &layout.screens[&key(1)];
+        let row0_glyphs_ptr = screen.lines()[0].glyphs().as_ptr();
         assert_eq!(ptr_of(&screen.lines()[0].glyphs()[0].shows), row0_ptr);
         assert_eq!(ptr_of(&screen.lines()[1].glyphs()[0].shows), row1_ptr);
 
-        let updated = lines(&["QRSTUVWX"]).remove(0);
+        let updated = heap_line(&updated_lead, "RSTUVWX");
         let updated_ptr = ptr_of(&updated.glyphs()[0].shows);
         let cursor = Some(Cursor {
             row: 1,
@@ -4791,10 +4816,6 @@ mod tests {
             shape: frames::CursorShape::Bar,
             blinking: true,
         });
-        let size = frames::Size {
-            columns: side(8),
-            rows: side(2),
-        };
         let changed = Frame::new(
             key(1),
             size,
@@ -4804,6 +4825,11 @@ mod tests {
         );
         layout.framed(changed.unwrap()).unwrap();
         let screen = &layout.screens[&key(1)];
+        assert_eq!(
+            screen.lines()[0].glyphs().as_ptr(),
+            row0_glyphs_ptr,
+            "row 0 buffer stayed in place"
+        );
         assert_eq!(
             ptr_of(&screen.lines()[0].glyphs()[0].shows),
             row0_ptr,
@@ -4822,8 +4848,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(row(&buffer, 2, 1, 9), "abcdefgh");
-        assert_eq!(row(&buffer, 3, 1, 9), "QRSTUVWX");
+        assert_eq!(row(&buffer, 2, 1, 9), format!("{row0_lead}bcdefgh"));
+        assert_eq!(row(&buffer, 3, 1, 9), format!("{updated_lead}RSTUVWX"));
         assert_eq!(cursor_at, Some(Position::new(4, 3)));
     }
 
