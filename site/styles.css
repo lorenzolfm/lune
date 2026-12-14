@@ -550,17 +550,27 @@ a {
 
   .install-bar {
     width: 100%;
-    gap: 8px;
-    padding: 6px 6px 6px 12px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
   }
 
   .install-cmd {
-    font-size: 0.6875rem;
+    width: 100%;
+    font-size: 0.75rem;
+    line-height: 1.5;
+    white-space: normal;
+    overflow-x: visible;
+    overflow-wrap: anywhere;
+    text-align: center;
   }
 
   .btn-primary {
-    min-width: 4.75rem;
-    padding: 8px 12px;
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 10px 16px;
   }
 
   .mode-tabs {
