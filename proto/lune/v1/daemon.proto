@@ -66,6 +66,9 @@ service Daemon {
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
   rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
   rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
+  rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
+  rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
+  rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
 }
 
 message On {
@@ -1053,6 +1056,8 @@ message Terminal {
     google.protobuf.Empty state_looking = 15;
     Sleeping sleeping = 16;
   }
+  optional TerminalRole role = 17;
+  optional OrchestratorStatus orchestrator = 18;
 
   message Running {
     TerminalKey key = 1;
@@ -2276,4 +2281,69 @@ message UnwatchReviewRequest {
 
 message UnwatchReviewResponse {
   bool removed = 1;
+}
+
+enum TerminalRole {
+  TERMINAL_ROLE_UNSPECIFIED = 0;
+  TERMINAL_ROLE_PROJECT_ORCHESTRATOR = 1;
+  TERMINAL_ROLE_MAIN_ORCHESTRATOR = 2;
+}
+
+message OrchestratorStatus {
+  bool pacing = 1;
+  optional google.protobuf.Timestamp last_pass = 2;
+}
+
+message OrchestratorTarget {
+  oneof target {
+    string project = 1;
+    google.protobuf.Empty main = 2;
+  }
+}
+
+message StartOrchestratorRequest {
+  On on = 1;
+  OrchestratorTarget target = 2;
+  optional Harness harness = 3;
+}
+
+message StartOrchestratorResponse {
+  fixed64 project = 1;
+  fixed64 worktree = 2;
+  fixed64 view = 3;
+  bool created = 4;
+  bool pacing = 5;
+  optional google.protobuf.Timestamp last_pass = 6;
+}
+
+message StopOrchestratorRequest {
+  On on = 1;
+  OrchestratorTarget target = 2;
+}
+
+message StopOrchestratorResponse {
+  fixed64 view = 1;
+  bool was_pacing = 2;
+}
+
+message ListOrchestratorsRequest {
+  On on = 1;
+}
+
+message ListOrchestratorsResponse {
+  repeated OrchestratorEntry orchestrators = 1;
+  uint64 pass_secs = 2;
+  repeated string config_warnings = 3;
+}
+
+message OrchestratorEntry {
+  TerminalRole role = 1;
+  optional string project = 2;
+  fixed64 project_id = 3;
+  fixed64 worktree_id = 4;
+  fixed64 view_id = 5;
+  bool pacing = 6;
+  optional google.protobuf.Timestamp last_pass = 7;
+  optional Harness harness = 8;
+  optional Status agent_status = 9;
 }

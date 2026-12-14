@@ -14523,6 +14523,8 @@ mod tests {
                     held: view.held,
                     name: None,
                     state: None,
+                    role: None,
+                    orchestrator: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {

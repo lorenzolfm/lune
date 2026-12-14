@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::telemetry::{AgentUsage, TelemetryText, UsageWindow, UsedPermille};
 use luned::hardware::Use;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 
 use crate::hardware;
@@ -1387,4 +1387,187 @@ fn dashboard_renders_github_budget_in_usage_section() {
     assert!(text.contains("waiting for GitHub"), "{text}");
     assert!(text.contains("4250/5000"), "{text}");
     assert!(text.contains("4960/5000"), "{text}");
+}
+
+fn wheel(pane: &mut DashboardPane, kind: MouseEventKind, column: u16, row: u16) {
+    let mouse = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    pane.mouse(mouse, Position::new(column, row));
+}
+
+fn working_agents(count: usize) -> Vec<AgentLine> {
+    (0..count)
+        .map(|idx| {
+            let id = u64::try_from(idx + 10).unwrap();
+            simple_agent(
+                &format!("worker-{idx:02}"),
+                State::Working,
+                id,
+                Cost::Unreported,
+            )
+        })
+        .collect()
+}
+
+fn unfold_agents(pane: &mut DashboardPane, width: u16, height: u16) {
+    let _ = screen(pane, width, height);
+    while pane.focused_section() != Section::Agents {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    }
+    for _ in 0..40 {
+        if screen(pane, width, height)
+            .iter()
+            .any(|line| line.contains("▸") && line.contains("more"))
+        {
+            break;
+        }
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j'))),
+            DashboardAction::Redraw
+        );
+    }
+    assert_eq!(pane.key(&press(KeyCode::Enter)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g'))),
+        DashboardAction::Redraw
+    );
+    while pane.focused_section() != Section::Agents {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    }
+}
+
+#[test]
+fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 120, 40);
+    let before = screen(&mut pane, 120, 40);
+    let agents_top = before
+        .iter()
+        .position(|line| line.starts_with("┌ Agents 30"))
+        .unwrap();
+    let agents_left = |line: &str| line.chars().take(70).collect::<String>();
+    let beside_agents = |line: &str| line.chars().skip(70).collect::<String>();
+    assert!(
+        before[agents_top + 1].contains("▸ ● worker-00"),
+        "{before:#?}"
+    );
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    let after = screen(&mut pane, 120, 40);
+    assert!(
+        agents_left(&after[agents_top + 1]).contains("  ● worker-03"),
+        "a notch scrolls three rows:\n{}",
+        after.join("\n")
+    );
+    assert!(
+        after.iter().all(|line| !line.contains('▸')),
+        "the cursor stays on worker-00, out of view:\n{}",
+        after.join("\n")
+    );
+    for (y, (was, is)) in before.iter().zip(&after).enumerate() {
+        if (agents_top..agents_top + 29).contains(&y) {
+            assert_eq!(beside_agents(was), beside_agents(is), "row {y}");
+        } else {
+            assert_eq!(was, is, "only Agents scrolls, row {y}");
+        }
+    }
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    assert_eq!(
+        screen(&mut pane, 120, 40),
+        after,
+        "the box ends at worker-29"
+    );
+    for (column, row) in [(100, 12), (10, 0), (10, 39)] {
+        wheel(&mut pane, MouseEventKind::ScrollDown, column, row);
+        assert_eq!(
+            screen(&mut pane, 120, 40),
+            after,
+            "a wheel at {column},{row} is over no scrollable section"
+        );
+    }
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 2, 10)),
+        "Enter opens worker-00, where the cursor stayed"
+    );
+    wheel(&mut pane, MouseEventKind::ScrollUp, 10, 12);
+    assert_eq!(screen(&mut pane, 120, 40), before);
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    let moved = screen(&mut pane, 120, 40);
+    assert!(
+        moved[agents_top + 1].contains("▸ ● worker-01"),
+        "a key brings the view back to the cursor:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 80, 24);
+    let before = screen(&mut pane, 80, 24);
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 0);
+    let after = screen(&mut pane, 80, 24);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[23], before[23]);
+    assert_eq!(
+        after[1..20],
+        before[4..23],
+        "a notch moves every section up three rows:\n{}",
+        after.join("\n")
+    );
+
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    assert_eq!(screen(&mut pane, 80, 24), before);
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    let top = screen(&mut pane, 80, 24);
+    assert!(top[1].contains("Needs you"), "{}", top.join("\n"));
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    let moved = screen(&mut pane, 80, 24);
+    assert!(
+        moved.iter().any(|line| line.contains("▸ ● worker-01")),
+        "a key brings the board back to the cursor:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 80, 24);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g'))),
+        DashboardAction::Redraw
+    );
+    let top = screen(&mut pane, 80, 24);
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 12);
+    assert_ne!(screen(&mut pane, 80, 24), top);
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k'))),
+        DashboardAction::Redraw,
+        "k cannot move above the first row, yet it brings the held board back"
+    );
+    assert_eq!(screen(&mut pane, 80, 24), top);
+    assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
 }

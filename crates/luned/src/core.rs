@@ -14,6 +14,7 @@ use lune_domain::projects::{
     WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
+use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::github::{GitHubPullPage, Issue, PullRequest};
 use lune_protocol::machine::MachineId;
@@ -211,6 +212,7 @@ pub struct SleepFacts {
     pub agents: Vec<Agent>,
     pub topics: BTreeMap<AgentPid, Said>,
     pub flow_views: BTreeSet<ViewId>,
+    pub orchestrator_views: BTreeSet<ViewId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -337,6 +339,8 @@ pub enum Command {
         answer: oneshot::Sender<Option<(WorktreeId, crate::layouts::Rooted)>>,
     },
     Forwards(ForwardsSnapshot),
+    OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
+    OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -892,6 +896,7 @@ struct Known {
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
+    orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
 }
 
 impl Known {
@@ -951,6 +956,7 @@ impl Known {
             forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
+            orchestrators: BTreeMap::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1251,6 +1257,16 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::WatchedReviews(now) => {
                 known.watched_reviews = now;
                 known.update_watched_reviews();
+            }
+            Command::OrchestratorFacts(answer) => {
+                let _ = answer.send(known.orchestrator_facts());
+            }
+            Command::OrchestratorStatuses(now) if now == known.orchestrators => {
+                known.retry_flows_if_owed();
+            }
+            Command::OrchestratorStatuses(now) => {
+                known.orchestrators = now;
+                known.update_projects();
             }
             Command::WorktreeForPull {
                 pr,
@@ -1721,11 +1737,73 @@ impl Known {
             .filter_map(|summary| summary.active_view.and_then(ViewId::of))
             .collect();
         assert!(flow_views.len() <= self.flows.len());
+        let orchestrator_views: BTreeSet<ViewId> = self
+            .projects
+            .iter()
+            .flat_map(Projects::orchestrators)
+            .filter(|(_, _, terminal, _)| {
+                self.orchestrators
+                    .get(&terminal.id().view())
+                    .is_none_or(|status| status.pacing)
+            })
+            .map(|(_, _, terminal, _)| terminal.id().view())
+            .collect();
         SleepFacts {
             agents,
             topics,
             flow_views,
+            orchestrator_views,
         }
+    }
+
+    fn orchestrator_facts(&self) -> crate::orchestrators::OrchestratorFacts {
+        let Ok(projects) = self.projects.as_ref() else {
+            return crate::orchestrators::OrchestratorFacts {
+                kept: false,
+                views: Vec::new(),
+            };
+        };
+        let agents = self.agents();
+        let mut views = Vec::new();
+        for (project, worktree_id, terminal, role) in projects.orchestrators() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(
+                    Shown::Listed {
+                        key,
+                        program: Program::Running { .. },
+                        ..
+                    }
+                    | Shown::Unlisted(key),
+                )) => Some(*key),
+                _ => None,
+            };
+            let agent = key.and_then(|key| {
+                let api_key = api::TerminalKey::from(key);
+                agents
+                    .iter()
+                    .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+            });
+            let status = agent.map(AgentStatus::of_api);
+            let api_status = agent.and_then(|agent| match agent.status {
+                Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
+                _ => None,
+            });
+            let harness = agent.and_then(|agent| Harness::said(agent.harness).ok());
+            views.push(crate::orchestrators::OrchestratorFact {
+                project_id: project.id(),
+                project_name: project.name().as_str().to_owned(),
+                project_dir: project.dir().clone(),
+                worktree_id,
+                view_id,
+                role,
+                key,
+                harness,
+                status,
+                api_status,
+            });
+        }
+        crate::orchestrators::OrchestratorFacts { kept: true, views }
     }
 
     fn claude_telemetry_for(
@@ -2172,6 +2250,19 @@ impl Known {
                 false,
             ),
         };
+        let role = terminal.role();
+        let orchestrator = role.map(|_| {
+            let status = self.orchestrators.get(&id).copied().unwrap_or(
+                crate::orchestrators::pacer::PublicStatus {
+                    pacing: true,
+                    last_pass: None,
+                },
+            );
+            api::OrchestratorStatus {
+                pacing: status.pacing,
+                last_pass: status.last_pass.map(prost_types::Timestamp::from),
+            }
+        });
         let built = api::Terminal {
             id: id.get(),
             found: Some(told),
@@ -2182,6 +2273,8 @@ impl Known {
             held,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
+            role: role.map(|role| role.to_api().into()),
+            orchestrator,
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
         assert_eq!(
