@@ -166,35 +166,111 @@
     </section>
 
     <section class="capabilities-section" id="features" aria-labelledby="features-heading">
-      <h2 id="features-heading" class="sr-only">Features</h2>
-      <div class="capabilities-grid">
-        <article class="capability-card">
-          <h3>Sidebar, luned &amp; lune-mux</h3>
-          <p>
-            A persistent Rust daemon (<code>luned</code>) keeps projects, worktrees, and <code>lune-mux</code> terminals running after you close <code>lune</code>. Each worktree holds shells, agents, and review views across tabs and split panes backed by <code>libghostty-vt</code>.
-          </p>
-        </article>
+      <h2 id="features-heading" class="features-heading">Features</h2>
+      <div class="capability-groups">
+        <div class="capability-group">
+          <h3 class="capability-group-heading">Workspace and Navigation</h3>
+          <div class="capabilities-grid">
+            <article class="capability-card">
+              <h4>Sidebar sections &amp; luned</h4>
+              <p>
+                Tab strip for Work, Flows, Reviews, and Dashboard with waiting counts, backed by persistent <code>luned</code> and <code>lune-mux</code> terminals.
+              </p>
+            </article>
 
-        <article class="capability-card">
-          <h3>Agents (claude, pi, agy, codex)</h3>
-          <p>
-            Run Claude Code, pi, Antigravity, or Codex side by side in git worktrees. <code>luned</code> watches each agent's state for the sidebar, <code>lune start</code> opens an issue worktree, and <code>lune ask</code> runs a task in another agent and returns its answer.
-          </p>
-        </article>
+            <article class="capability-card">
+              <h4>Urgency-ranked Dashboard</h4>
+              <p>
+                Six sections (Needs you, Flows, Agents, Pull requests, Usage, Machines) with quota pace meters and hardware sparklines.
+              </p>
+            </article>
 
-        <article class="capability-card">
-          <h3>Menu bar &amp; system tray (lune tray)</h3>
-          <p>
-            Puts a moon and waiting-agent count in the macOS menu bar or a Linux StatusNotifierItem tray (such as Waybar). Click any worktree or view in the menu to raise its Ghostty window or open a new <code>lune</code> session.
-          </p>
-        </article>
+            <article class="capability-card">
+              <h4>Status bar &amp; AI limits</h4>
+              <p>
+                Active project, branch, PR, and multi-harness AI subscription usage with window reset timers.
+              </p>
+            </article>
+          </div>
+        </div>
 
-        <article class="capability-card">
-          <h3>Remote SSH &amp; iPhone over Tailscale</h3>
-          <p>
-            Watch <code>luned</code> on other machines over SSH alongside local projects in one sidebar. Connect from the iPhone app over Tailscale to watch hosts, view terminals, and check on running agents.
-          </p>
-        </article>
+        <div class="capability-group">
+          <h3 class="capability-group-heading">Agents and Automation</h3>
+          <div class="capabilities-grid">
+            <article class="capability-card">
+              <h4>Agents &amp; Linear / GitHub issues</h4>
+              <p>
+                Run <code>claude</code>, <code>pi</code>, <code>agy</code>, and <code>codex</code> in worktrees via <code>lune start</code> with GitHub or Linear links (<code>ENG-123</code>).
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>Ship flows &amp; queues</h4>
+              <p>
+                Automate implement, review, CI-fix, rebase, and merge stages with <code>[running_flows]</code> concurrency caps and queues.
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>Cross-machine Journal</h4>
+              <p>
+                Query flow, PR, agent, and review events across all watched hosts with <code>lune journal</code>.
+              </p>
+            </article>
+          </div>
+        </div>
+
+        <div class="capability-group">
+          <h3 class="capability-group-heading">Code Review and Diffs</h3>
+          <div class="capabilities-grid">
+            <article class="capability-card">
+              <h4>PR reviews &amp; watched follow-ups</h4>
+              <p>
+                Multi-skill audits in Findings, comment posting (<code>--post</code>), <code>ACK</code>/<code>utACK</code>, and automatic follow-up cycles.
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>Diff view &amp; live diff panel</h4>
+              <p>
+                Split and unified <code>lune-diff</code> views with syntax highlighting, word emphasis, and a live worktree diff panel.
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>Menu bar &amp; system tray</h4>
+              <p>
+                Moon icon and waiting-agent count in the macOS menu bar or Linux tray via <code>lune tray</code>.
+              </p>
+            </article>
+          </div>
+        </div>
+
+        <div class="capability-group">
+          <h3 class="capability-group-heading">Voice and Remote</h3>
+          <div class="capabilities-grid">
+            <article class="capability-card">
+              <h4>Talk &amp; hands-free voice</h4>
+              <p>
+                Persistent Claude Code companion for briefings, commands, spoken answers, and hands-free loops.
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>On-device local voice</h4>
+              <p>
+                Local dictation (<code>Alt r</code>) and read-aloud (<code>Alt u</code>, <code>lune say</code>) using models fetched on demand.
+              </p>
+            </article>
+
+            <article class="capability-card">
+              <h4>SSH port forwarding &amp; iPhone app</h4>
+              <p>
+                Forward remote TCP ports with <code>lune forward</code> and use the Tailscale iPhone app with Inbox, Tree, and Ask tabs.
+              </p>
+            </article>
+          </div>
+        </div>
       </div>
     </section>
   </main>
