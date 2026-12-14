@@ -1751,6 +1751,8 @@ version = "0.3.0"
 dependencies = [
  "alsa",
  "cpal",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
  "ptts",
  "transcribe-cpp",
  "xn",

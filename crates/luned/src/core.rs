@@ -397,6 +397,7 @@ impl Local {
             }),
             forwards,
             watched_reviews: (*self.watched_reviews).clone(),
+            github_budget: Some(crate::github::client().snapshot().to_api()),
         }
     }
 

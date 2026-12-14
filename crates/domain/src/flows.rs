@@ -4980,6 +4980,17 @@ pub struct FlowSummary {
     pub landing: bool,
 }
 
+impl FlowSummary {
+    #[must_use]
+    pub fn waiting_for_github(mut self, detail: &str) -> FlowSummary {
+        let badge = format!("{} waiting for GitHub", self.step);
+        assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        self.badge = badge;
+        self.detail = Some(clamp_reason(detail));
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowContext {
     Ship,
@@ -5582,6 +5593,36 @@ impl FlowRun {
     #[must_use]
     pub fn holds_turn(&self) -> bool {
         self.phase.held_turn().is_some()
+    }
+
+    #[must_use]
+    pub fn watched_pull_page(&self) -> Option<(PullPage, bool)> {
+        if !(self.expects_pr_snapshots() || self.waits_on_github()) {
+            return None;
+        }
+        let page = self
+            .phase
+            .turn_ticket()
+            .map(|ticket| ticket.pr.clone())
+            .or_else(|| self.last_pr_url.clone())?;
+        let active = self.expects_pr_snapshots() && !self.awaits_turn();
+        Some((page, active))
+    }
+
+    #[must_use]
+    pub fn is_settling_pr_wait(&self, now_secs: u64) -> bool {
+        match &self.phase {
+            FlowPhase::Landing(LandState::WaitingPr {
+                pushed_at_secs,
+                unknown_streak,
+                ..
+            }) => {
+                self.last_pr_url.is_none()
+                    || unknown_streak.is_some()
+                    || now_secs.saturating_sub(*pushed_at_secs) < 30
+            }
+            _ => false,
+        }
     }
 
     fn set_waiting_turn(&mut self, next: WaitTurn) {
@@ -8662,6 +8703,42 @@ impl FlowRegistry {
             }
         }
         TurnAccess::Free
+    }
+
+    #[must_use]
+    pub fn awaits_turn_behind_another(&self, worktree: WorktreeId, now_secs: u64) -> bool {
+        let Some(run) = self.flows.get(&worktree) else {
+            return false;
+        };
+        let Some(ticket) = run.phase.in_line_turn() else {
+            return false;
+        };
+        self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Taken
+    }
+
+    #[must_use]
+    pub fn next_in_line_due(&self, now_secs: u64) -> Vec<WorktreeId> {
+        let mut ready = Vec::new();
+        for (&worktree, run) in &self.flows {
+            let Some(ticket) = run.phase.in_line_turn() else {
+                continue;
+            };
+            if self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Free {
+                ready.push(worktree);
+            }
+        }
+        ready
+    }
+
+    #[must_use]
+    pub fn watched_pulls(&self) -> Vec<(PullPage, bool)> {
+        let mut watched = Vec::new();
+        for run in self.flows.values() {
+            if let Some(entry) = run.watched_pull_page() {
+                watched.push(entry);
+            }
+        }
+        watched
     }
 
     fn turn_queue_state(
@@ -15158,6 +15235,69 @@ mod tests {
                 ]
             ),
             "review-fix flow takeover must use Standard access: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn in_line_flows_skip_polling_behind_holder_and_wake_next_on_turn_release() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(FLOWS_MAX, FLOWS_MAX).unwrap());
+        let flow_count = 40_u64;
+        for id in 1..=flow_count {
+            let head_char = char::from(b'a' + (id % 6) as u8);
+            landing_in(&mut registry, id, FlowMode::Unattended, head_char);
+            let mut snapshot = green(head_char, MergeStateStatus::Clean);
+            snapshot.url =
+                PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap();
+            polled(&mut registry, id, snapshot, 1100 + id);
+        }
+
+        assert!(
+            !registry.awaits_turn_behind_another(wt(1), 2000),
+            "holder must not be marked waiting behind another"
+        );
+        for id in 2..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2000),
+                "in-line flow {id} must skip polling while behind holder"
+            );
+        }
+        assert_eq!(registry.next_in_line_due(2000), Vec::new());
+
+        registry.control(wt(1), FlowControl::Abort, 2001).unwrap();
+        assert_eq!(registry.next_in_line_due(2001), vec![wt(2)]);
+        assert!(!registry.awaits_turn_behind_another(wt(2), 2001));
+        for id in 3..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2001),
+                "flow {id} remains behind flow 2"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_github_summary_preserves_running_status_and_step() {
+        let mut registry = FlowRegistry::default();
+        let spec = FlowSpec::default_spec();
+        registry
+            .start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        let base = registry.summary(wt(1)).unwrap();
+        let waiting = base.waiting_for_github("waiting for GitHub (retry in 45s)");
+        assert_eq!(
+            waiting.badge,
+            format!("{} waiting for GitHub", waiting.step)
+        );
+        assert_eq!(waiting.status, FlowStatus::Running);
+        assert_eq!(
+            waiting.detail.as_deref(),
+            Some("waiting for GitHub (retry in 45s)")
         );
     }
 }

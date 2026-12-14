@@ -33,10 +33,9 @@ use super::review_store;
 use crate::checks::{self, Failing, Log};
 use crate::flows::store;
 use crate::git::{self, Common, ShortBranch};
-use crate::github::{self, PullLookup, Pulled};
+use crate::github::{self, GitHubError, PullLookup, Pulled, RateLimitHit, Resource};
 use crate::links;
 use crate::log;
-use crate::program;
 use crate::rebases::{self, Came};
 
 const MERGE_LIMIT: Duration = Duration::from_mins(2);
@@ -255,42 +254,66 @@ pub fn check_stage_post_conditions(
     dir: &Dir,
     require_open_pr: bool,
 ) -> Result<(), StageGateFailure> {
-    let clean = git::is_clean(dir).map_err(StageGateFailure::Failed)?;
-    if !clean {
-        return Err(StageGateFailure::DirtyTree);
+    match check_stage_post_conditions_checked(dir, require_open_pr) {
+        Ok(result) => result,
+        Err(hit) => Err(StageGateFailure::Failed(hit.to_string())),
     }
-    if git::rebase_in_progress(dir).map_err(StageGateFailure::Failed)? {
-        return Err(StageGateFailure::Failed(
-            "rebase state (.git/rebase-merge or rebase-apply) still remains".to_owned(),
-        ));
+}
+
+pub fn check_stage_post_conditions_checked(
+    dir: &Dir,
+    require_open_pr: bool,
+) -> Result<Result<(), StageGateFailure>, RateLimitHit> {
+    let clean = match git::is_clean(dir) {
+        Ok(clean) => clean,
+        Err(why) => return Ok(Err(StageGateFailure::Failed(why))),
+    };
+    if !clean {
+        return Ok(Err(StageGateFailure::DirtyTree));
+    }
+    match git::rebase_in_progress(dir) {
+        Ok(true) => {
+            return Ok(Err(StageGateFailure::Failed(
+                "rebase state (.git/rebase-merge or rebase-apply) still remains".to_owned(),
+            )));
+        }
+        Ok(false) => {}
+        Err(why) => return Ok(Err(StageGateFailure::Failed(why))),
     }
     if require_open_pr {
-        let open = match poll_pr(dir).map_err(StageGateFailure::Failed)? {
+        let polled = match poll_pr_checked(dir, "flows::check_stage_post_conditions", None) {
+            Ok(polled) => polled,
+            Err(GitHubError::RateLimited(hit)) => return Err(hit),
+            Err(GitHubError::Failed(why)) => return Ok(Err(StageGateFailure::Failed(why))),
+        };
+        let open = match polled {
             PrPoll::Found(pr) => matches!(pr.state, PrState::Open | PrState::Draft),
             PrPoll::NoPullRequest | PrPoll::Detached => false,
             PrPoll::Moved => {
-                return Err(StageGateFailure::Failed(format!(
+                return Ok(Err(StageGateFailure::Failed(format!(
                     "{dir} moved branches while checking its pull request"
-                )));
+                ))));
             }
             PrPoll::UnreadableSelector { branch } => {
-                return Err(StageGateFailure::Failed(format!(
+                return Ok(Err(StageGateFailure::Failed(format!(
                     "gh pr view would not read rebasing branch {:?} as a branch",
                     branch.as_str()
-                )));
+                ))));
             }
         };
         if !open {
-            return Err(StageGateFailure::NoOpenPr);
+            return Ok(Err(StageGateFailure::NoOpenPr));
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
     let branch = refuse_default_branch(dir)?;
     if *entry == FlowEntry::PullRequest {
-        let open = match poll_pr(dir)? {
+        let open = match poll_pr_checked(dir, "flows::check_start", None)
+            .map_err(|error| error.to_string())?
+        {
             PrPoll::Found(pr) => matches!(pr.state, PrState::Open | PrState::Draft),
             PrPoll::NoPullRequest | PrPoll::Detached => false,
             PrPoll::Moved => {
@@ -565,8 +588,36 @@ enum GhPrReadQuery<'a> {
 
 fn run_gh_read(dir: &Dir, query: GhPrReadQuery<'_>, limit: Duration) -> Result<String, String> {
     assert!(!limit.is_zero(), "gh read timeout must be positive");
-    let mut gh = Command::new("gh");
     match query {
+        GhPrReadQuery::InlineComments { pr, per_page } => {
+            assert!(per_page > 0 && per_page <= REVIEW_COMMENTS_MAX);
+            let number = pr.number().get();
+            let repo = pr.repository();
+            let endpoint = format!("repos/{repo}/pulls/{number}/comments?per_page={per_page}");
+            let bytes = github::client()
+                .rest_get("github.com", &endpoint, "flows::inline_comments", limit)
+                .map_err(|error| error.to_string())?;
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        GhPrReadQuery::Diff(pr) => {
+            let number = pr.number().get();
+            let repo = pr.repository();
+            let endpoint = format!("repos/{repo}/pulls/{number}");
+            let bytes = github::client()
+                .rest_get_with_accept(
+                    "github.com",
+                    &endpoint,
+                    "application/vnd.github.v3.diff",
+                    "flows::pr_diff",
+                    limit,
+                )
+                .map_err(|error| error.to_string())?;
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        GhPrReadQuery::Head(_) | GhPrReadQuery::Base(_) | GhPrReadQuery::Context(_) => {}
+    }
+    let mut gh = Command::new("gh");
+    let caller = match query {
         GhPrReadQuery::Head(pr) => {
             let number = pr.number().get().to_string();
             let repo = pr.repository().to_string();
@@ -579,11 +630,13 @@ fn run_gh_read(dir: &Dir, query: GhPrReadQuery<'_>, limit: Duration) -> Result<S
                 "--json",
                 "headRefOid,author",
             ]);
+            "flows::review_head"
         }
         GhPrReadQuery::Base(pr) => {
             let number = pr.number().get().to_string();
             let repo = pr.repository().to_string();
             gh.args(["pr", "view", &number, "-R", &repo, "--json", "baseRefName"]);
+            "flows::review_base"
         }
         GhPrReadQuery::Context(pr) => {
             let number = pr.number().get().to_string();
@@ -597,30 +650,14 @@ fn run_gh_read(dir: &Dir, query: GhPrReadQuery<'_>, limit: Duration) -> Result<S
                 "--json",
                 "title,body,baseRefName,headRefOid,closingIssuesReferences,comments,reviews",
             ]);
+            "flows::review_context"
         }
-        GhPrReadQuery::InlineComments { pr, per_page } => {
-            assert!(per_page > 0 && per_page <= REVIEW_COMMENTS_MAX);
-            let number = pr.number().get();
-            let repo = pr.repository();
-            let endpoint = format!("repos/{repo}/pulls/{number}/comments?per_page={per_page}");
-            gh.args(["api", &endpoint]);
-        }
-        GhPrReadQuery::Diff(pr) => {
-            let number = pr.number().get();
-            let repo = pr.repository();
-            let endpoint = format!("repos/{repo}/pulls/{number}");
-            gh.args([
-                "api",
-                "-H",
-                "Accept: application/vnd.github.v3.diff",
-                &endpoint,
-            ]);
-        }
-    }
+        GhPrReadQuery::InlineComments { .. } | GhPrReadQuery::Diff(_) => unreachable!(),
+    };
     git::local(gh.current_dir(dir));
-    let ran =
-        program::run(&mut gh, limit).map_err(|error| format!("gh could not be run: {error}"))?;
-    let stdout = ran.answer().map_err(|why| format!("gh: {why}"))?;
+    let stdout = github::client()
+        .run_gh(Resource::GraphQl, caller, &mut gh, "gh", limit)
+        .map_err(|error| error.to_string())?;
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
@@ -1947,18 +1984,34 @@ pub fn check_fix_checks_post_conditions(
     dir: &Dir,
     previous_head: &GitOid,
 ) -> Result<FixedChecks, FixChecksGateFailure> {
-    let clean = git::is_clean(dir).map_err(FixChecksGateFailure::Failed)?;
+    match check_fix_checks_post_conditions_checked(dir, previous_head) {
+        Ok(result) => result,
+        Err(hit) => Err(FixChecksGateFailure::Failed(hit.to_string())),
+    }
+}
+
+pub fn check_fix_checks_post_conditions_checked(
+    dir: &Dir,
+    previous_head: &GitOid,
+) -> Result<Result<FixedChecks, FixChecksGateFailure>, RateLimitHit> {
+    let clean = match git::is_clean(dir) {
+        Ok(clean) => clean,
+        Err(why) => return Ok(Err(FixChecksGateFailure::Failed(why))),
+    };
     if !clean {
-        return Err(FixChecksGateFailure::DirtyTree);
+        return Ok(Err(FixChecksGateFailure::DirtyTree));
     }
-    let head = git::head_oid(dir).map_err(FixChecksGateFailure::Failed)?;
+    let head = match git::head_oid(dir) {
+        Ok(head) => head,
+        Err(why) => return Ok(Err(FixChecksGateFailure::Failed(why))),
+    };
     if head != *previous_head {
-        return Ok(FixedChecks::Committed { new_head: head });
+        return Ok(Ok(FixedChecks::Committed { new_head: head }));
     }
-    if fixed_on_github(dir, previous_head) {
-        return Ok(FixedChecks::OnGitHub);
+    if fixed_on_github_checked(dir, previous_head)? {
+        return Ok(Ok(FixedChecks::OnGitHub));
     }
-    Err(FixChecksGateFailure::HeadUnchanged)
+    Ok(Err(FixChecksGateFailure::HeadUnchanged))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1995,7 +2048,7 @@ fn fix_seen(pulled: Option<(&State, &GitOid)>, head: &GitOid) -> FixSeen {
     }
 }
 
-fn fixed_on_github(dir: &Dir, head: &GitOid) -> bool {
+fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHit> {
     let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
     let mut asker = github::Asker::default();
     let mut slowest = github::LIMIT;
@@ -2004,12 +2057,12 @@ fn fixed_on_github(dir: &Dir, head: &GitOid) -> bool {
         assert!(failures < FIXED_ON_GITHUB_FAILURES_MAX);
         if look > 0 {
             if Instant::now() + FIXED_ON_GITHUB_PAUSE + slowest > until {
-                return false;
+                return Ok(false);
             }
             thread::sleep(FIXED_ON_GITHUB_PAUSE);
         }
         let looked_at = Instant::now();
-        let seen = match pulled(dir, &mut asker) {
+        let seen = match pulled_checked(dir, &mut asker, "flows::fixed_on_github", None) {
             Ok(PulledBranch::Found(p)) => fix_seen(Some((&p.pull_request.state, &p.head)), head),
             Ok(PulledBranch::NoPullRequest) => fix_seen(None, head),
             Ok(PulledBranch::Detached) => {
@@ -2022,17 +2075,18 @@ fn fixed_on_github(dir: &Dir, head: &GitOid) -> bool {
                 "gh pr view would not read rebasing branch {:?} as a branch",
                 branch.as_str()
             )),
-            Err(why) => FixSeen::Unread(why),
+            Err(GitHubError::RateLimited(hit)) => return Err(hit),
+            Err(GitHubError::Failed(why)) => FixSeen::Unread(why),
         };
         slowest = slowest.max(looked_at.elapsed());
         match seen {
-            FixSeen::Fixed => return true,
+            FixSeen::Fixed => return Ok(true),
             FixSeen::Failing => {}
             FixSeen::Ended(why) => {
                 log::say(&format!(
                     "flows {dir}: no CI fix made on GitHub is awaited any more: {why}"
                 ));
-                return false;
+                return Ok(false);
             }
             FixSeen::Unread(why) => {
                 failures += 1;
@@ -2040,12 +2094,12 @@ fn fixed_on_github(dir: &Dir, head: &GitOid) -> bool {
                     "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
                 ));
                 if failures == FIXED_ON_GITHUB_FAILURES_MAX {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
     }
-    false
+    Ok(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2066,34 +2120,53 @@ enum PulledBranch {
 }
 
 pub fn poll_pr(dir: &Dir) -> Result<PrPoll, String> {
-    Ok(match pulled(dir, &mut github::Asker::default())? {
-        PulledBranch::Found(pulled) => PrPoll::Found(snapshot_of_pulled(*pulled)),
-        PulledBranch::NoPullRequest => PrPoll::NoPullRequest,
-        PulledBranch::Detached => PrPoll::Detached,
-        PulledBranch::Moved => PrPoll::Moved,
-        PulledBranch::UnreadableSelector { branch } => PrPoll::UnreadableSelector { branch },
-    })
+    poll_pr_checked(dir, "flows::poll_pr", None).map_err(|error| error.to_string())
 }
 
-fn pulled(dir: &Dir, asker: &mut github::Asker) -> Result<PulledBranch, String> {
-    let Some(branch) = git::branch_or_rebasing(dir)? else {
+pub fn poll_pr_checked(
+    dir: &Dir,
+    caller: &str,
+    cache_max_age: Option<Duration>,
+) -> Result<PrPoll, GitHubError> {
+    Ok(
+        match pulled_checked(dir, &mut github::Asker::default(), caller, cache_max_age)? {
+            PulledBranch::Found(pulled) => PrPoll::Found(snapshot_of_pulled(*pulled)),
+            PulledBranch::NoPullRequest => PrPoll::NoPullRequest,
+            PulledBranch::Detached => PrPoll::Detached,
+            PulledBranch::Moved => PrPoll::Moved,
+            PulledBranch::UnreadableSelector { branch } => PrPoll::UnreadableSelector { branch },
+        },
+    )
+}
+
+fn pulled_checked(
+    dir: &Dir,
+    asker: &mut github::Asker,
+    caller: &str,
+    cache_max_age: Option<Duration>,
+) -> Result<PulledBranch, GitHubError> {
+    let Some(branch) = git::branch_or_rebasing(dir).map_err(GitHubError::Failed)? else {
         return Ok(PulledBranch::Detached);
     };
     let repository = match git::common(dir) {
         Common::Of(common) => common,
-        Common::NoRepository => return Err(format!("{dir} is in no repository")),
-        Common::Gone => return Err(format!("{dir} is gone")),
-        Common::BareUnread(bare) => return Err(Common::bare_unread(&bare)),
-        Common::Unsaid(why) => return Err(why),
+        Common::NoRepository => {
+            return Err(GitHubError::Failed(format!("{dir} is in no repository")));
+        }
+        Common::Gone => return Err(GitHubError::Failed(format!("{dir} is gone"))),
+        Common::BareUnread(bare) => return Err(GitHubError::Failed(Common::bare_unread(&bare))),
+        Common::Unsaid(why) => return Err(GitHubError::Failed(why)),
     };
-    Ok(match asker.pull_of_worktree(dir, &repository, &branch)? {
-        PullLookup::Found(found) => PulledBranch::Found(found),
-        PullLookup::None => PulledBranch::NoPullRequest,
-        PullLookup::Moved => PulledBranch::Moved,
-        PullLookup::UnreadableSelector => PulledBranch::UnreadableSelector {
-            branch: branch.name().clone(),
+    Ok(
+        match asker.pull_of_worktree_checked(dir, &repository, &branch, caller, cache_max_age)? {
+            PullLookup::Found(found) => PulledBranch::Found(found),
+            PullLookup::None => PulledBranch::NoPullRequest,
+            PullLookup::Moved => PulledBranch::Moved,
+            PullLookup::UnreadableSelector => PulledBranch::UnreadableSelector {
+                branch: branch.name().clone(),
+            },
         },
-    })
+    )
 }
 
 #[must_use]
@@ -2125,12 +2198,19 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
 
 #[must_use]
 pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
-    match rebases::rebase_naming_onto(dir, None) {
+    match run_rebase_checked(dir) {
+        Ok(outcome) => outcome,
+        Err(hit) => RebaseOutcome::Failed(hit.to_string()),
+    }
+}
+
+pub fn run_rebase_checked(dir: &Dir) -> Result<RebaseOutcome, RateLimitHit> {
+    match rebases::rebase_naming_onto_checked(dir, None)? {
         Ok(rebases::RebasedOnto { rebased, onto_ref }) => match &rebased.came {
-            Came::Already => RebaseOutcome::Already,
+            Came::Already => Ok(RebaseOutcome::Already),
             Came::Clean { .. } => match git::head_oid(dir) {
-                Ok(new_head) => RebaseOutcome::Clean { new_head },
-                Err(why) => RebaseOutcome::Failed(why),
+                Ok(new_head) => Ok(RebaseOutcome::Clean { new_head }),
+                Err(why) => Ok(RebaseOutcome::Failed(why)),
             },
             Came::Stopped(stopped) => {
                 let base_prompt =
@@ -2140,22 +2220,37 @@ pub fn run_rebase(dir: &Dir) -> RebaseOutcome {
                      verify, and complete the rebase with `git rebase --continue`. Leave the \
                      working tree clean and do not push."
                 );
-                RebaseOutcome::Stopped {
+                Ok(RebaseOutcome::Stopped {
                     onto: onto_ref,
                     prompt,
-                }
+                })
             }
         },
-        Err(why) => RebaseOutcome::Failed(why.to_string()),
+        Err(why) => Ok(RebaseOutcome::Failed(why.to_string())),
     }
 }
 
 pub fn fetch_checks(page: &PullPage) -> Result<FetchedChecks, String> {
-    let failing = checks::kept_failing(page)?;
-    if failing.failed.is_empty() {
-        return Err("no failing checks were found when fetching logs".to_owned());
+    match fetch_checks_checked(page) {
+        Ok(result) => result,
+        Err(hit) => Err(hit.to_string()),
     }
-    Ok(fetched_checks(&failing, page.url()))
+}
+
+pub fn fetch_checks_checked(
+    page: &PullPage,
+) -> Result<Result<FetchedChecks, String>, RateLimitHit> {
+    let failing = match checks::kept_failing_checked(page) {
+        Ok(failing) => failing,
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Err(GitHubError::Failed(why)) => return Ok(Err(why)),
+    };
+    if failing.failed.is_empty() {
+        return Ok(Err(
+            "no failing checks were found when fetching logs".to_owned()
+        ));
+    }
+    Ok(Ok(fetched_checks(&failing, page.url())))
 }
 
 fn fetched_checks(failing: &Failing, pr_url: &str) -> FetchedChecks {
@@ -2288,6 +2383,18 @@ pub fn merge_pr(
     merge_method: MergeMethod,
     expected_head: &GitOid,
 ) -> MergeOutcome {
+    match merge_pr_checked(dir, page, merge_method, expected_head) {
+        Ok(outcome) => outcome,
+        Err(hit) => MergeOutcome::Failed(hit.to_string()),
+    }
+}
+
+pub fn merge_pr_checked(
+    dir: &Dir,
+    page: &PullPage,
+    merge_method: MergeMethod,
+    expected_head: &GitOid,
+) -> Result<MergeOutcome, RateLimitHit> {
     let mut gh = Command::new("gh");
     let args = [
         "pr",
@@ -2298,19 +2405,26 @@ pub fn merge_pr(
         page.url(),
     ];
     git::local(gh.args(args).current_dir(dir));
-    let ran = match program::run(&mut gh, MERGE_LIMIT) {
-        Ok(ran) => ran,
-        Err(error) => {
-            return MergeOutcome::Failed(format!("gh pr merge could not be run: {error}"));
+    match github::client().run_gh(
+        Resource::GraphQl,
+        "flows::merge_pr",
+        &mut gh,
+        "gh pr merge",
+        MERGE_LIMIT,
+    ) {
+        Ok(_) => {
+            github::client().invalidate_pull(page);
+            if let Some(repo) = github::local_repository(dir) {
+                github::client().invalidate_repo(&repo);
+            }
+            Ok(MergeOutcome::Merged)
         }
-    };
-    match ran.answer() {
-        Ok(_) => MergeOutcome::Merged,
-        Err(why) => {
+        Err(GitHubError::RateLimited(hit)) => Err(hit),
+        Err(GitHubError::Failed(why)) => {
             if is_merge_race(&why) {
-                MergeOutcome::BaseUpdatedRace
+                Ok(MergeOutcome::BaseUpdatedRace)
             } else {
-                MergeOutcome::Failed(format!("gh pr merge: {why}"))
+                Ok(MergeOutcome::Failed(why))
             }
         }
     }
@@ -2337,6 +2451,19 @@ pub fn retried_while_transient<T>(
     attempt()
 }
 
+pub fn retried_while_transient_checked<T>(
+    mut attempt: impl FnMut() -> Result<Result<T, String>, RateLimitHit>,
+    mut wait: impl FnMut(Duration),
+) -> Result<Result<T, String>, RateLimitHit> {
+    for pause in TRANSIENT_WAITS {
+        match attempt()? {
+            Err(why) if is_transient(&why) => wait(pause),
+            done => return Ok(done),
+        }
+    }
+    attempt()
+}
+
 pub fn merged_unless_lasting(
     mut attempt: impl FnMut() -> MergeOutcome,
     mut wait: impl FnMut(Duration),
@@ -2345,6 +2472,19 @@ pub fn merged_unless_lasting(
         match attempt() {
             MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
             outcome => return outcome,
+        }
+    }
+    attempt()
+}
+
+pub fn merged_unless_lasting_checked(
+    mut attempt: impl FnMut() -> Result<MergeOutcome, RateLimitHit>,
+    mut wait: impl FnMut(Duration),
+) -> Result<MergeOutcome, RateLimitHit> {
+    for pause in TRANSIENT_WAITS {
+        match attempt()? {
+            MergeOutcome::Failed(why) if is_transient(&why) => wait(pause),
+            outcome => return Ok(outcome),
         }
     }
     attempt()

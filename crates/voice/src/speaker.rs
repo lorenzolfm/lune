@@ -10,6 +10,8 @@ use cpal::{
     SupportedStreamConfig,
 };
 
+use crate::echo::{CpalGuard, Echo, PlaybackMeter};
+
 const LOOK: Duration = Duration::from_millis(10);
 
 const STALLED: Duration = Duration::from_secs(5);
@@ -21,14 +23,29 @@ pub struct Quiet {
 }
 
 #[derive(Debug, Default)]
-struct Feed {
-    samples: Mutex<VecDeque<f32>>,
-    taken: AtomicU64,
-    failed: Mutex<Option<String>>,
+pub(crate) struct Feed {
+    pub(crate) samples: Mutex<VecDeque<f32>>,
+    pub(crate) taken: AtomicU64,
+    pub(crate) failed: Mutex<Option<String>>,
+}
+
+enum SpeakerStream {
+    Cpal {
+        _stream: Stream,
+        _guard: CpalGuard,
+    },
+    #[cfg(target_os = "macos")]
+    Vpio(
+        #[expect(
+            dead_code,
+            reason = "held to keep the voice processing output lease open"
+        )]
+        crate::echo::OutputLease,
+    ),
 }
 
 pub struct Speaker {
-    _stream: Stream,
+    _stream: SpeakerStream,
     feed: Arc<Feed>,
     quiet: Quiet,
     up: Up,
@@ -40,16 +57,31 @@ pub fn speakers_there() -> Result<(), String> {
 }
 
 impl Speaker {
-    pub fn open(rate: u32, quiet: Quiet) -> Result<Speaker, String> {
+    pub fn open(rate: u32, quiet: Quiet, echo: &Echo) -> Result<Speaker, String> {
+        let feed = Arc::new(Feed::default());
+        #[cfg(target_os = "macos")]
+        if echo.wants_cancel()
+            && let Ok((lease, out_rate)) = echo.attach_vpio_output(Arc::clone(&feed), quiet.clone())
+        {
+            let up = Up::new(rate, out_rate, 1);
+            return Ok(Speaker {
+                _stream: SpeakerStream::Vpio(lease),
+                feed,
+                quiet,
+                up,
+                rate: u64::from(out_rate),
+            });
+        }
+        let guard = echo.cpal_guard();
         let device = default_output()?;
         let config = chosen(&device, rate)?;
-        let feed = Arc::new(Feed::default());
+        let meter = echo.meter();
         let stream = match config.sample_format() {
-            SampleFormat::F32 => stream::<f32>(&device, &config, &feed, &quiet),
-            SampleFormat::I16 => stream::<i16>(&device, &config, &feed, &quiet),
-            SampleFormat::I32 => stream::<i32>(&device, &config, &feed, &quiet),
-            SampleFormat::U16 => stream::<u16>(&device, &config, &feed, &quiet),
-            SampleFormat::U8 => stream::<u8>(&device, &config, &feed, &quiet),
+            SampleFormat::F32 => stream::<f32>(&device, &config, &feed, &quiet, &meter),
+            SampleFormat::I16 => stream::<i16>(&device, &config, &feed, &quiet, &meter),
+            SampleFormat::I32 => stream::<i32>(&device, &config, &feed, &quiet, &meter),
+            SampleFormat::U16 => stream::<u16>(&device, &config, &feed, &quiet, &meter),
+            SampleFormat::U8 => stream::<u8>(&device, &config, &feed, &quiet, &meter),
             other => {
                 return Err(format!(
                     "the speakers take {other} samples, lune makes none"
@@ -63,7 +95,10 @@ impl Speaker {
         let channels = u64::from(config.channels().max(1));
         let rate = u64::from(config.sample_rate()) * channels;
         Ok(Speaker {
-            _stream: stream,
+            _stream: SpeakerStream::Cpal {
+                _stream: stream,
+                _guard: guard,
+            },
             feed,
             quiet,
             up,
@@ -149,11 +184,17 @@ fn stream<T>(
     config: &SupportedStreamConfig,
     feed: &Arc<Feed>,
     quiet: &Quiet,
+    meter: &Arc<PlaybackMeter>,
 ) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let (playing, failing, quiet) = (Arc::clone(feed), Arc::clone(feed), quiet.clone());
+    let (playing, failing, quiet, meter) = (
+        Arc::clone(feed),
+        Arc::clone(feed),
+        quiet.clone(),
+        Arc::clone(meter),
+    );
     let stream = device.build_output_stream(
         config.config(),
         move |samples: &mut [T], _: &_| {
@@ -163,12 +204,21 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut taken = 0;
-            for sample in samples {
+            let mut sum_sq = 0.0f32;
+            for sample in samples.iter_mut() {
                 let next = if silent { None } else { waiting.pop_front() };
                 taken += u64::from(next.is_some());
-                *sample = next.unwrap_or(0.0).to_sample::<T>();
+                let value = next.unwrap_or(0.0);
+                sum_sq += value * value;
+                *sample = value.to_sample::<T>();
             }
             playing.taken.fetch_add(taken, Ordering::Relaxed);
+            let rms = if samples.is_empty() {
+                0.0
+            } else {
+                (sum_sq / samples.len() as f32).sqrt()
+            };
+            meter.record_rms(rms);
         },
         move |error| {
             if matches!(error.kind(), ErrorKind::Xrun | ErrorKind::DeviceChanged) {

@@ -469,6 +469,7 @@ fn mock_fixture() -> Board {
                 },
             ),
         ],
+        github_budget: None,
         wall: now,
     }
 }
@@ -484,6 +485,7 @@ fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLin
             pulls,
             reviews: Vec::new(),
         }],
+        github_budget: None,
     };
     Board::new(work, &hardware::Poll::default(), wall())
 }
@@ -1358,4 +1360,31 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
     assert!(text.contains("mem 61%"), "{text}");
     assert!(text.contains("disk 30%"), "{text}");
     assert!(!text.contains('…'), "{text}");
+}
+
+#[test]
+fn dashboard_renders_github_budget_in_usage_section() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let now = wall();
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: Some(now + Duration::from_secs(45)),
+        rate_limit_hits: 3,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(board);
+    let text = screen(&mut pane, 120, 40).join("\n");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub"), "{text}");
+    assert!(text.contains("4250/5000"), "{text}");
+    assert!(text.contains("4960/5000"), "{text}");
 }

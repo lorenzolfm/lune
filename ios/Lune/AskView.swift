@@ -110,11 +110,14 @@ struct AskView: View {
     private var box: some View {
         HStack(alignment: .bottom) {
             if typing {
-                Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
+                Button {
                     typing = false
+                } label: {
+                    Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                        .touchTarget()
                 }
-                .labelStyle(.iconOnly)
-                .font(.title3)
             }
             TextField(
                 conversation?.resumes() == true ? "Answer" : "Ask", text: $outbox.typed,
@@ -126,7 +129,7 @@ struct AskView: View {
             .typed(into: outbox)
             SendButton(
                 title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                enabled: asking == nil, action: send
+                enabled: asking == nil, touchTarget: true, action: send
             )
             .labelStyle(.iconOnly)
             .font(.title2)
