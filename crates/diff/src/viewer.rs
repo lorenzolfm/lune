@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::{Range, RangeInclusive};
@@ -21,6 +21,8 @@ pub const SEARCH_QUERY_BYTES_MAX: usize = 256;
 
 const SEARCH_MATCHES_MAX: usize = 4096;
 
+const SEARCH_HISTORY_MATCHES_MAX: usize = SEARCH_MATCHES_MAX * 4;
+
 pub const EXCERPT_LINES_MAX: usize = 200;
 
 pub const EXCERPT_BYTES_MAX: usize = 16 * 1024;
@@ -35,6 +37,7 @@ const EXCERPT_CONTENT_BYTES_MAX: usize =
 const _: () = assert!(SPLIT_HARD_MIN_WIDTH <= SPLIT_MIN_WIDTH);
 const _: () = assert!(SEARCH_QUERY_BYTES_MAX > 0);
 const _: () = assert!(SEARCH_MATCHES_MAX > 0);
+const _: () = assert!(SEARCH_HISTORY_MATCHES_MAX >= SEARCH_MATCHES_MAX);
 const _: () = assert!(EXCERPT_LINES_MAX > 0);
 const _: () = assert!(EXCERPT_BYTES_MAX >= EXCERPT_TRUNCATED_MARKER.len() + 64);
 const _: () = assert!(
@@ -378,6 +381,59 @@ impl SelectionExcerpt {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SearchScanMeta {
+    scanned_rows: usize,
+    was_ascii: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SearchSnapshot {
+    matches: Vec<SearchMatch>,
+    meta: SearchScanMeta,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SearchEditState {
+    meta: Option<SearchScanMeta>,
+    history: VecDeque<SearchSnapshot>,
+    history_entries: usize,
+}
+
+impl SearchEditState {
+    fn clear(&mut self) {
+        self.meta = None;
+        self.history.clear();
+        self.history_entries = 0;
+    }
+
+    fn push_history(&mut self, snapshot: SearchSnapshot) {
+        let incoming = snapshot.matches.len();
+        assert!(
+            incoming <= SEARCH_MATCHES_MAX,
+            "search history snapshot stays within SEARCH_MATCHES_MAX"
+        );
+        while self.history_entries.saturating_add(incoming) > SEARCH_HISTORY_MATCHES_MAX {
+            let Some(oldest) = self.history.pop_front() else {
+                break;
+            };
+            self.history_entries = self.history_entries.saturating_sub(oldest.matches.len());
+        }
+        self.history_entries = self.history_entries.saturating_add(incoming);
+        self.history.push_back(snapshot);
+        assert!(
+            self.history_entries <= SEARCH_HISTORY_MATCHES_MAX,
+            "search history stays within SEARCH_HISTORY_MATCHES_MAX"
+        );
+    }
+
+    fn pop_history(&mut self) -> Option<SearchSnapshot> {
+        let snapshot = self.history.pop_back()?;
+        self.history_entries = self.history_entries.saturating_sub(snapshot.matches.len());
+        Some(snapshot)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Viewer {
     patch: Arc<Patch>,
@@ -394,6 +450,7 @@ pub struct Viewer {
     cursor: usize,
     tree_cursor: usize,
     committed_search: Option<CommittedSearch>,
+    search_edit: SearchEditState,
     viewed: BTreeSet<String>,
     folded: BTreeSet<String>,
 }
@@ -451,6 +508,7 @@ impl Viewer {
             cursor: 0,
             tree_cursor: 0,
             committed_search: None,
+            search_edit: SearchEditState::default(),
             viewed: BTreeSet::new(),
             folded,
         }
@@ -603,6 +661,7 @@ impl Viewer {
         } else {
             self.clamp_cursor();
         }
+        self.search_edit.clear();
         self.recompute_search();
         if self.tree_cursor >= self.tree.entries.len() {
             self.tree_cursor = self.tree.entries.len().saturating_sub(1);
@@ -631,6 +690,7 @@ impl Viewer {
         } else {
             self.clamp_cursor();
         }
+        self.search_edit.clear();
         self.recompute_search();
     }
 
@@ -673,6 +733,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         } else {
+            self.search_edit.clear();
             self.sidebar_open = true;
             self.focus = ViewerFocus::Tree;
         }
@@ -1188,6 +1249,7 @@ impl Viewer {
 
     pub fn start_search(&mut self) {
         self.committed_search = None;
+        self.search_edit.clear();
         self.focus = ViewerFocus::SearchEditing {
             query: String::new(),
             found: None,
@@ -1195,29 +1257,77 @@ impl Viewer {
     }
 
     pub fn search_push(&mut self, ch: char, viewport: usize) {
-        let ViewerFocus::SearchEditing { query, .. } = &mut self.focus else {
-            return;
+        let (prev_empty, prev_matches, needle) = {
+            let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
+                return;
+            };
+            if query.len().saturating_add(ch.len_utf8()) > SEARCH_QUERY_BYTES_MAX {
+                return;
+            }
+            let prev_empty = query.is_empty();
+            let prev_matches = found.take().map_or_else(Vec::new, |m| m.matches);
+            query.push(ch);
+            assert!(
+                query.len() <= SEARCH_QUERY_BYTES_MAX,
+                "search query stays within SEARCH_QUERY_BYTES_MAX"
+            );
+            (prev_empty, prev_matches, query.clone())
         };
-        if query.len().saturating_add(ch.len_utf8()) > SEARCH_QUERY_BYTES_MAX {
-            return;
+
+        let (built, next_meta) = if !prev_empty && let Some(prev_meta) = self.search_edit.meta {
+            let can_narrow = (ch.is_ascii() || !prev_meta.was_ascii) && ch != '\u{0307}';
+            let result = if can_narrow {
+                self.narrow_matches(&needle, &prev_matches, prev_meta)
+            } else {
+                self.compute_matches_with_meta(&needle)
+            };
+            self.search_edit.push_history(SearchSnapshot {
+                matches: prev_matches,
+                meta: prev_meta,
+            });
+            result
+        } else {
+            self.compute_matches_with_meta(&needle)
+        };
+
+        self.search_edit.meta = next_meta;
+        if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
+            *found = built;
         }
-        query.push(ch);
-        assert!(
-            query.len() <= SEARCH_QUERY_BYTES_MAX,
-            "search query stays within SEARCH_QUERY_BYTES_MAX"
-        );
-        self.recompute_search();
         if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
             self.jump_to_match(target, viewport);
         }
     }
 
     pub fn search_pop(&mut self, viewport: usize) {
-        let ViewerFocus::SearchEditing { query, .. } = &mut self.focus else {
-            return;
+        let needle = {
+            let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
+                return;
+            };
+            if query.pop().is_none() {
+                return;
+            }
+            if query.is_empty() {
+                *found = None;
+                self.search_edit.clear();
+                return;
+            }
+            query.clone()
         };
-        query.pop();
-        self.recompute_search();
+
+        let (built, next_meta) = if let Some(snapshot) = self.search_edit.pop_history() {
+            (
+                SearchMatches::new(snapshot.matches, self.cursor),
+                Some(snapshot.meta),
+            )
+        } else {
+            self.compute_matches_with_meta(&needle)
+        };
+
+        self.search_edit.meta = next_meta;
+        if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
+            *found = built;
+        }
         if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
             self.jump_to_match(target, viewport);
         }
@@ -1232,6 +1342,7 @@ impl Viewer {
         );
         match previous {
             ViewerFocus::SearchEditing { query, found } => {
+                self.search_edit.clear();
                 self.committed_search =
                     SearchQuery::new(query).map(|query| CommittedSearch { query, found });
             }
@@ -1247,6 +1358,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         }
+        self.search_edit.clear();
         self.committed_search = None;
     }
 
@@ -1292,43 +1404,42 @@ impl Viewer {
         }
     }
 
-    fn compute_matches(&self, needle: &str) -> Option<SearchMatches> {
-        if needle.is_empty() {
-            return None;
+    fn match_row(&self, row_index: usize, needle: &PreparedNeedle) -> Option<usize> {
+        match self.active_layout {
+            ActiveLayout::Split => match &self.split.rows[row_index] {
+                SplitLine::FileHeader { file } => {
+                    needle.find_in(self.patch.files[*file].path().as_str())
+                }
+                SplitLine::BinaryNotice { .. } => needle.find_in("Binary file changed"),
+                SplitLine::Pair(pair) => pair
+                    .right()
+                    .and_then(|right| needle.find_in(right.text(&self.patch)))
+                    .or_else(|| {
+                        pair.left()
+                            .and_then(|left| needle.find_in(left.text(&self.patch)))
+                    }),
+            },
+            ActiveLayout::Unified => needle.find_in(self.unified.rows[row_index].text(&self.patch)),
         }
+        .map(|range| range.start)
+    }
+
+    fn compute_matches_with_meta(
+        &self,
+        needle: &str,
+    ) -> (Option<SearchMatches>, Option<SearchScanMeta>) {
+        let Some(prepared) = PreparedNeedle::new(needle) else {
+            return (None, None);
+        };
         let mut found_matches = Vec::new();
         let count = self.row_count();
+        let mut scanned_rows = count;
         for row_index in 0..count {
             if found_matches.len() >= SEARCH_MATCHES_MAX {
+                scanned_rows = row_index;
                 break;
             }
-            let column = match self.active_layout {
-                ActiveLayout::Split => match &self.split.rows[row_index] {
-                    SplitLine::FileHeader { file } => {
-                        find_case_insensitive_range(self.patch.files[*file].path().as_str(), needle)
-                    }
-                    SplitLine::BinaryNotice { .. } => {
-                        find_case_insensitive_range("Binary file changed", needle)
-                    }
-                    SplitLine::Pair(pair) => pair
-                        .right()
-                        .and_then(|right| {
-                            find_case_insensitive_range(right.text(&self.patch), needle)
-                        })
-                        .or_else(|| {
-                            pair.left().and_then(|left| {
-                                find_case_insensitive_range(left.text(&self.patch), needle)
-                            })
-                        }),
-                }
-                .map(|range| range.start),
-                ActiveLayout::Unified => find_case_insensitive_range(
-                    self.unified.rows[row_index].text(&self.patch),
-                    needle,
-                )
-                .map(|range| range.start),
-            };
-            if let Some(column) = column {
+            if let Some(column) = self.match_row(row_index, &prepared) {
                 found_matches.push(SearchMatch {
                     row: row_index,
                     column,
@@ -1339,13 +1450,75 @@ impl Viewer {
             found_matches.len() <= SEARCH_MATCHES_MAX,
             "search matches stay within SEARCH_MATCHES_MAX"
         );
-        SearchMatches::new(found_matches, self.cursor)
+        let meta = SearchScanMeta {
+            scanned_rows,
+            was_ascii: needle.is_ascii(),
+        };
+        (SearchMatches::new(found_matches, self.cursor), Some(meta))
+    }
+
+    fn narrow_matches(
+        &self,
+        needle: &str,
+        prev_matches: &[SearchMatch],
+        prev_meta: SearchScanMeta,
+    ) -> (Option<SearchMatches>, Option<SearchScanMeta>) {
+        let count = self.row_count();
+        let was_ascii = needle.is_ascii();
+        if prev_matches.is_empty() && prev_meta.scanned_rows >= count {
+            return (
+                None,
+                Some(SearchScanMeta {
+                    scanned_rows: count,
+                    was_ascii,
+                }),
+            );
+        }
+        let Some(prepared) = PreparedNeedle::new(needle) else {
+            return (None, None);
+        };
+        let mut found_matches = Vec::new();
+        for entry in prev_matches {
+            if let Some(column) = self.match_row(entry.row, &prepared) {
+                found_matches.push(SearchMatch {
+                    row: entry.row,
+                    column,
+                });
+            }
+        }
+        let mut scanned_rows = count;
+        for row_index in prev_meta.scanned_rows..count {
+            if found_matches.len() >= SEARCH_MATCHES_MAX {
+                scanned_rows = row_index;
+                break;
+            }
+            if let Some(column) = self.match_row(row_index, &prepared) {
+                found_matches.push(SearchMatch {
+                    row: row_index,
+                    column,
+                });
+            }
+        }
+        assert!(
+            found_matches.len() <= SEARCH_MATCHES_MAX,
+            "search matches stay within SEARCH_MATCHES_MAX"
+        );
+        let meta = SearchScanMeta {
+            scanned_rows,
+            was_ascii,
+        };
+        (SearchMatches::new(found_matches, self.cursor), Some(meta))
+    }
+
+    fn compute_matches(&self, needle: &str) -> Option<SearchMatches> {
+        self.compute_matches_with_meta(needle).0
     }
 
     fn recompute_search(&mut self) {
         if let ViewerFocus::SearchEditing { query, .. } = &self.focus {
             let needle = query.clone();
-            let built = self.compute_matches(&needle);
+            let (built, meta) = self.compute_matches_with_meta(&needle);
+            self.search_edit.meta = meta;
             if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
                 *found = built;
             }
@@ -1616,71 +1789,203 @@ fn push_excerpt_line(
     true
 }
 
-#[must_use]
-pub fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
-    if needle.is_empty() || haystack.is_empty() {
-        return None;
-    }
-    if needle.is_ascii() {
-        let needle_bytes = needle.as_bytes();
-        let hay_bytes = haystack.as_bytes();
-        if needle_bytes.len() > hay_bytes.len() {
+enum PreparedNeedle {
+    AsciiSingle {
+        lower: u8,
+        upper: u8,
+    },
+    AsciiMulti {
+        lower: Vec<u8>,
+        skip: Box<[u8; 256]>,
+    },
+    Unicode {
+        folded: Vec<char>,
+        has_non_ascii: bool,
+    },
+}
+
+impl PreparedNeedle {
+    fn new(needle: &str) -> Option<PreparedNeedle> {
+        if needle.is_empty() {
             return None;
         }
-        for start in 0..=hay_bytes.len() - needle_bytes.len() {
-            if hay_bytes[start..start + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
-                && haystack.is_char_boundary(start)
-                && haystack.is_char_boundary(start + needle_bytes.len())
-            {
-                let end = start + needle_bytes.len();
+        if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            if bytes.len() == 1 {
+                let lower = bytes[0].to_ascii_lowercase();
+                return Some(PreparedNeedle::AsciiSingle {
+                    lower,
+                    upper: lower.to_ascii_uppercase(),
+                });
+            }
+            let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let len = lower.len();
+            let default_shift = len.min(usize::from(u8::MAX)) as u8;
+            let mut skip = Box::new([default_shift; 256]);
+            for (index, &byte) in lower[..len - 1].iter().enumerate() {
+                let shift = (len - 1 - index).min(usize::from(u8::MAX)) as u8;
+                skip[usize::from(byte)] = shift;
+                skip[usize::from(byte.to_ascii_uppercase())] = shift;
+            }
+            return Some(PreparedNeedle::AsciiMulti { lower, skip });
+        }
+        let folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        if folded.is_empty() {
+            return None;
+        }
+        let has_non_ascii = folded.iter().any(|ch| !ch.is_ascii());
+        Some(PreparedNeedle::Unicode {
+            folded,
+            has_non_ascii,
+        })
+    }
+
+    fn find_in(&self, haystack: &str) -> Option<Range<usize>> {
+        if haystack.is_empty() {
+            return None;
+        }
+        match self {
+            PreparedNeedle::AsciiSingle { lower, upper } => {
+                let hay_bytes = haystack.as_bytes();
+                let start = hay_bytes.iter().position(|&b| b == *lower || b == *upper)?;
+                let end = start + 1;
                 assert!(end <= haystack.len(), "ASCII match stays in haystack");
-                return Some(start..end);
+                assert!(
+                    haystack.is_char_boundary(start),
+                    "ASCII match start aligned"
+                );
+                assert!(haystack.is_char_boundary(end), "ASCII match end aligned");
+                Some(start..end)
             }
-        }
-        return None;
-    }
-    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_lower.is_empty() {
-        return None;
-    }
-    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    for start_idx in 0..hay_chars.len() {
-        let mut matched = 0usize;
-        let mut cursor = start_idx;
-        let mut ok = true;
-        while matched < needle_lower.len() && cursor < hay_chars.len() {
-            let mut folded = hay_chars[cursor].1.to_lowercase();
-            let mut step_matched = true;
-            for ch in folded.by_ref() {
-                if matched < needle_lower.len() && ch == needle_lower[matched] {
-                    matched += 1;
-                } else {
-                    step_matched = false;
-                    break;
+            PreparedNeedle::AsciiMulti { lower, skip } => {
+                let hay_bytes = haystack.as_bytes();
+                let len = lower.len();
+                if len > hay_bytes.len() {
+                    return None;
                 }
+                let last = len - 1;
+                let last_lower = lower[last];
+                let last_upper = last_lower.to_ascii_uppercase();
+                let prefix = &lower[..last];
+                let max_start = hay_bytes.len() - len;
+                let mut start = 0;
+                while start <= max_start {
+                    let tail = hay_bytes[start + last];
+                    if (tail == last_lower || tail == last_upper)
+                        && hay_bytes[start..start + last].eq_ignore_ascii_case(prefix)
+                    {
+                        let end = start + len;
+                        assert!(end <= haystack.len(), "ASCII match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "ASCII match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "ASCII match end aligned");
+                        return Some(start..end);
+                    }
+                    start += usize::from(skip[usize::from(tail)]);
+                }
+                None
             }
-            if !step_matched {
-                ok = false;
-                break;
+            PreparedNeedle::Unicode {
+                folded,
+                has_non_ascii,
+            } => {
+                if *has_non_ascii && haystack.is_ascii() {
+                    return None;
+                }
+                let first_folded = folded[0];
+                let mut starts = haystack.char_indices();
+                while let Some((start, first_ch)) = starts.next() {
+                    let mut matched = 0;
+                    let mut ok = true;
+                    let mut end = start + first_ch.len_utf8();
+
+                    if first_ch.is_ascii() {
+                        if first_ch.to_ascii_lowercase() != first_folded {
+                            continue;
+                        }
+                        matched = 1;
+                    } else {
+                        for ch in first_ch.to_lowercase() {
+                            if matched < folded.len() && ch == folded[matched] {
+                                matched += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                    }
+
+                    if matched == folded.len() {
+                        assert!(start < end, "Unicode match is non-empty");
+                        assert!(end <= haystack.len(), "Unicode match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "Unicode match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
+                        return Some(start..end);
+                    }
+
+                    let mut rest = starts.clone();
+                    for (pos, next_ch) in rest.by_ref() {
+                        if next_ch.is_ascii() {
+                            if next_ch.to_ascii_lowercase() == folded[matched] {
+                                matched += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            let mut step_matched = true;
+                            for ch in next_ch.to_lowercase() {
+                                if matched < folded.len() && ch == folded[matched] {
+                                    matched += 1;
+                                } else {
+                                    step_matched = false;
+                                    break;
+                                }
+                            }
+                            if !step_matched {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        end = pos + next_ch.len_utf8();
+                        if matched == folded.len() {
+                            break;
+                        }
+                    }
+                    if ok && matched == folded.len() {
+                        assert!(start < end, "Unicode match is non-empty");
+                        assert!(end <= haystack.len(), "Unicode match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "Unicode match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
+                        return Some(start..end);
+                    }
+                }
+                None
             }
-            cursor += 1;
-        }
-        if ok && matched == needle_lower.len() {
-            let start = hay_chars[start_idx].0;
-            let end = hay_chars
-                .get(cursor)
-                .map_or(haystack.len(), |(pos, _)| *pos);
-            assert!(start < end, "Unicode match is non-empty");
-            assert!(end <= haystack.len(), "Unicode match stays in haystack");
-            assert!(
-                haystack.is_char_boundary(start),
-                "Unicode match start aligned"
-            );
-            assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
-            return Some(start..end);
         }
     }
-    None
+}
+
+#[must_use]
+pub fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
+    if needle.is_empty()
+        || haystack.is_empty()
+        || (needle.is_ascii() && needle.len() > haystack.len())
+    {
+        return None;
+    }
+    PreparedNeedle::new(needle)?.find_in(haystack)
 }
 
 #[cfg(test)]
@@ -2197,5 +2502,223 @@ diff --git a/src/shifted.rs b/src/shifted.rs
             None,
             "starting a new search clears stale committed search"
         );
+    }
+
+    #[test]
+    fn prepared_needle_matches_ascii_bmh_and_unicode_folding_edges() {
+        assert_eq!(find_case_insensitive_range("", "a"), None);
+        assert_eq!(find_case_insensitive_range("abc", ""), None);
+        assert_eq!(find_case_insensitive_range("ab", "abc"), None);
+
+        // Single-byte and multi-byte ASCII BMH cases
+        assert_eq!(find_case_insensitive_range("xyzA123", "a"), Some(3..4));
+        assert_eq!(find_case_insensitive_range("aaa", "AA"), Some(0..2));
+        assert_eq!(find_case_insensitive_range("aaba", "ABA"), Some(1..4));
+        assert_eq!(find_case_insensitive_range("cbab", "AB"), Some(2..4));
+        assert_eq!(find_case_insensitive_range("İfoo Bar", "BAR"), Some(6..9));
+
+        // Needle longer than u8::MAX to exercise clamped BMH shifts
+        let long_needle = format!("{}Z", "a".repeat(260));
+        let long_haystack = format!("prefix {}z suffix", "A".repeat(260));
+        let range = find_case_insensitive_range(&long_haystack, &long_needle).unwrap();
+        assert_eq!(range.len(), long_needle.len());
+        assert!(long_haystack[range].eq_ignore_ascii_case(&long_needle));
+
+        // Unicode folding: Kelvin sign (U+212A -> k) must match ASCII haystacks too
+        assert_eq!(
+            find_case_insensitive_range("foo K bar", "\u{212a}"),
+            Some(4..5)
+        );
+        assert_eq!(
+            find_case_insensitive_range("foo k bar", "\u{212a}"),
+            Some(4..5)
+        );
+        let kelvin_haystack = "foo \u{212a}é bar";
+        assert_eq!(
+            find_case_insensitive_range(kelvin_haystack, "ké").map(|r| &kelvin_haystack[r]),
+            Some("\u{212a}é")
+        );
+
+        // Turkish dotted I (İ -> i + U+0307)
+        assert_eq!(find_case_insensitive_range("üİ", "üi"), None);
+        assert_eq!(
+            find_case_insensitive_range("üİ", "üi\u{0307}").map(|r| &"üİ"[r]),
+            Some("üİ")
+        );
+        assert_eq!(
+            find_case_insensitive_range("i\u{307}foo", "İ").map(|r| &"i\u{307}foo"[r]),
+            Some("i\u{307}")
+        );
+    }
+
+    fn assert_matches_equal_full_scan(viewer: &Viewer, context: &str) {
+        let query = viewer.active_search_query().unwrap_or("");
+        let expected = viewer.compute_matches(query);
+        let actual = viewer.active_search_matches().cloned();
+        assert_eq!(actual, expected, "{context} (query={query:?})");
+    }
+
+    #[test]
+    fn incremental_search_push_and_pop_match_full_scan_for_ascii_unicode_and_kelvin() {
+        let diff = "\
+diff --git a/src/search.rs b/src/search.rs
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -1,8 +1,8 @@
+ fn alpha_one() {
+-    left_only_alpha();
++    right_alpha_beta();
+ }
+ fn unicode_cases() {
+-    let kelvin = \"\u{212a}é_old\";
++    let kelvin = \"\u{212a}é_new\";
+     let dotted = \"üİ_value\";
+     let plain = \"café_latte\";
+ }
+";
+        let patch = Arc::new(Patch::parse(diff.as_bytes()));
+        for width in [120, 60] {
+            let mut viewer = Viewer::new(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+            viewer.sync_layout(width);
+
+            // ASCII narrowing across column shifts, pane switches (right -> left), zero-match, and pops
+            viewer.start_search();
+            for ch in "alpha_beta_missing".chars() {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "ascii push");
+            }
+            assert!(viewer.active_search_matches().is_none());
+            for _ in 0.."_missing".len() {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "ascii pop from zero-match");
+            }
+            assert!(viewer.active_search_matches().is_some());
+
+            // Pop all the way to empty and verify clean reset
+            while viewer.active_search_query().is_some() {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "ascii pop to empty");
+            }
+            assert!(viewer.active_search_matches().is_none());
+            // Extra pop on empty query is a no-op
+            viewer.search_pop(20);
+            assert_eq!(viewer.active_search_query(), None);
+
+            // Split left-pane fallback when right side no longer matches
+            viewer.start_search();
+            for ch in "left_only_alpha".chars() {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "left pane fallback push");
+            }
+            for _ in 0..5 {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "left pane fallback pop");
+            }
+
+            // ASCII prefix -> non-ASCII char triggers Kelvin folding (U+212A -> k)
+            viewer.start_search();
+            viewer.search_push('k', 20);
+            assert_matches_equal_full_scan(&viewer, "kelvin ascii prefix");
+            viewer.search_push('é', 20);
+            assert_matches_equal_full_scan(&viewer, "kelvin non-ascii transition");
+            assert!(
+                viewer.active_search_matches().is_some(),
+                "ké must match U+212A + é after transitioning from ASCII prefix k"
+            );
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "kelvin pop back to ascii");
+
+            // Combining dot above U+0307 after non-ASCII prefix matches İ
+            viewer.start_search();
+            for ch in ['ü', 'i', '\u{0307}'] {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "combining dot above push");
+            }
+            assert!(viewer.active_search_matches().is_some());
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "combining dot above pop");
+        }
+    }
+
+    #[test]
+    fn incremental_search_resumes_after_truncation_and_clears_on_reload_or_layout_switch() {
+        use std::fmt::Write as _;
+
+        let mut content = String::new();
+        for index in 0..(SEARCH_MATCHES_MAX + 50) {
+            let _ = writeln!(content, "let item_head_{index} = 1;");
+        }
+        for index in 0..20 {
+            let _ = writeln!(content, "let item_tail_{index} = 2;");
+        }
+        let mut patch = Patch::parse(b"");
+        patch.push_untracked(FilePath::parse("src/many.rs").unwrap(), &content);
+        let patch = Arc::new(patch);
+
+        let mut viewer = Viewer::new(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+        viewer.sync_layout(120);
+        viewer.start_search();
+
+        // Prefix "item_" hits SEARCH_MATCHES_MAX truncation before reaching "item_tail_" rows
+        for ch in "item_".chars() {
+            viewer.search_push(ch, 20);
+            assert_matches_equal_full_scan(&viewer, "truncated prefix push");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(SEARCH_MATCHES_MAX)
+        );
+        assert!(
+            viewer.search_edit.meta.unwrap().scanned_rows < viewer.row_count(),
+            "prefix scan should stop early at SEARCH_MATCHES_MAX"
+        );
+
+        // Narrowing to "item_t" must resume from scanned_rows and find all 20 item_tail_ rows
+        for ch in "tail".chars() {
+            viewer.search_push(ch, 20);
+            assert_matches_equal_full_scan(&viewer, "resume after truncation push");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(20)
+        );
+
+        // Popping back to "item_" restores truncated 4096 matches with re-anchored current
+        for _ in 0.."tail".len() {
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "pop back to truncated prefix");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(SEARCH_MATCHES_MAX)
+        );
+
+        // Layout switch during SearchEditing clears history and keeps subsequent pop/push exact
+        viewer.sync_layout(60);
+        assert!(viewer.search_edit.history.is_empty());
+        assert_matches_equal_full_scan(&viewer, "after layout switch");
+        viewer.search_pop(20);
+        assert_matches_equal_full_scan(&viewer, "pop after layout switch");
+        viewer.search_push('_', 20);
+        assert_matches_equal_full_scan(&viewer, "push after layout switch");
+
+        // Reload during SearchEditing clears history and keeps subsequent pop exact
+        viewer.reload(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+        assert!(viewer.search_edit.history.is_empty());
+        assert_matches_equal_full_scan(&viewer, "after reload");
+        viewer.search_pop(20);
+        assert_matches_equal_full_scan(&viewer, "pop after reload");
+
+        // History eviction stays bounded within SEARCH_HISTORY_MATCHES_MAX
+        viewer.start_search();
+        for ch in "let item_head_".chars() {
+            viewer.search_push(ch, 20);
+            assert!(viewer.search_edit.history_entries <= SEARCH_HISTORY_MATCHES_MAX);
+            assert_matches_equal_full_scan(&viewer, "bounded history push");
+        }
+        while viewer.active_search_query().is_some() {
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "bounded history pop");
+        }
     }
 }
