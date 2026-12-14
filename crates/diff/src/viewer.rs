@@ -2510,21 +2510,18 @@ diff --git a/src/shifted.rs b/src/shifted.rs
         assert_eq!(find_case_insensitive_range("abc", ""), None);
         assert_eq!(find_case_insensitive_range("ab", "abc"), None);
 
-        // Single-byte and multi-byte ASCII BMH cases
         assert_eq!(find_case_insensitive_range("xyzA123", "a"), Some(3..4));
         assert_eq!(find_case_insensitive_range("aaa", "AA"), Some(0..2));
         assert_eq!(find_case_insensitive_range("aaba", "ABA"), Some(1..4));
         assert_eq!(find_case_insensitive_range("cbab", "AB"), Some(2..4));
         assert_eq!(find_case_insensitive_range("İfoo Bar", "BAR"), Some(6..9));
 
-        // Needle longer than u8::MAX to exercise clamped BMH shifts
         let long_needle = format!("{}Z", "a".repeat(260));
         let long_haystack = format!("prefix {}z suffix", "A".repeat(260));
         let range = find_case_insensitive_range(&long_haystack, &long_needle).unwrap();
         assert_eq!(range.len(), long_needle.len());
         assert!(long_haystack[range].eq_ignore_ascii_case(&long_needle));
 
-        // Unicode folding: Kelvin sign (U+212A -> k) must match ASCII haystacks too
         assert_eq!(
             find_case_insensitive_range("foo K bar", "\u{212a}"),
             Some(4..5)
@@ -2539,7 +2536,6 @@ diff --git a/src/shifted.rs b/src/shifted.rs
             Some("\u{212a}é")
         );
 
-        // Turkish dotted I (İ -> i + U+0307)
         assert_eq!(find_case_insensitive_range("üİ", "üi"), None);
         assert_eq!(
             find_case_insensitive_range("üİ", "üi\u{0307}").map(|r| &"üİ"[r]),
@@ -2581,7 +2577,6 @@ diff --git a/src/search.rs b/src/search.rs
             let mut viewer = Viewer::new(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
             viewer.sync_layout(width);
 
-            // ASCII narrowing across column shifts, pane switches (right -> left), zero-match, and pops
             viewer.start_search();
             for ch in "alpha_beta_missing".chars() {
                 viewer.search_push(ch, 20);
@@ -2594,17 +2589,14 @@ diff --git a/src/search.rs b/src/search.rs
             }
             assert!(viewer.active_search_matches().is_some());
 
-            // Pop all the way to empty and verify clean reset
             while viewer.active_search_query().is_some() {
                 viewer.search_pop(20);
                 assert_matches_equal_full_scan(&viewer, "ascii pop to empty");
             }
             assert!(viewer.active_search_matches().is_none());
-            // Extra pop on empty query is a no-op
             viewer.search_pop(20);
             assert_eq!(viewer.active_search_query(), None);
 
-            // Split left-pane fallback when right side no longer matches
             viewer.start_search();
             for ch in "left_only_alpha".chars() {
                 viewer.search_push(ch, 20);
@@ -2615,7 +2607,6 @@ diff --git a/src/search.rs b/src/search.rs
                 assert_matches_equal_full_scan(&viewer, "left pane fallback pop");
             }
 
-            // ASCII prefix -> non-ASCII char triggers Kelvin folding (U+212A -> k)
             viewer.start_search();
             viewer.search_push('k', 20);
             assert_matches_equal_full_scan(&viewer, "kelvin ascii prefix");
@@ -2628,7 +2619,6 @@ diff --git a/src/search.rs b/src/search.rs
             viewer.search_pop(20);
             assert_matches_equal_full_scan(&viewer, "kelvin pop back to ascii");
 
-            // Combining dot above U+0307 after non-ASCII prefix matches İ
             viewer.start_search();
             for ch in ['ü', 'i', '\u{0307}'] {
                 viewer.search_push(ch, 20);
@@ -2659,7 +2649,6 @@ diff --git a/src/search.rs b/src/search.rs
         viewer.sync_layout(120);
         viewer.start_search();
 
-        // Prefix "item_" hits SEARCH_MATCHES_MAX truncation before reaching "item_tail_" rows
         for ch in "item_".chars() {
             viewer.search_push(ch, 20);
             assert_matches_equal_full_scan(&viewer, "truncated prefix push");
@@ -2673,7 +2662,6 @@ diff --git a/src/search.rs b/src/search.rs
             "prefix scan should stop early at SEARCH_MATCHES_MAX"
         );
 
-        // Narrowing to "item_t" must resume from scanned_rows and find all 20 item_tail_ rows
         for ch in "tail".chars() {
             viewer.search_push(ch, 20);
             assert_matches_equal_full_scan(&viewer, "resume after truncation push");
@@ -2683,7 +2671,6 @@ diff --git a/src/search.rs b/src/search.rs
             Some(20)
         );
 
-        // Popping back to "item_" restores truncated 4096 matches with re-anchored current
         for _ in 0.."tail".len() {
             viewer.search_pop(20);
             assert_matches_equal_full_scan(&viewer, "pop back to truncated prefix");
@@ -2693,7 +2680,6 @@ diff --git a/src/search.rs b/src/search.rs
             Some(SEARCH_MATCHES_MAX)
         );
 
-        // Layout switch during SearchEditing clears history and keeps subsequent pop/push exact
         viewer.sync_layout(60);
         assert!(viewer.search_edit.history.is_empty());
         assert_matches_equal_full_scan(&viewer, "after layout switch");
@@ -2702,14 +2688,12 @@ diff --git a/src/search.rs b/src/search.rs
         viewer.search_push('_', 20);
         assert_matches_equal_full_scan(&viewer, "push after layout switch");
 
-        // Reload during SearchEditing clears history and keeps subsequent pop exact
         viewer.reload(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
         assert!(viewer.search_edit.history.is_empty());
         assert_matches_equal_full_scan(&viewer, "after reload");
         viewer.search_pop(20);
         assert_matches_equal_full_scan(&viewer, "pop after reload");
 
-        // History eviction stays bounded within SEARCH_HISTORY_MATCHES_MAX
         viewer.start_search();
         for ch in "let item_head_".chars() {
             viewer.search_push(ch, 20);
