@@ -2920,6 +2920,19 @@ impl Effects {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoardKey {
+    work_rev: u64,
+    hardware_rev: u64,
+    wall_secs: u64,
+}
+
+fn wall_secs(wall: SystemTime) -> u64 {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+}
+
 pub struct App {
     pane: Pane,
     window_move: WindowMove,
@@ -2951,10 +2964,13 @@ pub struct App {
     drawn_bar_links: Spots<pull::PageLink>,
     heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
+    hardware_rev: u64,
     updates: update::Updates,
     restart: Option<update::Restart>,
     mux_when_idle: Option<(Machine, update::Plan)>,
     work: dashboard::Work,
+    work_rev: u64,
+    cached_board: Option<(BoardKey, Arc<dashboard::Board>)>,
     here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
@@ -5198,10 +5214,13 @@ impl App {
             drawn_bar_links: Spots::default(),
             heard_subscriptions: subscriptions::Heard::default(),
             hardware: hardware::Poll::default(),
+            hardware_rev: 0,
             updates: update::Updates::default(),
             restart: None,
             mux_when_idle: None,
             work: dashboard::Work::default(),
+            work_rev: 0,
+            cached_board: None,
             here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
@@ -6501,6 +6520,7 @@ impl App {
                 self.notify_forward_health_transitions(&previous_forwards);
                 self.updates.refused(update::remote_refused(&host.remotes));
                 self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
+                self.work_rev = self.work_rev.wrapping_add(1);
                 self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
@@ -6731,6 +6751,7 @@ impl App {
             }
             Event::Hardware { on, used } => {
                 let changed = self.hardware.heard(&on, used, now.steady);
+                self.hardware_rev = self.hardware_rev.wrapping_add(1);
                 changed || self.viewed().is_some_and(Viewed::has_dashboard)
             }
             Event::Builds { on, said } => {
@@ -9048,7 +9069,23 @@ impl App {
         if !self.viewed().is_some_and(Viewed::has_dashboard) {
             return;
         }
-        let board = dashboard::Board::new(self.work.clone(), &self.hardware, wall);
+        let key = BoardKey {
+            work_rev: self.work_rev,
+            hardware_rev: self.hardware_rev,
+            wall_secs: wall_secs(wall),
+        };
+        let board = match &self.cached_board {
+            Some((cached_key, board)) if *cached_key == key => Arc::clone(board),
+            _ => {
+                let board = Arc::new(dashboard::Board::new(
+                    self.work.clone(),
+                    &self.hardware,
+                    wall,
+                ));
+                self.cached_board = Some((key, Arc::clone(&board)));
+                board
+            }
+        };
         let _ = self.pane.with_viewed_mut(|right| right.show_board(&board));
     }
 
@@ -25593,6 +25630,150 @@ diff --git a/src/two.rs b/src/two.rs\n\
             WorktreeId::of(200),
             "Tab/PgDn/PgUp/Shift-Tab stayed on the dashboard and returned to Needs you, then Enter jumped"
         );
+    }
+
+    #[test]
+    fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
+        use luned::api::{show_request, show_response};
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base_steady = Moment::now().steady;
+        let at = |offset: Duration| Moment {
+            steady: base_steady + offset,
+            system: base_wall + offset,
+        };
+
+        let host = busy_host(2, "work");
+        app.handle_at(Event::Daemon(Ok(host.clone())), at(Duration::ZERO));
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, base_wall);
+        app.with_shown(Viewed::dashboard);
+
+        let shown_number = app.viewed().unwrap().number();
+        let single_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 100,
+                    rows: 28,
+                }),
+                found: Some(show_response::view::Found::Dashboard(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: single_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            at(Duration::ZERO),
+        );
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::ZERO));
+        let first = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_millis(500)));
+        let same_second = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+        assert!(Arc::ptr_eq(&first, &same_second));
+
+        let dual_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![
+                show_response::View {
+                    id: 9,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 50,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                },
+                show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 50,
+                        row: 0,
+                        columns: 50,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                },
+            ],
+            shown: Some(show_response::laid::Shown::Tiled(10)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: dual_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            at(Duration::from_millis(750)),
+        );
+        let shown_dual = painted_text(&painted_buffer(
+            &mut app,
+            140,
+            30,
+            at(Duration::from_millis(750)),
+        ))
+        .join("\n");
+        assert!(!shown_dual.contains("reading…"), "{shown_dual}");
+        let still_same = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+        assert!(Arc::ptr_eq(&first, &still_same));
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let next_second = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+        assert!(!Arc::ptr_eq(&first, &next_second));
+
+        app.tick(at(Duration::from_secs(1)));
+        let permille = |value| lune_protocol::telemetry::UsedPermille::try_new(value).unwrap();
+        let used = luned::hardware::Use {
+            cpu: permille(430),
+            memory: permille(610),
+            disk: Some(permille(300)),
+        };
+        app.handle_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(used),
+            },
+            at(Duration::from_secs(1)),
+        );
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let after_hardware = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+        assert!(!Arc::ptr_eq(&next_second, &after_hardware));
+
+        app.handle_at(Event::Daemon(Ok(host)), at(Duration::from_secs(1)));
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let after_daemon = Arc::clone(&app.cached_board.as_ref().expect("board cached").1);
+        assert!(!Arc::ptr_eq(&after_hardware, &after_daemon));
     }
 
     #[test]

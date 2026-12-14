@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
@@ -518,7 +519,7 @@ fn simple_agent(name: &str, state: State, view: u64, cost: Cost) -> AgentLine {
 #[test]
 fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
     let lines = screen(&mut pane, 120, 40);
     let text = lines.join("\n");
 
@@ -608,7 +609,7 @@ fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
 #[test]
 fn render_80x24_stacks_sections_by_urgency_with_folds_and_machine_summary() {
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
     let lines = screen(&mut pane, 80, 24);
     let text = lines.join("\n");
 
@@ -676,7 +677,7 @@ fn each_agent_flow_and_pr_appears_on_exactly_one_row() {
         },
     });
     let mut pane = DashboardPane::default();
-    pane.show(fixture);
+    pane.show(Arc::new(fixture));
     let text = screen(&mut pane, 120, 40).join("\n");
 
     for unique in [
@@ -714,7 +715,7 @@ fn each_agent_flow_and_pr_appears_on_exactly_one_row() {
 #[test]
 fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
     let _ = screen(&mut pane, 80, 24);
 
     assert_eq!(pane.focused_section(), Section::NeedsYou);
@@ -787,14 +788,14 @@ fn tab_shift_tab_j_unfold_and_enter_work_across_all_six_sections() {
 #[test]
 fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
     let mut pane = DashboardPane::default();
-    pane.show(board_single(
+    pane.show(Arc::new(board_single(
         vec![
             simple_agent("one", State::Working, 3, Cost::Unreported),
             simple_agent("two", State::Working, 4, Cost::Unreported),
         ],
         Vec::new(),
         Vec::new(),
-    ));
+    )));
     let _ = screen(&mut pane, 120, 34);
     assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
     assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
@@ -808,14 +809,14 @@ fn cursor_and_focused_section_survive_board_refresh_and_reordering() {
         DashboardAction::Jump(view_jump(Machine::Local, 2, 4))
     );
 
-    pane.show(board_single(
+    pane.show(Arc::new(board_single(
         vec![
             simple_agent("one", State::Blocked, 3, Cost::Unreported),
             simple_agent("two", State::Working, 4, Cost::Unreported),
         ],
         Vec::new(),
         Vec::new(),
-    ));
+    )));
     assert_eq!(pane.focused_section(), Section::Agents);
     assert_eq!(
         pane.key(&press(KeyCode::Enter)),
@@ -849,7 +850,7 @@ fn tall_board_at_80x24_can_scroll_every_line_into_view_including_usage_and_machi
     }
 
     let mut pane = DashboardPane::default();
-    pane.show(fixture);
+    pane.show(Arc::new(fixture));
 
     let mut seen = BTreeSet::new();
     let mut collect = |pane: &mut DashboardPane| {
@@ -917,7 +918,7 @@ fn drawn_buffer_uses_only_scope_9_colors_and_never_colors_numbers_with_status() 
     let border_chars = ["┌", "─", "┐", "│", "└", "┘", " "];
 
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
 
     for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
         let buf = screen_buffer(&mut pane, w, h, true);
@@ -1018,7 +1019,7 @@ fn meter_colour_thresholds_are_neutral_58_yellow_83_red_96() {
 #[test]
 fn no_name_is_cut_with_ellipsis_at_80_columns() {
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
     let lines = screen(&mut pane, 80, 24);
     let text = lines.join("\n");
     assert!(
@@ -1046,7 +1047,7 @@ fn no_name_is_cut_with_ellipsis_at_80_columns() {
 fn empty_states_fit_in_80x24_with_nothing_needs_you_and_every_section_empty_line() {
     let board = board_single(Vec::new(), Vec::new(), Vec::new());
     let mut pane = DashboardPane::default();
-    pane.show(board);
+    pane.show(Arc::new(board));
     let lines = screen(&mut pane, 80, 24);
     let text = lines.join("\n");
 
@@ -1092,11 +1093,11 @@ fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     };
     let check = |notice_dismissed| {
         let mut pane = DashboardPane::default();
-        pane.show(board_single(
+        pane.show(Arc::new(board_single(
             Vec::new(),
             vec![flow(notice_dismissed)],
             Vec::new(),
-        ));
+        )));
         screen(&mut pane, 120, 34).join("\n")
     };
     assert!(check(false).contains("Needs you 1"));
@@ -1121,7 +1122,7 @@ fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
         .count();
     assert_eq!(unique, 1);
     let mut pane = DashboardPane::default();
-    pane.show(fixture);
+    pane.show(Arc::new(fixture));
     let text = screen(&mut pane, 120, 40).join("\n");
     assert!(
         text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
@@ -1134,7 +1135,7 @@ fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
     let mut fixture = mock_fixture();
     let before = {
         let mut pane = DashboardPane::default();
-        pane.show(fixture.clone());
+        pane.show(Arc::new(fixture.clone()));
         screen(&mut pane, 160, 40).join("\n")
     };
     fixture.machines[0].0.asks.push(AskLine {
@@ -1145,7 +1146,7 @@ fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
         since: Some(wall() - Duration::from_secs(600)),
     });
     let mut pane = DashboardPane::default();
-    pane.show(fixture);
+    pane.show(Arc::new(fixture));
     let text = screen(&mut pane, 160, 40).join("\n");
     let row = text
         .lines()
@@ -1184,7 +1185,7 @@ fn narrow_scroll_keeps_cursor_visible_when_entering_tall_section_from_below() {
         })
         .collect();
     let mut pane = DashboardPane::default();
-    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(agents, Vec::new(), Vec::new())));
     let _ = screen(&mut pane, 80, 24);
 
     assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
@@ -1264,7 +1265,7 @@ fn spend_other_bucket_scales_against_true_max_and_does_not_collide_with_project_
     });
 
     let mut pane = DashboardPane::default();
-    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(agents, Vec::new(), Vec::new())));
     let lines = screen(&mut pane, 120, 40);
     let text = lines.join("\n");
     assert!(
@@ -1299,7 +1300,7 @@ fn control_characters_in_untrusted_text_are_sanitized_before_rendering() {
     fixture.machines[2].0.reach = Reach::Unreached("ssh failed\r\n\x1b[2Jno route".to_owned());
 
     let mut pane = DashboardPane::default();
-    pane.show(fixture);
+    pane.show(Arc::new(fixture));
     for (w, h) in [(120u16, 40u16), (80u16, 24u16)] {
         let buf = screen_buffer(&mut pane, w, h, true);
         for y in 0..h {
@@ -1325,7 +1326,7 @@ fn wide_unicode_agent_names_keep_columns_aligned_and_box_corners_intact() {
         simple_agent("what-one", State::Other, 15, Cost::Unreported),
     ];
     let mut pane = DashboardPane::default();
-    pane.show(board_single(agents, Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(agents, Vec::new(), Vec::new())));
     let buf = screen_buffer(&mut pane, 100, 30, true);
     let lines = screen(&mut pane, 100, 30);
     let text = lines.join("\n");
@@ -1363,7 +1364,7 @@ fn wide_unicode_agent_names_keep_columns_aligned_and_box_corners_intact() {
 #[test]
 fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows() {
     let mut pane = DashboardPane::default();
-    pane.show(mock_fixture());
+    pane.show(Arc::new(mock_fixture()));
     let _ = screen(&mut pane, 120, 40);
     for _ in 0..4 {
         assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
@@ -1388,7 +1389,7 @@ fn usage_blank_spacer_never_draws_cursor_marker_and_compact_wrap_aligns_windows(
     }
 
     let mut narrow = DashboardPane::default();
-    narrow.show(mock_fixture());
+    narrow.show(Arc::new(mock_fixture()));
     let lines = screen(&mut narrow, 45, 32);
     let text = lines.join("\n");
     let first = lines
@@ -1417,7 +1418,7 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
         disk: Some(permille(300)),
     });
     let mut pane = DashboardPane::default();
-    pane.show(board);
+    pane.show(Arc::new(board));
     let text = screen(&mut pane, 98, 26).join("\n");
     assert!(text.contains("cpu 43%"), "{text}");
     assert!(text.contains("mem 61%"), "{text}");
@@ -1444,12 +1445,164 @@ fn dashboard_renders_github_budget_in_usage_section() {
         rate_limit_hits: 3,
     });
     let mut pane = DashboardPane::default();
-    pane.show(board);
+    pane.show(Arc::new(board));
     let text = screen(&mut pane, 120, 40).join("\n");
     assert!(text.contains("GitHub"), "{text}");
     assert!(text.contains("waiting for GitHub"), "{text}");
     assert!(text.contains("4250/5000"), "{text}");
     assert!(text.contains("4960/5000"), "{text}");
+}
+
+#[test]
+fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
+    let board = Arc::new(mock_fixture());
+    let keys = [
+        press(KeyCode::Char('j')),
+        press(KeyCode::Char('j')),
+        press(KeyCode::Char('k')),
+        press(KeyCode::Tab),
+        press(KeyCode::Tab),
+        press(KeyCode::BackTab),
+        press(KeyCode::PageDown),
+        press(KeyCode::PageUp),
+        press(KeyCode::Char('G')),
+        press(KeyCode::Char('g')),
+        press(KeyCode::Tab),
+        press(KeyCode::Char('j')),
+        press(KeyCode::Enter),
+    ];
+
+    for (width, height) in [(120u16, 40u16), (80u16, 24u16)] {
+        let mut cached = DashboardPane::default();
+        let mut fresh = DashboardPane::default();
+
+        cached.show(Arc::clone(&board));
+        fresh.show(Arc::clone(&board));
+        fresh.cached_plan = None;
+
+        assert_eq!(
+            screen_buffer(&mut cached, width, height, true),
+            screen_buffer(&mut fresh, width, height, true),
+        );
+
+        let before_key = cached.cached_plan.as_ref().map(|plan| plan.key);
+        cached.show(Arc::clone(&board));
+        assert_eq!(cached.cached_plan.as_ref().map(|plan| plan.key), before_key,);
+        assert_eq!(
+            screen_buffer(&mut cached, width, height, true),
+            screen_buffer(&mut fresh, width, height, true),
+        );
+
+        for key in &keys {
+            fresh.cached_plan = None;
+            let cached_action = cached.key(key);
+            let fresh_action = fresh.key(key);
+            assert_eq!(cached_action, fresh_action);
+            fresh.cached_plan = None;
+            assert_eq!(
+                screen_buffer(&mut cached, width, height, true),
+                screen_buffer(&mut fresh, width, height, true),
+            );
+        }
+
+        let (alt_w, alt_h) = if width == 120 { (80, 24) } else { (120, 40) };
+        fresh.cached_plan = None;
+        assert_eq!(
+            screen_buffer(&mut cached, alt_w, alt_h, true),
+            screen_buffer(&mut fresh, alt_w, alt_h, true),
+        );
+
+        let mut updated = mock_fixture();
+        updated.machines[0].0.agents.push(simple_agent(
+            "fresh-agent",
+            State::Blocked,
+            99,
+            Cost::Unreported,
+        ));
+        let updated = Arc::new(updated);
+        cached.show(Arc::clone(&updated));
+        fresh.show(Arc::clone(&updated));
+        fresh.cached_plan = None;
+        assert_eq!(
+            screen_buffer(&mut cached, width, height, true),
+            screen_buffer(&mut fresh, width, height, true),
+        );
+    }
+}
+
+#[test]
+fn cached_steady_frames_and_navigation_outperform_uncached_rebuilds() {
+    let mut base = mock_fixture();
+    for extra in 0..8u64 {
+        let wt = 500 + extra;
+        base.machines[0].0.agents.push(simple_agent(
+            &format!("worker-{extra}"),
+            State::Working,
+            wt,
+            Cost::Reported(250_000 * (extra + 1)),
+        ));
+        base.machines[1].0.pulls.push(PullLine {
+            number: format!("#{}", 2000 + extra),
+            spot: Some(Spot {
+                place: place("lune", &format!("pr-{extra}")),
+                jump: wt_jump(remote("mac"), wt),
+            }),
+            draft: false,
+            conflicting: extra % 3 == 0,
+            checks: Checks {
+                pending: 1,
+                failed: u32::from(extra % 4 == 0),
+                passed: 4,
+            },
+        });
+    }
+
+    let area = Rect::new(0, 0, 120, 40);
+    let board = Arc::new(base.clone());
+    let nav_keys = [
+        press(KeyCode::Char('j')),
+        press(KeyCode::Char('k')),
+        press(KeyCode::Tab),
+        press(KeyCode::BackTab),
+    ];
+
+    let mut cached_pane = DashboardPane::default();
+    cached_pane.show(Arc::clone(&board));
+    let mut cached_buf = Buffer::empty(area);
+    cached_pane.draw(&mut cached_buf, area, true);
+
+    let cached_began = lune_waits::Began::now();
+    for _ in 0..150 {
+        cached_pane.show(Arc::clone(&board));
+        cached_pane.draw(&mut cached_buf, area, true);
+        for key in &nav_keys {
+            let _ = cached_pane.key(key);
+        }
+        cached_pane.draw(&mut cached_buf, area, true);
+    }
+    let cached_lasted = cached_began.lasted();
+
+    let mut uncached_pane = DashboardPane::default();
+    let mut uncached_buf = Buffer::empty(area);
+    let uncached_began = lune_waits::Began::now();
+    for _ in 0..150 {
+        uncached_pane.show(Arc::new(base.clone()));
+        uncached_pane.cached_plan = None;
+        uncached_pane.draw(&mut uncached_buf, area, true);
+        for key in &nav_keys {
+            uncached_pane.cached_plan = None;
+            let _ = uncached_pane.key(key);
+        }
+        uncached_pane.cached_plan = None;
+        uncached_pane.draw(&mut uncached_buf, area, true);
+    }
+    let uncached_lasted = uncached_began.lasted();
+
+    assert_eq!(cached_buf, uncached_buf);
+    assert!(
+        cached_lasted < uncached_lasted,
+        "cached frames ({cached_lasted:?}) should be faster than uncached rebuilds ({uncached_lasted:?})"
+    );
 }
 
 fn wheel(pane: &mut DashboardPane, kind: MouseEventKind, column: u16, row: u16) {
@@ -1506,7 +1659,11 @@ fn unfold_agents(pane: &mut DashboardPane, width: u16, height: u16) {
 #[test]
 fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
     let mut pane = DashboardPane::default();
-    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(
+        working_agents(30),
+        Vec::new(),
+        Vec::new(),
+    )));
     unfold_agents(&mut pane, 120, 40);
     let before = screen(&mut pane, 120, 40);
     let agents_top = before
@@ -1579,7 +1736,11 @@ fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
 #[test]
 fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
     let mut pane = DashboardPane::default();
-    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(
+        working_agents(30),
+        Vec::new(),
+        Vec::new(),
+    )));
     unfold_agents(&mut pane, 80, 24);
     let before = screen(&mut pane, 80, 24);
 
@@ -1616,7 +1777,11 @@ fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
 #[test]
 fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
     let mut pane = DashboardPane::default();
-    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    pane.show(Arc::new(board_single(
+        working_agents(30),
+        Vec::new(),
+        Vec::new(),
+    )));
     unfold_agents(&mut pane, 80, 24);
     assert_eq!(
         pane.key(&press(KeyCode::Char('g'))),

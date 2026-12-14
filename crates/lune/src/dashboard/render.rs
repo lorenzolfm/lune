@@ -13,7 +13,7 @@ use crate::{icons, moonlight};
 use super::Section;
 use super::model::{
     ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
-    PullItem, QuietFlowStatus, Reach, UsageView,
+    PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -245,6 +245,8 @@ pub(super) struct FramePlan {
     pub boxes: [Rect; 6],
     pub sections: [SectionPlan; 6],
     pub body_height: usize,
+    pub summary: SummaryCounts,
+    pub titles: [(&'static str, String); 6],
 }
 
 impl FramePlan {
@@ -270,15 +272,22 @@ pub(super) fn plan_frame(
 }
 
 #[must_use]
-pub(super) fn plan_unbounded(view: &BoardView<'_>) -> [SectionPlan; 6] {
-    [
-        SectionPlan::rows_plan(build_needs_rows(view, 120, None, true), 10),
-        SectionPlan::rows_plan(build_flow_rows(view, 120, None), 10),
-        SectionPlan::rows_plan(build_agent_rows(view, 120, None), 10),
-        SectionPlan::rows_plan(build_pull_rows(view, 120, None, true), 10),
-        SectionPlan::rows_plan(build_usage_full_rows(&view.usage, view.wall, 60), 10),
-        SectionPlan::rows_plan(build_machine_rows(view, 120, None), 10),
-    ]
+pub(super) fn plan_unbounded(view: &BoardView<'_>) -> FramePlan {
+    FramePlan {
+        mode: LayoutMode::Wide,
+        boxes: [Rect::default(); 6],
+        sections: [
+            SectionPlan::rows_plan(build_needs_rows(view, 120, None, true), 10),
+            SectionPlan::rows_plan(build_flow_rows(view, 120, None), 10),
+            SectionPlan::rows_plan(build_agent_rows(view, 120, None), 10),
+            SectionPlan::rows_plan(build_pull_rows(view, 120, None, true), 10),
+            SectionPlan::rows_plan(build_usage_full_rows(&view.usage, view.wall, 60), 10),
+            SectionPlan::rows_plan(build_machine_rows(view, 120, None), 10),
+        ],
+        body_height: 0,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
+    }
 }
 
 fn plan_wide(
@@ -341,6 +350,8 @@ fn plan_wide(
         boxes,
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -464,6 +475,8 @@ fn plan_narrow(
         boxes: [Rect::default(); 6],
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -635,7 +648,6 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
 }
 
 pub(super) fn draw_frame(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -648,7 +660,7 @@ pub(super) fn draw_frame(
     if area.is_empty() {
         return;
     }
-    draw_header(view, buffer, area);
+    draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
         return;
     }
@@ -658,9 +670,8 @@ pub(super) fn draw_frame(
     }
 
     match plan.mode {
-        LayoutMode::Wide => draw_wide(view, plan, focused, rows, box_scroll, buffer, pane_focused),
+        LayoutMode::Wide => draw_wide(plan, focused, rows, box_scroll, buffer, pane_focused),
         LayoutMode::Narrow => draw_narrow(
-            view,
             plan,
             focused,
             rows,
@@ -672,10 +683,9 @@ pub(super) fn draw_frame(
     }
 }
 
-fn draw_header(view: &BoardView<'_>, buffer: &mut Buffer, area: Rect) {
+fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     let width = usize::from(area.width);
     let wide = width >= 96;
-    let summary = &view.summary;
 
     let flows_word = plural(summary.running_flows, "flow", "flows");
     let prs_word = plural(summary.open_pulls, "PR", "PRs");
@@ -773,7 +783,6 @@ fn draw_footer(buffer: &mut Buffer, area: Rect) {
 }
 
 fn draw_wide(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -793,8 +802,8 @@ fn draw_wide(
         } else {
             lifted()
         };
-        let (title, count) = section_title(view, section);
-        draw_box_border(buffer, rect, title, &count, border);
+        let (title, count) = &plan.titles[idx];
+        draw_box_border(buffer, rect, title, count, border);
 
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = usize::from(rect.height.saturating_sub(2));
@@ -878,7 +887,6 @@ enum NarrowLine<'a> {
 }
 
 fn draw_narrow(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -944,9 +952,9 @@ fn draw_narrow(
                 } else {
                     lifted()
                 };
-                let (title, count) = section_title(view, *section);
+                let (title, count) = &plan.titles[section.index()];
                 draw_heading_rule(
-                    buffer, area.x, y, area.width, title, &count, *summary, rule_style,
+                    buffer, area.x, y, area.width, title, count, *summary, rule_style,
                 );
             }
             NarrowLine::Row { row, active } => {
@@ -1029,7 +1037,7 @@ fn draw_content_row(
 }
 
 #[must_use]
-pub(super) fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
+fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
     match section {
         Section::NeedsYou => ("Needs you", view.needs.len().to_string()),
         Section::Flows => ("Flows", flows_heading_count(&view.flows)),
