@@ -1377,6 +1377,8 @@ mod tests {
         std::fs::write(dir.path().join("agent"), "agy\n").unwrap();
         assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Antigravity);
         std::fs::write(dir.path().join("agent"), "codex\n").unwrap();
+        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Codex);
+        std::fs::write(dir.path().join("agent"), "unknown\n").unwrap();
         assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::ClaudeCode);
     }
 

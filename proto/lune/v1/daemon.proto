@@ -684,6 +684,7 @@ message Agent {
   optional StatusRung status_rung = 23;
   repeated Subagent subagents = 24;
   optional AgentTelemetry telemetry = 25;
+  optional string custom_harness = 26;
 }
 
 message AgentTelemetry {
@@ -716,6 +717,7 @@ enum Harness {
   HARNESS_PI = 2;
   HARNESS_ANTIGRAVITY = 3;
   HARNESS_CODEX = 4;
+  HARNESS_CUSTOM = 5;
 }
 
 enum Status {

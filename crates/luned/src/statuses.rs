@@ -16,12 +16,12 @@ use crate::transcripts::TranscriptFile;
 
 pub const SOURCE_AGENTS_MAX: usize = 1024;
 
-pub const AGENTS_MAX: usize = 4096;
+pub const AGENTS_MAX: usize = 5120;
 
 pub const SUBAGENTS_MAX: usize = PROGRAM_STATUS_RECORDS_MAX;
 
 const _: () = assert!(SOURCE_AGENTS_MAX > 0);
-const _: () = assert!(4 * SOURCE_AGENTS_MAX <= AGENTS_MAX);
+const _: () = assert!(5 * SOURCE_AGENTS_MAX <= AGENTS_MAX);
 const _: () = assert!(lune_protocol::MUX_TERMINALS_MAX <= SOURCE_AGENTS_MAX);
 const _: () = assert!(SUBAGENTS_MAX >= 64);
 

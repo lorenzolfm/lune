@@ -11,6 +11,7 @@ use lune_domain::mux::TerminalKey;
 use notify::RecursiveMode;
 
 use crate::core;
+use crate::custom_agents::CustomAgentRegistry;
 use crate::layouts;
 use crate::mux::own::server::{self, Followed, SOCKET};
 use crate::watch::{self, Troubles};
@@ -24,6 +25,7 @@ pub fn follow(
     layouts: SyncSender<layouts::Command>,
     (wake, woken): (SyncSender<()>, Receiver<()>),
     running: Arc<AtomicBool>,
+    custom_registry: Arc<CustomAgentRegistry>,
     sweep: Duration,
 ) -> io::Result<()> {
     thread::Builder::new()
@@ -59,7 +61,7 @@ pub fn follow(
                         troubles.say(format!("lune-mux's terminals: {why}"));
                     }
                     troubles.done();
-                    if !tell_mux(&core, &mut told_mux, &terminals.terminals) {
+                    if !tell_mux(&core, &mut told_mux, &terminals.terminals, &custom_registry) {
                         return false;
                     }
                     layouts.send(layouts::Command::Listed(terminals)).is_ok()
@@ -98,7 +100,7 @@ pub fn follow(
                     unreached = 0;
                 }
                 if let Some(unlisted) = unlisted {
-                    if !tell_mux(&core, &mut told_mux, &BTreeMap::new()) {
+                    if !tell_mux(&core, &mut told_mux, &BTreeMap::new(), &custom_registry) {
                         return;
                     }
                     if layouts.send(unlisted).is_err() {
@@ -127,10 +129,11 @@ fn tell_mux(
     core: &SyncSender<core::Command>,
     told: &mut BTreeMap<TerminalKey, core::MuxTerminal>,
     terminals: &BTreeMap<TerminalKey, server::Terminal>,
+    registry: &CustomAgentRegistry,
 ) -> bool {
     let now: BTreeMap<TerminalKey, core::MuxTerminal> = terminals
         .iter()
-        .filter_map(|(&key, terminal)| Some((key, core::MuxTerminal::of(terminal)?)))
+        .filter_map(|(&key, terminal)| Some((key, core::MuxTerminal::of_with(terminal, registry)?)))
         .collect();
     if now == *told {
         return true;
@@ -202,12 +205,14 @@ mod tests {
     fn a_terminal_whose_title_only_cycles_spinner_glyphs_sends_no_mux_terminals() {
         let (core, commands) = mpsc::sync_channel(8);
         let mut told = BTreeMap::new();
+        let registry = CustomAgentRegistry::default();
 
         for title in ["⠋ Working", "⠙ Working", "✳ Working"] {
             assert!(tell_mux(
                 &core,
                 &mut told,
-                &listed(title, None, ProgramStatuses::default())
+                &listed(title, None, ProgramStatuses::default()),
+                &registry,
             ));
             assert!(commands.try_recv().is_err(), "{title}");
         }
@@ -216,7 +221,8 @@ mod tests {
         assert!(tell_mux(
             &core,
             &mut told,
-            &listed("⠋ Working", None, working.clone())
+            &listed("⠋ Working", None, working.clone()),
+            &registry,
         ));
         assert!(
             matches!(commands.try_recv(), Ok(core::Command::MuxTerminals(sent)) if sent.len() == 1)
@@ -227,7 +233,8 @@ mod tests {
             assert!(tell_mux(
                 &core,
                 &mut told,
-                &listed(title, Some(resized), working.clone())
+                &listed(title, Some(resized), working.clone()),
+                &registry,
             ));
             assert!(commands.try_recv().is_err(), "{title}");
         }
@@ -236,18 +243,19 @@ mod tests {
         assert!(tell_mux(
             &core,
             &mut told,
-            &listed("✳ Working", Some(resized), done)
+            &listed("✳ Working", Some(resized), done),
+            &registry,
         ));
         assert!(
             matches!(commands.try_recv(), Ok(core::Command::MuxTerminals(sent)) if sent.len() == 1)
         );
 
-        assert!(tell_mux(&core, &mut told, &BTreeMap::new()));
+        assert!(tell_mux(&core, &mut told, &BTreeMap::new(), &registry));
         assert!(
             matches!(commands.try_recv(), Ok(core::Command::MuxTerminals(sent)) if sent.is_empty())
         );
 
-        assert!(tell_mux(&core, &mut told, &BTreeMap::new()));
+        assert!(tell_mux(&core, &mut told, &BTreeMap::new(), &registry));
         assert!(commands.try_recv().is_err());
     }
 }
