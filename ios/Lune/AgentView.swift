@@ -32,7 +32,7 @@ struct AgentView: View {
                 }
             } else {
                 Section {
-                    Text("luned no longer shows this agent").foregroundStyle(Palette.mute)
+                    Text(copyText(key: .agentUnavailable).message).foregroundStyle(Palette.mute)
                 }
             }
             if let unanswered {

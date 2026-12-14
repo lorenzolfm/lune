@@ -72,7 +72,7 @@ struct ProjectView: View {
                     }
                 }
             } else {
-                Text("luned no longer shows this project").foregroundStyle(Palette.mute)
+                Text(copyText(key: .projectUnavailable).message).foregroundStyle(Palette.mute)
             }
         }
         .navigationTitle(project?.tag.name ?? "Project")
@@ -114,7 +114,9 @@ struct ProjectView: View {
                 }
             }
         }
-        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+        .alert(
+            copyText(key: .actionFailedTitle).summary, isPresented: failedShown, presenting: failed
+        ) { _ in
             Button("OK") {}
         } message: { why in
             Text(why)

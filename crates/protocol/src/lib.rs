@@ -4,6 +4,7 @@ use std::time::Duration;
 
 pub mod agent_status;
 pub mod clipboard;
+pub mod copy;
 pub mod diff;
 pub mod env;
 pub mod forwards;

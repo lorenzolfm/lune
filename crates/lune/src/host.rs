@@ -32,6 +32,7 @@ use lune_domain::flows::{self, FlowControl};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Argv, Arranged, Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
+use lune_protocol::copy::{ActionKind, CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
@@ -184,27 +185,27 @@ const NAMING: &str = "lune names a session already: try again once it has made i
 
 const LOG_NO_ROOM: &str = "log: the views have too little room to show it";
 
-const MAKE_PANICKED: &str = "lune could not ask luned for the worktree: asking panicked";
+const MAKE_PANICKED: ActionKind = ActionKind::CreateWorktree;
 
-const PULL_PANICKED: &str = "lune could not ask luned for the pull: asking panicked";
+const PULL_PANICKED: ActionKind = ActionKind::PullBranch;
 
-const RENAME_PANICKED: &str = "lune could not ask luned for the rename: asking panicked";
+const RENAME_PANICKED: ActionKind = ActionKind::Rename;
 
-const CLOSE_PANICKED: &str = "lune could not ask luned for the close: asking panicked";
+const CLOSE_PANICKED: ActionKind = ActionKind::Close;
 
-const REVIVE_PANICKED: &str = "lune could not ask luned to revive the view: asking panicked";
+const REVIVE_PANICKED: ActionKind = ActionKind::RestoreView;
 
-const WORK_PANICKED: &str = "lune could not ask luned for the work: asking panicked";
+const WORK_PANICKED: ActionKind = ActionKind::ListWork;
 
-const REVIEWS_PANICKED: &str = "lune could not list the reviews: listing panicked";
+const REVIEWS_PANICKED: ActionKind = ActionKind::ListReviews;
 
 const REVIEWS_EVERY: Duration = Duration::from_secs(10);
 
-const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking panicked";
+const DIFF_PANICKED: ActionKind = ActionKind::LoadChanges;
 
-const FLOW_PANICKED: &str = "lune could not ask luned for the flow: asking panicked";
-const SLEEP_PANICKED: &str = "lune could not ask luned to sleep the view: asking panicked";
-const WAKE_PANICKED: &str = "lune could not ask luned to wake the view: asking panicked";
+const FLOW_PANICKED: ActionKind = ActionKind::RunFlow;
+const SLEEP_PANICKED: ActionKind = ActionKind::SleepView;
+const WAKE_PANICKED: ActionKind = ActionKind::WakeView;
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 
@@ -231,7 +232,11 @@ const _: () = assert!(RENAMERS_MAX > 0);
 const _: () = assert!(CHANGES_MAX >= jobs::JOBS_MAX);
 const _: () = assert!(SENT_CHANGES_MAX == CHANGES_MAX + MOVERS_MAX + RENAMERS_MAX);
 
-pub(crate) const NO_LUNED: &str = "luned has made no folder yet";
+pub(crate) fn no_service() -> String {
+    copy_format(CatalogEntry::Service(ServiceState::NotRunning))
+        .summary()
+        .to_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeFolder(PathBuf);
@@ -3181,7 +3186,7 @@ impl Runner {
         self.luned
             .as_ref()
             .map(RuntimeFolder::as_path)
-            .ok_or_else(|| NO_LUNED.to_owned())
+            .ok_or_else(no_service)
     }
 
     fn on_event(&mut self, event: &Event) {
@@ -3775,7 +3780,7 @@ impl Runner {
                 };
                 let events = self.events.to_loop();
                 self.keep_change(slot.run(move || {
-                    let result = caught("unwatching review panicked", || {
+                    let result = caught(ActionKind::UnwatchReview, || {
                         Luned::at(&luned, &on, reach::ANSWER)?.unwatch_review(&page)
                     });
                     let target = format!("{}#{}", page.repository(), page.number().get());
@@ -4785,7 +4790,7 @@ impl App {
         let (luned, lost) = match folder {
             Ok(folder) => match RuntimeFolder::new(folder) {
                 Some(folder) => (Some(folder), None),
-                None => (None, Some(NO_LUNED.to_owned())),
+                None => (None, Some(no_service())),
             },
             Err(why) => (None, Some(String::from(why))),
         };
@@ -5010,7 +5015,7 @@ impl App {
         let (luned, lost) = match folder {
             Ok(folder) => match RuntimeFolder::new(folder) {
                 Some(folder) => (Some(folder), None),
-                None => (None, Some(NO_LUNED.to_owned())),
+                None => (None, Some(no_service())),
             },
             Err(why) => (None, Some(String::from(why))),
         };
@@ -5433,25 +5438,34 @@ fn layout_size(area: Rect) -> lune_domain::projects::Size {
     viewed::layout_size(size.columns, size.lines)
 }
 
-fn caught<T>(panicked: &str, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(panicked.to_owned()))
+fn caught<T>(action: ActionKind, asked: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| {
+        Err(copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render())
+    })
 }
 
 fn unmade_caught<T>(
-    panicked: &str,
+    action: ActionKind,
     said: impl FnOnce(Unchanged) -> String,
     asked: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let in_doubt = || said(Unchanged::InDoubt(panicked.to_owned()));
+    let in_doubt = || {
+        said(Unchanged::InDoubt(
+            copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render(),
+        ))
+    };
     panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| Err(in_doubt()))
 }
 
 fn doubted<T>(
-    panicked: &str,
+    action: ActionKind,
     asked: impl FnOnce() -> Result<T, Unchanged>,
 ) -> Result<T, Unchanged> {
-    panic::catch_unwind(AssertUnwindSafe(asked))
-        .unwrap_or_else(|_| Err(Unchanged::InDoubt(panicked.to_owned())))
+    panic::catch_unwind(AssertUnwindSafe(asked)).unwrap_or_else(|_| {
+        Err(Unchanged::InDoubt(
+            copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render(),
+        ))
+    })
 }
 
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
@@ -5460,7 +5474,8 @@ fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
 }
 
 fn lost_layout(why: &str) -> String {
-    format!("luned's layout: {why}")
+    log::say(&format!("layout stream lost: {why}"));
+    format!("Layout: {why}")
 }
 
 fn gone(projected: &Projected, home: &Home) -> bool {
@@ -5628,7 +5643,7 @@ struct Move {
     order: Reorder,
 }
 
-const MOVE_PANICKED: &str = "lune could not ask luned for the move: asking panicked";
+const MOVE_PANICKED: ActionKind = ActionKind::Move;
 
 struct Mover {
     moves: SyncSender<Move>,
@@ -11887,7 +11902,7 @@ impl App {
             return Skills::Found(Vec::new());
         };
         let Some(luned) = self.luned.as_ref() else {
-            return Skills::Failed(NO_LUNED.to_owned());
+            return Skills::Failed(no_service());
         };
         let said = move |skills| Event::Nameable { number, skills };
         match skills::find(
@@ -13926,13 +13941,21 @@ mod tests {
 
     #[test]
     fn a_rename_that_panics_says_the_rename_may_be_made_and_never_that_naming_failed() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
         let view = Rename::Terminal(ViewId::of(4).unwrap(), None);
         let panicked = doubted(RENAME_PANICKED, || -> Result<(), Unchanged> {
             panic!("dropped")
         });
         let said = unrenamed(&view, panicked.unwrap_err());
-        let maybe = "menu: lune could not ask luned for the rename: asking panicked, so the terminal may be renamed";
+        let expected_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
+            RENAME_PANICKED,
+        )))
+        .render();
+        let maybe = format!("menu: {expected_reason}, so the terminal may be renamed");
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         assert!(!said.contains("name the session"), "{said}");
         let refused = doubted(RENAME_PANICKED, || {
             Err::<(), _>(Unchanged::Refused("taken".to_owned()))
@@ -13946,16 +13969,30 @@ mod tests {
 
     #[test]
     fn a_make_that_panics_says_it_may_be_made_and_never_that_naming_failed() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
         let panics = || -> Result<(), String> { panic!("dropped") };
         let worktree = |unchanged| worktrees::said_unmade(unchanged, "worktree");
         let said = unmade_caught(MAKE_PANICKED, worktree, panics).unwrap_err();
-        let maybe = "lune could not ask luned for the worktree: asking panicked, so the worktree may be made";
+        let make_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
+            MAKE_PANICKED,
+        )))
+        .render();
+        let maybe = format!("{make_reason}, so the worktree may be made");
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         let folder = Dir::parse("/w/cdk/issue-5").unwrap();
         let pull = |unchanged| worktrees::said_unopened(unchanged, &folder, "#5");
         let said = unmade_caught(PULL_PANICKED, pull, panics).unwrap_err();
-        let maybe = "lune could not ask luned for the pull: asking panicked, so /w/cdk/issue-5, #5's worktree, may be opened";
+        let pull_reason = copy_format(CatalogEntry::Service(ServiceState::RequestFailed(
+            PULL_PANICKED,
+        )))
+        .render();
+        let maybe = format!("{pull_reason}, so /w/cdk/issue-5, #5's worktree, may be opened");
         assert_eq!(said, maybe);
+        assert_eq!(has_banned_term(&said), None, "{said}");
+        assert!(!has_debug_braces(&said), "{said}");
         let refused = || Err::<(), _>("no worktree made: taken".to_owned());
         assert_eq!(unmade_caught(MAKE_PANICKED, worktree, refused), refused());
         assert_eq!(unmade_caught(MAKE_PANICKED, worktree, || Ok(7)), Ok(7));
@@ -14402,7 +14439,7 @@ mod tests {
         written.borrow_mut().clear();
         assert_eq!(
             app.sidebar.notices().newest(),
-            Some(lost_layout("luned has made no folder yet").as_str()),
+            Some(lost_layout(&no_service()).as_str()),
             "a view no luned serves says why at once"
         );
         app.sidebar.dismiss_notice();
@@ -16868,7 +16905,7 @@ mod tests {
         assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
         assert_eq!(
             app.sidebar.notices().newest(),
-            Some(lost_layout("luned has made no folder yet").as_str()),
+            Some(lost_layout(&no_service()).as_str()),
             "a view no luned serves says why at once"
         );
         app.sidebar.dismiss_notice();

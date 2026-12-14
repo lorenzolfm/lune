@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::status::RefusalScope;
 use tonic::{Code, Status};
 
@@ -67,7 +68,7 @@ impl Unanswered {
     pub fn of(status: &Status, refusals: Refusals) -> Unanswered {
         let said = status.message();
         let mut why = if said.is_empty() {
-            format!("luned said {}", status.code())
+            copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render()
         } else {
             said.to_owned()
         };
@@ -90,13 +91,16 @@ impl Unanswered {
     #[must_use]
     pub fn late(within: Duration) -> Unanswered {
         Unanswered::InDoubt {
-            why: format!("luned did not answer in {}s", within.as_secs()),
+            why: copy_format(CatalogEntry::Service(ServiceState::TimedOut {
+                secs: within.as_secs(),
+            }))
+            .render(),
         }
     }
 
-    pub(crate) fn unread(why: impl fmt::Display) -> Unanswered {
+    pub(crate) fn unread(_why: impl fmt::Display) -> Unanswered {
         Unanswered::InDoubt {
-            why: format!("the core can't read luned's answer: {why}"),
+            why: copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render(),
         }
     }
 
@@ -147,7 +151,25 @@ mod tests {
             }
         );
         let unsaid = Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others);
-        assert_eq!(unsaid.why(), "luned said Internal error");
+        assert_eq!(
+            unsaid.why(),
+            copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse)).render()
+        );
+    }
+
+    #[test]
+    fn phone_unanswered_errors_exclude_internal_jargon_and_debug_braces() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
+        let samples = [
+            Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others),
+            Unanswered::late(Duration::from_secs(6)),
+            Unanswered::unread("unexpected field"),
+        ];
+        for sample in samples {
+            assert_eq!(has_banned_term(sample.why()), None, "{sample:?}");
+            assert!(!has_debug_braces(sample.why()), "{sample:?}");
+        }
     }
 
     #[derive(Debug)]

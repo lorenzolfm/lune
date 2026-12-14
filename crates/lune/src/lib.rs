@@ -110,8 +110,13 @@ pub use host::{App, Inbox, Launch};
              each view is doing. With a command, ask luned, the daemon of this machine, \
              instead, or have it start or delete something"
 )]
-#[command(args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[arg(
+        short = 'v',
+        long,
+        help = "Show full diagnostic paths, process IDs, and error details in CLI output"
+    )]
+    verbose: bool,
     #[arg(
         help = "A project's name, to show it wherever lune starts. In a project of a clone wt \
                 made, a name no project has is a branch: lune shows its worktree, made as \
@@ -165,6 +170,7 @@ enum Command {
 #[must_use]
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    daemon::set_verbose(cli.verbose);
     let folder = daemon::folder();
     let Some(command) = cli.command else {
         return host::run(cli.name.as_deref(), folder);
@@ -519,6 +525,29 @@ mod tests {
         };
         let codes = after.map(digits);
         codes.filter_map(|code| code.parse().ok()).collect()
+    }
+
+    #[test]
+    fn verbose_flag_parses_with_subcommands_and_project_name() {
+        let info = Cli::try_parse_from(["lune", "--verbose", "info"]).unwrap();
+        assert!(info.verbose);
+        assert!(info.name.is_none());
+        assert!(matches!(
+            info.command,
+            Some(Command::Asked(commands::Command::Info))
+        ));
+
+        let short = Cli::try_parse_from(["lune", "-v", "agents"]).unwrap();
+        assert!(short.verbose);
+        assert!(matches!(
+            short.command,
+            Some(Command::Asked(commands::Command::Agents))
+        ));
+
+        let project = Cli::try_parse_from(["lune", "my-project"]).unwrap();
+        assert!(!project.verbose);
+        assert_eq!(project.name.as_deref(), Some("my-project"));
+        assert!(project.command.is_none());
     }
 
     #[test]

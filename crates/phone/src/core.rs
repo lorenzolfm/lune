@@ -375,8 +375,14 @@ fn watch_failed(unanswered: &Unanswered) -> Said {
     Said::new(unanswered.why().to_owned()).expect("unanswered reasons from unary are non-empty")
 }
 
-fn unreadable(why: &str) -> Said {
-    Said::new(format!("{why}, which the core does not read")).expect("loss literal is non-empty")
+fn unreadable(_why: &str) -> Said {
+    Said::new(
+        lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+            lune_protocol::copy::ServiceState::UnexpectedResponse,
+        ))
+        .render(),
+    )
+    .expect("loss literal is non-empty")
 }
 
 enum WatchCall<T> {
@@ -485,8 +491,11 @@ impl Core {
         match self.handle.spawn(work).await {
             Ok(done) => done,
             Err(ended) if ended.is_panic() => panic::resume_unwind(ended.into_panic()),
-            Err(ended) => Err(Unanswered::InDoubt {
-                why: format!("the core's call ended: {ended}"),
+            Err(_) => Err(Unanswered::InDoubt {
+                why: lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                    lune_protocol::copy::ServiceState::ConnectionLost,
+                ))
+                .render(),
             }),
         }
     }
@@ -1356,7 +1365,10 @@ impl Asking {
             return Ok(());
         }
         if listening.over {
-            let why = "the turn ended before luned took the words".to_owned();
+            let why = lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                lune_protocol::copy::ServiceState::ConnectionLost,
+            ))
+            .render();
             return Err(Unanswered::InDoubt { why });
         }
         let failed = match listening.told.recv().await {
@@ -1366,7 +1378,10 @@ impl Asking {
             }
             Some(Told::Failed(unanswered)) => unanswered,
             None => {
-                let why = "the core's talk ended before luned took the words".to_owned();
+                let why = lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                    lune_protocol::copy::ServiceState::ConnectionLost,
+                ))
+                .render();
                 Unanswered::InDoubt { why }
             }
             Some(Told::Session(_) | Told::Step(_) | Told::Ended) => {
@@ -1399,7 +1414,11 @@ impl Asking {
                 Some(Told::Ended) => Ok(None),
                 Some(Told::Failed(unanswered)) => Err(unanswered),
                 None => {
-                    let why = "the core's talk ended before the turn did".to_owned();
+                    let why =
+                        lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                            lune_protocol::copy::ServiceState::ConnectionLost,
+                        ))
+                        .render();
                     Err(Unanswered::InDoubt { why })
                 }
             };

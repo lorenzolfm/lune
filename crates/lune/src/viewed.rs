@@ -15,6 +15,7 @@ use lune_domain::projects::{
     Arranged, Grouped, LAYOUT_VIEWS_MAX, Opens, ProjectId, Size, ViewId, WorktreeId,
 };
 use lune_protocol::ReadRowsCount;
+use lune_protocol::copy::{CatalogEntry, PaneState, ServiceState, format as copy_format};
 use luned::folder;
 use luned::log;
 use luned::mux::own::api::{self, typed};
@@ -40,7 +41,7 @@ use crate::attached::{
 use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
 use crate::fuzzy::SingleLine;
-use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
+use crate::host::{Event, Events, RuntimeFolder, no_service};
 use crate::machines::Machine;
 use crate::menu;
 use crate::moonlight;
@@ -62,10 +63,6 @@ use crate::visual::{
 const AGAIN: Duration = Duration::from_secs(1);
 
 const VIEW_DOT: &str = "●";
-
-const LOST: &str = "lost: lune-mux no longer holds it";
-
-const LOOKING: &str = "looking for it in lune-mux";
 
 const HERE: &str = "lune runs here";
 
@@ -981,7 +978,8 @@ impl Layout {
         if awaited_reached(self.awaiting, heard) {
             self.awaiting = None;
             let _ = self.sync_go_prefix();
-            self.drop_awaiting("luned refused the focus change", now);
+            let why = copy_format(CatalogEntry::Service(ServiceState::FocusRefused)).render();
+            self.drop_awaiting(&why, now);
         }
     }
 
@@ -1038,7 +1036,8 @@ impl Layout {
     fn stream_lost(&mut self, now: Instant) {
         self.go_prefix = GoPrefix::Idle;
         if self.awaiting.take().is_some() {
-            self.drop_awaiting("luned's layout stream was lost", now);
+            let why = copy_format(CatalogEntry::Service(ServiceState::ConnectionLost)).render();
+            self.drop_awaiting(&why, now);
         }
     }
 
@@ -1841,8 +1840,20 @@ impl Layout {
                     }
                     continue;
                 }
-                Found::Lost => LOST,
-                Found::Looking => LOOKING,
+                Found::Lost => {
+                    let message = copy_format(CatalogEntry::Pane(PaneState::SessionEnded)).render();
+                    let style = Style::new().fg(moonlight::MUTE);
+                    buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
+                    continue;
+                }
+                Found::Looking => {
+                    let message = copy_format(CatalogEntry::Pane(PaneState::Reconnecting))
+                        .summary()
+                        .to_owned();
+                    let style = Style::new().fg(moonlight::MUTE);
+                    buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
+                    continue;
+                }
                 Found::Sleeping { harness } => {
                     let message = format!("sleeping ({}) — press Enter to wake", harness.program());
                     let style = Style::new().fg(moonlight::MUTE);
@@ -2366,11 +2377,11 @@ impl Viewed {
     fn shown(&mut self) -> Result<(), String> {
         self.shown_at = Instant::now();
         let Some(folder) = self.folder.as_ref() else {
-            return self.lost(NO_LUNED.to_owned());
+            return self.lost(no_service());
         };
         let opened = match folder::open(folder.as_path()) {
             Ok(Some(opened)) => opened,
-            Ok(None) => return self.lost("luned has made no folder yet".to_owned()),
+            Ok(None) => return self.lost(no_service()),
             Err(refusal) => return self.lost(refusal.to_string()),
         };
         let (number, events) = (self.number, self.events.to_loop());
@@ -2884,7 +2895,11 @@ impl Viewed {
             }
             Heard::Refused { why, heard } => {
                 self.layout.heard_refused(heard, Instant::now());
-                Heeded::Note(format!("luned refused: {why}"))
+                log::say(&format!("luned refused layout request: {why}"));
+                Heeded::Note(format!(
+                    "{} ({why})",
+                    copy_format(CatalogEntry::Service(ServiceState::RequestRefused)).summary()
+                ))
             }
             Heard::Forgotten(why) => {
                 self.lose_stream(Instant::now());
@@ -2953,7 +2968,7 @@ impl Viewed {
 
     fn reach(&self) -> Result<Reach, String> {
         let Some(folder) = self.folder.as_ref() else {
-            return Err(NO_LUNED.to_owned());
+            return Err(no_service());
         };
         let destination = match self.at() {
             Where::Here { runs_in } => {
@@ -2965,7 +2980,7 @@ impl Viewed {
         };
         match folder::open(folder.as_path()) {
             Ok(Some(luned)) => Ok(Reach::On { luned, destination }),
-            Ok(None) => Err("luned has made no folder yet".to_owned()),
+            Ok(None) => Err(no_service()),
             Err(refusal) => Err(refusal.to_string()),
         }
     }
@@ -2977,10 +2992,18 @@ impl Viewed {
         let framed = match seen {
             Seen::Frame(framed) => framed,
             Seen::Copied(held) => return held.take(|copied| self.seen_copied(watcher, copied)),
-            Seen::Refused(why) => return Heeded::Note(format!("lune-mux refused: {why}")),
+            Seen::Refused(why) => {
+                log::say(&format!("lune-mux refused viewer request: {why}"));
+                return Heeded::Note(
+                    copy_format(CatalogEntry::Pane(PaneState::ActionRefused)).render(),
+                );
+            }
             Seen::Lost(why) => {
                 self.unwatch();
-                return Heeded::Note(format!("lune's viewer: {why}"));
+                log::say(&format!("viewer connection lost: {why}"));
+                return Heeded::Note(
+                    copy_format(CatalogEntry::Pane(PaneState::Reconnecting)).render(),
+                );
             }
         };
         if !watching.showing.contains(&framed.frame().terminal()) {
@@ -2991,7 +3014,8 @@ impl Viewed {
             Ok(false) => Heeded::Quiet,
             Err(why) => {
                 self.unwatch();
-                Heeded::Note(format!("lune-mux said what lune cannot follow: {why}"))
+                log::say(&format!("lune-mux sent invalid frame update: {why}"));
+                Heeded::Note(copy_format(CatalogEntry::Pane(PaneState::UnexpectedOutput)).render())
             }
         })
     }
@@ -4318,7 +4342,7 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(row(&buffer, 2, 1, 9), "lost: lu");
+        assert_eq!(row(&buffer, 2, 1, 9), "Terminal");
         assert_eq!(row(&buffer, 2, 11, 19), "lune run");
     }
 

@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use lune_domain::flows::GitOid;
 use lune_domain::projects::Dir;
 use lune_domain::reviews::CommentCounts;
+use lune_protocol::copy::{CatalogEntry, ReviewPostState, format as copy_format};
 use lune_protocol::github::GitHubPullPage;
 use luned::review_post::{
     InspectedReviewPost, Inspection, PostOutcome, PostedReview, ReadyToPost, Submission, Unposted,
@@ -28,7 +29,12 @@ use crate::sidebar::{self, ACCENT, ERROR};
 
 const TITLE: &str = "Post review comments";
 
-const CHECKING: &str = "Reading review.json and pull request head from GitHub…";
+fn checking_copy() -> String {
+    format!(
+        "{}…",
+        copy_format(CatalogEntry::ReviewPost(ReviewPostState::Checking)).summary()
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReviewPostId(NonZeroU64);
@@ -308,8 +314,10 @@ impl ReviewPost {
             Ok(PostOutcome::HeadMoved(moved)) => {
                 if ready.head_moved() {
                     Stage::Failed(
-                        "Review may have been posted: daemon reported head moved after outdated confirmation"
-                            .to_owned(),
+                        copy_format(CatalogEntry::ReviewPost(
+                            ReviewPostState::HeadMovedAfterConfirm,
+                        ))
+                        .render(),
                     )
                 } else {
                     match ready.with_moved_head(moved) {
@@ -321,10 +329,14 @@ impl ReviewPost {
                     }
                 }
             }
-            Ok(PostOutcome::Changed) => Stage::Failed(
-                "review.json changed since inspection; reopen to review the updated comments.\n\nEvery finding remains unposted."
-                    .to_owned(),
-            ),
+            Ok(PostOutcome::Changed) => {
+                let copy = copy_format(CatalogEntry::ReviewPost(ReviewPostState::ReviewChanged));
+                Stage::Failed(format!(
+                    "{}.\n{}\n\nEvery finding remains unposted.",
+                    copy.summary(),
+                    copy.hint()
+                ))
+            }
             Err(Unposted::Refused(why)) => {
                 Stage::Failed(format!("{why}\n\nEvery finding remains unposted."))
             }
@@ -418,7 +430,8 @@ impl ReviewPost {
         let (keys, spinner_visible): (Vec<(Hint, &'static str)>, bool) = match &self.stage {
             Stage::Checking => {
                 let header = menu::wrap(&right, inner, accent_bold);
-                let body = menu::waiting(CHECKING, inner, dim, sidebar::frame(wall));
+                let checking = checking_copy();
+                let body = menu::waiting(&checking, inner, dim, sidebar::frame(wall));
                 let visible =
                     is_spinner_visible(inner, &body, content_room.saturating_sub(header.len()));
                 append_fitted(&mut lines, header, body, content_room);
@@ -658,7 +671,8 @@ pub fn on_quit(page: &GitHubPullPage, outcome: &Result<PostOutcome, Unposted>) -
             short_sha(moved.live()),
         ),
         Ok(PostOutcome::Changed) => format!(
-            "lune: post comments on {target} stopped: review.json changed since inspection; nothing posted"
+            "lune: post comments on {target} stopped: {}",
+            copy_format(CatalogEntry::ReviewPost(ReviewPostState::ReviewChanged)).render()
         ),
         Err(Unposted::Refused(why)) => format!(
             "lune: post comments on {target} refused: {} (every finding remains unposted)",
@@ -861,11 +875,16 @@ mod tests {
         changed_modal.posted(Ok(PostOutcome::Changed));
         let changed_screen = rendered(&changed_modal);
         assert!(
-            changed_screen.contains("review.json changed"),
+            changed_screen.contains("Review findings changed"),
             "{changed_screen}"
         );
         assert!(
             changed_screen.contains("Every finding remains unposted"),
+            "{changed_screen}"
+        );
+        assert_eq!(
+            lune_protocol::copy::has_banned_term(&changed_screen),
+            None,
             "{changed_screen}"
         );
     }

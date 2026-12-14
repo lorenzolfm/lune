@@ -17,6 +17,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use lune_domain::projects::WorktreeId;
+use lune_protocol::copy::{CatalogEntry, UpdateState, format as copy_format};
 
 use crate::brief::BoxRoom;
 use crate::daemon;
@@ -214,14 +215,22 @@ impl Plan {
                 });
             let line = match program {
                 Program::Lune => {
-                    format!("this lune starts again{to}, keeping its layout and focus")
+                    format!("This Lune restarts{to}, keeping its layout and focus")
                 }
-                Program::Luned if self.has(Program::Mux) => format!("luned restarts{to}"),
-                Program::Luned => {
-                    format!("luned restarts{to}; terminals live in lune-mux, so they keep running")
-                }
+                Program::Luned if self.has(Program::Mux) => format!(
+                    "{}{to}",
+                    copy_format(CatalogEntry::Update(UpdateState::ServiceRestarting)).summary()
+                ),
+                Program::Luned => format!(
+                    "{}{to}",
+                    copy_format(CatalogEntry::Update(
+                        UpdateState::ServiceRestartingKeepTerminals
+                    ))
+                    .summary()
+                ),
                 Program::Mux => format!(
-                    "lune-mux restarts{to}: every terminal restarts, and agents are resumed"
+                    "{}{to}",
+                    copy_format(CatalogEntry::Update(UpdateState::TerminalsRestarting)).summary()
                 ),
             };
             does.push(line);
@@ -886,16 +895,22 @@ pub fn mux_said(updated: &UpdateMuxResponse) -> Result<String, String> {
                 .as_ref()
                 .map_or_else(String::new, |from| format!("{from} → "));
             Ok(format!(
-                "lune-mux {from}{to}: every terminal restarts, and agents are resumed"
+                "{} ({from}{to})",
+                copy_format(CatalogEntry::Update(UpdateState::TerminalsUpdated)).summary()
             ))
         }
         Some(Did::Kept(())) => Ok(format!(
-            "lune-mux runs {to}, the build installed, so it keeps running"
+            "{} ({to})",
+            copy_format(CatalogEntry::Update(UpdateState::TerminalsUpToDate)).summary()
         )),
         Some(Did::NoneRan(())) => Ok(format!(
-            "no lune-mux runs, so the next one starts from {to}"
+            "{} ({to})",
+            copy_format(CatalogEntry::Update(UpdateState::TerminalsNotRunning)).summary()
         )),
-        None => Err(format!("luned said not what it did to lune-mux {to}")),
+        None => {
+            luned::log::say(&format!("luned said not what it did to lune-mux {to}"));
+            Err(copy_format(CatalogEntry::Update(UpdateState::TerminalsStatusUnknown)).render())
+        }
     }
 }
 
@@ -1010,7 +1025,7 @@ mod tests {
         let does = plan.does();
         assert!(
             does.iter()
-                .any(|line| line.contains("every terminal restarts")),
+                .any(|line| line.contains("Terminal sessions restart")),
             "{does:?}"
         );
         assert!(
