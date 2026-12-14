@@ -888,6 +888,7 @@ enum OwnedStepRunner {
     Antigravity(Option<SessionId>),
     PiFresh(PathBuf),
     PiResume(SessionId),
+    Codex(Option<SessionId>),
 }
 
 impl OwnedStepRunner {
@@ -900,6 +901,7 @@ impl OwnedStepRunner {
             FlowHarness::ClaudeCode => Ok(OwnedStepRunner::ClaudeCode(None)),
             FlowHarness::Antigravity => Ok(OwnedStepRunner::Antigravity(None)),
             FlowHarness::Pi => store.pi_session_file(stamp).map(OwnedStepRunner::PiFresh),
+            FlowHarness::Codex => Ok(OwnedStepRunner::Codex(None)),
         }
     }
 
@@ -908,6 +910,7 @@ impl OwnedStepRunner {
             FlowHarness::ClaudeCode => OwnedStepRunner::ClaudeCode(Some(session)),
             FlowHarness::Antigravity => OwnedStepRunner::Antigravity(Some(session)),
             FlowHarness::Pi => OwnedStepRunner::PiResume(session),
+            FlowHarness::Codex => OwnedStepRunner::Codex(Some(session)),
         }
     }
     fn as_runner(&self) -> ops::StepRunner<'_> {
@@ -916,14 +919,15 @@ impl OwnedStepRunner {
             OwnedStepRunner::Antigravity(session) => ops::StepRunner::Antigravity(session.as_ref()),
             OwnedStepRunner::PiFresh(path) => ops::StepRunner::Pi(ops::PiStep::Fresh(path)),
             OwnedStepRunner::PiResume(session) => ops::StepRunner::Pi(ops::PiStep::Resume(session)),
+            OwnedStepRunner::Codex(session) => ops::StepRunner::Codex(session.as_ref()),
         }
     }
 
     fn resumed_session(&self) -> Option<&SessionId> {
         match self {
-            OwnedStepRunner::ClaudeCode(session) | OwnedStepRunner::Antigravity(session) => {
-                session.as_ref()
-            }
+            OwnedStepRunner::ClaudeCode(session)
+            | OwnedStepRunner::Antigravity(session)
+            | OwnedStepRunner::Codex(session) => session.as_ref(),
             OwnedStepRunner::PiResume(session) => Some(session),
             OwnedStepRunner::PiFresh(_) => None,
         }
@@ -3594,7 +3598,7 @@ impl Actor {
                 FlowHarness::Antigravity => {
                     agy_auth.expect("paused Antigravity takeover pre-resolved auth")
                 }
-                FlowHarness::ClaudeCode | FlowHarness::Pi => {
+                FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => {
                     AuthResolution::Ready(AuthEnv::default())
                 }
             };
@@ -3644,7 +3648,7 @@ impl Actor {
                     Ok(()) => {
                         let auth = match terminal.harness {
                             FlowHarness::Antigravity => crate::agy_auth::resolve_for_take_over(),
-                            FlowHarness::ClaudeCode | FlowHarness::Pi => {
+                            FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => {
                                 AuthResolution::Ready(AuthEnv::default())
                             }
                         };
@@ -3773,7 +3777,7 @@ impl Actor {
                             };
                         }
                     },
-                    FlowHarness::ClaudeCode | FlowHarness::Pi => MuxEnv::new(),
+                    FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => MuxEnv::new(),
                 };
                 if let Some(step_stamp) = step_stamp {
                     let var = MuxEnvVar::parse(STEP_STAMP_ENV, step_stamp.as_str())

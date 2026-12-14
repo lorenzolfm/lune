@@ -911,11 +911,14 @@ mod tests {
                 skills: lune_domain::flows::ShipReviewSkills::Default,
             }))
         );
-        let codex_ship =
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex), None).unwrap_err();
-        assert!(
-            codex_ship.starts_with("no flow runs on codex: "),
-            "{codex_ship}"
+        assert_eq!(
+            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex), None),
+            Ok(Mode::Ship(ShipOptions {
+                flow: None,
+                mode: FlowMode::Unattended,
+                harness: FlowHarness::Codex,
+                skills: lune_domain::flows::ShipReviewSkills::Default,
+            }))
         );
 
         let open_codex = Mode::open(Some(StartHarness::Codex));

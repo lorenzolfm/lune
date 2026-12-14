@@ -105,7 +105,7 @@ pub fn agent(harness: Harness) -> Option<&'static str> {
         Harness::Pi => Some("pi"),
         Harness::Antigravity => Some("agy"),
         Harness::Codex => Some("codex"),
-        Harness::Unspecified => None,
+        Harness::Custom | Harness::Unspecified => None,
     }
 }
 
