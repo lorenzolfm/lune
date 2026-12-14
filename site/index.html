@@ -62,13 +62,21 @@
           <span class="chrome-spacer"></span>
         </div>
         <figure class="terminal-figure">
-          <img
-            src="assets/lune.png"
-            alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
-            width="1400"
-            height="760"
-            decoding="async"
-          >
+          <picture>
+            <source
+              type="image/webp"
+              srcset="assets/lune-700.webp 700w, assets/lune-980.webp 980w, assets/lune.webp 1400w"
+              sizes="(max-width: 480px) calc(100vw - 32px), (max-width: 1024px) calc(100vw - 48px), 976px"
+            >
+            <img
+              src="assets/lune.png"
+              alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
+              width="1400"
+              height="760"
+              decoding="async"
+              fetchpriority="high"
+            >
+          </picture>
         </figure>
       </div>
     </section>
