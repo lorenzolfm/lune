@@ -7,7 +7,8 @@ pub use lune_voice::{Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth, speakers_there,
+    Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, microphone_there,
+    mouth, speakers_there,
 };
 
 use crate::speech::Spoken;
@@ -43,6 +44,11 @@ pub fn ears(_: Voiced, model: SpeechFile) -> Ears {
 #[cfg(feature = "voice")]
 pub fn mouth(_: Voiced, files: VoiceFiles) -> Mouth {
     Mouth::new(files)
+}
+
+#[cfg(feature = "voice")]
+pub fn microphone_there(_: Voiced) -> Result<(), String> {
+    lune_voice::microphone_there()
 }
 
 #[cfg(feature = "voice")]

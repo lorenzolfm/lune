@@ -118,7 +118,17 @@ fn all(pins: &[Pin], wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(),
 
 fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(), String> {
     let path = pin.path()?;
-    if pin.whole(&path) {
+    fetching_at(pin, &path, pin.url, wanted, tell)
+}
+
+fn fetching_at(
+    pin: &Pin,
+    path: &Path,
+    url: &str,
+    wanted: &Wanted,
+    tell: &(dyn Fn(u64) + Sync),
+) -> Result<(), String> {
+    if pin.whole(path) {
         return Ok(());
     }
     let folder = path.parent().ok_or("the model is kept in no folder")?;
@@ -157,7 +167,7 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
     if !locked {
         return Err("another fetch held the model lock too long".to_owned());
     }
-    if pin.whole(&path) {
+    if pin.whole(path) {
         return Ok(());
     }
     let fetched = if pin.whole(&part) {
@@ -171,8 +181,10 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
             "--show-error",
             "--retry",
             "3",
+            "-C",
+            "-",
         ]);
-        curl.arg("--output").arg(&part).arg(pin.url);
+        curl.arg("--output").arg(&part).arg(url);
         let held = lock
             .try_clone()
             .map_err(|error| format!("the model takes no lock: {error}"))?;
@@ -203,39 +215,48 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
             Err(error) => Err(format!("lune fetches the model with curl: {error}")),
         }
     };
-    let checked = fetched.and_then(|()| check(pin, &part, wanted));
-    let kept = checked.and_then(|()| {
-        fs::rename(&part, &path).map_err(|error| format!("the model is not kept: {error}"))
-    });
-    if kept.is_err() {
-        let _ = fs::remove_file(&part);
+    fetched?;
+    if let Err(error) = check(pin, &part, wanted) {
+        let why = match error {
+            CheckError::Mismatch(why) => {
+                let _ = fs::remove_file(&part);
+                why
+            }
+            CheckError::Other(why) => why,
+        };
+        return Err(why);
     }
-    kept
+    fs::rename(&part, path).map_err(|error| format!("the model is not kept: {error}"))
 }
 
-fn check(pin: &Pin, file: &Path, wanted: &Wanted) -> Result<(), String> {
+enum CheckError {
+    Mismatch(String),
+    Other(String),
+}
+
+fn check(pin: &Pin, file: &Path, wanted: &Wanted) -> Result<(), CheckError> {
     let bytes = fs::metadata(file)
-        .map_err(|error| format!("the model is gone: {error}"))?
+        .map_err(|error| CheckError::Other(format!("the model is gone: {error}")))?
         .len();
     if bytes != pin.bytes {
-        return Err(format!(
+        return Err(CheckError::Mismatch(format!(
             "{} came {bytes} bytes long, and not {}",
             pin.file, pin.bytes
-        ));
+        )));
     }
     let mut sum = Command::new(SUM[0]);
     sum.args(&SUM[1..]).arg(file);
     let said = program::run_while(&mut sum, CHECK, wanted)
-        .map_err(|error| format!("{}: {error}", SUM[0]))?
-        .ok_or("given up")?
+        .map_err(|error| CheckError::Other(format!("{}: {error}", SUM[0])))?
+        .ok_or_else(|| CheckError::Other("given up".to_owned()))?
         .answer()
-        .map_err(|why| format!("{}: {why}", SUM[0]))?;
+        .map_err(|why| CheckError::Other(format!("{}: {why}", SUM[0])))?;
     match String::from_utf8_lossy(&said).split_whitespace().next() {
         Some(sum) if sum == pin.sha256 => Ok(()),
-        _ => Err(format!(
+        _ => Err(CheckError::Mismatch(format!(
             "the {} that came is not lune's pin: its SHA-256 differs",
             pin.file
-        )),
+        ))),
     }
 }
 
@@ -288,5 +309,94 @@ mod tests {
         };
         let why = "this machine has no speakers".to_owned();
         assert_eq!(fetched, Fetched::Ended(Err(why)));
+    }
+
+    #[test]
+    fn part_file_is_kept_on_cancel_and_network_error_and_deleted_on_sha256_mismatch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+
+        fs::write(&part, b"partial").unwrap();
+        let (cancel, wanted) = program::cancel();
+        cancel.give_up();
+        let pin = Pin {
+            file: "model.gguf",
+            url: "http://127.0.0.1:1/model.gguf",
+            bytes: 16,
+            sha256: "0000",
+        };
+        let cancelled = fetching_at(&pin, &path, pin.url, &wanted, &|_| {});
+        assert_eq!(cancelled, Err("given up".to_owned()));
+        assert_eq!(fs::read(&part).unwrap(), b"partial");
+
+        let (_cancel, wanted) = program::cancel();
+        let network_err = fetching_at(&pin, &path, pin.url, &wanted, &|_| {});
+        assert!(
+            network_err
+                .as_ref()
+                .is_err_and(|why| why.starts_with("curl:")),
+            "{network_err:?}"
+        );
+        assert_eq!(fs::read(&part).unwrap(), b"partial");
+
+        fs::write(&part, b"0123456789abcdef").unwrap();
+        let mismatch = fetching_at(&pin, &path, pin.url, &wanted, &|_| {});
+        assert!(
+            mismatch
+                .as_ref()
+                .is_err_and(|why| why.contains("SHA-256 differs")),
+            "{mismatch:?}"
+        );
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn curl_resumes_from_existing_part_file() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let body = b"hello resumable model";
+        let sha256 = "f6c85a21641291a0c7f88b837f4b5ea7dec05d1d775290f721d7cf90f9a98602";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            let text = String::from_utf8_lossy(&request[..read]);
+            assert!(
+                text.contains("Range: bytes=6-"),
+                "expected curl -C - range header, got: {text}"
+            );
+            let rest = &body[6..];
+            let response = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len() - 1,
+                body.len(),
+                rest.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(rest).unwrap();
+        });
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+        fs::write(&part, &body[..6]).unwrap();
+
+        let url = format!("http://{addr}/model.gguf");
+        let pin = Pin {
+            file: "model.gguf",
+            url: "",
+            bytes: body.len() as u64,
+            sha256,
+        };
+        let (_cancel, wanted) = program::cancel();
+        let result = fetching_at(&pin, &path, &url, &wanted, &|_| {});
+        server.join().unwrap();
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(!part.exists());
     }
 }

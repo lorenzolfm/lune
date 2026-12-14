@@ -100,6 +100,10 @@ impl Mouth {
     }
 }
 
+pub fn microphone_there(voiced: Voiced) -> Result<(), String> {
+    match voiced.0 {}
+}
+
 pub fn speakers_there(voiced: Voiced) -> Result<(), String> {
     match voiced.0 {}
 }

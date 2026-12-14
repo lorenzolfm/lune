@@ -5,19 +5,28 @@ use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, SupportedStrea
 
 pub const RATE: u32 = 16_000;
 
+const NO_MICROPHONE: &str =
+    "no microphone was found on this machine; connect or enable one to dictate";
+
+const UNUSABLE_MICROPHONE: &str =
+    "the microphone could not be read; check that an audio input is enabled and permitted";
+
 pub type Samples = Result<Vec<f32>, String>;
 
 pub struct Mic {
     _stream: Stream,
 }
 
+pub fn microphone_there() -> Result<(), String> {
+    let device = default_input()?;
+    chosen(&device)
+        .map(drop)
+        .map_err(|_| UNUSABLE_MICROPHONE.to_owned())
+}
+
 impl Mic {
     pub fn open(heard: Sender<Samples>) -> Result<Mic, String> {
-        crate::hush::alsa_errors();
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or("this machine has no microphone")?;
+        let device = default_input()?;
         let config = chosen(&device)?;
         let stream = match config.sample_format() {
             SampleFormat::F32 => stream::<f32>(&device, &config, heard),
@@ -36,6 +45,13 @@ impl Mic {
             .map_err(|error| format!("the microphone does not start: {error}"))?;
         Ok(Mic { _stream: stream })
     }
+}
+
+fn default_input() -> Result<Device, String> {
+    crate::hush::alsa_errors();
+    cpal::default_host()
+        .default_input_device()
+        .ok_or_else(|| NO_MICROPHONE.to_owned())
 }
 
 fn chosen(device: &Device) -> Result<SupportedStreamConfig, String> {
@@ -183,5 +199,16 @@ mod tests {
         down.push([1.0, 0.0, 0.5].into_iter(), &mut taken);
         down.push([0.5].into_iter(), &mut taken);
         assert_eq!(taken, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn microphone_there_errors_use_plain_language() {
+        if let Err(why) = microphone_there() {
+            assert!(
+                why == NO_MICROPHONE || why == UNUSABLE_MICROPHONE,
+                "unexpected microphone error: {why}"
+            );
+            assert!(!why.contains("cpal"), "{why}");
+        }
     }
 }

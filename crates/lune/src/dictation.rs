@@ -99,6 +99,8 @@ pub enum Keyed {
     Changed,
     Close,
     Dictate,
+    Download,
+    CancelFetch,
 }
 
 #[derive(Debug)]
@@ -109,6 +111,7 @@ pub struct Dictation {
 
 #[derive(Debug)]
 enum Stage {
+    Confirm,
     Fetching(u64),
     Fetched,
     Hearing(Hearing),
@@ -188,6 +191,13 @@ impl Dictation {
         }
     }
 
+    pub fn confirm(number: NonZeroU64) -> Self {
+        Dictation {
+            number,
+            stage: Stage::Confirm,
+        }
+    }
+
     pub fn fetching(number: NonZeroU64, got: u64) -> Self {
         Dictation {
             number,
@@ -225,7 +235,29 @@ impl Dictation {
                     Keyed::Nothing
                 };
             }
-            Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => {
+            Stage::Confirm => {
+                return if !pressed {
+                    Keyed::Nothing
+                } else if chord == (KeyCode::Enter, KeyModifiers::NONE) {
+                    Keyed::Download
+                } else if closes {
+                    Keyed::Close
+                } else {
+                    Keyed::Nothing
+                };
+            }
+            Stage::Fetching(_) => {
+                return if !pressed {
+                    Keyed::Nothing
+                } else if closes {
+                    Keyed::CancelFetch
+                } else if chord == KEY {
+                    Keyed::Dictate
+                } else {
+                    Keyed::Close
+                };
+            }
+            Stage::Fetched | Stage::Wrong(_) => {
                 return match (pressed, chord == KEY) {
                     (true, true) => Keyed::Dictate,
                     (true, false) => Keyed::Close,
@@ -312,7 +344,7 @@ impl Dictation {
                 None
             }
             Stage::Naming { said, ending } => Some(Dictated::of(said.clone(), &skills, ending)),
-            Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => None,
+            Stage::Confirm | Stage::Fetching(_) | Stage::Fetched | Stage::Wrong(_) => None,
         }
     }
 
@@ -348,6 +380,7 @@ impl Dictation {
             return cadence;
         };
         let ((mut lines, keys, right), spinner) = match &self.stage {
+            Stage::Confirm => (confirm(inner), None),
             Stage::Fetching(got) => (fetching(*got, inner), None),
             Stage::Fetched => {
                 let said = "The speech model is in. Hold Alt r and talk, or tap it to talk \
@@ -496,6 +529,19 @@ fn written(said: &str, skills: &Skills) -> Written {
 
 type Shown = (Vec<Line<'static>>, Vec<(Hint, &'static str)>, String);
 
+fn confirm(inner: usize) -> Shown {
+    let said = format!(
+        "Dictation needs lune's speech model ({} MB), downloaded once from Hugging Face.",
+        speech::BYTES / 1_000_000
+    );
+    let lines = menu::wrap(&said, inner, Style::new());
+    (
+        lines,
+        vec![(Hint::Enter, "Download"), (Hint::Esc, "Cancel")],
+        String::new(),
+    )
+}
+
 fn fetching(got: u64, inner: usize) -> Shown {
     let said = format!(
         "lune fetches its speech model, once: {} of {} MB, from Hugging Face. It goes on \
@@ -507,7 +553,11 @@ fn fetching(got: u64, inner: usize) -> Shown {
     lines.push(Line::default());
     lines.push(progress(got, speech::BYTES, inner));
     let percent = got.saturating_mul(100) / speech::BYTES.max(1);
-    (lines, vec![(Hint::AnyKey, "Close")], format!("{percent}%"))
+    (
+        lines,
+        vec![(Hint::Esc, "Cancel"), (Hint::AnyOtherKey, "Close")],
+        format!("{percent}%"),
+    )
 }
 
 fn wrong(why: &str, inner: usize) -> Shown {
@@ -1027,10 +1077,69 @@ mod tests {
                 "│                                                          │",
                 "│ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ │",
                 "│                                                          │",
-                "│ <any key> - Close                                        │",
+                "│ <ESC> - Cancel, <any other key> - Close                  │",
                 "╰──────────────────────────────────────────────────────────╯",
                 Z,
             ]
+        );
+    }
+
+    #[test]
+    fn confirm_shows_size_and_source_and_handles_enter_and_esc() {
+        let at = Instant::now();
+        let mut dictation = Dictation::confirm(NonZeroU64::MIN);
+        assert!(!dictation.turning());
+        assert!(!dictation.hearing_now());
+        let drawn = shown(&dictation, 60, 10, at).join("\n");
+        assert!(drawn.contains("731 MB"), "{drawn}");
+        assert!(drawn.contains("Hugging Face"), "{drawn}");
+        assert!(drawn.contains("<ENTER> - Download"), "{drawn}");
+        assert!(drawn.contains("<ESC> - Cancel"), "{drawn}");
+
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            dictation.key(
+                &KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+                at
+            ),
+            Keyed::Nothing
+        );
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Enter, KeyModifiers::NONE), at),
+            Keyed::Download
+        );
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Esc, KeyModifiers::NONE), at),
+            Keyed::Close
+        );
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Char('c'), KeyModifiers::CONTROL), at),
+            Keyed::Close
+        );
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_cancel_fetch_while_other_keys_close_without_cancelling() {
+        let at = Instant::now();
+        let mut dictation = Dictation::fetching(NonZeroU64::MIN, 0);
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Esc, KeyModifiers::NONE), at),
+            Keyed::CancelFetch
+        );
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Char('c'), KeyModifiers::CONTROL), at),
+            Keyed::CancelFetch
+        );
+        assert_eq!(
+            dictation.key(&pressed(KeyCode::Char('x'), KeyModifiers::NONE), at),
+            Keyed::Close
+        );
+        assert_eq!(
+            dictation.key(&alt_r(KeyEventKind::Press), at),
+            Keyed::Dictate
         );
     }
 
