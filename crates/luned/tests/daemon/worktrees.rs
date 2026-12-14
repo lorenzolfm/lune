@@ -629,9 +629,10 @@ fn a_ship_start_github_refuses_for_its_rate_limit_fails_saying_so_and_is_journal
         &bare,
         &["config", &format!("url.{}.insteadOf", up.display()), github],
     );
-    let resets = 17 * 3600 + 46 * 60;
+    let resets = crate::flows::unix_now() + 600;
     host.gh.graphql_resets_at(resets);
     host.gh.limit_every_ask();
+    let clock = lune_domain::flows::utc_clock(resets + luned::github_quota::RESET_SPARE_SECS);
 
     let link = "https://github.com/o/n/pull/1204";
     let ran = started_args(
@@ -650,7 +651,9 @@ fn a_ship_start_github_refuses_for_its_rate_limit_fails_saying_so_and_is_journal
     );
     assert!(why.contains("API rate limit already exceeded"), "{why}");
     assert!(
-        why.ends_with("GitHub's rate limit stops it until 17:46 UTC, so start it again then"),
+        why.ends_with(&format!(
+            "GitHub's rate limit stops it until {clock} UTC, so start it again then"
+        )),
         "{why}"
     );
     let events = crate::journal::journal(host.vars(), &["--kind", "flow_not_started"]);

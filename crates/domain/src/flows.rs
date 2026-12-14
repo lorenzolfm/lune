@@ -106,6 +106,7 @@ const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
 
 const TAKEN_OVER_FAILED_ADVICE: &str = "resume once you finish, or retry to start over";
+const TAKEN_OVER_LIMIT_ADVICE: &str = "resume once you finish and GitHub's rate limit resets";
 
 const CONTINUE_REBASE_PROMPT: &str = "Continue resolving the rebase conflicts in this \
     worktree, run local tests and checks to verify, and complete the rebase with \
@@ -179,6 +180,7 @@ const _: () = {
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_RETRY_ADVICE.len() <= ADVICE_BYTES_MAX);
@@ -3825,6 +3827,11 @@ impl PauseState {
             {
                 (Remedy::Resume, TAKEN_OVER_FAILED_ADVICE)
             }
+            PauseBody::Stopped { .. }
+                if self.is_taken_over() && self.reason == PauseReason::GitHubRateLimited =>
+            {
+                (Remedy::Resume, TAKEN_OVER_LIMIT_ADVICE)
+            }
             PauseBody::Stopped { .. } => self.reason.remedy(),
         }
     }
@@ -6013,6 +6020,15 @@ impl FlowRun {
                 assert_eq!(self.merge_race_repolls, 0);
             }
         }
+        if let FlowPhase::Paused(paused) = &self.phase
+            && paused.limit_resets_at_secs.is_some()
+        {
+            assert_eq!(
+                paused.reason,
+                PauseReason::GitHubRateLimited,
+                "only a rate limit wait keeps a reset"
+            );
+        }
         let phase = self.validate_phase();
         assert!(phase.is_ok(), "flow phase invariant broken: {phase:?}");
     }
@@ -6161,14 +6177,6 @@ impl FlowRun {
             FlowPhase::Paused(paused) => paused.github_limit(),
             _ => None,
         }
-    }
-
-    #[must_use]
-    pub fn github_limit_reset(&self, now_secs: u64) -> bool {
-        matches!(
-            self.github_limit(),
-            Some(GitHubLimit::Resets { at_secs }) if at_secs <= now_secs
-        )
     }
 
     #[must_use]
@@ -12083,7 +12091,6 @@ mod tests {
         assert_eq!(title, "Flow waits for GitHub's rate limit");
         let run = registry.get(wt(1)).unwrap();
         assert_eq!(run.github_limit(), Some(GitHubLimit::Unread));
-        assert!(!run.github_limit_reset(u64::MAX));
         let summary = registry.summary(wt(1)).unwrap();
         assert_eq!(summary.badge, "GitHub rate limit");
         assert!(!summary.status.needs_you());
@@ -12104,8 +12111,6 @@ mod tests {
                 at_secs: resets_at_secs
             })
         );
-        assert!(!run.github_limit_reset(resets_at_secs - 1));
-        assert!(run.github_limit_reset(resets_at_secs));
         let detail = registry.summary(wt(1)).unwrap().detail.unwrap();
         assert!(
             detail.starts_with("waiting for GitHub's rate limit until 18:20 UTC: gh pr merge"),
@@ -12166,8 +12171,13 @@ mod tests {
         );
         let run = registry.get(wt(1)).unwrap();
         assert_eq!(run.github_limit(), None);
-        assert!(!run.github_limit_reset(u64::MAX));
-        assert!(registry.summary(wt(1)).unwrap().status.needs_you());
+        let summary = registry.summary(wt(1)).unwrap();
+        assert!(summary.status.needs_you());
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.contains(&format!("{ADVICE_LEAD}{TAKEN_OVER_LIMIT_ADVICE}")),
+            "a taken-over wait no longer says it resumes itself: {detail}"
+        );
     }
 
     #[test]

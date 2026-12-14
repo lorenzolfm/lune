@@ -84,8 +84,8 @@ pub fn resets_at(refused: &str, quotas: Result<Quotas, String>, now_secs: u64) -
             } else {
                 quotas.core
             };
-            if quota.reset > now_secs {
-                quota.reset + RESET_SPARE_SECS
+            if quota.is_low() && quota.reset > now_secs {
+                quota.reset.saturating_add(RESET_SPARE_SECS)
             } else {
                 now_secs + SECONDARY_WAIT_SECS
             }
@@ -116,7 +116,35 @@ mod tests {
             2000 + RESET_SPARE_SECS
         );
         let rest = "gh api: API rate limit exceeded for user ID 1. (HTTP 403)";
-        assert_eq!(resets_at(rest, Ok(quotas), 900), 1000 + RESET_SPARE_SECS);
+        let spent = Quotas {
+            core: Quota {
+                remaining: 0,
+                ..quotas.core
+            },
+            ..quotas
+        };
+        assert_eq!(resets_at(rest, Ok(spent), 900), 1000 + RESET_SPARE_SECS);
+    }
+
+    #[test]
+    fn a_quota_read_with_plenty_left_has_reset_since_the_refusal_so_waits_a_while() {
+        let quotas = parse(SAID).unwrap();
+        let rest = "gh api: API rate limit exceeded for user ID 1. (HTTP 403)";
+        assert!(!quotas.core.is_low());
+        assert_eq!(resets_at(rest, Ok(quotas), 900), 900 + SECONDARY_WAIT_SECS);
+        let reset_since = Quotas {
+            graphql: Quota {
+                remaining: 4999,
+                reset: 1500 + 3600,
+                ..quotas.graphql
+            },
+            ..quotas
+        };
+        let graphql = "GraphQL: API rate limit already exceeded for user ID 1.";
+        assert_eq!(
+            resets_at(graphql, Ok(reset_since), 1500),
+            1500 + SECONDARY_WAIT_SECS
+        );
     }
 
     #[test]
@@ -144,6 +172,17 @@ mod tests {
             ..quotas
         };
         assert_eq!(resets_at(graphql, Ok(far), 2500), 2500 + WAIT_SECS_MAX);
+        let unbounded = Quotas {
+            graphql: Quota {
+                reset: u64::MAX,
+                ..quotas.graphql
+            },
+            ..quotas
+        };
+        assert_eq!(
+            resets_at(graphql, Ok(unbounded), 2500),
+            2500 + WAIT_SECS_MAX
+        );
     }
 
     #[test]

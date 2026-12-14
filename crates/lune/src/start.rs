@@ -482,7 +482,12 @@ fn limit_hint(why: String) -> String {
     let Ok(quotas) = luned::github_quota::read_within(luned::github_quota::READ_SOON) else {
         return format!("{why}; GitHub's rate limit stops it, so start it again once that resets");
     };
-    let resets = lune_domain::flows::utc_clock(quotas.graphql.reset.max(quotas.core.reset));
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock reads after 1970")
+        .as_secs();
+    let resets_at_secs = luned::github_quota::resets_at(&why, Ok(quotas), now_secs);
+    let resets = lune_domain::flows::utc_clock(resets_at_secs);
     format!("{why}; GitHub's rate limit stops it until {resets} UTC, so start it again then")
 }
 
