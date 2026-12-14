@@ -2186,7 +2186,6 @@ mod tests {
                 )
             })
             .collect();
-        let start = std::time::Instant::now();
         let mut single_rows = 0usize;
         let mut single_bytes = 0usize;
         for frame in single_frames {
@@ -2201,11 +2200,8 @@ mod tests {
                 .map(|changed| row_bytes(&changed.row))
                 .sum::<usize>();
         }
-        let single_elapsed = start.elapsed();
         assert_eq!(single_rows, iterations);
-        println!(
-            "DELTA single-row 100x200 ({iterations} iters): rows_marshaled={single_rows}, bytes_cloned={single_bytes}, elapsed={single_elapsed:?}"
-        );
+        assert!(single_bytes > 0);
 
         let multi_frames: Vec<mux::Frame> = (0..iterations)
             .map(|i| {
@@ -2220,7 +2216,6 @@ mod tests {
                 changed(cols, rows, updates)
             })
             .collect();
-        let start = std::time::Instant::now();
         let mut multi_rows = 0usize;
         let mut multi_bytes = 0usize;
         for frame in multi_frames {
@@ -2235,10 +2230,7 @@ mod tests {
                 .map(|changed| row_bytes(&changed.row))
                 .sum::<usize>();
         }
-        let multi_elapsed = start.elapsed();
         assert_eq!(multi_rows, iterations * 10);
-        println!(
-            "DELTA 10-row 100x200 ({iterations} iters): rows_marshaled={multi_rows}, bytes_cloned={multi_bytes}, elapsed={multi_elapsed:?}"
-        );
+        assert!(multi_bytes > single_bytes);
     }
 }
