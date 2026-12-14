@@ -1743,6 +1743,7 @@ impl Thread {
                     .expect("a terminal's scrollback is counted in a u32"),
             };
             let drawn = self.screen.drawn().map_err(io::Error::other)?;
+            let mut groups = Vec::new();
             for &index in &ready {
                 let watcher = &mut self.watchers[index];
                 if watcher.back != 0 {
@@ -1753,17 +1754,22 @@ impl Thread {
                     watcher.owed = false;
                     continue;
                 };
-                let at = At::Bottom(drawn.draw());
-                let said = frame::said(self.key, drawn.view(), &since, flags);
-                match sent(&watcher.viewer.frames, said) {
-                    Sent::Taken => {
-                        watcher.shown = Some(Shown { at, flags });
-                        watcher.owed = false;
-                    }
-                    Sent::Full => watcher.owed = true,
-                    Sent::Closed => watcher.owed = false,
-                }
+                push_since_group(&mut groups, index, since);
             }
+            let draw = drawn.draw();
+            deliver_view_groups(
+                self.key,
+                &mut self.watchers,
+                drawn.view(),
+                flags,
+                groups,
+                |watcher| {
+                    watcher.shown = Some(Shown {
+                        at: At::Bottom(draw),
+                        flags,
+                    });
+                },
+            );
         }
         let mut views: Vec<(usize, Arc<View>)> = Vec::new();
         for &index in &ready {
@@ -1778,6 +1784,7 @@ impl Thread {
             }
         }
         let size = self.screen.size();
+        let mut batches: Vec<ScrolledBatch> = Vec::new();
         for &index in &ready {
             let watcher = &mut self.watchers[index];
             if watcher.back == 0 {
@@ -1813,18 +1820,41 @@ impl Thread {
                 watcher.owed = false;
                 continue;
             };
-            let said = frame::said(self.key, &view, &since, flags);
-            match sent(&watcher.viewer.frames, said) {
-                Sent::Taken => {
+            if let Some(batch) = batches
+                .iter_mut()
+                .find(|batch| Arc::ptr_eq(&batch.view, &view) && batch.flags == flags)
+            {
+                push_since_group(&mut batch.groups, index, since);
+            } else {
+                batches.push(ScrolledBatch {
+                    view,
+                    flags,
+                    groups: vec![SinceGroup {
+                        since,
+                        watchers: vec![index],
+                    }],
+                });
+            }
+        }
+        for batch in batches {
+            let view = &batch.view;
+            let flags = batch.flags;
+            deliver_view_groups(
+                self.key,
+                &mut self.watchers,
+                view,
+                flags,
+                batch.groups,
+                |watcher| {
                     watcher.shown = Some(Shown {
-                        at: At::Back { view, fresh: true },
+                        at: At::Back {
+                            view: Arc::clone(view),
+                            fresh: true,
+                        },
                         flags,
                     });
-                    watcher.owed = false;
-                }
-                Sent::Full => watcher.owed = true,
-                Sent::Closed => watcher.owed = false,
-            }
+                },
+            );
         }
         assert!(views.len() <= self.watchers.len());
         Ok(())
@@ -1990,6 +2020,89 @@ impl Drained {
             in_front = is_in_front();
         }
         Ok(in_front)
+    }
+}
+
+struct SinceGroup {
+    since: Since,
+    watchers: Vec<usize>,
+}
+
+struct ScrolledBatch {
+    view: Arc<View>,
+    flags: Flags,
+    groups: Vec<SinceGroup>,
+}
+
+fn push_since_group(groups: &mut Vec<SinceGroup>, watcher_index: usize, since: Since) {
+    if let Some(group) = groups.iter_mut().find(|group| group.since == since) {
+        group.watchers.push(watcher_index);
+    } else {
+        groups.push(SinceGroup {
+            since,
+            watchers: vec![watcher_index],
+        });
+    }
+}
+
+fn deliver_group(
+    watchers: &mut [Watcher],
+    group: &[usize],
+    frame: api::Frame,
+    mut on_taken: impl FnMut(&mut Watcher),
+) {
+    let Some((&last, rest)) = group.split_last() else {
+        return;
+    };
+    for &index in rest {
+        let watcher = &mut watchers[index];
+        match sent(&watcher.viewer.frames, frame.clone()) {
+            Sent::Taken => {
+                on_taken(watcher);
+                watcher.owed = false;
+            }
+            Sent::Full => watcher.owed = true,
+            Sent::Closed => watcher.owed = false,
+        }
+    }
+    let watcher = &mut watchers[last];
+    match sent(&watcher.viewer.frames, frame) {
+        Sent::Taken => {
+            on_taken(watcher);
+            watcher.owed = false;
+        }
+        Sent::Full => watcher.owed = true,
+        Sent::Closed => watcher.owed = false,
+    }
+}
+
+fn deliver_view_groups(
+    key: TerminalKey,
+    watchers: &mut [Watcher],
+    view: &View,
+    flags: Flags,
+    groups: Vec<SinceGroup>,
+    mut on_taken: impl FnMut(&mut Watcher),
+) {
+    if groups.is_empty() {
+        return;
+    }
+    if groups.len() == 1 {
+        let group = groups
+            .into_iter()
+            .next()
+            .expect("a single group has one entry");
+        let frame = frame::said(key, view, &group.since, flags);
+        deliver_group(watchers, &group.watchers, frame, &mut on_taken);
+        return;
+    }
+    let mut cache = frame::LineCache::new(view);
+    for group in &groups {
+        cache.reserve_since(&group.since);
+    }
+    for group in groups {
+        let frame = cache.said(key, &group.since, flags);
+        deliver_group(watchers, &group.watchers, frame, &mut on_taken);
     }
 }
 
@@ -2923,6 +3036,108 @@ mod tests {
             .unwrap();
         assert!(!in_front);
         assert_eq!(checks, FRONT_SETTLE_PASSES_MAX + 1);
+    }
+
+    #[test]
+    fn multi_viewer_bottom_and_scrolled_broadcasts_match_and_preserve_backpressure() {
+        let size = Size::new(24, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..10 {
+            thread
+                .screen
+                .write(format!("seed-{index:02} 中👍🏽\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let mut bottom_a = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut bottom_b = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut scrolled_a = add_watcher(&mut thread, ClientId::next(&mut clients), 2);
+        let mut scrolled_b = add_watcher(&mut thread, ClientId::next(&mut clients), 2);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let bottom_whole_a = take_frame(&mut bottom_a);
+        let bottom_whole_b = take_frame(&mut bottom_b);
+        assert_eq!(bottom_whole_a, bottom_whole_b);
+        assert!(matches!(
+            bottom_whole_a.rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+
+        let scrolled_whole_a = take_frame(&mut scrolled_a);
+        let scrolled_whole_b = take_frame(&mut scrolled_b);
+        assert_eq!(scrolled_whole_a, scrolled_whole_b);
+        assert!(Arc::ptr_eq(
+            &cached_back(&thread.watchers[2]),
+            &cached_back(&thread.watchers[3])
+        ));
+
+        let mut bottom_late = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let bottom_closed = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        drop(bottom_closed);
+
+        let full_out = thread.watchers[1].viewer.frames.clone();
+        while full_out.capacity() > FOR_WORDS {
+            full_out
+                .try_send(Ok(api::ToViewer { event: None }))
+                .unwrap();
+        }
+
+        let written = thread.screen.write(b"\x1b[1;1HEDIT-ROW-0").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let bottom_diff_a = take_frame(&mut bottom_a);
+        assert!(matches!(
+            bottom_diff_a.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if changed.rows.len() == 1
+        ));
+        let bottom_late_frame = take_frame(&mut bottom_late);
+        assert!(matches!(
+            bottom_late_frame.rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+        assert!(thread.watchers[1].owed);
+
+        let scrolled_diff_a = take_frame(&mut scrolled_a);
+        let scrolled_diff_b = take_frame(&mut scrolled_b);
+        assert_eq!(scrolled_diff_a, scrolled_diff_b);
+        assert!(matches!(
+            scrolled_diff_a.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if !changed.rows.is_empty()
+        ));
+        assert!(Arc::ptr_eq(
+            &cached_back(&thread.watchers[2]),
+            &cached_back(&thread.watchers[3])
+        ));
+
+        while bottom_b.try_recv().is_ok() {}
+        let written = thread.screen.write(b"\x1b[2;1HEDIT-ROW-1").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let a_row1 = take_frame(&mut bottom_a);
+        let late_row1 = take_frame(&mut bottom_late);
+        assert_eq!(a_row1, late_row1);
+        assert!(matches!(
+            a_row1.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if changed.rows.len() == 1
+        ));
+
+        let b_rows01 = take_frame(&mut bottom_b);
+        assert!(!thread.watchers[1].owed);
+        let Some(api::frame::Rows::Changed(changed)) = b_rows01.rows else {
+            panic!("expected Changed rows after backpressure recovery");
+        };
+        assert_eq!(changed.rows.len(), 2);
+        assert_eq!(changed.rows[0].index, 0);
+        assert_eq!(changed.rows[1].index, 1);
     }
 }
 

@@ -50,16 +50,110 @@ pub struct Flags {
     pub scrollback: Scrollback,
 }
 
+fn assert_changed_rows(rows: &[u16], row_count: usize) {
+    assert!(rows.is_sorted_by(|above, below| above < below));
+    assert!(
+        rows.last()
+            .is_none_or(|&last| usize::from(last) < row_count)
+    );
+}
+
+fn frame_said(
+    terminal: TerminalKey,
+    view: &View,
+    rows: api::frame::Rows,
+    flags: Flags,
+) -> api::Frame {
+    api::Frame {
+        terminal: Some(terminal.said()),
+        size: Some(view.size().said()),
+        rows: Some(rows),
+        cursor: view.cursor().map(cursor_said),
+        clusters: flags.clusters,
+        mouse_tracking: flags.tracks,
+        scrolled_back: flags.scrollback.back(),
+        scrollback: flags.scrollback.total(),
+    }
+}
+
+pub struct LineCache<'v> {
+    view: &'v View,
+    lines: Vec<Option<api::Line>>,
+    uses: Vec<usize>,
+}
+
+impl<'v> LineCache<'v> {
+    #[must_use]
+    pub fn new(view: &'v View) -> Self {
+        let row_count = view.lines().len();
+        Self {
+            view,
+            lines: vec![None; row_count],
+            uses: vec![0; row_count],
+        }
+    }
+
+    pub fn reserve_since(&mut self, since: &Since) {
+        match since {
+            Since::Changed(rows) => {
+                assert_changed_rows(rows, self.view.lines().len());
+                for &index in rows {
+                    self.uses[usize::from(index)] += 1;
+                }
+            }
+            Since::Whole => {
+                for count in &mut self.uses {
+                    *count += 1;
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn said(&mut self, terminal: TerminalKey, since: &Since, flags: Flags) -> api::Frame {
+        let rows = match since {
+            Since::Changed(rows) => {
+                assert_changed_rows(rows, self.view.lines().len());
+                api::frame::Rows::Changed(api::Changed {
+                    rows: rows
+                        .iter()
+                        .map(|&index| api::Row {
+                            index: index.into(),
+                            line: Some(self.line(usize::from(index))),
+                        })
+                        .collect(),
+                })
+            }
+            Since::Whole => api::frame::Rows::Whole(api::Whole {
+                lines: (0..self.view.lines().len())
+                    .map(|index| self.line(index))
+                    .collect(),
+            }),
+        };
+        frame_said(terminal, self.view, rows, flags)
+    }
+
+    fn line(&mut self, index: usize) -> api::Line {
+        let remaining = &mut self.uses[index];
+        if *remaining <= 1 {
+            *remaining = 0;
+            self.lines[index]
+                .take()
+                .unwrap_or_else(|| line_said(&self.view.lines()[index]))
+        } else {
+            *remaining -= 1;
+            self.lines[index]
+                .get_or_insert_with(|| line_said(&self.view.lines()[index]))
+                .clone()
+        }
+    }
+}
+
 #[must_use]
 pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
-    let size = view.size();
     let rows = match since {
         Since::Changed(rows) => {
-            assert!(rows.is_sorted_by(|above, below| above < below));
-            assert!(
-                rows.last()
-                    .is_none_or(|&last| usize::from(last) < view.lines().len())
-            );
+            assert_changed_rows(rows, view.lines().len());
             api::frame::Rows::Changed(api::Changed {
                 rows: rows
                     .iter()
@@ -74,16 +168,7 @@ pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> 
             lines: view.lines().iter().map(line_said).collect(),
         }),
     };
-    api::Frame {
-        terminal: Some(terminal.said()),
-        size: Some(size.said()),
-        rows: Some(rows),
-        cursor: view.cursor().map(cursor_said),
-        clusters: flags.clusters,
-        mouse_tracking: flags.tracks,
-        scrolled_back: flags.scrollback.back(),
-        scrollback: flags.scrollback.total(),
-    }
+    frame_said(terminal, view, rows, flags)
 }
 
 #[must_use]
@@ -171,7 +256,10 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
 
 #[cfg(test)]
 mod tests {
-    use super::{MUX_SCROLLBACK_ROWS_MAX, Scrollback};
+    use super::{Flags, LineCache, MUX_SCROLLBACK_ROWS_MAX, Scrollback, said};
+    use crate::api;
+    use crate::asked::TerminalKey;
+    use crate::screen::{SCROLLBACK_BYTES_NONE, Screen, Since, Size};
 
     #[test]
     fn scrollback_rejects_back_beyond_total_and_overflow() {
@@ -192,5 +280,48 @@ mod tests {
 
         let scrolled = Scrollback::scrolled(5, 10).unwrap();
         assert_eq!((scrolled.back(), scrolled.total()), (5, 10));
+    }
+
+    #[test]
+    fn line_cache_matches_said_across_whole_and_overlapping_changed_rows() {
+        let mut screen = Screen::new(Size::new(16, 4).unwrap(), SCROLLBACK_BYTES_NONE).unwrap();
+        screen
+            .write(
+                b"row0 a b\r\nrow1 \xe4\xb8\xad\r\nrow2 \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd\r\nrow3",
+            )
+            .unwrap();
+        let drawn = screen.drawn().unwrap();
+        let view = drawn.view();
+        let key = TerminalKey::parse(
+            "terminal",
+            Some(api::TerminalKey {
+                id: 7,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+            }),
+        )
+        .unwrap();
+        let flags = Flags {
+            clusters: true,
+            tracks: false,
+            scrollback: Scrollback::at_bottom(0).unwrap(),
+        };
+
+        let diffs = [
+            Since::Changed(vec![0, 2]),
+            Since::Changed(vec![1, 2, 3]),
+            Since::Whole,
+            Since::Changed(Vec::new()),
+        ];
+
+        let mut cache = LineCache::new(view);
+        for diff in &diffs {
+            cache.reserve_since(diff);
+        }
+        for diff in &diffs {
+            assert_eq!(cache.said(key, diff, flags), said(key, view, diff, flags));
+        }
     }
 }
