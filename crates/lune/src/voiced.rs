@@ -1,13 +1,16 @@
 use std::fmt;
 
 #[cfg(feature = "voice")]
-pub use lune_voice::{Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles};
+pub use lune_voice::{
+    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles,
+};
 
 #[cfg(not(feature = "voice"))]
 mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
-    Ears, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced, ears, mouth, speakers_there,
+    ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced,
+    ears, mouth, speakers_there,
 };
 
 use crate::speech::Spoken;
@@ -36,13 +39,13 @@ pub const VOICE: Result<Voiced, NoVoice> = Ok(Voiced(()));
 pub const VOICE: Result<Voiced, NoVoice> = Err(NoVoice);
 
 #[cfg(feature = "voice")]
-pub fn ears(_: Voiced, model: SpeechFile) -> Ears {
-    Ears::new(model)
+pub fn ears(_: Voiced, model: SpeechFile, echo: Echo) -> Ears {
+    Ears::new(model, echo)
 }
 
 #[cfg(feature = "voice")]
-pub fn mouth(_: Voiced, files: VoiceFiles) -> Mouth {
-    Mouth::new(files)
+pub fn mouth(_: Voiced, files: VoiceFiles, echo: Echo) -> Mouth {
+    Mouth::new(files, echo)
 }
 
 #[cfg(feature = "voice")]
@@ -56,6 +59,7 @@ impl From<Hearing> for Spoken {
         match hearing {
             Hearing::Loading => Spoken::Loading,
             Hearing::Listening => Spoken::Listening,
+            Hearing::CutIn => Spoken::CutIn,
             Hearing::Level(level) => Spoken::Level(level),
             Hearing::Words(words) => Spoken::Words(words),
         }

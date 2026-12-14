@@ -2841,6 +2841,7 @@ pub enum Asked {
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange {
         asking: Held,
         on: Machine,
@@ -9813,6 +9814,7 @@ impl SidebarState {
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
+            Done::TalkInterrupt => Asked::TalkInterrupt,
             Done::Arrange {
                 on,
                 worktree,
