@@ -12,6 +12,12 @@ private enum Seeing {
     case paused(TerminalGrid)
     case closed
     case ended(String)
+
+    mutating func apply(_ delta: GridDelta, from view: TerminalView) {
+        guard case .shown(var grid, let shownBy) = self, shownBy === view else { return }
+        grid.apply(delta)
+        self = .shown(grid, through: view)
+    }
 }
 
 private struct Viewing: Equatable {
@@ -271,13 +277,8 @@ struct TerminalPage: View {
             }
             guard !Task.isCancelled else { return }
             switch framed {
-            case .shown(let grid):
-                seeing = .shown(grid, through: view)
-            case .changed(let delta):
-                if case .shown(var grid, let shownBy) = seeing, shownBy === view {
-                    grid.apply(delta)
-                    seeing = .shown(grid, through: view)
-                }
+            case .shown(let grid): seeing = .shown(grid, through: view)
+            case .changed(let delta): seeing.apply(delta, from: view)
             case .closed:
                 seeing = .closed
                 return
