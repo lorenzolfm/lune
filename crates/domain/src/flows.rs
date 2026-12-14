@@ -5507,32 +5507,6 @@ impl FlowBadgeKind {
             | FlowBadgeKind::ReadyToMerge => false,
         }
     }
-
-    #[must_use]
-    pub const fn to_api(self) -> api::FlowBadgeKind {
-        match self {
-            FlowBadgeKind::Queued | FlowBadgeKind::Running => api::FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive => api::FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge => api::FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused => api::FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged => api::FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge => api::FlowBadgeKind::ReadyToMerge,
-        }
-    }
-
-    pub fn of_api(raw: i32) -> Result<FlowBadgeKind, String> {
-        match api::FlowBadgeKind::try_from(raw) {
-            Ok(api::FlowBadgeKind::Running) => Ok(FlowBadgeKind::Running),
-            Ok(api::FlowBadgeKind::WaitingInteractive) => Ok(FlowBadgeKind::WaitingInteractive),
-            Ok(api::FlowBadgeKind::ConfirmMerge) => Ok(FlowBadgeKind::ConfirmMerge),
-            Ok(api::FlowBadgeKind::Paused) => Ok(FlowBadgeKind::Paused),
-            Ok(api::FlowBadgeKind::Merged) => Ok(FlowBadgeKind::Merged),
-            Ok(api::FlowBadgeKind::ReadyToMerge) => Ok(FlowBadgeKind::ReadyToMerge),
-            Ok(api::FlowBadgeKind::Unspecified) | Err(_) => {
-                Err(format!("flow has unknown badge kind {raw}"))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5672,87 +5646,23 @@ impl FlowStatus {
     }
 
     pub fn of_api_summary(said: &api::FlowSummary) -> Result<FlowStatus, String> {
-        if let Some(status) = &said.status {
-            return match status {
-                api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
-                api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
-                api::flow_summary::Status::StoppingTakeOver(()) => {
-                    Ok(FlowStatus::StoppingForTakeOver)
-                }
-                api::flow_summary::Status::WaitingInteractive(()) => {
-                    Ok(FlowStatus::WaitingInteractive)
-                }
-                api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
-                api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
-                    reason: PauseReason::of_api(paused.reason)?,
-                    taken_over: paused.taken_over,
-                    notice_dismissed: paused.notice_dismissed,
-                }),
-                api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
-                api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
-                api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
-            };
-        }
-        let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
-        let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
-        FlowStatus::of_api(
-            badge_kind,
-            pause_reason,
-            said.taken_over,
-            said.notice_dismissed,
-            said.stopping_for_take_over,
-        )
-    }
-
-    pub fn of_api(
-        badge_kind: FlowBadgeKind,
-        pause_reason: Option<PauseReason>,
-        taken_over: bool,
-        notice_dismissed: bool,
-        stopping_for_take_over: bool,
-    ) -> Result<FlowStatus, String> {
-        match (
-            badge_kind,
-            pause_reason,
-            taken_over,
-            notice_dismissed,
-            stopping_for_take_over,
-        ) {
-            (FlowBadgeKind::Paused, Some(reason), taken_over, notice_dismissed, false) => {
-                Ok(FlowStatus::Paused {
-                    reason,
-                    taken_over,
-                    notice_dismissed,
-                })
-            }
-            (FlowBadgeKind::Paused, Some(_), _, _, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::Paused, None, _, _, _) | (_, Some(_), _, _, _) => {
-                Err("flow has a pause reason exactly when it is paused".to_owned())
-            }
-            (_, None, true, _, _) => Err("only a paused flow can be taken over".to_owned()),
-            (_, None, false, true, _) => {
-                Err("only a paused flow can have a dismissed notice".to_owned())
-            }
-            (FlowBadgeKind::Running, None, false, false, true) => {
-                Ok(FlowStatus::StoppingForTakeOver)
-            }
-            (FlowBadgeKind::Running, None, false, false, false) => Ok(FlowStatus::Running),
-            (FlowBadgeKind::Queued, None, false, false, false) => Ok(FlowStatus::Queued),
-            (_, None, false, false, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::WaitingInteractive, None, false, false, false) => {
-                Ok(FlowStatus::WaitingInteractive)
-            }
-            (FlowBadgeKind::ConfirmMerge, None, false, false, false) => {
-                Ok(FlowStatus::ConfirmMerge)
-            }
-            (FlowBadgeKind::Merged, None, false, false, false) => Ok(FlowStatus::Merged),
-            (FlowBadgeKind::ReadyToMerge, None, false, false, false) => {
-                Ok(FlowStatus::ReadyToMerge)
-            }
+        let Some(status) = &said.status else {
+            return Err("flow has no status".to_owned());
+        };
+        match status {
+            api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
+            api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
+            api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowStatus::StoppingForTakeOver),
+            api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowStatus::WaitingInteractive),
+            api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
+            api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
+                reason: PauseReason::of_api(paused.reason)?,
+                taken_over: paused.taken_over,
+                notice_dismissed: paused.notice_dismissed,
+            }),
+            api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
+            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
+            api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
         }
     }
 }
@@ -15256,39 +15166,40 @@ mod tests {
     }
 
     #[test]
-    fn every_pause_reason_and_badge_kind_crosses_the_wire_and_back() {
+    fn every_pause_reason_and_status_crosses_the_wire_and_back() {
         for reason in PauseReason::ALL {
             let raw = i32::from(reason.to_api());
             assert_eq!(PauseReason::of_api(raw), Ok(reason));
         }
         assert!(PauseReason::of_api(api::FlowPauseReason::Unspecified.into()).is_err());
         assert!(PauseReason::of_api(999).is_err());
-        for kind in [
-            FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge,
+        for status in [
+            FlowStatus::Queued,
+            FlowStatus::Running,
+            FlowStatus::StoppingForTakeOver,
+            FlowStatus::WaitingInteractive,
+            FlowStatus::ConfirmMerge,
+            FlowStatus::Paused {
+                reason: PauseReason::DirtyTree,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            FlowStatus::Paused {
+                reason: PauseReason::StepFailed,
+                taken_over: true,
+                notice_dismissed: true,
+            },
+            FlowStatus::Merged,
+            FlowStatus::ReadyToMerge,
+            FlowStatus::Reviewed,
         ] {
-            assert_eq!(FlowBadgeKind::of_api(kind.to_api().into()), Ok(kind));
+            let wire = api::FlowSummary {
+                status: Some(status.to_api_status()),
+                ..api::FlowSummary::default()
+            };
+            assert_eq!(FlowStatus::of_api_summary(&wire), Ok(status));
         }
-        let mut reviewed_wire = api::FlowSummary {
-            badge_kind: FlowStatus::Reviewed.kind().to_api().into(),
-            status: Some(FlowStatus::Reviewed.to_api_status()),
-            ..api::FlowSummary::default()
-        };
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::Reviewed)
-        );
-        reviewed_wire.status = None;
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::ReadyToMerge),
-            "an older client without oneof field 28 falls back cleanly to legacy badge_kind"
-        );
-        assert!(FlowBadgeKind::of_api(api::FlowBadgeKind::Unspecified.into()).is_err());
+        assert!(FlowStatus::of_api_summary(&api::FlowSummary::default()).is_err());
     }
 
     #[test]

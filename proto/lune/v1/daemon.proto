@@ -1737,16 +1737,6 @@ enum FlowControl {
   FLOW_CONTROL_DISMISS_NOTICE = 9;
 }
 
-enum FlowBadgeKind {
-  FLOW_BADGE_KIND_UNSPECIFIED = 0;
-  FLOW_BADGE_KIND_RUNNING = 1;
-  FLOW_BADGE_KIND_WAITING_INTERACTIVE = 2;
-  FLOW_BADGE_KIND_PAUSED = 3;
-  FLOW_BADGE_KIND_MERGED = 4;
-  FLOW_BADGE_KIND_READY_TO_MERGE = 5;
-  FLOW_BADGE_KIND_CONFIRM_MERGE = 6;
-}
-
 enum FlowPauseReason {
   FLOW_PAUSE_REASON_UNSPECIFIED = 0;
   FLOW_PAUSE_REASON_USER_PAUSED = 1;
@@ -1797,16 +1787,12 @@ message FlowSummary {
   uint32 step_total = 6;
   string stage_label = 7;
   string badge = 8;
-  FlowBadgeKind badge_kind = 9;
-  optional FlowPauseReason pause_reason = 10;
   optional string detail = 11;
   optional fixed64 active_view = 12;
   optional string resume_session = 13;
   repeated FlowControl controls = 14;
   repeated FlowPastStep past_steps = 15;
   optional string stage_skill = 16;
-  bool taken_over = 17;
-  bool notice_dismissed = 18;
   oneof status {
     google.protobuf.Empty running = 19;
     google.protobuf.Empty waiting_interactive = 20;
@@ -1819,10 +1805,11 @@ message FlowSummary {
     google.protobuf.Empty queued = 32;
   }
   optional FlowStepLimits step_limits = 25;
-  bool stopping_for_take_over = 26;
   repeated string stage_skills = 29;
   bool landing = 30;
   optional uint64 since_secs = 31;
+  reserved 9, 10, 17, 18, 26;
+  reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
 
 message FlowPastStep {

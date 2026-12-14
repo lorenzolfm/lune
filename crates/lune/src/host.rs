@@ -18378,8 +18378,6 @@ mod tests {
                 step_total: 5,
                 stage_label: stage_label.to_owned(),
                 badge: "paused".to_owned(),
-                badge_kind: luned::api::FlowBadgeKind::Paused.into(),
-                pause_reason: Some(luned::api::FlowPauseReason::UserPaused.into()),
                 detail: Some("paused".to_owned()),
                 active_view: None,
                 resume_session: None,
@@ -18389,11 +18387,14 @@ mod tests {
                 stage_skills: stage_skill
                     .map(|skill| vec![skill.to_owned()])
                     .unwrap_or_default(),
-                taken_over: true,
-                notice_dismissed: false,
-                status: None,
+                status: Some(luned::api::flow_summary::Status::Paused(
+                    luned::api::FlowPausedStatus {
+                        reason: luned::api::FlowPauseReason::UserPaused.into(),
+                        taken_over: true,
+                        notice_dismissed: false,
+                    },
+                )),
                 step_limits: None,
-                stopping_for_take_over: false,
                 landing: false,
                 since_secs: None,
             };
@@ -18414,21 +18415,24 @@ mod tests {
 
         let mut stopping = summary(2, "tigerstyle", Some("tigerstyle"));
         stopping.badge = "2/5 takeover".to_owned();
-        stopping.badge_kind = luned::api::FlowBadgeKind::Running.into();
-        stopping.pause_reason = None;
-        stopping.taken_over = false;
-        stopping.stopping_for_take_over = true;
+        stopping.status = Some(luned::api::flow_summary::Status::StoppingTakeOver(()));
         assert_eq!(
             take_over_notice(&stopping).as_deref(),
             Ok("ship: stopping step 2/5 tigerstyle (skill tigerstyle) for takeover")
         );
 
         let mut plain_running = stopping;
-        plain_running.stopping_for_take_over = false;
+        plain_running.status = Some(luned::api::flow_summary::Status::Running(()));
         assert!(take_over_notice(&plain_running).is_err());
 
         let mut not_taken = summary(1, "implement", None);
-        not_taken.taken_over = false;
+        not_taken.status = Some(luned::api::flow_summary::Status::Paused(
+            luned::api::FlowPausedStatus {
+                reason: luned::api::FlowPauseReason::UserPaused.into(),
+                taken_over: false,
+                notice_dismissed: false,
+            },
+        ));
         assert!(take_over_notice(&not_taken).is_err());
 
         let mut multi = summary(2, "review", None);
@@ -18463,7 +18467,6 @@ mod tests {
             step_total: 2,
             stage_label: "review".to_owned(),
             badge: "queued".to_owned(),
-            badge_kind: luned::api::FlowBadgeKind::Running.into(),
             detail: Some(
                 "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
             ),
@@ -27366,24 +27369,21 @@ diff --git a/src/lib.rs b/src/lib.rs
             stale: false,
         };
 
-        let make_flow = |status: luned::api::flow_summary::Status,
-                         badge: &str,
-                         badge_kind: luned::api::FlowBadgeKind,
-                         step_number: u32| {
-            luned::api::FlowSummary {
-                worktree: wt_id.get(),
-                flow_name: "review".to_owned(),
-                status: Some(status),
-                stage_label: "triage".to_owned(),
-                step_number,
-                step_total: 3,
-                mode: luned::api::FlowMode::Unattended.into(),
-                harness: luned::api::Harness::ClaudeCode.into(),
-                badge: badge.to_owned(),
-                badge_kind: badge_kind.into(),
-                ..luned::api::FlowSummary::default()
-            }
-        };
+        let make_flow =
+            |status: luned::api::flow_summary::Status, badge: &str, step_number: u32| {
+                luned::api::FlowSummary {
+                    worktree: wt_id.get(),
+                    flow_name: "review".to_owned(),
+                    status: Some(status),
+                    stage_label: "triage".to_owned(),
+                    step_number,
+                    step_total: 3,
+                    mode: luned::api::FlowMode::Unattended.into(),
+                    harness: luned::api::Harness::ClaudeCode.into(),
+                    badge: badge.to_owned(),
+                    ..luned::api::FlowSummary::default()
+                }
+            };
 
         let set_flow = |host: &mut luned::api::Host, flow: luned::api::FlowSummary| {
             let Some(luned::api::projects::Held::Kept(kept)) =
@@ -27402,12 +27402,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         running_host.pull_requests.push(pr.to_api("/w/lune"));
         set_flow(
             &mut running_host,
-            make_flow(
-                luned::api::flow_summary::Status::Running(()),
-                "review",
-                luned::api::FlowBadgeKind::Running,
-                2,
-            ),
+            make_flow(luned::api::flow_summary::Status::Running(()), "review", 2),
         );
         app.handle_at(Event::Daemon(Ok(running_host)), now);
 
@@ -27418,7 +27413,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             make_flow(
                 luned::api::flow_summary::Status::Reviewed(()),
                 "reviewed",
-                luned::api::FlowBadgeKind::Merged,
                 3,
             ),
         );

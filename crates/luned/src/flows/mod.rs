@@ -20,9 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, FLOW_NAME_DEFAULT,
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
-    GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
+    FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
+    FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
     SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
@@ -943,15 +943,15 @@ impl RestartRecovery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BadgeSince {
     badge: String,
-    badge_kind: i32,
+    badge_kind: FlowBadgeKind,
     secs: u64,
 }
 
 impl BadgeSince {
-    fn of(said: &api::FlowSummary, now: u64) -> BadgeSince {
+    fn of(summary: &FlowSummary, now: u64) -> BadgeSince {
         BadgeSince {
-            badge: said.badge.clone(),
-            badge_kind: said.badge_kind,
+            badge: summary.badge.clone(),
+            badge_kind: summary.status.kind(),
             secs: now,
         }
     }
@@ -2196,7 +2196,7 @@ impl Actor {
             .iter()
             .map(|(id, summary)| {
                 let mut said = summary_to_api(summary);
-                let since = BadgeSince::of(&said, now);
+                let since = BadgeSince::of(summary, now);
                 let since = match self.badges_since.get(id) {
                     Some(kept) if kept.same(&since) => kept.secs,
                     Some(_) | None => {
@@ -5324,11 +5324,6 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         step_total: summary.step.total(),
         stage_label: summary.stage_label.as_str().to_owned(),
         badge: summary.badge.clone(),
-        badge_kind: summary.status.kind().to_api().into(),
-        pause_reason: summary
-            .status
-            .pause_reason()
-            .map(|reason| reason.to_api().into()),
         detail: summary.detail.clone(),
         active_view: summary.active_view.map(ViewId::get),
         resume_session: summary
@@ -5357,11 +5352,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .stage_skills
             .as_ref()
             .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
-        taken_over: summary.status.is_taken_over(),
-        notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
         step_limits: Some(summary.step_limits.to_api()),
-        stopping_for_take_over: summary.status.is_stopping_for_take_over(),
         landing: summary.landing,
         since_secs: None,
     }
@@ -7024,8 +7016,9 @@ mod tests {
             .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
             .unwrap()
             .expect("the paused flow stays present");
-        assert!(dismissed.notice_dismissed);
-        assert_eq!(dismissed.badge_kind, api::FlowBadgeKind::Paused as i32);
+        let dismissed_status = FlowStatus::of_api_summary(&dismissed).unwrap();
+        assert!(dismissed_status.is_notice_dismissed());
+        assert_eq!(dismissed_status.kind(), FlowBadgeKind::Paused);
         assert_eq!(
             h.actor.generation(wt(1)),
             generation,

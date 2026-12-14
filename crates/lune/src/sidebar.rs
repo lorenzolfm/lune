@@ -18506,7 +18506,7 @@ mod tests {
             step_total: 4,
             stage_label: "merge".to_owned(),
             badge: "4/4 merge".to_owned(),
-            badge_kind: api::FlowBadgeKind::ConfirmMerge.into(),
+            status: Some(api::flow_summary::Status::ConfirmMerge(())),
             ..api::FlowSummary::default()
         });
     }
@@ -20611,7 +20611,7 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         let (statuses, pulls) = (&mut host.git_statuses, &mut host.pull_requests);
@@ -29446,7 +29446,7 @@ mod tests {
         projects: Option<&mut api::Projects>,
         project: u64,
         tab: u32,
-        kind: api::FlowBadgeKind,
+        status: api::flow_summary::Status,
         badge: &str,
     ) {
         let Some(api::projects::Held::Kept(kept)) =
@@ -29473,7 +29473,7 @@ mod tests {
             step_total: 3,
             stage_label: "review".to_owned(),
             badge: badge.to_owned(),
-            badge_kind: kind.into(),
+            status: Some(status),
             since_secs: Some(100),
             ..api::FlowSummary::default()
         });
@@ -29492,7 +29492,7 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         sidebar.hear(host);
@@ -29554,7 +29554,6 @@ mod tests {
                 step_total: 4,
                 stage_label: stage.to_owned(),
                 badge: badge.to_owned(),
-                badge_kind: status.kind().to_api().into(),
                 status: Some(status.to_api_status()),
                 active_view: (status == Running).then_some(worktree.terminals[0].id),
                 since_secs: Some(100),
@@ -29622,7 +29621,7 @@ mod tests {
                 host.projects.as_mut(),
                 project,
                 0,
-                api::FlowBadgeKind::ConfirmMerge,
+                api::flow_summary::Status::ConfirmMerge(()),
                 "2/3 merge",
             );
             checked_out(
@@ -30779,14 +30778,14 @@ mod tests {
             host.projects.as_mut(),
             20,
             0,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         flow_in(
             host.projects.as_mut(),
             20,
             1,
-            api::FlowBadgeKind::Merged,
+            api::flow_summary::Status::Merged(()),
             "merged",
         );
         sidebar.hear(host.clone());
