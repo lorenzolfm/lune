@@ -96,6 +96,76 @@ fn thread_in(locks: &Path, files: &[PathBuf]) -> Option<SessionId> {
     SessionId::parse(held.min()?)
 }
 
+const CODEX_VALUE_FLAGS: [&str; 21] = [
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "--env",
+    "-i",
+    "--image",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
+];
+
+const CODEX_NON_INTERACTIVE_SUBCOMMANDS: [&str; 23] = [
+    "exec",
+    "e",
+    "review",
+    "app-server",
+    "exec-server",
+    "remote-control",
+    "mcp",
+    "plugin",
+    "login",
+    "logout",
+    "completion",
+    "update",
+    "doctor",
+    "sandbox",
+    "debug",
+    "queue",
+    "archive",
+    "delete",
+    "unarchive",
+    "migrate-rollouts",
+    "migrate-nfs-db",
+    "features",
+    "help",
+];
+
+fn is_non_interactive_codex(argv: &[String]) -> bool {
+    let mut index = 1;
+    while index < argv.len() {
+        let word = argv[index].as_str();
+        if word == "--" {
+            return false;
+        }
+        if CODEX_VALUE_FLAGS.contains(&word) {
+            index = index.saturating_add(2);
+            continue;
+        }
+        if word.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return CODEX_NON_INTERACTIVE_SUBCOMMANDS.contains(&word);
+    }
+    false
+}
+
 fn resumed_in(argv: &[String]) -> Option<SessionId> {
     let resumes = Harness::Codex.resumes();
     let mut after = argv
@@ -281,6 +351,7 @@ impl Threads {
             .find_map(|pid| thread_in(locks, &self.files(*pid)))
     }
 
+    #[cfg(test)]
     pub fn held_by(&mut self, agents: &[Agent]) -> Held {
         let codex: Vec<&Agent> = agents
             .iter()
@@ -288,9 +359,20 @@ impl Threads {
             .take(SOURCE_AGENTS_MAX)
             .collect();
         let locks = if codex.is_empty() { None } else { self.locks() };
-        let held = match locks {
-            Some(locks) => self.held_in(&locks, &codex),
-            None => Held::new(),
+        let sessions = match locks.as_deref() {
+            Some(locks) => self.held_sessions(Some(locks), &codex),
+            None => Vec::new(),
+        };
+        let held = if sessions.is_empty() {
+            Held::new()
+        } else {
+            let written: Vec<&str> = sessions
+                .iter()
+                .map(|(_, session)| session.as_str())
+                .collect();
+            let observed = self.rollouts.observe(&written);
+            let names = self.names().clone();
+            build_held(sessions, &observed, &names)
         };
         self.troubles.done();
         assert!(held.len() <= codex.len());
@@ -298,7 +380,11 @@ impl Threads {
         held
     }
 
-    fn held_in(&mut self, locks: &Path, codex: &[&Agent]) -> Held {
+    fn held_sessions(
+        &mut self,
+        locks: Option<&Path>,
+        codex: &[&Agent],
+    ) -> Vec<(AgentId, SessionId)> {
         let mut inside: Option<Inside> = None;
         let mut sessions = Vec::with_capacity(codex.len());
         for agent in codex {
@@ -310,14 +396,14 @@ impl Threads {
                 continue;
             };
             let wrapper = runs.name != Harness::Codex.program();
-            let direct = thread_in(locks, &self.files(pid));
-            let written = match direct {
-                None if wrapper => {
+            let direct = locks.and_then(|locks| thread_in(locks, &self.files(pid)));
+            let written = match (direct, locks) {
+                (None, Some(locks)) if wrapper => {
                     let inside = inside.get_or_insert_with(inside_each);
                     let inside = inside.get(&pid).map(Vec::as_slice);
                     self.wrapped(locks, inside.unwrap_or_default())
                 }
-                direct => direct,
+                (direct, _) => direct,
             };
             let argv = runs.argv.as_ref().map(ProcessArgv::words);
             let Some(session) = written.or_else(|| resumed_in(argv?)) else {
@@ -325,61 +411,37 @@ impl Threads {
             };
             sessions.push((AgentId::new(agent.pid, start), session));
         }
-        let mut held = Held::new();
-        if sessions.is_empty() {
-            return held;
-        }
-        let written: Vec<&str> = sessions
-            .iter()
-            .map(|(_, session)| session.as_str())
-            .collect();
-        let observed = self.rollouts.observe(&written);
-        let names = self.names();
-        for (agent, session) in sessions {
-            let name = names.get(session.as_str()).map(|text| Name {
-                text: text.clone(),
-                source: Some(Source::Auto),
-            });
-            let session =
-                Said::new(session.as_str().to_owned()).expect("a session id is never empty");
-            let state = observed.get(session.as_str());
-            let telemetry = state.and_then(|state| state.telemetry.clone());
-            let status = state.and_then(|state| state.status.clone());
-            held.insert(
-                agent,
-                Thread {
-                    session,
-                    name,
-                    telemetry,
-                    status,
-                },
-            );
-        }
-        held
+        sessions
     }
 
     pub fn discovered(&mut self, agents: &[Agent]) -> (Held, Vec<ReportedAgent>) {
-        let held = self.held_by(agents);
-        let known_pids: HashSet<AgentPid> = agents.iter().map(|agent| agent.pid).collect();
-        let Some(locks) = self.locks() else {
-            return (held, Vec::new());
-        };
-        let process::Mine { found, .. } = process::mine(&[((), Harness::Codex.program())]);
+        let locks = self.locks();
+        let process::Mine { found, unreadable } = process::mine(&[((), Harness::Codex.program())]);
+        for process::Unreadable { id, why, .. } in unreadable.into_iter().take(SOURCE_AGENTS_MAX) {
+            self.troubles
+                .say(format!("codex ({}) is unread: {why}", id.pid));
+        }
         let mut candidates = Vec::new();
-        for process::Found { id, environ, .. } in found.into_iter().take(SOURCE_AGENTS_MAX) {
+        let mut discovered_pids: HashSet<AgentPid> = HashSet::new();
+        for process::Found {
+            id, argv, environ, ..
+        } in found.into_iter().take(SOURCE_AGENTS_MAX)
+        {
             let Some(agent_pid) = AgentPid::new(id.pid) else {
                 continue;
             };
-            if known_pids.contains(&agent_pid) {
+            let argv_words: Vec<String> = argv
+                .iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
+            if is_non_interactive_codex(&argv_words) {
                 continue;
             }
             let pid = agent_pid.get();
-            let direct = thread_in(&locks, &self.files(pid));
-            let session = direct.or_else(|| {
-                let runs = process::meta(pid)?;
-                let argv = runs.argv.as_ref().map(ProcessArgv::words)?;
-                resumed_in(argv)
-            });
+            let direct = locks
+                .as_deref()
+                .and_then(|locks| thread_in(locks, &self.files(pid)));
+            let session = direct.or_else(|| resumed_in(&argv_words));
             let Some(session) = session else {
                 continue;
             };
@@ -399,18 +461,42 @@ impl Threads {
                 &mut self.troubles,
             );
             let candidate_id = AgentId::new(agent_pid, id.start);
-            candidates.push((candidate_id, cwd, started_at, terminal, session));
+            if discovered_pids.insert(agent_pid) {
+                candidates.push((candidate_id, cwd, started_at, terminal, session));
+            }
         }
-        if candidates.is_empty() {
-            self.troubles.done();
-            return (held, Vec::new());
-        }
-        let session_strs: Vec<&str> = candidates
+        let remaining: Vec<&Agent> = agents
             .iter()
-            .map(|(_, _, _, _, session)| session.as_str())
+            .filter(|agent| {
+                agent.harness == Harness::Codex && !discovered_pids.contains(&agent.pid)
+            })
+            .take(SOURCE_AGENTS_MAX)
             .collect();
-        let observed = self.rollouts.observe(&session_strs);
+        let held_sessions = if remaining.is_empty() {
+            Vec::new()
+        } else {
+            self.held_sessions(locks.as_deref(), &remaining)
+        };
+        if candidates.is_empty() && held_sessions.is_empty() {
+            let _ = self.rollouts.observe(&[]);
+            self.troubles.done();
+            return (Held::new(), Vec::new());
+        }
+        let mut all_sessions: Vec<&str> = Vec::new();
+        let mut seen_sessions: HashSet<&str> = HashSet::new();
+        for (_, _, _, _, session) in &candidates {
+            if all_sessions.len() < SOURCE_AGENTS_MAX && seen_sessions.insert(session.as_str()) {
+                all_sessions.push(session.as_str());
+            }
+        }
+        for (_, session) in &held_sessions {
+            if all_sessions.len() < SOURCE_AGENTS_MAX && seen_sessions.insert(session.as_str()) {
+                all_sessions.push(session.as_str());
+            }
+        }
+        let observed = self.rollouts.observe(&all_sessions);
         let names = self.names().clone();
+        let held = build_held(held_sessions, &observed, &names);
         let mut reported = Vec::with_capacity(candidates.len());
         for (id, cwd, started_at, terminal, session) in candidates {
             let name = names.get(session.as_str()).map(|text| Name {
@@ -443,7 +529,9 @@ impl Threads {
                 .with_telemetry(telemetry),
             );
         }
+        reported.sort_by(|left, right| left.seen().id.cmp(&right.seen().id));
         self.troubles.done();
+        assert!(held.len() <= SOURCE_AGENTS_MAX);
         assert!(reported.len() <= SOURCE_AGENTS_MAX);
         (held, reported)
     }
@@ -461,6 +549,34 @@ impl Threads {
         }
         &self.index.names
     }
+}
+
+fn build_held(
+    sessions: Vec<(AgentId, SessionId)>,
+    observed: &HashMap<String, crate::codex_rollout::RolloutState>,
+    names: &HashMap<String, Said>,
+) -> Held {
+    let mut held = Held::with_capacity(sessions.len());
+    for (agent, session) in sessions {
+        let name = names.get(session.as_str()).map(|text| Name {
+            text: text.clone(),
+            source: Some(Source::Auto),
+        });
+        let session = Said::new(session.as_str().to_owned()).expect("a session id is never empty");
+        let state = observed.get(session.as_str());
+        let telemetry = state.and_then(|state| state.telemetry.clone());
+        let status = state.and_then(|state| state.status.clone());
+        held.insert(
+            agent,
+            Thread {
+                session,
+                name,
+                telemetry,
+                status,
+            },
+        );
+    }
+    held
 }
 
 pub fn follow(core: SyncSender<Command>, codex: PathBuf, sweep: Duration) -> io::Result<()> {
@@ -808,5 +924,79 @@ mod tests {
         assert_eq!(found, OLDER);
         drop(shell.stdin.take());
         shell.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovered_standalone_codex_does_not_flap_when_fed_back_in_all_agents() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().canonicalize().unwrap();
+        let locks = codex.join(LOCKS);
+        fs::create_dir(&locks).unwrap();
+        let held = lock(&locks, OLDER);
+        let binary = codex.join("codex");
+        let script = format!("#!/bin/sh\nexec 9>'{}'\nread -r _\n", held.display());
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
+        let child_pid = AgentPid::new(child.id()).unwrap();
+        let mut threads = Threads::new(codex);
+        let first = lune_waits::eventually("standalone codex is discovered", || {
+            let (_, reported) = threads.discovered(&[]);
+            reported
+                .into_iter()
+                .find(|entry| entry.seen().id.pid() == child_pid)
+        });
+        assert_eq!(
+            first.seen().session_id.as_ref().map(Said::as_str),
+            Some(OLDER)
+        );
+        let fed_back = Agent {
+            pid: child_pid,
+            ..agent(Harness::Codex)
+        };
+        let (held_second, reported_second) = threads.discovered(std::slice::from_ref(&fed_back));
+        assert!(
+            reported_second
+                .iter()
+                .any(|entry| entry.seen().id.pid() == child_pid),
+            "feeding discovered codex back through AllAgents must not drop it"
+        );
+        assert!(
+            !held_second.keys().any(|id| id.pid() == child_pid),
+            "already-discovered codex is not duplicated in Held"
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn non_interactive_codex_subcommands_are_excluded_from_tui_discovery() {
+        let words = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!is_non_interactive_codex(&words(&["codex"])));
+        assert!(!is_non_interactive_codex(&words(&["codex", "--", "exec"])));
+        assert!(!is_non_interactive_codex(&words(&[
+            "codex", "-m", "gpt-5", "resume", OLDER,
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "codex", "exec", "--json", "--", "review",
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "codex",
+            "-c",
+            "web_search=\"disabled\"",
+            "e",
+            "resume",
+            OLDER,
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "codex",
+            "--sandbox",
+            "read-only",
+            "review",
+        ])));
     }
 }

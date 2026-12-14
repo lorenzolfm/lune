@@ -6,7 +6,7 @@ use std::time::Duration;
 use lune_domain::mux::TerminalKey;
 
 use crate::api::{WaitingResponse, answer_request, waiting_response};
-use crate::choices::{CHOICES_MAX, Choices, Moves, SCREEN_LINES_MAX, Seen};
+use crate::choices::{CHOICES_MAX, Choices, Moves, PromptStyle, SCREEN_LINES_MAX, Seen};
 use crate::log;
 use crate::mux::Failure;
 use crate::mux::own::api::{self as mux, Named, pressed};
@@ -128,11 +128,11 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
     let (asks, said) = match runs {
         Runs::Unread(why) => (Asks::Unread(why.clone()), None),
         Runs::Claude { transcript } => {
-            let asks = seen_asks(&screen);
+            let asks = seen_asks(&screen, PromptStyle::Claude);
             (asks, transcript.as_deref().and_then(said_in))
         }
         Runs::Codex { transcript } => {
-            let asks = seen_asks(&screen);
+            let asks = seen_asks(&screen, PromptStyle::Codex);
             (asks, transcript.as_deref().and_then(codex_said_in))
         }
     };
@@ -145,15 +145,20 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
 }
 
 pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unanswered> {
-    if let Runs::Unread(why) = runs {
-        return Err(Unanswered::Refused(why.clone()));
-    }
+    let style = match runs {
+        Runs::Claude { .. } => PromptStyle::Claude,
+        Runs::Codex { .. } => PromptStyle::Codex,
+        Runs::Unread(why) => return Err(Unanswered::Refused(why.clone())),
+    };
     let Answer { shown, asked } = answer;
     let looked = Terminals.looked(key)?;
     if looked.shown != shown {
         return Err(Unanswered::Changed);
     }
-    match (asked, Seen::of(&tail(&looked.text, SCREEN_LINES_MAX))) {
+    match (
+        asked,
+        Seen::of_style(&tail(&looked.text, SCREEN_LINES_MAX), style),
+    ) {
         (Asked::Escape, _) => press(key, shown, vec![named_key(Named::Escape)]),
         (Asked::Text(_) | Asked::Choice { .. }, Seen::TooMany(count)) => {
             Err(Unanswered::Refused(too_many(count)))
@@ -169,7 +174,7 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
         (Asked::Text(text), Seen::Words) => {
             let pasted = pressed::Event::Paste(mux::Paste { text });
             press(key, shown, vec![pasted])?;
-            entered_after_paste(key)
+            entered_after_paste(key, style)
         }
         (Asked::Choice { .. }, Seen::Words) => Err(Unanswered::Refused(
             "the screen shows no choices".to_owned(),
@@ -186,7 +191,7 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
                 moves.len()
             );
             press(key, shown, moves)?;
-            entered_at(key, &menu, index)
+            entered_at(key, &menu, index, style)
         }
     }
 }
@@ -198,11 +203,16 @@ fn press(key: TerminalKey, shown: Shown, events: Vec<pressed::Event>) -> Result<
     }
 }
 
-fn entered_at(key: TerminalKey, asked: &Choices, index: usize) -> Result<(), Unanswered> {
+fn entered_at(
+    key: TerminalKey,
+    asked: &Choices,
+    index: usize,
+    style: PromptStyle,
+) -> Result<(), Unanswered> {
     let label = &asked.labels()[index];
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
-        let there = match Seen::of(&tail(&text, SCREEN_LINES_MAX)) {
+        let there = match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {
             Seen::Menu(menu) => menu.at() == index && menu.asks_as(asked),
             Seen::Words | Seen::TooMany(_) | Seen::Alone(_) => false,
         };
@@ -220,11 +230,11 @@ fn entered_at(key: TerminalKey, asked: &Choices, index: usize) -> Result<(), Una
     Err(Unanswered::Refused(why))
 }
 
-fn entered_after_paste(key: TerminalKey) -> Result<(), Unanswered> {
+fn entered_after_paste(key: TerminalKey, style: PromptStyle) -> Result<(), Unanswered> {
     thread::sleep(PASTE_SETTLE);
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
-        match Seen::of(&tail(&text, SCREEN_LINES_MAX)) {
+        match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {
             Seen::Words => {}
             Seen::Menu(_) | Seen::TooMany(_) | Seen::Alone(_) => {
                 return Err(Unanswered::LeftUnsent(
@@ -266,9 +276,9 @@ fn tail(text: &str, lines_max: usize) -> String {
     kept
 }
 
-fn seen_asks(screen: &str) -> waiting_response::Asks {
+fn seen_asks(screen: &str, style: PromptStyle) -> waiting_response::Asks {
     use waiting_response::Asks;
-    match Seen::of(screen) {
+    match Seen::of_style(screen, style) {
         Seen::Words => Asks::Words(()),
         Seen::Menu(menu) => Asks::Menu(waiting_response::Menu {
             choices: menu.labels().to_vec(),

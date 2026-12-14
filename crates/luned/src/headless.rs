@@ -14,12 +14,14 @@ pub const TOOLLESS: &str = "You have no tools here: read no file and run nothing
 
 const BARE_FOLDER: &str = "bare";
 
-pub const CODEX_BARE: [&str; 21] = [
+pub const CODEX_BARE: [&str; 23] = [
     "--sandbox",
     "read-only",
     "--skip-git-repo-check",
     "--color",
     "never",
+    "--ignore-user-config",
+    "--ignore-rules",
     "--disable",
     "shell_tool",
     "--disable",
@@ -418,6 +420,8 @@ mod tests {
                 "--skip-git-repo-check",
                 "--color",
                 "never",
+                "--ignore-user-config",
+                "--ignore-rules",
                 "--disable",
                 "shell_tool",
                 "--disable",
@@ -436,11 +440,10 @@ mod tests {
                 "mcp_servers={}",
                 "-",
             ],
-            "Codex keeps user model and auth configuration while disabling tools, hooks, plugins, \
-             apps, web search, and MCP servers"
+            "Codex has no flag that takes its tools away, so user config and rules are ignored \
+             while auth still uses CODEX_HOME, and what runs commands, searches the web or calls \
+             out is turned off"
         );
-        assert!(!args(&codex).iter().any(|arg| arg == "--ignore-user-config"));
-        assert!(!args(&codex).iter().any(|arg| arg == "--ignore-rules"));
         let heard = Command::new("cat").stdin(stdin).output().unwrap();
         assert_eq!(
             String::from_utf8(heard.stdout).unwrap(),

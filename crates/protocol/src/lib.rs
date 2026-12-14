@@ -254,6 +254,17 @@ impl v1::Agent {
             .as_ref()
             .and_then(telemetry::AgentTelemetry::of_api)
     }
+
+    #[must_use]
+    pub fn custom_harness_name(&self) -> Option<&str> {
+        if self.runs_in() != v1::Harness::Custom {
+            return None;
+        }
+        self.custom_harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
 }
 
 impl v1::Project {

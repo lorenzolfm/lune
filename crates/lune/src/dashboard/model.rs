@@ -515,7 +515,10 @@ fn agent_name(agent: &api::Agent, harness: Option<Harness>) -> String {
     let given = named.and_then(|name| name.given());
     let auto = named.and_then(|name| name.auto());
     let topic = agent.live_topic();
-    let program = harness.map_or("agent", Harness::program);
+    let program = harness
+        .map(Harness::program)
+        .or_else(|| agent.custom_harness_name())
+        .unwrap_or("agent");
     let raw = given.or(topic).or(auto).unwrap_or(program);
     let clean = sanitize_inline(raw);
     let trimmed = clean.trim();

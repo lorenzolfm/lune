@@ -4,13 +4,30 @@ pub const SCREEN_LINES_MAX: usize = 40;
 
 pub const CHOICES_MAX: usize = 16;
 
-const CURSORS: [&str; 2] = ["❯ ", "› "];
+const CLAUDE_CURSOR: &str = "❯ ";
+
+const CODEX_CURSOR: &str = "› ";
 
 const CURSOR_WIDTH: usize = 2;
 
-const INPUTS: [char; 2] = ['❯', '›'];
+const CLAUDE_INPUT: char = '❯';
 
 const RULE: char = '─';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptStyle {
+    Claude,
+    Codex,
+}
+
+impl PromptStyle {
+    const fn cursor(self) -> &'static str {
+        match self {
+            PromptStyle::Claude => CLAUDE_CURSOR,
+            PromptStyle::Codex => CODEX_CURSOR,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choices {
@@ -43,6 +60,11 @@ enum Row<'l> {
 impl Seen {
     #[must_use]
     pub fn of(screen: &str) -> Seen {
+        Seen::of_style(screen, PromptStyle::Claude)
+    }
+
+    #[must_use]
+    pub fn of_style(screen: &str, style: PromptStyle) -> Seen {
         let lines: Vec<&str> = screen.lines().collect();
         let tail = &lines[lines.len().saturating_sub(SCREEN_LINES_MAX)..];
         assert!(
@@ -50,14 +72,25 @@ impl Seen {
             "{} lines looked at",
             tail.len()
         );
-        let live = past_input(tail);
+        let live = match style {
+            PromptStyle::Claude => past_input(tail),
+            PromptStyle::Codex => 0,
+        };
         assert!(
             live <= tail.len(),
             "the lines past the input are of the screen"
         );
+        let cursor = style.cursor();
         for (at, line) in tail.iter().enumerate().skip(live).rev() {
-            if let Some((indent, chosen)) = cursor_on(line) {
-                return menu_at(tail, at, indent, chosen);
+            if let Some((indent, chosen)) = cursor_on(line, cursor) {
+                let seen = match style {
+                    PromptStyle::Claude => menu_at(tail, at, indent, chosen),
+                    PromptStyle::Codex => match codex_menu_at(tail, at, indent, chosen) {
+                        Some(seen) => seen,
+                        None => continue,
+                    },
+                };
+                return seen;
             }
         }
         Seen::Words
@@ -176,6 +209,101 @@ fn menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Seen {
     Seen::Menu(choices)
 }
 
+fn codex_menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Option<Seen> {
+    assert!(at < tail.len(), "the cursor is on a line of the screen");
+    let (chosen_number, chosen_label) = numbered_choice(chosen)?;
+    let sibling = indent + CURSOR_WIDTH;
+    let mut above: Vec<&str> = Vec::new();
+    let mut first = at;
+    let mut expected_above = chosen_number - 1;
+    for (on, line) in tail[..at].iter().enumerate().rev() {
+        if expected_above == 0 {
+            break;
+        }
+        match row(line, sibling) {
+            Row::Choice(text) => {
+                let Some((number, label)) = numbered_choice(text) else {
+                    break;
+                };
+                if number != expected_above {
+                    break;
+                }
+                above.push(label);
+                first = on;
+                expected_above -= 1;
+            }
+            Row::Under => {}
+            Row::Apart => break,
+        }
+    }
+    if expected_above != 0 {
+        return None;
+    }
+    let mut below: Vec<&str> = Vec::new();
+    let mut expected_below = chosen_number + 1;
+    for line in &tail[at + 1..] {
+        match row(line, sibling) {
+            Row::Choice(text) => {
+                let Some((number, label)) = numbered_choice(text) else {
+                    break;
+                };
+                if number != expected_below {
+                    break;
+                }
+                below.push(label);
+                expected_below += 1;
+            }
+            Row::Under => {}
+            Row::Apart => break,
+        }
+    }
+    if above.is_empty() && below.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = above
+        .iter()
+        .rev()
+        .chain([&chosen_label])
+        .chain(below.iter())
+        .map(|label| (*label).to_owned())
+        .collect();
+    assert_eq!(labels.len(), above.len() + 1 + below.len());
+    if labels.len() > CHOICES_MAX {
+        return Some(Seen::TooMany(labels.len()));
+    }
+    let asked = tail[..first]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect();
+    let choices = Choices {
+        labels,
+        at: above.len(),
+        asked,
+    };
+    assert!(
+        choices.labels.len() >= 2,
+        "a menu offers a choice besides the cursor's"
+    );
+    assert!(
+        choices.at < choices.labels.len(),
+        "the cursor is on one of the choices"
+    );
+    Some(Seen::Menu(choices))
+}
+
+fn numbered_choice(text: &str) -> Option<(usize, &str)> {
+    let (digits, rest) = text.split_once(". ")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: usize = digits.parse().ok()?;
+    let label = rest.trim();
+    if number == 0 || label.is_empty() {
+        return None;
+    }
+    Some((number, label))
+}
+
 fn past_input(lines: &[&str]) -> usize {
     let input = (1..lines.len())
         .rev()
@@ -193,18 +321,13 @@ fn is_rule(line: &str) -> bool {
 }
 
 fn is_input(line: &str) -> bool {
-    INPUTS.iter().any(|&input| {
-        line.strip_prefix(input)
-            .is_some_and(|rest| !rest.starts_with(' '))
-    })
+    line.strip_prefix(CLAUDE_INPUT)
+        .is_some_and(|rest| !rest.starts_with(' '))
 }
 
-fn cursor_on(line: &str) -> Option<(usize, &str)> {
+fn cursor_on<'a>(line: &'a str, cursor: &str) -> Option<(usize, &'a str)> {
     let shown = line.trim_start_matches(' ');
-    let chosen = CURSORS
-        .iter()
-        .find_map(|cursor| shown.strip_prefix(cursor))?
-        .trim();
+    let chosen = shown.strip_prefix(cursor)?.trim();
     (!chosen.is_empty()).then_some((line.len() - shown.len(), chosen))
 }
 
@@ -423,17 +546,53 @@ mod tests {
     #[test]
     fn codex_prompt_menu_is_parsed_and_navigated() {
         let codex_menu = " Run command?\n › 1. Yes, proceed\n   2. No, cancel\n";
-        let choices = menu(codex_menu);
+        let Seen::Menu(choices) = Seen::of_style(codex_menu, PromptStyle::Codex) else {
+            panic!("codex menu should parse as a menu");
+        };
         assert_eq!(choices.asked, [" Run command?"]);
         assert_eq!(choices.labels, ["Yes, proceed", "No, cancel"]);
         assert_eq!(choices.moves_to(0, "Yes, proceed"), Ok(Moves::Stay));
         assert_eq!(choices.moves_to(1, "No, cancel"), Ok(Moves::Down(1)));
-        assert_eq!(Seen::of("› "), Seen::Words);
+        assert_eq!(Seen::of_style("› ", PromptStyle::Codex), Seen::Words);
+        assert_eq!(
+            Seen::of_style(
+                "› Ask Codex to do anything\n  ? for shortcuts\n",
+                PromptStyle::Codex
+            ),
+            Seen::Words
+        );
+        assert_eq!(
+            Seen::of_style(
+                "› prior prompt\n\n Run command?\n › 1. Yes, proceed\n   2. No, cancel\n",
+                PromptStyle::Codex
+            ),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 0,
+                asked: vec![
+                    "› prior prompt".to_owned(),
+                    String::new(),
+                    " Run command?".to_owned(),
+                ],
+            })
+        );
+        assert_eq!(
+            Seen::of_style(
+                " Run command?\n   1. Yes, proceed\n     runs cargo test\n › 2. No, cancel\n   Press enter to confirm or esc to cancel\n",
+                PromptStyle::Codex
+            ),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 1,
+                asked: vec![" Run command?".to_owned()],
+            })
+        );
+        assert_eq!(Seen::of("› quoted text from Claude output\n"), Seen::Words);
     }
 
     #[test]
     fn the_cursor_is_as_wide_as_its_characters() {
-        for cursor in CURSORS {
+        for cursor in [CLAUDE_CURSOR, CODEX_CURSOR] {
             assert_eq!(cursor.chars().count(), CURSOR_WIDTH);
         }
     }

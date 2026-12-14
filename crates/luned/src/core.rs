@@ -156,8 +156,8 @@ impl MuxTerminal {
             let spec = registry.by_osc_7501_app(app.as_str())?;
             Some((
                 MuxHarness::Custom {
-                    id: spec.id.clone(),
-                    program: spec.program.clone(),
+                    id: spec.id().to_owned(),
+                    program: spec.program().to_owned(),
                 },
                 app.clone(),
             ))
@@ -850,7 +850,6 @@ struct CustomOscAgent {
     custom_id: String,
     cwd: Cwd,
     started_at: Option<SystemTime>,
-    entrypoint: Option<Said>,
     terminal: TerminalKey,
     status: ActiveStatus,
     at: Option<SystemTime>,
@@ -1005,6 +1004,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::CodexAgents(now) if now == known.codex_agents && !known.flows_owed => continue,
             Command::CodexAgents(now) => {
+                assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
                 assert_eq!(pids.len(), now.len(), "an agent's pid comes twice");
@@ -1024,6 +1024,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::CustomAgents(now) if now == known.custom_agents => continue,
             Command::CustomAgents(now) => {
                 assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
+                let pids: HashSet<AgentPid> = now.iter().map(CustomSeenAgent::pid).collect();
+                assert_eq!(pids.len(), now.len(), "a custom agent's pid comes twice");
                 known.custom_agents = now;
                 known.reconcile_osc_statuses();
             }
@@ -1398,6 +1400,8 @@ impl Known {
 
     fn reconcile_osc_statuses(&mut self) {
         let mut by_terminal: HashMap<(TerminalKey, Harness), Vec<&SeenAgent>> = HashMap::new();
+        let mut custom_by_terminal: HashMap<(TerminalKey, &str), Vec<&CustomSeenAgent>> =
+            HashMap::new();
         let mut known_pids: HashSet<AgentPid> = HashSet::new();
         for reported in standing(
             &self.found.agents,
@@ -1413,6 +1417,16 @@ impl Known {
                     .entry((terminal, seen.harness))
                     .or_default()
                     .push(seen);
+            }
+        }
+        let mut custom_pids: HashSet<AgentPid> = HashSet::new();
+        for custom in &self.custom_agents {
+            custom_pids.insert(custom.pid());
+            if let Some(terminal) = custom.terminal {
+                custom_by_terminal
+                    .entry((terminal, custom.custom_id.as_str()))
+                    .or_default()
+                    .push(custom);
             }
         }
         let mut osc_reports = Vec::new();
@@ -1443,7 +1457,10 @@ impl Known {
                             None => true,
                             Some(front) if front.pid == matched.id.pid() => true,
                             Some(front) if front.pid == terminal.root => false,
-                            Some(front) => !known_pids.contains(&front.pid),
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
                         };
                         if in_foreground {
                             osc_reports.push(osc_report(*reads, matched.id.clone(), terminal));
@@ -1506,17 +1523,60 @@ impl Known {
                     id: custom_id,
                     program,
                 } => {
+                    if let Some(candidates) = custom_by_terminal.get(&(key, custom_id.as_str())) {
+                        let matched = terminal
+                            .front
+                            .as_ref()
+                            .and_then(|front| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .find(|seen| seen.pid() == front.pid)
+                            })
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .min_by_key(|seen| (seen.started_at, seen.pid()))
+                            })
+                            .expect("custom terminal candidates entry is non-empty");
+                        let in_foreground = match &terminal.front {
+                            None => true,
+                            Some(front) if front.pid == matched.pid() => true,
+                            Some(front) if front.pid == terminal.root => false,
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
+                        };
+                        let dated = match (terminal.at, matched.started_at) {
+                            (Some(recorded_at), Some(started_at)) => {
+                                osc_dated_since(recorded_at, started_at)
+                            }
+                            _ => true,
+                        };
+                        if in_foreground && dated && !known_pids.contains(&matched.pid()) {
+                            known_pids.insert(matched.pid());
+                            custom_osc_agents.push(CustomOscAgent {
+                                id: matched.id.clone(),
+                                custom_id: custom_id.clone(),
+                                cwd: matched.cwd.clone(),
+                                started_at: matched.started_at,
+                                terminal: key,
+                                status: terminal.status.clone(),
+                                at: terminal.at,
+                                subagents: terminal.subagents.clone(),
+                            });
+                        }
+                        continue;
+                    }
                     if terminal.shell_idle {
                         continue;
                     }
                     let Some(front) = &terminal.front else {
                         continue;
                     };
-                    let matched_custom = self
-                        .custom_agents
-                        .iter()
-                        .find(|agent| agent.custom_id == *custom_id && agent.pid() == front.pid);
-                    if matched_custom.is_none() && !argv_matches_program(&front.argv, program) {
+                    if !argv_matches_program(&front.argv, program) {
                         continue;
                     }
                     let pid = front.pid;
@@ -1544,7 +1604,6 @@ impl Known {
                         custom_id: custom_id.clone(),
                         cwd,
                         started_at,
-                        entrypoint: Said::new("tui".to_owned()),
                         terminal: key,
                         status: terminal.status.clone(),
                         at: terminal.at,
@@ -1673,6 +1732,7 @@ impl Known {
                 agent.to_api(topic, telemetry)
             })
             .collect();
+        let custom_entrypoint = api::Harness::Custom.prompt_word().map(str::to_owned);
         let mut seen_pids: HashSet<u32> = agents.iter().map(|agent| agent.pid).collect();
         for custom in &self.custom_osc_agents {
             if !seen_pids.insert(custom.id.pid().get()) {
@@ -1688,7 +1748,7 @@ impl Known {
                 status_since: custom.at.map(Into::into),
                 started_at: custom.started_at.map(Into::into),
                 name: None,
-                entrypoint: custom.entrypoint.clone().map(String::from),
+                entrypoint: custom_entrypoint.clone(),
                 waiting_for,
                 terminal: Some(custom.terminal.into()),
                 topic: None,
@@ -1712,7 +1772,7 @@ impl Known {
                 status_since: custom.started_at.map(Into::into),
                 started_at: custom.started_at.map(Into::into),
                 name: None,
-                entrypoint: custom.entrypoint.clone().map(String::from),
+                entrypoint: custom_entrypoint.clone(),
                 waiting_for: None,
                 terminal: custom.terminal.map(Into::into),
                 topic: None,
@@ -2449,7 +2509,7 @@ fn basename_lower(arg: &str) -> Option<String> {
 fn argv_matches_program(argv: &[String], program: &str) -> bool {
     let expected = program.to_ascii_lowercase();
     let mut rest = argv;
-    loop {
+    for _ in 0..argv.len() {
         let Some((first, tail)) = rest.split_first() else {
             return false;
         };
@@ -2470,6 +2530,7 @@ fn argv_matches_program(argv: &[String], program: &str) -> bool {
         };
         rest = &tail[next..];
     }
+    false
 }
 
 fn arg_matches_name(arg: &str, expected: &str) -> bool {
@@ -2872,7 +2933,6 @@ osc_7501_app = "opencode"
             custom_id: "opencode".to_owned(),
             cwd: Cwd::parse("/w").unwrap(),
             started_at: None,
-            entrypoint: Said::new("tui".to_owned()),
             terminal: Some(key(12)),
         };
         core.send(Command::CustomAgents(vec![seen])).unwrap();
@@ -2884,6 +2944,46 @@ osc_7501_app = "opencode"
             .expect("custom agent is listed");
         assert_eq!(custom.harness, Some(api::Harness::Custom.into()));
         assert_eq!(custom.custom_harness.as_deref(), Some("opencode"));
+        assert_eq!(
+            custom.reported_status,
+            Some(api::agent::ReportedStatus::Idle(()))
+        );
+
+        let child_pid = AgentPid::new(pid.get().saturating_add(1)).unwrap();
+        let shell_pid = AgentPid::new(pid.get().saturating_add(2)).unwrap();
+        let mux_terminal = MuxTerminal {
+            cwd: Some(Cwd::parse("/w").unwrap()),
+            root: shell_pid,
+            front: Some(server::Foreground {
+                pid: child_pid,
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+            }),
+            shell_idle: false,
+            harness: MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            },
+            status: ActiveStatus::Working,
+            at: None,
+            subagents: Vec::new(),
+        };
+        core.send(Command::MuxTerminals(BTreeMap::from([(
+            key(12),
+            mux_terminal,
+        )])))
+        .unwrap();
+        let listed = ask(&core, Command::List).unwrap();
+        let working = listed
+            .agents
+            .iter()
+            .find(|agent| agent.custom_harness_name() == Some("opencode"))
+            .expect("custom agent stays listed while running child command");
+        assert_eq!(working.pid, pid.get());
+        assert_eq!(
+            working.reported_status,
+            Some(api::agent::ReportedStatus::Working(()))
+        );
+        assert_eq!(working.status_rung, Some(api::StatusRung::Osc7501.into()));
     }
 
     #[test]

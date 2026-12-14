@@ -273,16 +273,14 @@ impl Step {
 pub enum CommandHarness {
     ClaudeCode,
     Pi,
-    Codex,
 }
 
 impl CommandHarness {
     #[must_use]
     pub const fn from_picked(harness: Harness) -> Self {
         match harness {
-            Harness::ClaudeCode | Harness::Antigravity => Self::ClaudeCode,
+            Harness::ClaudeCode | Harness::Antigravity | Harness::Codex => Self::ClaudeCode,
             Harness::Pi => Self::Pi,
-            Harness::Codex => Self::Codex,
         }
     }
 
@@ -291,7 +289,6 @@ impl CommandHarness {
         match self {
             Self::ClaudeCode => Harness::ClaudeCode,
             Self::Pi => Harness::Pi,
-            Self::Codex => Harness::Codex,
         }
     }
 }
@@ -1218,27 +1215,6 @@ impl Asked {
                     gate: Some(gate),
                 })
             }
-            AskKind::General {
-                words,
-                resumed,
-                highlighted,
-                turn,
-                harness: CommandHarness::Codex,
-                marked,
-            } => {
-                let highlighted = highlighted.as_ref().map_or("", PromptText::as_str);
-                let prompt = format!(
-                    "{}\n\n{}",
-                    system(highlighted),
-                    told(marked, words.as_str())
-                );
-                Ok(Run {
-                    command: self.codex_commands(resumed.as_ref(), *turn),
-                    reader: Reader::codex_commands(),
-                    stdin: prompt,
-                    gate: None,
-                })
-            }
             AskKind::Review { turn, harness } => {
                 let (resumed, prompt) = match turn {
                     ReviewTurn::Start { context, words } => {
@@ -1404,36 +1380,6 @@ impl Asked {
         agy
     }
 
-    fn codex_commands(&self, resumed: Option<&SessionId>, turn: Turn) -> Command {
-        let mut codex = Command::new(Harness::Codex.program());
-        codex.args([
-            "exec",
-            "--json",
-            "--sandbox",
-            "read-only",
-            "--skip-git-repo-check",
-            "--color",
-            "never",
-            "--disable",
-            "hooks",
-            "--disable",
-            "plugins",
-            "--disable",
-            "apps",
-            "--config",
-            "web_search=\"disabled\"",
-            "--config",
-            "mcp_servers={}",
-        ]);
-        if let Some(session) = resumed {
-            codex.args([Harness::Codex.resumes(), session.as_str()]);
-        }
-        codex.arg(headless::CODEX_TOLD_ON_STDIN);
-        turn.name_in(&mut codex);
-        self.placed(&mut codex);
-        codex
-    }
-
     fn codex_review(&self, resumed: Option<&SessionId>, bare: &Path) -> Command {
         let mut codex = Command::new(Harness::Codex.program());
         codex.args(["exec", "--json"]).args(headless::CODEX_BARE);
@@ -1571,18 +1517,9 @@ impl Outcome {
 #[derive(Debug)]
 enum Reader {
     Claude,
-    Pi {
-        tools: PiTools,
-        outcome: Outcome,
-    },
-    Agy {
-        said: String,
-        tools: BTreeSet<u64>,
-    },
-    Codex {
-        outcome: Outcome,
-        allow_commands: bool,
-    },
+    Pi { tools: PiTools, outcome: Outcome },
+    Agy { said: String, tools: BTreeSet<u64> },
+    Codex { outcome: Outcome },
 }
 
 impl Reader {
@@ -1610,14 +1547,6 @@ impl Reader {
     const fn codex() -> Reader {
         Reader::Codex {
             outcome: Outcome::unsaid(),
-            allow_commands: false,
-        }
-    }
-
-    const fn codex_commands() -> Reader {
-        Reader::Codex {
-            outcome: Outcome::unsaid(),
-            allow_commands: true,
         }
     }
 
@@ -1636,10 +1565,7 @@ impl Reader {
             Reader::Claude => read_claude(&record),
             Reader::Pi { tools, outcome } => read_pi(tools, outcome, &record),
             Reader::Agy { said, tools } => read_agy(said, tools, &record),
-            Reader::Codex {
-                outcome,
-                allow_commands,
-            } => read_codex(outcome, *allow_commands, &record),
+            Reader::Codex { outcome } => read_codex(outcome, &record),
         })
     }
 }
@@ -1748,21 +1674,10 @@ fn read_pi(tools: &mut PiTools, outcome: &mut Outcome, record: &Value) -> Vec<Re
 
 const CODEX_SAYS: [&str; 4] = ["agent_message", "reasoning", "todo_list", "error"];
 
-fn read_codex(outcome: &mut Outcome, allow_commands: bool, record: &Value) -> Vec<Read> {
+fn read_codex(outcome: &mut Outcome, record: &Value) -> Vec<Read> {
     let item = &record["item"];
     match (record["type"].as_str(), item["type"].as_str()) {
         (Some("thread.started"), _) => session(&record["thread_id"], Harness::Codex),
-        (Some("item.started"), Some("command_execution")) if allow_commands => {
-            let id = item["id"].as_str().unwrap_or_default().to_owned();
-            let command = item["command"]
-                .as_str()
-                .unwrap_or("command_execution")
-                .to_owned();
-            vec![Read::Step(Step::Ran { id, command })]
-        }
-        (Some("item.updated" | "item.completed"), Some("command_execution")) if allow_commands => {
-            Vec::new()
-        }
         (Some("item.started" | "item.updated" | "item.completed"), Some(tool))
             if !CODEX_SAYS.contains(&tool) =>
         {
@@ -2906,31 +2821,16 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains(&long_ctx) && text.ends_with("\n\nExplain."))
         );
-        let codex_commands_req = AskRequest {
+        let legacy_codex_commands = AskRequest {
             harness: Some(Harness::Codex.to_api().into()),
             review_only: false,
-            ..general(Some("7c22"), CommandHarness::Codex).asked(None)
+            ..general(Some("7c22"), CommandHarness::ClaudeCode).asked(None)
         };
-        let codex_asked = Asked::of(codex_commands_req).unwrap().1;
-        assert_eq!(codex_asked.runner(), Harness::Codex);
-        let Run {
-            command: codex_cmd,
-            reader: codex_reader,
-            stdin: codex_stdin,
-            gate: codex_gate,
-        } = codex_asked.run().unwrap();
-        assert!(codex_gate.is_none());
-        assert!(matches!(
-            codex_reader,
-            Reader::Codex {
-                allow_commands: true,
-                ..
-            }
-        ));
-        assert_eq!(codex_cmd.get_program(), "codex");
-        assert!(args(&codex_cmd).contains(&"resume".to_owned()));
-        assert!(args(&codex_cmd).contains(&"7c22".to_owned()));
-        assert!(codex_stdin.contains(&system));
+        assert_eq!(
+            Asked::of(legacy_codex_commands).unwrap().1.runner(),
+            Harness::ClaudeCode,
+            "nothing holds Codex to lune's commands"
+        );
         let begun = Asked::review_start(
             Some(PathBuf::from("/w/lune")),
             "the diff",

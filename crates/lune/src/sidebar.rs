@@ -12247,6 +12247,9 @@ fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
 
 fn transcript(agent: &Agent) -> Transcript {
     let Some(harness) = agents::of(agent) else {
+        if agent.runs_in() == api::Harness::Custom {
+            return Transcript::NotRead("custom agents have no transcript reader");
+        }
         return Transcript::NotRead("it runs in a harness this lune does not know");
     };
     if let Some(why) = harness.topics().unread_why() {

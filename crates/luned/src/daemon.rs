@@ -2302,7 +2302,10 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
-            Ok(api::Harness::Custom) | Err(_) => {
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
+            Err(_) => {
                 return Err(InvalidRequest::new("harness: unknown harness").into());
             }
         };
@@ -3508,7 +3511,7 @@ impl Host {
                 Runs::Unread(why)
             }
             api::Harness::Custom => {
-                let name = agent.custom_harness.as_deref().unwrap_or("a custom agent");
+                let name = agent.custom_harness_name().unwrap_or("a custom agent");
                 let why = format!("terminal {id} runs {name}, whose menus luned does not read");
                 Runs::Unread(why)
             }

@@ -1055,7 +1055,7 @@ enum TurnParser {
     ClaudeCode,
     Antigravity(agy_tools::AgyToolSteps),
     Pi,
-    Codex,
+    Codex { saw_error: bool },
 }
 
 impl TurnParser {
@@ -1064,7 +1064,7 @@ impl TurnParser {
             StepHarness::Claude => TurnParser::ClaudeCode,
             StepHarness::Agy => TurnParser::Antigravity(agy_tools::AgyToolSteps::default()),
             StepHarness::Pi => TurnParser::Pi,
-            StepHarness::Codex => TurnParser::Codex,
+            StepHarness::Codex => TurnParser::Codex { saw_error: false },
         }
     }
 }
@@ -1862,11 +1862,11 @@ impl TurnParser {
                 };
                 parse_pi(&record)
             }
-            TurnParser::Codex => {
+            TurnParser::Codex { saw_error } => {
                 let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
                     return Ok(ParsedLine::MalformedJson);
                 };
-                parse_codex(&record)
+                parse_codex(&record, saw_error)
             }
         };
         assert!(events.len() <= EVENTS_PER_LINE_MAX);
@@ -1878,7 +1878,7 @@ impl TurnParser {
     }
 }
 
-fn parse_codex(record: &Value) -> Vec<StreamEvent> {
+fn parse_codex(record: &Value, saw_error: &mut bool) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     match record["type"].as_str() {
         Some("thread.started") => {
@@ -1886,7 +1886,17 @@ fn parse_codex(record: &Value) -> Vec<StreamEvent> {
                 events.push(StreamEvent::SessionId(id.to_owned()));
             }
         }
+        Some("turn.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+        }
         Some("item.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
             let item = &record["item"];
             match item["type"].as_str() {
                 Some("command_execution") => {
@@ -1928,6 +1938,10 @@ fn parse_codex(record: &Value) -> Vec<StreamEvent> {
             match item["type"].as_str() {
                 Some("agent_message") => {
                     if let Some(text) = nonempty_str(&item["text"]) {
+                        if *saw_error {
+                            *saw_error = false;
+                            events.push(StreamEvent::Retried);
+                        }
                         events.push(StreamEvent::TextBlock(text.to_owned()));
                     }
                 }
@@ -1958,15 +1972,21 @@ fn parse_codex(record: &Value) -> Vec<StreamEvent> {
             }
         }
         Some("turn.completed") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
             events.push(StreamEvent::TurnFinished(Verdict::Succeeded(None)));
         }
         Some("turn.failed") => {
+            *saw_error = false;
             let why = nonempty_str(&record["error"]["message"])
                 .or_else(|| nonempty_str(&record["message"]))
                 .map(str::to_owned);
             events.push(finished(false, why, "codex reported a turn failure"));
         }
         Some("error") => {
+            *saw_error = true;
             let why = nonempty_str(&record["message"])
                 .or_else(|| nonempty_str(&record["error"]["message"]))
                 .map(str::to_owned);
@@ -2649,6 +2669,48 @@ mod tests {
             vec![StreamEvent::TurnFinished(Verdict::Failed(
                 "rate limit".to_owned()
             ))]
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let recovered = parser
+            .parse_line(
+                r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Done."}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            recovered,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TextBlock("Done.".to_owned()),
+            ])
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let completed = parser.parse_line(r#"{"type":"turn.completed"}"#).unwrap();
+        assert_eq!(
+            completed,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TurnFinished(Verdict::Succeeded(None)),
+            ])
         );
     }
 

@@ -11,7 +11,6 @@ use std::time::{Duration, SystemTime};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::Cwd;
-use lune_protocol::said::Said;
 use serde::Deserialize;
 use toml::Value;
 
@@ -55,11 +54,38 @@ const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomAgentSpec {
-    pub id: String,
-    pub program: String,
-    pub osc_7501_app: Option<String>,
-    pub resume_args: Vec<String>,
-    pub skip_permissions_args: Vec<String>,
+    id: String,
+    program: String,
+    osc_7501_app: Option<String>,
+    resume_args: Vec<String>,
+    skip_permissions_args: Vec<String>,
+}
+
+impl CustomAgentSpec {
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    #[must_use]
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    #[must_use]
+    pub fn osc_7501_app(&self) -> Option<&str> {
+        self.osc_7501_app.as_deref()
+    }
+
+    #[must_use]
+    pub fn resume_args(&self) -> &[String] {
+        &self.resume_args
+    }
+
+    #[must_use]
+    pub fn skip_permissions_args(&self) -> &[String] {
+        &self.skip_permissions_args
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,8 +136,20 @@ impl CustomAgentRegistry {
             .values()
             .map(|spec| (spec.id.as_str(), spec.program.as_str()))
             .collect();
-        let process::Mine { found, .. } = process::mine(&targets);
+        let process::Mine { found, unreadable } = process::mine(&targets);
+        for process::Unreadable {
+            id,
+            program: custom_id,
+            why,
+        } in unreadable.into_iter().take(SOURCE_AGENTS_MAX)
+        {
+            troubles.say(format!(
+                "custom agent {custom_id} ({}) is unread: {why}",
+                id.pid
+            ));
+        }
         let mut seen = Vec::new();
+        let mut seen_pids: HashSet<AgentPid> = HashSet::new();
         for process::Found {
             id,
             program: custom_id,
@@ -122,6 +160,9 @@ impl CustomAgentRegistry {
             let Some(agent_pid) = AgentPid::new(id.pid) else {
                 continue;
             };
+            if seen_pids.contains(&agent_pid) {
+                continue;
+            }
             let Ok(cwd_path) = process::cwd(id.pid) else {
                 continue;
             };
@@ -139,16 +180,19 @@ impl CustomAgentRegistry {
             let terminal =
                 terminal_or_trouble(agent_pid, mux::own::terminal_in(&environ), troubles);
             let seen_id = AgentId::new(agent_pid, id.start);
-            seen.push(CustomSeenAgent {
-                id: seen_id,
-                custom_id: custom_id.to_owned(),
-                cwd,
-                started_at,
-                entrypoint: Said::new("tui".to_owned()),
-                terminal,
-            });
+            if seen_pids.insert(agent_pid) {
+                seen.push(CustomSeenAgent {
+                    id: seen_id,
+                    custom_id: custom_id.to_owned(),
+                    cwd,
+                    started_at,
+                    terminal,
+                });
+            }
         }
+        seen.sort_by(|left, right| left.id.cmp(&right.id));
         assert!(seen.len() <= SOURCE_AGENTS_MAX);
+        assert_eq!(seen.len(), seen_pids.len());
         seen
     }
 }
@@ -159,7 +203,6 @@ pub struct CustomSeenAgent {
     pub custom_id: String,
     pub cwd: Cwd,
     pub started_at: Option<SystemTime>,
-    pub entrypoint: Option<Said>,
     pub terminal: Option<TerminalKey>,
 }
 
@@ -236,7 +279,8 @@ pub fn parse_agents_toml(content: &str) -> CustomAgentRegistry {
         }
         match parse_agent_spec(id, value) {
             Ok(spec) => {
-                if !used_programs.insert(spec.program.clone()) {
+                let program_key = spec.program.to_ascii_lowercase();
+                if !used_programs.insert(program_key.clone()) {
                     push_warning(
                         &mut registry.warnings,
                         format!(
@@ -249,7 +293,7 @@ pub fn parse_agents_toml(content: &str) -> CustomAgentRegistry {
                 if let Some(app) = &spec.osc_7501_app
                     && !used_apps.insert(app.clone())
                 {
-                    used_programs.remove(&spec.program);
+                    used_programs.remove(&program_key);
                     push_warning(
                         &mut registry.warnings,
                         format!("agent {id:?} skipped: osc_7501_app {app:?} is already registered"),
@@ -281,7 +325,7 @@ struct RawAgentSpec {
 }
 
 fn parse_agent_spec(id: &str, value: &Value) -> Result<CustomAgentSpec, String> {
-    validate_id(id)?;
+    let id = parse_id(id)?;
     let raw: RawAgentSpec = value
         .clone()
         .try_into()
@@ -294,7 +338,7 @@ fn parse_agent_spec(id: &str, value: &Value) -> Result<CustomAgentSpec, String> 
     let resume_args = validate_args("resume_args", raw.resume_args)?;
     let skip_permissions_args = validate_args("skip_permissions_args", raw.skip_permissions_args)?;
     Ok(CustomAgentSpec {
-        id: id.to_owned(),
+        id,
         program,
         osc_7501_app,
         resume_args,
@@ -302,7 +346,7 @@ fn parse_agent_spec(id: &str, value: &Value) -> Result<CustomAgentSpec, String> 
     })
 }
 
-fn validate_id(id: &str) -> Result<(), String> {
+fn parse_id(id: &str) -> Result<String, String> {
     if id.is_empty() || id.len() > AGENT_ID_BYTES_MAX {
         return Err(format!("id must be 1..={AGENT_ID_BYTES_MAX} bytes"));
     }
@@ -319,7 +363,7 @@ fn validate_id(id: &str) -> Result<(), String> {
     {
         return Err(format!("cannot shadow built-in harness {id:?}"));
     }
-    Ok(())
+    Ok(id.to_owned())
 }
 
 fn validate_program(program: &str) -> Result<String, String> {
@@ -402,6 +446,7 @@ fn read_config_file(path: &Path) -> Result<Option<String>, String> {
     if bytes.len() > CONFIG_BYTES_MAX {
         return Err(format!("exceeds {CONFIG_BYTES_MAX} byte limit"));
     }
+    assert!(bytes.len() <= CONFIG_BYTES_MAX);
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|error| format!("is not valid UTF-8: {error}"))
@@ -466,20 +511,21 @@ program = "custom-bin"
 osc_7501_app = "claude-code"
 
 [agents.z-dup-prog]
-program = "opencode"
+program = "OpenCode"
 "#;
         let registry = parse_agents_toml(toml);
         assert_eq!(registry.len(), 2);
         let opencode = registry.by_id("opencode").unwrap();
-        assert_eq!(opencode.program, "opencode");
-        assert_eq!(opencode.osc_7501_app.as_deref(), Some("opencode"));
-        assert_eq!(opencode.resume_args, ["--continue"]);
-        assert_eq!(opencode.skip_permissions_args, ["--yolo"]);
+        assert_eq!(opencode.id(), "opencode");
+        assert_eq!(opencode.program(), "opencode");
+        assert_eq!(opencode.osc_7501_app(), Some("opencode"));
+        assert_eq!(opencode.resume_args(), ["--continue"]);
+        assert_eq!(opencode.skip_permissions_args(), ["--yolo"]);
         assert_eq!(registry.by_program("opencode"), Some(opencode));
         assert_eq!(registry.by_osc_7501_app("opencode"), Some(opencode));
         let aider = registry.by_id("aider").unwrap();
-        assert_eq!(aider.program, "aider");
-        assert_eq!(aider.osc_7501_app, None);
+        assert_eq!(aider.program(), "aider");
+        assert_eq!(aider.osc_7501_app(), None);
         assert!(registry.by_id("claude").is_none());
         assert!(registry.by_id("shadow-prog").is_none());
         assert!(registry.by_id("shadow-app").is_none());

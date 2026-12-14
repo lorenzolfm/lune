@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::num::NonZeroU64;
@@ -195,6 +195,7 @@ struct Payload {
     #[serde(rename = "type")]
     kind: Option<Value>,
     role: Option<Value>,
+    content: Option<Value>,
     model: Option<Value>,
     effort: Option<Value>,
     collaboration_mode: Option<Value>,
@@ -257,8 +258,7 @@ struct Told {
     context: Option<ContextWindow>,
     limit: Option<String>,
     windows: Vec<UsageWindow>,
-    status: Option<ActiveStatus>,
-    status_at: Option<SystemTime>,
+    status: Option<(ActiveStatus, Option<SystemTime>)>,
 }
 
 impl Told {
@@ -279,14 +279,17 @@ impl Told {
         match (kind.as_str(), event) {
             ("session_meta", _) => {
                 if self.status.is_none() {
-                    self.status = Some(ActiveStatus::Idle);
-                    self.status_at = at;
+                    self.status = Some((ActiveStatus::Idle, at));
                 }
             }
             ("response_item", Some("message")) => {
-                if payload.role.as_ref().and_then(Value::as_str) == Some("user") {
-                    self.status = Some(ActiveStatus::Working);
-                    self.status_at = at;
+                if payload.role.as_ref().and_then(Value::as_str) == Some("user")
+                    && payload
+                        .content
+                        .as_ref()
+                        .is_some_and(crate::transcripts::codex_has_user_prompt)
+                {
+                    self.status = Some((ActiveStatus::Working, at));
                 }
             }
             (
@@ -299,20 +302,16 @@ impl Told {
                 ),
             )
             | ("event_msg", Some("task_started" | "user_message")) => {
-                self.status = Some(ActiveStatus::Working);
-                self.status_at = at;
+                self.status = Some((ActiveStatus::Working, at));
             }
             ("event_msg", Some("task_complete")) => {
-                self.status = Some(ActiveStatus::Done { message: None });
-                self.status_at = at;
+                self.status = Some((ActiveStatus::Done { message: None }, at));
             }
             ("event_msg", Some("turn_aborted")) => {
-                self.status = Some(ActiveStatus::Stopped);
-                self.status_at = at;
+                self.status = Some((ActiveStatus::Stopped, at));
             }
             ("event_msg", Some("error")) => {
-                self.status = Some(ActiveStatus::Error { message: None });
-                self.status_at = at;
+                self.status = Some((ActiveStatus::Error { message: None }, at));
             }
             ("turn_context", _) => {
                 let Some(model) = named(payload.model.as_ref()) else {
@@ -362,9 +361,7 @@ impl Told {
     }
 
     fn status(&self) -> Option<(ActiveStatus, Option<SystemTime>)> {
-        self.status
-            .as_ref()
-            .map(|status| (status.clone(), self.status_at))
+        self.status.clone()
     }
 }
 
@@ -491,17 +488,17 @@ impl Rollouts {
 
     pub fn observe(&mut self, sessions: &[&str]) -> HashMap<String, RolloutState> {
         assert!(sessions.len() <= SOURCE_AGENTS_MAX);
+        let wanted: HashSet<&str> = sessions.iter().copied().collect();
         self.followed
-            .retain(|session, _| sessions.contains(&session.as_str()));
+            .retain(|session, _| wanted.contains(session.as_str()));
         let mut cache = DayCache::in_sessions(self.sessions.clone());
-        let mut seen_sessions: Vec<String> = Vec::new();
+        let mut seen_sessions: HashSet<&str> = HashSet::with_capacity(sessions.len());
         let mut heard: Vec<(String, Option<String>, AgentTelemetry)> = Vec::new();
         let mut statuses: HashMap<String, (ActiveStatus, Option<SystemTime>)> = HashMap::new();
         for session in sessions {
-            if seen_sessions.iter().any(|known| known == session) {
+            if !seen_sessions.insert(*session) {
                 continue;
             }
-            seen_sessions.push((*session).to_owned());
             let Some(rollout) = self.follow(session, &mut cache) else {
                 continue;
             };
@@ -543,6 +540,7 @@ impl Rollouts {
         assert!(cache.days_cached() <= DAYS_SOUGHT * sessions.len());
         assert!(self.followed.len() <= sessions.len());
         assert!(heard.len() <= sessions.len());
+        assert!(statuses.len() <= sessions.len());
         let mut result: HashMap<String, RolloutState> = HashMap::new();
         for (session, _, telemetry) in heard {
             result.insert(
@@ -562,6 +560,7 @@ impl Rollouts {
                     status: Some(status),
                 });
         }
+        assert!(result.len() <= sessions.len());
         result
     }
 }
@@ -874,5 +873,22 @@ mod tests {
         assert!(error.contains(&file.display().to_string()), "{error}");
 
         fs::set_permissions(day, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn injected_user_context_messages_keep_fresh_codex_session_idle() {
+        let injected = concat!(
+            "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n",
+            "{\"timestamp\":\"2026-12-13T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>cwd=/w</environment_context>\"}]}}\n",
+            "{\"timestamp\":\"2026-12-13T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /w\"}]}}\n",
+        );
+        let (status, _) = status_of_rollout_bytes(injected.as_bytes()).unwrap();
+        assert_eq!(status, ActiveStatus::Idle);
+
+        let with_prompt = format!(
+            "{injected}{{\"timestamp\":\"2026-12-13T00:00:03Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"fix the bug\"}}]}}}}\n"
+        );
+        let (status, _) = status_of_rollout_bytes(with_prompt.as_bytes()).unwrap();
+        assert_eq!(status, ActiveStatus::Working);
     }
 }
