@@ -52,8 +52,8 @@ use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
 use crate::screen;
 use crate::sidebar::{
-    self, ACCENT, ERROR, Finder, Fit, Keep, LIT, Listed, Mark, NAME, Place, ProjectRow,
-    SpinnerFrame, TerminalPlace, ViewKey, ViewPlace, WaitFull, WaitSlot, WorktreePlace,
+    self, ACCENT, ERROR, Finder, Fit, Keep, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame,
+    TerminalPlace, ViewKey, ViewPlace, WaitFull, WaitSlot, WorktreePlace,
 };
 use crate::skills;
 use crate::spots::{Drawn, Spots};
@@ -5642,7 +5642,7 @@ impl Picker {
                 spots.add(lines.len(), 0..width, pick);
             }
             lines.push(if lit {
-                line.patch_style(Style::new().bg(LIT))
+                moonlight::line_on(line, HIGHLIGHT)
             } else {
                 line
             });
@@ -7055,6 +7055,8 @@ fn typed(input: &str, action: PromptRight<'_>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+const HIGHLIGHT: ratatui::style::Color = moonlight::SURFACE;
+
 fn framed(buffer: &mut Buffer, area: Rect, title: &str, right: &str, mut lines: Vec<Line<'_>>) {
     let inner = usize::from(area.width.saturating_sub(2));
     lines.resize(usize::from(area.height.saturating_sub(2)), Line::default());
@@ -7424,7 +7426,8 @@ mod tests {
         let results = Layout::of(inside).full.unwrap();
         let results = results.inner(Margin::new(1, 1));
         let lines = text(&buffer, results);
-        let lit = (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == LIT);
+        let lit =
+            (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == HIGHLIGHT);
         let lit = lit.map(|at| lines[at].clone());
         (
             lines.into_iter().filter(|line| !line.is_empty()).collect(),
@@ -7514,7 +7517,8 @@ mod tests {
         let buffer = drawn(picker);
         let (results, _) = parts();
         let lines = text(&buffer, results);
-        let lit = (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == LIT);
+        let lit =
+            (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == HIGHLIGHT);
         let lit = lit.map(|at| lines[at].clone());
         (
             lines.into_iter().filter(|line| !line.is_empty()).collect(),
@@ -9346,7 +9350,7 @@ mod tests {
         let buffer = drawn(&picker);
         let (results, _) = parts();
         let y = (results.y..results.bottom())
-            .find(|y| buffer[(results.x, *y)].bg == LIT)
+            .find(|y| buffer[(results.x, *y)].bg == HIGHLIGHT)
             .unwrap();
         let cells: Vec<_> = (results.x..results.right())
             .map(|x| &buffer[(x, y)])

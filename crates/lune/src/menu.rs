@@ -5693,7 +5693,7 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
         return;
     };
     let edge = Style::new().fg(BOX_EDGE);
-    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::RAISED);
+    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::LIFTED);
     for row in area.rows() {
         buffer.set_string(row.x, row.y, " ".repeat(usize::from(row.width)), plain);
     }
@@ -5704,7 +5704,8 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
         buffer.set_string(area.x, y, set.vertical_left, edge);
-        buffer.set_line(area.x + 1, y, line, inner);
+        let safe = moonlight::line_on(line.clone(), moonlight::LIFTED);
+        buffer.set_line(area.x + 1, y, &safe, inner);
         buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
     }
     buffer.set_string(
@@ -6645,7 +6646,7 @@ fn skill_check_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, LIT)
     } else {
         line
     }
@@ -6696,7 +6697,7 @@ fn skill_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, LIT)
     } else {
         line
     }
@@ -10972,5 +10973,26 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+    }
+
+    #[test]
+    fn boxed_lines_keeps_readable_contrast_in_every_theme() {
+        let area = Rect::new(0, 0, 44, 7);
+        let mut buffer = Buffer::empty(area);
+        let title = rule("Commands", "Space", 42);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(" r ", Style::new().fg(ACCENT)),
+                Span::styled("Review ", Style::new().fg(NAME)),
+                Span::styled("secondary", Style::new().fg(moonlight::MUTE)),
+            ]),
+            Line::from(vec![
+                Span::styled(" err ", Style::new().fg(moonlight::RED)),
+                Span::styled("link ", Style::new().fg(moonlight::BLUE)),
+                Span::styled("tag", Style::new().fg(TAG)),
+            ]),
+        ];
+        boxed(&mut buffer, area, &title, &lines);
+        moonlight::assert_buffer_contrast(&buffer, "menu boxed_lines");
     }
 }

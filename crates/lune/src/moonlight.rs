@@ -2,8 +2,9 @@ use std::env;
 
 use lune_protocol::moonlight::{self, ColorScheme, Contrast, Hue, Rgb, Theme};
 use luned::theme::Chosen;
-use ratatui::buffer::Buffer;
-use ratatui::style::{Color, Modifier};
+use ratatui::buffer::{Buffer, Cell};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 
 pub const fn colour_of(Rgb { red, green, blue }: Rgb) -> Color {
     Color::Rgb(red, green, blue)
@@ -36,6 +37,40 @@ pub const HEADER: Color = colour_of(DARK_TINTS.header);
 #[must_use]
 pub const fn hue(hue: Hue) -> Color {
     colour_of(moonlight::DARK.hue(hue))
+}
+
+#[must_use]
+pub fn readable_on(foreground: Color, ground: Color) -> Color {
+    let (Color::Rgb(fr, fg, fb), Color::Rgb(gr, gg, gb)) = (foreground, ground) else {
+        return foreground;
+    };
+    colour_of(moonlight::DARK.readable_on(rgb(fr, fg, fb), rgb(gr, gg, gb)))
+}
+
+#[must_use]
+pub fn on(foreground: Color, ground: Color) -> Style {
+    Style::new().fg(readable_on(foreground, ground)).bg(ground)
+}
+
+#[must_use]
+pub fn line_on(mut line: Line<'_>, ground: Color) -> Line<'_> {
+    let line_bg = line.style.bg.unwrap_or(ground);
+    line.style = line.style.bg(line_bg);
+    if let Some(fg) = line.style.fg {
+        line.style = line.style.fg(readable_on(fg, line_bg));
+    }
+    for span in &mut line.spans {
+        let effective_bg = span.style.bg.unwrap_or(line_bg);
+        if let Some(fg) = span.style.fg {
+            span.style = span.style.fg(readable_on(fg, effective_bg));
+        }
+    }
+    line
+}
+
+pub fn paint_bg(cell: &mut Cell, ground: Color) {
+    cell.set_bg(ground);
+    cell.set_fg(readable_on(cell.fg, ground));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,6 +382,57 @@ pub fn all() -> [Color; 13] {
 }
 
 #[cfg(test)]
+fn is_box_drawing_only(symbol: &str) -> bool {
+    let trimmed = symbol.trim();
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|ch| matches!(ch, '\u{2500}'..='\u{257F}'))
+}
+
+#[cfg(test)]
+pub fn assert_buffer_contrast(buffer: &Buffer, context: &str) {
+    let themes = [
+        (ColorScheme::Dark, Contrast::Standard),
+        (ColorScheme::Light, Contrast::Standard),
+        (ColorScheme::Dark, Contrast::High),
+        (ColorScheme::Light, Contrast::High),
+    ];
+    for (scheme, contrast) in themes {
+        let mut painted = buffer.clone();
+        Look::Moonlight(scheme, contrast).recolour(&mut painted);
+        let theme = Theme::of(scheme, contrast);
+        for pos in painted.area.positions() {
+            let cell = &painted[pos];
+            let symbol = cell.symbol();
+            if symbol.trim().is_empty() || is_box_drawing_only(symbol) {
+                continue;
+            }
+            let fg = match cell.fg {
+                Color::Rgb(red, green, blue) => rgb(red, green, blue),
+                Color::Reset => theme.text,
+                _ => continue,
+            };
+            let bg = match cell.bg {
+                Color::Rgb(red, green, blue) => rgb(red, green, blue),
+                Color::Reset => theme.ink,
+                _ => continue,
+            };
+            let ratio = fg.contrast(bg);
+            assert!(
+                ratio >= moonlight::READABLE_CONTRAST_MIN,
+                "{context}: cell ({}, {}) {:?} in {scheme:?} {contrast:?} has contrast \
+                 {ratio:.2}:1 (fg={fg:?}, bg={bg:?}), below {}:1",
+                pos.x,
+                pos.y,
+                symbol,
+                moonlight::READABLE_CONTRAST_MIN,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use lune_protocol::moonlight::{HIGH_CONTRAST_DARK, LIGHT};
     use ratatui::layout::Rect;
@@ -549,5 +635,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn surface_safe_helpers_promote_failing_foregrounds_and_preserve_explicit_span_grounds() {
+        assert_eq!(readable_on(MUTE, LIFTED), TEXT);
+        assert_eq!(readable_on(MUTE, RAISED), TEXT);
+        assert_eq!(readable_on(RED, RAISED), TEXT);
+        assert_eq!(readable_on(BLUE, RAISED), TEXT);
+        assert_eq!(readable_on(MAUVE, RAISED), TEXT);
+        assert_eq!(readable_on(RED, LIFTED), RED);
+        assert_eq!(readable_on(BLUE, LIFTED), BLUE);
+        assert_eq!(readable_on(MAUVE, LIFTED), MAUVE);
+        assert_eq!(readable_on(MUTE, SURFACE), MUTE);
+
+        let badge = ratatui::text::Span::styled("a", Style::new().fg(INK).bg(YELLOW));
+        let secondary = ratatui::text::Span::styled("meta", Style::new().fg(MUTE));
+        let promoted = line_on(Line::from(vec![badge, secondary]), LIFTED);
+        assert_eq!(promoted.style.bg, Some(LIFTED));
+        assert_eq!(promoted.spans[0].style.fg, Some(INK));
+        assert_eq!(promoted.spans[0].style.bg, Some(YELLOW));
+        assert_eq!(promoted.spans[1].style.fg, Some(TEXT));
+
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 1));
+        buffer.set_line(0, 0, &promoted, 5);
+        assert_buffer_contrast(&buffer, "promoted line_on");
+    }
+
+    #[test]
+    #[should_panic(expected = "below 4.5:1")]
+    fn assert_buffer_contrast_catches_muted_text_on_lifted_surface() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 1));
+        buffer[(0, 0)]
+            .set_symbol("x")
+            .set_style(Style::new().fg(MUTE).bg(LIFTED));
+        assert_buffer_contrast(&buffer, "unpromoted mute on lifted");
     }
 }

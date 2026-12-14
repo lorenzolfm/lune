@@ -143,7 +143,7 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(Palette.mute)
+            .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Palette.lifted, in: Capsule())
