@@ -1283,11 +1283,23 @@ enum HandsTurn {
     Off,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HandsFree {
     talk: hands_free::Loop,
     ear: Option<Ear>,
     looked: Option<Instant>,
+    interrupts: bool,
+}
+
+impl Default for HandsFree {
+    fn default() -> Self {
+        Self {
+            talk: hands_free::Loop::default(),
+            ear: None,
+            looked: None,
+            interrupts: voiced::ECHO_CANCELLATION,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2486,6 +2498,7 @@ enum Effect {
         root: PathBuf,
         turn: HandsTurn,
     },
+    TalkInterrupt(PathBuf),
     TalkSend {
         key: TerminalKey,
         said: String,
@@ -2781,6 +2794,7 @@ pub struct App {
     aloud_repeats: dictation::Repeats,
     left_insert: Option<LeftInsert>,
     aloud: Option<Aloud>,
+    echo: voiced::Echo,
     copies: Copies,
     speech: Option<Speech>,
     fetching: Option<Fetch>,
@@ -4088,6 +4102,11 @@ impl Runner {
                 };
                 app.hands_free_turned(&folder, turn, freed, now);
             }
+            Effect::TalkInterrupt(root) => {
+                let folder = talk::Folder::at(root);
+                let turned = folder.interrupt_otherwise(voiced::ECHO_CANCELLATION);
+                app.talk_interrupt_turned(&folder, turned, now);
+            }
             Effect::TalkSend { key, said } => {
                 let sent = self
                     .luned()
@@ -4878,6 +4897,7 @@ impl App {
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
         let reported = Reported::Unfocused;
         let focused = true;
+        let echo = voiced::Echo::default();
         App {
             pane,
             window_move: WindowMove::Idle,
@@ -4939,7 +4959,8 @@ impl App {
             left_insert: None,
             aloud: voiced::VOICE
                 .ok()
-                .map(|voiced| Aloud::new(voiced, events.clone())),
+                .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
+            echo,
             copies: Copies::default(),
             speech: None,
             fetching: None,
@@ -5380,7 +5401,7 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } => {
+            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } | Effect::TalkInterrupt(_) => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
             }
             Effect::TalkSend { .. } => {
@@ -9731,6 +9752,16 @@ impl App {
                     self.sidebar.notify(Level::Error, why);
                 }
             },
+            Asked::TalkInterrupt => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    self.queue_effect(Effect::TalkInterrupt(root));
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
             Asked::TalkSpeaks => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -11829,7 +11860,10 @@ impl App {
                 if let Skills::Failed(why) = &skills {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
-                let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
+                let echo = &self.echo;
+                let speech = self
+                    .speech
+                    .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
                 let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
                 Dictation::hearing(
                     number,
@@ -11875,9 +11909,10 @@ impl App {
     }
 
     fn aloud(&mut self, voiced: Voiced) -> &mut Aloud {
+        let echo = &self.echo;
         let events = &self.events;
         self.aloud
-            .get_or_insert_with(|| Aloud::new(voiced, events.clone()))
+            .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), events.clone()))
     }
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
@@ -11930,9 +11965,10 @@ impl App {
             }
         };
         if let Some(voiced) = voiced {
+            let echo = &self.echo;
             let aloud = self
                 .aloud
-                .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
+                .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), self.events.clone()));
             match aloud.key(self.copies.excerpt()) {
                 Ok(()) => {}
                 Err(aloud::Unread::Nothing(nothing)) => {
@@ -12024,6 +12060,11 @@ impl App {
         }
     }
 
+    fn sync_echo(&self) {
+        self.echo
+            .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
+    }
+
     fn hands_free_turned(
         &mut self,
         folder: &talk::Folder,
@@ -12035,6 +12076,7 @@ impl App {
             Ok(true) => {
                 let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
                     (Err(voiced::NoVoice), _) => format!(
                         "talk: hands-free is on, for a lune with a voice: {}",
@@ -12054,6 +12096,7 @@ impl App {
                 let _ = self.hands_free.talk.turn(false);
                 self.hands_free.ear = None;
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 if turn == HandsTurn::Off {
                     return;
                 }
@@ -12070,6 +12113,41 @@ impl App {
         self.notice_at(level, said, now);
     }
 
+    fn talk_interrupt_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turned: io::Result<bool>,
+        now: Moment,
+    ) {
+        let (level, said) = match turned {
+            Ok(on) => {
+                self.hands_free.interrupts = on;
+                self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
+                let said = if on {
+                    if voiced::ECHO_CANCELLATION {
+                        "talk: interrupt reading is on: speak over a reading to stop it and \
+                         send your next turn (using echo cancellation)"
+                    } else {
+                        "talk: interrupt reading is on: speak louder than playback to stop a \
+                         reading and send your next turn (no echo cancellation on this machine)"
+                    }
+                } else {
+                    "talk: interrupt reading is off: say \"stop\" or \"quiet\" to stop a reading"
+                };
+                (Level::Info, said.to_owned())
+            }
+            Err(error) => (
+                Level::Error,
+                format!(
+                    "talk: interrupt reading stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
     fn hears_hands_free(&self, number: NonZeroU64) -> bool {
         self.hands_free
             .ear
@@ -12079,6 +12157,20 @@ impl App {
 
     #[must_use]
     fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
+        if matches!(spoken, Spoken::CutIn) {
+            let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
+                if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
+                    ear.mic = Mic::Turn;
+                    true
+                } else {
+                    false
+                }
+            });
+            if promoted {
+                self.hush();
+            }
+            return promoted;
+        }
         let Spoken::Ended(ended) = spoken else {
             return false;
         };
@@ -12122,6 +12214,7 @@ impl App {
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.sync_echo();
         if let Ok(at) = self.sidebar.talk() {
             let root = PathBuf::from(at.as_str());
             self.queue_effect(Effect::TalkHandsFree {
@@ -12141,14 +12234,23 @@ impl App {
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let free = self.sidebar.talk().is_ok_and(|at| {
-                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                folder.hands_free().unwrap_or(false)
-            });
+            let (free, interrupts) =
+                self.sidebar
+                    .talk()
+                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
+                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                        let free = folder.hands_free().unwrap_or(false);
+                        let interrupts = folder
+                            .interrupts(voiced::ECHO_CANCELLATION)
+                            .unwrap_or(voiced::ECHO_CANCELLATION);
+                        (free, interrupts)
+                    });
+            self.hands_free.interrupts = interrupts;
             dirty |= self.hands_free.talk.turn(holds && free);
         } else if !holds {
             dirty |= self.hands_free.talk.turn(false);
         }
+        self.sync_echo();
         let reading = self.aloud_shown().is_some();
         let status = self.sidebar.talk_agent().map(|(_, status)| status);
         let talking = Talking::of(status.as_ref());
@@ -12157,7 +12259,7 @@ impl App {
         let wanted = if dictating {
             Mic::Closed
         } else {
-            self.hands_free.talk.mic()
+            self.hands_free.talk.mic(self.hands_free.interrupts)
         };
         if self.hands_free.ear.as_ref().map(|ear| ear.mic) != Some(wanted) {
             self.hands_free.ear = None;
@@ -12197,8 +12299,16 @@ impl App {
             return None;
         }
         let number = self.next_dictation();
-        let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
-        let listening = speech.listen(number, voiced::Ends::Paused, &self.events);
+        let echo = &self.echo;
+        let speech = self
+            .speech
+            .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+        let ends = if mic == Mic::Over {
+            voiced::Ends::Over
+        } else {
+            voiced::Ends::Paused
+        };
+        let listening = speech.listen(number, ends, &self.events);
         Some(Ear {
             number,
             mic,
@@ -23512,14 +23622,15 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
     fn hands_free_listening(app: &mut App, mic: Mic) -> NonZeroU64 {
         assert!(app.hands_free.talk.turn(true));
-        if mic == Mic::Controls {
+        app.hands_free.interrupts = mic == Mic::Over;
+        if matches!(mic, Mic::Controls | Mic::Over) {
             assert!(
                 app.hands_free
                     .talk
                     .seen(true, Talking::Ended, Instant::now())
             );
         }
-        assert_eq!(app.hands_free.talk.mic(), mic);
+        assert_eq!(app.hands_free.talk.mic(app.hands_free.interrupts), mic);
         let number = app.next_dictation();
         let (listening, _stop) = Listening::new();
         app.hands_free.ear = Some(Ear {
@@ -23573,7 +23684,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Thinking));
         app.handle_at(Event::TalkSent(Ok(())), now);
-        assert_eq!(app.hands_free.talk.mic(), Mic::Closed);
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Closed);
         assert_eq!(
             app.status_bar_snapshot(now.system).talk,
             Some(hands_free::Mark::Thinking)
@@ -23597,7 +23708,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.take_effects().is_empty());
         let told = app.sidebar.notices().newest().unwrap_or_default();
         assert!(told.contains("open Talk"), "{told}");
-        assert_eq!(app.hands_free.talk.mic(), Mic::Turn);
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Turn);
     }
 
     #[test]
@@ -23694,6 +23805,134 @@ diff --git a/src/two.rs b/src/two.rs\n\
             _listening: listening,
         });
         number
+    }
+
+    #[test]
+    fn talk_interrupt_toggles_from_the_menu_and_keeps_the_choice() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let default = voiced::ECHO_CANCELLATION;
+        for expected in [!default, default] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkInterrupt, agent, now.system);
+            assert_eq!(asked, Asked::TalkInterrupt);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            let folder = talk::Folder::at(root.clone());
+            assert_eq!(folder.interrupts(default).unwrap(), expected);
+            assert_eq!(app.hands_free.interrupts, expected);
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            let want = if expected {
+                "interrupt reading is on"
+            } else {
+                "interrupt reading is off"
+            };
+            assert!(told.contains(want), "{told}");
+        }
+    }
+
+    #[test]
+    fn speaking_over_a_reading_keeps_the_ear_and_sends_the_next_turn() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Speaking));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        assert_eq!(
+            app.hands_free.talk.mark(),
+            Some(hands_free::Mark::Listening),
+            "cutting in moves from speaking to listening"
+        );
+        let ear = app
+            .hands_free
+            .ear
+            .as_ref()
+            .expect("the same ear stays open to capture the rest of the turn");
+        assert_eq!((ear.number, ear.mic), (number, Mic::Turn));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::Ended(Ok("Wait, merge 1201 first.".to_owned())),
+            },
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkSend { key, said }] if key.id.get() == 30 && said == "Wait, merge 1201 first."
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn speaking_over_a_reading_stops_the_voice_holder() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        let mut peers = peers::VoicePeers::default();
+        let stopped = |peers: &mut peers::VoicePeers| {
+            let mut stopped = false;
+            while let Ok(event) = holder_heard.try_recv() {
+                match event {
+                    Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) => {
+                        peers.heard(number, peered);
+                    }
+                    Event::StopAloud(_) => stopped = true,
+                    _ => {}
+                }
+            }
+            stopped
+        };
+        lune_waits::eventually("the peer reaches the voice holder", || {
+            let _ = stopped(&mut peers);
+            matches!(app.desktop.reader(), Reader::Another(_)).then_some(())
+        });
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        lune_waits::eventually("cutting in stops the reading", || {
+            stopped(&mut peers).then_some(())
+        });
     }
 
     #[cfg(feature = "voice")]

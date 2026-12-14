@@ -3,6 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
+pub const ECHO_CANCELLATION: bool = false;
+
+#[derive(Clone, Debug, Default)]
+pub struct Echo(());
+
+impl Echo {
+    #[expect(clippy::unused_self, reason = "matches lune_voice::Echo::set_cancel")]
+    pub fn set_cancel(&self, _: bool) {}
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Never {}
 
@@ -15,6 +25,7 @@ pub enum Hearing {}
 pub enum Ends {
     Asked,
     Paused,
+    Over,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,7 +48,7 @@ pub struct Ears {
     voiced: Voiced,
 }
 
-pub fn ears(voiced: Voiced, _: SpeechFile) -> Ears {
+pub fn ears(voiced: Voiced, _: SpeechFile, _: Echo) -> Ears {
     Ears { voiced }
 }
 
@@ -90,7 +101,7 @@ pub struct Mouth {
     voiced: Voiced,
 }
 
-pub fn mouth(voiced: Voiced, _: VoiceFiles) -> Mouth {
+pub fn mouth(voiced: Voiced, _: VoiceFiles, _: Echo) -> Mouth {
     Mouth { voiced }
 }
 

@@ -90,27 +90,22 @@ const _: () = assert!(WATCHES_MAX > 0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum AskHarness {
     Claude,
+    Codex,
 }
 
 impl AskHarness {
     const fn program(self) -> &'static str {
         match self {
             AskHarness::Claude => "claude",
+            AskHarness::Codex => "codex",
         }
     }
 
     const fn runs_as(self) -> api::Harness {
         match self {
             AskHarness::Claude => api::Harness::ClaudeCode,
+            AskHarness::Codex => api::Harness::Codex,
         }
-    }
-
-    fn argv(self, chrome: bool) -> Result<Argv, String> {
-        let mut words = vec![self.program().to_owned()];
-        if chrome {
-            words.push("--chrome".to_owned());
-        }
-        Argv::parse(words)
     }
 
     fn of_api(harness: api::Harness) -> Option<AskHarness> {
@@ -118,6 +113,37 @@ impl AskHarness {
             .iter()
             .copied()
             .find(|ask| ask.runs_as() == harness)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewHarness {
+    Claude { chrome: bool },
+    Codex,
+}
+
+impl NewHarness {
+    fn parse(harness: AskHarness, chrome: bool) -> Result<NewHarness, String> {
+        match (harness, chrome) {
+            (AskHarness::Claude, chrome) => Ok(NewHarness::Claude { chrome }),
+            (AskHarness::Codex, false) => Ok(NewHarness::Codex),
+            (AskHarness::Codex, true) => Err("--chrome is only supported with claude".to_owned()),
+        }
+    }
+
+    const fn harness(self) -> AskHarness {
+        match self {
+            NewHarness::Claude { .. } => AskHarness::Claude,
+            NewHarness::Codex => AskHarness::Codex,
+        }
+    }
+
+    fn argv(self) -> Result<Argv, String> {
+        let mut words = vec![self.harness().program().to_owned()];
+        if let NewHarness::Claude { chrome: true } = self {
+            words.push("--chrome".to_owned());
+        }
+        Argv::parse(words)
     }
 }
 
@@ -186,18 +212,9 @@ pub struct Args {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ask {
-    New {
-        harness: AskHarness,
-        chrome: bool,
-        brief: Brief,
-    },
-    More {
-        to: Named,
-        brief: Brief,
-    },
-    Wait {
-        to: Named,
-    },
+    New { target: NewHarness, brief: Brief },
+    More { to: Named, brief: Brief },
+    Wait { to: Named },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,20 +255,17 @@ impl Ask {
             None => Brief::parse(stdin()?),
         };
         match (args.to, args.words.as_slice()) {
-            (None, []) => Err("say which harness to ask: claude".to_owned()),
+            (None, []) => Err("say which harness to ask: claude or codex".to_owned()),
             (None, [harness, rest @ ..]) => {
                 let harness = AskHarness::from_str(harness, false)
-                    .map_err(|_| format!("lune asks claude alone, not {harness:?}"))?;
+                    .map_err(|_| format!("lune asks claude or codex, not {harness:?}"))?;
+                let target = NewHarness::parse(harness, args.chrome)?;
                 let brief = match rest {
                     [] => brief(None)?,
                     [said] => brief(Some(said))?,
                     _ => return Err("quote the brief as one word".to_owned()),
                 };
-                Ok(Ask::New {
-                    harness,
-                    chrome: args.chrome,
-                    brief,
-                })
+                Ok(Ask::New { target, brief })
             }
             (Some(to), []) if args.wait => Ok(Ask::Wait { to }),
             (Some(_), [_, ..]) if args.wait => {
@@ -417,11 +431,7 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         }
     };
     let asked = match ask {
-        Ask::New {
-            harness,
-            chrome,
-            brief,
-        } => asked_anew(folder, &daemon, harness, chrome, &brief, until),
+        Ask::New { target, brief } => asked_anew(folder, &daemon, target, &brief, until),
         Ask::More { to, brief } => tasks.block_on(asked_more(&daemon, to, &brief.bare())),
         Ask::Wait { to } => tasks.block_on(waited_on(&daemon, to)),
     };
@@ -462,18 +472,18 @@ fn refused(why: &str) -> ExitCode {
 fn asked_anew(
     folder: &Path,
     daemon: &Shared,
-    harness: AskHarness,
-    chrome: bool,
+    target: NewHarness,
     brief: &Brief,
     until: Instant,
 ) -> Result<(Asked, Turn), Untyped> {
+    let harness = target.harness();
     let tasks = luned::tasks::shared();
     let here = terminal_here()?.ok_or(
         "lune ask runs in a terminal of lune's, and opens its view in that terminal's worktree",
     )?;
     let projects = tasks.block_on(projects_of(daemon))?;
     let worktree = worktree_of(&projects, here)?;
-    let argv = harness.argv(chrome)?;
+    let argv = target.argv()?;
     let view = worktrees::opened_in_tab(folder, worktree, Opens::Command(argv))
         .map_err(|why| format!("no view opened for {}: {why}", harness.program()))?;
     let within = READY.min(until.saturating_duration_since(Instant::now()));
@@ -503,7 +513,7 @@ async fn asked_more(daemon: &Shared, to: Named, typing: &Typing) -> Result<(Aske
 async fn waited_on(daemon: &Shared, to: Named) -> Result<(Asked, Turn), Untyped> {
     let (agent, key) = agent_in(daemon, to).await?;
     let harness = harness_of(&agent, key)?;
-    let since = since_of(session_of(&agent))?;
+    let since = since_of(harness, session_of(&agent))?;
     let asked = Asked {
         harness,
         key,
@@ -512,11 +522,11 @@ async fn waited_on(daemon: &Shared, to: Named) -> Result<(Asked, Turn), Untyped>
     Ok((asked, Turn::Waited))
 }
 
-fn since_of(session: Option<SessionId>) -> Result<Since, String> {
+fn since_of(harness: AskHarness, session: Option<SessionId>) -> Result<Since, String> {
     let Some(session) = session else {
         return Ok(Since::Unknown);
     };
-    let Some(path) = transcript_of(&session) else {
+    let Some(path) = transcript_of(harness, &session) else {
         return Ok(Since::In { session, from: 0 });
     };
     let metadata = fs::metadata(&path);
@@ -530,10 +540,10 @@ fn since_of(session: Option<SessionId>) -> Result<Since, String> {
 fn harness_of(agent: &api::Agent, key: TerminalKey) -> Result<AskHarness, String> {
     let runs = agent.runs_in();
     AskHarness::of_api(runs).ok_or_else(|| {
+        let name = agent.custom_harness_name().unwrap_or(runs.as_str_name());
         format!(
-            "terminal {} runs {}, which lune ask does not type into",
+            "terminal {} runs {name}, which lune ask does not type into",
             key.id,
-            runs.as_str_name()
         )
     })
 }
@@ -705,7 +715,7 @@ async fn typed(
     key: TerminalKey,
     typing: &Typing,
 ) -> Result<(Asked, Turn), Untyped> {
-    let since = since_of(session_of(agent))?;
+    let since = since_of(harness, session_of(agent))?;
     let id = key.id;
     let to = KeySaid(key);
     for _ in 0..TYPINGS_MAX {
@@ -842,12 +852,21 @@ fn seen_in(host: &api::Host, key: TerminalKey) -> Result<Seen, String> {
     })
 }
 
-fn transcript_of(session: &SessionId) -> Option<PathBuf> {
-    let projects = luned::claude_folder()?.join("projects");
-    transcripts::find(&projects, session)
+fn transcript_of(harness: AskHarness, session: &SessionId) -> Option<PathBuf> {
+    match harness {
+        AskHarness::Claude => {
+            let projects = luned::claude_folder()?.join("projects");
+            transcripts::find(&projects, session)
+        }
+        AskHarness::Codex => {
+            let codex = luned::codex_folder()?;
+            transcripts::find_codex(&codex, session)
+        }
+    }
 }
 
 struct Transcript {
+    harness: AskHarness,
     path: PathBuf,
     from: u64,
 }
@@ -858,13 +877,13 @@ struct Found {
 }
 
 impl Found {
-    fn path(&mut self, session: &SessionId) -> Option<PathBuf> {
+    fn path(&mut self, harness: AskHarness, session: &SessionId) -> Option<PathBuf> {
         if let Some((known, path)) = &self.known
             && known == session
         {
             return Some(path.clone());
         }
-        let path = transcript_of(session)?;
+        let path = transcript_of(harness, session)?;
         self.known = Some((session.clone(), path.clone()));
         Some(path)
     }
@@ -895,8 +914,12 @@ impl Asked {
             .and_then(session_of)
             .or_else(|| self.since.session().cloned())?;
         let from = self.since.offset_in(&session);
-        let path = found.path(&session)?;
-        Some(Transcript { path, from })
+        let path = found.path(self.harness, &session)?;
+        Some(Transcript {
+            harness: self.harness,
+            path,
+            from,
+        })
     }
 }
 
@@ -906,13 +929,21 @@ impl Transcript {
     }
 
     fn said(&self) -> Result<Option<String>, String> {
-        transcripts::said_after(&self.path, self.from, SAID_CHARS_MAX)
-            .map_err(|error| self.unread(&error))
+        match self.harness {
+            AskHarness::Claude => transcripts::said_after(&self.path, self.from, SAID_CHARS_MAX),
+            AskHarness::Codex => {
+                transcripts::codex_said_after(&self.path, self.from, SAID_CHARS_MAX)
+            }
+        }
+        .map_err(|error| self.unread(&error))
     }
 
     fn settled(&self) -> Result<bool, String> {
         for _ in 0..SETTLE_READS_MAX {
-            let ended = transcripts::claude_turn_ended_after(&self.path, self.from);
+            let ended = match self.harness {
+                AskHarness::Claude => transcripts::claude_turn_ended_after(&self.path, self.from),
+                AskHarness::Codex => transcripts::codex_turn_ended_after(&self.path, self.from),
+            };
             if ended.map_err(|error| self.unread(&error))? {
                 return Ok(true);
             }
@@ -923,7 +954,10 @@ impl Transcript {
 
     fn last_turn(&self) -> Result<LastTurn, String> {
         for _ in 0..SETTLE_READS_MAX {
-            let last = transcripts::claude_last_turn(&self.path, SAID_CHARS_MAX);
+            let last = match self.harness {
+                AskHarness::Claude => transcripts::claude_last_turn(&self.path, SAID_CHARS_MAX),
+                AskHarness::Codex => transcripts::codex_last_turn(&self.path, SAID_CHARS_MAX),
+            };
             match last.map_err(|error| self.unread(&error))? {
                 LastTurn::Open => thread::sleep(SETTLE_READ_PAUSE),
                 last @ (LastTurn::Ended(_) | LastTurn::Interrupted | LastTurn::Unasked) => {
@@ -1102,13 +1136,41 @@ mod tests {
 
     #[test]
     fn an_ask_names_its_harness_and_takes_its_brief_from_a_word_or_stdin() {
-        let new = |text: &str| Ask::New {
-            harness: AskHarness::Claude,
-            chrome: false,
+        let new = |target: NewHarness, text: &str| Ask::New {
+            target,
             brief: brief(text),
         };
-        assert_eq!(read(&["claude", "look"], None, false), Ok(new("look")));
-        assert_eq!(read(&["claude"], None, false), Ok(new("from stdin")));
+        assert_eq!(
+            read(&["claude", "look"], None, false),
+            Ok(new(NewHarness::Claude { chrome: false }, "look"))
+        );
+        assert_eq!(
+            read(&["codex", "look"], None, false),
+            Ok(new(NewHarness::Codex, "look"))
+        );
+        assert_eq!(
+            read(&["claude"], None, false),
+            Ok(new(NewHarness::Claude { chrome: false }, "from stdin"))
+        );
+        assert_eq!(
+            read(&["codex"], None, false),
+            Ok(new(NewHarness::Codex, "from stdin"))
+        );
+        let mut claude_chrome = args(&["claude", "look"], None, false);
+        claude_chrome.chrome = true;
+        assert_eq!(
+            Ask::read(&claude_chrome, || Ok("from stdin".to_owned())),
+            Ok(new(NewHarness::Claude { chrome: true }, "look"))
+        );
+        let mut codex_chrome = args(&["codex", "look"], None, false);
+        codex_chrome.chrome = true;
+        assert!(Ask::read(&codex_chrome, || Ok("from stdin".to_owned())).is_err());
+        assert!(NewHarness::Claude { chrome: true }.argv().is_ok());
+        assert!(NewHarness::Codex.argv().is_ok());
+        assert_eq!(
+            AskHarness::of_api(api::Harness::Codex),
+            Some(AskHarness::Codex)
+        );
         assert!(read(&[], None, false).is_err());
         assert!(read(&["agy", "look"], None, false).is_err());
         assert!(read(&["claude", "a", "b"], None, false).is_err());

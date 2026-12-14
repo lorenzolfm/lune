@@ -106,6 +106,7 @@ const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
 
 const TAKEN_OVER_FAILED_ADVICE: &str = "resume once you finish, or retry to start over";
+const TAKEN_OVER_LIMIT_ADVICE: &str = "resume once you finish and GitHub's rate limit resets";
 
 const CONTINUE_REBASE_PROMPT: &str = "Continue resolving the rebase conflicts in this \
     worktree, run local tests and checks to verify, and complete the rebase with \
@@ -179,6 +180,7 @@ const _: () = {
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_RETRY_ADVICE.len() <= ADVICE_BYTES_MAX);
@@ -2415,6 +2417,9 @@ pub enum FlowEvent {
     WorkerFailed {
         why: String,
     },
+    GitHubLimitRead {
+        resets_at_secs: u64,
+    },
     DaemonRestarted,
 }
 
@@ -2886,9 +2891,8 @@ pub struct TurnTicket {
     pub since_secs: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WaitTurn {
-    #[default]
     Unasked,
     Placed(TurnTicket),
     InLine(TurnTicket),
@@ -2980,7 +2984,7 @@ impl RebaseResume {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandState {
     Pushing {
         turn: PushTurn,
@@ -2990,6 +2994,7 @@ pub enum LandState {
         expected_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
+        #[serde(default)]
         unknown_streak: Option<UnknownStreak>,
         turn: WaitTurn,
     },
@@ -3018,18 +3023,21 @@ pub enum LandState {
     FetchingChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     FixingChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: RunningStep,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     CheckingFixChecks {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
         step: ActiveStep,
+        #[serde(default)]
         place: Option<TurnTicket>,
     },
     Merging {
@@ -3245,6 +3253,30 @@ impl OpeningFailure {
     }
 }
 
+const GITHUB_RATE_LIMIT_MARKERS: [&str; 4] = [
+    "api rate limit exceeded",
+    "api rate limit already exceeded",
+    "secondary rate limit",
+    "abuse detection mechanism",
+];
+
+#[must_use]
+pub fn is_github_rate_limit(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    GITHUB_RATE_LIMIT_MARKERS
+        .iter()
+        .any(|marker| said.contains(marker))
+}
+
+#[must_use]
+pub fn utc_clock(unix_secs: u64) -> String {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    let of_day = unix_secs % DAY_SECS;
+    let clock = format!("{:02}:{:02}", of_day / 3600, of_day % 3600 / 60);
+    assert_eq!(clock.len(), "HH:MM".len());
+    clock
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     UserPaused,
@@ -3269,10 +3301,11 @@ pub enum PauseReason {
     FixChecksAttemptsExhausted,
     PushFailed,
     MergeFailed,
+    GitHubRateLimited,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 22] = [
+    pub const ALL: [PauseReason; 23] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -3295,6 +3328,7 @@ impl PauseReason {
         PauseReason::FixChecksAttemptsExhausted,
         PauseReason::PushFailed,
         PauseReason::MergeFailed,
+        PauseReason::GitHubRateLimited,
     ];
 
     #[must_use]
@@ -3322,6 +3356,7 @@ impl PauseReason {
             PauseReason::FixChecksAttemptsExhausted => "CI fix limit reached",
             PauseReason::PushFailed => "push failed",
             PauseReason::MergeFailed => "merge failed",
+            PauseReason::GitHubRateLimited => "GitHub rate limit",
         }
     }
 
@@ -3392,6 +3427,10 @@ impl PauseReason {
             }
             PauseReason::PushFailed => (Remedy::Resume, "resume to push again"),
             PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
+            PauseReason::GitHubRateLimited => (
+                Remedy::Resume,
+                "resume to try now, or it resumes itself once the limit resets",
+            ),
         }
     }
 
@@ -3470,6 +3509,7 @@ impl PauseReason {
             }
             PauseReason::PushFailed => api::FlowPauseReason::PushFailed,
             PauseReason::MergeFailed => api::FlowPauseReason::MergeFailed,
+            PauseReason::GitHubRateLimited => api::FlowPauseReason::GithubRateLimited,
         }
     }
 
@@ -3659,6 +3699,13 @@ pub struct PauseState {
     body: PauseBody,
     notice_dismissed: bool,
     repeated: bool,
+    limit_resets_at_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHubLimit {
+    Unread,
+    Resets { at_secs: u64 },
 }
 
 impl PauseState {
@@ -3677,6 +3724,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3690,6 +3738,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3707,6 +3756,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3777,6 +3827,11 @@ impl PauseState {
             {
                 (Remedy::Resume, TAKEN_OVER_FAILED_ADVICE)
             }
+            PauseBody::Stopped { .. }
+                if self.is_taken_over() && self.reason == PauseReason::GitHubRateLimited =>
+            {
+                (Remedy::Resume, TAKEN_OVER_LIMIT_ADVICE)
+            }
             PauseBody::Stopped { .. } => self.reason.remedy(),
         }
     }
@@ -3810,6 +3865,65 @@ impl PauseState {
     #[must_use]
     pub const fn is_repeated(&self) -> bool {
         self.repeated
+    }
+
+    #[must_use]
+    pub fn github_limit(&self) -> Option<GitHubLimit> {
+        if self.reason != PauseReason::GitHubRateLimited || self.is_taken_over() {
+            return None;
+        }
+        Some(match self.limit_resets_at_secs {
+            None => GitHubLimit::Unread,
+            Some(at_secs) => GitHubLimit::Resets { at_secs },
+        })
+    }
+
+    fn hits_github_limit(&self) -> bool {
+        let PauseBody::Stopped {
+            detail: PauseDetail::Because(text),
+            taken_over_agent: false,
+            ..
+        } = &self.body
+        else {
+            return false;
+        };
+        let bidden = matches!(
+            self.reason,
+            PauseReason::UserPaused
+                | PauseReason::DaemonRestarted
+                | PauseReason::AuthFailed
+                | PauseReason::GitHubRateLimited
+        );
+        !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
+    }
+
+    fn into_github_limit_wait(self) -> PauseState {
+        assert!(
+            self.hits_github_limit(),
+            "only a GitHub rate limit waits for one"
+        );
+        PauseState {
+            reason: PauseReason::GitHubRateLimited,
+            limit_resets_at_secs: None,
+            ..self
+        }
+    }
+
+    fn read_github_limit(&mut self, resets_at_secs: u64) {
+        if self.github_limit() == Some(GitHubLimit::Unread) {
+            self.limit_resets_at_secs = Some(resets_at_secs);
+        }
+    }
+
+    fn said_waiting(&self, text: &str) -> String {
+        assert_eq!(self.reason, PauseReason::GitHubRateLimited);
+        match self.limit_resets_at_secs {
+            None => format!("waiting for GitHub's rate limit: {text}"),
+            Some(at_secs) => format!(
+                "waiting for GitHub's rate limit until {} UTC: {text}",
+                utc_clock(at_secs)
+            ),
+        }
     }
 
     fn dismiss_notice(&mut self) {
@@ -3909,6 +4023,7 @@ impl PauseState {
             body,
             notice_dismissed: self.notice_dismissed,
             repeated: self.repeated,
+            limit_resets_at_secs: self.limit_resets_at_secs,
         }
     }
 
@@ -4177,10 +4292,6 @@ enum PauseTakeOverOnDisk {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is its own on-disk field, checked against the rest in try_from"
-)]
 struct PauseStateOnDisk {
     reason: PauseReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4195,16 +4306,12 @@ struct PauseStateOnDisk {
     resumes: ResumesOnDisk,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     take_over: Option<PauseTakeOverOnDisk>,
-    #[serde(
-        rename = "taken_over",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    legacy_taken_over: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     notice_dismissed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     repeated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_resets_at_secs: Option<u64>,
 }
 
 impl TryFrom<PauseStateOnDisk> for PauseState {
@@ -4221,14 +4328,11 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
                 return Err("a pause must carry either detail or took_over_here".to_owned());
             }
         };
-        let (holds_paused_view, taken_over_agent) = match (said.take_over, said.legacy_taken_over) {
-            (None, false) => (false, false),
-            (None, true) | (Some(PauseTakeOverOnDisk::PausedView), false) => (true, false),
-            (Some(PauseTakeOverOnDisk::Agent), false) => (false, true),
-            (Some(PauseTakeOverOnDisk::PausedViewAndAgent), false) => (true, true),
-            (Some(_), true) => {
-                return Err("a pause cannot carry both take_over and legacy taken_over".to_owned());
-            }
+        let (holds_paused_view, taken_over_agent) = match said.take_over {
+            None => (false, false),
+            Some(PauseTakeOverOnDisk::PausedView) => (true, false),
+            Some(PauseTakeOverOnDisk::Agent) => (false, true),
+            Some(PauseTakeOverOnDisk::PausedViewAndAgent) => (true, true),
         };
         if said.took_over_here && !holds_paused_view && !taken_over_agent {
             return Err("a pause marked took_over_here is not taken over".to_owned());
@@ -4379,11 +4483,18 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
                 }
             }
         };
+        if said.limit_resets_at_secs.is_some() && said.reason != PauseReason::GitHubRateLimited {
+            return Err(format!(
+                "a pause for {:?} cannot wait for GitHub's rate limit",
+                said.reason
+            ));
+        }
         Ok(PauseState {
             reason: said.reason,
             body,
             notice_dismissed: said.notice_dismissed,
             repeated: said.repeated,
+            limit_resets_at_secs: said.limit_resets_at_secs,
         })
     }
 }
@@ -4418,9 +4529,9 @@ impl From<PauseState> for PauseStateOnDisk {
                     }
                 },
                 take_over: None,
-                legacy_taken_over: false,
                 notice_dismissed: paused.notice_dismissed,
                 repeated: paused.repeated,
+                limit_resets_at_secs: paused.limit_resets_at_secs,
             },
             PauseBody::Stopped {
                 detail, resumes, ..
@@ -4481,9 +4592,9 @@ impl From<PauseState> for PauseStateOnDisk {
                     view_name,
                     resumes,
                     take_over,
-                    legacy_taken_over: false,
                     notice_dismissed: paused.notice_dismissed,
                     repeated: paused.repeated,
+                    limit_resets_at_secs: paused.limit_resets_at_secs,
                 }
             }
         }
@@ -4497,7 +4608,8 @@ pub enum FlowDone {
     Reviewed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum FlowPhase {
     Queued {
         order: u64,
@@ -4704,6 +4816,9 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn hue(self) -> Hue {
+        if self.waits_for_github_limit() {
+            return Hue::Mute;
+        }
         match self {
             FlowStatus::Paused {
                 notice_dismissed: true,
@@ -4715,6 +4830,9 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn needs_you(self) -> bool {
+        if self.waits_for_github_limit() {
+            return false;
+        }
         match self {
             FlowStatus::Paused {
                 notice_dismissed: true,
@@ -4722,6 +4840,18 @@ impl FlowStatus {
             } => false,
             _ => self.kind().needs_you(),
         }
+    }
+
+    #[must_use]
+    pub const fn waits_for_github_limit(self) -> bool {
+        matches!(
+            self,
+            FlowStatus::Paused {
+                reason: PauseReason::GitHubRateLimited,
+                taken_over: false,
+                ..
+            }
+        )
     }
 
     #[must_use]
@@ -4991,6 +5121,17 @@ pub struct FlowSummary {
     pub landing: bool,
 }
 
+impl FlowSummary {
+    #[must_use]
+    pub fn waiting_for_github(mut self, detail: &str) -> FlowSummary {
+        let badge = format!("{} waiting for GitHub", self.step);
+        assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        self.badge = badge;
+        self.detail = Some(clamp_reason(detail));
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowContext {
     Ship,
@@ -5071,347 +5212,6 @@ pub struct FlowRun {
 }
 
 #[derive(Deserialize)]
-enum LegacyLandUnit {
-    Pushing,
-    Rebasing,
-}
-
-#[derive(Deserialize)]
-enum StructuredLandStateOnDisk {
-    Pushing {
-        turn: PushTurn,
-    },
-    WaitingPr {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        pushed_at_secs: u64,
-        settle_skipped: bool,
-        #[serde(default)]
-        unknown_streak: Option<UnknownStreak>,
-        #[serde(default)]
-        turn: WaitTurn,
-    },
-    WaitingTurn {
-        resumes: RebaseResume,
-        turn: TurnTicket,
-    },
-    Rebasing {
-        turn: TurnTicket,
-    },
-    ResolvingRebase {
-        onto: String,
-        step: RunningStep,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    CheckingRebase {
-        onto: String,
-        step: ActiveStep,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    PushingRebase {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-    FetchingChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    FixingChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        step: RunningStep,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    CheckingFixChecks {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        step: ActiveStep,
-        #[serde(default)]
-        place: Option<TurnTicket>,
-    },
-    Merging {
-        #[serde(with = "git_oid")]
-        expected_head: GitOid,
-        #[serde(default)]
-        turn: Option<TurnTicket>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum LandStateOnDisk {
-    Unit(LegacyLandUnit),
-    Structured(Box<StructuredLandStateOnDisk>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmingMergeOnDisk {
-    #[serde(default)]
-    turn: Option<TurnTicket>,
-    #[serde(default, with = "opt_pull_page")]
-    pr_url: Option<PullPage>,
-    #[serde(with = "git_oid")]
-    expected_head: GitOid,
-}
-
-#[derive(Deserialize)]
-enum FlowPhaseOnDisk {
-    Queued {
-        order: u64,
-    },
-    OpeningInteractive {
-        view_name: FlowLabel,
-    },
-    RunningStage(RunningStep),
-    CheckingStage(ActiveStep),
-    StoppingForTakeOver {
-        step: ActiveStep,
-        target: TakeOverTarget,
-    },
-    WaitingInteractive {
-        #[serde(with = "view_id")]
-        view: ViewId,
-        session_id: Option<SessionId>,
-    },
-    Landing(LandStateOnDisk),
-    ConfirmingMerge(ConfirmingMergeOnDisk),
-    Paused(PauseState),
-    Done(FlowDone),
-}
-
-impl FlowPhaseOnDisk {
-    fn into_phase(
-        self,
-        mode: FlowMode,
-        last_pr_url: &mut Option<PullPage>,
-    ) -> Result<(FlowPhase, bool), String> {
-        let legacy_ticket = |last_pr_url: &Option<PullPage>, state: &str| {
-            last_pr_url
-                .clone()
-                .map(|pr| TurnTicket { pr, since_secs: 0 })
-                .ok_or_else(|| format!("a {state} flow knows no pull request"))
-        };
-        let resolve =
-            |turn: Option<TurnTicket>, last_pr_url: &Option<PullPage>, state: &str| match turn {
-                Some(turn) => Ok((turn, false)),
-                None => legacy_ticket(last_pr_url, state).map(|turn| (turn, true)),
-            };
-        match self {
-            FlowPhaseOnDisk::Queued { order } => Ok((FlowPhase::Queued { order }, false)),
-            FlowPhaseOnDisk::OpeningInteractive { view_name } => {
-                Ok((FlowPhase::OpeningInteractive { view_name }, false))
-            }
-            FlowPhaseOnDisk::RunningStage(step) if mode == FlowMode::Interactive => {
-                if step.view.is_some() {
-                    return Err(
-                        "an interactive stage with an open view waits in WaitingInteractive"
-                            .to_owned(),
-                    );
-                }
-                if step.reported().is_some() {
-                    return Err(
-                        "an interactive stage cannot carry an unattended step report".to_owned(),
-                    );
-                }
-                if step.session_id.is_some() {
-                    return Err(
-                        "an opening interactive stage cannot carry a captured session".to_owned(),
-                    );
-                }
-                Ok((
-                    FlowPhase::OpeningInteractive {
-                        view_name: step.view_name,
-                    },
-                    false,
-                ))
-            }
-            FlowPhaseOnDisk::RunningStage(step) => Ok((FlowPhase::RunningStage(step), false)),
-            FlowPhaseOnDisk::CheckingStage(step) => Ok((FlowPhase::CheckingStage(step), false)),
-            FlowPhaseOnDisk::StoppingForTakeOver { step, target } => {
-                Ok((FlowPhase::StoppingForTakeOver { step, target }, false))
-            }
-            FlowPhaseOnDisk::WaitingInteractive { view, session_id } => {
-                Ok((FlowPhase::WaitingInteractive { view, session_id }, false))
-            }
-            FlowPhaseOnDisk::Paused(paused) => Ok((FlowPhase::Paused(paused), false)),
-            FlowPhaseOnDisk::Done(done) => Ok((FlowPhase::Done(done), false)),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: Some(turn),
-                pr_url: None,
-                expected_head,
-            }) => Ok((
-                FlowPhase::ConfirmingMerge {
-                    turn,
-                    expected_head,
-                },
-                false,
-            )),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: None,
-                pr_url: Some(pr_url),
-                expected_head,
-            }) => {
-                if let Some(last) = last_pr_url.as_ref()
-                    && *last != pr_url
-                {
-                    return Err(
-                        "confirming merge pull request disagrees with flow pull request".to_owned(),
-                    );
-                }
-                if last_pr_url.is_none() {
-                    *last_pr_url = Some(pr_url.clone());
-                }
-                Ok((
-                    FlowPhase::ConfirmingMerge {
-                        turn: TurnTicket {
-                            pr: pr_url,
-                            since_secs: 0,
-                        },
-                        expected_head,
-                    },
-                    true,
-                ))
-            }
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: Some(_),
-                pr_url: Some(_),
-                ..
-            }) => Err("confirming merge cannot carry both turn and legacy pr_url".to_owned()),
-            FlowPhaseOnDisk::ConfirmingMerge(ConfirmingMergeOnDisk {
-                turn: None,
-                pr_url: None,
-                ..
-            }) => Err("confirming merge knows no pull request".to_owned()),
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Unit(LegacyLandUnit::Pushing)) => Ok((
-                FlowPhase::Landing(LandState::Pushing {
-                    turn: PushTurn::Unasked,
-                }),
-                false,
-            )),
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Unit(LegacyLandUnit::Rebasing)) => {
-                let turn = legacy_ticket(last_pr_url, "rebasing")?;
-                Ok((FlowPhase::Landing(LandState::Rebasing { turn }), true))
-            }
-            FlowPhaseOnDisk::Landing(LandStateOnDisk::Structured(land)) => match *land {
-                StructuredLandStateOnDisk::Pushing { turn } => {
-                    Ok((FlowPhase::Landing(LandState::Pushing { turn }), false))
-                }
-                StructuredLandStateOnDisk::WaitingPr {
-                    expected_head,
-                    pushed_at_secs,
-                    settle_skipped,
-                    unknown_streak,
-                    turn,
-                } => Ok((
-                    FlowPhase::Landing(LandState::WaitingPr {
-                        expected_head,
-                        pushed_at_secs,
-                        settle_skipped,
-                        unknown_streak,
-                        turn,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::WaitingTurn { resumes, turn } => Ok((
-                    FlowPhase::Landing(LandState::WaitingTurn { resumes, turn }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::Rebasing { turn } => {
-                    Ok((FlowPhase::Landing(LandState::Rebasing { turn }), false))
-                }
-                StructuredLandStateOnDisk::ResolvingRebase { onto, step, turn } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase resolution")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::ResolvingRebase { onto, step, turn }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::CheckingRebase { onto, step, turn } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase check")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::CheckingRebase { onto, step, turn }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::PushingRebase {
-                    expected_head,
-                    turn,
-                } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "rebase push")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::PushingRebase {
-                            expected_head,
-                            turn,
-                        }),
-                        legacy,
-                    ))
-                }
-                StructuredLandStateOnDisk::FetchingChecks {
-                    expected_head,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::FetchingChecks {
-                        expected_head,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::FixingChecks {
-                    expected_head,
-                    step,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::FixingChecks {
-                        expected_head,
-                        step,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::CheckingFixChecks {
-                    expected_head,
-                    step,
-                    place,
-                } => Ok((
-                    FlowPhase::Landing(LandState::CheckingFixChecks {
-                        expected_head,
-                        step,
-                        place,
-                    }),
-                    false,
-                )),
-                StructuredLandStateOnDisk::Merging {
-                    expected_head,
-                    turn,
-                } => {
-                    let (turn, legacy) = resolve(turn, last_pr_url, "merging")?;
-                    Ok((
-                        FlowPhase::Landing(LandState::Merging {
-                            expected_head,
-                            turn,
-                        }),
-                        legacy,
-                    ))
-                }
-            },
-        }
-    }
-}
-
-struct LoadedRun {
-    run: FlowRun,
-    legacy_unturned_exclusive: bool,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FlowRunOnDisk {
     #[serde(with = "worktree_id")]
@@ -5423,7 +5223,7 @@ struct FlowRunOnDisk {
     mode: FlowMode,
     #[serde(with = "harness_serde")]
     harness: FlowHarness,
-    phase: FlowPhaseOnDisk,
+    phase: FlowPhase,
     rebase_attempts: u32,
     fix_checks_attempts: u32,
     merge_race_repolls: u32,
@@ -5441,20 +5241,44 @@ struct FlowRunOnDisk {
     resumed: Option<Resumed>,
 }
 
-impl FlowRunOnDisk {
-    fn into_loaded(mut self) -> Result<LoadedRun, String> {
-        let offset = usize::try_from(self.stage_index)
-            .map_err(|_| format!("flow stage_index {} out of range", self.stage_index))?;
-        if offset >= self.stages.len() {
+impl TryFrom<FlowRunOnDisk> for FlowRun {
+    type Error = String;
+
+    fn try_from(said: FlowRunOnDisk) -> Result<FlowRun, String> {
+        let offset = usize::try_from(said.stage_index)
+            .map_err(|_| format!("flow stage_index {} out of range", said.stage_index))?;
+        if offset >= said.stages.len() {
             return Err(format!(
                 "flow stage_index {} out of bounds for {} stages",
-                self.stage_index,
-                self.stages.len()
+                said.stage_index,
+                said.stages.len()
             ));
         }
-        let (phase, legacy_unturned_exclusive) =
-            self.phase.into_phase(self.mode, &mut self.last_pr_url)?;
-        let context = match (self.review, self.review_fix) {
+        let phase = match said.phase {
+            FlowPhase::RunningStage(step) if said.mode == FlowMode::Interactive => {
+                if step.view.is_some() {
+                    return Err(
+                        "an interactive stage with an open view waits in WaitingInteractive"
+                            .to_owned(),
+                    );
+                }
+                if step.reported().is_some() {
+                    return Err(
+                        "an interactive stage cannot carry an unattended step report".to_owned(),
+                    );
+                }
+                if step.session_id.is_some() {
+                    return Err(
+                        "an opening interactive stage cannot carry a captured session".to_owned(),
+                    );
+                }
+                FlowPhase::OpeningInteractive {
+                    view_name: step.view_name,
+                }
+            }
+            other => other,
+        };
+        let context = match (said.review, said.review_fix) {
             (Some(_), Some(_)) => {
                 return Err("a flow cannot carry both review and review_fix contexts".to_owned());
             }
@@ -5463,37 +5287,26 @@ impl FlowRunOnDisk {
             (None, None) => FlowContext::Ship,
         };
         let mut run = FlowRun {
-            worktree: self.worktree,
-            flow_name: self.flow_name,
-            policy: self.policy,
-            stages: self.stages,
-            stage_index: self.stage_index,
-            mode: self.mode,
-            harness: self.harness,
+            worktree: said.worktree,
+            flow_name: said.flow_name,
+            policy: said.policy,
+            stages: said.stages,
+            stage_index: said.stage_index,
+            mode: said.mode,
+            harness: said.harness,
             phase,
-            rebase_attempts: self.rebase_attempts,
-            fix_checks_attempts: self.fix_checks_attempts,
-            merge_race_repolls: self.merge_race_repolls,
-            last_pr_url: self.last_pr_url,
+            rebase_attempts: said.rebase_attempts,
+            fix_checks_attempts: said.fix_checks_attempts,
+            merge_race_repolls: said.merge_race_repolls,
+            last_pr_url: said.last_pr_url,
             context,
-            past_steps: self.past_steps,
-            heals: self.heals,
-            resumed: self.resumed,
+            past_steps: said.past_steps,
+            heals: said.heals,
+            resumed: said.resumed,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
-        Ok(LoadedRun {
-            run,
-            legacy_unturned_exclusive,
-        })
-    }
-}
-
-impl TryFrom<FlowRunOnDisk> for FlowRun {
-    type Error = String;
-
-    fn try_from(said: FlowRunOnDisk) -> Result<FlowRun, String> {
-        said.into_loaded().map(|loaded| loaded.run)
+        Ok(run)
     }
 }
 
@@ -5923,6 +5736,36 @@ impl FlowRun {
         self.phase.held_turn().is_some()
     }
 
+    #[must_use]
+    pub fn watched_pull_page(&self) -> Option<(PullPage, bool)> {
+        if !(self.expects_pr_snapshots() || self.waits_on_github()) {
+            return None;
+        }
+        let page = self
+            .phase
+            .turn_ticket()
+            .map(|ticket| ticket.pr.clone())
+            .or_else(|| self.last_pr_url.clone())?;
+        let active = self.expects_pr_snapshots() && !self.awaits_turn();
+        Some((page, active))
+    }
+
+    #[must_use]
+    pub fn is_settling_pr_wait(&self, now_secs: u64) -> bool {
+        match &self.phase {
+            FlowPhase::Landing(LandState::WaitingPr {
+                pushed_at_secs,
+                unknown_streak,
+                ..
+            }) => {
+                self.last_pr_url.is_none()
+                    || unknown_streak.is_some()
+                    || now_secs.saturating_sub(*pushed_at_secs) < 30
+            }
+            _ => false,
+        }
+    }
+
     fn set_waiting_turn(&mut self, next: WaitTurn) {
         let FlowPhase::Landing(LandState::WaitingPr { turn, .. }) = &mut self.phase else {
             unreachable!("only a PR wait updates its waiting turn");
@@ -6177,6 +6020,15 @@ impl FlowRun {
                 assert_eq!(self.merge_race_repolls, 0);
             }
         }
+        if let FlowPhase::Paused(paused) = &self.phase
+            && paused.limit_resets_at_secs.is_some()
+        {
+            assert_eq!(
+                paused.reason,
+                PauseReason::GitHubRateLimited,
+                "only a rate limit wait keeps a reset"
+            );
+        }
         let phase = self.validate_phase();
         assert!(phase.is_ok(), "flow phase invariant broken: {phase:?}");
     }
@@ -6317,6 +6169,14 @@ impl FlowRun {
             return session_id.as_ref();
         }
         self.held_step().and_then(|step| step.session_id)
+    }
+
+    #[must_use]
+    pub fn github_limit(&self) -> Option<GitHubLimit> {
+        match &self.phase {
+            FlowPhase::Paused(paused) => paused.github_limit(),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -6598,6 +6458,11 @@ impl FlowRun {
             FlowEvent::TakeOverOpened(confirmed) => self.on_take_over_opened(confirmed),
             FlowEvent::TakeOverFailed { why } => self.on_take_over_failed(why.as_deref()),
             FlowEvent::WorkerFailed { why } => self.on_worker_failed(&why, &mut effects),
+            FlowEvent::GitHubLimitRead { resets_at_secs } => {
+                if let FlowPhase::Paused(paused) = &mut self.phase {
+                    paused.read_github_limit(resets_at_secs);
+                }
+            }
             FlowEvent::DaemonRestarted => self.on_daemon_restarted(&mut effects),
         }
         self.retire_shown(shown, &mut effects);
@@ -6616,7 +6481,8 @@ impl FlowRun {
             paused.reason,
             PauseReason::UserPaused | PauseReason::DaemonRestarted
         );
-        let heals_itself = paused.reason.watches_github();
+        let heals_itself =
+            paused.reason.watches_github() || paused.reason == PauseReason::GitHubRateLimited;
         let same = paused.reason == resumed.reason && paused.detail() == resumed.detail.as_deref();
         let soon = now_secs.saturating_sub(resumed.at_secs) <= REPEAT_WINDOW_SECS;
         if !(unbidden && !heals_itself && same && soon) {
@@ -6861,7 +6727,13 @@ impl FlowRun {
     }
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
-        let title = format!("Flow paused: {}", paused.reason.label());
+        let (paused, title, urgent) = if paused.hits_github_limit() {
+            let title = "Flow waits for GitHub's rate limit".to_owned();
+            (paused.into_github_limit_wait(), title, false)
+        } else {
+            let title = format!("Flow paused: {}", paused.reason.label());
+            (paused, title, urgent)
+        };
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
         let about = Alerted::Paused(paused.reason);
@@ -6933,6 +6805,9 @@ impl FlowRun {
             None => format!("you took over at {}", self.current_step_and_skill()),
             Some(text) if paused.is_taken_over() => {
                 format!("{}: {text}", self.current_step_and_skill())
+            }
+            Some(text) if paused.reason == PauseReason::GitHubRateLimited => {
+                paused.said_waiting(text)
             }
             Some(text) => text.to_owned(),
         };
@@ -8896,63 +8771,12 @@ impl TryFrom<FlowRegistryOnDisk> for FlowRegistry {
                 said.flows.len()
             ));
         }
-        let mut loaded = Vec::with_capacity(said.flows.len());
-        let mut seen = BTreeMap::new();
+        let mut flows = BTreeMap::new();
         for entry in said.flows {
-            let item = entry.into_loaded()?;
-            if seen.insert(item.run.worktree, ()).is_some() {
+            let run = FlowRun::try_from(entry)?;
+            if flows.insert(run.worktree, run).is_some() {
                 return Err("duplicate flow for the same worktree".to_owned());
             }
-            loaded.push(item);
-        }
-        let mut holders: BTreeMap<String, WorktreeId> = BTreeMap::new();
-        for item in &loaded {
-            if item.legacy_unturned_exclusive {
-                continue;
-            }
-            if let Some(ticket) = item.run.phase.held_turn() {
-                let repository = ticket.pr.repository_key();
-                if let Some(other) = holders.insert(repository.clone(), item.run.worktree) {
-                    return Err(format!(
-                        "flows {other} and {} both hold the turn to land in {repository}",
-                        item.run.worktree
-                    ));
-                }
-            }
-        }
-        for item in &mut loaded {
-            if item.legacy_unturned_exclusive
-                && matches!(item.run.phase, FlowPhase::ConfirmingMerge { .. })
-                && let Some(ticket) = item.run.phase.held_turn()
-            {
-                let repository = ticket.pr.repository_key();
-                if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(repository)
-                {
-                    slot.insert(item.run.worktree);
-                } else {
-                    let paused = PauseState::bare_restart(
-                        PauseReason::DaemonRestarted,
-                        "luned restarted while another flow held this repository's turn".to_owned(),
-                    );
-                    item.run.pause(paused, &mut Vec::new(), false);
-                }
-            }
-        }
-        let mut flows = BTreeMap::new();
-        for mut item in loaded {
-            if item.legacy_unturned_exclusive
-                && !matches!(item.run.phase, FlowPhase::ConfirmingMerge { .. })
-                && let Some(ticket) = item.run.phase.held_turn()
-            {
-                let repository = ticket.pr.repository_key();
-                if let std::collections::btree_map::Entry::Vacant(slot) = holders.entry(repository)
-                {
-                    slot.insert(item.run.worktree);
-                } else {
-                    let _ = item.run.handle(FlowEvent::DaemonRestarted);
-                }
-            }
-            flows.insert(item.run.worktree, item.run);
         }
         assert!(flows.len() <= FLOWS_MAX);
         let registry = FlowRegistry {
@@ -9052,6 +8876,42 @@ impl FlowRegistry {
             }
         }
         TurnAccess::Free
+    }
+
+    #[must_use]
+    pub fn awaits_turn_behind_another(&self, worktree: WorktreeId, now_secs: u64) -> bool {
+        let Some(run) = self.flows.get(&worktree) else {
+            return false;
+        };
+        let Some(ticket) = run.phase.in_line_turn() else {
+            return false;
+        };
+        self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Taken
+    }
+
+    #[must_use]
+    pub fn next_in_line_due(&self, now_secs: u64) -> Vec<WorktreeId> {
+        let mut ready = Vec::new();
+        for (&worktree, run) in &self.flows {
+            let Some(ticket) = run.phase.in_line_turn() else {
+                continue;
+            };
+            if self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Free {
+                ready.push(worktree);
+            }
+        }
+        ready
+    }
+
+    #[must_use]
+    pub fn watched_pulls(&self) -> Vec<(PullPage, bool)> {
+        let mut watched = Vec::new();
+        for run in self.flows.values() {
+            if let Some(entry) = run.watched_pull_page() {
+                watched.push(entry);
+            }
+        }
+        watched
     }
 
     fn turn_queue_state(
@@ -10813,9 +10673,14 @@ mod tests {
             offered.sort_by_key(|control| control.to_api() as i32);
             offered.dedup();
             assert_eq!(offered.len(), summary.controls.len(), "no control twice");
+            let stopped = if reason == PauseReason::GitHubRateLimited {
+                "waiting for GitHub's rate limit: it stopped"
+            } else {
+                "it stopped"
+            };
             assert_eq!(
                 summary.detail.as_deref(),
-                Some(format!("it stopped; {advice}").as_str())
+                Some(format!("{stopped}; {advice}").as_str())
             );
             run.control(remedy.control()).unwrap();
         }
@@ -11256,7 +11121,8 @@ mod tests {
                 "Landing": { "WaitingPr": {
                     "expected_head": "not an oid",
                     "pushed_at_secs": 1,
-                    "settle_skipped": false
+                    "settle_skipped": false,
+                    "turn": "Unasked"
                 } }
             });
         });
@@ -11272,7 +11138,8 @@ mod tests {
                             "since_secs": since_secs,
                             "heard_secs": heard_secs,
                             "snapshots": snapshots
-                        }
+                        },
+                        "turn": "Unasked"
                     } }
                 });
             }
@@ -12155,6 +12022,213 @@ mod tests {
         );
     }
 
+    const GRAPHQL_LIMIT: &str =
+        "gh pr merge: GraphQL: API rate limit already exceeded for user ID 1.";
+
+    fn merge_limited(registry: &mut FlowRegistry, worktree: u64, at_secs: u64) -> Vec<FlowEffect> {
+        let effects = polled(
+            registry,
+            worktree,
+            green('a', MergeStateStatus::Clean),
+            at_secs,
+        );
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        registry.handle(
+            wt(worktree),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(GRAPHQL_LIMIT.to_owned()),
+                now_secs: at_secs + 1,
+            },
+            at_secs + 1,
+        )
+    }
+
+    #[test]
+    fn github_s_rate_limit_messages_are_told_from_other_failures() {
+        for said in [
+            GRAPHQL_LIMIT,
+            "gh api: API rate limit exceeded for user ID 1. (HTTP 403)",
+            "You have exceeded a secondary rate limit. Please wait a few minutes.",
+            "You have triggered an abuse detection mechanism.",
+        ] {
+            assert!(is_github_rate_limit(said), "{said}");
+        }
+        for said in [
+            "gh pr merge: Pull request is not mergeable",
+            "API Error: 429 {\"type\":\"rate_limit_error\"}",
+            "Claude usage limit reached",
+        ] {
+            assert!(!is_github_rate_limit(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_utc_clock_reads_hours_and_minutes_of_the_day() {
+        assert_eq!(utc_clock(0), "00:00");
+        assert_eq!(utc_clock(86_399), "23:59");
+        assert_eq!(utc_clock(1_797_184_013), "17:46");
+    }
+
+    #[test]
+    fn a_merge_refused_for_github_s_rate_limit_waits_for_the_reset_then_lands_again() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let waits = merge_limited(&mut registry, 1, 1100);
+        let [
+            FlowEffect::Alert {
+                title,
+                urgent: false,
+                about: Alerted::Paused(PauseReason::GitHubRateLimited),
+                ..
+            },
+        ] = waits.as_slice()
+        else {
+            panic!("a rate limit is a wait, not an urgent pause: {waits:?}");
+        };
+        assert_eq!(title, "Flow waits for GitHub's rate limit");
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), Some(GitHubLimit::Unread));
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(summary.badge, "GitHub rate limit");
+        assert!(!summary.status.needs_you());
+        assert!(summary.status.waits_for_github_limit());
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.starts_with(&format!("waiting for GitHub's rate limit: {GRAPHQL_LIMIT}")),
+            "{detail}"
+        );
+
+        let resets_at_secs = 18 * 3600 + 20 * 60;
+        let read = registry.handle(wt(1), FlowEvent::GitHubLimitRead { resets_at_secs }, 1102);
+        assert_eq!(read, []);
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(
+            run.github_limit(),
+            Some(GitHubLimit::Resets {
+                at_secs: resets_at_secs
+            })
+        );
+        let detail = registry.summary(wt(1)).unwrap().detail.unwrap();
+        assert!(
+            detail.starts_with("waiting for GitHub's rate limit until 18:20 UTC: gh pr merge"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("it resumes itself once the limit resets"),
+            "{detail}"
+        );
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: resets_at_secs + 60,
+            },
+            1103,
+        );
+        assert_eq!(
+            registry.get(wt(1)).unwrap().github_limit(),
+            Some(GitHubLimit::Resets {
+                at_secs: resets_at_secs
+            }),
+            "a read reset holds for the wait it was read for"
+        );
+
+        resumed_to_merge(&mut registry, 1, resets_at_secs);
+        let again = merge_limited(&mut registry, 1, resets_at_secs + 10);
+        assert!(
+            matches!(again.as_slice(), [FlowEffect::Alert { urgent: false, .. }]),
+            "{again:?}"
+        );
+        let run = registry.get(wt(1)).unwrap();
+        let FlowPhase::Paused(paused) = &run.phase else {
+            panic!("the limit holds again: {:?}", run.phase);
+        };
+        assert!(!paused.is_repeated(), "a rate limit wait heals itself");
+        assert_eq!(run.github_limit(), Some(GitHubLimit::Unread));
+    }
+
+    #[test]
+    fn a_taken_over_rate_limit_wait_is_the_user_s_and_waits_for_no_reset() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_limited(&mut registry, 1, 1100);
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: 1200,
+            },
+            1102,
+        );
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1150)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1151,
+        );
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), None);
+        let summary = registry.summary(wt(1)).unwrap();
+        assert!(summary.status.needs_you());
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.contains(&format!("{ADVICE_LEAD}{TAKEN_OVER_LIMIT_ADVICE}")),
+            "a taken-over wait no longer says it resumes itself: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_wait_keeps_its_reset_on_disk_and_no_other_pause_carries_one() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_limited(&mut registry, 1, 1100);
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: 1200,
+            },
+            1102,
+        );
+        let FlowPhase::Paused(paused) = &registry.get(wt(1)).unwrap().phase else {
+            panic!("the flow waits");
+        };
+        let mut kept = serde_json::to_value(paused).unwrap();
+        assert_eq!(kept["limit_resets_at_secs"], 1200);
+        let read: PauseState = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(&read, paused);
+
+        kept["reason"] = serde_json::json!("MergeFailed");
+        let refused = serde_json::from_value::<PauseState>(kept).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("cannot wait for GitHub's rate limit"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_said_by_a_paused_user_or_an_auth_failure_stays_that_pause() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), None, "a scope refusal is no rate limit");
+        for reason in [
+            PauseReason::UserPaused,
+            PauseReason::DaemonRestarted,
+            PauseReason::AuthFailed,
+        ] {
+            let paused = PauseState::bare_restart(reason, GRAPHQL_LIMIT.to_owned());
+            assert!(!paused.hits_github_limit(), "{reason:?}");
+        }
+        let paused = PauseState::bare_restart(PauseReason::RebaseFailed, GRAPHQL_LIMIT.to_owned());
+        assert!(paused.hits_github_limit());
+    }
+
     #[test]
     fn taking_over_a_repeated_pause_offers_resume_once_the_user_finishes() {
         let mut registry = FlowRegistry::default();
@@ -12966,120 +13040,25 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_saved_before_landing_took_turns_still_loads() {
+    fn a_landing_saved_without_its_turn_does_not_load() {
         let mut registry = FlowRegistry::default();
         landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
         let run = registry.get(wt(1)).unwrap().clone();
-        let mut saved = serde_json::to_value(&run).unwrap();
-        saved["phase"]["Landing"]["WaitingPr"]
-            .as_object_mut()
-            .unwrap()
-            .remove("turn");
-        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(loaded, run);
 
-        let mut pushing = serde_json::to_value(&run).unwrap();
-        pushing["phase"] = serde_json::json!({ "Landing": "Pushing" });
-        let loaded_pushing: FlowRun = serde_json::from_value(pushing).unwrap();
-        assert_eq!(
-            loaded_pushing.phase,
-            FlowPhase::Landing(LandState::Pushing {
-                turn: PushTurn::Unasked,
-            })
-        );
+        let mut unturned = saved.clone();
+        unturned["phase"]["Landing"]["WaitingPr"]
+            .as_object_mut()
+            .unwrap()
+            .remove("turn")
+            .unwrap();
+        assert!(serde_json::from_value::<FlowRun>(unturned).is_err());
 
-        let mut confirming_reg = FlowRegistry::default();
-        landing_in(&mut confirming_reg, 1, FlowMode::Interactive, 'a');
-        landing_in(&mut confirming_reg, 2, FlowMode::Interactive, 'b');
-        polled(
-            &mut confirming_reg,
-            1,
-            green('a', MergeStateStatus::Clean),
-            1100,
-        );
-        let mut legacy_reg = serde_json::to_value(&confirming_reg).unwrap();
-        for (index, head) in [(0, 'a'), (1, 'b')] {
-            legacy_reg["flows"][index]["last_pr_url"] =
-                serde_json::json!("https://github.com/owner/repo/pull/42");
-            legacy_reg["flows"][index]["phase"] = serde_json::json!({
-                "ConfirmingMerge": {
-                    "pr_url": "https://github.com/owner/repo/pull/42",
-                    "expected_head": oid(head).as_str(),
-                }
-            });
-        }
-        let mut upgraded: FlowRegistry = serde_json::from_value(legacy_reg.clone()).unwrap();
-        assert!(upgraded.get(wt(1)).unwrap().holds_turn());
-        assert!(matches!(
-            upgraded.get(wt(1)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-        assert!(
-            matches!(
-                upgraded.get(wt(2)).unwrap().phase,
-                FlowPhase::Paused(PauseState {
-                    reason: PauseReason::DaemonRestarted,
-                    body: PauseBody::Stopped {
-                        resumes: StoppedResumes::Restart { .. },
-                        ..
-                    },
-                    ..
-                })
-            ),
-            "a second pre-turn ConfirmingMerge in the same repo pauses cleanly"
-        );
-        upgraded.on_daemon_restarted();
-        assert!(matches!(
-            upgraded.get(wt(1)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-
-        let mut mixed_legacy = legacy_reg.clone();
-        mixed_legacy["flows"][0]["mode"] = serde_json::json!("Unattended");
-        mixed_legacy["flows"][0]["rebase_attempts"] = serde_json::json!(1);
-        mixed_legacy["flows"][0]["phase"] = serde_json::json!({ "Landing": "Rebasing" });
-        let mut upgraded_mixed: FlowRegistry = serde_json::from_value(mixed_legacy).unwrap();
-        upgraded_mixed.on_daemon_restarted();
-        assert!(matches!(
-            upgraded_mixed.get(wt(1)).unwrap().phase,
-            FlowPhase::Paused(PauseState {
-                reason: PauseReason::DaemonRestarted,
-                body: PauseBody::Stopped {
-                    resumes: StoppedResumes::Rebase,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(matches!(
-            upgraded_mixed.get(wt(2)).unwrap().phase,
-            FlowPhase::ConfirmingMerge { .. }
-        ));
-        assert!(upgraded_mixed.get(wt(2)).unwrap().holds_turn());
-
-        let mut mismatched = legacy_reg["flows"][0].clone();
-        mismatched["last_pr_url"] = serde_json::json!("https://github.com/owner/other/pull/9");
-        assert!(serde_json::from_value::<FlowRun>(mismatched).is_err());
-
-        let mut legacy_rebasing = legacy_reg;
-        for index in [0, 1] {
-            legacy_rebasing["flows"][index]["mode"] = serde_json::json!("Unattended");
-            legacy_rebasing["flows"][index]["rebase_attempts"] = serde_json::json!(1);
-            legacy_rebasing["flows"][index]["phase"] = serde_json::json!({ "Landing": "Rebasing" });
-        }
-        let upgraded_rebases: FlowRegistry = serde_json::from_value(legacy_rebasing).unwrap();
-        assert!(upgraded_rebases.get(wt(1)).unwrap().holds_turn());
-        assert!(matches!(
-            upgraded_rebases.get(wt(2)).unwrap().phase,
-            FlowPhase::Paused(PauseState {
-                reason: PauseReason::DaemonRestarted,
-                body: PauseBody::Stopped {
-                    resumes: StoppedResumes::Rebase,
-                    ..
-                },
-                ..
-            })
-        ));
+        let mut unit = saved;
+        unit["phase"] = serde_json::json!({ "Landing": "Pushing" });
+        assert!(serde_json::from_value::<FlowRun>(unit).is_err());
     }
 
     fn said(text: &str) -> Said {
@@ -13992,21 +13971,6 @@ mod tests {
         };
         *taken_over_agent = false;
         assert!(broken.validate().is_err());
-
-        let mut legacy = serde_json::json!({
-            "reason": "UserPaused",
-            "detail": "you paused it at illegal-states",
-            "resume_session": null,
-            "view": 11,
-            "view_name": "illegal-states",
-            "resumes": "Restart",
-            "taken_over": true,
-        });
-        let loaded_legacy: PauseState = serde_json::from_value(legacy.clone()).unwrap();
-        assert!(loaded_legacy.holds_paused_view());
-        assert!(loaded_legacy.is_taken_over());
-        legacy["view"] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<PauseState>(legacy).is_err());
 
         run.handle(FlowEvent::TerminalExited {
             view: view(11),
@@ -15656,6 +15620,69 @@ mod tests {
                 ]
             ),
             "review-fix flow takeover must use Standard access: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn in_line_flows_skip_polling_behind_holder_and_wake_next_on_turn_release() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(FLOWS_MAX, FLOWS_MAX).unwrap());
+        let flow_count = 40_u64;
+        for id in 1..=flow_count {
+            let head_char = char::from(b'a' + (id % 6) as u8);
+            landing_in(&mut registry, id, FlowMode::Unattended, head_char);
+            let mut snapshot = green(head_char, MergeStateStatus::Clean);
+            snapshot.url =
+                PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap();
+            polled(&mut registry, id, snapshot, 1100 + id);
+        }
+
+        assert!(
+            !registry.awaits_turn_behind_another(wt(1), 2000),
+            "holder must not be marked waiting behind another"
+        );
+        for id in 2..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2000),
+                "in-line flow {id} must skip polling while behind holder"
+            );
+        }
+        assert_eq!(registry.next_in_line_due(2000), Vec::new());
+
+        registry.control(wt(1), FlowControl::Abort, 2001).unwrap();
+        assert_eq!(registry.next_in_line_due(2001), vec![wt(2)]);
+        assert!(!registry.awaits_turn_behind_another(wt(2), 2001));
+        for id in 3..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2001),
+                "flow {id} remains behind flow 2"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_github_summary_preserves_running_status_and_step() {
+        let mut registry = FlowRegistry::default();
+        let spec = FlowSpec::default_spec();
+        registry
+            .start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        let base = registry.summary(wt(1)).unwrap();
+        let waiting = base.waiting_for_github("waiting for GitHub (retry in 45s)");
+        assert_eq!(
+            waiting.badge,
+            format!("{} waiting for GitHub", waiting.step)
+        );
+        assert_eq!(waiting.status, FlowStatus::Running);
+        assert_eq!(
+            waiting.detail.as_deref(),
+            Some("waiting for GitHub (retry in 45s)")
         );
     }
 }

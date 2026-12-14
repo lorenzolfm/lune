@@ -3,11 +3,12 @@ use std::num::NonZeroU32;
 
 use crate::v1;
 
-const HARNESSES: [v1::Harness; 5] = [
+const HARNESSES: [v1::Harness; 6] = [
     v1::Harness::ClaudeCode,
     v1::Harness::Pi,
     v1::Harness::Antigravity,
     v1::Harness::Codex,
+    v1::Harness::Custom,
     v1::Harness::Unspecified,
 ];
 
@@ -18,6 +19,7 @@ pub const fn file_of(harness: v1::Harness) -> &'static str {
         v1::Harness::Pi => "pi's status file",
         v1::Harness::Antigravity => "Antigravity's status file",
         v1::Harness::Codex => "Codex's status file",
+        v1::Harness::Custom => "a custom agent's status file",
         v1::Harness::Unspecified => "the file, of a harness this lune does not know,",
     }
 }
@@ -28,6 +30,7 @@ const fn files_of(harness: v1::Harness) -> &'static str {
         v1::Harness::Pi => "pi's status files",
         v1::Harness::Antigravity => "Antigravity's status files",
         v1::Harness::Codex => "Codex's status files",
+        v1::Harness::Custom => "custom agents' status files",
         v1::Harness::Unspecified => "the files of harnesses this lune does not know",
     }
 }
@@ -38,7 +41,8 @@ const fn place(harness: v1::Harness) -> usize {
         v1::Harness::Pi => 1,
         v1::Harness::Antigravity => 2,
         v1::Harness::Codex => 3,
-        v1::Harness::Unspecified => 4,
+        v1::Harness::Custom => 4,
+        v1::Harness::Unspecified => 5,
     }
 }
 

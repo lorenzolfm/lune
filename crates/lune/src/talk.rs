@@ -37,6 +37,8 @@ const SPEAKS: &str = "speaks";
 
 const HANDS_FREE: &str = "hands-free";
 
+const INTERRUPTS: &str = "interrupt";
+
 const ANSWERED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 const HEARD_CHARS_PER_SEC: usize = 15;
@@ -382,6 +384,26 @@ impl Folder {
         Ok(free)
     }
 
+    pub fn interrupts(&self, default: bool) -> io::Result<bool> {
+        match kept(&self.root.join(INTERRUPTS))?.as_deref() {
+            Some("yes") => Ok(true),
+            Some("no") => Ok(false),
+            _ => Ok(default),
+        }
+    }
+
+    pub fn set_interrupts(&self, interrupts: bool) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        let value = if interrupts { "yes\n" } else { "no\n" };
+        fs::write(self.root.join(INTERRUPTS), value)
+    }
+
+    pub fn interrupt_otherwise(&self, default: bool) -> io::Result<bool> {
+        let interrupts = !self.interrupts(default)?;
+        self.set_interrupts(interrupts)?;
+        Ok(interrupts)
+    }
+
     pub fn away(&self, now: SystemTime) -> io::Result<bool> {
         let last = self.last_talk()?;
         Ok(last.is_none_or(|at| now.duration_since(at).is_ok_and(|away| away >= AWAY)))
@@ -705,9 +727,14 @@ fn lines(briefed: bool) -> Result<String, String> {
     let said = |yes: bool| if yes { "yes" } else { "no" };
     let speaks = said(folder.speaks().map_err(failed)?);
     let hands_free = said(folder.hands_free().map_err(failed)?);
+    let interrupts = said(
+        folder
+            .interrupts(crate::voiced::ECHO_CANCELLATION)
+            .map_err(failed)?,
+    );
     Ok(format!(
         "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
-         {hands_free}\nfolder: {}",
+         {hands_free}\ninterrupt reading: {interrupts}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -936,6 +963,25 @@ mod tests {
         );
         folder.free_hands(false).unwrap();
         assert!(!folder.hands_free().unwrap());
+    }
+
+    #[test]
+    fn interrupt_reading_defaults_to_echo_cancellation_and_keeps_explicit_choice() {
+        let root = scratch();
+        let folder = Folder::at(root.path().join("Talk"));
+        assert!(folder.interrupts(true).unwrap());
+        assert!(!folder.interrupts(false).unwrap());
+
+        assert!(!folder.interrupt_otherwise(true).unwrap());
+        assert!(!folder.interrupts(true).unwrap());
+        assert!(!folder.interrupts(false).unwrap());
+
+        assert!(folder.interrupt_otherwise(true).unwrap());
+        assert!(folder.interrupts(true).unwrap());
+        assert!(folder.interrupts(false).unwrap());
+
+        folder.prepare().unwrap();
+        assert!(folder.interrupts(false).unwrap());
     }
 
     #[test]
