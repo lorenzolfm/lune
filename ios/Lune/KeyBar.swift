@@ -21,11 +21,11 @@ struct KeyBar: View {
         KeySpec(face: "|", accessibilityLabel: "Pipe"),
         KeySpec(face: "~", accessibilityLabel: "Tilde"),
     ]
-    private static let keyHeight: CGFloat = 36
-    private static let keyWidthMin: CGFloat = 40
-    private static let keyPadding: CGFloat = 10
-    private static let keyboardWidthMin: CGFloat = 48
-    private static let dividerHeight = keyHeight * 0.6
+    @ScaledMetric(relativeTo: .body) private var keyHeight: CGFloat = 36
+    @ScaledMetric(relativeTo: .body) private var keyWidthMin: CGFloat = 40
+    @ScaledMetric(relativeTo: .body) private var keyPadding: CGFloat = 10
+    @ScaledMetric(relativeTo: .body) private var keyboardWidthMin: CGFloat = 48
+    @ScaledMetric(relativeTo: .body) private var dividerHeight: CGFloat = 21.6
 
     var body: some View {
         HStack(spacing: 0) {
@@ -57,7 +57,7 @@ struct KeyBar: View {
             }
             .scrollIndicators(.hidden)
             Divider()
-                .frame(height: KeyBar.dividerHeight)
+                .frame(height: dividerHeight)
             Button(
                 typing ? "Hide the keyboard" : "Show the keyboard",
                 systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
@@ -65,11 +65,10 @@ struct KeyBar: View {
                 typing.toggle()
             }
             .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyboardWidthMin, minHeight: KeyBar.keyHeight)
+            .frame(minWidth: keyboardWidthMin, minHeight: keyHeight)
         }
         .buttonStyle(.borderless)
         .font(.system(.body, design: .monospaced))
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .padding(.vertical, 4)
         .background(Palette.surface)
     }
@@ -84,13 +83,13 @@ struct KeyBar: View {
     {
         Button(label, systemImage: systemImage) { press(key) }
             .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
+            .frame(minWidth: keyWidthMin, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {
         Text(label)
             .fixedSize()
-            .padding(.horizontal, KeyBar.keyPadding)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
+            .padding(.horizontal, keyPadding)
+            .frame(minWidth: keyWidthMin, minHeight: keyHeight)
     }
 }
