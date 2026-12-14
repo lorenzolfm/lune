@@ -859,7 +859,7 @@ pub fn notify_tray_error(title: &str, body: &str) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 pub const TERMINAL: &str = crate::terminal::DEFAULT_MACOS_BUNDLE_ID;
 
 #[cfg(not(target_os = "macos"))]
@@ -1364,7 +1364,6 @@ fn wmctrl_window_target(stdout: &str, title: Option<&str>) -> Option<String> {
         if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
-        // Skip desktop number and host columns to reach the window title.
         let Some(_desktop) = parts.next() else {
             continue;
         };
@@ -1711,6 +1710,7 @@ mod notifier {
     #[cfg(target_os = "macos")]
     use crate::peers::group;
 
+    #[cfg(test)]
     use super::TERMINAL;
 
     #[cfg(test)]

@@ -760,26 +760,22 @@ mod tests {
     fn provider_resolution_prefers_config_then_env_then_autodetect_with_ghostty_first() {
         let mut config = TrayConfig::default();
 
-        // Auto-detect picks Ghostty first when available.
         let picked = resolve_provider(Platform::Linux, &config, None, None, |kind| {
             matches!(kind, TerminalKind::Ghostty | TerminalKind::Kitty)
         })
         .expect("ghostty detected");
         assert_eq!(picked, TerminalProvider::Builtin(TerminalKind::Ghostty));
 
-        // Falls back in priority order when Ghostty is absent.
         let picked = resolve_provider(Platform::Linux, &config, None, None, |kind| {
             matches!(kind, TerminalKind::WezTerm | TerminalKind::Alacritty)
         })
         .expect("wezterm detected");
         assert_eq!(picked, TerminalProvider::Builtin(TerminalKind::WezTerm));
 
-        // TERMINAL env overrides auto-detect.
         let picked = resolve_provider(Platform::Linux, &config, None, Some("foot"), |_| true)
             .expect("TERMINAL env");
         assert_eq!(picked, TerminalProvider::Builtin(TerminalKind::Foot));
 
-        // LUNE_TERMINAL overrides TERMINAL.
         let picked = resolve_provider(
             Platform::Linux,
             &config,
@@ -790,7 +786,6 @@ mod tests {
         .expect("LUNE_TERMINAL env");
         assert_eq!(picked, TerminalProvider::Builtin(TerminalKind::Alacritty));
 
-        // [tray].terminal overrides LUNE_TERMINAL.
         config.terminal = Some("kitty".to_owned());
         let picked = resolve_provider(
             Platform::Linux,

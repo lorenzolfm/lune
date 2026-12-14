@@ -105,17 +105,22 @@ mod tests {
         luned::tasks::shared().block_on(async {
             let notify = Arc::new(Notify::new());
             let reconnect = Reconnect(Arc::clone(&notify));
-            let start = Instant::now();
-            let far_deadline = start + Duration::from_secs(30);
-            let waker = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                reconnect.now();
+            let began = lune_waits::Began::now();
+            let far_deadline = Instant::now() + lune_waits::OUTLASTING;
+            let pacing = tokio::spawn({
+                let notify = Arc::clone(&notify);
+                async move {
+                    pace_or_retry(far_deadline, &notify).await;
+                }
             });
-            pace_or_retry(far_deadline, &notify).await;
-            waker.await.expect("waker completes");
+            tokio::task::yield_now().await;
+            reconnect.now();
+            lune_waits::awaited("reconnect wakes pacing sleep", pacing)
+                .await
+                .expect("pacing task completes");
             assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "retry should wake well before the 30s deadline"
+                began.lasted().is_under(lune_waits::OUTLASTING),
+                "retry should wake before the far deadline"
             );
         });
     }
