@@ -358,16 +358,16 @@ pub struct HeldView {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Local {
-    pub git_statuses: Vec<api::GitStatus>,
-    pub agents: Vec<api::Agent>,
+    pub git_statuses: Arc<Vec<api::GitStatus>>,
+    pub agents: Arc<Vec<api::Agent>>,
     pub unread: u32,
-    pub pull_requests: Vec<api::PullRequest>,
-    pub issues: Vec<api::Issue>,
-    pub unread_files: Vec<api::UnreadFile>,
-    pub sayings: Vec<api::Saying>,
-    pub projects: api::projects::Held,
-    pub held_views: Result<Vec<HeldView>, String>,
-    pub watched_reviews: Vec<api::WatchedReview>,
+    pub pull_requests: Arc<Vec<api::PullRequest>>,
+    pub issues: Arc<Vec<api::Issue>>,
+    pub unread_files: Arc<Vec<api::UnreadFile>>,
+    pub sayings: Arc<Vec<api::Saying>>,
+    pub projects: Arc<api::projects::Held>,
+    pub held_views: Arc<Result<Vec<HeldView>, String>>,
+    pub watched_reviews: Arc<Vec<api::WatchedReview>>,
 }
 
 impl Local {
@@ -383,20 +383,20 @@ impl Local {
         api::Host {
             id: MachineId::told(machine),
             version: Some(version),
-            git_statuses: self.git_statuses.clone(),
-            agents: self.agents.clone(),
+            git_statuses: (*self.git_statuses).clone(),
+            agents: (*self.agents).clone(),
             unread: self.unread,
-            pull_requests: self.pull_requests.clone(),
-            issues: self.issues.clone(),
-            unread_files: self.unread_files.clone(),
+            pull_requests: (*self.pull_requests).clone(),
+            issues: (*self.issues).clone(),
+            unread_files: (*self.unread_files).clone(),
             remotes,
             unread_hosts,
-            sayings: self.sayings.clone(),
+            sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
-                held: Some(self.projects.clone()),
+                held: Some((*self.projects).clone()),
             }),
             forwards,
-            watched_reviews: self.watched_reviews.clone(),
+            watched_reviews: (*self.watched_reviews).clone(),
         }
     }
 
@@ -404,17 +404,17 @@ impl Local {
     fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
         api::remote::Host {
             id: MachineId::told(machine),
-            git_statuses: self.git_statuses.clone(),
-            agents: self.agents.clone(),
+            git_statuses: (*self.git_statuses).clone(),
+            agents: (*self.agents).clone(),
             unread: self.unread,
-            pull_requests: self.pull_requests.clone(),
-            issues: self.issues.clone(),
-            unread_files: self.unread_files.clone(),
-            sayings: self.sayings.clone(),
+            pull_requests: (*self.pull_requests).clone(),
+            issues: (*self.issues).clone(),
+            unread_files: (*self.unread_files).clone(),
+            sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
-                held: Some(self.projects.clone()),
+                held: Some((*self.projects).clone()),
             }),
-            watched_reviews: self.watched_reviews.clone(),
+            watched_reviews: (*self.watched_reviews).clone(),
         }
     }
 }
@@ -846,16 +846,16 @@ impl Known {
     fn new() -> Self {
         let initial_projects = "luned has read no projects yet";
         let initial_local = Local {
-            git_statuses: Vec::new(),
-            agents: Vec::new(),
+            git_statuses: Arc::new(Vec::new()),
+            agents: Arc::new(Vec::new()),
             unread: 0,
-            pull_requests: Vec::new(),
-            issues: Vec::new(),
-            unread_files: Vec::new(),
-            sayings: Vec::new(),
-            projects: api::projects::Held::Unkept(initial_projects.to_owned()),
-            held_views: Err(initial_projects.to_owned()),
-            watched_reviews: Vec::new(),
+            pull_requests: Arc::new(Vec::new()),
+            issues: Arc::new(Vec::new()),
+            unread_files: Arc::new(Vec::new()),
+            sayings: Arc::new(Vec::new()),
+            projects: Arc::new(api::projects::Held::Unkept(initial_projects.to_owned())),
+            held_views: Arc::new(Err(initial_projects.to_owned())),
+            watched_reviews: Arc::new(Vec::new()),
         };
         let known = Known {
             found: Scan {
@@ -906,7 +906,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
     for command in commands {
         match command {
-            Command::Agents(now) if now == known.found && !known.flows_owed => continue,
+            Command::Agents(now) if now == known.found => known.retry_flows_if_owed(),
             Command::Agents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -921,8 +921,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 );
                 known.found = now;
                 known.settle_readers();
+                known.update_agents_and_unread();
             }
-            Command::PiAgents(now) if now == known.pi && !known.flows_owed => continue,
+            Command::PiAgents(now) if now == known.pi => known.retry_flows_if_owed(),
             Command::PiAgents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -937,8 +938,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 );
                 known.pi = now;
                 known.settle_readers();
+                known.update_agents_and_unread();
             }
-            Command::AgyAgents(now) if now == known.agy && !known.flows_owed => continue,
+            Command::AgyAgents(now) if now == known.agy => known.retry_flows_if_owed(),
             Command::AgyAgents(now) => {
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
@@ -946,14 +948,18 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(now.iter().all(|agent| agent.report().reads() == agy::READS));
                 known.agy = now;
                 known.settle_readers();
+                known.update_agents(true);
             }
-            Command::CodexThreads(now) if now == known.codex => continue,
+            Command::CodexThreads(now) if now == known.codex => known.retry_flows_if_owed(),
             Command::CodexThreads(now) => {
                 assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
                 known.codex = now;
                 known.reconcile_osc_statuses();
+                known.update_agents(true);
             }
-            Command::ClaudeTelemetry(now) if now == known.claude_telemetry => continue,
+            Command::ClaudeTelemetry(now) if now == known.claude_telemetry => {
+                known.retry_flows_if_owed();
+            }
             Command::ClaudeTelemetry(now) => {
                 let pids: HashSet<AgentPid> = now.iter().map(|entry| entry.agent.pid()).collect();
                 assert_eq!(
@@ -962,13 +968,17 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     "a claude telemetry entry's pid comes twice"
                 );
                 known.claude_telemetry = now;
+                known.update_agents(false);
             }
-            Command::MuxTerminals(now) if now == known.mux_terminals => continue,
+            Command::MuxTerminals(now) if now == known.mux_terminals => {
+                known.retry_flows_if_owed();
+            }
             Command::MuxTerminals(now) => {
                 known.mux_terminals = now;
                 known.reconcile_osc_statuses();
+                known.update_agents(true);
             }
-            Command::Terminals(now) if now == known.terminals => continue,
+            Command::Terminals(now) if now == known.terminals => known.retry_flows_if_owed(),
             Command::Terminals(now) => {
                 assert!(now.len() <= VIEWS_MAX);
                 let before = known.dirs();
@@ -976,6 +986,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 if !known.dirs().is_subset(&before) {
                     wake(&wakes.git);
                 }
+                known.update_projects_and_views();
             }
             Command::GitStatus {
                 dir,
@@ -987,27 +998,37 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     let _ = answer.send(GitStatusStored::Untracked);
                     continue;
                 }
+                if known.statuses.get(&dir) == Some(&status) {
+                    known.retry_flows_if_owed();
+                    let _ = answer.send(GitStatusStored::Published {
+                        version: known.versions.local(),
+                        log: None,
+                    });
+                    continue;
+                }
+                let was_absent = !known.statuses.contains_key(&dir);
                 let before = known.branch(&dir).map(str::to_owned);
-                let changed = known.statuses.get(&dir).is_some_and(|was| *was != status);
                 known.statuses.insert(dir.clone(), status);
-                known.update_local();
+                let after = known.branch(&dir);
+                let branch_changed = before.as_deref() != after;
+                let notify_github = after.is_some_and(|now| before.as_deref() != Some(now));
+                known.update_git_status(was_absent, branch_changed);
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
-                let log = why.filter(|_| changed).map(|why| why.said(&dir));
+                let log = why.filter(|_| !was_absent).map(|why| why.said(&dir));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
                     log,
                 });
-                if known
-                    .branch(&dir)
-                    .is_some_and(|now| before.as_deref() != Some(now))
-                {
+                if notify_github {
                     wake(&wakes.github);
                 }
-                continue;
             }
-            Command::OnGitHub(now) if now == known.on_github && !known.flows_owed => continue,
-            Command::OnGitHub(now) => known.on_github = now,
+            Command::OnGitHub(now) if now == known.on_github => known.retry_flows_if_owed(),
+            Command::OnGitHub(now) => {
+                known.on_github = now;
+                known.update_github();
+            }
             Command::Topics(now) => {
                 assert!(
                     now.len() <= crate::statuses::AGENTS_MAX,
@@ -1020,13 +1041,17 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     let replaced = by_harness[slot].insert(key.into_id(), topic);
                     assert!(replaced.is_none(), "each topic key appears once");
                 }
-                known.topics = by_harness;
+                if by_harness == known.topics {
+                    known.retry_flows_if_owed();
+                } else {
+                    known.topics = by_harness;
+                    known.update_agents(false);
+                }
             }
             Command::Hosts(now) => {
                 if known.remotes.named(now) {
                     known.publish_remotes();
                 }
-                continue;
             }
             Command::Projects { projects, revision } => {
                 let before = known.dirs();
@@ -1040,17 +1065,22 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 if known.watched_projects() != before_projects {
                     wake(&wakes.projects);
                 }
+                known.update_projects_and_views();
             }
-            Command::Missing(now) if now == known.missing => continue,
+            Command::Missing(now) if now == known.missing => known.retry_flows_if_owed(),
             Command::Missing(now) => {
                 let before = known.dirs();
                 known.missing = now;
                 if !known.dirs().is_subset(&before) {
                     wake(&wakes.git);
                 }
+                known.update_missing();
             }
-            Command::Listed(now) if now == known.listed => continue,
-            Command::Listed(now) => known.listed = now,
+            Command::Listed(now) if now == known.listed => known.retry_flows_if_owed(),
+            Command::Listed(now) => {
+                known.listed = now;
+                known.update_projects();
+            }
             Command::Remote {
                 destination,
                 reached,
@@ -1060,19 +1090,17 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     known.publish_remotes();
                 }
                 let _ = answer.send(());
-                continue;
             }
             Command::Say { said, at, answer } => {
                 known.sayings.take(said, at);
                 let _ = answer.send(());
+                known.update_sayings(SystemTime::now());
             }
             Command::Dirs(answer) => {
                 let _ = answer.send(known.dirs());
-                continue;
             }
             Command::ProjectFolders(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
-                continue;
             }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
@@ -1087,32 +1115,25 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     })
                     .map_err(Clone::clone);
                 let _ = answer.send(dirs);
-                continue;
             }
             Command::Plain(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::plain).collect());
-                continue;
             }
             Command::Clones(answer) => {
                 let clones = known.projects.iter().flat_map(Projects::clones);
                 let _ = answer.send(clones.collect());
-                continue;
             }
             Command::Branches(answer) => {
                 let _ = answer.send(known.branches());
-                continue;
             }
             Command::Tracking(answer) => {
                 let _ = answer.send(known.tracking());
-                continue;
             }
             Command::AllAgents(answer) => {
                 let _ = answer.send(known.all_agents());
-                continue;
             }
             Command::SleepFacts(answer) => {
                 let _ = answer.send(known.sleep_facts());
-                continue;
             }
             Command::List(answer) => {
                 let (unread, unread_files) = known.unread();
@@ -1122,42 +1143,43 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     unread,
                     unread_files,
                 });
-                continue;
             }
             Command::HostAll(answer) => {
                 let _ = answer.send(known.now_all());
-                continue;
             }
             Command::HostLocal(answer) => {
                 let _ = answer.send(known.now_local());
-                continue;
             }
             Command::WatchAll { after, decision } => {
                 known.watch_all(after, decision);
-                continue;
             }
             Command::WatchLocal { after, decision } => {
                 known.watch_local(after, decision);
-                continue;
             }
-            Command::Flows(now) if now == known.flows => continue,
-            Command::Flows(now) => known.flows = now,
+            Command::Flows(now) if now == known.flows => known.retry_flows_if_owed(),
+            Command::Flows(now) => {
+                known.flows = now;
+                known.update_projects();
+            }
             Command::AttachFlows(sink) => {
                 known.flows_sink = Some(sink);
                 known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
-                continue;
             }
-            Command::WatchedReviews(now) if now == known.watched_reviews => continue,
-            Command::WatchedReviews(now) => known.watched_reviews = now,
+            Command::WatchedReviews(now) if now == known.watched_reviews => {
+                known.retry_flows_if_owed();
+            }
+            Command::WatchedReviews(now) => {
+                known.watched_reviews = now;
+                known.update_watched_reviews();
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
                 answer,
             } => {
                 let _ = answer.send(known.worktree_for_pull(&pr, hint_dir.as_ref()));
-                continue;
             }
             Command::Forwards(now) => {
                 if known
@@ -1171,10 +1193,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         known.publish_remotes();
                     }
                 }
-                continue;
             }
         }
-        known.update_local();
     }
 }
 
@@ -1182,6 +1202,12 @@ fn wake(thread: &SyncSender<()>) {
     match thread.try_send(()) {
         Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Forgotten {
+    statuses: bool,
+    on_github: bool,
 }
 
 impl Known {
@@ -1222,10 +1248,16 @@ impl Known {
         FollowDirs::new(listed.chain(folders).collect())
     }
 
-    fn forget_dirs(&mut self) {
+    fn forget_dirs(&mut self) -> Forgotten {
         let dirs = self.dirs();
+        let statuses_before = self.statuses.len();
+        let on_github_before = self.on_github.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
         self.on_github.retain(|dir, _| dirs.contains(dir));
+        Forgotten {
+            statuses: self.statuses.len() != statuses_before,
+            on_github: self.on_github.len() != on_github_before,
+        }
     }
 
     fn branch(&self, dir: &Dir) -> Option<&str> {
@@ -1542,39 +1574,55 @@ impl Known {
         (count, files)
     }
 
-    fn built_local(&self, now: SystemTime) -> Local {
+    fn built_agents(&self) -> Vec<api::Agent> {
         let mut agents = self.agents();
         agents.sort_by_key(|agent| agent.pid);
-        let (unread, unread_files) = self.unread();
-        let pull_requests = self
+        agents
+    }
+
+    fn built_pull_requests(&self) -> Vec<api::PullRequest> {
+        let pull_requests: Vec<_> = self
             .on_github
             .keys()
             .filter_map(|dir| Some(self.pull_request(dir)?.to_api(dir.as_str())))
-            .collect::<Vec<_>>();
+            .collect();
         assert!(pull_requests.len() <= lune_protocol::github::PULL_REQUESTS_MAX);
-        let issues = self
+        pull_requests
+    }
+
+    fn built_issues(&self) -> Vec<api::Issue> {
+        let issues: Vec<_> = self
             .on_github
             .keys()
             .filter_map(|dir| Some(self.issue(dir)?.to_api(dir.as_str())))
-            .collect::<Vec<_>>();
+            .collect();
         assert!(issues.len() <= lune_protocol::github::ISSUES_MAX);
+        issues
+    }
+
+    fn built_git_statuses(&self) -> Vec<api::GitStatus> {
         let git_statuses: Vec<_> = self
             .statuses
             .iter()
             .map(|(dir, status)| status.to_api(dir.as_str()))
             .collect();
         assert!(git_statuses.len() <= lune_protocol::git::GIT_STATUSES_MAX);
+        git_statuses
+    }
+
+    fn built_local(&self, now: SystemTime) -> Local {
+        let (unread, unread_files) = self.unread();
         Local {
-            git_statuses,
-            agents,
+            git_statuses: Arc::new(self.built_git_statuses()),
+            agents: Arc::new(self.built_agents()),
             unread,
-            pull_requests,
-            issues,
-            unread_files,
-            sayings: self.sayings.fresh(now),
-            projects: self.built_projects(),
-            held_views: self.built_held_views(),
-            watched_reviews: self.watched_reviews.clone(),
+            pull_requests: Arc::new(self.built_pull_requests()),
+            issues: Arc::new(self.built_issues()),
+            unread_files: Arc::new(unread_files),
+            sayings: Arc::new(self.sayings.fresh(now)),
+            projects: Arc::new(self.built_projects()),
+            held_views: Arc::new(self.built_held_views()),
+            watched_reviews: Arc::new(self.watched_reviews.clone()),
         }
     }
 
@@ -1907,16 +1955,195 @@ impl Known {
         }
     }
 
-    fn update_local(&mut self) {
-        self.forget_dirs();
+    fn retry_flows_if_owed(&mut self) {
+        if self.flows_owed {
+            self.notify_flows();
+        }
+    }
+
+    fn apply_forgotten(&self, next: &mut Local, forgotten: Forgotten) -> bool {
+        let mut changed = false;
+        if forgotten.statuses {
+            let git_statuses = self.built_git_statuses();
+            if git_statuses != *self.local.git_statuses {
+                next.git_statuses = Arc::new(git_statuses);
+                changed = true;
+            }
+        }
+        if forgotten.statuses || forgotten.on_github {
+            let pull_requests = self.built_pull_requests();
+            if pull_requests != *self.local.pull_requests {
+                next.pull_requests = Arc::new(pull_requests);
+                changed = true;
+            }
+            let issues = self.built_issues();
+            if issues != *self.local.issues {
+                next.issues = Arc::new(issues);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn update_agents_and_unread(&mut self) {
         self.notify_flows();
-        let now = SystemTime::now();
-        self.sayings.prune(now);
-        let local = self.built_local(now);
-        if local == *self.local {
+        let agents = self.built_agents();
+        let (unread, unread_files) = self.unread();
+        let agents_changed = agents != *self.local.agents;
+        let unread_changed =
+            unread != self.local.unread || unread_files != *self.local.unread_files;
+        if !agents_changed && !unread_changed {
             return;
         }
-        self.publish_local(local);
+        let mut next = (*self.local).clone();
+        if agents_changed {
+            next.agents = Arc::new(agents);
+        }
+        if unread_changed {
+            next.unread = unread;
+            next.unread_files = Arc::new(unread_files);
+        }
+        self.publish_local(next);
+    }
+
+    fn update_agents(&mut self, flows: bool) {
+        if flows {
+            self.notify_flows();
+        } else {
+            self.retry_flows_if_owed();
+        }
+        let agents = self.built_agents();
+        if agents == *self.local.agents {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.agents = Arc::new(agents);
+        self.publish_local(next);
+    }
+
+    fn update_git_status(&mut self, was_absent: bool, branch_changed: bool) {
+        self.retry_flows_if_owed();
+        let mut next = (*self.local).clone();
+        let mut changed = false;
+        let git_statuses = self.built_git_statuses();
+        if git_statuses != *self.local.git_statuses {
+            next.git_statuses = Arc::new(git_statuses);
+            changed = true;
+        }
+        if branch_changed {
+            let pull_requests = self.built_pull_requests();
+            if pull_requests != *self.local.pull_requests {
+                next.pull_requests = Arc::new(pull_requests);
+                changed = true;
+            }
+            let issues = self.built_issues();
+            if issues != *self.local.issues {
+                next.issues = Arc::new(issues);
+                changed = true;
+            }
+        }
+        if was_absent || branch_changed {
+            let projects = self.built_projects();
+            if projects != *self.local.projects {
+                next.projects = Arc::new(projects);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_github(&mut self) {
+        self.retry_flows_if_owed();
+        let mut next = (*self.local).clone();
+        let mut changed = false;
+        let pull_requests = self.built_pull_requests();
+        if pull_requests != *self.local.pull_requests {
+            next.pull_requests = Arc::new(pull_requests);
+            changed = true;
+        }
+        let issues = self.built_issues();
+        if issues != *self.local.issues {
+            next.issues = Arc::new(issues);
+            changed = true;
+        }
+        let projects = self.built_projects();
+        if projects != *self.local.projects {
+            next.projects = Arc::new(projects);
+            changed = true;
+        }
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_projects_and_views(&mut self) {
+        let forgotten = self.forget_dirs();
+        self.notify_flows();
+        let mut next = (*self.local).clone();
+        let mut changed = self.apply_forgotten(&mut next, forgotten);
+        let projects = self.built_projects();
+        if projects != *self.local.projects {
+            next.projects = Arc::new(projects);
+            changed = true;
+        }
+        let held_views = self.built_held_views();
+        if held_views != *self.local.held_views {
+            next.held_views = Arc::new(held_views);
+            changed = true;
+        }
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_missing(&mut self) {
+        let forgotten = self.forget_dirs();
+        self.retry_flows_if_owed();
+        let mut next = (*self.local).clone();
+        let mut changed = self.apply_forgotten(&mut next, forgotten);
+        let projects = self.built_projects();
+        if projects != *self.local.projects {
+            next.projects = Arc::new(projects);
+            changed = true;
+        }
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_projects(&mut self) {
+        self.retry_flows_if_owed();
+        let projects = self.built_projects();
+        if projects == *self.local.projects {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.projects = Arc::new(projects);
+        self.publish_local(next);
+    }
+
+    fn update_sayings(&mut self, now: SystemTime) {
+        self.retry_flows_if_owed();
+        self.sayings.prune(now);
+        let fresh = self.sayings.fresh(now);
+        if fresh == *self.local.sayings {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.sayings = Arc::new(fresh);
+        self.publish_local(next);
+    }
+
+    fn update_watched_reviews(&mut self) {
+        self.retry_flows_if_owed();
+        if self.watched_reviews == *self.local.watched_reviews {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.watched_reviews = Arc::new(self.watched_reviews.clone());
+        self.publish_local(next);
     }
 
     fn places(&self) -> BTreeMap<Dir, String> {
@@ -1999,22 +2226,24 @@ impl Known {
 
     fn refresh_sayings_at(&mut self, now: SystemTime) {
         if self.sayings.is_empty() {
-            assert_eq!(self.local.sayings, []);
+            assert_eq!(self.local.sayings.as_slice(), []);
             return;
         }
         self.sayings.prune(now);
         let fresh = self.sayings.fresh(now);
-        if fresh == self.local.sayings {
+        if fresh == *self.local.sayings {
             return;
         }
         let mut next = (*self.local).clone();
-        next.sayings = fresh;
+        next.sayings = Arc::new(fresh);
         self.publish_local(next);
     }
 
     fn publish_local(&mut self, local: Local) {
-        for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
-            journal::say(&said, noted);
+        if !Arc::ptr_eq(&self.local.agents, &local.agents) {
+            for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
+                journal::say(&said, noted);
+            }
         }
         self.versions.bump_local();
         self.local = Arc::new(local);
@@ -3900,11 +4129,11 @@ mod tests {
         known.refresh_sayings_at(expired_at);
 
         assert!(known.sayings.is_empty());
-        assert_eq!(known.local.sayings, []);
+        assert_eq!(known.local.sayings.as_slice(), []);
         assert!(Arc::ptr_eq(&remotes_before, known.remotes.api_arc()));
         let woken = watch_rx.try_recv().unwrap();
         assert!(woken.version.seq() > version_before.seq());
-        assert_eq!(woken.local.sayings, []);
+        assert_eq!(woken.local.sayings.as_slice(), []);
 
         let seq_after = known.versions.all().seq();
         known.refresh_sayings_at(expired_at + Duration::from_secs(5));
@@ -4036,7 +4265,7 @@ mod tests {
         assert_eq!(worktree_row.terminals.len(), 1);
         assert_eq!(worktree_row.terminals[0].id, terminal_id.get());
         let local = ask(&core, Command::HostLocal).unwrap().into_local();
-        let held_views = local.held_views.as_ref().unwrap();
+        let held_views = (*local.held_views).as_ref().unwrap();
         assert_eq!(held_views.len(), 1, "the terminal alone holds the worktree");
         assert!(
             held_views
@@ -4060,7 +4289,7 @@ mod tests {
         )])))
         .unwrap();
         let local = ask(&core, Command::HostLocal).unwrap().into_local();
-        let held_views = local.held_views.as_ref().unwrap();
+        let held_views = (*local.held_views).as_ref().unwrap();
         assert_eq!(held_views.len(), 1);
         assert_eq!(
             held_views[0].folder,
@@ -4136,5 +4365,522 @@ mod tests {
         .unwrap();
         let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(host.forwards.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_git_status_does_not_bump_version_and_first_status_does() {
+        use lune_protocol::git::{Changes, Head, Upstream};
+
+        let wake = || mpsc::sync_channel(4).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+
+        let (flows, heard_flows) = mpsc::sync_channel(1);
+        core.send(Command::AttachFlows(flows)).unwrap();
+
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let dir = Dir::parse("/w/lune").unwrap();
+        let (projects, _) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_folder(dir.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let first_rev = Revision::default().next();
+        core.send(Command::Projects {
+            projects: Ok(projects.clone()),
+            revision: first_rev,
+        })
+        .unwrap();
+
+        let before = ask(&core, Command::HostLocal).unwrap();
+        let checkout = |modified: u32| GitStatus::Checkout {
+            repository: Said::new("owner/lune".to_owned()),
+            head: Head::Branch {
+                name: Said::new("main".to_owned()).unwrap(),
+                upstream: Some(Upstream {
+                    ahead: 0,
+                    behind: 0,
+                }),
+                changed: None,
+            },
+            changes: Changes {
+                modified,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+
+        let first = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(1),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        let GitStatusStored::Published {
+            version: after_first_version,
+            log: first_log,
+        } = first
+        else {
+            panic!("first git status must publish: {first:?}");
+        };
+        assert_eq!(first_log, None);
+        assert!(after_first_version.seq() > before.version().seq());
+        let after_first = ask(&core, Command::HostLocal).unwrap();
+        assert_eq!(after_first.version(), after_first_version);
+        assert!(!Arc::ptr_eq(
+            &before.local.git_statuses,
+            &after_first.local.git_statuses
+        ));
+        assert!(!Arc::ptr_eq(
+            &before.local.projects,
+            &after_first.local.projects
+        ));
+        assert!(Arc::ptr_eq(&before.local.agents, &after_first.local.agents));
+        assert!(Arc::ptr_eq(
+            &before.local.held_views,
+            &after_first.local.held_views
+        ));
+
+        let repeated = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(1),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        assert_eq!(
+            repeated,
+            GitStatusStored::Published {
+                version: after_first_version,
+                log: None,
+            }
+        );
+        let after_repeat = ask(&core, Command::HostLocal).unwrap();
+        assert_eq!(after_repeat.version(), after_first_version);
+        assert!(Arc::ptr_eq(&after_first.local, &after_repeat.local));
+
+        let modified = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(2),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        let GitStatusStored::Published {
+            version: after_modified_version,
+            log: modified_log,
+        } = modified
+        else {
+            panic!("changed git status must publish: {modified:?}");
+        };
+        assert!(modified_log.is_some());
+        assert!(after_modified_version.seq() > after_first_version.seq());
+        let after_modified = ask(&core, Command::HostLocal).unwrap();
+        assert!(!Arc::ptr_eq(
+            &after_first.local.git_statuses,
+            &after_modified.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.projects,
+            &after_modified.local.projects
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.pull_requests,
+            &after_modified.local.pull_requests
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.issues,
+            &after_modified.local.issues
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.agents,
+            &after_modified.local.agents
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.held_views,
+            &after_modified.local.held_views
+        ));
+
+        let second_rev = first_rev.next();
+        core.send(Command::Projects {
+            projects: Ok(projects),
+            revision: second_rev,
+        })
+        .unwrap();
+        let version_before_owed = ask(&core, Command::HostLocal).unwrap().version();
+        let drained: Vec<Revision> = heard_flows
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drained, vec![first_rev]);
+
+        let owed_repeat = ask(&core, |answer| Command::GitStatus {
+            dir,
+            status: checkout(2),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        assert_eq!(
+            owed_repeat,
+            GitStatusStored::Published {
+                version: version_before_owed,
+                log: None,
+            }
+        );
+        let retried: Vec<Revision> = heard_flows
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retried, vec![second_rev]);
+    }
+
+    #[test]
+    fn incremental_local_slice_updates_match_built_local_across_commands() {
+        use lune_protocol::git::{Changes, Head, Upstream};
+        use lune_protocol::github::{
+            GitHubIssuePage, Issue, IssueState, Others, PullPage, PullRequest, State,
+        };
+
+        let mut known = Known::new();
+        let now = UNIX_EPOCH + Duration::from_hours(2);
+        let check = |known: &Known| {
+            assert_eq!(*known.local, known.built_local(now));
+        };
+        check(&known);
+
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let root = Dir::parse("/w/lune").unwrap();
+        let alpha_sub = Subfolder::parse("wt-a").unwrap();
+        let beta_sub = Subfolder::parse("wt-b").unwrap();
+        let gamma_sub = Subfolder::parse("wt-c").unwrap();
+        let listed_two = Listed::of(BTreeSet::from([alpha_sub.clone(), beta_sub.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(root.clone(), listed_two.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made")
+        };
+        let (projects, made) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root.clone(), listed_two.clone(), Some(alpha_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Worktree(wt_a_id)) = made else {
+            panic!("worktree a made")
+        };
+        let (projects, _) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root.clone(), listed_two, Some(beta_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+
+        let wt_a = Dir::parse("/w/lune/wt-a").unwrap();
+        let wt_b = Dir::parse("/w/lune/wt-b").unwrap();
+        let extra = Dir::parse("/w/extra").unwrap();
+
+        known.projects = Ok(projects.clone());
+        known.revision = Revision::default().next();
+        known.update_projects_and_views();
+        check(&known);
+
+        let mut term_views: Vec<ViewId> = projects
+            .terminals()
+            .map(|(_, terminal)| terminal.id().view())
+            .collect();
+        term_views.sort();
+        let make_shown = |id: u32, path: &str| {
+            let mut terminal = heard("");
+            terminal.cwd = Some(cwd(path));
+            Located::Shown(Shown::listed(key(id), &terminal))
+        };
+        known.terminals = BTreeMap::from([
+            (term_views[0], make_shown(1, wt_a.as_str())),
+            (term_views[1], make_shown(2, wt_b.as_str())),
+            (ViewId::of(99).unwrap(), make_shown(3, extra.as_str())),
+        ]);
+        known.update_projects_and_views();
+        check(&known);
+
+        let checkout = |branch: &str, modified: u32| GitStatus::Checkout {
+            repository: Said::new("owner/lune".to_owned()),
+            head: Head::Branch {
+                name: Said::new(branch.to_owned()).unwrap(),
+                upstream: Some(Upstream {
+                    ahead: 1,
+                    behind: 0,
+                }),
+                changed: None,
+            },
+            changes: Changes {
+                modified,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+        for (dir, status) in [
+            (wt_a.clone(), checkout("feat-1", 1)),
+            (wt_b.clone(), checkout("main", 0)),
+            (extra.clone(), GitStatus::Outside),
+        ] {
+            let was_absent = !known.statuses.contains_key(&dir);
+            let before = known.branch(&dir).map(str::to_owned);
+            known.statuses.insert(dir.clone(), status);
+            let branch_changed = before.as_deref() != known.branch(&dir);
+            known.update_git_status(was_absent, branch_changed);
+            check(&known);
+        }
+
+        let pr = PullRequest {
+            page: PullPage::parse("https://github.com/owner/lune/pull/42").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let issue = Issue::github(
+            GitHubIssuePage::parse("https://github.com/owner/lune/issues/7").unwrap(),
+            IssueState::Open,
+            Others::NONE,
+        );
+        let found = Found::of("feat-1".to_owned(), Some(pr), Some(issue)).unwrap();
+        let before_github = Arc::clone(&known.local);
+        known.on_github = BTreeMap::from([(wt_a.clone(), found)]);
+        known.update_github();
+        check(&known);
+        assert_eq!(known.local.pull_requests.len(), 1);
+        assert_eq!(known.local.issues.len(), 1);
+        assert!(Arc::ptr_eq(
+            &before_github.git_statuses,
+            &known.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(&before_github.agents, &known.local.agents));
+        assert!(Arc::ptr_eq(
+            &before_github.held_views,
+            &known.local.held_views
+        ));
+
+        let before_branch_preserving = Arc::clone(&known.local);
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 3));
+        known.update_git_status(false, false);
+        check(&known);
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.pull_requests,
+            &known.local.pull_requests
+        ));
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.issues,
+            &known.local.issues
+        ));
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.projects,
+            &known.local.projects
+        ));
+
+        known.statuses.insert(wt_a.clone(), checkout("feat-2", 3));
+        known.update_git_status(false, true);
+        check(&known);
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 3));
+        known.update_git_status(false, true);
+        check(&known);
+        assert_eq!(known.local.pull_requests.len(), 1);
+        assert_eq!(known.local.issues.len(), 1);
+
+        let start_id = process::start(std::process::id()).unwrap();
+        let make_reported = |pid: u32, reads: Declared, sess: &str| {
+            let id = AgentId::new(AgentPid::new(pid).unwrap(), start_id.clone());
+            let sighting = Sighting {
+                session_id: Said::new(sess.to_owned()),
+                cwd: Cwd::Folder(wt_a.clone()),
+                started_at: Some(now),
+                name: None,
+                entrypoint: Said::new("cli".to_owned()),
+                terminal: Some(key(1)),
+            };
+            let feed = RungUpdate::Active {
+                status: ActiveStatus::Working,
+                at: Some(now),
+            };
+            ReportedAgent::new(reads, id, sighting, feed, Proof::Started { written: now })
+        };
+        let claude_agent = make_reported(20_001, claude::READS, "c-1");
+        let claude_id = claude_agent.seen().id.clone();
+        let before_agents = Arc::clone(&known.local);
+        known.found = Scan {
+            agents: vec![claude_agent],
+            unread: vec![crate::agent::Unread {
+                pid: 20_002,
+                terminal: Some(key(1)),
+            }],
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+        check(&known);
+        assert!(Arc::ptr_eq(&before_agents.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(
+            &before_agents.git_statuses,
+            &known.local.git_statuses
+        ));
+
+        known.pi = Scan {
+            agents: vec![make_reported(20_003, pi::READS, "p-1")],
+            unread: vec![crate::agent::Unread {
+                pid: 20_004,
+                terminal: Some(key(2)),
+            }],
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+        check(&known);
+
+        let before_agy = Arc::clone(&known.local);
+        known.agy = vec![make_reported(20_005, agy::READS, "a-1")];
+        known.settle_readers();
+        known.update_agents(true);
+        check(&known);
+        assert!(Arc::ptr_eq(
+            &before_agy.unread_files,
+            &known.local.unread_files
+        ));
+
+        known.claude_telemetry = vec![ClaudeTelemetry {
+            agent: claude_id,
+            session_id: Said::new("c-1".to_owned()),
+            telemetry: AgentTelemetry::of_api(&api::AgentTelemetry {
+                model: Some("claude-sonnet".to_owned()),
+                ..api::AgentTelemetry::default()
+            })
+            .unwrap(),
+        }];
+        known.update_agents(false);
+        check(&known);
+
+        known.topics[TranscriptHarness::Claude.index()].insert(
+            SessionId::parse("c-1").unwrap(),
+            Said::new("slice update".to_owned()).unwrap(),
+        );
+        known.update_agents(false);
+        check(&known);
+
+        let before_flows = Arc::clone(&known.local);
+        known.flows = BTreeMap::from([(
+            wt_a_id,
+            api::FlowSummary {
+                flow_name: "ship".to_owned(),
+                ..api::FlowSummary::default()
+            },
+        )]);
+        known.update_projects();
+        check(&known);
+        assert!(Arc::ptr_eq(&before_flows.agents, &known.local.agents));
+        assert!(Arc::ptr_eq(
+            &before_flows.git_statuses,
+            &known.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(
+            &before_flows.held_views,
+            &known.local.held_views
+        ));
+
+        let listed_three = Listed::of(BTreeSet::from([
+            Subfolder::parse("wt-a").unwrap(),
+            Subfolder::parse("wt-b").unwrap(),
+            gamma_sub,
+        ]))
+        .unwrap();
+        known.listed = BTreeMap::from([(root, Listing::Listed(listed_three))]);
+        known.update_projects();
+        check(&known);
+
+        let before_say = Arc::clone(&known.local);
+        let said = ToSay::parse(api::say::Does::InTurn(api::Utterance {
+            text: "ready".to_owned(),
+        }))
+        .unwrap();
+        known.sayings.take(said, now);
+        known.update_sayings(now);
+        check(&known);
+        assert!(Arc::ptr_eq(&before_say.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(&before_say.agents, &known.local.agents));
+
+        let before_watched = Arc::clone(&known.local);
+        known.watched_reviews = vec![api::WatchedReview {
+            pr_url: "https://github.com/owner/lune/pull/42".to_owned(),
+            ..api::WatchedReview::default()
+        }];
+        known.update_watched_reviews();
+        check(&known);
+        assert!(Arc::ptr_eq(&before_watched.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(&before_watched.sayings, &known.local.sayings));
+
+        known.terminals.remove(&ViewId::of(99).unwrap());
+        known.update_projects_and_views();
+        check(&known);
+        assert!(!known.statuses.contains_key(&extra));
+
+        known.terminals.remove(&term_views[0]);
+        known.update_projects_and_views();
+        check(&known);
+
+        known.missing = BTreeSet::from([wt_a.clone()]);
+        known.update_missing();
+        check(&known);
+        assert!(!known.statuses.contains_key(&wt_a));
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.projects = Err("gone".to_owned());
+        known.update_projects_and_views();
+        check(&known);
     }
 }
