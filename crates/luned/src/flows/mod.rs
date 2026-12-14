@@ -1158,7 +1158,7 @@ impl Actor {
                     .get(&worktree)
                     .is_none_or(|at| at.elapsed() >= FLOW_SWEEP)
             {
-                self.dispatch_pr_poll(worktree, worker_tx, false);
+                self.dispatch_pr_poll(worktree, worker_tx, None);
             }
         }
     }
@@ -2151,7 +2151,7 @@ impl Actor {
                     if !self.pr_poll_in_flight.contains_key(&worktree)
                         && !self.github_waits.contains_key(&worktree)
                     {
-                        self.dispatch_pr_poll(worktree, worker_tx, true);
+                        self.dispatch_pr_poll(worktree, worker_tx, None);
                     }
                 }
             }
@@ -2487,16 +2487,19 @@ impl Actor {
                     .get(&worktree)
                     .is_none_or(|at| at.elapsed() >= interval)
             {
-                due_polls.push(worktree);
+                due_polls.push((worktree, interval));
             }
         }
         if due_polls.is_empty() {
             return;
         }
-        let batched = self.dispatch_batch_pr_polls(&due_polls, worker_tx);
-        for worktree in due_polls {
+        let due_ids: Vec<WorktreeId> = due_polls.iter().map(|&(id, _)| id).collect();
+        let batched = self.dispatch_batch_pr_polls(&due_ids, worker_tx);
+        let ttl = github::client().pr_cache_ttl();
+        for (worktree, interval) in due_polls {
             if !batched.contains(&worktree) {
-                self.dispatch_pr_poll(worktree, worker_tx, false);
+                let max_age = ttl.min(interval.saturating_sub(Duration::from_secs(1)));
+                self.dispatch_pr_poll(worktree, worker_tx, Some(max_age));
             }
         }
     }
@@ -2533,7 +2536,7 @@ impl Actor {
                 expected_head,
             },
             RetryableGitHub::PollPr => {
-                self.dispatch_pr_poll(worktree, worker_tx, false);
+                self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
                 return;
             }
         };
@@ -3090,7 +3093,7 @@ impl Actor {
             }
             FlowEffect::PollPr { worktree } => {
                 let _ = self.wake_github.try_send(());
-                self.dispatch_pr_poll(worktree, worker_tx, true);
+                self.dispatch_pr_poll(worktree, worker_tx, None);
                 Vec::new()
             }
             FlowEffect::RunRebase { worktree } => {
@@ -3255,10 +3258,14 @@ impl Actor {
                         ))
                     });
                     match batch {
-                        Ok(_) => {
+                        Ok(outcome) => {
+                            let cache_max_age = match outcome {
+                                github::BatchOutcome::Fetched { .. } => Some(ttl),
+                                github::BatchOutcome::Unsupported => None,
+                            };
                             for (worktree, generation, dir) in tasks {
                                 let polled = panics::contained(|| {
-                                    ops::poll_pr_checked(&dir, "flows::batch_poll", Some(ttl))
+                                    ops::poll_pr_checked(&dir, "flows::batch_poll", cache_max_age)
                                 })
                                 .unwrap_or_else(|Panicked| {
                                     Err(github::GitHubError::Failed("PR poll panicked".to_owned()))
@@ -3330,7 +3337,7 @@ impl Actor {
         &mut self,
         worktree: WorktreeId,
         worker_tx: &SyncSender<WorkerDone>,
-        bypass_cache: bool,
+        cache_max_age: Option<Duration>,
     ) {
         if self.pr_poll_in_flight.contains_key(&worktree) {
             return;
@@ -3344,7 +3351,6 @@ impl Actor {
         let generation = self.current_generation(worktree);
         self.pr_poll_in_flight.insert(worktree, generation);
         self.last_pr_poll.insert(worktree, Instant::now());
-        let cache_max_age = (!bypass_cache).then(|| github::client().pr_cache_ttl());
         let tx = worker_tx.clone();
         let spawned = thread::Builder::new()
             .name("flow-pr".to_owned())

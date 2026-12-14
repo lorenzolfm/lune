@@ -311,7 +311,9 @@ pub fn check_stage_post_conditions_checked(
 pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
     let branch = refuse_default_branch(dir)?;
     if *entry == FlowEntry::PullRequest {
-        let open = match poll_pr(dir)? {
+        let open = match poll_pr_checked(dir, "flows::check_start", None)
+            .map_err(|error| error.to_string())?
+        {
             PrPoll::Found(pr) => matches!(pr.state, PrState::Open | PrState::Draft),
             PrPoll::NoPullRequest | PrPoll::Detached => false,
             PrPoll::Moved => {
@@ -2118,8 +2120,7 @@ enum PulledBranch {
 }
 
 pub fn poll_pr(dir: &Dir) -> Result<PrPoll, String> {
-    poll_pr_checked(dir, "flows::poll_pr", Some(github::client().pr_cache_ttl()))
-        .map_err(|error| error.to_string())
+    poll_pr_checked(dir, "flows::poll_pr", None).map_err(|error| error.to_string())
 }
 
 pub fn poll_pr_checked(
@@ -2413,6 +2414,9 @@ pub fn merge_pr_checked(
     ) {
         Ok(_) => {
             github::client().invalidate_pull(page);
+            if let Some(repo) = github::local_repository(dir) {
+                github::client().invalidate_repo(&repo);
+            }
             Ok(MergeOutcome::Merged)
         }
         Err(GitHubError::RateLimited(hit)) => Err(hit),

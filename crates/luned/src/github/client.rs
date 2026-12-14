@@ -825,6 +825,18 @@ impl PrCache {
         self.batch_at.remove(repo_key);
     }
 
+    fn evict_open_and_missing_for_repo(&mut self, repo_key: &str) {
+        self.by_branch.retain(|(rk, _), entry| {
+            rk != repo_key
+                || entry
+                    .pulled
+                    .as_ref()
+                    .is_some_and(|pulled| !pulled.pull_request.is_open())
+        });
+        self.by_number
+            .retain(|(rk, _), entry| rk != repo_key || !entry.pulled.pull_request.is_open());
+    }
+
     fn batch_is_fresh(&self, repo_key: &str, now: Instant, max_age: Duration) -> bool {
         if max_age.is_zero() {
             return false;
@@ -1349,6 +1361,7 @@ impl GitHubClient {
         let now = Instant::now();
         {
             let mut cache = locked(&self.pulls);
+            cache.evict_open_and_missing_for_repo(&repo_key);
             for pulled in &parsed.pulls {
                 cache.insert_pulled(pulled, false, now);
             }
@@ -2802,5 +2815,98 @@ mod tests {
         let result = waiter.join().unwrap().unwrap();
         assert!(!result, "cancelled waiter must return Ok(None) promptly");
         drop(held);
+    }
+
+    #[test]
+    fn batch_open_pulls_evicts_stale_open_and_missing_entries_for_repo() {
+        let oid = format!("{:040x}", 7_u32);
+        let first_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [{
+                            "number": 7,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "url": "https://github.com/acme/widget/pull/7",
+                            "baseRefName": "main",
+                            "headRefName": "feat",
+                            "headRefOid": oid,
+                            "author": { "login": "lorenzo" },
+                            "headRepository": { "name": "widget" },
+                            "headRepositoryOwner": { "login": "acme" },
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": "APPROVED",
+                            "closingIssuesReferences": { "nodes": [] },
+                            "commits": { "nodes": [] }
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let second_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": []
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| Ok(ok_response(&first_payload, ResponseHeaders::default()))),
+            Box::new(move |_| Ok(ok_response(&second_payload, ResponseHeaders::default()))),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap();
+        client.cache_branch_pull(&repo, "no-pr-yet", None);
+
+        let page7 = PullPage::parse("https://github.com/acme/widget/pull/7").unwrap();
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "feat", Duration::from_secs(15))
+                .is_some()
+        );
+        assert!(
+            client
+                .cached_pull_by_page(&page7, Duration::from_secs(15))
+                .is_some()
+        );
+        assert!(matches!(
+            client.cached_pull_by_branch(&repo, "no-pr-yet", Duration::from_secs(15)),
+            Some(CachedPull::Missing)
+        ));
+
+        client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "feat", Duration::from_secs(15))
+                .is_none(),
+            "PR no longer returned as OPEN must be evicted from branch cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_page(&page7, Duration::from_secs(15))
+                .is_none(),
+            "PR no longer returned as OPEN must be evicted from page cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "no-pr-yet", Duration::from_secs(15))
+                .is_none(),
+            "stale Missing branch entry must be evicted on batch refresh"
+        );
     }
 }

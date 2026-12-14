@@ -1151,7 +1151,7 @@ impl Asker {
             &BranchTarget::CheckedOut(branch),
             &self.forks,
             "github::open_on_parent",
-            Some(client().pr_cache_ttl()),
+            None,
         )
         .map_err(|error| error.to_string())?
         {
