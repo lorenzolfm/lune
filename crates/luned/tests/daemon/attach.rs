@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use lune_domain::projects::Grouped;
-use lune_waits::{QUIET, Span, eventually, eventually_showing};
+use lune_waits::{QUIET, Span, eventually, eventually_or_stalled, eventually_showing};
 use luned::api::terminal::Found;
 use serde_json::json;
 
@@ -278,11 +278,31 @@ fn views_open_as_tabs_g_t_steps_through_them_and_the_menu_shows_panes_and_back()
     as_panes(&owned, &mut window, &dir.path);
     eventually("panes are drawn beside each other", || seam(&window));
     window.send(TABS);
-    eventually("tabs again, one filling the view", || {
-        let tabbed = grouped(&shown(&owned, &dir.path)?) == Some(Grouped::Tabs);
-        let tabs = tabbed && seam(&window).is_none();
-        (tabs && window.shows(PRINTED)).then_some(())
+    eventually_or_stalled(
+        "tabs again, one filling the view",
+        || {
+            let tabbed = grouped(&shown(&owned, &dir.path)?) == Some(Grouped::Tabs);
+            let tabs = tabbed && seam(&window).is_none();
+            (tabs && window.shows(PRINTED)).then_some(())
+        },
+        || tabs_stood(&owned, &window, &dir.path),
+    );
+}
+
+fn tabs_stood(owned: &Owned, window: &Window, folder: &Path) -> String {
+    let tabs = shown(owned, folder).map(|worktree| {
+        let views = worktree.tabs.iter().map(|tab| tab.views.len());
+        views.collect::<Vec<_>>()
     });
+    let log = owned.host.home.path().join(".local/state/lune/lune.log");
+    format!(
+        "luned's tabs held views {tabs:?}, the seam stood at {:?}, {PRINTED} shown: {}\n\
+         lune drew:\n{}\nlune.log:\n{}",
+        seam(window),
+        window.shows(PRINTED),
+        window.screen().join("\n"),
+        fs::read_to_string(log).unwrap_or_default()
+    )
 }
 
 #[test]
