@@ -90,7 +90,41 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs="$(awk '!/\.md$/ || /^skills\/(lune(-[^/]+)?|correctness-review|state-invariants-review)\/SKILL\.md$/' <<<"$files")"
+          code_markdown=(
+            skills/lune/SKILL.md
+            skills/lune-talk/SKILL.md
+            skills/lune-orchestrator/SKILL.md
+            skills/correctness-review/SKILL.md
+            skills/state-invariants-review/SKILL.md
+          )
+          code_markdown_args=()
+          for file in "${code_markdown[@]}"; do
+            if [[ ! -f $file ]]; then
+              echo "::error::code markdown file missing: $file" >&2
+              exit 1
+            fi
+            if [[ ! $file =~ ^\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$ ]]; then
+              echo "::error::code markdown file is not a canonical relative path: $file" >&2
+              exit 1
+            fi
+            code_markdown_args+=(-e "$file")
+          done
+          non_docs=""
+          if [[ -n $files ]]; then
+            status=0
+            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
+            case "$status" in
+              0 | 1) ;;
+              *) exit "$status" ;;
+            esac
+            status=0
+            matched_markdown="$(grep -xF "${code_markdown_args[@]}" <<<"$files")" || status=$?
+            case "$status" in
+              0) non_docs="${non_docs:+$non_docs$'\n'}$matched_markdown" ;;
+              1) ;;
+              *) exit "$status" ;;
+            esac
+          fi
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else

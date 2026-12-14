@@ -919,6 +919,19 @@
                     exit 1
                   ''
               );
+            code-markdown =
+              let
+                failures = import ./nix/code-markdown.nix { root = ./.; };
+              in
+              markerCheck "lune-code-markdown" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
             comments =
               let
                 comments = import ./nix/comments.nix { inherit pkgs; };
