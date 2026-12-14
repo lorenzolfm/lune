@@ -2337,7 +2337,7 @@ impl Layouts {
         if let Some(ran) = ran {
             let unkept = match ran.runs {
                 Runs::Unrun(_) => "line is not kept as unrun",
-                Runs::Shell | Runs::Command(_) | Runs::Agent { .. } => "shell state is not kept",
+                Runs::Shell | Runs::Command(_) => "shell state is not kept",
             };
             if let Err(why) = self.changed(Change::Ran(vec![ran])) {
                 self.troubles
@@ -4949,79 +4949,27 @@ impl Layouts {
         }
 
         let cwd = folder.clone();
-        let mut reset_to_shell = false;
-        let own_shell = self.shell.clone();
-        let shell = || RunsOwned::Shell(own_shell.clone());
-        let (opened, restore) = match runs {
-            Runs::Shell => (shell(), None),
+        let opened = RunsOwned::Shell(self.shell.clone());
+        let restore = match runs {
+            Runs::Shell => None,
             Runs::Command(line) | Runs::Unrun(line) => {
-                let restore = if line.as_str().contains('\n') {
+                if line.as_str().contains('\n') {
                     let lines = format!("terminal {terminal}'s last command spans lines");
                     self.troubles
                         .say(format!("{lines}, and is kept, not typed"));
                     None
                 } else {
                     Some(Restore::Typing(line.clone()))
-                };
-                (shell(), restore)
-            }
-            Runs::Agent { harness, session } => {
-                let allowed = self.resume_store.unkept().is_none()
-                    && resume::allows_legacy_agent(
-                        &self.resume_config,
-                        *harness,
-                        session.as_str(),
-                        folder,
-                        resume::running_as_root(),
-                    );
-                if allowed {
-                    let plain = Ran {
-                        terminal,
-                        folder: folder.clone(),
-                        runs: Runs::Shell,
-                    };
-                    if let Err(why) = self.changed(Change::Ran(vec![plain])) {
-                        let program = escape_for_display(harness.program());
-                        log::say(&format!(
-                            "terminal {terminal}: not resuming saved program {program}, starting a shell (reason=store_unwritten: {why})"
-                        ));
-                        (shell(), None)
-                    } else {
-                        let args = vec![harness.resumes().to_owned(), session.as_str().to_owned()];
-                        let program = harness.program().to_owned();
-                        (
-                            RunsOwned::Command {
-                                program,
-                                args,
-                                env: MuxEnv::new(),
-                            },
-                            Some(Restore::Resuming),
-                        )
-                    }
-                } else {
-                    let program = escape_for_display(harness.program());
-                    log::say(&format!(
-                        "terminal {terminal}: not resuming saved program {program}, starting a shell (reason=not_trusted)"
-                    ));
-                    reset_to_shell = true;
-                    (shell(), None)
                 }
             }
         };
-        let ran = if reset_to_shell {
-            Some(Ran {
-                terminal,
-                folder: folder.clone(),
-                runs: Runs::Shell,
-            })
-        } else if let Runs::Command(line) = runs {
-            Some(Ran {
+        let ran = match runs {
+            Runs::Command(line) => Some(Ran {
                 terminal,
                 folder: folder.clone(),
                 runs: Runs::Unrun(line.clone()),
-            })
-        } else {
-            None
+            }),
+            Runs::Shell | Runs::Unrun(_) => None,
         };
         let care = Aftercare {
             forget_home: changed_folder,
