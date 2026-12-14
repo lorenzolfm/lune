@@ -204,6 +204,75 @@ impl CloseTarget {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ForwardHealth {
+    #[default]
+    Healthy,
+    Disconnected,
+    Error,
+}
+
+impl ForwardHealth {
+    fn from_api(raw: Option<i32>) -> Result<Self, String> {
+        let Some(code) = raw else {
+            return Ok(Self::Healthy);
+        };
+        match crate::api::ForwardHealth::try_from(code) {
+            Ok(crate::api::ForwardHealth::Unspecified | crate::api::ForwardHealth::Healthy) => {
+                Ok(Self::Healthy)
+            }
+            Ok(crate::api::ForwardHealth::Disconnected) => Ok(Self::Disconnected),
+            Ok(crate::api::ForwardHealth::Error) => Ok(Self::Error),
+            Err(_) => Err(format!("invalid forward health {code}")),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> crate::api::ForwardHealth {
+        match self {
+            Self::Healthy => crate::api::ForwardHealth::Healthy,
+            Self::Disconnected => crate::api::ForwardHealth::Disconnected,
+            Self::Error => crate::api::ForwardHealth::Error,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_degraded(self) -> bool {
+        !matches!(self, Self::Healthy)
+    }
+}
+
+#[must_use]
+pub fn bound_error_reason(reason: &str) -> Option<Said> {
+    const ELLIPSIS: char = '…';
+    let mut sanitized = String::new();
+    for ch in reason.trim().chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            sanitized.push(' ');
+        } else if !ch.is_control() {
+            sanitized.push(ch);
+        }
+    }
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= log::SAID_MAX {
+        return Said::new(trimmed.to_owned());
+    }
+    let max_body = log::SAID_MAX.saturating_sub(ELLIPSIS.len_utf8());
+    let mut bounded = String::with_capacity(log::SAID_MAX);
+    for ch in trimmed.chars() {
+        if bounded.len() + ch.len_utf8() > max_body {
+            break;
+        }
+        bounded.push(ch);
+    }
+    bounded.push(ELLIPSIS);
+    assert!(bounded.len() <= log::SAID_MAX);
+    Said::new(bounded)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardEntry {
     pub id: ForwardId,
@@ -214,6 +283,8 @@ pub struct ForwardEntry {
     pub remote_port: Port,
     pub process_name: Option<SafeLabel>,
     pub terminal: Option<TerminalKey>,
+    pub health: ForwardHealth,
+    pub error: Option<Said>,
 }
 
 impl ForwardEntry {
@@ -230,6 +301,12 @@ impl ForwardEntry {
             .map(SafeLabel::parse)
             .transpose()?;
         let terminal = raw.terminal.as_ref().map(TerminalKey::of).transpose()?;
+        let health = ForwardHealth::from_api(raw.health)?;
+        let error = if health.is_degraded() {
+            raw.error.as_deref().and_then(bound_error_reason)
+        } else {
+            None
+        };
         Ok(Self {
             id,
             destination,
@@ -239,6 +316,8 @@ impl ForwardEntry {
             remote_port,
             process_name,
             terminal,
+            health,
+            error,
         })
     }
 
@@ -256,6 +335,8 @@ impl ForwardEntry {
                 .as_ref()
                 .map(|label| label.as_str().to_owned()),
             terminal: self.terminal.map(Into::into),
+            health: Some(self.health.to_api() as i32),
+            error: self.error.as_ref().map(|said| said.as_str().to_owned()),
         }
     }
 
@@ -880,6 +961,10 @@ impl NonEmptyForwards {
         std::iter::once(&self.first).chain(self.rest.iter())
     }
 
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut RunningForward> {
+        std::iter::once(&mut self.first).chain(self.rest.iter_mut())
+    }
+
     fn retain(self, mut keep: impl FnMut(&ForwardEntry) -> bool) -> Option<Self> {
         let mut kept = std::iter::once(self.first)
             .chain(self.rest)
@@ -1161,6 +1246,8 @@ impl Forwards {
                 remote_port: spec.remote_port,
                 process_name: spec.process_name,
                 terminal: spec.terminal,
+                health: ForwardHealth::Healthy,
+                error: None,
             };
             let manager = Arc::clone(self);
             let destination = entry.destination.clone();
@@ -1358,7 +1445,7 @@ impl Forwards {
             if ready_rx.await.is_err() {
                 return;
             }
-            drive_client_tunnel(
+            let reason = drive_client_tunnel(
                 &reader_destination,
                 incoming,
                 reader_connections,
@@ -1368,7 +1455,7 @@ impl Forwards {
             )
             .await;
             reader_closed.store(true, Ordering::Release);
-            manager.drop_closed_tunnel(&reader_destination, &reader_closed);
+            manager.drop_closed_tunnel(&reader_destination, &reader_closed, &reason);
         }));
         let handle = Arc::new(TunnelHandle {
             to_remote,
@@ -1379,42 +1466,126 @@ impl Forwards {
             _reader: reader,
             _permit: permit,
         });
-        let mut state = locked(&self.state);
-        let Some(slot) = state.by_destination.get_mut(destination) else {
-            return Err(format!(
-                "{destination}: forward closed before tunnel opened"
-            ));
+        let snapshot = {
+            let mut state = locked(&self.state);
+            let Some(slot) = state.by_destination.get_mut(destination) else {
+                return Err(format!(
+                    "{destination}: forward closed before tunnel opened"
+                ));
+            };
+            if let Some(existing) = slot.tunnel.as_ref()
+                && !existing.is_closed()
+            {
+                return Ok(Arc::clone(existing));
+            }
+            if handle.is_closed() {
+                return Err(format!("{destination}: tunnel stream closed before ready"));
+            }
+            if ready_tx.send(()).is_err() {
+                return Err(format!("{destination}: tunnel reader exited before ready"));
+            }
+            assert!(
+                slot.tunnel
+                    .as_ref()
+                    .is_none_or(|existing| existing.is_closed())
+            );
+            assert!(!handle.is_closed());
+            slot.tunnel = Some(Arc::clone(&handle));
+            let mut restored = false;
+            for running in slot.forwards.iter_mut() {
+                if running.entry.health == ForwardHealth::Disconnected {
+                    running.entry.health = ForwardHealth::Healthy;
+                    running.entry.error = None;
+                    restored = true;
+                }
+            }
+            restored.then(|| self.commit_locked(&mut state))
         };
-        if let Some(existing) = slot.tunnel.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(Arc::clone(existing));
+        if let Some(snapshot) = snapshot {
+            self.publish(snapshot);
         }
-        if handle.is_closed() {
-            return Err(format!("{destination}: tunnel stream closed before ready"));
-        }
-        if ready_tx.send(()).is_err() {
-            return Err(format!("{destination}: tunnel reader exited before ready"));
-        }
-        assert!(
-            slot.tunnel
-                .as_ref()
-                .is_none_or(|existing| existing.is_closed())
-        );
-        assert!(!handle.is_closed());
-        slot.tunnel = Some(Arc::clone(&handle));
         Ok(handle)
     }
 
-    fn drop_closed_tunnel(&self, destination: &Destination, closed: &Arc<AtomicBool>) {
-        let mut state = locked(&self.state);
-        if let Some(slot) = state.by_destination.get_mut(destination)
-            && slot
+    fn drop_closed_tunnel(
+        &self,
+        destination: &Destination,
+        closed: &Arc<AtomicBool>,
+        reason: &Said,
+    ) {
+        let snapshot = {
+            let mut state = locked(&self.state);
+            let Some(slot) = state.by_destination.get_mut(destination) else {
+                return;
+            };
+            if !slot
                 .tunnel
                 .as_ref()
                 .is_some_and(|handle| Arc::ptr_eq(&handle.closed, closed))
-        {
+            {
+                return;
+            }
             slot.tunnel = None;
+            let bounded = bound_error_reason(reason.as_str())
+                .unwrap_or_else(|| said_reason("tunnel disconnected"));
+            for running in slot.forwards.iter_mut() {
+                running.entry.health = ForwardHealth::Disconnected;
+                running.entry.error = Some(bounded.clone());
+            }
+            self.commit_locked(&mut state)
+        };
+        self.publish(snapshot);
+    }
+
+    fn record_forward_error(&self, id: ForwardId, reason: &str) {
+        let bounded = bound_error_reason(reason).unwrap_or_else(|| said_reason("proxy error"));
+        let snapshot = {
+            let mut state = locked(&self.state);
+            let mut changed = false;
+            for slot in state.by_destination.values_mut() {
+                let tunnel_down = slot.tunnel.is_none();
+                if let Some(running) = slot.forwards.iter_mut().find(|r| r.entry.id == id) {
+                    if tunnel_down && running.entry.health == ForwardHealth::Disconnected {
+                        return;
+                    }
+                    if running.entry.health != ForwardHealth::Error
+                        || running.entry.error.as_ref() != Some(&bounded)
+                    {
+                        running.entry.health = ForwardHealth::Error;
+                        running.entry.error = Some(bounded);
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+            changed.then(|| self.commit_locked(&mut state))
+        };
+        if let Some(snapshot) = snapshot {
+            self.publish(snapshot);
+        }
+    }
+
+    fn clear_forward_error(&self, id: ForwardId) {
+        let snapshot = {
+            let mut state = locked(&self.state);
+            let mut changed = false;
+            for slot in state.by_destination.values_mut() {
+                if let Some(running) = slot.forwards.iter_mut().find(|r| r.entry.id == id) {
+                    if running.entry.health == ForwardHealth::Error
+                        || (running.entry.health == ForwardHealth::Healthy
+                            && running.entry.error.is_some())
+                    {
+                        running.entry.health = ForwardHealth::Healthy;
+                        running.entry.error = None;
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+            changed.then(|| self.commit_locked(&mut state))
+        };
+        if let Some(snapshot) = snapshot {
+            self.publish(snapshot);
         }
     }
 }
@@ -1538,6 +1709,7 @@ async fn accept_loop(
                 active_connections.spawn(async move {
                     if let Err(why) = proxy_local_connection(
                         &manager,
+                        id,
                         stream,
                         &destination,
                         &remote_host,
@@ -1546,6 +1718,7 @@ async fn accept_loop(
                     .await
                     {
                         log::say(&format!("{destination}:{remote_port}: {why}"));
+                        manager.record_forward_error(id, &why);
                     }
                 });
             }
@@ -1614,6 +1787,7 @@ fn allocate_connection_id(
 
 async fn proxy_local_connection(
     manager: &Arc<Forwards>,
+    id: ForwardId,
     stream: TcpStream,
     destination: &Destination,
     remote_host: &RemoteHost,
@@ -1673,6 +1847,7 @@ async fn proxy_local_connection(
         }
         Err(_) => return Err("remote connection timed out".to_owned()),
     };
+    manager.clear_forward_error(id);
 
     if let Err(error) = stream.set_nodelay(true) {
         log::say(&format!(
@@ -1944,29 +2119,29 @@ async fn drive_client_tunnel<S>(
     to_remote: TunnelSender<TunnelFromClient>,
     closed: &AtomicBool,
     reset: &Notify,
-) where
+) -> Said
+where
     S: Stream<Item = Result<TunnelFromServer, Status>> + Unpin,
 {
-    loop {
+    let exit_reason = loop {
         if closed.load(Ordering::Acquire) {
-            break;
+            break said_reason("tunnel closed");
         }
         let item = tokio::select! {
             biased;
-            () = reset.notified() => break,
+            () = reset.notified() => break said_reason("tunnel reset"),
             next = incoming.next() => match next {
                 Some(item) => item,
-                None => break,
+                None => break said_reason("tunnel stream closed"),
             },
         };
         let message = match item {
             Ok(message) => message,
             Err(status) => {
-                log::say(&format!(
-                    "{destination}: tunnel stream ended: {}",
-                    destination.said(&status)
-                ));
-                break;
+                let reason = destination.said(&status);
+                log::say(&format!("{destination}: tunnel stream ended: {reason}"));
+                break bound_error_reason(&reason)
+                    .unwrap_or_else(|| said_reason("tunnel stream ended"));
             }
         };
         let frame = match parse_server_frame(message) {
@@ -1984,7 +2159,7 @@ async fn drive_client_tunnel<S>(
                         Some(said_reason(error.reason)),
                     )
                 {
-                    break;
+                    break said_reason("tunnel control queue full");
                 }
                 continue;
             }
@@ -1999,7 +2174,7 @@ async fn drive_client_tunnel<S>(
                         "{destination}: closing unexpected Opened for tunnel connection {connection_id}"
                     ));
                     if !send_client_close_nonblocking(&to_remote, connection_id) {
-                        break;
+                        break said_reason("tunnel control queue full");
                     }
                     continue;
                 };
@@ -2031,7 +2206,7 @@ async fn drive_client_tunnel<S>(
                                 Some(said_reason("client dropped before Opened")),
                             );
                             if !keep_going {
-                                break;
+                                break said_reason("tunnel control queue full");
                             }
                         }
                     }
@@ -2042,7 +2217,7 @@ async fn drive_client_tunnel<S>(
                         ));
                         existing.close(Some(said_reason("duplicate Opened frame")));
                         if !send_client_close_nonblocking(&to_remote, connection_id) {
-                            break;
+                            break said_reason("tunnel control queue full");
                         }
                     }
                 }
@@ -2078,7 +2253,7 @@ async fn drive_client_tunnel<S>(
                             connection_id,
                             Some(said_reason(reason)),
                         ) {
-                            break;
+                            break said_reason("tunnel control queue full");
                         }
                     }
                     ClientDataTarget::Send(sender) => {
@@ -2094,7 +2269,7 @@ async fn drive_client_tunnel<S>(
                                     connection_id,
                                     Some(said_reason("tunnel receive window overflow")),
                                 ) {
-                                    break;
+                                    break said_reason("tunnel control queue full");
                                 }
                             }
                             Err(TrySendError::Closed(_)) => {
@@ -2104,7 +2279,7 @@ async fn drive_client_tunnel<S>(
                                     connection_id,
                                     Some(said_reason("local connection writer closed")),
                                 ) {
-                                    break;
+                                    break said_reason("tunnel control queue full");
                                 }
                             }
                         }
@@ -2155,7 +2330,7 @@ async fn drive_client_tunnel<S>(
                         "{destination}: closing tunnel connection {connection_id}: {reason}"
                     ));
                     if !send_client_close_nonblocking(&to_remote, connection_id) {
-                        break;
+                        break said_reason("tunnel control queue full");
                     }
                 }
             }
@@ -2199,7 +2374,7 @@ async fn drive_client_tunnel<S>(
                             connection_id,
                             Some(said_reason("received window update before Opened")),
                         ) {
-                            break;
+                            break said_reason("tunnel control queue full");
                         }
                     }
                     ClientWindowTarget::Grant(window) => {
@@ -2213,7 +2388,7 @@ async fn drive_client_tunnel<S>(
                                 connection_id,
                                 Some(said_reason(reason)),
                             ) {
-                                break;
+                                break said_reason("tunnel control queue full");
                             }
                         }
                     }
@@ -2221,13 +2396,14 @@ async fn drive_client_tunnel<S>(
                 }
             }
         }
-    }
+    };
     let mut guard = locked(&connections);
     assert!(guard.len() <= TUNNEL_CONNECTIONS_MAX);
     for (_, connection) in guard.drain() {
         connection.close(Some(said_reason("tunnel disconnected")));
     }
     assert_eq!(guard.len(), 0);
+    exit_reason
 }
 
 #[must_use]
@@ -3203,6 +3379,8 @@ mod tests {
             remote_port: 3000,
             process_name: Some("node".to_owned()),
             terminal: None,
+            health: None,
+            error: None,
         };
         let parsed = ForwardEntry::parse_api(&valid).unwrap();
         assert_eq!(parsed.url().as_str(), "http://localhost:3000");
@@ -4170,5 +4348,167 @@ mod tests {
             assert!(saw_close);
             tokio::task::yield_now().await;
         }
+    }
+
+    #[test]
+    fn forward_entry_health_round_trips_defaults_missing_and_bounds_errors() {
+        let legacy = ActiveForward {
+            id: 9,
+            destination: "vps".to_owned(),
+            bind_address: "127.0.0.1".to_owned(),
+            local_port: 3000,
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 3000,
+            process_name: None,
+            terminal: None,
+            health: None,
+            error: None,
+        };
+        let parsed = ForwardEntry::parse_api(&legacy).unwrap();
+        assert_eq!(parsed.health, ForwardHealth::Healthy);
+        assert_eq!(parsed.error, None);
+
+        let oversized = format!("{}é{}", "a".repeat(log::SAID_MAX), "tail");
+        let errored = ActiveForward {
+            health: Some(crate::api::ForwardHealth::Error as i32),
+            error: Some(oversized),
+            ..legacy.clone()
+        };
+        let parsed_err = ForwardEntry::parse_api(&errored).unwrap();
+        assert_eq!(parsed_err.health, ForwardHealth::Error);
+        let bounded = parsed_err.error.as_ref().unwrap();
+        assert!(bounded.len() <= log::SAID_MAX);
+        assert!(bounded.as_str().ends_with('…'));
+
+        let round_tripped = ForwardEntry::parse_api(&parsed_err.to_api()).unwrap();
+        assert_eq!(round_tripped, parsed_err);
+
+        let invalid_health = ActiveForward {
+            health: Some(99),
+            ..legacy
+        };
+        assert!(ForwardEntry::parse_api(&invalid_health).is_err());
+    }
+
+    #[tokio::test]
+    async fn drop_closed_tunnel_marks_forwards_disconnected_and_publishes_new_revision() {
+        let (core_tx, core_rx) = std::sync::mpsc::sync_channel(8);
+        let active = Arc::new(AtomicBool::new(false));
+        let bridges = Arc::new(Bridges::default());
+        let destination: Destination = "vps".parse().unwrap();
+        let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+        let forwards = Arc::new(Forwards::new(bridges, core_tx, active));
+
+        let opened = forwards
+            .open(OpenSpec {
+                destination: destination.clone(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                local_port: None,
+                bind_address: BindAddress::localhost(),
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap();
+        let CoreCommand::Forwards(initial) = core_rx.recv().unwrap() else {
+            panic!("expected initial snapshot");
+        };
+        assert_eq!(initial.revision(), ForwardsRevision::new(1).unwrap());
+        let initial_forwards = initial.into_forwards();
+        assert_eq!(initial_forwards[0].health, ForwardHealth::Healthy);
+
+        let (to_remote, _outgoing) = TunnelSender::<TunnelFromClient>::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let handle = Arc::new(TunnelHandle {
+            to_remote,
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            next_connection_id: AtomicU64::new(1),
+            closed: Arc::clone(&closed),
+            reset: Arc::new(Notify::new()),
+            _reader: AbortOnDrop::new(tokio::spawn(async {})),
+            _permit: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        });
+        {
+            let mut state = locked(&forwards.state);
+            state.by_destination.get_mut(&destination).unwrap().tunnel = Some(handle);
+        }
+
+        closed.store(true, Ordering::Release);
+        forwards.drop_closed_tunnel(&destination, &closed, &said_reason("ssh transport reset"));
+
+        let CoreCommand::Forwards(disconnected) = core_rx.recv().unwrap() else {
+            panic!("expected disconnected snapshot");
+        };
+        assert_eq!(disconnected.revision(), ForwardsRevision::new(2).unwrap());
+        let disconnected_forwards = disconnected.into_forwards();
+        assert_eq!(disconnected_forwards.len(), 1);
+        assert_eq!(disconnected_forwards[0].id, opened.entry.id);
+        assert_eq!(disconnected_forwards[0].health, ForwardHealth::Disconnected);
+        assert_eq!(
+            disconnected_forwards[0].error.as_deref(),
+            Some("ssh transport reset")
+        );
+
+        // Recording a proxy error while tunnel is still down does not clobber Disconnected.
+        forwards.record_forward_error(opened.entry.id, "tunnel closed before remote connected");
+        assert!(core_rx.try_recv().is_err());
+        assert_eq!(forwards.list(None)[0].health, ForwardHealth::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn record_and_clear_forward_error_publish_transitions_and_dedup_identical_errors() {
+        let (core_tx, core_rx) = std::sync::mpsc::sync_channel(8);
+        let active = Arc::new(AtomicBool::new(false));
+        let bridges = Arc::new(Bridges::default());
+        let destination: Destination = "vps".parse().unwrap();
+        let _bridge = crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+        let forwards = Arc::new(Forwards::new(bridges, core_tx, active));
+
+        let opened = forwards
+            .open(OpenSpec {
+                destination,
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(3000).unwrap(),
+                local_port: None,
+                bind_address: BindAddress::localhost(),
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap();
+        let _ = core_rx.recv().unwrap();
+
+        forwards.record_forward_error(opened.entry.id, "connection refused");
+        let CoreCommand::Forwards(errored) = core_rx.recv().unwrap() else {
+            panic!("expected error snapshot");
+        };
+        assert_eq!(errored.revision(), ForwardsRevision::new(2).unwrap());
+        let errored_forwards = errored.into_forwards();
+        assert_eq!(errored_forwards[0].health, ForwardHealth::Error);
+        assert_eq!(
+            errored_forwards[0].error.as_deref(),
+            Some("connection refused")
+        );
+
+        // Identical error does not publish a redundant revision.
+        forwards.record_forward_error(opened.entry.id, "connection refused");
+        assert!(core_rx.try_recv().is_err());
+
+        // Subsequent successful connection clears the error state.
+        forwards.clear_forward_error(opened.entry.id);
+        let CoreCommand::Forwards(recovered) = core_rx.recv().unwrap() else {
+            panic!("expected recovered snapshot");
+        };
+        assert_eq!(recovered.revision(), ForwardsRevision::new(3).unwrap());
+        let recovered_forwards = recovered.into_forwards();
+        assert_eq!(recovered_forwards[0].health, ForwardHealth::Healthy);
+        assert_eq!(recovered_forwards[0].error, None);
+
+        // Clearing an already-healthy forward is a no-op.
+        forwards.clear_forward_error(opened.entry.id);
+        assert!(core_rx.try_recv().is_err());
     }
 }

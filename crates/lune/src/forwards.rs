@@ -10,7 +10,7 @@ use lune_protocol::forwards::{
 };
 use luned::Destination;
 use luned::api::ActiveForward;
-use luned::forwards::{CloseTarget, ForwardEntry, OpenSpec, OpenedForward};
+use luned::forwards::{CloseTarget, ForwardEntry, ForwardHealth, OpenSpec, OpenedForward};
 use luned::log;
 use luned::ports::ListeningPort;
 use ratatui::buffer::Buffer;
@@ -25,9 +25,9 @@ use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::reach::{self, Luned};
-use crate::sidebar::{ACCENT, ERROR, LIT, SpinnerFrame};
+use crate::sidebar::{ACCENT, ERROR, LIT, SpinnerFrame, WAITING};
 
-const WIDTH_MAX: u16 = 86;
+const WIDTH_MAX: u16 = 106;
 
 const WIDTH_MIN: u16 = 40;
 
@@ -775,35 +775,57 @@ impl ForwardsModal {
         let rows = self.rows();
         self.clamp_cursor_to(rows.len());
         if rows.is_empty() {
-            let empty_line = match &self.ports {
+            match &self.ports {
                 PortsState::Loading(_) => {
                     cadence.spin();
                     let spin = SpinnerFrame::at(wall).glyph();
-                    Line::from(Span::styled(
+                    let empty_line = Line::from(Span::styled(
                         format!("{spin} scanning listening ports on {}…", self.destination()),
                         Style::new().fg(moonlight::MUTE),
-                    ))
+                    ));
+                    buffer.set_line(inner_x, list_top, &empty_line, inner_width);
                 }
-                PortsState::Failed(why) => Line::from(Span::styled(
-                    format!("could not read ports: {why} (type a port number above to forward)"),
-                    Style::new().fg(ERROR),
-                )),
-                PortsState::Loaded(_) => Line::from(Span::styled(
-                    "no listening ports detected — type a port number above (e.g. 3000)",
-                    Style::new().fg(moonlight::MUTE),
-                )),
-            };
-            buffer.set_line(inner_x, list_top, &empty_line, inner_width);
+                PortsState::Failed(why) => {
+                    let message = format!(
+                        "could not read ports: {why} (type a port number above to forward)"
+                    );
+                    let wrapped = menu::wrap(
+                        &message,
+                        inner_width_usize,
+                        Style::new().bg(moonlight::RAISED).fg(ERROR),
+                    );
+                    for (offset, line) in wrapped.into_iter().take(list_rows).enumerate() {
+                        let row_y = list_top + u16::try_from(offset).expect("offset < HEIGHT_MAX");
+                        buffer.set_line(inner_x, row_y, &line, inner_width);
+                    }
+                }
+                PortsState::Loaded(_) => {
+                    let empty_line = Line::from(Span::styled(
+                        "no listening ports detected — type a port number above (e.g. 3000)",
+                        Style::new().fg(moonlight::MUTE),
+                    ));
+                    buffer.set_line(inner_x, list_top, &empty_line, inner_width);
+                }
+            }
         } else if list_rows > 0 {
-            let offset = if self.cursor < list_rows {
+            let scan_error = match &self.ports {
+                PortsState::Failed(why) if list_rows >= 2 => Some(why.as_str()),
+                _ => None,
+            };
+            let visible_rows = if scan_error.is_some() {
+                list_rows - 1
+            } else {
+                list_rows
+            };
+            let offset = if self.cursor < visible_rows {
                 0
             } else {
-                self.cursor + 1 - list_rows
+                self.cursor + 1 - visible_rows
             };
-            for (index, row) in rows.iter().enumerate().skip(offset).take(list_rows) {
+            for (index, row) in rows.iter().enumerate().skip(offset).take(visible_rows) {
                 assert!(index >= offset);
                 let visible_offset = index - offset;
-                assert!(visible_offset < list_rows);
+                assert!(visible_offset < visible_rows);
                 let row_y =
                     list_top + u16::try_from(visible_offset).expect("visible_offset < HEIGHT_MAX");
                 let selected = index == self.cursor;
@@ -814,19 +836,28 @@ impl ForwardsModal {
                 let line = render_row(row, selected);
                 buffer.set_line(inner_x, row_y, &line, inner_width);
             }
+            if let Some(why) = scan_error {
+                let notice_y =
+                    list_top + u16::try_from(list_rows - 1).expect("list_rows < HEIGHT_MAX");
+                let notice = Line::from(Span::styled(
+                    format!("! port scan failed: {why}"),
+                    Style::new().bg(moonlight::RAISED).fg(ERROR),
+                ));
+                buffer.set_line(inner_x, notice_y, &notice, inner_width);
+            }
         }
 
         let mut hints: Vec<(Hint, &str)> = vec![
             (Hint::Enter, "open"),
             (Hint::Ctrl('f'), "toggle"),
             (Hint::Ctrl('y'), "yank"),
-            (Hint::Ctrl('d'), "close"),
+            (Hint::Ctrl('d'), "stop"),
             (Hint::Ctrl('r'), "refresh"),
         ];
         if self.remotes.len() > 1 {
             hints.push((Hint::Tab, "machine"));
         }
-        hints.push((Hint::Esc, "close"));
+        hints.push((Hint::Esc, "dismiss"));
         let footer = menu::keys_line(inner_width_usize, &hints);
         let footer_width = u16::try_from(footer.width().min(inner_width_usize))
             .expect("footer width <= inner_width <= WIDTH_MAX");
@@ -889,11 +920,33 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
                 forward.local_port
             );
             let remote = forward.remote_label();
+            let (glyph, glyph_style, status_span) = match forward.health {
+                ForwardHealth::Healthy => ("⇄ ", accent, None),
+                ForwardHealth::Disconnected => {
+                    let warn = base.fg(WAITING).add_modifier(Modifier::BOLD);
+                    let text = match forward.error.as_ref() {
+                        Some(why) => format!("  disconnected: {why}"),
+                        None => "  disconnected".to_owned(),
+                    };
+                    ("⚠ ", warn, Some(Span::styled(text, base.fg(WAITING))))
+                }
+                ForwardHealth::Error => {
+                    let err = base.fg(ERROR).add_modifier(Modifier::BOLD);
+                    let text = match forward.error.as_ref() {
+                        Some(why) => format!("  error: {why}"),
+                        None => "  error".to_owned(),
+                    };
+                    ("✕ ", err, Some(Span::styled(text, base.fg(ERROR))))
+                }
+            };
             let mut spans = vec![
-                Span::styled("⇄ ", accent),
+                Span::styled(glyph, glyph_style),
                 Span::styled(local, base.add_modifier(Modifier::BOLD)),
                 Span::styled(format!(" → {remote}"), mute),
             ];
+            if let Some(status) = status_span {
+                spans.push(status);
+            }
             if !detail.is_empty() {
                 spans.push(Span::styled(format!("  {detail}"), mute));
             }
@@ -1068,6 +1121,8 @@ mod tests {
                 remote_port: Port::new(3000).unwrap(),
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
+                health: ForwardHealth::Healthy,
+                error: None,
             }],
         )
         .unwrap();
@@ -1211,6 +1266,8 @@ mod tests {
                     remote_port: 3000,
                     process_name: None,
                     terminal: None,
+                    health: None,
+                    error: None,
                 }),
                 already_open: false,
             })
@@ -1239,6 +1296,8 @@ mod tests {
                 remote_port: spec.remote_port,
                 process_name: None,
                 terminal: None,
+                health: ForwardHealth::Healthy,
+                error: None,
             },
             already_open: false,
         };
@@ -1369,6 +1428,8 @@ mod tests {
                 remote_port: Port::new(3000).unwrap(),
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
+                health: ForwardHealth::Healthy,
+                error: None,
             }],
         )
         .unwrap();
@@ -1446,6 +1507,8 @@ mod tests {
                 remote_port: Port::new(3000).unwrap(),
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
+                health: ForwardHealth::Healthy,
+                error: None,
             }],
         )
         .unwrap();
@@ -1527,5 +1590,136 @@ mod tests {
                 ..
             } if remote_port.get() == 3000 && path.as_str() == "/admin"
         ));
+    }
+
+    fn buffer_lines(buffer: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.y + area.height)
+            .map(|row| {
+                (area.x..area.x + area.width)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn modal_wraps_long_port_scan_error_at_min_width_and_uses_distinct_footer_labels() {
+        let (mut modal, token) =
+            ForwardsModal::open(vec![destination("vps")], None, None, None, Vec::new()).unwrap();
+        let long_reason = "remote daemon unreachable after ssh control socket timed out while enumerating listening tcp sockets on ipv4 and ipv6 interfaces on vps host";
+        assert!(long_reason.len() >= 140);
+        modal.heard_ports(&destination("vps"), token, Err(long_reason.to_owned()));
+
+        let area = Rect::new(0, 0, WIDTH_MIN, HEIGHT_MAX);
+        let mut buffer = Buffer::empty(area);
+        modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let lines = buffer_lines(&buffer, area);
+        let joined = lines.join("\n");
+
+        for word in [
+            "remote",
+            "daemon",
+            "unreachable",
+            "enumerating",
+            "interfaces",
+            "host",
+            "forward)",
+        ] {
+            assert!(
+                joined.contains(word),
+                "expected wrapped error to preserve word {word:?} at WIDTH_MIN:\n{joined}"
+            );
+        }
+        let error_rows = lines
+            .iter()
+            .filter(|line| {
+                line.contains("could not read")
+                    || line.contains("unreachable")
+                    || line.contains("enumerating")
+                    || line.contains("interfaces")
+            })
+            .count();
+        assert!(
+            error_rows >= 3,
+            "expected error message to wrap across multiple rows:\n{joined}"
+        );
+
+        let wide = Rect::new(0, 0, WIDTH_MAX + 4, HEIGHT_MAX);
+        let mut wide_buffer = Buffer::empty(wide);
+        modal.draw(&mut wide_buffer, wide, SystemTime::UNIX_EPOCH);
+        let wide_lines = buffer_lines(&wide_buffer, wide);
+        let footer = wide_lines
+            .iter()
+            .find(|line| line.contains("stop") || line.contains("dismiss"))
+            .expect("footer line should render");
+        assert!(footer.contains("stop"), "footer missing 'stop': {footer}");
+        assert!(
+            footer.contains("dismiss"),
+            "footer missing 'dismiss': {footer}"
+        );
+        assert!(
+            !footer.contains("close"),
+            "footer must not contain ambiguous 'close' label: {footer}"
+        );
+    }
+
+    #[test]
+    fn modal_shows_compact_port_scan_error_with_active_forwards_and_renders_degraded_rows() {
+        let (mut modal, token) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![
+                ForwardEntry {
+                    id: ForwardId::new(1).unwrap(),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(3000).unwrap(),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(3000).unwrap(),
+                    process_name: SafeLabel::clean("node"),
+                    terminal: None,
+                    health: ForwardHealth::Disconnected,
+                    error: lune_protocol::said::Said::new("ssh lost".to_owned()),
+                },
+                ForwardEntry {
+                    id: ForwardId::new(2).unwrap(),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(5173).unwrap(),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(5173).unwrap(),
+                    process_name: SafeLabel::clean("vite"),
+                    terminal: None,
+                    health: ForwardHealth::Error,
+                    error: lune_protocol::said::Said::new("connection refused".to_owned()),
+                },
+            ],
+        )
+        .unwrap();
+        modal.heard_ports(
+            &destination("vps"),
+            token,
+            Err("permission denied reading /proc/net/tcp".to_owned()),
+        );
+
+        let area = Rect::new(0, 0, WIDTH_MAX + 4, 14);
+        let mut buffer = Buffer::empty(area);
+        modal.draw(&mut buffer, area, SystemTime::UNIX_EPOCH);
+        let joined = buffer_lines(&buffer, area).join("\n");
+
+        assert!(
+            joined.contains("⚠ ") && joined.contains("disconnected: ssh lost"),
+            "expected disconnected forward row:\n{joined}"
+        );
+        assert!(
+            joined.contains("✕ ") && joined.contains("error: connection refused"),
+            "expected errored forward row:\n{joined}"
+        );
+        assert!(
+            joined.contains("! port scan failed: permission denied"),
+            "expected compact port scan error notice alongside active forwards:\n{joined}"
+        );
     }
 }

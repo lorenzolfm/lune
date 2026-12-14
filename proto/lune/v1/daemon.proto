@@ -2018,6 +2018,13 @@ message ListeningPort {
   optional string terminal_name = 8;
 }
 
+enum ForwardHealth {
+  FORWARD_HEALTH_UNSPECIFIED = 0;
+  FORWARD_HEALTH_HEALTHY = 1;
+  FORWARD_HEALTH_DISCONNECTED = 2;
+  FORWARD_HEALTH_ERROR = 3;
+}
+
 message ActiveForward {
   fixed64 id = 1;
   string destination = 2;
@@ -2027,6 +2034,8 @@ message ActiveForward {
   uint32 remote_port = 6;
   optional string process_name = 7;
   optional TerminalKey terminal = 8;
+  optional ForwardHealth health = 9;
+  optional string error = 10;
 }
 
 message OpenForwardRequest {

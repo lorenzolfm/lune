@@ -2940,6 +2940,7 @@ pub struct App {
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
     active_forwards: Vec<luned::forwards::ForwardEntry>,
+    notified_forward_health: HashMap<luned::forwards::ForwardId, luned::forwards::ForwardHealth>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -5173,6 +5174,7 @@ impl App {
             luned,
             configured_remotes: HashSet::new(),
             active_forwards: Vec::new(),
+            notified_forward_health: HashMap::new(),
             sidebar,
             frame,
             width,
@@ -6487,7 +6489,11 @@ impl App {
                     self.effects.retire_remotes = Some(configured.clone());
                 }
                 self.configured_remotes = configured;
-                self.active_forwards = forwards::parse_active_forwards(&host.forwards);
+                let previous_forwards = std::mem::replace(
+                    &mut self.active_forwards,
+                    forwards::parse_active_forwards(&host.forwards),
+                );
+                self.notify_forward_health_transitions(&previous_forwards);
                 self.updates.refused(update::remote_refused(&host.remotes));
                 self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
                 self.update_once_idle();
@@ -7461,10 +7467,57 @@ impl App {
                 .active_forwards
                 .iter()
                 .filter(|forward| forward.destination == *destination)
-                .map(|forward| forward.local_port)
+                .map(|forward| statusbar::ForwardBadge::new(forward.local_port, forward.health))
                 .collect();
         }
         snapshot
+    }
+
+    fn notify_forward_health_transitions(&mut self, previous: &[luned::forwards::ForwardEntry]) {
+        use luned::forwards::ForwardHealth;
+
+        let active_ids: HashSet<luned::forwards::ForwardId> = self
+            .active_forwards
+            .iter()
+            .map(|forward| forward.id)
+            .collect();
+        self.notified_forward_health
+            .retain(|id, _| active_ids.contains(id));
+
+        for forward in &self.active_forwards {
+            if forward.health == ForwardHealth::Healthy {
+                self.notified_forward_health.remove(&forward.id);
+                continue;
+            }
+            let previous_health = previous
+                .iter()
+                .find(|entry| entry.id == forward.id)
+                .map_or(ForwardHealth::Healthy, |entry| entry.health);
+            if previous_health != ForwardHealth::Healthy {
+                continue;
+            }
+            if self.notified_forward_health.get(&forward.id) == Some(&forward.health) {
+                continue;
+            }
+            let (level, state_label) = match forward.health {
+                ForwardHealth::Disconnected => (Level::Warn, "disconnected"),
+                ForwardHealth::Error => (Level::Error, "failed"),
+                ForwardHealth::Healthy => continue,
+            };
+            let message = match forward.error.as_ref() {
+                Some(why) => format!(
+                    "forward {} :{} {state_label}: {why}",
+                    forward.destination, forward.local_port
+                ),
+                None => format!(
+                    "forward {} :{} {state_label}",
+                    forward.destination, forward.local_port
+                ),
+            };
+            self.sidebar.notify(level, message);
+            self.notified_forward_health
+                .insert(forward.id, forward.health);
+        }
     }
 
     fn sidebar_changed(&self) -> bool {
@@ -23694,6 +23747,102 @@ diff --git a/src/two.rs b/src/two.rs\n\
             app.pacing.clean().is_none(),
             "closing forwards modal marks frame dirty"
         );
+    }
+
+    #[test]
+    fn forward_health_transitions_emit_deduplicated_toasts_and_rearm_on_recovery() {
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+
+        let host_with_forward = |health: luned::api::ForwardHealth, error: Option<&str>| {
+            let mut host = busy_host(2, "work");
+            host.forwards = vec![luned::api::ActiveForward {
+                id: 7,
+                destination: "vps.example".to_owned(),
+                bind_address: "127.0.0.1".to_owned(),
+                local_port: 3000,
+                remote_host: "127.0.0.1".to_owned(),
+                remote_port: 3000,
+                process_name: Some("node".to_owned()),
+                terminal: None,
+                health: Some(health as i32),
+                error: error.map(str::to_owned),
+            }];
+            host
+        };
+
+        // Initial healthy forward emits no forward toast.
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Healthy,
+                None,
+            ))),
+            now,
+        );
+        let forward_notices = |app: &App| -> Vec<(Level, String)> {
+            app.sidebar
+                .notices()
+                .log()
+                .filter(|notice| notice.text().starts_with("forward "))
+                .map(|notice| (notice.level(), notice.text().to_owned()))
+                .collect()
+        };
+        assert_eq!(forward_notices(&app).len(), 0);
+
+        // Healthy -> Disconnected emits one warning toast.
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Disconnected,
+                Some("ssh transport closed"),
+            ))),
+            now,
+        );
+        let notices = forward_notices(&app);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, Level::Warn);
+        assert!(notices[0].1.contains("disconnected: ssh transport closed"));
+
+        // Repeated Disconnected snapshot does not duplicate the toast.
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Disconnected,
+                Some("ssh transport closed"),
+            ))),
+            now,
+        );
+        assert_eq!(forward_notices(&app).len(), 1);
+
+        // Recovery to Healthy clears dedup state without emitting a toast.
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Healthy,
+                None,
+            ))),
+            now,
+        );
+        assert_eq!(forward_notices(&app).len(), 1);
+
+        // Healthy -> Error emits one error toast, and repeated errors do not spam.
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Error,
+                Some("connection refused"),
+            ))),
+            now,
+        );
+        let notices = forward_notices(&app);
+        assert_eq!(notices.len(), 2);
+        assert_eq!(notices[0].0, Level::Error);
+        assert!(notices[0].1.contains("failed: connection refused"));
+
+        app.handle_at(
+            Event::Daemon(Ok(host_with_forward(
+                luned::api::ForwardHealth::Error,
+                Some("connection refused again"),
+            ))),
+            now,
+        );
+        assert_eq!(forward_notices(&app).len(), 2);
     }
 
     fn visual_test_frame(
