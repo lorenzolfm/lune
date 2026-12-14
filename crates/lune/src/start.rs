@@ -486,7 +486,7 @@ fn limit_hint(why: String) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock reads after 1970")
         .as_secs();
-    let resets_at_secs = luned::github_quota::resets_at(&why, Ok(quotas), now_secs);
+    let resets_at_secs = luned::github_quota::resets_at(&why, Some(quotas), now_secs);
     let resets = lune_domain::flows::utc_clock(resets_at_secs);
     format!("{why}; GitHub's rate limit stops it until {resets} UTC, so start it again then")
 }

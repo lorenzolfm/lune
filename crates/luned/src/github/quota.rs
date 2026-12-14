@@ -72,13 +72,13 @@ pub fn parse(said: &[u8]) -> Result<Quotas, String> {
 }
 
 #[must_use]
-pub fn resets_at(refused: &str, quotas: Result<Quotas, String>, now_secs: u64) -> u64 {
+pub fn resets_at(refused: &str, quotas: Option<Quotas>, now_secs: u64) -> u64 {
     let lower = refused.to_ascii_lowercase();
     let secondary = lower.contains("secondary rate limit") || lower.contains("abuse detection");
     let at = match quotas {
-        Err(_) => now_secs + UNREAD_WAIT_SECS,
-        Ok(_) if secondary => now_secs + SECONDARY_WAIT_SECS,
-        Ok(quotas) => {
+        None => now_secs + UNREAD_WAIT_SECS,
+        Some(_) if secondary => now_secs + SECONDARY_WAIT_SECS,
+        Some(quotas) => {
             let quota = if lower.contains("graphql") {
                 quotas.graphql
             } else {
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(quotas.graphql.remaining, 0);
         let graphql = "gh pr view: GraphQL: API rate limit already exceeded for user ID 1.";
         assert_eq!(
-            resets_at(graphql, Ok(quotas), 1500),
+            resets_at(graphql, Some(quotas), 1500),
             2000 + RESET_SPARE_SECS
         );
         let rest = "gh api: API rate limit exceeded for user ID 1. (HTTP 403)";
@@ -123,7 +123,7 @@ mod tests {
             },
             ..quotas
         };
-        assert_eq!(resets_at(rest, Ok(spent), 900), 1000 + RESET_SPARE_SECS);
+        assert_eq!(resets_at(rest, Some(spent), 900), 1000 + RESET_SPARE_SECS);
     }
 
     #[test]
@@ -131,7 +131,10 @@ mod tests {
         let quotas = parse(SAID).unwrap();
         let rest = "gh api: API rate limit exceeded for user ID 1. (HTTP 403)";
         assert!(!quotas.core.is_low());
-        assert_eq!(resets_at(rest, Ok(quotas), 900), 900 + SECONDARY_WAIT_SECS);
+        assert_eq!(
+            resets_at(rest, Some(quotas), 900),
+            900 + SECONDARY_WAIT_SECS
+        );
         let reset_since = Quotas {
             graphql: Quota {
                 remaining: 4999,
@@ -142,7 +145,7 @@ mod tests {
         };
         let graphql = "GraphQL: API rate limit already exceeded for user ID 1.";
         assert_eq!(
-            resets_at(graphql, Ok(reset_since), 1500),
+            resets_at(graphql, Some(reset_since), 1500),
             1500 + SECONDARY_WAIT_SECS
         );
     }
@@ -152,18 +155,15 @@ mod tests {
         let quotas = parse(SAID).unwrap();
         let secondary = "You have exceeded a secondary rate limit. Please wait a few minutes.";
         assert_eq!(
-            resets_at(secondary, Ok(quotas), 1500),
+            resets_at(secondary, Some(quotas), 1500),
             1500 + SECONDARY_WAIT_SECS
         );
         let graphql = "GraphQL: API rate limit exceeded";
         assert_eq!(
-            resets_at(graphql, Ok(quotas), 2500),
+            resets_at(graphql, Some(quotas), 2500),
             2500 + SECONDARY_WAIT_SECS
         );
-        assert_eq!(
-            resets_at(graphql, Err("gh is gone".to_owned()), 2500),
-            2500 + UNREAD_WAIT_SECS
-        );
+        assert_eq!(resets_at(graphql, None, 2500), 2500 + UNREAD_WAIT_SECS);
         let far = Quotas {
             graphql: Quota {
                 reset: 1_000_000,
@@ -171,7 +171,7 @@ mod tests {
             },
             ..quotas
         };
-        assert_eq!(resets_at(graphql, Ok(far), 2500), 2500 + WAIT_SECS_MAX);
+        assert_eq!(resets_at(graphql, Some(far), 2500), 2500 + WAIT_SECS_MAX);
         let unbounded = Quotas {
             graphql: Quota {
                 reset: u64::MAX,
@@ -180,7 +180,7 @@ mod tests {
             ..quotas
         };
         assert_eq!(
-            resets_at(graphql, Ok(unbounded), 2500),
+            resets_at(graphql, Some(unbounded), 2500),
             2500 + WAIT_SECS_MAX
         );
     }

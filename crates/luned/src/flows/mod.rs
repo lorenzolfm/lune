@@ -3403,7 +3403,7 @@ impl Actor {
                 if let Err(why) = &quotas {
                     flow_said(dir.as_str(), &format!("GitHub's rate limit unread: {why}"));
                 }
-                let resets_at_secs = quota::resets_at(&refused, quotas, unix_now_secs());
+                let resets_at_secs = quota::resets_at(&refused, quotas.ok(), unix_now_secs());
                 flow_said(
                     dir.as_str(),
                     &format!(
