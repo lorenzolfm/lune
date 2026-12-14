@@ -14575,6 +14575,7 @@ mod tests {
             id: 0,
             forwards: Vec::new(),
             watched_reviews: Vec::new(),
+            github_budget: None,
         }
     }
 

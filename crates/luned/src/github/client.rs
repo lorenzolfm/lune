@@ -1,0 +1,2912 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lune_domain::flows::GitOid;
+use lune_protocol::github::{PullNumber, PullPage, PullRequest, State};
+use lune_protocol::telemetry::parse_rfc3339_utc;
+use serde::Deserialize;
+
+use crate::api;
+use crate::checks;
+use crate::git;
+use crate::log;
+use crate::program::{self, Ran, Wanted};
+
+use super::{
+    Closes, GhMergeState, GhMergeability, GhReviewDecision, Pulled, RepositoryName,
+    flow_merge_state, flow_mergeable,
+};
+
+pub const CONCURRENT_MAX: usize = 4;
+
+pub const REST_CAPACITY: u32 = 40;
+pub const REST_REFILL_PER_MIN: u32 = 180;
+
+pub const GRAPHQL_CAPACITY: u32 = 40;
+pub const GRAPHQL_REFILL_PER_MIN: u32 = 120;
+
+pub const BACKOFF_INITIAL: Duration = Duration::from_secs(15);
+pub const BACKOFF_MAX: Duration = Duration::from_mins(5);
+pub const RESET_WAIT_MAX: Duration = Duration::from_mins(15);
+pub const JITTER_PERCENT: u32 = 20;
+
+pub const PR_CACHE_TTL: Duration = Duration::from_secs(15);
+pub const PR_CACHE_MAX: usize = 512;
+
+pub const ETAG_CACHE_MAX: usize = 256;
+pub const ETAG_BODY_MAX: usize = 512 * 1024;
+
+pub const ACQUIRE_WAIT_MAX: Duration = Duration::from_secs(10);
+
+const BATCH_PULLS_MAX: usize = 50;
+const BATCH_REPOS_MAX: usize = 256;
+const UNSUPPORTED_HOSTS_MAX: usize = 64;
+
+const _: () = assert!(CONCURRENT_MAX > 0);
+const _: () = assert!(REST_CAPACITY > 0);
+const _: () = assert!(REST_REFILL_PER_MIN > 0);
+const _: () = assert!(GRAPHQL_CAPACITY > 0);
+const _: () = assert!(GRAPHQL_REFILL_PER_MIN > 0);
+const _: () = assert!(BACKOFF_INITIAL.as_secs() > 0);
+const _: () = assert!(BACKOFF_INITIAL.as_secs() <= BACKOFF_MAX.as_secs());
+const _: () = assert!(BACKOFF_MAX.as_secs() <= RESET_WAIT_MAX.as_secs());
+const _: () = assert!(PR_CACHE_MAX > 0);
+const _: () = assert!(ETAG_CACHE_MAX > 0);
+const _: () = assert!(ETAG_BODY_MAX > 0);
+const _: () = assert!(BATCH_PULLS_MAX > 0);
+const _: () = assert!(BATCH_REPOS_MAX > 0);
+const _: () = assert!(UNSUPPORTED_HOSTS_MAX > 0);
+
+const RATE_LIMIT_MARKERS: [&str; 10] = [
+    "api rate limit already exceeded",
+    "secondary rate limit",
+    "exceeded a secondary",
+    "rate limit exceeded",
+    "rate_limit",
+    "rate_limited",
+    "abuse detection",
+    "too many requests",
+    "http 429",
+    "wait a few minutes before you try again",
+];
+
+const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $first: Int!) { \
+    rateLimit { limit remaining resetAt cost } \
+    repository(owner: $owner, name: $name) { \
+        pullRequests(states: [OPEN], first: $first, orderBy: {field: UPDATED_AT, direction: DESC}) { \
+            pageInfo { hasNextPage } \
+            nodes { \
+                number \
+                state \
+                isDraft \
+                url \
+                baseRefName \
+                headRefName \
+                headRefOid \
+                author { login } \
+                headRepository { name } \
+                headRepositoryOwner { login } \
+                mergeable \
+                mergeStateStatus \
+                reviewDecision \
+                closingIssuesReferences(first: 10) { nodes { url } } \
+                commits(last: 1) { \
+                    nodes { \
+                        commit { \
+                            statusCheckRollup { \
+                                contexts(first: 100) { \
+                                    pageInfo { hasNextPage } \
+                                    nodes { \
+                                        __typename \
+                                        ... on CheckRun { \
+                                            name \
+                                            status \
+                                            conclusion \
+                                            detailsUrl \
+                                            startedAt \
+                                            completedAt \
+                                            checkSuite { workflowRun { workflow { name } } } \
+                                        } \
+                                        ... on StatusContext { \
+                                            context \
+                                            state \
+                                            targetUrl \
+                                            createdAt \
+                                        } \
+                                    } \
+                                } \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } \
+}";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    Rest,
+    GraphQl,
+}
+
+impl Resource {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Resource::Rest => "REST",
+            Resource::GraphQl => "GraphQL",
+        }
+    }
+}
+
+impl fmt::Display for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BudgetConfig {
+    pub concurrent_max: usize,
+    pub rest_capacity: u32,
+    pub rest_refill_per_min: u32,
+    pub graphql_capacity: u32,
+    pub graphql_refill_per_min: u32,
+    pub backoff_initial: Duration,
+    pub backoff_max: Duration,
+    pub jitter_percent: u32,
+    pub pr_cache_ttl: Duration,
+    pub acquire_wait_max: Duration,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> BudgetConfig {
+        BudgetConfig {
+            concurrent_max: CONCURRENT_MAX,
+            rest_capacity: REST_CAPACITY,
+            rest_refill_per_min: REST_REFILL_PER_MIN,
+            graphql_capacity: GRAPHQL_CAPACITY,
+            graphql_refill_per_min: GRAPHQL_REFILL_PER_MIN,
+            backoff_initial: BACKOFF_INITIAL,
+            backoff_max: BACKOFF_MAX,
+            jitter_percent: JITTER_PERCENT,
+            pr_cache_ttl: PR_CACHE_TTL,
+            acquire_wait_max: ACQUIRE_WAIT_MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaInfo {
+    pub limit: u32,
+    pub remaining: u32,
+    pub reset_secs: u64,
+}
+
+impl QuotaInfo {
+    #[must_use]
+    pub const fn try_new(limit: u32, remaining: u32, reset_secs: u64) -> Option<QuotaInfo> {
+        if limit == 0 {
+            return None;
+        }
+        let clamped = if remaining > limit { limit } else { remaining };
+        Some(QuotaInfo {
+            limit,
+            remaining: clamped,
+            reset_secs,
+        })
+    }
+
+    #[must_use]
+    pub fn to_api(self) -> api::GitHubQuota {
+        api::GitHubQuota {
+            limit: self.limit,
+            remaining: self.remaining,
+            reset_secs: self.reset_secs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BudgetSnapshot {
+    pub rest: Option<QuotaInfo>,
+    pub graphql: Option<QuotaInfo>,
+    pub in_flight: u32,
+    pub concurrent_max: u32,
+    pub backoff_until_secs: Option<u64>,
+    pub rate_limit_hits: u64,
+    pub requests_total: u64,
+    pub cache_hits: u64,
+    pub etag_304s: u64,
+}
+
+impl BudgetSnapshot {
+    #[must_use]
+    pub fn to_api(&self) -> api::GitHubBudget {
+        api::GitHubBudget {
+            rest: self.rest.map(QuotaInfo::to_api),
+            graphql: self.graphql.map(QuotaInfo::to_api),
+            in_flight: self.in_flight,
+            concurrent_max: self.concurrent_max,
+            backoff_until_secs: self.backoff_until_secs,
+            rate_limit_hits: self.rate_limit_hits,
+            requests_total: self.requests_total,
+            cache_hits: self.cache_hits,
+            etag_304s: self.etag_304s,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitHit {
+    pub resource: Resource,
+    pub retry_after: Duration,
+    pub reset_secs: Option<u64>,
+    pub caller: String,
+    pub why: String,
+}
+
+impl fmt::Display for RateLimitHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "GitHub {} rate limit ({}, retry in {}s): {}",
+            self.resource,
+            self.caller,
+            self.retry_after.as_secs().max(1),
+            self.why
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitHubError {
+    RateLimited(RateLimitHit),
+    Failed(String),
+}
+
+impl GitHubError {
+    #[must_use]
+    pub fn rate_limited(&self) -> Option<&RateLimitHit> {
+        match self {
+            GitHubError::RateLimited(hit) => Some(hit),
+            GitHubError::Failed(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_rate_limited(&self) -> bool {
+        self.rate_limited().is_some()
+    }
+}
+
+impl fmt::Display for GitHubError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GitHubError::RateLimited(hit) => fmt::Display::fmt(hit, f),
+            GitHubError::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseHeaders {
+    pub etag: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub ratelimit_limit: Option<u32>,
+    pub ratelimit_remaining: Option<u32>,
+    pub ratelimit_reset_secs: Option<u64>,
+    pub ratelimit_resource: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawResponse {
+    pub status: Option<u16>,
+    pub headers: ResponseHeaders,
+    pub body: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub success: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphQlField {
+    String(String),
+    Int(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestRequest<'a> {
+    Get {
+        host: &'a str,
+        path: &'a str,
+        if_none_match: Option<&'a str>,
+        accept: Option<&'a str>,
+    },
+    GraphQl {
+        host: &'a str,
+        query: &'a str,
+        fields: Vec<(&'a str, GraphQlField)>,
+    },
+}
+
+pub trait Transport: Send + Sync {
+    fn execute(&self, request: &RestRequest<'_>, limit: Duration) -> Result<RawResponse, String>;
+}
+
+pub struct GhTransport;
+
+impl Transport for GhTransport {
+    fn execute(&self, request: &RestRequest<'_>, limit: Duration) -> Result<RawResponse, String> {
+        let mut gh = Command::new("gh");
+        let asked = match request {
+            RestRequest::Get {
+                host,
+                path,
+                if_none_match,
+                accept,
+            } => {
+                gh.args(["api", "--hostname", host, path, "-i"]);
+                if let Some(etag) = if_none_match {
+                    gh.args(["-H", &format!("If-None-Match: {etag}")]);
+                }
+                if let Some(accept) = accept {
+                    gh.args(["-H", &format!("Accept: {accept}")]);
+                }
+                format!("gh api --hostname {host} {path}")
+            }
+            RestRequest::GraphQl {
+                host,
+                query,
+                fields,
+            } => {
+                gh.args(["api", "--hostname", host, "graphql", "-i"]);
+                for (key, value) in fields {
+                    match value {
+                        GraphQlField::String(text) => {
+                            gh.args(["-f", &format!("{key}={text}")]);
+                        }
+                        GraphQlField::Int(number) => {
+                            gh.args(["-F", &format!("{key}={number}")]);
+                        }
+                    }
+                }
+                gh.args(["-f", &format!("query={query}")]);
+                format!("gh api --hostname {host} graphql")
+            }
+        };
+        let ran = program::run(git::local(&mut gh), limit)
+            .map_err(|error| format!("{asked} could not be run: {error}"))?;
+        match ran {
+            Ran::Stuck => Err(format!("{asked}: it did not answer in time")),
+            Ran::Ended {
+                status,
+                stdout,
+                stderr,
+            } => {
+                let (http_status, headers, body) = parse_http_include(&stdout);
+                Ok(RawResponse {
+                    status: http_status,
+                    headers,
+                    body,
+                    stderr,
+                    success: status.success(),
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedPull {
+    Found {
+        pulled: Box<Pulled>,
+        suites_checked: bool,
+    },
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedPagePull {
+    pub pulled: Pulled,
+    pub suites_checked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchOutcome {
+    Fetched { pulls: Vec<Pulled>, has_more: bool },
+    Unsupported,
+}
+
+#[derive(Clone, Debug)]
+struct TokenBucket {
+    tokens_milli: u64,
+    capacity_milli: u64,
+    refill_per_sec_milli: u64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: u32, refill_per_min: u32, now: Instant) -> TokenBucket {
+        assert!(capacity > 0);
+        assert!(refill_per_min > 0);
+        let capacity_milli = u64::from(capacity) * 1000;
+        let refill_per_sec_milli = (u64::from(refill_per_min) * 1000).div_ceil(60);
+        TokenBucket {
+            tokens_milli: capacity_milli,
+            capacity_milli,
+            refill_per_sec_milli,
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        if now <= self.last_refill {
+            return;
+        }
+        let elapsed_ms = now
+            .duration_since(self.last_refill)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        if elapsed_ms == 0 {
+            return;
+        }
+        let added = elapsed_ms
+            .saturating_mul(self.refill_per_sec_milli)
+            .div_euclid(1000);
+        if added > 0 {
+            self.tokens_milli = self
+                .tokens_milli
+                .saturating_add(added)
+                .min(self.capacity_milli);
+            self.last_refill = now;
+        }
+    }
+
+    fn try_take(&mut self, cost: u32, now: Instant) -> Result<(), Duration> {
+        self.refill(now);
+        let needed = u64::from(cost.max(1)) * 1000;
+        let capped = needed.min(self.capacity_milli);
+        if self.tokens_milli >= capped {
+            self.tokens_milli -= capped;
+            return Ok(());
+        }
+        let deficit = capped - self.tokens_milli;
+        let wait_ms = deficit
+            .saturating_mul(1000)
+            .div_ceil(self.refill_per_sec_milli.max(1));
+        Err(Duration::from_millis(wait_ms.max(1)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveBackoff {
+    until: Instant,
+    until_secs: u64,
+}
+
+#[derive(Default)]
+struct BackoffState {
+    active: Option<ActiveBackoff>,
+    streak: u32,
+}
+
+struct BudgetState {
+    in_flight: usize,
+    rest_bucket: TokenBucket,
+    graphql_bucket: TokenBucket,
+    rest_backoff: BackoffState,
+    graphql_backoff: BackoffState,
+    rest_quota: Option<QuotaInfo>,
+    graphql_quota: Option<QuotaInfo>,
+    rate_limit_hits: u64,
+    requests_total: u64,
+    cache_hits: u64,
+    etag_304s: u64,
+    batch_unsupported_hosts: HashSet<String>,
+}
+
+impl BudgetState {
+    fn new(config: &BudgetConfig, now: Instant) -> BudgetState {
+        BudgetState {
+            in_flight: 0,
+            rest_bucket: TokenBucket::new(config.rest_capacity, config.rest_refill_per_min, now),
+            graphql_bucket: TokenBucket::new(
+                config.graphql_capacity,
+                config.graphql_refill_per_min,
+                now,
+            ),
+            rest_backoff: BackoffState::default(),
+            graphql_backoff: BackoffState::default(),
+            rest_quota: None,
+            graphql_quota: None,
+            rate_limit_hits: 0,
+            requests_total: 0,
+            cache_hits: 0,
+            etag_304s: 0,
+            batch_unsupported_hosts: HashSet::new(),
+        }
+    }
+
+    fn bucket_mut(&mut self, resource: Resource) -> &mut TokenBucket {
+        match resource {
+            Resource::Rest => &mut self.rest_bucket,
+            Resource::GraphQl => &mut self.graphql_bucket,
+        }
+    }
+
+    fn backoff(&self, resource: Resource) -> &BackoffState {
+        match resource {
+            Resource::Rest => &self.rest_backoff,
+            Resource::GraphQl => &self.graphql_backoff,
+        }
+    }
+
+    fn backoff_mut(&mut self, resource: Resource) -> &mut BackoffState {
+        match resource {
+            Resource::Rest => &mut self.rest_backoff,
+            Resource::GraphQl => &mut self.graphql_backoff,
+        }
+    }
+
+    fn apply_headers(&mut self, default_resource: Resource, headers: &ResponseHeaders) {
+        let (Some(limit), Some(remaining), Some(reset_secs)) = (
+            headers.ratelimit_limit,
+            headers.ratelimit_remaining,
+            headers.ratelimit_reset_secs,
+        ) else {
+            return;
+        };
+        let Some(info) = QuotaInfo::try_new(limit, remaining, reset_secs) else {
+            return;
+        };
+        match headers
+            .ratelimit_resource
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("graphql") => self.graphql_quota = Some(info),
+            Some("core") => self.rest_quota = Some(info),
+            Some(_) => {}
+            None => match default_resource {
+                Resource::Rest => self.rest_quota = Some(info),
+                Resource::GraphQl => self.graphql_quota = Some(info),
+            },
+        }
+    }
+    fn record_batch_unsupported(&mut self, host_lower: String) {
+        if self.batch_unsupported_hosts.contains(&host_lower) {
+            return;
+        }
+        if self.batch_unsupported_hosts.len() < UNSUPPORTED_HOSTS_MAX {
+            self.batch_unsupported_hosts.insert(host_lower);
+        }
+        assert!(self.batch_unsupported_hosts.len() <= UNSUPPORTED_HOSTS_MAX);
+    }
+}
+
+struct EtagEntry {
+    etag: String,
+    body: Vec<u8>,
+    order: u64,
+}
+
+#[derive(Default)]
+struct EtagCache {
+    entries: HashMap<(String, String), EtagEntry>,
+    next_order: u64,
+}
+
+impl EtagCache {
+    fn get(&self, host: &str, path: &str) -> Option<(&str, &[u8])> {
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        self.entries
+            .get(&key)
+            .map(|entry| (entry.etag.as_str(), entry.body.as_slice()))
+    }
+
+    fn touch(&mut self, host: &str, path: &str, new_etag: Option<String>) {
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            self.next_order = self.next_order.wrapping_add(1);
+            entry.order = self.next_order;
+            if let Some(etag) = new_etag
+                && !etag.is_empty()
+            {
+                entry.etag = etag;
+            }
+        }
+    }
+
+    fn remove(&mut self, host: &str, path: &str) {
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        self.entries.remove(&key);
+    }
+
+    fn insert(&mut self, host: &str, path: &str, etag: String, body: Vec<u8>) {
+        if etag.is_empty() || body.len() > ETAG_BODY_MAX {
+            return;
+        }
+        let key = (host.to_ascii_lowercase(), path.to_owned());
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= ETAG_CACHE_MAX
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.next_order = self.next_order.wrapping_add(1);
+        self.entries.insert(
+            key,
+            EtagEntry {
+                etag,
+                body,
+                order: self.next_order,
+            },
+        );
+        assert!(self.entries.len() <= ETAG_CACHE_MAX);
+    }
+}
+
+#[derive(Clone)]
+struct CachedBranchPull {
+    pulled: Option<Pulled>,
+    suites_checked: bool,
+    fetched_at: Instant,
+    order: u64,
+}
+
+#[derive(Clone)]
+struct CachedNumberPull {
+    pulled: Pulled,
+    suites_checked: bool,
+    fetched_at: Instant,
+    order: u64,
+}
+
+#[derive(Default)]
+struct PrCache {
+    by_branch: HashMap<(String, String), CachedBranchPull>,
+    by_number: HashMap<(String, PullNumber), CachedNumberPull>,
+    batch_at: HashMap<String, Instant>,
+    next_order: u64,
+}
+
+impl PrCache {
+    fn get_branch(
+        &self,
+        repo_key: &str,
+        branch_key: &str,
+        now: Instant,
+        max_age: Duration,
+    ) -> Option<CachedPull> {
+        if max_age.is_zero() {
+            return None;
+        }
+        let entry = self
+            .by_branch
+            .get(&(repo_key.to_owned(), branch_key.to_owned()))?;
+        (now.saturating_duration_since(entry.fetched_at) <= max_age).then(|| match &entry.pulled {
+            Some(pulled) => CachedPull::Found {
+                pulled: Box::new(pulled.clone()),
+                suites_checked: entry.suites_checked,
+            },
+            None => CachedPull::Missing,
+        })
+    }
+
+    fn get_page(&self, page: &PullPage, now: Instant, max_age: Duration) -> Option<CachedPagePull> {
+        if max_age.is_zero() {
+            return None;
+        }
+        let key = (page_repo_key(page), page.number());
+        let entry = self.by_number.get(&key)?;
+        (now.saturating_duration_since(entry.fetched_at) <= max_age).then(|| CachedPagePull {
+            pulled: entry.pulled.clone(),
+            suites_checked: entry.suites_checked,
+        })
+    }
+
+    fn insert_branch(
+        &mut self,
+        repo_key: String,
+        branch_key: String,
+        pulled: Option<Pulled>,
+        suites_checked: bool,
+        now: Instant,
+    ) {
+        if let Some(found) = &pulled {
+            self.insert_number(found.clone(), suites_checked, now);
+        }
+        let key = (repo_key, branch_key);
+        if !self.by_branch.contains_key(&key)
+            && self.by_branch.len() >= PR_CACHE_MAX
+            && let Some(oldest) = self
+                .by_branch
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(k, _)| k.clone())
+        {
+            self.by_branch.remove(&oldest);
+        }
+        self.next_order = self.next_order.wrapping_add(1);
+        self.by_branch.insert(
+            key,
+            CachedBranchPull {
+                pulled,
+                suites_checked,
+                fetched_at: now,
+                order: self.next_order,
+            },
+        );
+        assert!(self.by_branch.len() <= PR_CACHE_MAX);
+    }
+
+    fn insert_number(&mut self, pulled: Pulled, suites_checked: bool, now: Instant) {
+        let key = (
+            page_repo_key(&pulled.pull_request.page),
+            pulled.pull_request.number(),
+        );
+        if !self.by_number.contains_key(&key)
+            && self.by_number.len() >= PR_CACHE_MAX
+            && let Some(oldest) = self
+                .by_number
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(k, _)| k.clone())
+        {
+            self.by_number.remove(&oldest);
+        }
+        self.next_order = self.next_order.wrapping_add(1);
+        self.by_number.insert(
+            key,
+            CachedNumberPull {
+                pulled,
+                suites_checked,
+                fetched_at: now,
+                order: self.next_order,
+            },
+        );
+        assert!(self.by_number.len() <= PR_CACHE_MAX);
+    }
+
+    fn insert_pulled(&mut self, pulled: &Pulled, suites_checked: bool, now: Instant) {
+        let repo_key = page_repo_key(&pulled.pull_request.page);
+        self.insert_number(pulled.clone(), suites_checked, now);
+        if is_same_repo_head(pulled) {
+            let bare_key = pulled.head_name.clone();
+            self.insert_branch(
+                repo_key.clone(),
+                bare_key,
+                Some(pulled.clone()),
+                suites_checked,
+                now,
+            );
+        }
+        if let Some(head_repo) = &pulled.head_repository {
+            let qualified = format!("{}:{}", head_repo.owner(), pulled.head_name);
+            self.insert_branch(
+                repo_key,
+                qualified,
+                Some(pulled.clone()),
+                suites_checked,
+                now,
+            );
+        }
+    }
+
+    fn invalidate_pull(&mut self, page: &PullPage) {
+        let repo_key = page_repo_key(page);
+        let number = page.number();
+        self.by_number.remove(&(repo_key.clone(), number));
+        self.by_branch.retain(|(rk, _), entry| {
+            if *rk != repo_key {
+                return true;
+            }
+            entry.pulled.as_ref().is_none_or(|pulled| {
+                pulled.pull_request.number() != number
+                    || !pulled.pull_request.page.same_repository(page)
+            })
+        });
+        self.batch_at.remove(&repo_key);
+    }
+
+    fn invalidate_repo(&mut self, repo_key: &str) {
+        self.by_branch.retain(|(rk, _), _| rk != repo_key);
+        self.by_number.retain(|(rk, _), _| rk != repo_key);
+        self.batch_at.remove(repo_key);
+    }
+
+    fn evict_open_and_missing_for_repo(&mut self, repo_key: &str) {
+        self.by_branch.retain(|(rk, _), entry| {
+            rk != repo_key
+                || entry
+                    .pulled
+                    .as_ref()
+                    .is_some_and(|pulled| !pulled.pull_request.is_open())
+        });
+        self.by_number
+            .retain(|(rk, _), entry| rk != repo_key || !entry.pulled.pull_request.is_open());
+    }
+
+    fn batch_is_fresh(&self, repo_key: &str, now: Instant, max_age: Duration) -> bool {
+        if max_age.is_zero() {
+            return false;
+        }
+        self.batch_at
+            .get(repo_key)
+            .is_some_and(|at| now.saturating_duration_since(*at) <= max_age)
+    }
+
+    fn mark_batch_fresh(&mut self, repo_key: String, now: Instant) {
+        if !self.batch_at.contains_key(&repo_key)
+            && self.batch_at.len() >= BATCH_REPOS_MAX
+            && let Some(oldest) = self
+                .batch_at
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(k, _)| k.clone())
+        {
+            self.batch_at.remove(&oldest);
+        }
+        self.batch_at.insert(repo_key, now);
+        assert!(self.batch_at.len() <= BATCH_REPOS_MAX);
+    }
+}
+
+pub struct Permit<'a> {
+    client: &'a GitHubClient,
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        let mut state = locked(&self.client.budget);
+        assert!(state.in_flight > 0, "in-flight permits never underflow");
+        state.in_flight -= 1;
+        drop(state);
+        self.client.ready.notify_all();
+    }
+}
+
+pub struct GitHubClient {
+    config: BudgetConfig,
+    transport: Arc<dyn Transport>,
+    budget: Mutex<BudgetState>,
+    ready: Arc<Condvar>,
+    etags: Mutex<EtagCache>,
+    pulls: Mutex<PrCache>,
+    streams_listening: Mutex<HashSet<String>>,
+    jitter_counter: AtomicU64,
+}
+
+static SHARED: OnceLock<GitHubClient> = OnceLock::new();
+
+#[must_use]
+pub fn shared() -> &'static GitHubClient {
+    SHARED.get_or_init(|| GitHubClient::new(BudgetConfig::default(), Arc::new(GhTransport)))
+}
+
+impl GitHubClient {
+    #[must_use]
+    pub fn new(config: BudgetConfig, transport: Arc<dyn Transport>) -> GitHubClient {
+        assert!(config.concurrent_max > 0);
+        assert!(config.rest_capacity > 0);
+        assert!(config.rest_refill_per_min > 0);
+        assert!(config.graphql_capacity > 0);
+        assert!(config.graphql_refill_per_min > 0);
+        assert!(config.backoff_initial <= config.backoff_max);
+        let now = Instant::now();
+        GitHubClient {
+            budget: Mutex::new(BudgetState::new(&config, now)),
+            config,
+            transport,
+            ready: Arc::new(Condvar::new()),
+            etags: Mutex::new(EtagCache::default()),
+            pulls: Mutex::new(PrCache::default()),
+            streams_listening: Mutex::new(HashSet::new()),
+            jitter_counter: AtomicU64::new(1),
+        }
+    }
+
+    #[must_use]
+    pub fn pr_cache_ttl(&self) -> Duration {
+        self.config.pr_cache_ttl
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> BudgetSnapshot {
+        let now = Instant::now();
+        let state = locked(&self.budget);
+        let rest_until = state
+            .rest_backoff
+            .active
+            .filter(|active| active.until > now)
+            .map(|active| active.until_secs);
+        let gql_until = state
+            .graphql_backoff
+            .active
+            .filter(|active| active.until > now)
+            .map(|active| active.until_secs);
+        let backoff_until_secs = match (rest_until, gql_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        BudgetSnapshot {
+            rest: state.rest_quota,
+            graphql: state.graphql_quota,
+            in_flight: u32::try_from(state.in_flight).unwrap_or(u32::MAX),
+            concurrent_max: u32::try_from(self.config.concurrent_max).unwrap_or(u32::MAX),
+            backoff_until_secs,
+            rate_limit_hits: state.rate_limit_hits,
+            requests_total: state.requests_total,
+            cache_hits: state.cache_hits,
+            etag_304s: state.etag_304s,
+        }
+    }
+
+    pub fn set_stream_listening(&self, url: &str, listening: bool) {
+        let mut set = locked(&self.streams_listening);
+        if listening {
+            set.insert(url.to_owned());
+        } else {
+            set.remove(url);
+        }
+    }
+
+    #[must_use]
+    pub fn is_stream_listening(&self, page: &PullPage) -> bool {
+        locked(&self.streams_listening).contains(page.url())
+    }
+
+    #[must_use]
+    pub fn backoff_remaining(&self, resource: Resource) -> Option<Duration> {
+        let now = Instant::now();
+        let state = locked(&self.budget);
+        let active = state.backoff(resource).active?;
+        (active.until > now).then(|| active.until.duration_since(now))
+    }
+
+    pub fn acquire(
+        &self,
+        resource: Resource,
+        cost: u32,
+        caller: &str,
+        max_wait: Duration,
+    ) -> Result<Permit<'_>, RateLimitHit> {
+        match self.acquire_while(resource, cost, caller, max_wait, None)? {
+            Some(permit) => Ok(permit),
+            None => unreachable!("acquire without cancellation token never returns None"),
+        }
+    }
+
+    pub fn acquire_while(
+        &self,
+        resource: Resource,
+        cost: u32,
+        caller: &str,
+        max_wait: Duration,
+        wanted: Option<&Wanted>,
+    ) -> Result<Option<Permit<'_>>, RateLimitHit> {
+        let _watching = wanted.map(|wanted| {
+            let ready = Arc::clone(&self.ready);
+            wanted.on_give_up(move || ready.notify_all())
+        });
+        let start = Instant::now();
+        let deadline = start + max_wait;
+        let cancel_slice = Duration::from_millis(50);
+        let mut state = locked(&self.budget);
+        loop {
+            if wanted.is_some_and(|w| !w.still()) {
+                return Ok(None);
+            }
+            let now = Instant::now();
+            if let Some(active) = state.backoff(resource).active
+                && active.until > now
+            {
+                let remaining = active.until.duration_since(now);
+                let reset_secs = Some(active.until_secs);
+                if now + remaining > deadline {
+                    return Err(RateLimitHit {
+                        resource,
+                        retry_after: remaining,
+                        reset_secs,
+                        caller: caller.to_owned(),
+                        why: format!("waiting out {resource} rate limit backoff"),
+                    });
+                }
+                let mut wait = remaining.min(deadline.saturating_duration_since(now));
+                if wanted.is_some() {
+                    wait = wait.min(cancel_slice);
+                }
+                let (next, _) = self
+                    .ready
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+                continue;
+            }
+            if state.in_flight >= self.config.concurrent_max {
+                if now >= deadline {
+                    return Err(RateLimitHit {
+                        resource,
+                        retry_after: Duration::from_secs(2),
+                        reset_secs: Some(unix_now_secs().saturating_add(2)),
+                        caller: caller.to_owned(),
+                        why: format!(
+                            "GitHub concurrency limit ({}) saturated",
+                            self.config.concurrent_max
+                        ),
+                    });
+                }
+                let mut wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(200));
+                if wanted.is_some() {
+                    wait = wait.min(cancel_slice);
+                }
+                let (next, _) = self
+                    .ready
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = next;
+                continue;
+            }
+            match state.bucket_mut(resource).try_take(cost, now) {
+                Ok(()) => {
+                    state.in_flight += 1;
+                    state.requests_total = state.requests_total.saturating_add(1);
+                    assert!(state.in_flight <= self.config.concurrent_max);
+                    return Ok(Some(Permit { client: self }));
+                }
+                Err(wait_needed) => {
+                    if now + wait_needed > deadline {
+                        return Err(RateLimitHit {
+                            resource,
+                            retry_after: wait_needed.max(Duration::from_secs(1)),
+                            reset_secs: Some(
+                                unix_now_secs().saturating_add(wait_needed.as_secs().max(1)),
+                            ),
+                            caller: caller.to_owned(),
+                            why: format!("local {resource} token bucket empty"),
+                        });
+                    }
+                    let mut wait = wait_needed.min(deadline.saturating_duration_since(now));
+                    if wanted.is_some() {
+                        wait = wait.min(cancel_slice);
+                    }
+                    let (next, _) = self
+                        .ready
+                        .wait_timeout(state, wait)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state = next;
+                }
+            }
+        }
+    }
+
+    pub fn record_success(&self, resource: Resource, headers: &ResponseHeaders) {
+        let mut state = locked(&self.budget);
+        state.apply_headers(resource, headers);
+        let backoff = state.backoff_mut(resource);
+        backoff.streak = 0;
+        if backoff
+            .active
+            .is_some_and(|active| active.until <= Instant::now())
+        {
+            backoff.active = None;
+        }
+    }
+
+    pub fn record_rate_limit(
+        &self,
+        resource: Resource,
+        caller: &str,
+        headers: &ResponseHeaders,
+        why: String,
+    ) -> RateLimitHit {
+        let now = Instant::now();
+        let now_secs = unix_now_secs();
+        let mut state = locked(&self.budget);
+        state.apply_headers(resource, headers);
+        state.rate_limit_hits = state.rate_limit_hits.saturating_add(1);
+        let backoff = state.backoff_mut(resource);
+        let streak = backoff.streak;
+        backoff.streak = backoff.streak.saturating_add(1).min(8);
+
+        let base_wait = compute_backoff_wait(
+            headers,
+            now_secs,
+            streak,
+            self.config.backoff_initial,
+            self.config.backoff_max,
+        );
+        let wait = apply_jitter(base_wait, self.config.jitter_percent, &self.jitter_counter);
+        let until = now + wait;
+        let until_secs = now_secs.saturating_add(wait.as_secs().max(1));
+        let reset_secs = headers.ratelimit_reset_secs.or(Some(until_secs));
+
+        if backoff.active.is_none_or(|existing| until > existing.until) {
+            backoff.active = Some(ActiveBackoff { until, until_secs });
+        }
+        drop(state);
+        self.ready.notify_all();
+
+        let reset_note = match headers.ratelimit_reset_secs {
+            Some(ts) if ts > now_secs => format!(", reset in {}s", ts - now_secs),
+            _ => String::new(),
+        };
+        log::say(&format!(
+            "github rate limit hit by {caller} ({resource}): waiting {}s{reset_note} ({why})",
+            wait.as_secs().max(1),
+        ));
+
+        RateLimitHit {
+            resource,
+            retry_after: wait,
+            reset_secs,
+            caller: caller.to_owned(),
+            why,
+        }
+    }
+
+    pub fn rest_get(
+        &self,
+        host: &str,
+        path: &str,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<Vec<u8>, GitHubError> {
+        let cached = locked(&self.etags)
+            .get(host, path)
+            .map(|(etag, body)| (etag.to_owned(), body.to_vec()));
+        let if_none_match = cached.as_ref().map(|(etag, _)| etag.as_str());
+
+        let _permit = self
+            .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
+            .map_err(GitHubError::RateLimited)?;
+        let req = RestRequest::Get {
+            host,
+            path,
+            if_none_match,
+            accept: None,
+        };
+        let response = self
+            .transport
+            .execute(&req, limit)
+            .map_err(GitHubError::Failed)?;
+
+        if response.status == Some(304)
+            && let Some((_, cached_body)) = cached
+        {
+            self.record_success(Resource::Rest, &response.headers);
+            {
+                let mut state = locked(&self.budget);
+                state.etag_304s = state.etag_304s.saturating_add(1);
+            }
+            locked(&self.etags).touch(host, path, response.headers.etag);
+            return Ok(cached_body);
+        }
+
+        if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
+            return Err(GitHubError::RateLimited(self.record_rate_limit(
+                Resource::Rest,
+                caller,
+                &response.headers,
+                why,
+            )));
+        }
+
+        if !response.success {
+            let why = response_error_line(&response);
+            return Err(GitHubError::Failed(format!(
+                "gh api --hostname {host} {path}: {why}"
+            )));
+        }
+
+        self.record_success(Resource::Rest, &response.headers);
+        if let Some(etag) = response.headers.etag {
+            locked(&self.etags).insert(host, path, etag, response.body.clone());
+        } else if cached.is_some() {
+            locked(&self.etags).remove(host, path);
+        }
+        Ok(response.body)
+    }
+
+    pub fn rest_get_with_accept(
+        &self,
+        host: &str,
+        path: &str,
+        accept: &str,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<Vec<u8>, GitHubError> {
+        let _permit = self
+            .acquire(Resource::Rest, 1, caller, self.config.acquire_wait_max)
+            .map_err(GitHubError::RateLimited)?;
+        let req = RestRequest::Get {
+            host,
+            path,
+            if_none_match: None,
+            accept: Some(accept),
+        };
+        let response = self
+            .transport
+            .execute(&req, limit)
+            .map_err(GitHubError::Failed)?;
+
+        if let Some(why) = detect_rate_limit(Resource::Rest, &response) {
+            return Err(GitHubError::RateLimited(self.record_rate_limit(
+                Resource::Rest,
+                caller,
+                &response.headers,
+                why,
+            )));
+        }
+        if !response.success {
+            let why = response_error_line(&response);
+            return Err(GitHubError::Failed(format!(
+                "gh api --hostname {host} {path}: {why}"
+            )));
+        }
+        self.record_success(Resource::Rest, &response.headers);
+        Ok(response.body)
+    }
+
+    pub fn graphql(
+        &self,
+        host: &str,
+        query: &str,
+        fields: Vec<(&str, GraphQlField)>,
+        cost: u32,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<Vec<u8>, GitHubError> {
+        let _permit = self
+            .acquire(
+                Resource::GraphQl,
+                cost,
+                caller,
+                self.config.acquire_wait_max,
+            )
+            .map_err(GitHubError::RateLimited)?;
+        let req = RestRequest::GraphQl {
+            host,
+            query,
+            fields,
+        };
+        let response = self
+            .transport
+            .execute(&req, limit)
+            .map_err(GitHubError::Failed)?;
+
+        if let Some(why) = detect_rate_limit(Resource::GraphQl, &response) {
+            return Err(GitHubError::RateLimited(self.record_rate_limit(
+                Resource::GraphQl,
+                caller,
+                &response.headers,
+                why,
+            )));
+        }
+        if !response.success {
+            let why = response_error_line(&response);
+            return Err(GitHubError::Failed(format!(
+                "gh api --hostname {host} graphql: {why}"
+            )));
+        }
+        self.record_success(Resource::GraphQl, &response.headers);
+        Ok(response.body)
+    }
+
+    pub fn batch_open_pulls(
+        &self,
+        repo: &RepositoryName,
+        caller: &str,
+        limit: Duration,
+    ) -> Result<BatchOutcome, GitHubError> {
+        let host_lower = repo.host().to_ascii_lowercase();
+        if locked(&self.budget)
+            .batch_unsupported_hosts
+            .contains(&host_lower)
+        {
+            return Ok(BatchOutcome::Unsupported);
+        }
+        let repo_key = repo_name_key(repo);
+        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
+        let fields = vec![
+            ("owner", GraphQlField::String(repo.owner().to_owned())),
+            ("name", GraphQlField::String(repo.name().to_owned())),
+            ("first", GraphQlField::Int(first)),
+        ];
+        let raw = match self.graphql(
+            repo.host(),
+            BATCH_OPEN_PULLS_QUERY,
+            fields,
+            5,
+            caller,
+            limit,
+        ) {
+            Ok(raw) => raw,
+            Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
+            Err(GitHubError::Failed(why)) => {
+                if looks_unsupported_graphql(&why) {
+                    locked(&self.budget).record_batch_unsupported(host_lower);
+                    return Ok(BatchOutcome::Unsupported);
+                }
+                return Err(GitHubError::Failed(why));
+            }
+        };
+        let parsed = match parse_batch_open_pulls(&raw) {
+            Ok(parsed) => parsed,
+            Err(BatchParseError::RateLimited(why)) => {
+                return Err(GitHubError::RateLimited(self.record_rate_limit(
+                    Resource::GraphQl,
+                    caller,
+                    &ResponseHeaders::default(),
+                    why,
+                )));
+            }
+            Err(BatchParseError::Failed(why)) => return Err(GitHubError::Failed(why)),
+        };
+        if let Some(quota) = parsed.quota {
+            locked(&self.budget).graphql_quota = Some(quota);
+        }
+        let now = Instant::now();
+        {
+            let mut cache = locked(&self.pulls);
+            cache.evict_open_and_missing_for_repo(&repo_key);
+            for pulled in &parsed.pulls {
+                cache.insert_pulled(pulled, false, now);
+            }
+            cache.mark_batch_fresh(repo_key, now);
+        }
+        Ok(BatchOutcome::Fetched {
+            pulls: parsed.pulls,
+            has_more: parsed.has_more,
+        })
+    }
+
+    pub fn batch_is_fresh(&self, repo: &RepositoryName, max_age: Duration) -> bool {
+        let repo_key = repo_name_key(repo);
+        locked(&self.pulls).batch_is_fresh(&repo_key, Instant::now(), max_age)
+    }
+
+    #[must_use]
+    pub fn cached_pull_by_branch(
+        &self,
+        repo: &RepositoryName,
+        branch_key: &str,
+        max_age: Duration,
+    ) -> Option<CachedPull> {
+        let repo_key = repo_name_key(repo);
+        let found = locked(&self.pulls).get_branch(&repo_key, branch_key, Instant::now(), max_age);
+        if found.is_some() {
+            let mut state = locked(&self.budget);
+            state.cache_hits = state.cache_hits.saturating_add(1);
+        }
+        found
+    }
+
+    #[must_use]
+    pub fn cached_pull_by_page(
+        &self,
+        page: &PullPage,
+        max_age: Duration,
+    ) -> Option<CachedPagePull> {
+        let found = locked(&self.pulls).get_page(page, Instant::now(), max_age);
+        if found.is_some() {
+            let mut state = locked(&self.budget);
+            state.cache_hits = state.cache_hits.saturating_add(1);
+        }
+        found
+    }
+
+    pub fn cache_branch_pull(
+        &self,
+        repo: &RepositoryName,
+        branch_key: &str,
+        pulled: Option<Pulled>,
+    ) {
+        let repo_key = repo_name_key(repo);
+        locked(&self.pulls).insert_branch(
+            repo_key,
+            branch_key.to_owned(),
+            pulled,
+            true,
+            Instant::now(),
+        );
+    }
+
+    pub fn cache_pulled(&self, pulled: &Pulled) {
+        locked(&self.pulls).insert_pulled(pulled, true, Instant::now());
+    }
+
+    pub fn invalidate_pull(&self, page: &PullPage) {
+        locked(&self.pulls).invalidate_pull(page);
+    }
+
+    pub fn invalidate_repo(&self, repo: &RepositoryName) {
+        let repo_key = repo_name_key(repo);
+        locked(&self.pulls).invalidate_repo(&repo_key);
+    }
+
+    pub fn run_gh(
+        &self,
+        resource: Resource,
+        caller: &str,
+        command: &mut Command,
+        asked: &str,
+        limit: Duration,
+    ) -> Result<Vec<u8>, GitHubError> {
+        let _permit = self
+            .acquire(resource, 1, caller, self.config.acquire_wait_max)
+            .map_err(GitHubError::RateLimited)?;
+        let ran = program::run(command, limit)
+            .map_err(|error| GitHubError::Failed(format!("{asked} could not be run: {error}")))?;
+        self.finish_ran(resource, caller, asked, ran)
+    }
+
+    pub fn run_gh_while(
+        &self,
+        resource: Resource,
+        caller: &str,
+        command: &mut Command,
+        asked: &str,
+        limit: Duration,
+        wanted: &Wanted,
+    ) -> Option<Result<Vec<u8>, GitHubError>> {
+        let _permit = match self.acquire_while(
+            resource,
+            1,
+            caller,
+            self.config.acquire_wait_max,
+            Some(wanted),
+        ) {
+            Ok(Some(permit)) => permit,
+            Ok(None) => return None,
+            Err(hit) => return Some(Err(GitHubError::RateLimited(hit))),
+        };
+        let ran = match program::run_while(command, limit, wanted) {
+            Ok(Some(ran)) => ran,
+            Ok(None) => return None,
+            Err(error) => {
+                return Some(Err(GitHubError::Failed(format!(
+                    "{asked} could not be run: {error}"
+                ))));
+            }
+        };
+        Some(self.finish_ran(resource, caller, asked, ran))
+    }
+
+    pub fn run_gh_tail(
+        &self,
+        resource: Resource,
+        caller: &str,
+        command: &mut Command,
+        asked: &str,
+        limit: Duration,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, u64), GitHubError> {
+        let _permit = self
+            .acquire(resource, 1, caller, self.config.acquire_wait_max)
+            .map_err(GitHubError::RateLimited)?;
+        let (ran, before) = program::run_tail(command, limit, max_bytes)
+            .map_err(|error| GitHubError::Failed(format!("{asked} could not be run: {error}")))?;
+        let out = self.finish_ran(resource, caller, asked, ran)?;
+        Ok((out, before))
+    }
+
+    fn finish_ran(
+        &self,
+        resource: Resource,
+        caller: &str,
+        asked: &str,
+        ran: Ran,
+    ) -> Result<Vec<u8>, GitHubError> {
+        match ran {
+            Ran::Ended { status, stdout, .. } if status.success() => {
+                self.record_success(resource, &ResponseHeaders::default());
+                Ok(stdout)
+            }
+            Ran::Ended {
+                status,
+                stdout,
+                stderr,
+            } => {
+                let (http_status, headers, body) = parse_http_include(&stdout);
+                let raw = RawResponse {
+                    status: http_status,
+                    headers,
+                    body,
+                    stderr,
+                    success: status.success(),
+                };
+                if let Some(why) = detect_rate_limit(resource, &raw) {
+                    return Err(GitHubError::RateLimited(self.record_rate_limit(
+                        resource,
+                        caller,
+                        &raw.headers,
+                        why,
+                    )));
+                }
+                let why = first_line(&raw.stderr).unwrap_or_else(|| status.to_string());
+                Err(GitHubError::Failed(format!("{asked}: {why}")))
+            }
+            Ran::Stuck => Err(GitHubError::Failed(format!(
+                "{asked}: it did not answer in time"
+            ))),
+        }
+    }
+}
+
+#[must_use]
+pub fn is_rate_limit_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    RATE_LIMIT_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+#[must_use]
+pub fn parse_http_include(raw: &[u8]) -> (Option<u16>, ResponseHeaders, Vec<u8>) {
+    if !raw.starts_with(b"HTTP/") {
+        return (None, ResponseHeaders::default(), raw.to_vec());
+    }
+    let mut slice = raw;
+    let mut last_status = None;
+    let mut last_headers = ResponseHeaders::default();
+    for _ in 0..4 {
+        let Some((head, rest)) = split_header_body(slice) else {
+            break;
+        };
+        let (status, headers) = parse_header_block(head);
+        last_status = status;
+        last_headers = headers;
+        if matches!(status, Some(100..=199)) || (status == Some(200) && rest.starts_with(b"HTTP/"))
+        {
+            slice = rest;
+            continue;
+        }
+        return (last_status, last_headers, rest.to_vec());
+    }
+    (last_status, last_headers, slice.to_vec())
+}
+
+fn split_header_body(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if i + 3 < bytes.len()
+            && bytes[i] == b'\r'
+            && bytes[i + 1] == b'\n'
+            && bytes[i + 2] == b'\r'
+            && bytes[i + 3] == b'\n'
+        {
+            return Some((&bytes[..i], &bytes[i + 4..]));
+        }
+        if bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
+            return Some((&bytes[..i], &bytes[i + 2..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_header_block(head: &[u8]) -> (Option<u16>, ResponseHeaders) {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.lines();
+    let status = lines.next().and_then(|line| {
+        let mut parts = line.split_ascii_whitespace();
+        let proto = parts.next()?;
+        if !proto.starts_with("HTTP/") {
+            return None;
+        }
+        parts.next()?.parse::<u16>().ok()
+    });
+    let mut headers = ResponseHeaders::default();
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("etag") {
+            headers.etag = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("retry-after") {
+            if let Ok(secs) = value.parse::<u64>() {
+                headers.retry_after_secs = Some(secs);
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-limit") {
+            if let Ok(limit) = value.parse::<u32>() {
+                headers.ratelimit_limit = Some(limit);
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
+            if let Ok(remaining) = value.parse::<u32>() {
+                headers.ratelimit_remaining = Some(remaining);
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-reset") {
+            if let Ok(reset) = value.parse::<u64>() {
+                headers.ratelimit_reset_secs = Some(reset);
+            }
+        } else if name.eq_ignore_ascii_case("x-ratelimit-resource") {
+            headers.ratelimit_resource = Some(value.to_owned());
+        }
+    }
+    (status, headers)
+}
+
+fn detect_rate_limit(resource: Resource, response: &RawResponse) -> Option<String> {
+    if response.status == Some(429) {
+        return Some(response_error_line(response));
+    }
+    if response.status == Some(403) {
+        if response.headers.retry_after_secs.is_some()
+            || response.headers.ratelimit_remaining == Some(0)
+        {
+            return Some(response_error_line(response));
+        }
+        let body_text = String::from_utf8_lossy(&response.body);
+        let stderr_text = String::from_utf8_lossy(&response.stderr);
+        if is_rate_limit_message(&body_text) || is_rate_limit_message(&stderr_text) {
+            return Some(response_error_line(response));
+        }
+    }
+    if resource == Resource::GraphQl
+        && let Ok(envelope) = serde_json::from_slice::<GraphQlErrorEnvelope>(&response.body)
+    {
+        for error in &envelope.errors {
+            let kind = error.kind.as_deref().unwrap_or("");
+            let code = error.code.as_deref().unwrap_or("");
+            if kind.eq_ignore_ascii_case("RATE_LIMIT")
+                || kind.eq_ignore_ascii_case("RATE_LIMITED")
+                || code.eq_ignore_ascii_case("graphql_rate_limit")
+                || is_rate_limit_message(&error.message)
+            {
+                return Some(error.message.clone());
+            }
+        }
+    }
+    if !response.success {
+        let stderr_text = String::from_utf8_lossy(&response.stderr);
+        if is_rate_limit_message(&stderr_text) {
+            return Some(
+                first_line(&response.stderr).unwrap_or_else(|| "GitHub rate limit".to_owned()),
+            );
+        }
+        let body_text = String::from_utf8_lossy(&response.body);
+        if is_rate_limit_message(&body_text) {
+            return Some(
+                first_line(&response.body).unwrap_or_else(|| "GitHub rate limit".to_owned()),
+            );
+        }
+    }
+    None
+}
+
+fn response_error_line(response: &RawResponse) -> String {
+    if let Some(line) = first_line(&response.stderr) {
+        return line;
+    }
+    if let Some(line) = first_line(&response.body) {
+        return line;
+    }
+    match response.status {
+        Some(code) => format!("HTTP {code}"),
+        None => "gh failed".to_owned(),
+    }
+}
+
+fn first_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+fn compute_backoff_wait(
+    headers: &ResponseHeaders,
+    now_secs: u64,
+    streak: u32,
+    initial: Duration,
+    max: Duration,
+) -> Duration {
+    if let Some(retry_after) = headers.retry_after_secs
+        && retry_after > 0
+    {
+        return Duration::from_secs(retry_after).min(RESET_WAIT_MAX);
+    }
+    if headers.ratelimit_remaining == Some(0)
+        && let Some(reset_secs) = headers.ratelimit_reset_secs
+        && reset_secs > now_secs
+    {
+        let wait = Duration::from_secs(reset_secs - now_secs);
+        return wait.clamp(Duration::from_secs(1), RESET_WAIT_MAX);
+    }
+    let factor = 1_u32.checked_shl(streak.min(5)).unwrap_or(32);
+    initial.saturating_mul(factor).min(max)
+}
+
+fn apply_jitter(base: Duration, jitter_percent: u32, counter: &AtomicU64) -> Duration {
+    if jitter_percent == 0 || base.is_zero() {
+        return base;
+    }
+    let step = counter.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mixed = step
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(u64::from(nanos));
+    let spread_ms = base
+        .as_millis()
+        .saturating_mul(u128::from(jitter_percent))
+        .div_euclid(100)
+        .min(u128::from(u64::MAX)) as u64;
+    if spread_ms == 0 {
+        return base;
+    }
+    let extra_ms = mixed % (spread_ms + 1);
+    base.saturating_add(Duration::from_millis(extra_ms))
+}
+
+fn looks_unsupported_graphql(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("unexpected gh args")
+        || lower.contains("only views a pull request")
+}
+
+#[derive(Deserialize)]
+struct GraphQlErrorEnvelope {
+    #[serde(default)]
+    errors: Vec<GraphQlErrorItem>,
+}
+
+#[derive(Deserialize)]
+struct GraphQlErrorItem {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct BatchEnvelope {
+    data: Option<BatchData>,
+    #[serde(default)]
+    errors: Vec<GraphQlErrorItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchData {
+    rate_limit: Option<BatchRateLimit>,
+    repository: Option<BatchRepository>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchRateLimit {
+    limit: u32,
+    remaining: u32,
+    reset_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchRepository {
+    pull_requests: Option<BatchPullConnection>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BatchPageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchPullConnection {
+    #[serde(default)]
+    page_info: BatchPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<BatchPullNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchPullNode {
+    state: BatchPrState,
+    is_draft: bool,
+    url: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    #[serde(with = "lune_domain::flows::git_oid")]
+    head_ref_oid: GitOid,
+    author: Option<BatchActor>,
+    head_repository: Option<BatchHeadRepo>,
+    head_repository_owner: Option<BatchActor>,
+    #[serde(default)]
+    mergeable: Option<GhMergeability>,
+    #[serde(default)]
+    merge_state_status: Option<GhMergeState>,
+    #[serde(default)]
+    review_decision: Option<GhReviewDecision>,
+    #[serde(default)]
+    closing_issues_references: Option<BatchIssueRefConnection>,
+    #[serde(default)]
+    commits: Option<BatchCommitConnection>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum BatchPrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+#[derive(Deserialize)]
+struct BatchActor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct BatchHeadRepo {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct BatchIssueRefConnection {
+    #[serde(default)]
+    nodes: Vec<Option<BatchIssueRef>>,
+}
+
+#[derive(Deserialize)]
+struct BatchIssueRef {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct BatchCommitConnection {
+    #[serde(default)]
+    nodes: Vec<Option<BatchCommitNode>>,
+}
+
+#[derive(Deserialize)]
+struct BatchCommitNode {
+    commit: Option<BatchCommit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchCommit {
+    status_check_rollup: Option<BatchRollup>,
+}
+
+#[derive(Deserialize)]
+struct BatchRollup {
+    contexts: Option<BatchContextConnection>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchContextConnection {
+    #[serde(default)]
+    page_info: BatchPageInfo,
+    #[serde(default)]
+    nodes: Vec<serde_json::Value>,
+}
+
+struct ParsedBatch {
+    pulls: Vec<Pulled>,
+    has_more: bool,
+    quota: Option<QuotaInfo>,
+}
+
+enum BatchParseError {
+    RateLimited(String),
+    Failed(String),
+}
+
+fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
+    let envelope: BatchEnvelope = serde_json::from_slice(raw)
+        .map_err(|error| BatchParseError::Failed(format!("invalid batch GraphQL JSON: {error}")))?;
+    if !envelope.errors.is_empty() {
+        for err in &envelope.errors {
+            let kind = err.kind.as_deref().unwrap_or("");
+            if kind.eq_ignore_ascii_case("RATE_LIMIT")
+                || kind.eq_ignore_ascii_case("RATE_LIMITED")
+                || is_rate_limit_message(&err.message)
+            {
+                return Err(BatchParseError::RateLimited(err.message.clone()));
+            }
+        }
+        return Err(BatchParseError::Failed(envelope.errors[0].message.clone()));
+    }
+    let Some(data) = envelope.data else {
+        return Err(BatchParseError::Failed(
+            "batch GraphQL response omitted data".to_owned(),
+        ));
+    };
+    let quota = data.rate_limit.and_then(|rl| {
+        let reset = parse_rfc3339_utc(&rl.reset_at)?;
+        let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        QuotaInfo::try_new(rl.limit, rl.remaining, reset_secs)
+    });
+    let Some(conn) = data.repository.and_then(|repo| repo.pull_requests) else {
+        return Err(BatchParseError::Failed(
+            "batch GraphQL response omitted repository pullRequests".to_owned(),
+        ));
+    };
+    let has_more = conn.page_info.has_next_page;
+    let nodes = conn.nodes;
+    let mut pulls = Vec::with_capacity(nodes.len());
+    for node in nodes.into_iter().flatten() {
+        if let Ok(Some(pulled)) = convert_batch_node(node) {
+            pulls.push(pulled);
+        }
+    }
+    Ok(ParsedBatch {
+        pulls,
+        has_more,
+        quota,
+    })
+}
+
+fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
+    let contexts = node
+        .commits
+        .and_then(|c| c.nodes.into_iter().flatten().next())
+        .and_then(|cn| cn.commit)
+        .and_then(|c| c.status_check_rollup)
+        .and_then(|r| r.contexts);
+    if contexts
+        .as_ref()
+        .is_some_and(|ctx| ctx.page_info.has_next_page)
+    {
+        return Ok(None);
+    }
+    let rollup_value = contexts.map(|ctx| normalize_graphql_contexts(ctx.nodes));
+    let rollup = checks::rolled_up(rollup_value);
+    let statuses_pending = rollup.is_none_or(|r| r.statuses_pending);
+    let state = match node.state {
+        BatchPrState::Open => State::Open {
+            draft: node.is_draft,
+            checks: rollup.map(|r| r.checks),
+            mergeability: node.mergeable.map(GhMergeability::into_protocol),
+        },
+        BatchPrState::Merged => State::Merged,
+        BatchPrState::Closed => State::Closed,
+    };
+    let page = PullPage::parse(&node.url)?;
+    let host = page.host();
+    let owner = node.head_repository_owner.map(|o| o.login);
+    let name = node.head_repository.map(|r| r.name);
+    let head_repository = match (owner, name) {
+        (Some(owner), Some(name)) => RepositoryName::parse(host, &owner, &name).ok(),
+        _ => None,
+    };
+    let mergeable = flow_mergeable(node.mergeable);
+    let merge_state = flow_merge_state(node.merge_state_status, node.review_decision);
+    let closing_urls: Vec<String> = node
+        .closing_issues_references
+        .map(|c| c.nodes.into_iter().flatten().map(|item| item.url).collect())
+        .unwrap_or_default();
+    let closing_refs: Vec<&str> = closing_urls.iter().map(String::as_str).collect();
+    let closes = Closes::read(&closing_refs);
+    Ok(Some(Pulled {
+        pull_request: PullRequest {
+            page,
+            state,
+            stale: false,
+        },
+        base_name: node.base_ref_name,
+        head_name: node.head_ref_name,
+        head: node.head_ref_oid,
+        author: node
+            .author
+            .map(|a| a.login)
+            .filter(|login| !login.is_empty()),
+        head_repository,
+        mergeable,
+        merge_state,
+        closes,
+        statuses_pending,
+    }))
+}
+
+fn normalize_graphql_contexts(nodes: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut normalized = Vec::with_capacity(nodes.len());
+    for mut item in nodes {
+        if let Some(obj) = item.as_object_mut() {
+            if obj.get("__typename").and_then(serde_json::Value::as_str) == Some("CheckRun")
+                && !obj.contains_key("workflowName")
+                && let Some(wf_name) = obj
+                    .get("checkSuite")
+                    .and_then(|cs| cs.get("workflowRun"))
+                    .and_then(|wr| wr.get("workflow"))
+                    .and_then(|wf| wf.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            {
+                obj.insert(
+                    "workflowName".to_owned(),
+                    serde_json::Value::String(wf_name),
+                );
+            }
+            normalized.push(item);
+        }
+    }
+    serde_json::Value::Array(normalized)
+}
+
+#[must_use]
+pub fn is_same_repo_head(pulled: &Pulled) -> bool {
+    pulled.head_repository.as_ref().is_some_and(|head_repo| {
+        repo_name_key(head_repo) == page_repo_key(&pulled.pull_request.page)
+    })
+}
+
+#[must_use]
+pub fn repo_name_key(repo: &RepositoryName) -> String {
+    format!("{}/{}/{}", repo.host(), repo.owner(), repo.name()).to_ascii_lowercase()
+}
+
+#[must_use]
+pub fn page_repo_key(page: &PullPage) -> String {
+    format!("{}/{}", page.host(), page.repository()).to_ascii_lowercase()
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use lune_protocol::github::{PullPage, State};
+
+    use super::{
+        BatchOutcome, BudgetConfig, CachedPull, GitHubClient, GitHubError, RawResponse,
+        RepositoryName, Resource, ResponseHeaders, RestRequest, Transport, parse_http_include,
+        unix_now_secs,
+    };
+
+    type Handler = Box<dyn Fn(&RestRequest<'_>) -> Result<RawResponse, String> + Send + Sync>;
+
+    struct ScriptedTransport {
+        calls: AtomicUsize,
+        seen_etags: Mutex<Vec<Option<String>>>,
+        responses: Mutex<VecDeque<Handler>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(handlers: Vec<Handler>) -> Arc<ScriptedTransport> {
+            Arc::new(ScriptedTransport {
+                calls: AtomicUsize::new(0),
+                seen_etags: Mutex::new(Vec::new()),
+                responses: Mutex::new(handlers.into()),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Transport for ScriptedTransport {
+        fn execute(
+            &self,
+            request: &RestRequest<'_>,
+            _limit: Duration,
+        ) -> Result<RawResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let RestRequest::Get { if_none_match, .. } = request {
+                self.seen_etags
+                    .lock()
+                    .unwrap()
+                    .push(if_none_match.map(str::to_owned));
+            }
+            let handler = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted transport had another response queued");
+            handler(request)
+        }
+    }
+
+    fn ok_response(body: &str, headers: ResponseHeaders) -> RawResponse {
+        RawResponse {
+            status: Some(200),
+            headers,
+            body: body.as_bytes().to_vec(),
+            stderr: Vec::new(),
+            success: true,
+        }
+    }
+
+    #[test]
+    fn shared_budget_caps_concurrency_and_throttles_token_bucket() {
+        struct BlockingTransport {
+            active: Arc<AtomicUsize>,
+            max_active: Arc<AtomicUsize>,
+            entered: Arc<Barrier>,
+            release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+
+        impl Transport for BlockingTransport {
+            fn execute(
+                &self,
+                _request: &RestRequest<'_>,
+                _limit: Duration,
+            ) -> Result<RawResponse, String> {
+                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_active.fetch_max(now, Ordering::SeqCst);
+                self.entered.wait();
+                let _ = self.release_rx.lock().unwrap().recv();
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                Ok(ok_response("{}", ResponseHeaders::default()))
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(3));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let transport = Arc::new(BlockingTransport {
+            active: Arc::clone(&active),
+            max_active: Arc::clone(&max_active),
+            entered: Arc::clone(&entered),
+            release_rx: Arc::clone(&release_rx),
+        });
+        let config = BudgetConfig {
+            concurrent_max: 2,
+            rest_capacity: 2,
+            rest_refill_per_min: 1,
+            acquire_wait_max: Duration::from_millis(20),
+            ..BudgetConfig::default()
+        };
+        let client = Arc::new(GitHubClient::new(config, transport));
+
+        let c1 = Arc::clone(&client);
+        let t1 = thread::spawn(move || {
+            c1.rest_get(
+                "github.com",
+                "repos/o/r",
+                "caller-1",
+                Duration::from_secs(5),
+            )
+        });
+        let c2 = Arc::clone(&client);
+        let t2 = thread::spawn(move || {
+            c2.rest_get(
+                "github.com",
+                "repos/o/r",
+                "caller-2",
+                Duration::from_secs(5),
+            )
+        });
+        entered.wait();
+
+        assert_eq!(client.snapshot().in_flight, 2);
+        let third = client.rest_get(
+            "github.com",
+            "repos/o/r",
+            "caller-3",
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(third, Err(GitHubError::RateLimited(_))),
+            "third concurrent call must be throttled when concurrency limit is saturated"
+        );
+        release_tx.send(()).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_ok());
+        assert!(t2.join().unwrap().is_ok());
+        assert_eq!(max_active.load(Ordering::SeqCst), 2);
+        assert_eq!(client.snapshot().in_flight, 0);
+
+        let exhausted = client.rest_get(
+            "github.com",
+            "repos/o/r",
+            "caller-4",
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(exhausted, Err(GitHubError::RateLimited(_))),
+            "empty token bucket must throttle instead of exceeding budget"
+        );
+    }
+
+    #[test]
+    fn fake_github_secondary_rate_limit_honors_retry_after_and_x_ratelimit_reset_with_jitter() {
+        let now_secs = unix_now_secs();
+        let transport = ScriptedTransport::new(vec![Box::new(move |_| {
+            Ok(RawResponse {
+                status: Some(403),
+                headers: ResponseHeaders {
+                    retry_after_secs: Some(45),
+                    ratelimit_limit: Some(5000),
+                    ratelimit_remaining: Some(3000),
+                    ratelimit_reset_secs: Some(now_secs + 1800),
+                    ratelimit_resource: Some("core".to_owned()),
+                    etag: None,
+                },
+                body: b"You have exceeded a secondary rate limit.".to_vec(),
+                stderr: b"gh: You have exceeded a secondary rate limit. (HTTP 403)".to_vec(),
+                success: false,
+            })
+        })]);
+        let config = BudgetConfig {
+            jitter_percent: 20,
+            acquire_wait_max: Duration::from_millis(5),
+            ..BudgetConfig::default()
+        };
+        let client = GitHubClient::new(config, transport.clone());
+
+        let first = client.rest_get(
+            "github.com",
+            "repos/o/r/pulls/1",
+            "flows::poll",
+            Duration::from_secs(5),
+        );
+        let Err(GitHubError::RateLimited(hit)) = first else {
+            panic!("expected RateLimited, got {first:?}");
+        };
+        assert_eq!(hit.resource, Resource::Rest);
+        assert_eq!(hit.caller, "flows::poll");
+        assert!(
+            hit.retry_after >= Duration::from_secs(45)
+                && hit.retry_after <= Duration::from_secs(55),
+            "retry_after {:?} must honor Retry-After=45 with up to 20% jitter",
+            hit.retry_after
+        );
+        let snap = client.snapshot();
+        assert_eq!(snap.rate_limit_hits, 1);
+        assert!(snap.backoff_until_secs.is_some());
+        assert_eq!(snap.rest.unwrap().remaining, 3000);
+
+        let second = client.rest_get(
+            "github.com",
+            "repos/o/r/pulls/2",
+            "flows::poll2",
+            Duration::from_secs(5),
+        );
+        assert!(matches!(second, Err(GitHubError::RateLimited(_))));
+        assert_eq!(
+            transport.calls(),
+            1,
+            "second caller must back off locally without hitting GitHub again"
+        );
+
+        let gql_reset = unix_now_secs() + 120;
+        let gql_transport = ScriptedTransport::new(vec![Box::new(move |_| {
+            Ok(RawResponse {
+                status: Some(200),
+                headers: ResponseHeaders {
+                    ratelimit_limit: Some(5000),
+                    ratelimit_remaining: Some(0),
+                    ratelimit_reset_secs: Some(gql_reset),
+                    ratelimit_resource: Some("graphql".to_owned()),
+                    ..ResponseHeaders::default()
+                },
+                body: br#"{"errors":[{"type":"RATE_LIMIT","code":"graphql_rate_limit","message":"API rate limit already exceeded for user ID 38786333."}]}"#.to_vec(),
+                stderr: b"gh: API rate limit already exceeded for user ID 38786333.".to_vec(),
+                success: false,
+            })
+        })]);
+        let gql_client = GitHubClient::new(
+            BudgetConfig {
+                jitter_percent: 20,
+                acquire_wait_max: Duration::from_millis(5),
+                ..BudgetConfig::default()
+            },
+            gql_transport.clone(),
+        );
+        let gql_err = gql_client.graphql(
+            "github.com",
+            "query { viewer { login } }",
+            Vec::new(),
+            1,
+            "flows::merge_pr",
+            Duration::from_secs(5),
+        );
+        let Err(GitHubError::RateLimited(gql_hit)) = gql_err else {
+            panic!("expected GraphQL RateLimited, got {gql_err:?}");
+        };
+        assert_eq!(gql_hit.resource, Resource::GraphQl);
+        assert!(
+            gql_hit.retry_after >= Duration::from_secs(115),
+            "GraphQL rate limit must honor x-ratelimit-reset ({:?})",
+            gql_hit.retry_after
+        );
+        let gql_snap = gql_client.snapshot();
+        assert_eq!(gql_snap.graphql.unwrap().remaining, 0);
+        assert_eq!(gql_snap.graphql.unwrap().limit, 5000);
+        assert_eq!(gql_snap.graphql.unwrap().reset_secs, gql_reset);
+    }
+
+    #[test]
+    fn rest_get_uses_etag_and_304_not_modified_serves_cached_body() {
+        let now_secs = unix_now_secs();
+        let body = r#"{"total_count":0,"check_suites":[]}"#;
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| {
+                Ok(ok_response(
+                    body,
+                    ResponseHeaders {
+                        etag: Some(r#"W/"etag-v1""#.to_owned()),
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(4999),
+                        ratelimit_reset_secs: Some(now_secs + 3600),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                ))
+            }),
+            Box::new(move |req| {
+                let RestRequest::Get { if_none_match, .. } = req else {
+                    panic!("expected GET");
+                };
+                assert_eq!(*if_none_match, Some(r#"W/"etag-v1""#));
+                Ok(RawResponse {
+                    status: Some(304),
+                    headers: ResponseHeaders {
+                        etag: Some(r#"W/"etag-v1""#.to_owned()),
+                        ratelimit_limit: Some(5000),
+                        ratelimit_remaining: Some(4999),
+                        ratelimit_reset_secs: Some(now_secs + 3600),
+                        ratelimit_resource: Some("core".to_owned()),
+                        retry_after_secs: None,
+                    },
+                    body: Vec::new(),
+                    stderr: b"gh: HTTP 304".to_vec(),
+                    success: false,
+                })
+            }),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+
+        let first = client
+            .rest_get(
+                "github.com",
+                "repos/acme/widget/commits/abc/check-suites?per_page=100",
+                "checks::asked_suites",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(first, body.as_bytes());
+        assert_eq!(client.snapshot().etag_304s, 0);
+
+        let second = client
+            .rest_get(
+                "github.com",
+                "repos/acme/widget/commits/abc/check-suites?per_page=100",
+                "checks::asked_suites",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(second, body.as_bytes());
+        assert_eq!(client.snapshot().etag_304s, 1);
+        assert_eq!(client.snapshot().rest.unwrap().remaining, 4999);
+        assert_eq!(
+            *transport.seen_etags.lock().unwrap(),
+            vec![None, Some(r#"W/"etag-v1""#.to_owned())]
+        );
+    }
+
+    #[test]
+    fn batch_graphql_fans_out_40_prs_in_one_request_and_populates_shared_cache() {
+        let mut nodes = Vec::new();
+        for n in 1..=40_u32 {
+            let oid = format!("{n:040x}");
+            nodes.push(serde_json::json!({
+                "number": n,
+                "state": "OPEN",
+                "isDraft": false,
+                "url": format!("https://github.com/acme/widget/pull/{n}"),
+                "baseRefName": "main",
+                "headRefName": format!("issue-{n}"),
+                "headRefOid": oid,
+                "author": { "login": "lorenzo" },
+                "headRepository": { "name": "widget" },
+                "headRepositoryOwner": { "login": "acme" },
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "closingIssuesReferences": { "nodes": [] },
+                "commits": {
+                    "nodes": [{
+                        "commit": {
+                            "statusCheckRollup": {
+                                "contexts": {
+                                    "nodes": [{
+                                        "__typename": "CheckRun",
+                                        "name": "test",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS",
+                                        "detailsUrl": format!("https://github.com/acme/widget/actions/runs/{n}/job/{n}"),
+                                        "startedAt": "2026-12-14T08:00:00Z",
+                                        "completedAt": "2026-12-14T08:01:00Z",
+                                        "checkSuite": {
+                                            "workflowRun": {
+                                                "workflow": { "name": "CI" }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }));
+        }
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": {
+                    "limit": 5000,
+                    "remaining": 4950,
+                    "resetAt": "2026-12-14T10:00:00Z",
+                    "cost": 20
+                },
+                "repository": {
+                    "pullRequests": { "nodes": nodes }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![Box::new(move |_| {
+            Ok(ok_response(&payload, ResponseHeaders::default()))
+        })]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let outcome = client
+            .batch_open_pulls(&repo, "flows::batch_poll", Duration::from_secs(5))
+            .unwrap();
+        let BatchOutcome::Fetched { pulls, has_more } = outcome else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert_eq!(pulls.len(), 40);
+        assert!(!has_more);
+        assert_eq!(transport.calls(), 1);
+        assert!(client.batch_is_fresh(&repo, Duration::from_secs(15)));
+        assert_eq!(client.snapshot().graphql.unwrap().remaining, 4950);
+
+        for n in 1..=40_u32 {
+            let branch = format!("issue-{n}");
+            let CachedPull::Found {
+                pulled: cached,
+                suites_checked,
+            } = client
+                .cached_pull_by_branch(&repo, &branch, Duration::from_secs(15))
+                .expect("branch must be cached")
+            else {
+                panic!("PR must be present");
+            };
+            assert!(
+                !suites_checked,
+                "batch GraphQL entries must require suite check"
+            );
+            assert_eq!(cached.pull_request.number().get().get(), n);
+            assert!(matches!(cached.pull_request.state, State::Open { .. }));
+
+            let page =
+                PullPage::parse(&format!("https://github.com/acme/widget/pull/{n}")).unwrap();
+            let by_page = client
+                .cached_pull_by_page(&page, Duration::from_secs(15))
+                .expect("PR must also be cached by page");
+            assert!(!by_page.suites_checked);
+            assert_eq!(by_page.pulled.head_name, branch);
+        }
+        assert_eq!(
+            transport.calls(),
+            1,
+            "all 80 lookups served with 1 GitHub call"
+        );
+        assert_eq!(client.snapshot().cache_hits, 80);
+
+        let page1 = PullPage::parse("https://github.com/acme/widget/pull/1").unwrap();
+        client.invalidate_pull(&page1);
+        assert!(
+            client
+                .cached_pull_by_page(&page1, Duration::from_secs(15))
+                .is_none()
+        );
+        assert!(!client.batch_is_fresh(&repo, Duration::from_secs(15)));
+        let page2 = PullPage::parse("https://github.com/acme/widget/pull/2").unwrap();
+        assert!(
+            client
+                .cached_pull_by_page(&page2, Duration::from_secs(15))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_http_include_handles_http2_proxy_connect_and_plain_json() {
+        let http2 = b"HTTP/2.0 200 OK\r\nEtag: W/\"abc\"\r\nX-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4990\r\nX-Ratelimit-Reset: 1797241025\r\nX-Ratelimit-Resource: core\r\n\r\n{\"ok\":true}";
+        let (status, headers, body) = parse_http_include(http2);
+        assert_eq!(status, Some(200));
+        assert_eq!(headers.etag.as_deref(), Some("W/\"abc\""));
+        assert_eq!(headers.ratelimit_limit, Some(5000));
+        assert_eq!(headers.ratelimit_remaining, Some(4990));
+        assert_eq!(headers.ratelimit_reset_secs, Some(1797241025));
+        assert_eq!(headers.ratelimit_resource.as_deref(), Some("core"));
+        assert_eq!(body, b"{\"ok\":true}");
+
+        let proxied = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/2.0 304 Not Modified\r\nRetry-After: 30\r\n\r\n";
+        let (status, headers, body) = parse_http_include(proxied);
+        assert_eq!(status, Some(304));
+        assert_eq!(headers.retry_after_secs, Some(30));
+        assert_eq!(body, b"");
+
+        let plain = b"{\"total_count\":0}";
+        let (status, headers, body) = parse_http_include(plain);
+        assert_eq!(status, None);
+        assert_eq!(headers, ResponseHeaders::default());
+        assert_eq!(body, plain);
+    }
+
+    #[test]
+    fn exponential_backoff_grows_on_consecutive_429_and_resets_after_success() {
+        let transport = ScriptedTransport::new(vec![
+            Box::new(|_| {
+                Ok(RawResponse {
+                    status: Some(429),
+                    headers: ResponseHeaders::default(),
+                    body: b"Too Many Requests".to_vec(),
+                    stderr: b"gh: Too Many Requests (HTTP 429)".to_vec(),
+                    success: false,
+                })
+            }),
+            Box::new(|_| {
+                Ok(RawResponse {
+                    status: Some(429),
+                    headers: ResponseHeaders::default(),
+                    body: b"Too Many Requests".to_vec(),
+                    stderr: b"gh: Too Many Requests (HTTP 429)".to_vec(),
+                    success: false,
+                })
+            }),
+            Box::new(|_| Ok(ok_response("{}", ResponseHeaders::default()))),
+        ]);
+        let config = BudgetConfig {
+            backoff_initial: Duration::from_secs(10),
+            backoff_max: Duration::from_secs(60),
+            jitter_percent: 0,
+            acquire_wait_max: Duration::from_millis(5),
+            ..BudgetConfig::default()
+        };
+        let client = GitHubClient::new(config, transport);
+
+        let hit1 = client.record_rate_limit(
+            Resource::GraphQl,
+            "test-1",
+            &ResponseHeaders::default(),
+            "secondary limit".to_owned(),
+        );
+        assert_eq!(hit1.retry_after, Duration::from_secs(10));
+
+        let hit2 = client.record_rate_limit(
+            Resource::GraphQl,
+            "test-2",
+            &ResponseHeaders::default(),
+            "secondary limit".to_owned(),
+        );
+        assert_eq!(hit2.retry_after, Duration::from_secs(20));
+
+        let hit3 = client.record_rate_limit(
+            Resource::GraphQl,
+            "test-3",
+            &ResponseHeaders::default(),
+            "secondary limit".to_owned(),
+        );
+        assert_eq!(hit3.retry_after, Duration::from_secs(40));
+
+        client.record_success(Resource::GraphQl, &ResponseHeaders::default());
+        let hit_after_reset = client.record_rate_limit(
+            Resource::GraphQl,
+            "test-4",
+            &ResponseHeaders::default(),
+            "secondary limit".to_owned(),
+        );
+        assert_eq!(hit_after_reset.retry_after, Duration::from_secs(10));
+        let _ = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    }
+
+    #[test]
+    fn fork_prs_do_not_hijack_bare_branch_cache_and_truncated_contexts_are_skipped() {
+        let oid1 = format!("{:040x}", 1_u32);
+        let oid2 = format!("{:040x}", 2_u32);
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": true },
+                        "nodes": [
+                            {
+                                "number": 1,
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/acme/widget/pull/1",
+                                "baseRefName": "main",
+                                "headRefName": "fix-bug",
+                                "headRefOid": oid1,
+                                "author": { "login": "stranger" },
+                                "headRepository": { "name": "widget" },
+                                "headRepositoryOwner": { "login": "stranger" },
+                                "mergeable": "MERGEABLE",
+                                "mergeStateStatus": "CLEAN",
+                                "reviewDecision": "APPROVED",
+                                "closingIssuesReferences": { "nodes": [] },
+                                "commits": { "nodes": [] }
+                            },
+                            {
+                                "number": 2,
+                                "state": "OPEN",
+                                "isDraft": false,
+                                "url": "https://github.com/acme/widget/pull/2",
+                                "baseRefName": "main",
+                                "headRefName": "big-ci",
+                                "headRefOid": oid2,
+                                "author": { "login": "lorenzo" },
+                                "headRepository": { "name": "widget" },
+                                "headRepositoryOwner": { "login": "acme" },
+                                "mergeable": "MERGEABLE",
+                                "mergeStateStatus": "CLEAN",
+                                "reviewDecision": "APPROVED",
+                                "closingIssuesReferences": { "nodes": [] },
+                                "commits": {
+                                    "nodes": [{
+                                        "commit": {
+                                            "statusCheckRollup": {
+                                                "contexts": {
+                                                    "pageInfo": { "hasNextPage": true },
+                                                    "nodes": []
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![Box::new(move |req| {
+            let RestRequest::GraphQl { fields, .. } = req else {
+                panic!("expected GraphQL request");
+            };
+            assert!(
+                fields.contains(&("owner", super::GraphQlField::String("acme".to_owned()))),
+                "owner must be sent as raw String field: {fields:?}"
+            );
+            assert!(
+                fields.contains(&("first", super::GraphQlField::Int(50))),
+                "first must be sent as typed Int field: {fields:?}"
+            );
+            Ok(ok_response(&payload, ResponseHeaders::default()))
+        })]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let BatchOutcome::Fetched { pulls, has_more } = client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert!(has_more, "pageInfo.hasNextPage must propagate");
+        assert_eq!(
+            pulls.len(),
+            1,
+            "PR with truncated check contexts must be omitted from batch cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "fix-bug", Duration::from_secs(15))
+                .is_none(),
+            "fork PR must NOT be cached under bare branch name"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "stranger:fix-bug", Duration::from_secs(15))
+                .is_some(),
+            "fork PR must still be cached under qualified owner:branch"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "big-ci", Duration::from_secs(15))
+                .is_none(),
+            "PR with truncated contexts must not enter cache"
+        );
+    }
+
+    #[test]
+    fn single_repo_missing_does_not_disable_batching_for_whole_host() {
+        let missing_repo = r#"{"data":{"repository":null}}"#;
+        let ok_repo = r#"{"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#;
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| Ok(ok_response(missing_repo, ResponseHeaders::default()))),
+            Box::new(move |_| Ok(ok_response(ok_repo, ResponseHeaders::default()))),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport.clone());
+        let private_repo = RepositoryName::parse("github.com", "acme", "missing").unwrap();
+        let healthy_repo = RepositoryName::parse("github.com", "acme", "healthy").unwrap();
+
+        let err = client.batch_open_pulls(&private_repo, "test", Duration::from_secs(5));
+        assert!(
+            matches!(err, Err(GitHubError::Failed(_))),
+            "missing repo must fail without poisoning host: {err:?}"
+        );
+        let second = client
+            .batch_open_pulls(&healthy_repo, "test", Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(second, BatchOutcome::Fetched { .. }),
+            "healthy repo on same host must still batch: {second:?}"
+        );
+        assert_eq!(transport.calls(), 2);
+    }
+
+    #[test]
+    fn acquire_while_exits_promptly_when_cancelled() {
+        let transport = ScriptedTransport::new(vec![]);
+        let client = Arc::new(GitHubClient::new(
+            BudgetConfig {
+                concurrent_max: 1,
+                acquire_wait_max: Duration::from_secs(5),
+                ..BudgetConfig::default()
+            },
+            transport,
+        ));
+        let held = client
+            .acquire(Resource::GraphQl, 1, "holder", Duration::from_secs(1))
+            .unwrap();
+        let (cancel, wanted) = crate::program::cancel();
+        let started = Arc::new(Barrier::new(2));
+        let c = Arc::clone(&client);
+        let ready = Arc::clone(&started);
+        let waiter = thread::spawn(move || {
+            ready.wait();
+            c.acquire_while(
+                Resource::GraphQl,
+                1,
+                "waiter",
+                Duration::from_secs(5),
+                Some(&wanted),
+            )
+            .map(|opt| opt.is_some())
+        });
+        started.wait();
+        cancel.give_up();
+        let result = waiter.join().unwrap().unwrap();
+        assert!(!result, "cancelled waiter must return Ok(None) promptly");
+        drop(held);
+    }
+
+    #[test]
+    fn batch_open_pulls_evicts_stale_open_and_missing_entries_for_repo() {
+        let oid = format!("{:040x}", 7_u32);
+        let first_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [{
+                            "number": 7,
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "url": "https://github.com/acme/widget/pull/7",
+                            "baseRefName": "main",
+                            "headRefName": "feat",
+                            "headRefOid": oid,
+                            "author": { "login": "lorenzo" },
+                            "headRepository": { "name": "widget" },
+                            "headRepositoryOwner": { "login": "acme" },
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": "APPROVED",
+                            "closingIssuesReferences": { "nodes": [] },
+                            "commits": { "nodes": [] }
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let second_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": []
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![
+            Box::new(move |_| Ok(ok_response(&first_payload, ResponseHeaders::default()))),
+            Box::new(move |_| Ok(ok_response(&second_payload, ResponseHeaders::default()))),
+        ]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap();
+        client.cache_branch_pull(&repo, "no-pr-yet", None);
+
+        let page7 = PullPage::parse("https://github.com/acme/widget/pull/7").unwrap();
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "feat", Duration::from_secs(15))
+                .is_some()
+        );
+        assert!(
+            client
+                .cached_pull_by_page(&page7, Duration::from_secs(15))
+                .is_some()
+        );
+        assert!(matches!(
+            client.cached_pull_by_branch(&repo, "no-pr-yet", Duration::from_secs(15)),
+            Some(CachedPull::Missing)
+        ));
+
+        client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "feat", Duration::from_secs(15))
+                .is_none(),
+            "PR no longer returned as OPEN must be evicted from branch cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_page(&page7, Duration::from_secs(15))
+                .is_none(),
+            "PR no longer returned as OPEN must be evicted from page cache"
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "no-pr-yet", Duration::from_secs(15))
+                .is_none(),
+            "stale Missing branch entry must be evicted on batch refresh"
+        );
+    }
+}
