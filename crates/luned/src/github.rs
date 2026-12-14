@@ -32,6 +32,7 @@ use crate::review_watch;
 use crate::watch::Troubles;
 
 pub mod client;
+pub mod quota;
 mod streams;
 
 pub use client::{BatchOutcome, GitHubClient, GitHubError, RateLimitHit, Resource};

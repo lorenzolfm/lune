@@ -20,11 +20,11 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, Alerted, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW,
     FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
-    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitOid, LateView, MergeMethod,
-    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect,
-    ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, SessionId,
-    ShipReviewSkills, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText, StepSaid,
-    StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
+    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, LateView,
+    MergeMethod, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
+    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
+    SessionId, ShipReviewSkills, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
+    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
     default_review_skills, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
@@ -37,7 +37,7 @@ use tokio::sync::oneshot;
 use crate::agy_auth::{AuthEnv, AuthResolution};
 use crate::api;
 use crate::core;
-use crate::github;
+use crate::github::{self, quota};
 use crate::journal::{self, Kind, Noted};
 use crate::layouts::{self, Home, Rooted};
 use crate::log;
@@ -554,6 +554,7 @@ impl Actor {
             last_pr_poll: BTreeMap::new(),
             github_waits: BTreeMap::new(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
+            limit_resumes_tried: BTreeMap::new(),
             told_summaries: None,
             badges_since: BTreeMap::new(),
             stages_said: BTreeMap::new(),
@@ -723,6 +724,7 @@ struct Actor {
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     github_waits: BTreeMap<WorktreeId, PendingGitHubRetry>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
+    limit_resumes_tried: BTreeMap<WorktreeId, Instant>,
     told_summaries: Option<BTreeMap<WorktreeId, api::FlowSummary>>,
     badges_since: BTreeMap<WorktreeId, BadgeSince>,
     stages_said: BTreeMap<WorktreeId, String>,
@@ -2440,9 +2442,22 @@ impl Actor {
             }
         }
         let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
+        let registry = &self.registry;
+        self.limit_resumes_tried.retain(|worktree, _| {
+            registry
+                .get(*worktree)
+                .is_some_and(|run| run.github_limit().is_some())
+        });
         let mut due_polls = Vec::new();
         for worktree in worktrees {
             self.read_session_file_for(worktree);
+            match self.registry.get(worktree).and_then(FlowRun::github_limit) {
+                Some(GitHubLimit::Unread) => self.dispatch_limit_read(worktree, worker_tx),
+                Some(GitHubLimit::Resets { at_secs }) if at_secs <= now_secs => {
+                    self.resume_after_github_limit(worktree, worker_tx);
+                }
+                Some(GitHubLimit::Resets { .. }) | None => {}
+            }
             if self.github_waits.contains_key(&worktree)
                 || self.pr_poll_in_flight.contains_key(&worktree)
             {
@@ -3335,6 +3350,90 @@ impl Actor {
             }
         }
         handled
+    }
+
+    fn resume_after_github_limit(
+        &mut self,
+        worktree: WorktreeId,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        let tried_lately = self
+            .limit_resumes_tried
+            .get(&worktree)
+            .is_some_and(|at| at.elapsed() < GITHUB_WATCH_INTERVAL);
+        if tried_lately {
+            return;
+        }
+        self.limit_resumes_tried.insert(worktree, Instant::now());
+        assert!(self.limit_resumes_tried.len() <= FLOWS_MAX);
+        self.say(
+            worktree,
+            "GitHub's rate limit reset, so the flow resumes itself",
+        );
+        let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
+        assert!(
+            !matches!(outcome, ControlOutcome::NeedsAgyAuth),
+            "Resume never asks for Antigravity auth"
+        );
+    }
+
+    fn dispatch_limit_read(&mut self, worktree: WorktreeId, worker_tx: &SyncSender<WorkerDone>) {
+        if self.pr_poll_in_flight.contains_key(&worktree) {
+            return;
+        }
+        let Some(FlowPhase::Paused(paused)) = self.registry.get(worktree).map(FlowRun::phase)
+        else {
+            return;
+        };
+        let refused = paused.detail().unwrap_or_default().to_owned();
+        let Ok(dir) = self.worktree_dir(worktree) else {
+            return;
+        };
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return;
+        };
+        let generation = self.current_generation(worktree);
+        self.pr_poll_in_flight.insert(worktree, generation);
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-limit".to_owned())
+            .spawn(move || {
+                let quotas = panics::contained(quota::read)
+                    .unwrap_or(Err("gh api rate_limit panicked".to_owned()));
+                if let Err(why) = &quotas {
+                    flow_said(dir.as_str(), &format!("GitHub's rate limit unread: {why}"));
+                }
+                let resets_at_secs = quota::resets_at(&refused, quotas, unix_now_secs());
+                flow_said(
+                    dir.as_str(),
+                    &format!(
+                        "waits for GitHub's rate limit until {} UTC",
+                        lune_domain::flows::utc_clock(resets_at_secs)
+                    ),
+                );
+                let event = FlowEvent::GitHubLimitRead { resets_at_secs };
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report: WorkerReport::PrPoll(Some(event)),
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    flow_said(
+                        dir.as_str(),
+                        "flows actor stopped before the rate limit was read",
+                    );
+                }
+            });
+        if let Err(error) = spawned {
+            self.pr_poll_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn rate limit worker: {error}"),
+            );
+        }
     }
 
     fn dispatch_pr_poll(

@@ -45,6 +45,7 @@ static SUBSCRIBER: RwLock<Option<Subscriber>> = RwLock::new(None);
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     FlowStarted,
+    FlowNotStarted,
     StepStarted,
     FlowPaused,
     FlowResumed,
@@ -68,8 +69,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 21] = [
+    pub const ALL: [Kind; 22] = [
         Kind::FlowStarted,
+        Kind::FlowNotStarted,
         Kind::StepStarted,
         Kind::FlowPaused,
         Kind::FlowResumed,
@@ -96,6 +98,7 @@ impl Kind {
     pub const fn name(self) -> &'static str {
         match self {
             Kind::FlowStarted => "flow_started",
+            Kind::FlowNotStarted => "flow_not_started",
             Kind::StepStarted => "step_started",
             Kind::FlowPaused => "flow_paused",
             Kind::FlowResumed => "flow_resumed",
@@ -337,6 +340,14 @@ pub fn subscribe(on_note: impl Fn(&Noted) + Send + Sync + 'static) {
 
 pub fn note(noted: Noted) {
     note_at(noted, SystemTime::now());
+}
+
+pub fn note_by_lune(noted: Noted) -> Result<(), String> {
+    if STARTED.get().is_none() {
+        start(crate::machine::kept()?)?;
+    }
+    note(noted);
+    Ok(())
 }
 
 pub fn note_at(noted: Noted, at: SystemTime) {

@@ -154,3 +154,30 @@ fn the_cli_refuses_a_folder_that_is_not_yours_alone() {
     assert_eq!(output.status.code(), Some(1), "{said}");
     assert!(said.contains("is open to other users"), "{said}");
 }
+
+#[test]
+fn lune_info_says_how_much_of_a_low_github_quota_is_left_until_it_resets() {
+    let host = Host::new();
+    let _daemon = start(host.vars()).unwrap();
+    let output = host.vars().command(&LUNE).arg("info").output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{out}");
+    assert!(
+        !out.contains("quota"),
+        "an unread quota says nothing: {out}"
+    );
+
+    host.gh.graphql_resets_at(17 * 3600 + 46 * 60);
+    let output = host.vars().command(&LUNE).arg("info").output().unwrap();
+    let out = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{out}");
+    let low = out
+        .lines()
+        .filter(|line| line.contains("quota"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        low,
+        ["GitHub GraphQL quota low: 0 of 5000 left until 17:46 UTC"],
+        "only the quota under a tenth shows: {out}"
+    );
+}

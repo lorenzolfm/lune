@@ -2433,6 +2433,9 @@ pub fn merge_pr_checked(
 
 #[must_use]
 pub fn is_transient(error: &str) -> bool {
+    if lune_domain::flows::is_github_rate_limit(error) {
+        return false;
+    }
     let lower = error.to_ascii_lowercase();
     TRANSIENT_MARKERS
         .iter()
@@ -2939,11 +2942,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn github_outages_and_ref_races_are_transient_and_refusals_are_not() {
+    fn github_outages_and_ref_races_are_transient_and_refusals_and_rate_limits_are_not() {
         for said in [
             "gh: Bad Gateway (HTTP 502)",
             "HTTP 503: Service Unavailable (https://api.github.com/graphql)",
-            "GraphQL: API rate limit exceeded for user ID 1.",
+            "HTTP 429: rate limit, try again later",
             "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
             "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b",
             "fatal: the remote end hung up unexpectedly",
@@ -2956,6 +2959,8 @@ mod tests {
             "gh pr merge: Pull request is not mergeable",
             "! [rejected] issue-1 -> issue-1 (non-fast-forward)",
             "no failing checks were found when fetching logs",
+            "GraphQL: API rate limit exceeded for user ID 1.",
+            "You have exceeded a secondary rate limit. Please wait a few minutes.",
         ] {
             assert!(!is_transient(said), "{said}");
         }
