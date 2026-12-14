@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::watch::{HostVersion, LocalVersion, WatchedAfter};
 use lune_waits::{Began, Span, eventually};
 use luned::api::daemon_server::{Daemon, DaemonServer};
@@ -61,11 +62,15 @@ fn watch(host: &Host, lune: &Path) -> api::Host {
 }
 
 fn refused(host: &Host, lune: &Path) -> String {
-    let output = answered(
-        host.vars()
-            .command(&lune.display().to_string())
-            .arg("watch"),
-    );
+    refused_with(host, lune, &["watch"])
+}
+
+fn refused_verbose(host: &Host, lune: &Path) -> String {
+    refused_with(host, lune, &["--verbose", "watch"])
+}
+
+fn refused_with(host: &Host, lune: &Path, args: &[&str]) -> String {
+    let output = answered(host.vars().command(&lune.display().to_string()).args(args));
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
         !output.status.success(),
@@ -191,13 +196,21 @@ fn luned_with_no_log_says_first_why_it_does_not_start() {
 fn the_cli_says_that_no_daemon_runs_and_starts_none() {
     let host = Host::new();
     let none_runs = |host: &Host| {
+        let plain = format!(
+            "lune: {}",
+            copy_format(CatalogEntry::Service(ServiceState::NotRunning)).render()
+        );
         for command in ["info", "agents"] {
             let output = answered(host.vars().command(&LUNE).arg(command));
             let said = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(NONE_RUNS), "{command}: {said}");
-            let none = format!("lune: no luned runs in {}", host.folder().display());
-            assert!(said.contains(&none), "{command}: {said}");
+            assert!(said.contains(&plain), "{command}: {said}");
         }
+        let verbose = answered(host.vars().command(&LUNE).args(["--verbose", "info"]));
+        let said = String::from_utf8_lossy(&verbose.stderr);
+        assert_eq!(verbose.status.code(), Some(NONE_RUNS), "verbose: {said}");
+        let detail = format!("no luned runs in {}", host.folder().display());
+        assert!(said.contains(&detail), "verbose: {said}");
         assert_eq!(answering(host), None);
         assert!(!held(host));
     };
@@ -542,10 +555,12 @@ fn a_lune_whose_luned_is_stopped_as_it_starts_says_it_was_stopped() {
     let output = answered(
         host.vars()
             .command(&lune.display().to_string())
-            .arg("watch"),
+            .args(["--verbose", "watch"]),
     );
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{said}");
+    let timed_out = copy_format(CatalogEntry::Service(ServiceState::TimedOut { secs: 5 })).render();
+    assert!(said.contains(&timed_out), "{said}");
     assert!(
         said.contains("the luned lune started was stopped"),
         "{said}"
@@ -599,16 +614,17 @@ fn lune_watch_starts_a_daemon_of_its_version_in_the_place_of_an_older_one() {
     let beside = elsewhere.path().join("luned");
     script(&beside, other);
     let said = refused(&host, &elsewhere.path().join("lune"));
+    let mismatch = copy_format(CatalogEntry::Service(ServiceState::VersionMismatch)).render();
+    assert!(said.contains(&mismatch), "{said}");
+    assert!(!said.contains("luned"), "{said}");
+    let verbose = refused_verbose(&host, &elsewhere.path().join("lune"));
     let real = beside.canonicalize().unwrap();
-    let kept = format!(
-        "but {} is 0.0.0, no newer, so lune leaves it be",
-        real.display()
-    );
+    let kept = format!("{} is 0.0.0, not newer", real.display());
     assert!(
-        said.contains(&format!("luned {OLDER} (pid {}; ", older.pid())),
-        "{said}"
+        verbose.contains(&format!("luned {OLDER} (pid {}; ", older.pid())),
+        "{verbose}"
     );
-    assert!(said.contains(&kept), "{said}");
+    assert!(verbose.contains(&kept), "{verbose}");
     assert_eq!(older.exit_status(), None);
 
     let current = watch(&host, Path::new(LUNE.as_str()));
@@ -631,7 +647,10 @@ fn lune_watch_replaces_a_daemon_of_no_level_only_with_a_newer_stamp() {
     let later = Host::new();
     let mut after = stand_in(&later, &stamped(u64::MAX), None);
     let said = refused(&later, Path::new(LUNE.as_str()));
-    assert!(said.contains("no newer, so lune leaves it be"), "{said}");
+    let mismatch = copy_format(CatalogEntry::Service(ServiceState::VersionMismatch)).render();
+    assert!(said.contains(&mismatch), "{said}");
+    let verbose = refused_verbose(&later, Path::new(LUNE.as_str()));
+    assert!(verbose.contains("not newer"), "{verbose}");
     assert_eq!(after.exit_status(), None);
 
     let host = Host::new();
@@ -646,9 +665,11 @@ fn lune_watch_replaces_a_daemon_of_no_level_only_with_a_newer_stamp() {
         assert_ne!(reached, before.pid());
     } else {
         let said = refused(&host, Path::new(LUNE.as_str()));
+        assert!(said.contains(&mismatch), "{said}");
+        let verbose = refused_verbose(&host, Path::new(LUNE.as_str()));
         assert!(
-            said.contains(&format!("luned {} (pid ", stamped(0))),
-            "{said}"
+            verbose.contains(&format!("luned {} (pid ", stamped(0))),
+            "{verbose}"
         );
         assert_eq!(before.exit_status(), None);
     }
@@ -698,6 +719,9 @@ fn lune_watch_refuses_a_daemon_of_a_newer_protocol_and_leaves_it_be() {
     let host = Host::new();
     let mut newer = stand_in(&host, &ahead(NEWER), None);
     let said = refused(&host, Path::new(LUNE.as_str()));
+    let ahead = copy_format(CatalogEntry::Service(ServiceState::VersionAhead)).render();
+    assert!(said.contains(&ahead), "{said}");
+    let verbose = refused_verbose(&host, Path::new(LUNE.as_str()));
     let pid = newer.pid();
     let next = lune_protocol::PROTOCOL + 1;
     let both = format!(
@@ -705,13 +729,14 @@ fn lune_watch_refuses_a_daemon_of_a_newer_protocol_and_leaves_it_be() {
          update this lune",
         release::own_named("lune")
     );
-    assert!(said.contains(&both), "{said}");
-    assert!(said.contains(&format!("`kill {pid}`")), "{said}");
+    assert!(verbose.contains(&both), "{verbose}");
+    assert!(verbose.contains(&format!("`kill {pid}`")), "{verbose}");
     assert_eq!(newer.exit_status(), None);
 }
 
 #[test]
 fn the_cli_asks_no_incompatible_daemon_and_info_says_it_is_one() {
+    let mismatch = copy_format(CatalogEntry::Service(ServiceState::VersionMismatch)).render();
     for says in [OLDER.to_owned(), ahead(NEWER)] {
         let host = Host::new();
         let mut other = stand_in(&host, &says, None);
@@ -719,9 +744,16 @@ fn the_cli_asks_no_incompatible_daemon_and_info_says_it_is_one() {
         let output = answered(host.vars().command(&LUNE).arg("agents"));
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{said}");
+        assert!(said.contains(&mismatch), "{said}");
         let theirs = format!("luned {build} (pid {}", other.pid());
-        assert!(said.contains(&theirs), "{said}");
-        assert!(said.contains(&release::own_named("lune")), "{said}");
+        let verbose = answered(host.vars().command(&LUNE).args(["--verbose", "agents"]));
+        let verbose_said = String::from_utf8_lossy(&verbose.stderr);
+        assert!(!verbose.status.success(), "{verbose_said}");
+        assert!(verbose_said.contains(&theirs), "{verbose_said}");
+        assert!(
+            verbose_said.contains(&release::own_named("lune")),
+            "{verbose_said}"
+        );
 
         let output = answered(host.vars().command(&LUNE).arg("info"));
         let out = String::from_utf8_lossy(&output.stdout);
@@ -766,8 +798,11 @@ fn lune_watch_stops_no_process_but_the_one_the_kernel_says_listens() {
     let mut decoy = Running::spawn(Command::new("sleep").arg("60"));
     let mut older = stand_in(&host, OLDER, Some(decoy.pid()));
     let said = refused(&host, Path::new(LUNE.as_str()));
-    let listens = "but the kernel says another process listens on its socket, so lune stops none";
-    assert!(said.contains(listens), "{said}");
+    let mismatch = copy_format(CatalogEntry::Service(ServiceState::VersionMismatch)).render();
+    assert!(said.contains(&mismatch), "{said}");
+    let verbose = refused_verbose(&host, Path::new(LUNE.as_str()));
+    let listens = "kernel reports another process listens on its socket";
+    assert!(verbose.contains(listens), "{verbose}");
     assert_eq!(decoy.exit_status(), None);
     assert_eq!(older.exit_status(), None);
 }
