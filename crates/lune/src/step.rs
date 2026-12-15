@@ -67,7 +67,7 @@ const CONTENT_BLOCKS_MAX: usize = 1024;
 
 const EVENTS_PER_LINE_MAX: usize = CONTENT_BLOCKS_MAX + 1;
 
-const AGY_EVENTS_PER_LINE_MAX: usize = 3;
+const AGY_EVENTS_PER_LINE_MAX: usize = 2;
 
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 
@@ -995,17 +995,11 @@ mod agy_tools {
 
     use super::AGY_TOOL_STEPS_MAX;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Progress {
-        Announced,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum Progress {
+        Named,
+        Detailed,
         Finished,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum FinishTransition {
-        AnnouncedAndFinished,
-        FinishedOnly,
-        AlreadyFinished,
     }
 
     #[derive(Default)]
@@ -1014,32 +1008,26 @@ mod agy_tools {
     }
 
     impl AgyToolSteps {
-        pub(super) fn announce(&mut self, index: u64) -> Result<bool, String> {
-            if self.steps.contains_key(&index) {
-                return Ok(false);
+        pub(super) fn advance(
+            &mut self,
+            index: Option<u64>,
+            next: Progress,
+        ) -> Result<bool, String> {
+            let Some(index) = index else {
+                return Ok(true);
+            };
+            if let Some(previous) = self.steps.get_mut(&index) {
+                if *previous >= next {
+                    return Ok(false);
+                }
+                *previous = next;
+            } else {
+                if self.steps.len() >= AGY_TOOL_STEPS_MAX {
+                    return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
+                }
+                self.steps.insert(index, next);
             }
-            if self.steps.len() >= AGY_TOOL_STEPS_MAX {
-                return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
-            }
-            self.steps.insert(index, Progress::Announced);
             Ok(true)
-        }
-
-        pub(super) fn finish(&mut self, index: u64) -> Result<FinishTransition, String> {
-            match self.steps.get_mut(&index) {
-                Some(Progress::Finished) => Ok(FinishTransition::AlreadyFinished),
-                Some(slot @ Progress::Announced) => {
-                    *slot = Progress::Finished;
-                    Ok(FinishTransition::FinishedOnly)
-                }
-                None => {
-                    if self.steps.len() >= AGY_TOOL_STEPS_MAX {
-                        return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
-                    }
-                    self.steps.insert(index, Progress::Finished);
-                    Ok(FinishTransition::AnnouncedAndFinished)
-                }
-            }
         }
 
         #[cfg(test)]
@@ -1051,7 +1039,7 @@ mod agy_tools {
         pub(super) fn saturated_announced() -> AgyToolSteps {
             AgyToolSteps {
                 steps: (0..AGY_TOOL_STEPS_MAX as u64)
-                    .map(|index| (index, Progress::Announced))
+                    .map(|index| (index, Progress::Detailed))
                     .collect(),
             }
         }
@@ -1330,6 +1318,7 @@ fn heard_line(
     heard: &mut Heard<'_>,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<(), Unfinished> {
+    renderer.check_size();
     match heard.parser.parse_line(line).map_err(Unfinished::Said)? {
         ParsedLine::Ignored => {}
         ParsedLine::MalformedJson => heard.unparsed_lines += 1,
@@ -1747,7 +1736,7 @@ fn codex_call(item: &Value) -> Option<ToolCall> {
             let mut call = ToolCall::new(id, "edit", Some(&paths));
             call.lines = changes
                 .iter()
-                .map(|change| change["diff"].as_str().map(tool::diff_lines))
+                .map(|change| change.pointer("/diff")?.as_str().map(tool::diff_lines))
                 .try_fold((0, 0), |(a, d), next| next.map(|(b, e)| (a + b, d + e)))
                 .filter(|_| !changes.is_empty());
             call
@@ -1783,8 +1772,6 @@ fn parse_claude(record: &Value) -> Vec<StreamEvent> {
             let blocks = record["message"]["content"]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
-            // Claude's outer tool_use_result belongs to a single result. A
-            // batched user message carries each tool's own content inside its block.
             let result = if blocks.len() == 1 {
                 &record["tool_use_result"]
             } else {
@@ -1809,13 +1796,23 @@ fn parse_claude(record: &Value) -> Vec<StreamEvent> {
                         })
                 });
                 let failed = block["is_error"] == true;
-                let mut output = tool_output(&block["content"]);
+                let content = tool_output(&block["content"]);
+                let mut exit = result["exitCode"].as_i64();
+                if failed && exit.is_none() {
+                    exit =
+                        reported_exit(&content).or_else(|| result.as_str().and_then(reported_exit));
+                }
+                let mut output = if result["stdout"].is_string() || result["stderr"].is_string() {
+                    tool_output(result)
+                } else {
+                    String::new()
+                };
+                if output.is_empty() {
+                    output = content;
+                }
                 if output.is_empty() {
                     output = tool_output(result);
                 }
-                let exit = result["exitCode"]
-                    .as_i64()
-                    .or_else(|| failed.then(|| reported_exit(&output)).flatten());
                 let mut outcome = ToolOutcome::new(failed, exit, output);
                 outcome.duration = result["durationMs"].as_u64().map(Duration::from_millis);
                 events.push(StreamEvent::ToolResult(call, outcome));
@@ -1834,10 +1831,15 @@ fn parse_claude(record: &Value) -> Vec<StreamEvent> {
             let subtype = record["subtype"].as_str();
             let is_error = record["is_error"].as_bool() == Some(true)
                 || subtype.is_some_and(|s| s != "success");
-            let summary = nonempty_str(&record["result"])
-                .or_else(|| nonempty_str(&record["error"]))
-                .or(subtype)
-                .map(str::to_owned);
+            let result = assistant_text(&record["result"]);
+            let summary = if is_error {
+                result
+                    .or_else(|| nonempty_str(&record["error"]))
+                    .or(subtype)
+            } else {
+                result
+            }
+            .map(str::to_owned);
             events.push(finished(!is_error, summary, "claude reported an error"));
         }
         _ => {}
@@ -1926,6 +1928,8 @@ struct AgyToolInfo {
     name: Option<String>,
     #[serde(default)]
     parameters: Option<Value>,
+    #[serde(default, deserialize_with = "ok_or_none")]
+    diff: Option<String>,
     #[serde(default)]
     error: Option<AgyWireError>,
     #[serde(flatten)]
@@ -2047,7 +2051,10 @@ fn parse_agy_result(result: Option<&AgyResultRecord>) -> Verdict {
     let status_ok = status == Some("SUCCESS");
     let finished_reason = result.finished_reason.as_deref().and_then(nonempty_trimmed);
     let finished_reason_ok = finished_reason.is_none_or(agy_finished_reason_ok);
-    let response = result.response.as_deref().and_then(nonempty_trimmed);
+    let response = result
+        .response
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
 
     if error.is_none() && status_ok && finished_reason_ok {
         let has_denied_actions = result
@@ -2116,8 +2123,7 @@ fn agy_call(update: &AgyStepUpdate, name: &str) -> ToolCall {
     call.lines = update
         .tool_info
         .as_ref()
-        .and_then(|info| info.fields.get("diff"))
-        .and_then(Value::as_str)
+        .and_then(|info| info.diff.as_deref())
         .map(tool::diff_lines);
     call
 }
@@ -2141,9 +2147,13 @@ fn agy_result(update: &AgyStepUpdate, name: Option<&str>, failed: bool) -> Strea
         .and_then(|i| i.fields.get("exit_code"))
         .and_then(Value::as_i64)
         .or_else(|| {
-            (name == Some("run_command"))
-                .then(|| reported_exit(&output))
-                .flatten()
+            let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+            let status = lines.next()?;
+            (name == Some("run_command")
+                && status.starts_with("Command exited with ")
+                && matches!(lines.next(), None | Some("Command output:")))
+            .then(|| reported_exit(status))
+            .flatten()
         });
     let mut outcome = ToolOutcome::new(failed, exit, output);
     outcome.duration = update
@@ -2170,37 +2180,25 @@ fn parse_agy_tool(
                 .and_then(nonempty_trimmed)
         });
 
-    match (state, update.step_index) {
-        (AgyToolState::Unknown, _) => {}
-        (AgyToolState::InProgress, Some(index)) => {
-            if let Some(name) = tool_name
-                && tool_steps.announce(index)?
-            {
-                events.push(StreamEvent::ToolUse(agy_call(update, name)));
-            }
-        }
-        (AgyToolState::InProgress, None) => {
+    match state {
+        AgyToolState::Unknown => {}
+        AgyToolState::InProgress => {
             if let Some(name) = tool_name {
-                events.push(StreamEvent::ToolUse(agy_call(update, name)));
+                let call = agy_call(update, name);
+                let next = if call.detail.is_some() {
+                    agy_tools::Progress::Detailed
+                } else {
+                    agy_tools::Progress::Named
+                };
+                if tool_steps.advance(update.step_index, next)? {
+                    events.push(StreamEvent::ToolUse(call));
+                }
             }
         }
-        (AgyToolState::Done | AgyToolState::Error, Some(index)) => {
-            let is_error = state == AgyToolState::Error;
-            match tool_steps.finish(index)? {
-                agy_tools::FinishTransition::AnnouncedAndFinished => {
-                    if let Some(name) = tool_name {
-                        events.push(StreamEvent::ToolUse(agy_call(update, name)));
-                    }
-                    events.push(agy_result(update, tool_name, is_error));
-                }
-                agy_tools::FinishTransition::FinishedOnly => {
-                    events.push(agy_result(update, tool_name, is_error));
-                }
-                agy_tools::FinishTransition::AlreadyFinished => {}
+        AgyToolState::Done | AgyToolState::Error => {
+            if tool_steps.advance(update.step_index, agy_tools::Progress::Finished)? {
+                events.push(agy_result(update, tool_name, state == AgyToolState::Error));
             }
-        }
-        (AgyToolState::Done | AgyToolState::Error, None) => {
-            events.push(agy_result(update, tool_name, state == AgyToolState::Error));
         }
     }
     Ok(())
@@ -2270,9 +2268,14 @@ fn parse_pi(record: &Value) -> Vec<StreamEvent> {
                 record["toolName"].as_str().unwrap_or(""),
                 None,
             );
-            call.lines = result["details"]["diff"]
-                .as_str()
-                .or_else(|| result["structuredContent"]["diff"].as_str())
+            call.lines = result
+                .pointer("/details/diff")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    result
+                        .pointer("/structuredContent/diff")
+                        .and_then(Value::as_str)
+                })
                 .map(tool::diff_lines);
             let failed = record["isError"] == true || result["isError"] == true;
             let mut output = tool_output(&result["content"]);
@@ -2748,6 +2751,30 @@ mod tests {
     }
 
     #[test]
+    fn structured_claude_output_keeps_the_command_detail_and_reported_exit() {
+        let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"Exit code 2\npreview","is_error":true}]},"tool_use_result":{"stdout":"first line","stderr":"last line"}}"#;
+        assert_eq!(
+            parse_line(StepHarness::Claude, line),
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("a"), "", None),
+                ToolOutcome::new(true, Some(2), "first line\nlast line".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn an_agy_command_can_print_an_exit_code_as_ordinary_output() {
+        let line = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"build notes\nExit code 2"}}}"#;
+        assert_eq!(
+            parse_line(StepHarness::Agy, line),
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("1"), "run_command", None),
+                ToolOutcome::new(false, None, "build notes\nExit code 2".into())
+            )]
+        );
+    }
+
+    #[test]
     fn parses_agy_stream_json_events() {
         let init = r#"{"event":"init","conversation_id":"conv-42","init":{"cwd":"/w","permission_mode":"always-proceed"}}"#;
         assert_eq!(
@@ -2786,13 +2813,10 @@ mod tests {
         let update_tool_error = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/missing.rs"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#;
         assert_eq!(
             parse_line(StepHarness::Agy, update_tool_error),
-            vec![
-                StreamEvent::ToolUse(ToolCall::new(Some("3"), "read_file", Some("/w/missing.rs"))),
-                StreamEvent::ToolResult(
-                    ToolCall::new(Some("3"), "read_file", Some("/w/missing.rs")),
-                    ToolOutcome::new(true, None, "file does not exist".to_owned())
-                ),
-            ]
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("3"), "read_file", Some("/w/missing.rs")),
+                ToolOutcome::new(true, None, "file does not exist".to_owned())
+            ),]
         );
 
         let result_ok = r#"{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Done\n"}}"#;
@@ -2800,7 +2824,7 @@ mod tests {
             parse_line(StepHarness::Agy, result_ok),
             vec![
                 StreamEvent::SessionId("conv-42".to_owned()),
-                StreamEvent::TurnFinished(Verdict::Succeeded(Some("Done".to_owned()))),
+                StreamEvent::TurnFinished(Verdict::Succeeded(Some("Done\n".to_owned()))),
             ]
         );
 
@@ -2950,6 +2974,16 @@ mod tests {
         assert_eq!(
             parser.parse_line(unknown_state).unwrap(),
             ParsedLine::Ignored
+        );
+
+        let pending_named = r#"{"event":"step_update","step_update":{"step_index":5,"state":"PENDING","step_type":"tool","tool_name":"read_file"}}"#;
+        assert_eq!(
+            parser.parse_line(pending_named).unwrap(),
+            ParsedLine::Events(vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("5"),
+                "read_file",
+                None
+            ))])
         );
 
         let active_named = r#"{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/w/a.rs"}}}}"#;

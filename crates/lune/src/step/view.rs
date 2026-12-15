@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ pub(super) struct View {
     theme: Option<Theme>,
     cwd: PathBuf,
     since: Instant,
-    pending: Vec<Running>,
+    pending: VecDeque<Running>,
     ids: RandomState,
     explored: Explored,
     edits: usize,
@@ -35,6 +36,7 @@ pub(super) struct View {
 struct Running {
     id: Option<u64>,
     name: String,
+    detail_hash: Option<u64>,
     label: Label,
     lines: Option<(usize, usize)>,
     since: Instant,
@@ -96,9 +98,6 @@ fn clipped(text: &str, width: usize) -> String {
     out
 }
 
-/// Measure the terminal cells before reflow. Only the SGR sequences emitted
-/// by paint can occur here. Measuring individual Unicode scalars would move
-/// the cursor too far up for emoji made of several joined code points.
 pub(super) fn row_width(line: &str) -> usize {
     let mut parts = line.split('\x1b');
     let first = parts.next().unwrap_or("");
@@ -121,7 +120,7 @@ impl View {
             theme: None,
             cwd: std::env::current_dir().unwrap_or_default(),
             since: Instant::now(),
-            pending: Vec::new(),
+            pending: VecDeque::new(),
             ids: RandomState::new(),
             explored: Explored::default(),
             tools: 0,
@@ -231,15 +230,30 @@ impl View {
     }
 
     pub fn start(&mut self, call: &ToolCall) -> Option<String> {
-        let label = Label::of(call, &self.cwd);
+        let label = Label::new(&call.name, call.detail.as_deref(), &self.cwd);
+        let id = call.id.as_ref().map(|id| self.ids.hash_one(id));
+        let detail_hash = call.detail.as_ref().map(|detail| self.ids.hash_one(detail));
+        if id.is_some()
+            && let Some(running) = self.pending.iter_mut().find(|r| r.id == id)
+        {
+            if call.detail.is_some() {
+                running.label = label;
+                running.name = bounded_label(&call.name);
+                running.detail_hash = detail_hash;
+            }
+            running.lines = call.lines.or(running.lines);
+            return None;
+        }
         let lost = if self.pending.len() == PENDING_MAX {
-            Some(self.unfinished())
+            self.unfinished()
         } else {
             None
         };
-        self.pending.push(Running {
-            id: call.id.as_ref().map(|id| self.ids.hash_one(id)),
+        assert!(self.pending.len() < PENDING_MAX);
+        self.pending.push_back(Running {
+            id,
             name: bounded_label(&call.name),
+            detail_hash,
             label,
             lines: call.lines,
             since: Instant::now(),
@@ -247,53 +261,59 @@ impl View {
         lost
     }
 
-    pub fn unfinished(&mut self) -> String {
-        let running = self.pending.remove(0);
-        self.row(
+    pub fn unfinished(&mut self) -> Option<String> {
+        let running = self.pending.pop_front()?;
+        Some(self.row(
             &format!("   ? {}", running.label.text),
             "result unavailable",
             Hue::Mute,
             "",
-        )
-    }
-
-    pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        ))
     }
 
     pub fn end(&mut self, call: &ToolCall, outcome: &ToolOutcome) -> String {
         let id = call.id.as_ref().map(|id| self.ids.hash_one(id));
-        let index = self.pending.iter().position(|r| {
-            if id.is_some() {
-                r.id == id
-            } else {
-                r.id.is_none() && (call.name.is_empty() || r.name == call.name)
-            }
+        let detail_hash = call.detail.as_ref().map(|detail| self.ids.hash_one(detail));
+        let mut candidates = self.pending.iter().enumerate().filter(|(_, running)| {
+            running.id == id
+                && (id.is_some()
+                    || ((call.name.is_empty() || running.name == call.name)
+                        && (detail_hash.is_none()
+                            || running.detail_hash.is_none()
+                            || running.detail_hash == detail_hash)))
         });
-        let pending = index.map(|i| self.pending.remove(i));
+        let index = candidates
+            .next()
+            .map(|(i, _)| i)
+            .filter(|_| candidates.next().is_none());
+        let pending = index.and_then(|i| self.pending.remove(i));
         let duration = outcome
             .duration
             .or_else(|| pending.as_ref().map(|r| r.since.elapsed()));
         let lines = call
             .lines
             .or_else(|| pending.as_ref().and_then(|r| r.lines));
-        let label = if call.detail.is_none()
-            && let Some(r) = pending
-        {
-            r.label
-        } else {
-            Label::of(call, &self.cwd)
+        let label = match pending {
+            Some(run) if call.detail.is_none() => run.label,
+            Some(run) if call.name.is_empty() => {
+                Label::new(&run.name, call.detail.as_deref(), &self.cwd)
+            }
+            _ => Label::new(&call.name, call.detail.as_deref(), &self.cwd),
         };
-        let no_match = label.no_match_ok
-            && outcome.exit == Some(1)
+        let no_match = matches!(
+            label.activity,
+            Activity::Search {
+                no_match_exit_one: true
+            }
+        ) && outcome.exit == Some(1)
             && outcome.output.lines().all(|l| {
                 l.trim().is_empty()
                     || super::reported_exit(l) == Some(1)
                     || l.trim() == "Command output:"
             });
         self.tools += 1;
-        if (!outcome.failed || no_match)
-            && matches!(label.activity, Activity::Read | Activity::Search)
+        if (!outcome.failed() || no_match)
+            && matches!(label.activity, Activity::Read | Activity::Search { .. })
         {
             match label.activity {
                 Activity::Read => self.explored.reads += 1,
@@ -310,7 +330,7 @@ impl View {
             .folded()
             .map_or_else(String::new, |line| format!("{line}\n"));
         let mut meta = Vec::new();
-        let (mark, hue) = if outcome.failed {
+        let (mark, hue) = if outcome.failed() {
             if let Some(code) = outcome.exit {
                 meta.push(format!("exit {code}"));
             }
@@ -339,7 +359,7 @@ impl View {
             "{}",
             self.row(&format!("   {mark} {text}"), &meta.join(" · "), hue, "")
         );
-        if outcome.failed {
+        if outcome.failed() {
             let last: Vec<_> = outcome
                 .output
                 .lines()
@@ -360,7 +380,6 @@ impl View {
         result
     }
 
-    /// Only this suffix of the terminal is redrawn. Finished rows stay in scrollback.
     pub fn live(&self, rows: usize) -> Vec<String> {
         let limit = (rows / 2).clamp(1, 10);
         let spinner = ["⠋", "⠙", "⠹", "⠸"][(self.since.elapsed().as_millis() / 250 % 4) as usize];
@@ -375,9 +394,11 @@ impl View {
                 .collect();
             return tail.into_iter().rev().map(str::to_owned).collect();
         }
-        let capacity = limit.saturating_sub(1).max(1);
+        let show_explored = limit > 1 && (self.pending.is_empty() || limit > 2);
+        let explored = show_explored.then(|| self.explored.label()).flatten();
+        let capacity = limit - 1 - usize::from(explored.is_some());
         let hidden = self.pending.len().saturating_sub(capacity);
-        if let Some(label) = self.explored.label() {
+        if let Some(label) = explored {
             lines.push(self.row(
                 &format!("   {label}"),
                 &elapsed(self.explored.duration),
@@ -433,6 +454,7 @@ impl View {
     }
 
     pub fn markdown(&self, source: &str) -> String {
+        assert!(source.len() <= MESSAGE_BYTES);
         let mut body = String::new();
         let mut lists = Vec::new();
         let mut strong = 0usize;
@@ -490,7 +512,9 @@ impl View {
                 }
                 Event::End(TagEnd::Paragraph) => body.push_str("\n\n"),
                 Event::SoftBreak => body.push(' '),
-                Event::Code(s) => body.push_str(&self.paint(&printable(&s), Hue::Cyan, "")),
+                Event::Code(s) => {
+                    body.push_str(&self.paint(&printable(&s).replace('\t', "    "), Hue::Cyan, ""));
+                }
                 Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
                     let s = printable(&s).replace('\t', "    ");
                     if code || link.is_some() {
@@ -571,7 +595,7 @@ mod tests {
             view.end(&ToolCall::new(Some("a"), "", None), &ToolOutcome::default())
                 .contains("✓ cargo build")
         );
-        assert!(!view.has_pending());
+        assert!(view.pending.is_empty());
     }
 
     #[test]
@@ -604,5 +628,41 @@ mod tests {
     fn styling_and_joined_unicode_do_not_add_cursor_rows() {
         assert_eq!(row_width("👩‍💻"), 2);
         assert_eq!(row_width("\x1b[38;2;1;2;3m👩‍💻\x1b[0m"), 2);
+    }
+
+    #[test]
+    fn a_short_view_leaves_room_for_the_status_and_refines_a_call_in_place() {
+        let mut view = View::new();
+        let read = ToolCall::new(None, "read", Some("README"));
+        view.end(&read, &ToolOutcome::default());
+        view.start(&ToolCall::new(Some("1"), "bash", None));
+        view.start(&ToolCall::new(Some("1"), "bash", Some("cargo build")));
+        let live = view.live(1);
+        assert_eq!(live.len(), 1);
+        assert!(live[0].contains("1 more running"));
+        let finished = view.end(&ToolCall::new(Some("1"), "", None), &ToolOutcome::default());
+        assert!(finished.contains("✓ cargo build"), "{finished}");
+        assert!(view.unfinished().is_none());
+    }
+
+    #[test]
+    fn an_anonymous_failure_is_never_attributed_to_an_arbitrary_parallel_call() {
+        let mut view = View::new();
+        view.start(&ToolCall::new(None, "bash", Some("cargo build")));
+        view.start(&ToolCall::new(None, "bash", Some("cargo test")));
+        let output = view.end(
+            &ToolCall::new(None, "bash", None),
+            &ToolOutcome::new(false, Some(2), "reason".into()),
+        );
+        assert!(
+            output.contains("✗ bash") && output.contains("exit 2"),
+            "{output}"
+        );
+        assert!(!output.contains("cargo"), "{output}");
+        let identified = view.end(
+            &ToolCall::new(None, "bash", Some("cargo test")),
+            &ToolOutcome::default(),
+        );
+        assert!(identified.contains("✓ cargo test") && view.pending.len() == 1);
     }
 }

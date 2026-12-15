@@ -4,7 +4,7 @@ use super::{
 use lune_domain::agent::Harness;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -21,13 +21,22 @@ enum Room {
 
 impl KeptOutput {
     fn create(path: &Path) -> io::Result<KeptOutput> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() {
+            let mode = metadata.permissions().mode();
+            if mode & 0o077 != 0 {
+                file.set_permissions(fs::Permissions::from_mode(mode & !0o077))?;
+            }
+            file.set_len(0)?;
+        }
         Ok(KeptOutput {
-            file: fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)?,
+            file,
             path: path.to_path_buf(),
             room_bytes: OUTPUT_BYTES_MAX - OUTPUT_CUT.len(),
         })
@@ -63,12 +72,11 @@ pub(super) struct Renderer<W: Write> {
     kept_text: Option<KeptText>,
     view: view::View,
     live_widths: Vec<usize>,
-    // Distance to the header at its original width, while it is still on screen.
     header_offset: Option<(usize, usize)>,
     last_draw: Option<Instant>,
     log_requested: bool,
     streamed_delta: bool,
-    spoke: bool,
+    assistant_spoke_since_tool: bool,
     failed: Option<io::Error>,
 }
 
@@ -84,13 +92,28 @@ impl<W: Write> Renderer<W> {
             last_draw: None,
             log_requested: false,
             streamed_delta: false,
-            spoke: false,
+            assistant_spoke_since_tool: false,
             failed: None,
         }
     }
 
     pub(super) fn terminal(&mut self) {
         self.view.terminal(usize::from(terminal_size().0));
+    }
+
+    pub(super) fn check_size(&mut self) {
+        if self.view.columns.is_some() {
+            let (width, height) = terminal_size();
+            self.resize(width, height);
+        }
+    }
+
+    fn resize(&mut self, width: u16, height: u16) {
+        if self.view.columns != Some(usize::from(width)) {
+            self.erase_live(width, height);
+            self.header_offset = None;
+            self.view.columns = Some(usize::from(width));
+        }
     }
 
     pub(super) fn heading(&mut self, harness: Harness, stage: &str, subject: Option<&str>) {
@@ -280,6 +303,7 @@ impl<W: Write> Renderer<W> {
         self.erase_live(width, height);
         self.view.columns = Some(usize::from(width));
         let lines = self.view.live(usize::from(height));
+        assert!(lines.len() <= usize::from(height));
         self.live_widths = lines.iter().map(|line| view::row_width(line)).collect();
         self.refresh_heading(width, height, lines.len());
         self.write(&lines.join("\n"));
@@ -290,8 +314,6 @@ impl<W: Write> Renderer<W> {
         let Some((original_width, up)) = self.header_offset else {
             return;
         };
-        // Once scrolled off or reflowed, the header belongs to scrollback.
-        // The live status continues to carry the clock below it.
         if original_width != usize::from(width) || up + live_rows > usize::from(height) {
             self.header_offset = None;
         } else if up > 0 {
@@ -309,7 +331,6 @@ impl<W: Write> Renderer<W> {
                 .sum::<usize>();
         }
         self.write(shown);
-        self.last_draw = None;
     }
 
     fn log(&mut self, detail: &str) {
@@ -337,7 +358,7 @@ impl<W: Write> Renderer<W> {
                 });
                 self.show_log_path();
             }
-            Err(error) => self.show(&format!("Could not keep tool detail: {error}\n")),
+            Err(error) => self.note(&format!("Could not keep tool detail: {error}")),
         }
     }
 
@@ -349,7 +370,7 @@ impl<W: Write> Renderer<W> {
     }
 
     fn append_message(&mut self, mut source: &str) {
-        self.spoke = true;
+        self.assistant_spoke_since_tool = true;
         self.flush_explored();
         while !source.is_empty() {
             let free = view::MESSAGE_BYTES - self.view.message.len();
@@ -379,7 +400,7 @@ impl<W: Write> Renderer<W> {
     }
 
     pub(super) fn summary_if_silent(&mut self, summary: &str) {
-        if !self.spoke {
+        if !self.assistant_spoke_since_tool {
             self.block(summary);
         }
     }
@@ -412,6 +433,7 @@ impl<W: Write> Renderer<W> {
 
     pub(super) fn start_tool(&mut self, call: &ToolCall) {
         self.break_message();
+        self.assistant_spoke_since_tool = false;
         self.ensure_log();
         self.log(&format!(
             "▸ {} [{}]: {}\n",
@@ -427,7 +449,7 @@ impl<W: Write> Renderer<W> {
     pub(super) fn end_tool(&mut self, call: &ToolCall, outcome: &ToolOutcome) {
         self.break_message();
         self.ensure_log();
-        let status = if outcome.failed { "failed" } else { "done" };
+        let status = if outcome.failed() { "failed" } else { "done" };
         let exit = outcome
             .exit
             .map_or_else(String::new, |n| format!(" (exit {n})"));
@@ -448,16 +470,16 @@ impl<W: Write> Renderer<W> {
         self.break_message();
         self.flush_explored();
         let text = format!("{}\n", printable(note));
-        self.show(&text);
+        self.show(&text.replace('\t', "    "));
         self.log(&text);
     }
 
     pub(super) fn finish(&mut self) {
+        self.check_size();
         self.break_message();
         self.flush_explored();
         self.clear_live();
-        while self.view.has_pending() {
-            let line = self.view.unfinished();
+        while let Some(line) = self.view.unfinished() {
             self.show(&format!("{line}\n"));
         }
     }
@@ -479,13 +501,33 @@ impl<W: Write> Renderer<W> {
 }
 
 fn terminal_size() -> (u16, u16) {
-    rustix::termios::tcgetwinsize(io::stdout())
-        .map_or((80, 24), |size| (size.ws_col.max(1), size.ws_row.max(1)))
+    rustix::termios::tcgetwinsize(io::stdout()).map_or((80, 24), |size| {
+        (
+            if size.ws_col == 0 { 80 } else { size.ws_col },
+            if size.ws_row == 0 { 24 } else { size.ws_row },
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_regular_logs_limit_access_before_keeping_tool_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut renderer = Renderer::new(Vec::new());
+        renderer.keep_in(&path);
+        renderer.log("new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
 
     #[test]
     fn resizing_a_running_step_keeps_completed_rows_and_replaces_the_live_call() {
@@ -520,8 +562,15 @@ mod tests {
             narrow.contains("A permanent paragraph.") && narrow.contains("cargo test"),
             "{narrow}"
         );
-        renderer.erase_live(60, 15);
+        screen.resize(Size::new(45, 15).unwrap()).unwrap();
+        renderer.resize(45, 15);
         renderer.end_tool(&call, &ToolOutcome::default());
+        let completed = std::str::from_utf8(&renderer.out)
+            .unwrap()
+            .split("   ✓ ")
+            .nth(1)
+            .unwrap();
+        assert!(view::row_width(completed.lines().next().unwrap()) + "   ✓ ".chars().count() < 45);
         renderer.ending("Completed");
         let final_screen = drain(&mut renderer, &mut screen);
         assert_eq!(

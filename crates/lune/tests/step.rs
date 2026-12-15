@@ -213,6 +213,39 @@ fn step_command(dir: &Path, harness: &str) -> Command {
     command
 }
 
+#[test]
+fn claude_keeps_only_assistant_words_in_the_audit_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let words = dir.path().join("words.md");
+    let recording = dir.path().join("events");
+    write_script(dir.path(), "claude", "#!/bin/sh\ncat \"$RECORDING\"\n");
+    let turn = |events: &str| {
+        fs::write(&recording, events).unwrap();
+        let output = step_command(dir.path(), "claude")
+            .env("RECORDING", &recording)
+            .arg("--output-file")
+            .arg(dir.path().join("step.log"))
+            .arg("--text-out")
+            .arg(&words)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::read_to_string(&words).unwrap()
+    };
+    assert_eq!(turn(r#"{"type":"result","subtype":"success"}"#), "");
+    let commentary =
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking."}]}}"#;
+    let result = r#"{"type":"result","subtype":"success","result":"    code sample\n"}"#;
+    let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"README"}}]}}"#;
+    let done = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"file contents"}]}}"#;
+    assert_eq!(
+        turn(&format!("{commentary}\n{call}\n{done}\n{result}")),
+        "Checking.\n    code sample\n"
+    );
+    let echo = r#"{"type":"result","subtype":"success","result":"Checking.\n"}"#;
+    assert_eq!(turn(&format!("{commentary}\n{echo}")), "Checking.\n");
+}
+
 fn process_alive(pid: &str) -> bool {
     Path::new(&format!("/proc/{}", pid.trim())).exists()
         || Command::new("kill")
@@ -631,8 +664,6 @@ fn recorded_steps_draw_at_phone_laptop_and_desktop_widths() {
         ("high-contrast-dark", HIGH_CONTRAST_DARK),
         ("high-contrast-light", HIGH_CONTRAST_LIGHT),
     ];
-    // Recordings retain the display events from real runs in a scratch repository.
-    // Session identifiers and unrelated model/usage metadata have been removed.
     for (i, harness) in ["claude", "pi", "agy", "codex"].into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("lune");
@@ -674,7 +705,6 @@ fn recorded_steps_draw_at_phone_laptop_and_desktop_widths() {
             drop(command);
             let mut terminal = fs::File::from(controller);
             let mut bytes = Vec::new();
-            // Linux ends a PTY read with EIO after its last writer exits, macOS with EOF.
             if let Err(e) = terminal.read_to_end(&mut bytes) {
                 assert_eq!(
                     e.raw_os_error(),

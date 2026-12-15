@@ -151,6 +151,7 @@ const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
 const _: () = assert!(STEP_FAILURE_BYTES_MAX >= 6 * STEP_SAID_BYTES_MAX + 64);
+const _: () = assert!(STEP_SUBJECT_ENV.len() <= lune_protocol::MUX_ENV_NAME_BYTES_MAX);
 const _: () = assert!(STEP_STAMP_ENV.len() <= lune_protocol::MUX_ENV_NAME_BYTES_MAX);
 const _: () = assert!(STEP_STAMP_BYTES_MAX >= 10 + 1 + 20 + 1 + 20);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);

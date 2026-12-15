@@ -2,6 +2,8 @@ use super::{Map, Value, printable, truncate_utf8};
 use std::path::Path;
 use std::time::Duration;
 
+const COMMAND_PARSE_BYTES_MAX: usize = 16 * 1024;
+
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub struct ToolCall {
     pub id: Option<String>,
@@ -51,7 +53,7 @@ pub(super) fn detail(map: &Map<String, Value>) -> Option<&str> {
 
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ToolOutcome {
-    pub failed: bool,
+    harness_failed: bool,
     pub exit: Option<i64>,
     pub output: String,
     pub duration: Option<Duration>,
@@ -60,15 +62,27 @@ pub struct ToolOutcome {
 impl ToolOutcome {
     pub(super) fn new(failed: bool, exit: Option<i64>, output: String) -> Self {
         Self {
-            failed: failed || exit.is_some_and(|code| code != 0),
+            harness_failed: failed,
             exit,
             output,
             duration: None,
         }
     }
+
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.harness_failed || self.exit.is_some_and(|code| code != 0)
+    }
 }
 
-pub(super) fn tool_output(value: &Value) -> String {
+pub(super) fn tool_output(mut value: &Value) -> String {
+    while let Value::Object(map) = value
+        && !map.contains_key("stdout")
+        && !map.contains_key("stderr")
+        && let Some(inner) = map.get("output")
+    {
+        value = inner;
+    }
     match value {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => blocks
@@ -84,13 +98,11 @@ pub(super) fn tool_output(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
-        Value::Object(map) if map.contains_key("output") => tool_output(&map["output"]),
         Value::Null => String::new(),
         other => other.to_string(),
     }
 }
 
-// These messages are part of the harness envelope around command output.
 pub(super) fn reported_exit(output: &str) -> Option<i64> {
     fn code(line: &str) -> Option<i64> {
         [
@@ -109,12 +121,30 @@ pub(super) fn reported_exit(output: &str) -> Option<i64> {
 pub(super) fn diff_lines(diff: &str) -> (usize, usize) {
     let mut added = 0;
     let mut removed = 0;
+    let mut sides_left = 0u64;
     for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++ ") {
-            added += 1;
-        }
-        if line.starts_with('-') && !line.starts_with("--- ") {
-            removed += 1;
+        if let Some(header) = line.strip_prefix("@@ ") {
+            sides_left = header
+                .split_ascii_whitespace()
+                .take(2)
+                .filter_map(|range| {
+                    let (_, count) = range.split_once(',').unwrap_or((range, "1"));
+                    count.parse::<u32>().ok().map(u64::from)
+                })
+                .sum();
+        } else {
+            match line.as_bytes().first() {
+                Some(b'+') if sides_left > 0 || !line.starts_with("+++ ") => {
+                    added += 1;
+                    sides_left = sides_left.saturating_sub(1);
+                }
+                Some(b'-') if sides_left > 0 || !line.starts_with("--- ") => {
+                    removed += 1;
+                    sides_left = sides_left.saturating_sub(1);
+                }
+                Some(b' ') => sides_left = sides_left.saturating_sub(2),
+                _ => {}
+            }
         }
     }
     (added, removed)
@@ -123,7 +153,7 @@ pub(super) fn diff_lines(diff: &str) -> (usize, usize) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Activity {
     Read,
-    Search,
+    Search { no_match_exit_one: bool },
     Edit,
     Other,
 }
@@ -131,13 +161,12 @@ pub(super) enum Activity {
 pub(super) struct Label {
     pub text: String,
     pub activity: Activity,
-    pub no_match_ok: bool,
 }
 
 impl Label {
-    pub fn of(call: &ToolCall, cwd: &Path) -> Self {
-        let raw = call.detail.as_deref().unwrap_or("");
-        let name = call.name.to_ascii_lowercase();
+    pub fn new(tool_name: &str, detail: Option<&str>, cwd: &Path) -> Self {
+        let raw = detail.unwrap_or("");
+        let name = tool_name.to_ascii_lowercase();
         let shell = matches!(
             name.as_str(),
             "bash" | "shell" | "run_command" | "exec_command" | "command_execution"
@@ -149,12 +178,12 @@ impl Label {
         };
         let command = relative(&command, cwd);
         let command = without_store_paths(&command);
-        let (activity, no_match_ok) = match name.as_str() {
-            "read" | "read_file" | "view_file" | "list_directory" | "list_dir" => {
-                (Activity::Read, false)
-            }
+        let activity = match name.as_str() {
+            "read" | "read_file" | "view_file" | "list_directory" | "list_dir" => Activity::Read,
             "grep" | "glob" | "find" | "ls" | "grep_search" | "find_by_name" | "web_search" => {
-                (Activity::Search, false)
+                Activity::Search {
+                    no_match_exit_one: false,
+                }
             }
             "edit"
             | "write"
@@ -163,15 +192,15 @@ impl Label {
             | "replace_file_content"
             | "multi_replace_file_content"
             | "multiedit"
-            | "apply_patch" => (Activity::Edit, false),
+            | "apply_patch" => Activity::Edit,
             _ if shell => shell_activity(&command),
-            _ => (Activity::Other, false),
+            _ => Activity::Other,
         };
         let verb = match activity {
             Activity::Read => "Read",
-            Activity::Search => "Search",
+            Activity::Search { .. } => "Search",
             Activity::Edit => "Edit",
-            Activity::Other => &call.name,
+            Activity::Other => tool_name,
         };
         let text = if command.is_empty() {
             verb.to_owned()
@@ -183,7 +212,6 @@ impl Label {
         Self {
             text: bounded_label(printable(&text).replace(['\n', '\t'], " ").trim()),
             activity,
-            no_match_ok,
         }
     }
 }
@@ -192,7 +220,6 @@ fn relative(text: &str, cwd: &Path) -> String {
     let Some(root) = cwd.to_str().filter(|s| !s.is_empty() && *s != "/") else {
         return text.to_owned();
     };
-    // Only strip a directory at a path boundary (including quoted arguments).
     let prefix = format!("{root}/");
     let mut result = String::new();
     let mut from = 0;
@@ -215,7 +242,6 @@ fn without_store_paths(text: &str) -> String {
     let mut rest = text;
     while let Some((before, after)) = rest.split_once("/nix/store/") {
         out.push_str(before);
-        // Store names are a 32-character hash, a dash, and a package name.
         if let Some((hash, suffix)) = after.split_at_checked(32)
             && let Some(name) = suffix.strip_prefix('-')
             && hash.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -244,6 +270,7 @@ fn unwrap_command(raw: &str, cwd: &Path) -> String {
     for _ in 0..6 {
         if cmd.starts_with("cd ")
             && let Some((prefix, rest)) = cmd.split_once("&&")
+            && prefix.len() <= COMMAND_PARSE_BYTES_MAX
             && let Some(words) = shlex::split(prefix)
             && matches!(words.as_slice(), [cd, path] if cd == "cd" && Path::new(path) == cwd)
         {
@@ -261,23 +288,24 @@ fn unwrap_command(raw: &str, cwd: &Path) -> String {
         ) {
             break;
         }
-        let Some(words) = shlex::split(&cmd) else {
+        let mut words = shlex::Shlex::new(&cmd);
+        let (Some(_), Some(flag), Some(inner), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
             break;
         };
-        let [_, flag, inner] = words.as_slice() else {
-            break;
-        };
-        if !matches!(flag.as_str(), "-lc" | "-c" | "-cl") {
+        if words.had_error || !matches!(flag.as_str(), "-lc" | "-c" | "-cl") {
             break;
         }
-        cmd.clone_from(inner);
+        cmd = inner;
     }
     cmd
 }
 
-fn shell_activity(command: &str) -> (Activity, bool) {
-    // Only fold commands we recognize as a single read or search. Operators
-    // in an rg pattern or sed address are common, so respect shell quoting.
+fn shell_activity(command: &str) -> Activity {
+    if command.len() > COMMAND_PARSE_BYTES_MAX {
+        return Activity::Other;
+    }
     let mut quote = None;
     let mut escaped = false;
     for ch in command.chars() {
@@ -300,46 +328,61 @@ fn shell_activity(command: &str) -> (Activity, bool) {
         if quote.is_none() && matches!(ch, '|' | '&' | ';' | '>' | '<' | '\n')
             || quote != Some('\'') && matches!(ch, '$' | '`')
         {
-            return (Activity::Other, false);
+            return Activity::Other;
         }
     }
     let Some(words) = shlex::split(command) else {
-        return (Activity::Other, false);
+        return Activity::Other;
     };
     let Some((program, args)) = words.split_first() else {
-        return (Activity::Other, false);
+        return Activity::Other;
     };
-    match program.rsplit('/').next().unwrap_or("") {
-        "cat" | "head" | "tail" | "wc" | "ls" => (Activity::Read, false),
+    let program = program.rsplit('/').next().unwrap_or("");
+    match program {
+        "cat" | "head" | "tail" | "wc" | "ls" => Activity::Read,
         "sed"
             if matches!(args, [flag, script, files @ ..]
             if flag == "-n" && files.iter().all(|f| !f.starts_with('-'))
             && script.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | ';' | '$' | 'p' | ' '))) =>
         {
-            (Activity::Read, false)
+            Activity::Read
         }
-        "rg" | "grep" if !args.iter().any(|a| a.starts_with("--pre")) => (Activity::Search, true),
+        "rg" | "grep"
+            if !args
+                .iter()
+                .any(|a| matches!(a.split('=').next(), Some("--pre" | "--hostname-bin"))) =>
+        {
+            Activity::Search {
+                no_match_exit_one: true,
+            }
+        }
         "fd" | "find"
             if !args.iter().any(|a| {
                 a.starts_with("-exec")
                     || a.starts_with("--exec")
                     || a.starts_with("-ok")
                     || a.starts_with("-fprint")
-                    || matches!(a.as_str(), "-delete" | "-fls" | "-x" | "-X")
+                    || (program == "fd"
+                        && a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.contains(['x', 'X']))
+                    || matches!(a.as_str(), "-delete" | "-fls")
             }) =>
         {
-            (Activity::Search, false)
+            Activity::Search {
+                no_match_exit_one: false,
+            }
         }
-        _ => (Activity::Other, false),
+        _ => Activity::Other,
     }
 }
 
 pub(super) fn bounded_label(text: &str) -> String {
-    const LABEL_BYTES: usize = 2048;
-    if text.len() <= LABEL_BYTES {
+    const LABEL_BYTES_MAX: usize = 2048;
+    if text.len() <= LABEL_BYTES_MAX {
         text.to_owned()
     } else {
-        format!("{}…", truncate_utf8(text, LABEL_BYTES))
+        format!("{}…", truncate_utf8(text, LABEL_BYTES_MAX - '…'.len_utf8()))
     }
 }
 
@@ -350,7 +393,7 @@ mod tests {
     #[test]
     fn shell_labels_drop_launchers_and_keep_meaningful_directory_changes() {
         let cwd = Path::new("/work/sun rise");
-        let label = |cmd: &str| Label::of(&ToolCall::new(None, "bash", Some(cmd)), cwd);
+        let label = |cmd: &str| Label::new("bash", Some(cmd), cwd);
         assert_eq!(
             label(r#"/run/current-system/sw/bin/bash -lc "cd '/work/sun rise' && cargo test""#)
                 .text,
@@ -365,16 +408,33 @@ mod tests {
             label("cat '/work/sun rise/src/lib.rs'").text,
             "cat 'src/lib.rs'"
         );
-        for cmd in ["rg 'foo|bar' src", "sed -n '3,5p;8p' src/lib.rs"] {
+        for cmd in [
+            "rg 'foo|bar' src",
+            "rg --pretty needle",
+            "find . -xdev",
+            "sed -n '3,5p;8p' src/lib.rs",
+        ] {
             assert_ne!(label(cmd).activity, Activity::Other, "{cmd}");
         }
         for cmd in [
             "cat x && cargo test",
             "rg test > result",
             "find . -exec git status +",
+            "fd needle -xcommand",
+            "fd -Hx cargo test",
             "sed -n 'w output' input",
         ] {
             assert_eq!(label(cmd).activity, Activity::Other, "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_file_header_and_header_like_source_lines_have_distinct_counts() {
+        assert_eq!(
+            diff_lines(
+                "--- a/file\n+++ b/file\n@@ -1 +1 @@\n--- old\n+++ new\n--- a/other\n+++ b/other\n@@ -0,0 +1 @@\n+another"
+            ),
+            (2, 1)
+        );
     }
 }

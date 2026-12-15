@@ -84,6 +84,10 @@ const EARLIER_STEP_OPENING_REFUSAL: &str =
 
 const _: () = assert!(COMMANDS_MAX > 0);
 const _: () = assert!(WORKERS_MAX >= FLOWS_MAX);
+const _: () = assert!(
+    crate::agy_auth::AuthEnvVar::ALL.len() + 2 <= lune_protocol::MUX_ENV_VARS_MAX,
+    "a step can pass its stamp and subject alongside all harness auth variables"
+);
 const _: () = assert!(WORKER_QUEUE_MAX >= WORKERS_MAX);
 const _: () = assert!(WORKER_DRAIN_MAX > 0);
 const _: () = assert!(EFFECTS_DISPATCH_MAX > 0);
