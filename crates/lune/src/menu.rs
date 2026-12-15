@@ -232,11 +232,12 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 7] = [
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
     (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::char(Section::Orchestrators.key()), "Orchestrators"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
@@ -2949,6 +2950,7 @@ impl Context {
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::TalkSpeaks => Offer::TalkSpeaks,
@@ -5925,11 +5927,22 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
-pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
-    const ITEMS: [(char, &str, &str, &str); 3] = [
-        (SIDEBAR_MENU, "Space", " commands", " cmd"),
-        (Command::Search.key(), "/", " search", " find"),
-        (ALL_KEYS, "?", " keys", " keys"),
+pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<KeyEvent>) {
+    let navigate = match showing {
+        Showing::Work => (
+            KeyCode::Char(Command::Search.key()),
+            "/",
+            " search",
+            " find",
+        ),
+        Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
+            (KeyCode::Tab, "Tab", " next", " next")
+        }
+    };
+    let items = [
+        (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
+        navigate,
+        (KeyCode::Char(ALL_KEYS), "?", " keys", " keys"),
     ];
     const {
         assert!(SIDEBAR_MENU == ' ');
@@ -5942,17 +5955,17 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let candidates: [(&str, [Option<&str>; 3]); 3] = [
         (
             " · ",
-            [Some(ITEMS[0].2), Some(ITEMS[1].2), Some(ITEMS[2].2)],
+            [Some(items[0].2), Some(items[1].2), Some(items[2].2)],
         ),
         (
             " · ",
-            [Some(ITEMS[0].3), Some(ITEMS[1].3), Some(ITEMS[2].3)],
+            [Some(items[0].3), Some(items[1].3), Some(items[2].3)],
         ),
         (" · ", [None, None, None]),
     ];
     let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
         let mut total = 0;
-        for (at, ((_, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+        for (at, ((_, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
             if at > 0 {
                 total += separator.width();
             }
@@ -5970,7 +5983,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, ((key, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+    for (at, ((key, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
         if at > 0 {
             spans.push(Span::styled(separator, dim));
             column += separator.width();
@@ -5983,7 +5996,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
             spans.push(Span::styled(label, dim));
         }
         if column <= width {
-            spots.add(0, start..column, KeyEvent::from(KeyCode::Char(*key)));
+            spots.add(0, start..column, KeyEvent::from(*key));
         }
     }
     if measure(&(separator, labels)) <= room {
@@ -7232,16 +7245,27 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
+        let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
+        let hint = hint.to_string();
+        let tab = hint.find("Tab next").unwrap();
+        let column = hint[..tab].width().try_into().unwrap();
         assert_eq!(
-            sidebar_hint(35).0.to_string(),
+            spots.at(ratatui::layout::Position::new(column, 0)),
+            Some(&KeyEvent::from(KeyCode::Tab))
+        );
+        assert_eq!(
+            sidebar_hint(35, Showing::Work).0.to_string(),
             " Space commands · / search · ? keys"
         );
         assert_eq!(
-            sidebar_hint(31).0.to_string(),
+            sidebar_hint(31, Showing::Work).0.to_string(),
             " Space cmd · / find · ? keys"
         );
-        assert_eq!(sidebar_hint(16).0.to_string(), " Space · / · ?");
-        let (_, narrow_spots) = sidebar_hint(4);
+        assert_eq!(
+            sidebar_hint(16, Showing::Work).0.to_string(),
+            " Space · / · ?"
+        );
+        let (_, narrow_spots) = sidebar_hint(4, Showing::Work);
         assert!(
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
