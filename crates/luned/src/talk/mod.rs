@@ -607,7 +607,7 @@ enum Command {
     UserInput {
         at: SystemTime,
     },
-    JournalEvent(Noted),
+    JournalEvent(Box<Noted>),
     BriefFinished {
         trigger: BriefTrigger,
         at: SystemTime,
@@ -693,7 +693,7 @@ impl TalkHandle {
                 if !is_push_journal_kind(noted.kind) {
                     return;
                 }
-                match journal_tx.try_send(Command::JournalEvent(noted.clone())) {
+                match journal_tx.try_send(Command::JournalEvent(Box::new(noted.clone()))) {
                     Ok(()) | Err(TrySendError::Disconnected(_)) => {}
                     Err(TrySendError::Full(_)) => {
                         log::say("talk: journal channel full; dropped pause event");
@@ -1219,20 +1219,26 @@ mod tests {
 
         handle
             .tx
-            .send(Command::JournalEvent(dirty.clone()))
+            .send(Command::JournalEvent(Box::new(dirty.clone())))
             .unwrap();
         handle
             .tx
-            .send(Command::JournalEvent(dirty.clone()))
+            .send(Command::JournalEvent(Box::new(dirty.clone())))
             .unwrap();
-        handle.tx.send(Command::JournalEvent(rate_limited)).unwrap();
         handle
             .tx
-            .send(Command::JournalEvent(
+            .send(Command::JournalEvent(Box::new(rate_limited)))
+            .unwrap();
+        handle
+            .tx
+            .send(Command::JournalEvent(Box::new(
                 Noted::of(Kind::FlowLanded).worktree("/w/lune/feat"),
-            ))
+            )))
             .unwrap();
-        handle.tx.send(Command::JournalEvent(dirty)).unwrap();
+        handle
+            .tx
+            .send(Command::JournalEvent(Box::new(dirty)))
+            .unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1309,7 +1315,7 @@ mod tests {
 
         handle
             .tx
-            .send(Command::JournalEvent(dirty.clone()))
+            .send(Command::JournalEvent(Box::new(dirty.clone())))
             .unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1317,7 +1323,10 @@ mod tests {
             .unwrap();
         let _ = rt.block_on(handle.brief());
 
-        handle.tx.send(Command::JournalEvent(dirty)).unwrap();
+        handle
+            .tx
+            .send(Command::JournalEvent(Box::new(dirty)))
+            .unwrap();
         let _ = rt.block_on(handle.brief());
         assert!(transport.0.load(Ordering::SeqCst));
         let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);

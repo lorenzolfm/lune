@@ -1663,9 +1663,11 @@ fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
         TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
         TalkTools::Interactive => &TALK_ALLOWED_COMMANDS,
     };
-    let mut tools = Vec::with_capacity(prefixes.len() + 2);
+    let mut tools = Vec::with_capacity(prefixes.len() + 4);
     tools.push("Bash(lune talk)".to_owned());
     tools.push("Bash(lune talk --briefed)".to_owned());
+    tools.push("Bash(lune needs)".to_owned());
+    tools.push("Bash(lune needs --json)".to_owned());
     tools.extend(prefixes.iter().map(|command| format!("Bash({command}:*)")));
     tools
 }
@@ -4296,9 +4298,16 @@ console.log(JSON.stringify({ entries, results }));
                 .any(|w| w == ["--resume", id.as_str()])
         );
         assert!(brief_args.iter().any(|arg| arg == "Bash(lune journal:*)"));
+        assert!(brief_args.iter().any(|arg| arg == "Bash(lune needs)"));
+        assert!(
+            brief_args
+                .iter()
+                .any(|arg| arg == "Bash(lune needs --json)")
+        );
         assert!(brief_args.iter().any(|arg| arg == "Bash(df:*)"));
         for forbidden in [
             "Bash(lune talk:*)",
+            "Bash(lune needs:*)",
             "Bash(lune prune:*)",
             "Bash(lune flow abort:*)",
             "Bash(lune flow resume:*)",
