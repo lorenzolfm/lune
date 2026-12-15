@@ -148,7 +148,7 @@ pub fn start(
 ) -> io::Result<SyncSender<Command>> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
     let journal_tx = tx.clone();
-    journal::subscribe(move |noted| {
+    journal::subscribe(journal::SubscriberId::Orchestrators, move |noted| {
         if !pacer::is_early_wake_event(noted.kind) {
             return;
         }

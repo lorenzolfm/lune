@@ -78,7 +78,8 @@ struct WorkView: View {
         }
         .navigationDestination(item: $tackling) { marked in
             AskView(
-                place: AskPlace(machine: machine, cwd: project.dir, title: project.tag.name),
+                place: AskPlace(
+                    machine: machine, target: .folder(project.dir), title: project.tag.name),
                 opening: .tackle(marked: marked, asked: marked.asked))
         }
         .refreshable { await load() }

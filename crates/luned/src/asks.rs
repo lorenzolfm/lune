@@ -22,6 +22,7 @@ use crate::headless::{self, Harness, NonEmpty};
 use crate::mux;
 use crate::program::{self, Wanted};
 use crate::state;
+use crate::talk::{self, HeadlessSession};
 use crate::transcripts::{SESSION_ID_BYTES_MAX, SessionId};
 use crate::trust::TrustHarness;
 use crate::work::{self, Item};
@@ -56,9 +57,13 @@ const _: () = assert!(
     SYSTEM.len() + SKILL.len() + HIGHLIGHTED_BYTES_MAX + 4 < 64 * 1024,
     "general system prompt fits within OS argv limits"
 );
+const _: () = assert!(
+    TALK_SYSTEM.len() + talk::SKILL.len() + SKILL.len() + 4 < 64 * 1024,
+    "talk system prompt fits within OS argv limits"
+);
 const _: () = assert!(SESSIONS_PER_MODE_MAX > 0);
 const _: () = assert!(
-    SESSIONS_BYTES_MAX >= SESSIONS_PER_MODE_MAX * 2 * SESSION_LINE_BYTES_MAX,
+    SESSIONS_BYTES_MAX >= SESSIONS_PER_MODE_MAX * 3 * SESSION_LINE_BYTES_MAX,
     "serialized session ledger always fits within SESSIONS_BYTES_MAX"
 );
 const _: () = assert!(LINES_QUEUED_MAX > 0);
@@ -99,6 +104,37 @@ pub const ALLOWED_COMMANDS: [&str; 11] = [
     "git worktree add",
     "git worktree list",
 ];
+
+pub const TALK_ALLOWED_COMMANDS: [&str; 23] = [
+    "lune talk",
+    "lune journal",
+    "lune flow list",
+    "lune flow status",
+    "lune flow resume",
+    "lune flow retry",
+    "lune flow abort",
+    "lune flow takeover",
+    "lune flow start",
+    "lune agents",
+    "lune start",
+    "lune ask",
+    "lune prune",
+    "gh pr list",
+    "gh pr view",
+    "gh pr checks",
+    "gh search prs",
+    "gh search issues",
+    "gh issue view",
+    "gh issue list",
+    "timeout 60 agy usage",
+    "agy usage",
+    "df",
+];
+
+pub const TALK_SYSTEM: &str = "You are lune's Talk: one lasting conversation with the user about \
+    all the work lune runs for them. Follow the lune-talk skill on every turn and the lune skill \
+    for lune commands. Run one command in each call to Bash, with nothing around it: no $(…), no \
+    pipes, no && and no ;. Report outcomes faithfully.";
 
 pub const SKILL: &str = include_str!("../../../skills/lune/SKILL.md");
 
@@ -183,10 +219,10 @@ const fn valid_command_prefix(prefix: &str) -> bool {
     true
 }
 
-const fn all_allowed_commands_valid() -> bool {
+const fn all_commands_valid(commands: &[&str]) -> bool {
     let mut index = 0;
-    while index < ALLOWED_COMMANDS.len() {
-        if !valid_command_prefix(ALLOWED_COMMANDS[index]) {
+    while index < commands.len() {
+        if !valid_command_prefix(commands[index]) {
             return false;
         }
         index += 1;
@@ -204,8 +240,16 @@ const _: () = assert!(
     "ask box allows at least one command"
 );
 const _: () = assert!(
-    all_allowed_commands_valid(),
+    all_commands_valid(&ALLOWED_COMMANDS),
     "each allowed command prefix is non-empty, trimmed, and holds no shell or control character"
+);
+const _: () = assert!(
+    !TALK_ALLOWED_COMMANDS.is_empty(),
+    "talk allows at least one command"
+);
+const _: () = assert!(
+    all_commands_valid(&TALK_ALLOWED_COMMANDS),
+    "each talk command prefix is non-empty, trimmed, and holds no shell or control character"
 );
 const _: () = assert!(!DENIED.is_empty(), "denied reason is not empty");
 const _: () = assert!(!ENTRY.is_empty(), "gate entry name is not empty");
@@ -324,6 +368,7 @@ impl PromptText {
 pub enum AskMode {
     General,
     Review,
+    Talk,
 }
 
 impl AskMode {
@@ -331,6 +376,7 @@ impl AskMode {
         match self {
             AskMode::General => "general",
             AskMode::Review => "review",
+            AskMode::Talk => "talk",
         }
     }
 
@@ -338,6 +384,7 @@ impl AskMode {
         match label {
             "general" => Some(AskMode::General),
             "review" => Some(AskMode::Review),
+            "talk" => Some(AskMode::Talk),
             _ => None,
         }
     }
@@ -360,6 +407,7 @@ struct SessionEntries {
     modes: HashMap<SessionId, AskMode>,
     review: VecDeque<SessionId>,
     general: VecDeque<SessionId>,
+    talk: VecDeque<SessionId>,
 }
 
 impl SessionEntries {
@@ -380,6 +428,7 @@ impl SessionEntries {
         let queue = match mode {
             AskMode::Review => &mut self.review,
             AskMode::General => &mut self.general,
+            AskMode::Talk => &mut self.talk,
         };
         queue.push_back(session);
         while queue.len() > SESSIONS_PER_MODE_MAX {
@@ -389,7 +438,7 @@ impl SessionEntries {
         }
         assert_eq!(
             self.modes.len(),
-            self.review.len() + self.general.len(),
+            self.review.len() + self.general.len() + self.talk.len(),
             "session ledger map and queues stay in sync"
         );
         assert!(
@@ -400,11 +449,20 @@ impl SessionEntries {
             self.general.len() <= SESSIONS_PER_MODE_MAX,
             "general session ledger stays within SESSIONS_PER_MODE_MAX"
         );
+        assert!(
+            self.talk.len() <= SESSIONS_PER_MODE_MAX,
+            "talk session ledger stays within SESSIONS_PER_MODE_MAX"
+        );
     }
 
     fn serialize(&self) -> String {
         let mut out = String::new();
-        for id in self.review.iter().chain(self.general.iter()) {
+        for id in self
+            .review
+            .iter()
+            .chain(self.general.iter())
+            .chain(self.talk.iter())
+        {
             if let Some(mode) = self.modes.get(id) {
                 out.push_str(mode.label());
                 out.push(' ');
@@ -638,6 +696,10 @@ enum AskKind {
         turn: Turn,
         harness: CommandHarness,
         marked: Marked,
+    },
+    Talk {
+        words: Said,
+        turn: Turn,
     },
     Review {
         turn: ReviewTurn,
@@ -976,18 +1038,33 @@ impl Asked {
         ReviewAsk::follow_up(cwd, resumed, words, harness).map(Asked::from)
     }
 
+    pub fn talk_turn(words: &str, turn: Turn) -> Result<Asked, String> {
+        let words = parse_trimmed_said("words", words, "nothing asked")?;
+        Ok(Asked {
+            cwd: None,
+            kind: AskKind::Talk { words, turn },
+        })
+    }
+
     #[must_use]
     pub const fn mode(&self) -> AskMode {
         match &self.kind {
             AskKind::General { .. } => AskMode::General,
+            AskKind::Talk { .. } => AskMode::Talk,
             AskKind::Review { .. } | AskKind::LegacyReview { .. } => AskMode::Review,
         }
+    }
+
+    #[must_use]
+    pub const fn is_talk(&self) -> bool {
+        matches!(&self.kind, AskKind::Talk { .. })
     }
 
     #[must_use]
     pub const fn runner(&self) -> Harness {
         match &self.kind {
             AskKind::General { harness, .. } => harness.harness(),
+            AskKind::Talk { .. } => Harness::ClaudeCode,
             AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => *harness,
         }
     }
@@ -998,7 +1075,8 @@ impl Asked {
             AskKind::General { resumed, .. } | AskKind::LegacyReview { resumed, .. } => {
                 resumed.as_ref()
             }
-            AskKind::Review {
+            AskKind::Talk { .. }
+            | AskKind::Review {
                 turn: ReviewTurn::Start { .. },
                 ..
             } => None,
@@ -1022,7 +1100,31 @@ impl Asked {
             marked_pulls,
             review_only,
             harness,
+            talk,
         } = request;
+        if talk {
+            if review_only {
+                return Err("talk: talk and review_only cannot both be set".to_owned());
+            }
+            if cwd.is_some() {
+                return Err("talk: runs in lune's Talk folder, not a chosen cwd".to_owned());
+            }
+            if resumed.is_some() {
+                return Err(
+                    "talk: lune resolves the Talk session itself; do not pass resumed".to_owned(),
+                );
+            }
+            if !marked_issues.is_empty() || !marked_pulls.is_empty() {
+                return Err("talk: marked issues and pull requests are not allowed".to_owned());
+            }
+            if !highlighted.is_empty() {
+                return Err("talk: highlighted text is not allowed".to_owned());
+            }
+            let _ = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+            let turn = Turn::new(turn, before)?;
+            let asked = Asked::talk_turn(&words, turn)?;
+            return Ok((on, asked));
+        }
         let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
         let resumed = match resumed {
             None => None,
@@ -1095,6 +1197,21 @@ impl Asked {
                 marked_pulls: marked.pulls().map(|number| number.get().get()).collect(),
                 review_only: false,
                 harness: Some(harness.harness().to_api().into()),
+                talk: false,
+            }),
+            AskKind::Talk { words, turn } => AskWire::General(AskRequest {
+                on,
+                cwd: None,
+                words: words.as_str().to_owned(),
+                resumed: None,
+                highlighted: String::new(),
+                turn: turn.key(),
+                before: turn.before(),
+                marked_issues: Vec::new(),
+                marked_pulls: Vec::new(),
+                review_only: false,
+                harness: Some(Harness::ClaudeCode.to_api().into()),
+                talk: true,
             }),
             AskKind::Review { turn, harness } => AskWire::Review(
                 ReviewAsk {
@@ -1120,6 +1237,7 @@ impl Asked {
                 marked_pulls: Vec::new(),
                 review_only: true,
                 harness: Some(harness.to_api().into()),
+                talk: false,
             }),
         }
     }
@@ -1150,6 +1268,7 @@ impl Asked {
                     marked_pulls: Vec::new(),
                     review_only: true,
                     harness: request.harness,
+                    talk: false,
                 }
             }
         }
@@ -1160,6 +1279,7 @@ impl Asked {
 pub(crate) enum AskTrustTarget {
     WorktreeCwd { harness: TrustHarness, cwd: PathBuf },
     BareFolder { harness: TrustHarness },
+    TalkFolder,
 }
 
 impl Asked {
@@ -1174,6 +1294,7 @@ impl Asked {
                     cwd,
                 })
             }
+            AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
             AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => {
                 match TrustHarness::of_harness(*harness)? {
                     TrustHarness::Antigravity => Some(AskTrustTarget::BareFolder {
@@ -1192,6 +1313,16 @@ impl Asked {
     }
 
     pub(crate) fn talk(&self, wanted: &Wanted, hear: &dyn Fn(Step)) -> Option<Result<(), String>> {
+        self.talk_with_gate(wanted, None, hear)
+    }
+
+    pub(crate) fn talk_with_gate(
+        &self,
+        wanted: &Wanted,
+        turn_gate: Option<&Arc<Mutex<()>>>,
+        hear: &dyn Fn(Step),
+    ) -> Option<Result<(), String>> {
+        let _guard = turn_gate.map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
         let run = match self.run() {
             Ok(run) => run,
             Err(why) => return Some(Err(why)),
@@ -1250,6 +1381,24 @@ impl Asked {
                     reader: Reader::pi_gated(),
                     stdin: told(marked, words.as_str()),
                     gate: Some(gate),
+                })
+            }
+            AskKind::Talk { words, turn } => {
+                let root = talk::folder()?;
+                let folder = talk::Folder::at(root);
+                let failed = |error: io::Error| {
+                    format!("Talk's folder {}: {error}", folder.root().display())
+                };
+                folder.prepare().map_err(failed)?;
+                let session = folder
+                    .resolve_headless_session(talk::transcript)
+                    .map_err(failed)?;
+                let command = claude_talk(folder.root(), &session, Some(*turn));
+                Ok(Run {
+                    command,
+                    reader: Reader::Claude,
+                    stdin: words.as_str().to_owned(),
+                    gate: None,
                 })
             }
             AskKind::Review { turn, harness } => {
@@ -1467,6 +1616,99 @@ fn claude_allowed_tools() -> Vec<String> {
         .into_iter()
         .map(|command| format!("Bash({command}:*)"))
         .collect()
+}
+
+fn claude_talk_allowed_tools() -> Vec<String> {
+    let mut tools = Vec::with_capacity(TALK_ALLOWED_COMMANDS.len() + 2);
+    tools.push("Bash(lune talk)".to_owned());
+    tools.push("Bash(lune talk --briefed)".to_owned());
+    tools.extend(
+        TALK_ALLOWED_COMMANDS
+            .into_iter()
+            .map(|command| format!("Bash({command}:*)")),
+    );
+    tools
+}
+
+fn talk_system() -> String {
+    format!("{TALK_SYSTEM}\n\n{}\n\n{SKILL}", talk::SKILL)
+}
+
+fn claude_talk(folder: &Path, session: &HeadlessSession, turn: Option<Turn>) -> Command {
+    let mut claude = Asked::claude_base();
+    claude.args([
+        "--tools",
+        "Bash",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    claude.arg("--append-system-prompt").arg(talk_system());
+    match session {
+        HeadlessSession::Resumed(id) => {
+            claude.args(["--resume", id.as_str()]);
+        }
+        HeadlessSession::Fresh(id) => {
+            claude.args(["--session-id", id.as_str()]);
+        }
+    }
+    claude
+        .arg("--allowedTools")
+        .args(claude_talk_allowed_tools());
+    if let Some(turn) = turn {
+        turn.name_in(&mut claude);
+    }
+    Asked::placed_env(&mut claude);
+    claude.current_dir(folder);
+    claude
+}
+
+pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, String), String> {
+    let failed = |error: io::Error| format!("Talk's folder {}: {error}", folder.root().display());
+    folder.prepare().map_err(failed)?;
+    let resolved = folder
+        .resolve_headless_session(talk::transcript)
+        .map_err(failed)?;
+    let session = resolved.session().clone();
+    let command = claude_talk(folder.root(), &resolved, None);
+    let wanted = Wanted::always();
+    let said = Mutex::new(String::new());
+    let hear = |step: Step| {
+        if let Step::Said(text) = step {
+            let mut out = said.lock().unwrap_or_else(PoisonError::into_inner);
+            if !out.is_empty() && !text.is_empty() {
+                out.push('\n');
+            }
+            if out.len() < talk::store::BRIEF_BYTES_MAX {
+                let remaining = talk::store::BRIEF_BYTES_MAX - out.len();
+                let take = if text.len() <= remaining {
+                    text.len()
+                } else {
+                    (0..=remaining)
+                        .rfind(|&at| text.is_char_boundary(at))
+                        .unwrap_or(0)
+                };
+                out.push_str(&text[..take]);
+            }
+        }
+    };
+    let outcome = talk(
+        command,
+        Reader::Claude,
+        talk::BRIEF,
+        TURN,
+        LINES_PER_TURN_MAX,
+        &wanted,
+        &hear,
+    );
+    match outcome {
+        Some(Ok(())) => Ok((
+            session,
+            said.into_inner().unwrap_or_else(PoisonError::into_inner),
+        )),
+        Some(Err(why)) => Err(why),
+        None => Err("talk brief turn was cancelled".to_owned()),
+    }
 }
 
 fn gate() -> io::Result<NamedTempFile> {
@@ -2613,7 +2855,7 @@ mod tests {
                 };
                 let other = match expected {
                     AskMode::Review => AskMode::General,
-                    AskMode::General => AskMode::Review,
+                    AskMode::General | AskMode::Talk => AskMode::Review,
                 };
                 assert!(persisted.check_resume(&id, expected).is_ok());
                 assert!(
@@ -3861,6 +4103,7 @@ console.log(JSON.stringify({ entries, results }));
             marked_pulls: Vec::new(),
             review_only: true,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
+            talk: false,
         })
         .unwrap();
         assert_eq!(
@@ -3883,6 +4126,7 @@ console.log(JSON.stringify({ entries, results }));
             marked_pulls: Vec::new(),
             review_only: true,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
+            talk: false,
         })
         .unwrap();
         assert_eq!(claude_review_no_cwd.trust_target(), None);
@@ -3899,6 +4143,7 @@ console.log(JSON.stringify({ entries, results }));
             marked_pulls: Vec::new(),
             review_only: true,
             harness: Some(crate::api::Harness::Antigravity.into()),
+            talk: false,
         })
         .unwrap();
         assert_eq!(
@@ -3906,6 +4151,73 @@ console.log(JSON.stringify({ entries, results }));
             Some(AskTrustTarget::BareFolder {
                 harness: TrustHarness::Antigravity,
             })
+        );
+    }
+
+    #[test]
+    fn talk_ask_validates_fields_and_builds_session_scoped_claude_command() {
+        let base = AskRequest {
+            words: "brief me".to_owned(),
+            turn: 11,
+            talk: true,
+            ..Default::default()
+        };
+        let (_, parsed) = Asked::of(base.clone()).unwrap();
+        assert!(parsed.is_talk());
+        assert_eq!(parsed.mode(), AskMode::Talk);
+        assert_eq!(parsed.runner(), Harness::ClaudeCode);
+        assert_eq!(parsed.resumed(), None);
+        assert_eq!(parsed.trust_target(), Some(AskTrustTarget::TalkFolder));
+        assert_eq!(Asked::of(parsed.asked(None)).unwrap().1, parsed);
+
+        for invalid in [
+            AskRequest {
+                review_only: true,
+                ..base.clone()
+            },
+            AskRequest {
+                cwd: Some("/tmp".to_owned()),
+                ..base.clone()
+            },
+            AskRequest {
+                resumed: Some("7c22".to_owned()),
+                ..base.clone()
+            },
+            AskRequest {
+                marked_issues: vec![1],
+                ..base.clone()
+            },
+            AskRequest {
+                marked_pulls: vec![2],
+                ..base.clone()
+            },
+            AskRequest {
+                highlighted: "diff".to_owned(),
+                ..base.clone()
+            },
+        ] {
+            assert!(Asked::of(invalid.clone()).is_err(), "{invalid:?}");
+        }
+
+        let dir = Path::new("/state/lune/Talk");
+        let id = talk::Session::of_bytes([0xcd; 16]);
+        let fresh = claude_talk(dir, &HeadlessSession::Fresh(id.clone()), None);
+        assert_eq!(fresh.get_current_dir(), Some(dir));
+        let fresh_args = args(&fresh);
+        assert!(
+            fresh_args
+                .windows(2)
+                .any(|w| w == ["--session-id", id.as_str()])
+        );
+        assert!(fresh_args.iter().any(|arg| arg == "Bash(lune talk)"));
+        assert!(fresh_args.iter().any(|arg| arg == "Bash(lune journal:*)"));
+
+        let resumed = claude_talk(dir, &HeadlessSession::Resumed(id.clone()), None);
+        let resumed_args = args(&resumed);
+        assert!(
+            resumed_args
+                .windows(2)
+                .any(|w| w == ["--resume", id.as_str()])
         );
     }
 }

@@ -2,12 +2,26 @@ import GameController
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
 struct AskPlace: Identifiable, Hashable {
     let machine: String?
-    let cwd: String?
+    let target: AskTarget
     let title: String
 
     var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
 }
 
 enum Opening {
@@ -35,6 +49,7 @@ struct AskView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var turns: [Turn] = []
+    @State private var brief: TalkBrief?
     @State private var outbox = Outbox()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
@@ -43,10 +58,25 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if turns.isEmpty {
+            if place.isTalk, let text = preparedBrief {
+                Section {
+                    Text(LocalizedStringKey(text)).textSelection(.enabled)
+                } header: {
+                    Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+                }
+            }
+            if place.isTalk, isPreparingBrief {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text("Preparing brief…").foregroundStyle(Palette.mute)
+                }
+            }
+            if showEmptyHint {
                 Text(
-                    place.cwd.map { "Claude answers in \($0)" }
-                        ?? "Claude answers in your home folder"
+                    place.isTalk
+                        ? "Talk to lune"
+                        : (place.cwd.map { "Claude answers in \($0)" }
+                            ?? "Claude answers in your home folder")
                 )
                 .foregroundStyle(Palette.mute)
             }
@@ -75,7 +105,7 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if place.cwd != nil || opening != nil {
+            if !place.isTalk || opening != nil {
                 Button("Done") { dismiss() }
             }
         }
@@ -94,7 +124,16 @@ struct AskView: View {
             .background(Palette.surface)
         }
         .onDisappear { typing = false }
+        .refreshable {
+            if place.isTalk {
+                await loadBrief()
+            }
+        }
         .task {
+            if place.isTalk {
+                await loadBrief()
+                return
+            }
             guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
                 return
             }
@@ -105,6 +144,19 @@ struct AskView: View {
                 turns.append(Turn(words: asked, failed: reason(error)))
             }
         }
+    }
+
+    private var preparedBrief: String? {
+        guard let text = brief?.brief, !text.isEmpty else { return nil }
+        return text
+    }
+
+    private var isPreparingBrief: Bool {
+        brief?.preparing == true
+    }
+
+    private var showEmptyHint: Bool {
+        turns.isEmpty && (!place.isTalk || (preparedBrief == nil && !isPreparingBrief))
     }
 
     private var box: some View {
@@ -136,10 +188,27 @@ struct AskView: View {
         }
     }
 
+    private func loadBrief() async {
+        do {
+            brief = try await luned.talkBrief(on: place.machine)
+        } catch {
+            // Leave any previously shown brief in place when offline.
+        }
+    }
+
     private func conversed() throws -> Conversation {
-        let conversation = try conversation ?? luned.converse(on: place.machine, in: place.cwd)
-        self.conversation = conversation
-        return conversation
+        if let conversation {
+            return conversation
+        }
+        let started: Conversation =
+            switch place.target {
+            case .talk:
+                try luned.talk(on: place.machine)
+            case .folder(let cwd):
+                try luned.converse(on: place.machine, in: cwd)
+            }
+        self.conversation = started
+        return started
     }
 
     private func send() {

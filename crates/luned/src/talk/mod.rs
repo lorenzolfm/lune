@@ -1,0 +1,1065 @@
+pub mod config;
+pub mod push;
+pub mod schedule;
+pub mod store;
+pub mod tz;
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use lune_domain::agent::Harness;
+use lune_domain::mux::TerminalKey;
+use lune_domain::projects::{Argv, Dir};
+use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::telemetry::parse_rfc3339_utc;
+use tokio::sync::oneshot;
+
+use crate::answers;
+use crate::asks;
+use crate::core;
+use crate::journal::{self, Kind, Noted, SubscriberId};
+use crate::log;
+use crate::state;
+use crate::tasks;
+use crate::transcripts;
+use crate::watch::Troubles;
+
+use config::CachedConfig;
+use push::{NoopTransport, PushDeduper, PushTransport};
+use schedule::{BriefTrigger, Now, Scheduler};
+use store::{PreparedBrief, ProactiveStore, StoredProactive, load_brief, save_brief};
+
+pub use schedule::AWAY;
+
+pub const FOLDER: &str = "Talk";
+
+pub const SKILL: &str = include_str!("../../../../skills/lune-talk/SKILL.md");
+
+pub const BRIEF: &str = "brief me";
+
+const SESSION: &str = "session";
+const LAST_TALK: &str = "last-talk";
+const SPEAKS: &str = "speaks";
+const HANDS_FREE: &str = "hands-free";
+const INTERRUPTS: &str = "interrupt";
+
+const KEPT_BYTES_MAX: u64 = 128;
+const PROJECTS_LOOKED_MAX: usize = 4096;
+const UUID_BYTES: usize = 36;
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+const CHANNEL_CAP: usize = 128;
+const DRAIN_MAX: usize = 64;
+const TICK: Duration = Duration::from_secs(2);
+const TRANSCRIPT_FALLBACK_CHARS_MAX: usize = 16_000;
+
+const MEMORY: &str = "\
+# Talk
+
+This is lune's Talk: one lasting conversation with the user about the work lune
+runs for them. lune made this folder and keeps it: it holds no project.
+
+Follow the lune-talk skill on every turn, and the lune skill for the `lune`
+commands. When the user's first words are \"brief me\", give the brief as the
+lune-talk skill says.
+";
+
+const SETTINGS: &str = r#"{
+  "permissions": {
+    "allow": [
+      "Bash(lune talk)",
+      "Bash(lune talk --briefed)",
+      "Bash(lune journal:*)",
+      "Bash(lune needs)",
+      "Bash(lune needs --json)",
+      "Bash(lune flow list:*)",
+      "Bash(lune flow status:*)",
+      "Bash(lune agents:*)",
+      "Bash(gh pr list:*)",
+      "Bash(gh pr view:*)",
+      "Bash(gh pr checks:*)",
+      "Bash(gh search prs:*)",
+      "Bash(gh search issues:*)",
+      "Bash(gh issue view:*)",
+      "Bash(gh issue list:*)",
+      "Bash(timeout 60 agy usage:*)",
+      "Bash(agy usage:*)",
+      "Bash(df:*)"
+    ]
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lune talk --asked || true"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lune talk --answered"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+
+const _: () = assert!(AWAY.as_secs() > 0);
+const _: () = assert!(KEPT_BYTES_MAX as usize > UUID_BYTES);
+const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
+const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
+const _: () = assert!(CHANNEL_CAP > 0);
+const _: () = assert!(DRAIN_MAX > 0);
+const _: () = assert!(!TICK.is_zero());
+
+fn marked(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn mark(root: &Path, name: &str, marked: bool) -> io::Result<()> {
+    let path = root.join(name);
+    if marked {
+        fs::create_dir_all(root)?;
+        return fs::write(path, "");
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn folder() -> Result<PathBuf, String> {
+    let folder =
+        state::path(FOLDER).map_err(|unset| format!("lune has no Talk folder: {unset}"))?;
+    Ok(resolved(&folder))
+}
+
+#[must_use]
+pub fn resolved(folder: &Path) -> PathBuf {
+    assert!(folder.is_absolute(), "lune's state folder is absolute");
+    for there in folder.ancestors() {
+        let Ok(real) = fs::canonicalize(there) else {
+            continue;
+        };
+        let below = folder
+            .strip_prefix(there)
+            .expect("an ancestor of a path begins it");
+        if below.as_os_str().is_empty() {
+            return real;
+        }
+        return real.join(below);
+    }
+    folder.to_owned()
+}
+
+pub fn dir() -> Result<Dir, String> {
+    let folder = folder()?;
+    let utf8 = folder
+        .to_str()
+        .ok_or_else(|| format!("the Talk folder {} is not UTF-8", folder.display()))?;
+    Dir::parse(utf8)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session(String);
+
+impl Session {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Session> {
+        let bytes = text.as_bytes();
+        if bytes.len() != UUID_BYTES {
+            return None;
+        }
+        let dashed = |at: usize| matches!(at, 8 | 13 | 18 | 23);
+        let fits = bytes.iter().enumerate().all(|(at, byte)| {
+            if dashed(at) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+            }
+        });
+        fits.then(|| Session(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn of_bytes(mut bytes: [u8; 16]) -> Session {
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex: String = bytes
+            .iter()
+            .flat_map(|byte| {
+                [
+                    DIGITS[usize::from(byte >> 4)],
+                    DIGITS[usize::from(byte & 0x0f)],
+                ]
+            })
+            .map(char::from)
+            .collect();
+        let text = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        let session = Session::parse(&text).expect("a v4 uuid spelled in hex parses");
+        assert_eq!(session.0.len(), UUID_BYTES);
+        session
+    }
+
+    fn drawn() -> io::Result<Session> {
+        let mut bytes = [0u8; 16];
+        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(Session::of_bytes(bytes))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Open,
+    Fresh,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Starts {
+    Resumed(Session),
+    Fresh {
+        session: Session,
+        before: Option<Seed>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seed {
+    pub session: Session,
+    pub transcript: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening {
+    pub starts: Starts,
+    pub brief: bool,
+}
+
+impl Opening {
+    #[must_use]
+    pub fn argv(&self) -> Argv {
+        let mut words = vec!["claude".to_owned()];
+        match &self.starts {
+            Starts::Resumed(session) => {
+                words.extend(["--resume".to_owned(), session.to_string()]);
+            }
+            Starts::Fresh { session, .. } => {
+                words.extend(["--session-id".to_owned(), session.to_string()]);
+            }
+        }
+        if let Some(prompt) = self.prompt() {
+            words.extend(["--".to_owned(), prompt]);
+        }
+        Argv::parse(words).expect("Talk's claude command is a command line")
+    }
+
+    fn prompt(&self) -> Option<String> {
+        let seed = match &self.starts {
+            Starts::Fresh {
+                before: Some(seed), ..
+            } => Some(format!(
+                "Talk starts afresh. The last session's transcript is {}: read its last \
+                 400 lines, and say in a few lines what was still open there.",
+                seed.transcript.display()
+            )),
+            Starts::Fresh { before: None, .. } | Starts::Resumed(_) => None,
+        };
+        match (seed, self.brief) {
+            (None, false) => None,
+            (None, true) => Some(BRIEF.to_owned()),
+            (Some(seed), false) => Some(seed),
+            (Some(seed), true) => Some(format!("{seed} Then {BRIEF}.")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadlessSession {
+    Resumed(Session),
+    Fresh(Session),
+}
+
+impl HeadlessSession {
+    #[must_use]
+    pub fn session(&self) -> &Session {
+        match self {
+            HeadlessSession::Resumed(session) | HeadlessSession::Fresh(session) => session,
+        }
+    }
+}
+
+pub struct Folder {
+    root: PathBuf,
+}
+
+impl Folder {
+    #[must_use]
+    pub fn at(root: PathBuf) -> Folder {
+        Folder { root }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn prepare(&self) -> io::Result<()> {
+        let skills = self.root.join(".claude").join("skills");
+        written(&skills.join("lune-talk").join("SKILL.md"), SKILL)?;
+        written(&skills.join("lune").join("SKILL.md"), crate::asks::SKILL)?;
+        written(&self.root.join(".claude").join("settings.json"), SETTINGS)?;
+        written(&self.root.join("CLAUDE.md"), MEMORY)?;
+        Ok(())
+    }
+
+    pub fn session(&self) -> io::Result<Option<Session>> {
+        Ok(kept(&self.root.join(SESSION))?.and_then(|text| Session::parse(&text)))
+    }
+
+    pub fn last_talk(&self) -> io::Result<Option<SystemTime>> {
+        Ok(kept(&self.root.join(LAST_TALK))?.and_then(|text| parse_rfc3339_utc(&text)))
+    }
+
+    pub fn briefed(&self, at: SystemTime) -> io::Result<String> {
+        let stamp = log::utc(at);
+        fs::create_dir_all(&self.root)?;
+        fs::write(self.root.join(LAST_TALK), format!("{stamp}\n"))?;
+        Ok(stamp)
+    }
+
+    pub fn speaks(&self) -> io::Result<bool> {
+        marked(&self.root.join(SPEAKS))
+    }
+
+    pub fn speak(&self, speaks: bool) -> io::Result<()> {
+        mark(&self.root, SPEAKS, speaks)
+    }
+
+    pub fn speak_otherwise(&self) -> io::Result<bool> {
+        let speaks = !self.speaks()?;
+        self.speak(speaks)?;
+        Ok(speaks)
+    }
+
+    pub fn hands_free(&self) -> io::Result<bool> {
+        marked(&self.root.join(HANDS_FREE))
+    }
+
+    pub fn free_hands(&self, free: bool) -> io::Result<()> {
+        if free {
+            self.speak(true)?;
+        }
+        mark(&self.root, HANDS_FREE, free)?;
+        assert!(
+            !free || self.speaks()?,
+            "hands-free Talk speaks its answers"
+        );
+        Ok(())
+    }
+
+    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
+        let free = !self.hands_free()?;
+        self.free_hands(free)?;
+        Ok(free)
+    }
+
+    pub fn interrupts(&self, default: bool) -> io::Result<bool> {
+        match kept(&self.root.join(INTERRUPTS))?.as_deref() {
+            Some("yes") => Ok(true),
+            Some("no") => Ok(false),
+            _ => Ok(default),
+        }
+    }
+
+    pub fn set_interrupts(&self, interrupts: bool) -> io::Result<()> {
+        fs::create_dir_all(&self.root)?;
+        let value = if interrupts { "yes\n" } else { "no\n" };
+        fs::write(self.root.join(INTERRUPTS), value)
+    }
+
+    pub fn interrupt_otherwise(&self, default: bool) -> io::Result<bool> {
+        let interrupts = !self.interrupts(default)?;
+        self.set_interrupts(interrupts)?;
+        Ok(interrupts)
+    }
+
+    pub fn away(&self, now: SystemTime) -> io::Result<bool> {
+        let last = self.last_talk()?;
+        Ok(last.is_none_or(|at| now.duration_since(at).is_ok_and(|away| away >= AWAY)))
+    }
+
+    pub fn opening(
+        &self,
+        asked: Asked,
+        now: SystemTime,
+        transcript_of: impl Fn(&Session) -> Option<PathBuf>,
+    ) -> io::Result<Opening> {
+        let brief = self.away(now)?;
+        let kept = self.session()?;
+        if asked == Asked::Open
+            && let Some(session) = kept.as_ref().filter(|it| transcript_of(it).is_some())
+        {
+            return Ok(Opening {
+                starts: Starts::Resumed(session.clone()),
+                brief,
+            });
+        }
+        let before = match asked {
+            Asked::Fresh => kept.and_then(|session| {
+                let transcript = transcript_of(&session)?;
+                Some(Seed {
+                    session,
+                    transcript,
+                })
+            }),
+            Asked::Open => None,
+        };
+        let session = Session::drawn()?;
+        fs::create_dir_all(&self.root)?;
+        fs::write(self.root.join(SESSION), format!("{session}\n"))?;
+        Ok(Opening {
+            starts: Starts::Fresh { session, before },
+            brief,
+        })
+    }
+
+    /// Resolves the canonical Talk session for a headless turn (proactive brief
+    /// or phone Ask tab). Resumes the kept session when its transcript exists;
+    /// otherwise reuses the kept session ID (or draws and saves a fresh UUID)
+    /// so desktop Talk and phone Talk always share the exact same session.
+    pub fn resolve_headless_session(
+        &self,
+        transcript_of: impl Fn(&Session) -> Option<PathBuf>,
+    ) -> io::Result<HeadlessSession> {
+        if let Some(session) = self.session()? {
+            if transcript_of(&session).is_some() {
+                return Ok(HeadlessSession::Resumed(session));
+            }
+            return Ok(HeadlessSession::Fresh(session));
+        }
+        let session = Session::drawn()?;
+        fs::create_dir_all(&self.root)?;
+        fs::write(self.root.join(SESSION), format!("{session}\n"))?;
+        Ok(HeadlessSession::Fresh(session))
+    }
+}
+
+fn written(path: &Path, text: &str) -> io::Result<()> {
+    match fs::read_to_string(path) {
+        Ok(there) if there == text => return Ok(()),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text)
+}
+
+fn kept(path: &Path) -> io::Result<Option<String>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    file.take(KEPT_BYTES_MAX).read_to_string(&mut text)?;
+    Ok(Some(text.trim().to_owned()))
+}
+
+#[must_use]
+pub fn transcript(session: &Session) -> Option<PathBuf> {
+    let claude = crate::claude::folder()?;
+    transcript_in(&claude.as_path().join("projects"), session)
+}
+
+#[must_use]
+pub fn transcript_in(projects: &Path, session: &Session) -> Option<PathBuf> {
+    let file = format!("{session}.jsonl");
+    let entries = fs::read_dir(projects).ok()?;
+    entries
+        .take(PROJECTS_LOOKED_MAX)
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join(&file))
+        .find(|path| path.is_file())
+}
+
+#[derive(Clone, Debug)]
+pub struct TalkViewFact {
+    pub key: TerminalKey,
+    pub status: Option<AgentStatus>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BriefSnapshot {
+    pub session: Option<String>,
+    pub briefed_at: Option<SystemTime>,
+    pub brief: Option<String>,
+    pub preparing: bool,
+}
+
+pub enum Command {
+    PhoneOpened {
+        at: SystemTime,
+    },
+    UserInput {
+        at: SystemTime,
+    },
+    JournalEvent(Noted),
+    BriefFinished {
+        trigger: BriefTrigger,
+        at: SystemTime,
+        result: Result<Option<PreparedBrief>, String>,
+    },
+    GetBrief {
+        answer: oneshot::Sender<BriefSnapshot>,
+    },
+}
+
+#[derive(Clone)]
+pub struct TalkHandle {
+    tx: SyncSender<Command>,
+    turn_gate: Arc<Mutex<()>>,
+    preparing: Arc<AtomicBool>,
+}
+
+impl TalkHandle {
+    pub fn start(core: SyncSender<core::Command>, projects_kept: bool) -> io::Result<TalkHandle> {
+        Self::start_with_transport(core, projects_kept, Arc::new(NoopTransport))
+    }
+
+    pub fn start_with_transport(
+        core: SyncSender<core::Command>,
+        projects_kept: bool,
+        transport: Arc<dyn PushTransport>,
+    ) -> io::Result<TalkHandle> {
+        Self::start_inner(core, projects_kept, None, true, transport)
+    }
+
+    #[cfg(test)]
+    fn start_in_dir(
+        core: SyncSender<core::Command>,
+        talk_root: PathBuf,
+        transport: Arc<dyn PushTransport>,
+    ) -> io::Result<TalkHandle> {
+        Self::start_inner(core, true, Some(talk_root), false, transport)
+    }
+
+    fn start_inner(
+        core: SyncSender<core::Command>,
+        projects_kept: bool,
+        root_override: Option<PathBuf>,
+        subscribe_journal: bool,
+        transport: Arc<dyn PushTransport>,
+    ) -> io::Result<TalkHandle> {
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
+        let turn_gate = Arc::new(Mutex::new(()));
+        let preparing = Arc::new(AtomicBool::new(false));
+
+        if subscribe_journal {
+            let journal_tx = tx.clone();
+            journal::subscribe(SubscriberId::Talk, move |noted| {
+                if !is_push_journal_kind(noted.kind) {
+                    return;
+                }
+                match journal_tx.try_send(Command::JournalEvent(noted.clone())) {
+                    Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+                    Err(TrySendError::Full(_)) => {
+                        log::say("talk: journal channel full; dropped pause event");
+                    }
+                }
+            });
+        }
+
+        let self_tx = tx.clone();
+        let actor_gate = Arc::clone(&turn_gate);
+        let actor_preparing = Arc::clone(&preparing);
+        thread::Builder::new()
+            .name("talk".to_owned())
+            .spawn(move || {
+                let talk_root = root_override.or_else(|| folder().ok());
+                let (store, warning) = ProactiveStore::open(talk_root.as_deref(), projects_kept);
+                if let Some(why) = warning {
+                    log::say(&format!("talk: {why}"));
+                }
+                let stored = store.state().clone();
+                let mut scheduler = Scheduler::new(stored.scheduler, SystemTime::now());
+                if let Some(root) = talk_root.as_deref()
+                    && let Ok(last) = Folder::at(root.to_owned()).last_talk()
+                {
+                    scheduler.sync_last_brief(last);
+                }
+                let deduper = PushDeduper::from_notified(stored.notified_causes);
+                let mut actor = Actor {
+                    core,
+                    self_tx,
+                    turn_gate: actor_gate,
+                    preparing: actor_preparing,
+                    projects_kept,
+                    talk_root,
+                    store,
+                    scheduler,
+                    deduper,
+                    transport,
+                    config: CachedConfig::default(),
+                    troubles: Troubles::default(),
+                };
+                actor.run(&rx);
+            })?;
+
+        Ok(TalkHandle {
+            tx,
+            turn_gate,
+            preparing,
+        })
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn disconnected() -> TalkHandle {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        TalkHandle {
+            tx,
+            turn_gate: Arc::new(Mutex::new(())),
+            preparing: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[must_use]
+    pub fn turn_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.turn_gate)
+    }
+
+    pub fn phone_opened(&self, at: SystemTime) {
+        match self.tx.try_send(Command::PhoneOpened { at }) {
+            Ok(()) | Err(TrySendError::Disconnected(_) | TrySendError::Full(_)) => {}
+        }
+    }
+
+    pub fn user_input(&self, at: SystemTime) {
+        match self.tx.try_send(Command::UserInput { at }) {
+            Ok(()) | Err(TrySendError::Disconnected(_) | TrySendError::Full(_)) => {}
+        }
+    }
+
+    pub async fn brief(&self) -> BriefSnapshot {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.try_send(Command::GetBrief { answer: tx }).is_err() {
+            return read_brief_snapshot(self.preparing.load(Ordering::Relaxed));
+        }
+        rx.await
+            .unwrap_or_else(|_| read_brief_snapshot(self.preparing.load(Ordering::Relaxed)))
+    }
+}
+
+const fn is_push_journal_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::FlowPaused
+            | Kind::FlowStarted
+            | Kind::FlowLanded
+            | Kind::FlowDone
+            | Kind::FlowAborted
+            | Kind::StepStarted
+    )
+}
+
+struct Actor {
+    core: SyncSender<core::Command>,
+    self_tx: SyncSender<Command>,
+    turn_gate: Arc<Mutex<()>>,
+    preparing: Arc<AtomicBool>,
+    projects_kept: bool,
+    talk_root: Option<PathBuf>,
+    store: ProactiveStore,
+    scheduler: Scheduler,
+    deduper: PushDeduper,
+    transport: Arc<dyn PushTransport>,
+    config: CachedConfig,
+    troubles: Troubles,
+}
+
+impl Actor {
+    fn run(&mut self, rx: &Receiver<Command>) {
+        self.tick();
+        loop {
+            match rx.recv_timeout(TICK) {
+                Ok(command) => {
+                    self.handle(command);
+                    for _ in 0..DRAIN_MAX {
+                        let Ok(next) = rx.try_recv() else {
+                            break;
+                        };
+                        self.handle(next);
+                    }
+                    self.tick();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    self.tick();
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::PhoneOpened { at } => {
+                if !self.projects_kept {
+                    return;
+                }
+                self.sync_external_last_talk();
+                let now = wall_now(at);
+                if let Some(trigger) = self.scheduler.on_phone_opened(now) {
+                    self.start_brief(trigger);
+                }
+                self.persist();
+            }
+            Command::UserInput { at } => {
+                if !self.projects_kept {
+                    return;
+                }
+                self.sync_external_last_talk();
+                let now = wall_now(at);
+                if let Some(trigger) = self.scheduler.on_user_input(now) {
+                    self.start_brief(trigger);
+                }
+                self.persist();
+            }
+            Command::JournalEvent(noted) => {
+                if !self.projects_kept {
+                    return;
+                }
+                if let Some(notice) = self.deduper.on_event(&noted) {
+                    if let Err(why) = self.transport.send(&notice) {
+                        self.troubles.say(format!("talk push failed: {why}"));
+                    }
+                    self.persist();
+                } else {
+                    self.persist();
+                }
+            }
+            Command::BriefFinished {
+                trigger,
+                at,
+                result,
+            } => {
+                self.preparing.store(false, Ordering::Relaxed);
+                let succeeded = match result {
+                    Ok(_) => true,
+                    Err(why) => {
+                        self.troubles.say(format!(
+                            "talk proactive brief ({}) failed: {why}",
+                            trigger.label()
+                        ));
+                        false
+                    }
+                };
+                self.scheduler.on_brief_finished(trigger, at, succeeded);
+                self.persist();
+            }
+            Command::GetBrief { answer } => {
+                let snapshot = read_brief_snapshot(self.scheduler.is_preparing());
+                let _ = answer.send(snapshot);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if !self.projects_kept {
+            return;
+        }
+        let cfg = self.config.current().clone();
+        for warning in &cfg.warnings {
+            self.troubles.say(format!("talk config: {warning}"));
+        }
+        self.sync_external_last_talk();
+        let now = wall_now(SystemTime::now());
+        if let Some(trigger) = self.scheduler.tick(now, cfg.brief_at) {
+            self.start_brief(trigger);
+        }
+        self.persist();
+        self.troubles.done();
+    }
+
+    fn sync_external_last_talk(&mut self) {
+        let root = self.talk_root.clone().or_else(|| folder().ok());
+        if let Some(root) = root
+            && let Ok(last) = Folder::at(root).last_talk()
+        {
+            self.scheduler.sync_last_brief(last);
+        }
+    }
+
+    fn start_brief(&mut self, trigger: BriefTrigger) {
+        self.preparing.store(true, Ordering::Relaxed);
+        let reply = self.self_tx.clone();
+        let core = self.core.clone();
+        let turn_gate = Arc::clone(&self.turn_gate);
+        tasks::shared().spawn_blocking(move || {
+            let result = prepare_brief(&core, &turn_gate);
+            let _ = reply.send(Command::BriefFinished {
+                trigger,
+                at: SystemTime::now(),
+                result,
+            });
+        });
+    }
+
+    fn persist(&mut self) {
+        let next = StoredProactive {
+            scheduler: self.scheduler.state().clone(),
+            notified_causes: self.deduper.notified().clone(),
+        };
+        if let Err(why) = self.store.save(next) {
+            self.troubles
+                .say(format!("talk proactive state not saved: {why}"));
+        }
+    }
+}
+
+fn wall_now(utc: SystemTime) -> Now {
+    Now {
+        utc,
+        local: tz::local_now(utc),
+    }
+}
+
+fn prepare_brief(
+    core: &SyncSender<core::Command>,
+    turn_gate: &Arc<Mutex<()>>,
+) -> Result<Option<PreparedBrief>, String> {
+    let _guard = turn_gate.lock().unwrap_or_else(PoisonError::into_inner);
+    let talk_dir = dir()?;
+    let root = PathBuf::from(talk_dir.as_str());
+    let talk_folder = Folder::at(root.clone());
+    talk_folder
+        .prepare()
+        .map_err(|error| format!("Talk's folder {talk_dir}: {error}"))?;
+
+    // If a live interactive Talk view is running in lune-mux:
+    // - If it's actively Working, don't collide with it.
+    // - If it's resting at its prompt, deliver "brief me" directly to it.
+    if let Some(view) = core::ask(core, |answer| core::Command::TalkView {
+        dir: talk_dir.clone(),
+        answer,
+    })
+    .flatten()
+    {
+        if matches!(view.status, Some(AgentStatus::Working)) {
+            return Ok(None);
+        }
+        if matches!(
+            view.status,
+            Some(AgentStatus::Done { .. } | AgentStatus::Idle | AgentStatus::Stopped)
+        ) && answers::deliver_prompt(view.key, Harness::ClaudeCode, BRIEF).is_ok()
+        {
+            return Ok(None);
+        }
+    }
+
+    let (session, text) = asks::run_talk_brief(&talk_folder)?;
+    let now = SystemTime::now();
+    if let Err(error) = talk_folder.briefed(now) {
+        log::say(&format!("talk: last-talk not stamped: {error}"));
+    }
+    let brief = PreparedBrief {
+        session: session.to_string(),
+        at: now,
+        text,
+    };
+    if let Err(why) = save_brief(&root, &brief) {
+        log::say(&format!("talk: prepared brief not saved: {why}"));
+    }
+    Ok(Some(brief))
+}
+
+#[must_use]
+pub fn read_brief_snapshot(preparing: bool) -> BriefSnapshot {
+    let Ok(root) = folder() else {
+        return BriefSnapshot {
+            session: None,
+            briefed_at: None,
+            brief: None,
+            preparing,
+        };
+    };
+    let talk_folder = Folder::at(root.clone());
+    let session = talk_folder.session().ok().flatten();
+    let last_talk = talk_folder.last_talk().ok().flatten();
+    let saved = load_brief(&root).ok().flatten();
+
+    let matching_saved = saved.filter(|brief| {
+        session
+            .as_ref()
+            .is_none_or(|current| current.as_str() == brief.session)
+    });
+
+    let (briefed_at, brief) = match (matching_saved, last_talk) {
+        (Some(saved), Some(last)) if last > saved.at => {
+            // A newer brief happened interactively (e.g. desktop Talk); try reading
+            // the latest assistant message from the shared Claude transcript.
+            let from_transcript = session
+                .as_ref()
+                .and_then(transcript)
+                .and_then(|path| transcripts::last_said(&path, TRANSCRIPT_FALLBACK_CHARS_MAX).ok())
+                .flatten();
+            (Some(last), from_transcript.or(Some(saved.text)))
+        }
+        (Some(saved), _) => (Some(saved.at), Some(saved.text)),
+        (None, Some(last)) => {
+            let from_transcript = session
+                .as_ref()
+                .and_then(transcript)
+                .and_then(|path| transcripts::last_said(&path, TRANSCRIPT_FALLBACK_CHARS_MAX).ok())
+                .flatten();
+            (Some(last), from_transcript)
+        }
+        (None, None) => (None, None),
+    };
+
+    BriefSnapshot {
+        session: session.map(|id| id.to_string()),
+        briefed_at,
+        brief,
+        preparing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headless_session_reuses_kept_id_and_resumes_once_transcript_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = Folder::at(root.path().to_owned());
+
+        let first = folder.resolve_headless_session(|_| None).unwrap();
+        let HeadlessSession::Fresh(id) = first else {
+            panic!("first headless turn starts a fresh session");
+        };
+        assert_eq!(folder.session().unwrap().as_ref(), Some(&id));
+
+        // Before transcript exists, a second headless turn reuses the same UUID.
+        let before_transcript = folder.resolve_headless_session(|_| None).unwrap();
+        assert_eq!(before_transcript, HeadlessSession::Fresh(id.clone()));
+
+        // Once transcript exists, headless turns resume it.
+        let resumed = folder
+            .resolve_headless_session(|_| Some(PathBuf::from("/t.jsonl")))
+            .unwrap();
+        assert_eq!(resumed, HeadlessSession::Resumed(id));
+    }
+
+    #[test]
+    fn talk_actor_pushes_once_per_user_clearable_cause_via_transport() {
+        use lune_domain::flows::PauseReason;
+        use push::{PushNotice, PushOutcome};
+
+        struct Recorder(Mutex<Vec<PushNotice>>);
+        impl PushTransport for Recorder {
+            fn send(&self, notice: &PushNotice) -> Result<PushOutcome, String> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(notice.clone());
+                Ok(PushOutcome::Sent)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (core_tx, _core_rx) = mpsc::sync_channel(4);
+        let handle = TalkHandle::start_in_dir(
+            core_tx,
+            dir.path().to_owned(),
+            Arc::clone(&recorder) as Arc<dyn PushTransport>,
+        )
+        .unwrap();
+
+        let dirty = Noted::of(Kind::FlowPaused)
+            .project("lune")
+            .worktree("/w/lune/feat")
+            .reason(PauseReason::DirtyTree.label())
+            .detail("uncommitted edits");
+        let rate_limited = Noted::of(Kind::FlowPaused)
+            .project("lune")
+            .worktree("/w/lune/other")
+            .reason(PauseReason::GitHubRateLimited.label())
+            .detail("rate limit");
+
+        // Send directly via the actor's journal command path.
+        handle
+            .tx
+            .send(Command::JournalEvent(dirty.clone()))
+            .unwrap();
+        handle
+            .tx
+            .send(Command::JournalEvent(dirty.clone()))
+            .unwrap();
+        handle.tx.send(Command::JournalEvent(rate_limited)).unwrap();
+        handle
+            .tx
+            .send(Command::JournalEvent(
+                Noted::of(Kind::FlowLanded).worktree("/w/lune/feat"),
+            ))
+            .unwrap();
+        handle.tx.send(Command::JournalEvent(dirty)).unwrap();
+
+        // Synchronize with the actor via a GetBrief round trip.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(handle.brief());
+
+        let sent = recorder.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            sent.len(),
+            2,
+            "pushed once before landing and once after: {sent:?}"
+        );
+        assert_eq!(sent[0].title, "lune: uncommitted changes");
+        assert_eq!(sent[1].title, "lune: uncommitted changes");
+    }
+}

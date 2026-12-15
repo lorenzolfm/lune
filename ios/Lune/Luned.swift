@@ -166,6 +166,22 @@ final class Luned {
         return core.converse(on: far, cwd: cwd)
     }
 
+    func talk(on machine: String?) throws -> Conversation {
+        guard let machine = machine ?? hosts.first else {
+            throw Unanswered.Refused(why: "no machine is named")
+        }
+        let (core, far) = try route(to: machine)
+        return core.talk(on: far)
+    }
+
+    func talkBrief(on machine: String?) async throws -> TalkBrief {
+        guard let machine = machine ?? hosts.first else {
+            throw Unanswered.Refused(why: "no machine is named")
+        }
+        let (core, far) = try route(to: machine)
+        return try await core.talkBrief(on: far)
+    }
+
     func work(on machine: String, project: UInt64) async throws -> Listed {
         let (core, far) = try route(to: machine)
         return try await core.work(on: far, project: project)

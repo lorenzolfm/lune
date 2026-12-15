@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::mux::TerminalKey;
 use notify::RecursiveMode;
@@ -13,7 +13,8 @@ use notify::RecursiveMode;
 use crate::core;
 use crate::custom_agents::CustomAgentRegistry;
 use crate::layouts;
-use crate::mux::own::server::{self, Followed, SOCKET};
+use crate::mux::own::server::{self, Followed, Is, SOCKET};
+use crate::talk::TalkHandle;
 use crate::watch::{self, Troubles};
 
 const UNREACHED_TRIES: u32 = 50;
@@ -23,6 +24,7 @@ const UNREACHED_PAUSE: Duration = Duration::from_millis(20);
 pub fn follow(
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
+    talk: TalkHandle,
     (wake, woken): (SyncSender<()>, Receiver<()>),
     running: Arc<AtomicBool>,
     custom_registry: Arc<CustomAgentRegistry>,
@@ -35,6 +37,8 @@ pub fn follow(
             let mut watching = Troubles::default();
             let mut troubles = Troubles::default();
             let mut told_mux = BTreeMap::new();
+            let mut seen_first_listing = false;
+            let mut latest_input_at: Option<SystemTime> = None;
             let socket = match server::socket() {
                 Ok(socket) => Some(socket),
                 Err(failure) => {
@@ -64,6 +68,23 @@ pub fn follow(
                     if !tell_mux(&core, &mut told_mux, &terminals.terminals, &custom_registry) {
                         return false;
                     }
+                    let max_input = terminals
+                        .terminals
+                        .values()
+                        .filter_map(|terminal| match &terminal.is {
+                            Is::Running { last_input_at, .. } => *last_input_at,
+                            Is::Ended { .. } => None,
+                        })
+                        .max();
+                    if let Some(at) = max_input {
+                        if seen_first_listing && latest_input_at.is_none_or(|prev| at > prev) {
+                            talk.user_input(at);
+                        }
+                        if latest_input_at.is_none_or(|prev| at > prev) {
+                            latest_input_at = Some(at);
+                        }
+                    }
+                    seen_first_listing = true;
                     layouts.send(layouts::Command::Listed(terminals)).is_ok()
                 });
                 running.store(false, Ordering::Relaxed);
