@@ -23,6 +23,7 @@ use crate::mux;
 use crate::program::{self, Wanted};
 use crate::state;
 use crate::transcripts::{SESSION_ID_BYTES_MAX, SessionId};
+use crate::trust::TrustHarness;
 use crate::work::{self, Item};
 use crate::{git, log};
 
@@ -1149,6 +1150,42 @@ impl Asked {
                     marked_pulls: Vec::new(),
                     review_only: true,
                     harness: request.harness,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AskTrustTarget {
+    WorktreeCwd { harness: TrustHarness, cwd: PathBuf },
+    BareFolder { harness: TrustHarness },
+}
+
+impl Asked {
+    #[must_use]
+    pub(crate) fn trust_target(&self) -> Option<AskTrustTarget> {
+        match &self.kind {
+            AskKind::General { harness, .. } => {
+                let trust = TrustHarness::of_harness(harness.harness())?;
+                let cwd = self.cwd.clone()?;
+                Some(AskTrustTarget::WorktreeCwd {
+                    harness: trust,
+                    cwd,
+                })
+            }
+            AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => {
+                match TrustHarness::of_harness(*harness)? {
+                    TrustHarness::Antigravity => Some(AskTrustTarget::BareFolder {
+                        harness: TrustHarness::Antigravity,
+                    }),
+                    TrustHarness::ClaudeCode => {
+                        let cwd = self.cwd.clone()?;
+                        Some(AskTrustTarget::WorktreeCwd {
+                            harness: TrustHarness::ClaudeCode,
+                            cwd,
+                        })
+                    }
                 }
             }
         }
@@ -3808,5 +3845,67 @@ console.log(JSON.stringify({ entries, results }));
         let mut huge = io::Cursor::new(b"123456789\n".as_slice());
         let error = read_line_bounded(&mut huge, 4).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trust_target_matches_actual_cwd_of_general_and_review_asks() {
+        let (_, claude_review) = Asked::of(AskRequest {
+            on: None,
+            cwd: Some("/tmp/repo/wt".to_owned()),
+            words: "review".to_owned(),
+            resumed: None,
+            highlighted: String::new(),
+            turn: 1,
+            before: None,
+            marked_issues: Vec::new(),
+            marked_pulls: Vec::new(),
+            review_only: true,
+            harness: Some(crate::api::Harness::ClaudeCode.into()),
+        })
+        .unwrap();
+        assert_eq!(
+            claude_review.trust_target(),
+            Some(AskTrustTarget::WorktreeCwd {
+                harness: TrustHarness::ClaudeCode,
+                cwd: PathBuf::from("/tmp/repo/wt"),
+            })
+        );
+
+        let (_, claude_review_no_cwd) = Asked::of(AskRequest {
+            on: None,
+            cwd: None,
+            words: "review".to_owned(),
+            resumed: None,
+            highlighted: String::new(),
+            turn: 1,
+            before: None,
+            marked_issues: Vec::new(),
+            marked_pulls: Vec::new(),
+            review_only: true,
+            harness: Some(crate::api::Harness::ClaudeCode.into()),
+        })
+        .unwrap();
+        assert_eq!(claude_review_no_cwd.trust_target(), None);
+
+        let (_, agy_review) = Asked::of(AskRequest {
+            on: None,
+            cwd: Some("/tmp/repo/wt".to_owned()),
+            words: "review".to_owned(),
+            resumed: None,
+            highlighted: String::new(),
+            turn: 1,
+            before: None,
+            marked_issues: Vec::new(),
+            marked_pulls: Vec::new(),
+            review_only: true,
+            harness: Some(crate::api::Harness::Antigravity.into()),
+        })
+        .unwrap();
+        assert_eq!(
+            agy_review.trust_target(),
+            Some(AskTrustTarget::BareFolder {
+                harness: TrustHarness::Antigravity,
+            })
+        );
     }
 }

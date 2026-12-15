@@ -312,6 +312,11 @@ pub enum Command {
     },
     Dirs(oneshot::Sender<FollowDirs>),
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
+    WorktreeFolders(oneshot::Sender<BTreeSet<Dir>>),
+    TerminalKey {
+        view: ViewId,
+        answer: oneshot::Sender<Option<TerminalKey>>,
+    },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -1165,6 +1170,26 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::ProjectFolders(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
+                continue;
+            }
+            Command::WorktreeFolders(answer) => {
+                let _ = answer.send(
+                    known
+                        .projects
+                        .iter()
+                        .flat_map(Projects::worktree_folders)
+                        .collect(),
+                );
+                continue;
+            }
+            Command::TerminalKey { view, answer } => {
+                let key = match known.terminals.get(&view) {
+                    Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
+                        Some(*key)
+                    }
+                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                };
+                let _ = answer.send(key);
                 continue;
             }
             Command::KeptProjectDirs(answer) => {

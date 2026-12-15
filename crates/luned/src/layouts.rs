@@ -638,7 +638,16 @@ pub fn start(
         log::say(&format!("sleep records: {why}"));
     }
     let mut homes = Homes::start(FOLDER_LOOK)?;
+    let trust = if store.projects().is_some() {
+        crate::trust::TrustStore::system()
+    } else {
+        crate::trust::TrustStore::disabled()
+    };
     if let Some(projects) = store.projects() {
+        let known_worktrees: Vec<Dir> = projects.worktree_folders().collect();
+        if let Err(error) = trust.backfill_once(&known_worktrees) {
+            log::say(&format!("trust backfill: {error}"));
+        }
         let live: BTreeSet<ViewId> = projects
             .terminals()
             .map(|(_, terminal)| terminal.id().view())
@@ -707,6 +716,7 @@ pub fn start(
         flows: None,
         pending_flow_exits: BTreeMap::new(),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        trust,
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
@@ -742,6 +752,7 @@ struct Layouts {
     flows: Option<SyncSender<crate::flows::Command>>,
     pending_flow_exits: BTreeMap<ViewId, lune_domain::flows::TerminalExit>,
     closed_views: VecDeque<ClosedView>,
+    trust: crate::trust::TrustStore,
 }
 
 #[derive(Clone, Debug)]
@@ -2349,6 +2360,8 @@ impl Layouts {
             _ => None,
         };
         let Some(opens) = change.opens() else {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             let made = self.store.change(change)?;
             if let Some(project) = forgot {
                 self.forget_closed_project(project);
@@ -2356,6 +2369,7 @@ impl Layouts {
             if let Some(worktree) = reordered {
                 self.wake_shown_in(worktree);
             }
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::of_made(made)));
         };
         let found_agent = match &change {
@@ -2540,6 +2554,72 @@ impl Layouts {
         })
     }
 
+    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) {
+        let (program, args) = match runs {
+            RunsOwned::Shell(_) => return,
+            RunsOwned::Command { program, args, .. } => (program.as_str(), args.as_slice()),
+            RunsOwned::ResumeInShell { argv, .. } => (argv.program(), argv.args()),
+        };
+        let Some(harness) = crate::trust::TrustHarness::from_argv(program, args) else {
+            return;
+        };
+        let Some(target) = self.trust_target_for(terminal, cwd) else {
+            return;
+        };
+        if let Err(error) = self.trust.trust_folder(harness, &target) {
+            self.troubles
+                .say(format!("trust for {program} in {}: {error}", cwd.as_str()));
+        }
+    }
+
+    fn trust_target_for(
+        &self,
+        terminal: TerminalViewId,
+        cwd: &Dir,
+    ) -> Option<crate::trust::TrustTarget> {
+        let projects = self.store.projects()?;
+        let (worktree, _) = projects.holding_terminal(terminal.view())?;
+        let (project, _) = projects.find(worktree.id())?;
+        let root = project.folder(worktree.id())?;
+        crate::trust::TrustTarget::in_worktree(cwd.clone(), root)
+    }
+
+    fn worktree_folders(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.worktree_folders().collect())
+    }
+
+    fn clone_roots(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.clones().map(|(root, _)| root).collect())
+    }
+
+    fn untrust_dropped(&mut self, before_worktrees: &BTreeSet<Dir>, before_clones: &BTreeSet<Dir>) {
+        if before_worktrees.is_empty() && before_clones.is_empty() {
+            return;
+        }
+        let after_clones = self.clone_roots();
+        let dropped_clones: Vec<Dir> = before_clones.difference(&after_clones).cloned().collect();
+        let after_worktrees = self.worktree_folders();
+        let mut dropped: Vec<Dir> = dropped_clones.clone();
+        for worktree in before_worktrees.difference(&after_worktrees) {
+            if !dropped_clones
+                .iter()
+                .any(|clone| clone.below(worktree).is_some())
+            {
+                dropped.push(worktree.clone());
+            }
+        }
+        if !dropped.is_empty()
+            && let Err(error) = self.trust.untrust_worktrees(&dropped)
+        {
+            self.troubles
+                .say(format!("removing trust for dropped worktrees: {error}"));
+        }
+    }
+
     fn make(
         &mut self,
         terminal: TerminalViewId,
@@ -2555,6 +2635,10 @@ impl Layouts {
             !self.awaiting.makes(terminal),
             "terminal {terminal} is made once at a time"
         );
+        if !self.calls.room() {
+            return None;
+        }
+        self.trust_runs(terminal, &cwd, &runs);
         self.calls.make(terminal, cwd, runs, size)
     }
 
@@ -2629,10 +2713,13 @@ impl Layouts {
     ) -> Result<Changing, Failed> {
         let closing = self.seen_project(project, seen_worktrees, seen)?;
         if closing.terminals.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Project(project))? {
                 self.unwritten(&why);
             }
             self.left_project(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2697,6 +2784,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Project(project));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2707,6 +2796,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_project(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -2757,10 +2847,13 @@ impl Layouts {
             snapshots,
         };
         if closing.terminals.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Worktree(worktree))? {
                 self.unwritten(&why);
             }
             self.left_worktree(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2810,6 +2903,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Worktree(worktree));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2820,6 +2915,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_worktree(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -3621,9 +3717,12 @@ impl Layouts {
     }
 
     fn followed(&mut self, change: Change) -> Result<(), String> {
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
             self.unwritten(&why);
         }
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -8855,6 +8954,7 @@ mod tests {
             flows: None,
             pending_flow_exits: BTreeMap::new(),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+            trust: crate::trust::TrustStore::disabled(),
         }
     }
 
