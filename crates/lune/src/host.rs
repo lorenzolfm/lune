@@ -17629,12 +17629,11 @@ mod tests {
             [claude(), agy()]
         );
 
-        // The layout can report the sleeping session before the host updates its terminal.
-        let sleeping = on_view(viewed::FocusedView::Sleeping {
+        let sleeping_before_host_update = on_view(viewed::FocusedView::Sleeping {
             id: ViewId::of(1).unwrap(),
             harness: agents::Harness::ClaudeCode,
         });
-        let bar = bar_on(&app, &sleeping, wall);
+        let bar = bar_on(&app, &sleeping_before_host_update, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.label, "claude");
         assert_eq!(

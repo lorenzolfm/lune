@@ -511,7 +511,7 @@ impl<E: Entry> Sheet<E> {
             lines.extend(pieced(
                 vec![Piece::kept(empty.to_owned(), style)],
                 "",
-                NAME_INDENT,
+                Line::raw(" ".repeat(NAME_INDENT)),
                 width,
             ));
         }
@@ -887,7 +887,7 @@ impl Entry for OrchestratorEntry {
         lines.extend(pieced(
             vec![Piece::kept(status, style), Piece::kept(flows, mute)],
             DOT,
-            DETAIL_INDENT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
             width,
         ));
         if let Some(at) = last_pass {
@@ -906,7 +906,7 @@ impl Entry for OrchestratorEntry {
             lines.extend(pieced(
                 vec![Piece::kept(missing.to_owned(), mute)],
                 "",
-                DETAIL_INDENT,
+                Line::raw(" ".repeat(DETAIL_INDENT)),
                 width,
             ));
         }
