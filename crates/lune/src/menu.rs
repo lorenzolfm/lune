@@ -232,7 +232,11 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 7] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
+    (
+        Label::char(FILTER_PROJECT),
+        "Filter by project or clear filter",
+    ),
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
@@ -335,6 +339,8 @@ const TACKLE: &str = "Tackle";
 
 pub const NO_LINK: &str = "no pull request or issue on this row";
 
+const FILTER_PROJECT: char = 'p';
+
 const GO_LEAD: char = SidebarChord::Go.lead().get();
 const FOLD_LEAD: char = SidebarChord::Fold.lead().get();
 const CLOSE_LEAD: char = SidebarChord::Close.lead().get();
@@ -351,6 +357,7 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    FilterProject,
     Section(Section),
     Command(Command),
 }
@@ -361,6 +368,7 @@ impl Top {
             return Some(Top::Section(section));
         }
         match key {
+            FILTER_PROJECT => Some(Top::FilterProject),
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
             GO_LEAD => Some(Top::Chord(SidebarChord::Go)),
