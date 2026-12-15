@@ -11,10 +11,30 @@ struct MachineView: View {
             if !luned.reaches.isEmpty {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(reach.host)
-                            ReachWords(reached: reach.reached)
-                                .font(.caption)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reach.host)
+                                ReachWords(reached: reach.reached)
+                                    .font(.caption)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("Move up", systemImage: "arrow.up") {
+                                    move(reach.host, by: -1)
+                                }
+                                .disabled(luned.reaches.first?.id == reach.id)
+                                Button("Move down", systemImage: "arrow.down") {
+                                    move(reach.host, by: 1)
+                                }
+                                .disabled(luned.reaches.last?.id == reach.id)
+                                Button("Remove", systemImage: "trash", role: .destructive) {
+                                    luned.remove(reach.host)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .accessibilityLabel("Actions for \(reach.host)")
+                                    .touchTarget()
+                            }
                         }
                     }
                     .onDelete { offsets in
@@ -49,10 +69,19 @@ struct MachineView: View {
         }
         .navigationTitle("Machines")
         .toolbar {
-            if luned.reaches.count > 1 {
+            if !luned.reaches.isEmpty {
                 EditButton()
             }
         }
+    }
+
+    private func move(_ host: String, by delta: Int) {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return }
+        let target = index + delta
+        guard target != index, hosts.indices.contains(target) else { return }
+        hosts.swapAt(index, target)
+        luned.order(hosts)
     }
 
     private func add() {
