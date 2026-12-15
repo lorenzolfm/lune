@@ -94,7 +94,7 @@ struct AskView: View {
                 }
             }
             if asking != nil {
-                ProgressView()
+                LabeledProgressView("Waiting for Claude")
             }
         }
         .defaultScrollAnchor(.bottom)

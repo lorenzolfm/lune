@@ -100,22 +100,7 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs=""
-          if [[ -n $files ]]; then
-            status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            status=0
-            grep -qxF skills/lune/SKILL.md <<<"$files" || status=$?
-            case "$status" in
-              0) non_docs="${non_docs:+$non_docs$'\n'}skills/lune/SKILL.md" ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
-          fi
+          non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else
@@ -604,7 +589,11 @@ jobs:
           nix run .#dev.commands.lint -- --breaking
 
   tested:
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: code
+    if: >-
+      ${{ !cancelled() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code'
+      && !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
