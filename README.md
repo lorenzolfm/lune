@@ -45,8 +45,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   stop it and send what you say as the next turn.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
-  (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
-  or `Tab` switch them, and a count says how many need you.
+  (what `lune review` reviewed, by what is next for it), Dashboard and
+  Orchestrators. Keys `1`–`5` pick a tab, and a count says how many need you.
 - **Dashboard**: `Layout` › `Dashboard` (`Space l d`) ranks six sections by
   urgency — Needs you, Flows, Agents, Pull requests, Usage (quota meters with
   pace markers and spend by project) and Machines (CPU/memory meters and 3m
@@ -74,6 +74,9 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
+  After a merge, luned removes the linked worktree, its local branch and its
+  sidebar row. It keeps changed or occupied worktrees, including those with
+  ignored local files or a terminal running a command.
   Flows run on `claude`, `pi` and `agy` (not `codex` yet). `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
   and in one project (`project_max`); flows past a cap wait, `queued`, and
@@ -182,14 +185,23 @@ A strip of tabs under the sidebar's title splits it into sections: **Work**
 every machine, grouped into needs you, running, landing and done today, each
 with its worktree, step and how long it has been there), **Reviews** (the pull
 requests `lune review` reviewed, grouped into findings to act on, ready to
-post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
-beside a section's name says how many there need you. In Normal in the
-sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
-the next one and the one before, and a click on a tab picks it; so do `Space l
-w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
-worktree and on a review opens its findings, and `y y` yanks the flow's or the
-review's pull request link. Each section keeps its own cursor and scroll, and
-the sidebar opens on the section it showed last.
+post, posted and ACKed), **Dashboard** (opens the dashboard view) and
+**Orchestrators** (main first, then each project's orchestrator with its agent
+status, last pass and active flow count). A count beside a
+section's name says how many there need you. In Normal in the sidebar, `1`
+through `5` pick a section. `Tab` and `Shift Tab` cycle through the lists.
+Click a tab or use `Space l w`, `Space l f`, `Space l r`, `Space l d` or
+`Space l o`. The sections are also in the command palette (`Cmd+K`).
+`Enter` opens the selected orchestrator's view, a flow's worktree or a review's
+findings. `y y` yanks the flow's or the review's pull request link. Each list keeps
+its own cursor and scroll, and the sidebar opens on the list it showed last.
+
+Press `p` on a project, worktree, view, flow or orchestrator to filter the
+sidebar to that project. Press `p` again in any sidebar section to show all
+projects. To switch the filter directly, open Projects (`Super o`), highlight
+an open project and press `Ctrl f`. While filtered, Reviews shows saved reviews
+whose pull requests are linked to the project's worktrees. Opening a review
+from this list takes you to its matching worktree on the selected machine.
 
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text

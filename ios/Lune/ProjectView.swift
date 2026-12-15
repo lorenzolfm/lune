@@ -152,9 +152,9 @@ private struct WorktreeHeader: View {
                     if let badge = badgeOf(tally: worktree.tally, folded: false) {
                         BadgeMark(badge: badge)
                     }
-                    if let flow = worktree.flow.active {
-                        FlowBadge(flow: flow)
-                    }
+                }
+                if let flow = worktree.flow.active {
+                    FlowBadge(flow: flow)
                 }
                 let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
                 if !caption.isEmpty {
@@ -211,24 +211,6 @@ private struct WorktreeHeader: View {
                     .touchTarget()
             }
         }
-    }
-}
-
-private struct FlowBadge: View {
-    let flow: Flow
-
-    var body: some View {
-        Text(flow.badge)
-            .font(.caption2.weight(.semibold))
-            .textCase(nil)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.16), in: Capsule())
-    }
-
-    private var tint: Color {
-        Palette.flow(flow.state)
     }
 }
 

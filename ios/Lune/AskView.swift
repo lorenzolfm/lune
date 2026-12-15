@@ -94,7 +94,7 @@ struct AskView: View {
                 }
             }
             if asking != nil {
-                ProgressView()
+                LabeledProgressView("Waiting for Claude")
             }
         }
         .defaultScrollAnchor(.bottom)
@@ -240,11 +240,11 @@ struct AskView: View {
     private func send() {
         guard asking == nil else { return }
         let keyboard = GCKeyboard.coalesced != nil
-        if !keyboard {
-            typing = false
-        }
         let going: (String) async throws -> Void = { asked in
             let talk = try conversed().ask(words: asked)
+            if !keyboard {
+                typing = false
+            }
             try await talk.arrived()
             listen(to: talk, asked: asked)
         }

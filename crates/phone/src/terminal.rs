@@ -151,8 +151,12 @@ enum End {
 impl End {
     fn unanswered(unanswered: Unanswered) -> End {
         match unanswered {
-            Unanswered::Refused { why } => End::Refused { why },
-            Unanswered::InDoubt { why } => End::Lost { why },
+            Unanswered::Refused { why } => End::Refused {
+                why: why.into_message(),
+            },
+            Unanswered::InDoubt { why } => End::Lost {
+                why: why.into_message(),
+            },
         }
     }
 
@@ -908,8 +912,12 @@ pub enum HoldResize {
 impl HoldEnd {
     fn unanswered(unanswered: Unanswered) -> HoldEnd {
         match unanswered {
-            Unanswered::Refused { why } => HoldEnd::Refused { why },
-            Unanswered::InDoubt { why } => HoldEnd::Lost { why },
+            Unanswered::Refused { why } => HoldEnd::Refused {
+                why: why.into_message(),
+            },
+            Unanswered::InDoubt { why } => HoldEnd::Lost {
+                why: why.into_message(),
+            },
         }
     }
 
