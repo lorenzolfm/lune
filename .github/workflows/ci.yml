@@ -178,6 +178,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache-checks
           key: nix-checks-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-checks-v1-x86_64-linux-
 
       - name: actions/cache/restore v6.1.0, Nix Linux lint deps cache
         id: cache-lint-linux
@@ -185,6 +186,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache-lint-linux
           key: nix-lint-linux-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/tla.nix', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-lint-linux-v1-x86_64-linux-
 
       - &collect-nix-caches
         name: Collect restored local Nix binary caches
@@ -492,6 +494,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache-lint-cross
           key: nix-lint-cross-v1-x86_64-linux-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-lint-cross-v1-x86_64-linux-
 
       - *collect-nix-caches
 
@@ -786,6 +789,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache-checks
           key: nix-checks-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-checks-v1-${{ matrix.system }}-
 
       - *collect-nix-caches
 
@@ -933,6 +937,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/nix-cache-release
           key: nix-release-v1-${{ matrix.system }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/profiles.nix', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: nix-release-v1-${{ matrix.system }}-
 
       - name: actions/cache/restore v6.1.0, probe main daemon checks cache
         id: daemon-cache-check
