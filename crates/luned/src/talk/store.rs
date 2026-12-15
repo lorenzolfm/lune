@@ -23,11 +23,11 @@ pub const BRIEF_BYTES_MAX: usize = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+const JSON_ESCAPE_EXPANSION_MAX: usize = 6;
+
 const _: () = assert!(STORE_BYTES_MAX > 0);
 const _: () = assert!(BRIEF_BYTES_MAX > 0);
-// Worst-case JSON string escaping expands a byte up to 6x (\u00XX); keep the
-// serialized DiskBrief guaranteed to fit within STORE_BYTES_MAX.
-const _: () = assert!(BRIEF_BYTES_MAX * 6 + 1024 <= STORE_BYTES_MAX);
+const _: () = assert!(BRIEF_BYTES_MAX * JSON_ESCAPE_EXPANSION_MAX + 1024 <= STORE_BYTES_MAX);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredProactive {

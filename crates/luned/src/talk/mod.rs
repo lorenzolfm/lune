@@ -462,10 +462,6 @@ impl Folder {
         })
     }
 
-    /// Resolves the canonical Talk session for a headless turn (proactive brief
-    /// or phone Ask tab). Resumes the kept session when its transcript exists;
-    /// otherwise reuses the kept session ID (or draws and saves a fresh UUID)
-    /// so desktop Talk and phone Talk always share the exact same session.
     pub fn resolve_headless_session(
         &self,
         transcript_of: impl Fn(&Session) -> Option<PathBuf>,
@@ -545,8 +541,6 @@ enum BriefOutcome {
     Deferred,
 }
 
-/// Serializes headless Talk turns while allowing cancelled callers to stop
-/// waiting immediately instead of blocking for an entire turn timeout.
 #[derive(Default)]
 pub struct TurnGate {
     busy: Mutex<bool>,
@@ -1055,11 +1049,6 @@ fn prepare_brief(
         .prepare()
         .map_err(|error| format!("Talk's folder {talk_dir}: {error}"))?;
 
-    // If a live interactive Talk view is running in lune-mux:
-    // - A plain Shell view has no Claude running, so headless brief is safe.
-    // - If Claude is resting at its prompt, deliver "brief me" directly to it;
-    //   never fall through to headless `--resume` against a live interactive session.
-    // - Otherwise (Working, Blocked, Error, Unreported, None), defer and retry later.
     if let Some(view) = core::ask(core, |answer| core::Command::TalkView {
         dir: talk_dir.clone(),
         answer,
@@ -1140,8 +1129,6 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
 
     let (briefed_at, brief) = match (matching_saved, last_talk) {
         (Some(saved), Some(last)) if last > saved.at => {
-            // A newer brief happened interactively (e.g. desktop Talk); try reading
-            // the latest assistant message from the shared Claude transcript.
             let from_transcript = session
                 .as_ref()
                 .and_then(transcript)
@@ -1184,11 +1171,9 @@ mod tests {
         };
         assert_eq!(folder.session().unwrap().as_ref(), Some(&id));
 
-        // Before transcript exists, a second headless turn reuses the same UUID.
         let before_transcript = folder.resolve_headless_session(|_| None).unwrap();
         assert_eq!(before_transcript, HeadlessSession::Fresh(id.clone()));
 
-        // Once transcript exists, headless turns resume it.
         let resumed = folder
             .resolve_headless_session(|_| Some(PathBuf::from("/t.jsonl")))
             .unwrap();
@@ -1232,7 +1217,6 @@ mod tests {
             .reason(PauseReason::GitHubRateLimited.label())
             .detail("rate limit");
 
-        // Send directly via the actor's journal command path.
         handle
             .tx
             .send(Command::JournalEvent(dirty.clone()))
@@ -1250,7 +1234,6 @@ mod tests {
             .unwrap();
         handle.tx.send(Command::JournalEvent(dirty)).unwrap();
 
-        // Synchronize with the actor via a GetBrief round trip.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1273,11 +1256,21 @@ mod tests {
         let held = gate.lock();
         let (cancel, wanted) = crate::program::cancel();
         let waiting_gate = Arc::clone(&gate);
-        let waiter = thread::spawn(move || waiting_gate.acquire(&wanted).is_some());
-        // Let the waiter block, then cancel it while `held` is still live.
-        thread::sleep(Duration::from_millis(20));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let acquired = waiting_gate.acquire(&wanted).is_some();
+            let _ = done_tx.send(acquired);
+        });
+        let () = lune_waits::heard("the waiter thread starts", &entered_rx);
+        lune_waits::never("the waiter acquires while held", || done_rx.try_recv().ok());
         cancel.give_up();
-        assert!(!waiter.join().unwrap(), "cancelled waiter must not acquire");
+        assert!(
+            !lune_waits::heard("cancelled waiter wakes up", &done_rx),
+            "cancelled waiter must not acquire"
+        );
+        waiter.join().unwrap();
         drop(held);
         assert!(gate.acquire(&Wanted::always()).is_some());
     }
@@ -1318,14 +1311,12 @@ mod tests {
             .tx
             .send(Command::JournalEvent(dirty.clone()))
             .unwrap();
-        // Synchronize after the failed send.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         let _ = rt.block_on(handle.brief());
 
-        // Second occurrence must retry and succeed instead of being permanently suppressed.
         handle.tx.send(Command::JournalEvent(dirty)).unwrap();
         let _ = rt.block_on(handle.brief());
         assert!(transport.0.load(Ordering::SeqCst));

@@ -18,9 +18,7 @@ const _: () = assert!(BODY_BYTES_MAX > 0);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawCauseKey", tag = "scope", rename_all = "snake_case")]
 pub enum CauseKey {
-    /// Auth failures with the same detail across multiple flows share one cause.
     Auth { detail: String },
-    /// Other user-clearable pauses are keyed per worktree and pause reason.
     Worktree { worktree: String, reason: String },
 }
 
@@ -152,15 +150,10 @@ impl PushDeduper {
         &self.notified
     }
 
-    /// Removes a remembered cause (for example, when push delivery failed so
-    /// a later occurrence can notify instead of being silently suppressed).
     pub fn forget(&mut self, cause: &CauseKey) {
         self.notified.remove(cause);
     }
 
-    /// Inspects a journal event and returns a `PushNotice` if and only if
-    /// something new needs the user (a user-clearable flow pause) that has not
-    /// already been pushed for this cause.
     pub fn on_event(&mut self, noted: &Noted) -> Option<PushNotice> {
         match noted.kind {
             Kind::FlowPaused => self.on_pause(noted),
@@ -172,8 +165,6 @@ impl PushDeduper {
                 None
             }
             Kind::StepStarted => {
-                // A step starting proves auth recovered globally and that any prior
-                // pause on this worktree has cleared.
                 let worktree = pause_scope(noted);
                 self.notified.retain(|cause| {
                     !matches!(cause, CauseKey::Auth { .. })
@@ -283,7 +274,6 @@ mod tests {
             let event = paused(&format!("/w/p/{}", reason.label()), reason, "needs help");
             let notice = deduper.on_event(&event);
             assert_eq!(notice.is_some(), reason.needs_user_to_clear(), "{reason:?}");
-            // Repeating the exact same pause never pushes a second time.
             assert_eq!(deduper.on_event(&event), None, "repeat {reason:?}");
         }
     }
@@ -299,7 +289,6 @@ mod tests {
         assert_eq!(deduper.on_event(&second), None);
         assert!(deduper.on_event(&distinct).is_some());
 
-        // Once a step starts, auth causes clear so a future expiry notifies again.
         assert_eq!(
             deduper.on_event(&Noted::of(Kind::StepStarted).worktree("/w/lune/a")),
             None
@@ -315,19 +304,16 @@ mod tests {
         assert!(deduper.on_event(&dirty).is_some());
         assert_eq!(deduper.on_event(&dirty), None);
 
-        // Another pause reason on the same worktree IS a new cause.
         let merge = paused("/w/lune/feat", PauseReason::MergeFailed, "conflict");
         assert!(deduper.on_event(&merge).is_some());
         assert_eq!(deduper.on_event(&merge), None);
 
-        // Landing clears that worktree's causes.
         assert_eq!(
             deduper.on_event(&Noted::of(Kind::FlowLanded).worktree("/w/lune/feat")),
             None
         );
         assert!(deduper.on_event(&dirty).is_some());
 
-        // Starting a new step on that worktree also clears its prior pause cause.
         assert_eq!(
             deduper.on_event(&Noted::of(Kind::StepStarted).worktree("/w/lune/feat")),
             None

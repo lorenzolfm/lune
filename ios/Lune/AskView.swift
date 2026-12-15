@@ -202,22 +202,19 @@ struct AskView: View {
     }
 
     private func loadBrief() async {
-        do {
-            brief = try await luned.talkBrief(on: place.machine)
-        } catch {
-            // Leave any previously shown brief in place when offline.
+        if let loaded = try? await luned.talkBrief(on: place.machine) {
+            brief = loaded
         }
     }
 
     private func loadBriefUntilReady() async {
-        // Bounded polling (~6 minutes) so the Talk tab updates automatically once a
-        // background brief finishes preparing, instead of sticking on "Preparing brief…".
-        let maxPolls = 180
+        let briefPollInterval = Duration.seconds(2)
+        let briefPollAttemptsMax = 180
         await loadBrief()
-        for _ in 0..<maxPolls {
+        for _ in 0..<briefPollAttemptsMax {
             guard !Task.isCancelled, isPreparingBrief else { return }
             do {
-                try await Task.sleep(for: .seconds(2))
+                try await Task.sleep(for: briefPollInterval)
             } catch {
                 return
             }

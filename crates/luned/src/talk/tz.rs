@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: i64 = 24 * SECONDS_PER_HOUR;
+const EPOCH_THURSDAY: i64 = 4;
 
 const TZIF_BYTES_MAX: usize = 512 * 1024;
 const TZIF_HEADER_BYTES: usize = 44;
@@ -106,7 +107,6 @@ impl LocalDate {
 
     #[must_use]
     pub fn from_days_since_epoch(days: i64) -> LocalDate {
-        // Howard Hinnant's civil_from_days algorithm (valid for negative & positive dates).
         let shifted = days.saturating_add(719_468);
         let era = shifted.div_euclid(146_097);
         let day_of_era = shifted.rem_euclid(146_097);
@@ -432,7 +432,6 @@ fn resolve_block(
         return read_ttinfo(0).map(|(utoff, _)| utoff);
     }
 
-    // Binary search for the rightmost transition <= unix_secs.
     let mut lo = 0usize;
     let mut hi = header.timecnt;
     while lo < hi {
@@ -517,8 +516,7 @@ impl TransitionRule {
                 let first = LocalDate::new(year, month, 1)
                     .expect("day 1 is valid")
                     .days_since_epoch();
-                // 1970-01-01 (day 0) was Thursday (4).
-                let first_dow = (first + 4).rem_euclid(7);
+                let first_dow = (first + EPOCH_THURSDAY).rem_euclid(7);
                 let shift = (i64::from(day) - first_dow).rem_euclid(7);
                 let mut dom = 1 + shift + i64::from(week - 1) * 7;
                 let max_day = i64::from(days_in_month(year, month));
@@ -631,7 +629,6 @@ fn parse_posix_offset(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
     if i >= bytes.len() {
         return None;
     }
-    // POSIX TZ sign convention: positive sign means WEST of UTC (negative UTC offset).
     let west = match bytes[i] {
         b'+' => {
             i += 1;
@@ -830,7 +827,6 @@ mod tests {
 
     #[test]
     fn unix_with_offset_shifts_date_across_midnight_both_ways() {
-        // 2026-12-15 01:00:00 UTC -> 2026-12-14 22:00:00 at -03:00
         let utc_secs = utc(2026, 12, 15, 1, 0, 0);
         let sao_paulo = LocalDateTime::from_unix_with_offset(utc_secs, -3 * SECONDS_PER_HOUR);
         assert_eq!(
@@ -842,7 +838,6 @@ mod tests {
             }
         );
 
-        // 2026-12-14 22:30:00 UTC -> 2026-12-15 07:30:00 at +09:00
         let utc_evening = utc(2026, 12, 14, 22, 30, 0);
         let tokyo = LocalDateTime::from_unix_with_offset(utc_evening, 9 * SECONDS_PER_HOUR);
         assert_eq!(
@@ -879,8 +874,6 @@ mod tests {
             None
         );
 
-        // US Eastern: 2026 DST starts Sun Mar 8 at 02:00 EST (07:00 UTC),
-        // ends Sun Nov 1 at 02:00 EDT (06:00 UTC).
         let ny = "EST5EDT,M3.2.0,M11.1.0";
         assert_eq!(parse_posix_tz_offset(ny, winter_2026), Some(-5 * 3600));
         assert_eq!(parse_posix_tz_offset(ny, summer_2026), Some(-4 * 3600));
@@ -901,12 +894,10 @@ mod tests {
             Some(-5 * 3600)
         );
 
-        // Europe/London: last Sunday of March at 01:00 UTC, last Sunday of Oct at 01:00 UTC.
         let london = "GMT0BST,M3.5.0/1,M10.5.0";
         assert_eq!(parse_posix_tz_offset(london, winter_2026), Some(0));
         assert_eq!(parse_posix_tz_offset(london, summer_2026), Some(3600));
 
-        // Southern hemisphere (Sydney): DST from Oct to Apr.
         let sydney = "AEST-10AEDT,M10.1.0,M4.1.0/3";
         assert_eq!(parse_posix_tz_offset(sydney, winter_2026), Some(11 * 3600));
         assert_eq!(parse_posix_tz_offset(sydney, summer_2026), Some(10 * 3600));
@@ -917,20 +908,22 @@ mod tests {
         let build_tzif = |transitions: &[(i64, u8)], footer: &[u8]| -> Vec<u8> {
             let mut buf = Vec::new();
             let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
+                let isutcnt = 0u32;
+                let isstdcnt = 0u32;
+                let leapcnt = 0u32;
+                let charcnt = 0u32;
                 out.extend_from_slice(b"TZif2");
                 out.extend_from_slice(&[0u8; 15]);
-                out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
-                out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
-                out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+                out.extend_from_slice(&isutcnt.to_be_bytes());
+                out.extend_from_slice(&isstdcnt.to_be_bytes());
+                out.extend_from_slice(&leapcnt.to_be_bytes());
                 out.extend_from_slice(&timecnt.to_be_bytes());
                 out.extend_from_slice(&typecnt.to_be_bytes());
-                out.extend_from_slice(&0u32.to_be_bytes()); // charcnt
+                out.extend_from_slice(&charcnt.to_be_bytes());
             };
-            // v1: 0 transitions, 1 type (+0)
             push_header(&mut buf, 0, 1);
             buf.extend_from_slice(&0i32.to_be_bytes());
             buf.extend_from_slice(&[0, 0]);
-            // v2: transitions + 2 types (-5h std, -4h dst)
             push_header(&mut buf, u32::try_from(transitions.len()).unwrap(), 2);
             for &(t, _) in transitions {
                 buf.extend_from_slice(&t.to_be_bytes());
@@ -946,7 +939,6 @@ mod tests {
             buf
         };
 
-        // Slim TZif for New York whose last table transition was in 2007, relying on DST footer for 2026.
         let slim_ny = build_tzif(&[(1_194_156_000, 0)], b"\nEST5EDT,M3.2.0,M11.1.0\n");
         assert_eq!(
             parse_tzif_offset(&slim_ny, utc(2026, 7, 15, 12, 0, 0)),
@@ -957,7 +949,6 @@ mod tests {
             Some(-5 * 3600)
         );
 
-        // Pure-rule TZif with timecnt == 0 still uses footer.
         let zero_trans = build_tzif(&[], b"\nEST5EDT,M3.2.0,M11.1.0\n");
         assert_eq!(
             parse_tzif_offset(&zero_trans, utc(2026, 7, 15, 12, 0, 0)),

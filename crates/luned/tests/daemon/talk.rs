@@ -356,7 +356,6 @@ fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
         .build()
         .unwrap();
 
-    // Direction 1: Desktop Talk starts the session, phone's Ask tab resumes the exact same one.
     {
         let owned = Owned::new();
         let home = owned.host.home.path().to_owned();
@@ -405,7 +404,6 @@ fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
         );
     }
 
-    // Direction 2: Phone Ask tab starts Talk first, desktop Talk resumes the exact same session.
     {
         let owned = Owned::new();
         let home = owned.host.home.path().to_owned();
@@ -444,7 +442,6 @@ fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
             phone_session
         );
 
-        // Stamp last-talk so desktop opens without re-briefing, and verify it resumes phone's session.
         talk(&owned.host, "--briefed");
         talk(&owned.host, "--open");
         let desktop = ran(&home, 2);
@@ -472,7 +469,6 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
         &fake_claude_interactive_and_headless(&home, "Done: 3 PRs merged."),
     );
 
-    // Configure talk.brief_at to the current local minute so it fires immediately within grace.
     let now_local = luned::talk::tz::local_now(SystemTime::now());
     let brief_at = format!(
         "{:02}:{:02}",
@@ -499,15 +495,13 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
         let fetched = runtime
             .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
             .ok()?;
-        fetched.brief.as_ref()?;
-        Some(fetched)
+        (!fetched.preparing && fetched.brief.is_some()).then_some(fetched)
     });
     assert_eq!(brief.brief.as_deref(), Some("Done: 3 PRs merged."));
     let session = brief.session.expect("brief carries Talk's session id");
     assert!(brief.briefed_at.is_some());
     assert!(!brief.preparing);
 
-    // Opening desktop Talk now sees the brief is already fresh and resumes the same session.
     let talk_folder = luned::talk::Folder::at(folder(&home));
     assert!(!talk_folder.away(SystemTime::now()).unwrap());
     let opening = talk_folder

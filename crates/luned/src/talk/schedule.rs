@@ -47,12 +47,8 @@ impl BriefTrigger {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BriefFinish {
-    /// A brief was prepared headlessly or delivered to an idle live Talk view.
     Completed,
-    /// Talk was busy (e.g., live interactive view working or blocked); retry
-    /// later without marking the brief as completed.
     Deferred,
-    /// Brief preparation failed with an operating error.
     Failed,
 }
 
@@ -91,9 +87,6 @@ pub struct Scheduler {
 impl Scheduler {
     #[must_use]
     pub fn new(mut state: SchedulerState, started_at: SystemTime) -> Scheduler {
-        // Without persisted input history, anchor idle tracking at daemon start so
-        // immediate input on a fresh start is not misclassified as a 4h return,
-        // while 4h of post-start idleness followed by input still triggers.
         if state.last_input_at.is_none() {
             state.last_input_at = Some(started_at);
         }
@@ -116,8 +109,6 @@ impl Scheduler {
         matches!(self.phase, Phase::Preparing { .. })
     }
 
-    /// Incorporates an external brief timestamp (such as `Talk/last-talk` stamped
-    /// by `lune talk --briefed` in an interactive desktop Talk session).
     pub fn sync_last_brief(&mut self, external: Option<SystemTime>) {
         let Some(external) = external else {
             return;
@@ -138,7 +129,6 @@ impl Scheduler {
             .is_none_or(|at| now.duration_since(at).is_ok_and(|age| age >= AWAY))
     }
 
-    /// Evaluates the daily `talk.brief_at` schedule on a clock tick.
     pub fn tick(&mut self, now: Now, brief_at: Option<BriefAt>) -> Option<BriefTrigger> {
         let prev_local = self.last_seen_local;
         self.last_seen_local = Some(now.local);
@@ -188,7 +178,6 @@ impl Scheduler {
         Some(trigger)
     }
 
-    /// Called when the iPhone app opens (starts a fresh watch).
     pub fn on_phone_opened(&mut self, now: Now) -> Option<BriefTrigger> {
         if self.is_preparing() || self.in_backoff(now.utc) {
             return None;
@@ -201,7 +190,6 @@ impl Scheduler {
         Some(trigger)
     }
 
-    /// Called when any `lune` instance or its terminals receive user input.
     pub fn on_user_input(&mut self, now: Now) -> Option<BriefTrigger> {
         let idle_gap = self
             .state
@@ -223,7 +211,6 @@ impl Scheduler {
         Some(trigger)
     }
 
-    /// Completes an in-flight brief preparation.
     pub fn on_brief_finished(
         &mut self,
         trigger: BriefTrigger,
@@ -350,40 +337,31 @@ mod tests {
 
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // 07:29:59 is still before 07:30.
         clock.advance(Duration::from_secs(89 * 60 + 59));
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // 07:30:00 triggers the scheduled brief.
         clock.advance(Duration::from_secs(1));
         let trigger = sched.tick(clock.now(), brief_at);
         let today = day(2026, 12, 15);
         assert_eq!(trigger, Some(BriefTrigger::Scheduled { day: today }));
         assert!(sched.is_preparing());
 
-        // While preparing, additional ticks or return triggers coalesce.
         clock.advance(Duration::from_secs(10));
         assert_eq!(sched.tick(clock.now(), brief_at), None);
         assert_eq!(sched.on_phone_opened(clock.now()), None);
 
-        // Finish the brief at 07:30:30.
         clock.advance(Duration::from_secs(20));
         sched.on_brief_finished(trigger.unwrap(), clock.now().utc, BriefFinish::Completed);
         assert!(!sched.is_preparing());
 
-        // Rest of the day does not trigger again.
         clock.advance(Duration::from_hours(1));
         assert_eq!(sched.tick(clock.now(), brief_at), None);
-        // Phone opening at 08:30 sees the fresh morning brief and does not duplicate.
         assert_eq!(sched.on_phone_opened(clock.now()), None);
-        // User input at 08:30 (even after overnight idle) sees the fresh morning brief.
         assert_eq!(sched.on_user_input(clock.now()), None);
 
-        // Next morning at 07:29:59 -> not yet.
         clock = FakeClock::at_local(2026, 12, 16, 7, 29, 59, -3 * 3600);
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Next morning at 07:30:00 -> fires for the new day.
         clock.advance(Duration::from_secs(1));
         let tomorrow = day(2026, 12, 16);
         assert_eq!(
@@ -400,7 +378,6 @@ mod tests {
 
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Laptop sleeps across 07:30 and wakes at 09:15.
         clock.advance(Duration::from_mins(7 * 60 + 15));
         let trigger = sched.tick(clock.now(), brief_at);
         assert_eq!(
@@ -416,16 +393,13 @@ mod tests {
         let mut clock = FakeClock::at_local(2026, 12, 15, 6, 0, 0, 0);
         let brief_at = Some(BriefAt::parse("07:30").unwrap());
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
-        // Briefed at 06:00 (so at 09:15 it is < 4h old and user input won't fire LuneReturned).
         sched.sync_last_brief(Some(clock.now().utc));
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Laptop sleeps across 07:30, wakes at 09:15, and receives input BEFORE the next tick.
         clock.advance(Duration::from_mins(3 * 60 + 15));
         assert_eq!(sched.on_user_input(clock.now()), None);
         assert_eq!(sched.on_phone_opened(clock.now()), None);
 
-        // Tick must still detect that 07:30 was crossed since the last tick at 06:00.
         assert_eq!(
             sched.tick(clock.now(), brief_at),
             Some(BriefTrigger::Scheduled {
@@ -441,12 +415,10 @@ mod tests {
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Wake at 09:15 (well outside 15-minute grace) and first attempt fails (e.g. Wi-Fi down).
         clock.advance(Duration::from_mins(7 * 60 + 15));
         let first = sched.tick(clock.now(), brief_at).unwrap();
         sched.on_brief_finished(first, clock.now().utc, BriefFinish::Failed);
 
-        // After retry backoff at 09:20, today's scheduled brief must retry.
         clock.advance(RETRY_BACKOFF);
         let retry = sched.tick(clock.now(), brief_at);
         assert_eq!(
@@ -468,11 +440,9 @@ mod tests {
         assert_eq!(sched.state().last_briefed_at, None);
         assert_eq!(sched.state().last_scheduled_day, None);
 
-        // Backoff suppresses immediate retry.
         clock.advance(RETRY_BACKOFF.saturating_sub(Duration::from_secs(1)));
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Once backoff elapses (even if past grace), it retries without burning failure count.
         clock.advance(Duration::from_secs(1) + SCHEDULE_GRACE);
         assert_eq!(
             sched.tick(clock.now(), brief_at),
@@ -489,7 +459,6 @@ mod tests {
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
-        // Starting right within the grace window (07:35) DOES prepare the morning brief.
         let near = FakeClock::at_local(2026, 12, 15, 7, 35, 0, 0);
         let mut sched_near = Scheduler::new(SchedulerState::default(), near.now().utc);
         assert!(sched_near.tick(near.now(), brief_at).is_some());
@@ -500,17 +469,14 @@ mod tests {
         let mut clock = FakeClock::at_local(2026, 12, 15, 10, 0, 0, 0);
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
 
-        // Never briefed -> opening the phone prepares a brief.
         let trigger = sched.on_phone_opened(clock.now());
         assert_eq!(trigger, Some(BriefTrigger::PhoneOpened));
         clock.advance(Duration::from_secs(15));
         sched.on_brief_finished(trigger.unwrap(), clock.now().utc, BriefFinish::Completed);
 
-        // 3h59m59s later -> still fresh, no duplicate brief.
         clock.advance(AWAY.saturating_sub(Duration::from_secs(1)));
         assert_eq!(sched.on_phone_opened(clock.now()), None);
 
-        // Exactly 4h after the last brief -> stale, prepares again.
         clock.advance(Duration::from_secs(1));
         assert_eq!(
             sched.on_phone_opened(clock.now()),
@@ -523,31 +489,25 @@ mod tests {
         let mut clock = FakeClock::at_local(2026, 12, 15, 9, 0, 0, 0);
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
 
-        // Immediate input right after startup does not trigger.
         clock.advance(Duration::from_secs(5));
         assert_eq!(sched.on_user_input(clock.now()), None);
 
-        // Briefed manually at 09:00:05.
         sched.sync_last_brief(Some(clock.now().utc));
 
-        // Active user typing every 2 hours for 6 hours -> never 4h idle, never fires.
         for _ in 0..3 {
             clock.advance(Duration::from_hours(2));
             assert_eq!(sched.on_user_input(clock.now()), None);
         }
 
-        // Now go idle for 3h59m59s -> still not 4h idle.
         clock.advance(AWAY.saturating_sub(Duration::from_secs(1)));
         assert_eq!(sched.on_user_input(clock.now()), None);
 
-        // Go idle for a full 4h -> input triggers brief!
         clock.advance(AWAY);
         let trigger = sched.on_user_input(clock.now());
         assert_eq!(trigger, Some(BriefTrigger::LuneReturned));
         clock.advance(Duration::from_secs(10));
         sched.on_brief_finished(trigger.unwrap(), clock.now().utc, BriefFinish::Completed);
 
-        // Subsequent typing right away does not re-trigger.
         clock.advance(Duration::from_secs(5));
         assert_eq!(sched.on_user_input(clock.now()), None);
     }
@@ -562,13 +522,11 @@ mod tests {
             let trigger = sched.tick(clock.now(), brief_at);
             assert!(trigger.is_some(), "attempt {attempt}");
             sched.on_brief_finished(trigger.unwrap(), clock.now().utc, BriefFinish::Failed);
-            // During backoff it does not retry.
             clock.advance(RETRY_BACKOFF.saturating_sub(Duration::from_secs(1)));
             assert_eq!(sched.tick(clock.now(), brief_at), None);
             clock.advance(Duration::from_secs(1));
         }
 
-        // After SCHEDULED_RETRIES_MAX failures today, it gives up until tomorrow.
         assert_eq!(sched.tick(clock.now(), brief_at), None);
 
         let next_day = FakeClock::at_local(2026, 12, 16, 7, 30, 0, 0);
@@ -580,7 +538,6 @@ mod tests {
         let clock = FakeClock::at_local(2026, 12, 15, 7, 35, 0, 0);
         let brief_at = Some(BriefAt::parse("07:30").unwrap());
         let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
-        // Desktop Talk already briefed at 07:32.
         let briefed_at = FakeClock::at_local(2026, 12, 15, 7, 32, 0, 0).now().utc;
         sched.sync_last_brief(Some(briefed_at));
         assert_eq!(sched.tick(clock.now(), brief_at), None);

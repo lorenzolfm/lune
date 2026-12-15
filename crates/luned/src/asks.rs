@@ -105,10 +105,6 @@ pub const ALLOWED_COMMANDS: [&str; 11] = [
     "git worktree list",
 ];
 
-/// Read-only commands allowed during unattended proactive Talk briefs.
-/// Matches interactive Talk's `.claude/settings.json` allowlist so background
-/// briefs reading untrusted GitHub titles/bodies cannot mutate flows, prune
-/// worktrees, or inject prompts into running agents.
 pub const TALK_BRIEF_ALLOWED_COMMANDS: [&str; 14] = [
     "lune journal",
     "lune flow list",
@@ -126,10 +122,6 @@ pub const TALK_BRIEF_ALLOWED_COMMANDS: [&str; 14] = [
     "df",
 ];
 
-/// Commands allowed during interactive phone Talk turns (where the user gives
-/// direct orders). Notice `"lune talk"` is intentionally excluded from `:*`
-/// prefix matching; only exact `lune talk` and `lune talk --briefed` are
-/// granted so Talk cannot run `--new`, `--open`, or `--answered`.
 pub const TALK_ALLOWED_COMMANDS: [&str; 22] = [
     "lune journal",
     "lune flow list",
@@ -4253,7 +4245,7 @@ console.log(JSON.stringify({ entries, results }));
                 ..base.clone()
             },
             AskRequest {
-                highlighted: "diff".to_owned(),
+                highlighted: "selected text".to_owned(),
                 ..base.clone()
             },
             AskRequest {
