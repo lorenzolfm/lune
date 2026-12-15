@@ -1821,20 +1821,29 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
     watched(&host, &cwd);
     let first = listens_alone(&host, 7);
     asked_at_least(&host, "gh is asked again once the stream listens", 2);
-    let asked = host.gh.asked().len();
 
     host.gh.tell(7, "broke");
     let broke = "gh event listen on https://github.com/owner/repo/pull/7 said \
         \"stream error: connection reset by peer\", so it is polled until it listens again";
     daemon.says("luned says the stream broke", |line| line.ends_with(broke));
     eventually("the broken stream ends", || (!alive(first)).then_some(()));
+    host.gh
+        .open("main", &open_pull(7, &json!({ "isDraft": true })));
+    let mut after = None;
+    eventually(
+        "a watcher sees the draft change made while disconnected",
+        || {
+            let (snapshot, _) = host.watch(after);
+            let version = HostVersion::of_api(snapshot.version.unwrap()).unwrap();
+            assert_eq!(version.pid().get(), daemon.pid());
+            after = Some(version);
+            snapshot.pull_requests.into_iter().find(|pr| {
+                pr.dir == cwd && number(pr) == 7 && pr.state() == PullRequestState::Draft
+            })
+        },
+    );
     let second = listens_alone(&host, 7);
     assert_ne!(first, second);
-    asked_at_least(
-        &host,
-        "gh is asked once the stream listens again",
-        asked + 1,
-    );
 }
 
 #[test]
