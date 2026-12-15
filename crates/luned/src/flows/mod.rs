@@ -6609,17 +6609,20 @@ mod tests {
                 passed: 1,
             }),
         };
-        let drive_event = |h: &mut Harnessed, matches_event: fn(&FlowEvent) -> bool| {
+        let next_operation = |h: &mut Harnessed, matches_event: fn(&FlowEvent) -> bool| {
             for _ in 0..8 {
                 let done = h.next_worker_done();
                 if let WorkerReport::Operation(ref event) = done.report
                     && matches_event(event)
                 {
-                    h.actor.handle_worker_done(done, &h.worker_tx);
-                    return;
+                    return done;
                 }
             }
             panic!("expected worker event did not arrive");
+        };
+        let drive_event = |h: &mut Harnessed, matches_event: fn(&FlowEvent) -> bool| {
+            let done = next_operation(h, matches_event);
+            h.actor.handle_worker_done(done, &h.worker_tx);
         };
 
         let spec = land_spec();
@@ -6700,18 +6703,16 @@ mod tests {
             FlowPhase::Landing(LandState::Rebasing { .. })
         ));
 
-        git::scratch(&work, &["fetch", "-q", "origin", "main"]).unwrap();
-        git::scratch(&work, &["rebase", "-q", "origin/main"]).unwrap();
-        let local_rebased = git::head_oid(&work_dir).unwrap();
-        assert_ne!(local_rebased, bot_same_tree);
-
-        let rebased_event = worker_done(
-            &h,
-            FlowEvent::RebaseFinished(RebaseOutcome::Clean {
-                new_head: local_rebased.clone(),
-            }),
+        let rebase_done = next_operation(&mut h, |e| matches!(e, FlowEvent::RebaseFinished(..)));
+        let WorkerReport::Operation(FlowEvent::RebaseFinished(ref outcome)) = rebase_done.report
+        else {
+            unreachable!("next_operation matched RebaseFinished");
+        };
+        assert!(
+            matches!(outcome, RebaseOutcome::Clean { new_head } if *new_head != bot_same_tree),
+            "expected clean rebase distinct from bot merge commit, got {outcome:?}"
         );
-        h.actor.handle_worker_done(rebased_event, &h.worker_tx);
+        h.actor.handle_worker_done(rebase_done, &h.worker_tx);
         drive_event(&mut h, |e| matches!(e, FlowEvent::LeasePushFinished { .. }));
         assert!(
             matches!(
