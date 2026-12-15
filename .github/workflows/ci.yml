@@ -100,22 +100,8 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs=""
-          if [[ -n $files ]]; then
-            status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            status=0
-            grep -qxF skills/lune/SKILL.md <<<"$files" || status=$?
-            case "$status" in
-              0) non_docs="${non_docs:+$non_docs$'\n'}skills/lune/SKILL.md" ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
-          fi
+          # Lune embeds its own skill instructions in the Rust binaries.
+          non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else
