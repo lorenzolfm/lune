@@ -381,11 +381,11 @@ jobs:
           CODE_FINISHED_AT: ${{ needs.code.outputs.finished-at }}
           EXPORT_MINUTES: &export-minutes 3
           SAVE_MINUTES: &save-minutes 1
+          MAX_SAVES: 4
         run: |
-          max_saves=4
           cleanup_minutes=2
           deadline=$((CODE_FINISHED_AT + 60 * JOB_TIMEOUT_MINUTES))
-          budget=$((60 * (EXPORT_MINUTES + max_saves * SAVE_MINUTES + cleanup_minutes)))
+          budget=$((60 * (EXPORT_MINUTES + MAX_SAVES * SAVE_MINUTES + cleanup_minutes)))
           if (( $(date +%s) + budget < deadline )); then
             echo "open=true" >> "$GITHUB_OUTPUT"
           else

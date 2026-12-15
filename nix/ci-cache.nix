@@ -344,6 +344,31 @@ let
         null
       end;
 
+    def cache_write_errors:
+      .jobs | to_entries[] | .key as $job | .value.steps
+      | (map(select(.id == "cache-write-window")) | first) as $window
+      | map(select(((.uses // "") | test("^actions/cache(@|/save@)")) or ((.run // "") | contains("ci-cache-export")))) as $writes
+      | select($writes | length > 0)
+      | if $window.if != "github.event_name == 'push' && github.ref == 'refs/heads/main'" then
+          "\($job): only pushes to main may open the cache write window"
+        else
+          ($writes | map(select(.uses)) | length) as $saves
+          | (if $saves > ($window.env.MAX_SAVES | tonumber) then "\($job): cache saves exceed the reserved time" else empty end),
+            ($writes[]
+             | (if .uses then $window.env.SAVE_MINUTES else $window.env.EXPORT_MINUTES end | tonumber) as $limit
+             | (.if // "" | ltrimstr("''${{ ")) as $guard
+             | if (.uses // "") | startswith("actions/cache@") then
+                 "\($job) / \(.name): split cache restore and save so PRs only restore"
+               elif ."continue-on-error" != true or (."timeout-minutes" // 0) <= 0 or ."timeout-minutes" > $limit then
+                 "\($job) / \(.name): cache writes must be bounded and tolerate failure"
+               elif ($guard | startswith("steps.cache-write-window.outputs.open == 'true'"))
+                    or (.uses and ($guard | startswith("steps.export-caches.outputs.save_"))) then
+                 empty
+               else
+                 "\($job) / \(.name): cache write must require an open window or an exported group"
+               end)
+        end;
+
     . as $root
     | [
         $root.jobs | to_entries[]
@@ -653,7 +678,7 @@ let
         )
       ) as $prefetch_errors
     | {
-        errors: ($step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $attic_errors + $prefetch_errors),
+        errors: ([$root | cache_write_errors] + $step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $attic_errors + $prefetch_errors),
         hash_patterns: [$hash_file_tokens[] | select(test("^'[^']+'$")) | .[1:-1]]
       }
   '';
