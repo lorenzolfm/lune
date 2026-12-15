@@ -984,7 +984,7 @@ mod tests {
                 ..mux::Modifiers::default()
             })
         );
-        assert!(ctrl_c.text.is_empty());
+        assert_eq!(ctrl_c.text, "");
 
         let shift_tab = parse_key("Shift+Tab").expect("Shift+Tab parses");
         assert_eq!(
