@@ -59,6 +59,8 @@ mod terminate;
 #[cfg(test)]
 mod topics;
 #[cfg(test)]
+mod trust;
+#[cfg(test)]
 mod worktree;
 #[cfg(test)]
 mod worktrees;

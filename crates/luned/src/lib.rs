@@ -72,6 +72,7 @@ pub mod theme;
 mod titles;
 mod topics;
 pub mod transcripts;
+pub mod trust;
 mod watch;
 pub mod work;
 pub mod zoxide;

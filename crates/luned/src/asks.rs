@@ -23,6 +23,7 @@ use crate::mux;
 use crate::program::{self, Wanted};
 use crate::state;
 use crate::transcripts::{SESSION_ID_BYTES_MAX, SessionId};
+use crate::trust::TrustHarness;
 use crate::work::{self, Item};
 use crate::{git, log};
 
@@ -1150,6 +1151,32 @@ impl Asked {
                     review_only: true,
                     harness: request.harness,
                 }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AskTrustTarget {
+    WorktreeCwd { harness: TrustHarness, cwd: PathBuf },
+    BareFolder { harness: TrustHarness },
+}
+
+impl Asked {
+    #[must_use]
+    pub(crate) fn trust_target(&self) -> Option<AskTrustTarget> {
+        match &self.kind {
+            AskKind::General { harness, .. } => {
+                let trust = TrustHarness::of_harness(harness.harness())?;
+                let cwd = self.cwd.clone()?;
+                Some(AskTrustTarget::WorktreeCwd {
+                    harness: trust,
+                    cwd,
+                })
+            }
+            AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => {
+                let trust = TrustHarness::of_harness(*harness)?;
+                Some(AskTrustTarget::BareFolder { harness: trust })
             }
         }
     }
