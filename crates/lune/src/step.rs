@@ -344,6 +344,7 @@ pub use lune_domain::flows::StepPromptText as Prompt;
 
 enum LineItem {
     Line(String),
+    StderrTrustPrompt(luned::choices::TrustPrompt),
     Eof,
     Error(io::Error),
 }
@@ -382,6 +383,7 @@ impl Stopping {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Unfinished {
     StoppedByFlow(String),
     TimedOut(NonZeroU64),
@@ -390,6 +392,7 @@ enum Unfinished {
         limit_secs: NonZeroU64,
     },
     Auth(String),
+    TrustPrompt(String),
     Said(String),
     Reported(StepSaid),
     UnreadableReport(String),
@@ -406,6 +409,7 @@ impl Unfinished {
                 limit_secs: *limit_secs,
             }),
             Unfinished::Auth(why) => Some(StepFailure::auth(why)),
+            Unfinished::TrustPrompt(why) => Some(StepFailure::trust_prompt(why)),
             Unfinished::Said(why) | Unfinished::UnreadableReport(why) => {
                 Some(StepFailure::said(why))
             }
@@ -417,13 +421,17 @@ impl Unfinished {
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfinished::Auth(why) | Unfinished::Said(why) | Unfinished::UnreadableReport(why)
+            Unfinished::Auth(why)
+            | Unfinished::TrustPrompt(why)
+            | Unfinished::Said(why)
+            | Unfinished::UnreadableReport(why)
                 if why.trim().is_empty() =>
             {
                 f.write_str(STEP_SAID_NOTHING)
             }
             Unfinished::StoppedByFlow(why)
             | Unfinished::Auth(why)
+            | Unfinished::TrustPrompt(why)
             | Unfinished::Said(why)
             | Unfinished::UnreadableReport(why) => f.write_str(why),
             Unfinished::Reported(why) => f.write_str(why.as_str()),
@@ -1122,6 +1130,7 @@ fn run_turn(
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
 
     let (line_tx, line_rx) = mpsc::sync_channel::<LineItem>(LINE_QUEUE_MAX);
+    let stderr_line_tx = line_tx.clone();
     let stdout_thread = thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(TURN_BYTES_MAX));
         for _ in 0..LINES_PER_TURN_MAX {
@@ -1144,7 +1153,7 @@ fn run_turn(
 
     let (stderr_tx, stderr_rx) = mpsc::sync_channel::<io::Result<String>>(1);
     thread::spawn(move || {
-        let drained = drain_stderr(stderr);
+        let drained = drain_stderr(stderr, Some(&stderr_line_tx));
         let _receiver_left = stderr_tx.send(drained);
     });
 
@@ -1182,12 +1191,14 @@ fn run_turn(
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
-                failure = heard_line(step, &line, &mut heard, renderer)
-                    .err()
-                    .map(Unfinished::Said);
+                failure = heard_line(step, &line, &mut heard, renderer).err();
                 if failure.is_some() {
                     break;
                 }
+            }
+            Ok(LineItem::StderrTrustPrompt(prompt)) => {
+                failure = Some(Unfinished::TrustPrompt(prompt.describe(harness.program())));
+                break;
             }
             Ok(LineItem::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 ended = true;
@@ -1256,6 +1267,8 @@ fn run_turn(
     .map_err(|why| {
         if step_harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
             Unfinished::Auth(why)
+        } else if let Some(prompt) = luned::choices::detect_trust_prompt_text(&why) {
+            Unfinished::TrustPrompt(prompt.describe(harness.program()))
         } else {
             Unfinished::Said(why)
         }
@@ -1301,11 +1314,18 @@ fn heard_line(
     line: &str,
     heard: &mut Heard<'_>,
     renderer: &mut Renderer<impl Write>,
-) -> Result<(), String> {
-    match heard.parser.parse_line(line)? {
+) -> Result<(), Unfinished> {
+    match heard.parser.parse_line(line).map_err(Unfinished::Said)? {
         ParsedLine::Ignored => {}
         ParsedLine::MalformedJson => heard.unparsed_lines += 1,
-        ParsedLine::PlainText(text) => renderer.block(text),
+        ParsedLine::PlainText(text) => {
+            renderer.block(text);
+            if let Some(prompt) = luned::choices::detect_trust_prompt_text(text) {
+                return Err(Unfinished::TrustPrompt(
+                    prompt.describe(step.target.harness().into_harness().program()),
+                ));
+            }
+        }
         ParsedLine::Events(events) => {
             assert!(events.len() <= EVENTS_PER_LINE_MAX);
             for event in events {
@@ -1313,12 +1333,12 @@ fn heard_line(
                     StreamEvent::SessionId(raw) => {
                         if let StreamSessionCapture::Waiting(path) = heard.session_capture {
                             let id = SessionId::parse(&raw).map_err(|why| {
-                                format!(
+                                Unfinished::Said(format!(
                                     "{} reported an unusable session id: {why}",
                                     step.target.harness().into_harness().program()
-                                )
+                                ))
                             })?;
-                            write_session_id(path, &id)?;
+                            write_session_id(path, &id).map_err(Unfinished::Said)?;
                             heard.session_capture = StreamSessionCapture::Done;
                         }
                     }
@@ -1350,13 +1370,18 @@ fn heard_line(
             }
         }
     }
-    renderer.failure()
+    renderer.failure().map_err(Unfinished::Said)
 }
 
-fn drain_stderr(mut stderr: impl io::Read) -> io::Result<String> {
+fn drain_stderr(
+    mut stderr: impl io::Read,
+    notify: Option<&mpsc::SyncSender<LineItem>>,
+) -> io::Result<String> {
     let mut captured = Vec::new();
     let mut scratch = [0u8; STDERR_DRAIN_CHUNK_BYTES];
     let mut ended = false;
+    let mut notified = false;
+    let mut pending_prompt: Option<luned::choices::TrustPrompt> = None;
     for _ in 0..STDERR_DRAIN_CHUNKS_MAX {
         let read = stderr.read(&mut scratch)?;
         if read == 0 {
@@ -1364,7 +1389,30 @@ fn drain_stderr(mut stderr: impl io::Read) -> io::Result<String> {
             break;
         }
         let room = STDERR_BYTES_MAX.saturating_sub(captured.len());
-        captured.extend_from_slice(&scratch[..read.min(room)]);
+        let added = read.min(room);
+        captured.extend_from_slice(&scratch[..added]);
+        if let Some(tx) = notify
+            && !notified
+        {
+            if pending_prompt.is_none() && added > 0 {
+                let text = String::from_utf8_lossy(&captured);
+                pending_prompt = luned::choices::detect_trust_prompt_text(&text);
+            }
+            if let Some(prompt) = pending_prompt {
+                match tx.try_send(LineItem::StderrTrustPrompt(prompt)) {
+                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                        notified = true;
+                        pending_prompt = None;
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                }
+            }
+        }
+    }
+    if let (Some(tx), Some(prompt)) = (notify, pending_prompt)
+        && !notified
+    {
+        let _closed_or_full = tx.try_send(LineItem::StderrTrustPrompt(prompt));
     }
     assert!(captured.len() <= STDERR_BYTES_MAX);
     if !ended {
@@ -3596,5 +3644,79 @@ mod tests {
             !text_path.exists(),
             "truncated text_out must be discarded so it is not promoted as a complete report"
         );
+    }
+
+    #[test]
+    fn heard_line_stops_immediately_on_plain_text_trust_prompt() {
+        let step = StepPlan {
+            target: StepTarget::Standard(StepHarness::Agy),
+            stage: "implement",
+            prompt: Prompt::parse("do work".to_owned()).unwrap(),
+            session: StepSession::Fresh { stream_out: None },
+            report_file: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+            timeout_secs: NonZeroU64::new(60).unwrap(),
+            idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),
+        };
+        let mut heard = Heard {
+            session_capture: step.session.stream_capture(),
+            verdict: None,
+            unparsed_lines: 0,
+            parser: TurnParser::new(step.target.harness()),
+        };
+        let mut terminal = Vec::new();
+        let mut renderer = Renderer::new(&mut terminal);
+        let outcome = heard_line(&step, "Trust this folder?", &mut heard, &mut renderer);
+        assert_eq!(
+            outcome,
+            Err(Unfinished::TrustPrompt(
+                "agy stopped at a folder trust prompt".to_owned()
+            ))
+        );
+        assert_eq!(
+            outcome.unwrap_err().failure(),
+            Some(StepFailure::trust_prompt(
+                "agy stopped at a folder trust prompt"
+            ))
+        );
+    }
+
+    #[test]
+    fn drain_stderr_retries_trust_prompt_notification_when_channel_is_full() {
+        struct ChunkedReader<'a> {
+            chunks: &'a [&'a [u8]],
+            index: usize,
+            rx: &'a mpsc::Receiver<LineItem>,
+        }
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.index == 1 {
+                    assert!(matches!(self.rx.try_recv(), Ok(LineItem::Line(_))));
+                }
+                let Some(chunk) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<LineItem>(1);
+        tx.send(LineItem::Line("queued".to_owned())).unwrap();
+        let reader = ChunkedReader {
+            chunks: &[b"Trust this folder?\n", b"waiting...\n"],
+            index: 0,
+            rx: &rx,
+        };
+        let drained = drain_stderr(reader, Some(&tx)).unwrap();
+        assert!(drained.contains("Trust this folder?"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(LineItem::StderrTrustPrompt(
+                luned::choices::TrustPrompt::FolderTrust
+            ))
+        ));
     }
 }

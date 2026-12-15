@@ -298,6 +298,7 @@ struct WorkerDone {
 
 enum WorkerReport {
     PrPoll(Option<FlowEvent>),
+    TrustCheck(Option<FlowEvent>),
     Operation(FlowEvent),
     GitHubRateLimited {
         effect: RetryableGitHub,
@@ -551,6 +552,7 @@ impl Actor {
             step_openings: BTreeMap::new(),
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
+            trust_check_in_flight: BTreeMap::new(),
             last_pr_poll: BTreeMap::new(),
             github_waits: BTreeMap::new(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
@@ -721,6 +723,7 @@ struct Actor {
     step_openings: BTreeMap<WorktreeId, StepOpening>,
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
+    trust_check_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     github_waits: BTreeMap<WorktreeId, PendingGitHubRetry>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
@@ -944,6 +947,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
     loop {
         assert!(actor.registry.len() <= FLOWS_MAX);
         assert!(actor.pr_poll_in_flight.len() <= FLOWS_MAX);
+        assert!(actor.trust_check_in_flight.len() <= FLOWS_MAX);
         assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
         let wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
@@ -1115,6 +1119,7 @@ impl Actor {
             "a worktree's generations only move forward"
         );
         self.pr_poll_in_flight.remove(&worktree);
+        self.trust_check_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
         minted
     }
@@ -2135,6 +2140,8 @@ impl Actor {
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
+                self.trust_check_in_flight
+                    .retain(|id, _| worktrees.holds(*id));
                 self.github_waits.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before {
                     self.dirty = true;
@@ -2217,6 +2224,7 @@ impl Actor {
                 ..
             }
             | WorkerReport::PrPoll(_)
+            | WorkerReport::TrustCheck(_)
             | WorkerReport::Operation(_)
             | WorkerReport::GitHubRateLimited { .. }
             | WorkerReport::StepEnded(_)
@@ -2239,6 +2247,11 @@ impl Actor {
         );
         if is_poll_report && self.pr_poll_in_flight.get(&worktree) == Some(&generation) {
             self.pr_poll_in_flight.remove(&worktree);
+        }
+        if matches!(report, WorkerReport::TrustCheck(_))
+            && self.trust_check_in_flight.get(&worktree) == Some(&generation)
+        {
+            self.trust_check_in_flight.remove(&worktree);
         }
         if Some(generation) != self.generation(worktree) {
             self.abandoned(worktree, report, told_to_stop);
@@ -2268,6 +2281,9 @@ impl Actor {
                 },
             );
             self.dirty = true;
+            return;
+        }
+        if matches!(report, WorkerReport::TrustCheck(None)) {
             return;
         }
         if matches!(report, WorkerReport::PrPoll(None)) {
@@ -2305,8 +2321,11 @@ impl Actor {
                 self.say(worktree, &format!("the takeover failed: {why}"));
                 FlowEvent::TakeOverFailed { why: Some(why) }
             }
-            WorkerReport::PrPoll(None) | WorkerReport::GitHubRateLimited { .. } => return,
+            WorkerReport::PrPoll(None)
+            | WorkerReport::TrustCheck(None)
+            | WorkerReport::GitHubRateLimited { .. } => return,
             WorkerReport::PrPoll(Some(event))
+            | WorkerReport::TrustCheck(Some(event))
             | WorkerReport::Operation(event)
             | WorkerReport::OpenStep { event, .. } => event,
         };
@@ -2342,6 +2361,7 @@ impl Actor {
             } => (agent, view_name, view),
             WorkerReport::OpenStep { .. }
             | WorkerReport::PrPoll(_)
+            | WorkerReport::TrustCheck(_)
             | WorkerReport::Operation(_)
             | WorkerReport::GitHubRateLimited { .. } => {
                 return;
@@ -2449,8 +2469,15 @@ impl Actor {
                 .is_some_and(|run| run.github_limit().is_some())
         });
         let mut due_polls = Vec::new();
+        let mut due_trust_checks = Vec::new();
         for worktree in worktrees {
             self.read_session_file_for(worktree);
+            if !self.trust_check_in_flight.contains_key(&worktree)
+                && let Some(run) = self.registry.get(worktree)
+                && let Some(view) = run.active_trust_check_view()
+            {
+                due_trust_checks.push((worktree, view, run.harness()));
+            }
             match self.registry.get(worktree).and_then(FlowRun::github_limit) {
                 Some(GitHubLimit::Unread) => self.dispatch_limit_read(worktree, worker_tx),
                 Some(GitHubLimit::Resets { at_secs }) if at_secs <= now_secs => {
@@ -2508,6 +2535,9 @@ impl Actor {
             {
                 due_polls.push((worktree, interval));
             }
+        }
+        for (worktree, view, harness) in due_trust_checks {
+            self.dispatch_trust_check(worktree, view, harness, worker_tx);
         }
         if due_polls.is_empty() {
             return;
@@ -3486,6 +3516,57 @@ impl Actor {
         }
     }
 
+    fn dispatch_trust_check(
+        &mut self,
+        worktree: WorktreeId,
+        view: ViewId,
+        harness: FlowHarness,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        if self.trust_check_in_flight.contains_key(&worktree) {
+            return;
+        }
+        let Some(slot) = try_acquire_worker(&self.workers_active) else {
+            return;
+        };
+        let generation = self.current_generation(worktree);
+        self.trust_check_in_flight.insert(worktree, generation);
+        let core = self.core.clone();
+        let tx = worker_tx.clone();
+        let spawned = thread::Builder::new()
+            .name("flow-trust".to_owned())
+            .spawn(move || {
+                let detected = panics::contained(|| {
+                    let key =
+                        core::ask(&core, |answer| core::Command::TerminalKey { view, answer })??;
+                    let looked = crate::mux::own::server::Terminals.looked(key).ok()?;
+                    let prompt = crate::choices::detect_trust_prompt(&looked.text)?;
+                    let why = StepSaid::folded(&prompt.describe(harness.program()));
+                    Some(FlowEvent::TrustPromptDetected { view, why })
+                })
+                .ok()
+                .flatten();
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report: WorkerReport::TrustCheck(detected),
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    log::say("flows actor stopped before trust check finished");
+                }
+            });
+        if let Err(error) = spawned {
+            self.trust_check_in_flight.remove(&worktree);
+            self.say(
+                worktree,
+                &format!("could not spawn trust-prompt check worker: {error}"),
+            );
+        }
+    }
+
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
@@ -4404,6 +4485,7 @@ mod tests {
             match done.report {
                 WorkerReport::Operation(event) | WorkerReport::OpenStep { event, .. } => event,
                 WorkerReport::PrPoll(_)
+                | WorkerReport::TrustCheck(_)
                 | WorkerReport::GitHubRateLimited { .. }
                 | WorkerReport::StepEnded(_)
                 | WorkerReport::TakeOverFailed { .. } => {
@@ -4468,6 +4550,7 @@ mod tests {
                 WorkerReport::Operation(_)
                 | WorkerReport::OpenStep { .. }
                 | WorkerReport::PrPoll(_)
+                | WorkerReport::TrustCheck(_)
                 | WorkerReport::GitHubRateLimited { .. }
                 | WorkerReport::StepEnded(_)
                 | WorkerReport::TakeOverFailed { .. } => panic!("the step's view opens"),

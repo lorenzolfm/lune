@@ -39,7 +39,28 @@ static PLACES: RwLock<BTreeMap<Dir, String>> = RwLock::new(BTreeMap::new());
 
 type Subscriber = Box<dyn Fn(&Noted) + Send + Sync>;
 
-static SUBSCRIBER: RwLock<Option<Subscriber>> = RwLock::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriberId {
+    Orchestrators,
+    Talk,
+}
+
+impl SubscriberId {
+    const COUNT: usize = 2;
+
+    const fn index(self) -> usize {
+        match self {
+            SubscriberId::Orchestrators => 0,
+            SubscriberId::Talk => 1,
+        }
+    }
+}
+
+const SUBSCRIBERS_MAX: usize = SubscriberId::COUNT;
+
+const _: () = assert!(SUBSCRIBERS_MAX == SubscriberId::COUNT);
+
+static SUBSCRIBERS: RwLock<[Option<Subscriber>; SUBSCRIBERS_MAX]> = RwLock::new([None, None]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -365,8 +386,11 @@ pub fn start(machine: MachineId) -> Result<(), String> {
     Ok(())
 }
 
-pub fn subscribe(on_note: impl Fn(&Noted) + Send + Sync + 'static) {
-    *SUBSCRIBER.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(on_note));
+pub fn subscribe(slot: SubscriberId, on_note: impl Fn(&Noted) + Send + Sync + 'static) {
+    let mut subscribers = SUBSCRIBERS.write().unwrap_or_else(PoisonError::into_inner);
+    let index = slot.index();
+    assert!(index < subscribers.len());
+    subscribers[index] = Some(Box::new(on_note));
 }
 
 pub fn note(noted: Noted) {
@@ -392,8 +416,8 @@ pub fn note_at(noted: Noted, at: SystemTime) {
     {
         log::say(&format!("{NAME} is not written: {error}"));
     }
-    let subscriber = SUBSCRIBER.read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(on_note) = subscriber.as_ref() {
+    let subscribers = SUBSCRIBERS.read().unwrap_or_else(PoisonError::into_inner);
+    for on_note in subscribers.iter().flatten() {
         on_note(&notified);
     }
 }

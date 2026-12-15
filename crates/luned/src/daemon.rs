@@ -65,17 +65,18 @@ use crate::api::{
     ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, OpenForwardRequest,
-    OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
-    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
-    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NoteInputRequest,
+    OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest,
+    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
     ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
     ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
     StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
+    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -103,7 +104,7 @@ use crate::{
     agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
     fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
     ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
-    tailnet, terminate, topics, watch, work,
+    tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -324,9 +325,11 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
+    let talk = talk::TalkHandle::start(core.clone(), projects_kept, Arc::clone(&ask_sessions))?;
     owns::follow(
         core.clone(),
         layouts.clone(),
+        talk.clone(),
         (wake_owns, owns_woken),
         owns,
         Arc::clone(&custom_registry),
@@ -397,6 +400,7 @@ pub async fn serve(
         flows,
         review_watch,
         orchestrators,
+        talk,
         listings,
         git_refresher,
         ask_sessions,
@@ -794,6 +798,7 @@ struct Host {
     flows: SyncSender<flows::Command>,
     review_watch: SyncSender<review_watch::Command>,
     orchestrators: SyncSender<orchestrators::Command>,
+    talk: talk::TalkHandle,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
@@ -1275,8 +1280,12 @@ impl Daemon for Host {
                 .check_resume(session, mode)
                 .map_err(PreconditionFailed::new)?;
         }
+        self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
-        let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
+        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
+        let steps = talked(sessions, mode, move |wanted, hear| {
+            asked.talk_with_gate(wanted, turn_gate.as_ref(), hear)
+        });
         Ok(Response::new(self.counted(steps)))
     }
 
@@ -1298,6 +1307,7 @@ impl Daemon for Host {
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
+        self.trust_ask(asked.trust_target()).await;
         let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
@@ -1397,6 +1407,23 @@ impl Daemon for Host {
             };
             let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
                 .map_err(PreconditionFailed::new)?;
+            if let prunes::Pruned::Went(outcomes) = &pruned {
+                let dropped: Vec<Dir> = outcomes
+                    .iter()
+                    .filter(|outcome| {
+                        matches!(outcome.came, prunes::Came::Gone | prunes::Came::WentBut(_))
+                    })
+                    .filter_map(|outcome| Dir::parse(&outcome.folder).ok())
+                    .collect();
+                if !dropped.is_empty()
+                    && let Err(error) =
+                        crate::trust::TrustStore::system().untrust_worktrees(&dropped)
+                {
+                    log::say(&format!(
+                        "prune: removing trust for pruned worktrees: {error}"
+                    ));
+                }
+            }
             Ok::<_, PreconditionFailed>(PruneResponse::from(&pruned))
         });
         Ok(Response::new(self.counted(answer)))
@@ -1935,6 +1962,28 @@ impl Daemon for Host {
         Ok(Response::new(api::ListNeedsResponse {
             needs: open.iter().map(needs::Need::to_api).collect(),
         }))
+    }
+
+    async fn talk_brief(
+        &self,
+        request: Request<TalkBriefRequest>,
+    ) -> Result<Response<TalkBriefResponse>, Status> {
+        let TalkBriefRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.talk_brief(TalkBriefRequest { on: None }).await;
+        }
+        let snapshot = self.talk.brief().await;
+        Ok(Response::new(TalkBriefResponse {
+            session: snapshot.session,
+            briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
+            brief: snapshot.brief,
+            preparing: snapshot.preparing,
+        }))
+    }
+
+    async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
+        self.talk.user_input(SystemTime::now());
+        Ok(Response::new(()))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3120,6 +3169,22 @@ pub(super) struct FramesPolicy {
     pub(super) copies: Copies,
 }
 
+fn is_human_frame_input(said: &FromViewer) -> bool {
+    use crate::mux::own::api::{Typed as Said, from_viewer, typed};
+    let Some(from_viewer::Event::Typed(Said { event, .. })) = &said.event else {
+        return false;
+    };
+    matches!(
+        event,
+        Some(
+            typed::Event::Key(_)
+                | typed::Event::Paste(_)
+                | typed::Event::Mouse(_)
+                | typed::Event::Scroll(_)
+        )
+    )
+}
+
 fn ended_by(
     answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
     mut refused: oneshot::Receiver<DaemonError>,
@@ -3621,12 +3686,27 @@ impl Host {
         }
         let (refuse, refused) = oneshot::channel::<DaemonError>();
         let mut refuse = Some(refuse);
+        let note_talk_input = matches!(copies, Copies::Forward).then(|| self.talk.clone());
+        let mut last_noted_input: Option<Instant> = None;
         let said = heard.map_while(move |word| {
             let refusal: DaemonError = match word {
                 Ok(FramesRequest {
                     event: Some(Event::Said(said)),
                 }) => match served(&said) {
-                    Ok(()) => return Some(said),
+                    Ok(()) => {
+                        if let Some(talk) = &note_talk_input
+                            && is_human_frame_input(&said)
+                        {
+                            let now = Instant::now();
+                            if last_noted_input.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= Duration::from_secs(30)
+                            }) {
+                                last_noted_input = Some(now);
+                                talk.user_input(SystemTime::now());
+                            }
+                        }
+                        return Some(said);
+                    }
                     Err(unserved) => unserved.into(),
                 },
                 Ok(FramesRequest {
@@ -3810,6 +3890,83 @@ impl Host {
     ) -> Result<T, CoreError> {
         let answered = self.send_question(question)?;
         answered.await.map_err(|_| CoreError::Stopped)
+    }
+
+    async fn trust_ask(&self, target: Option<crate::asks::AskTrustTarget>) {
+        let Some(target) = target else {
+            return;
+        };
+        let worktrees = match &target {
+            crate::asks::AskTrustTarget::WorktreeCwd { .. } => {
+                let Ok(worktrees) = self.ask(Command::WorktreeFolders).await else {
+                    return;
+                };
+                Some(worktrees)
+            }
+            crate::asks::AskTrustTarget::BareFolder { .. }
+            | crate::asks::AskTrustTarget::TalkFolder => None,
+        };
+        let joined = tokio::task::spawn_blocking(move || {
+            let trust = crate::trust::TrustStore::system();
+            match target {
+                crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
+                    let Ok(canonical) = fs::canonicalize(&cwd) else {
+                        return;
+                    };
+                    let Some(cwd_str) = canonical.to_str() else {
+                        return;
+                    };
+                    let Ok(cwd_dir) = Dir::parse(cwd_str) else {
+                        return;
+                    };
+                    let Some(root) = worktrees
+                        .into_iter()
+                        .flatten()
+                        .find(|wt| wt.below(&cwd_dir).is_some())
+                    else {
+                        return;
+                    };
+                    let Some(trust_target) =
+                        crate::trust::TrustTarget::in_worktree(cwd_dir.clone(), root)
+                    else {
+                        return;
+                    };
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
+                    }
+                }
+                crate::asks::AskTrustTarget::BareFolder { harness } => {
+                    let Ok(bare) = crate::headless::bare_folder() else {
+                        return;
+                    };
+                    let Some(bare_str) = bare.to_str() else {
+                        return;
+                    };
+                    let Ok(bare_dir) = Dir::parse(bare_str) else {
+                        return;
+                    };
+                    let trust_target = crate::trust::TrustTarget::standalone(bare_dir.clone());
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
+                    }
+                }
+                crate::asks::AskTrustTarget::TalkFolder => {
+                    let Ok(talk_dir) = talk::dir() else {
+                        return;
+                    };
+                    let trust_target = crate::trust::TrustTarget::standalone(talk_dir.clone());
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::ClaudeCode, &trust_target)
+                    {
+                        log::say(&format!("ask: trusting {}: {error}", talk_dir.as_str()));
+                    }
+                }
+            }
+        })
+        .await;
+        if let Err(error) = joined {
+            log::say(&format!("ask: trust task failed: {error}"));
+        }
     }
 
     async fn host_all(&self) -> Result<AllSnapshot, CoreError> {
@@ -4091,6 +4248,7 @@ mod tests {
                 flows,
                 review_watch,
                 orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
@@ -4457,6 +4615,7 @@ mod tests {
             flows,
             review_watch,
             orchestrators,
+            talk: crate::talk::TalkHandle::disconnected(),
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),

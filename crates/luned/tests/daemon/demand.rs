@@ -1138,6 +1138,17 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in keeps no needs"))
     }
 
+    async fn talk_brief(
+        &self,
+        _: Request<api::TalkBriefRequest>,
+    ) -> Result<Response<api::TalkBriefResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no talk brief"))
+    }
+
+    async fn note_input(&self, _: Request<api::NoteInputRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in notes no input"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,
