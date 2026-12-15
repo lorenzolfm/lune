@@ -2087,7 +2087,6 @@ mod tests {
             let mut device = connect(tailnet_socket).await;
             let mut local_client = connect(local_socket).await;
 
-            // Zero registered projects: OverTailnet denies all five RPCs + MakeWorktree(folder).
             let make_err = device
                 .make_worktree(api::MakeWorktreeRequest {
                     folder: Some(unreg_repo.clone()),
@@ -2155,7 +2154,6 @@ mod tests {
                 Code::PermissionDenied
             );
 
-            // Local Unix socket (Host) still serves unregistered directories.
             let local_repos = local_client
                 .issue_repositories(api::IssueRepositoriesRequest {
                     on: None,
@@ -2170,7 +2168,6 @@ mod tests {
                 "example-owner/unregistered-sentinel-repo"
             );
 
-            // Register reg_repo in core.
             let mut next = 0u64;
             let mut fresh = || {
                 next += 1;
@@ -2195,7 +2192,6 @@ mod tests {
             core.send(Command::HostLocal(answer)).unwrap();
             answered.await.unwrap();
 
-            // Unregistered path and symlink escape remain denied.
             for denied_dir in [&unreg_repo, &escape_repo] {
                 assert_eq!(
                     device
@@ -2262,7 +2258,6 @@ mod tests {
                 );
             }
 
-            // Registered project passes OverTailnet for all five RPCs.
             let repos = device
                 .issue_repositories(api::IssueRepositoriesRequest {
                     on: None,
@@ -2303,7 +2298,6 @@ mod tests {
                 .await;
             assert!(rebase.is_ok(), "rebase should pass guard: {rebase:?}");
 
-            // FileIssue passes the OverTailnet dir guard and reaches Host validation.
             let file_issue = device
                 .file_issue(api::FileIssueRequest {
                     on: None,
@@ -2314,7 +2308,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(file_issue.code(), Code::InvalidArgument);
 
-            // When project state is unkept, OverTailnet fails closed with PermissionDenied.
             core.send(Command::Projects {
                 projects: Err("projects unavailable".to_owned()),
                 revision: Revision::default(),
@@ -2945,7 +2938,6 @@ mod tests {
                 })
             };
 
-            // Unregistered remote dirs and prefix collisions are denied before reaching upstream.
             for denied_dir in ["/remote/secret", "/remote/app-secret"] {
                 assert_eq!(
                     device
@@ -3008,7 +3000,6 @@ mod tests {
                     Code::PermissionDenied
                 );
             }
-            // Unknown destination fails closed with PermissionDenied.
             assert_eq!(
                 device
                     .issue_repositories(IssueRepositoriesRequest {
@@ -3024,7 +3015,6 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-            // Registered project root and worktree on the bridged host succeed and forward.
             for allowed_dir in ["/remote/app", "/remote/wt1"] {
                 device
                     .issue_repositories(IssueRepositoriesRequest {
@@ -3069,7 +3059,6 @@ mod tests {
             }
             assert_eq!(calls.load(Ordering::SeqCst), 10);
 
-            // When the remote host is no longer reached, OverTailnet fails closed.
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {
                 destination: far,
