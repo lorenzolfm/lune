@@ -2937,7 +2937,7 @@ fn a_machine_with_none_of_a_link_s_repository_says_so_apart() {
         let by_git = Pasted::new(link.clone(), vec![in_dir(&by_git)]);
         let by_git = pasted_on(&mut daemon, "far", &by_git).await.unwrap_err();
         assert_eq!(by_git.code(), Code::FailedPrecondition, "{by_git:?}");
-        assert!(by_git.message().contains("that git made"), "{by_git:?}");
+        assert!(by_git.message().contains("gh pr view 7"), "{by_git:?}");
 
         let unsaid = Pasted::new(link, vec![in_dir(&unread)]);
         let unsaid = pasted_on(&mut daemon, "far", &unsaid).await.unwrap_err();
@@ -2993,7 +2993,7 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
         let link = Work::Link(Link::parse("https://github.com/o/n/pull/7").unwrap());
         let answers = [
             (&option, Code::NotFound, "no session works in o/n"),
-            (&renamed, Code::FailedPrecondition, "that git made"),
+            (&renamed, Code::FailedPrecondition, "gh pr view 7"),
         ];
         for (dir, code, says) in answers {
             let view = view_in(dir);
@@ -3787,15 +3787,17 @@ fn a_file_pasted_on_another_machine_s_row_is_read_and_made_there() {
         fs::write(by_git.join("plan.md"), "written down").unwrap();
         let in_by_git = by_git.join("plan.md").display().to_string();
         let asked = Pasted::new(file(&in_by_git, None), views.clone());
-        assert_eq!(
-            refused_there(&mut daemon, &asked).await,
-            format!(
-                "{} is in a clone git made, and wt would make the worktree in its .git; wt clone \
-                 it first",
-                by_git.display()
-            )
+        let git_ready = pasted_on(&mut daemon, "far", &asked).await.unwrap();
+        let xdg_root = home.join(".local/share/lune/worktrees");
+        assert!(
+            Path::new(git_ready.folder.as_str()).starts_with(&xdg_root),
+            "expected {} under {}",
+            git_ready.folder.as_str(),
+            xdg_root.display()
         );
-        assert_eq!(rev_parse_verify(&by_git, "refs/heads/md-plan"), None);
+        assert_eq!(git_ready.branch.as_deref(), Some("md-plan"));
+        assert!(Path::new(git_ready.folder.as_str()).join(".git").is_file());
+        assert!(!by_git.join(".git").join("md-plan").exists());
 
         let unread = scratch.join("unread");
         git(&scratch, &["init", "-q", &unread.display().to_string()]);

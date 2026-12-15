@@ -9,7 +9,7 @@ use std::thread;
 use lune_protocol::github::{Issue, IssueKind, IssueState};
 use lune_protocol::watch::HostVersion;
 use lune_waits::{Began, Gap, Lasted, eventually};
-use luned::api::change_projects_request::{Change, ForgetProject};
+use luned::api::change_projects_request::{Change, CloseWorktree, ForgetProject};
 use luned::api::checkout::Head;
 use luned::api::git_status::{NoCheckout, Stands};
 use luned::api::projects::Held;
@@ -20,7 +20,7 @@ use prost::Message as _;
 use serde_json::json;
 
 use crate::host::{Daemon, Host, LUNE, shared_script, start};
-use crate::projects::{asked, project};
+use crate::projects::{asked, project, worktree};
 
 fn number(pull_request: &api::PullRequest) -> u32 {
     let page = PullPage::parse(&pull_request.url).expect("luned says a pull request's page");
@@ -89,6 +89,30 @@ fn scratch() -> Scratch {
 
 fn forgotten(host: &Host, project: u64) {
     asked(host, Change::ForgetProject(ForgetProject { project })).unwrap();
+}
+
+fn closed_worktree(host: &Host, worktree: u64) {
+    let seen = host
+        .host()
+        .projects
+        .and_then(|projects| projects.held)
+        .and_then(|held| match held {
+            Held::Kept(kept) => Some(kept),
+            Held::Unkept(_) => None,
+        })
+        .and_then(|kept| {
+            kept.projects
+                .into_iter()
+                .flat_map(|project| project.worktrees().unwrap_or(&[]).to_vec())
+                .find(|it| it.id == worktree)
+        })
+        .map(|it| it.terminals.into_iter().map(|term| term.id).collect())
+        .unwrap_or_default();
+    asked(
+        host,
+        Change::CloseWorktree(CloseWorktree { worktree, seen }),
+    )
+    .unwrap();
 }
 
 fn git(dir: &Path, args: &[&str]) -> bool {
@@ -527,12 +551,14 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
     ));
     assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
     let mut daemon = start(host.vars()).unwrap();
-    let (_, src) = watched(&host, &spelled(&tree.join("src")));
+    let (id, root) = watched(&host, &spelled(&tree.join("src")));
     assert_eq!(
-        src,
-        spelled(&tree),
-        "a folder in a checkout is its checkout's project"
+        root,
+        spelled(&repo),
+        "a folder in a linked worktree is its repository's project"
     );
+    let src = spelled(&tree);
+    worktree(&host, id, &tree);
     eventually("git says how the tree stands", || checkout(&host, &src));
 
     let edit = |file: &str, text: &str| fs::write(tree.join(file), text).unwrap();
@@ -1197,9 +1223,9 @@ fn gh_is_asked_once_for_the_pull_request_of_each_branch() {
     let spelled = |dir: &Path| dir.display().to_string();
     let (top, src, beside) = (spelled(&tree), spelled(&twin), spelled(&other));
     let mut daemon = start(host.vars()).unwrap();
-    for dir in [&top, &src, &beside] {
-        watched(&host, dir);
-    }
+    let (tree_id, _) = watched(&host, &top);
+    worktree(&host, tree_id, &twin);
+    watched(&host, &beside);
     let found = || -> BTreeMap<
         String,
         (
@@ -1397,9 +1423,9 @@ fn a_branch_shows_the_issue_it_was_made_for_or_the_one_its_pull_request_closes()
     let spelled = |dir: &Path| dir.display().to_string();
     let (top, src, beside) = (spelled(&tree), spelled(&twin), spelled(&other));
     let _daemon = start(host.vars()).unwrap();
-    for dir in [&top, &src, &beside] {
-        watched(&host, dir);
-    }
+    let (tree_id, _) = watched(&host, &top);
+    worktree(&host, tree_id, &twin);
+    worktree(&host, tree_id, &other);
     let found = || -> BTreeMap<String, (u32, IssueState, u32)> {
         let issues = host.host().issues.into_iter();
         issues
@@ -2718,14 +2744,16 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
     assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
 
     let mut daemon = start(host.vars()).unwrap();
-    let (first_id, first_cwd) = watched(&host, &spelled(&first));
-    let (_, second_cwd) = watched(&host, &spelled(&second));
+    let (repo_id, _) = watched(&host, &spelled(&first));
+    let first_wt = worktree(&host, repo_id, &first);
+    worktree(&host, repo_id, &second);
+    let (first_cwd, second_cwd) = (spelled(&first), spelled(&second));
     eventually("git says how both worktrees stand", || {
         (checkout(&host, &first_cwd).is_some() && checkout(&host, &second_cwd).is_some())
             .then_some(())
     });
 
-    forgotten(&host, first_id);
+    closed_worktree(&host, first_wt);
     eventually("what git said of the first worktree goes", || {
         host.host()
             .git_statuses
@@ -2964,13 +2992,16 @@ mod linux_inotify {
 
         let mut daemon = start(host.vars()).unwrap();
         let repo_cwd = spelled(&repo);
-        watched(&host, &repo_cwd);
+        let (repo_id, _) = watched(&host, &repo_cwd);
         eventually("git says how the first checkout stands", || {
             checkout(&host, &repo_cwd)
         });
         let (before, _) = inotify_state(daemon.pid());
 
-        for dir in worktrees.iter().chain(&others).chain(&plains) {
+        for dir in &worktrees {
+            super::worktree(&host, repo_id, dir);
+        }
+        for dir in others.iter().chain(&plains) {
             watched(&host, &spelled(dir));
         }
         let expected = 1 + worktrees.len() + others.len() + plains.len();

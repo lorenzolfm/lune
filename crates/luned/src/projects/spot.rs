@@ -39,6 +39,9 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
             return Ok(Spot::in_clone(root, listed, at));
         }
         CloneRoot::Git(root) => {
+            if top.is_none() {
+                return Ok(Spot::in_folder(folder.clone(), None));
+            }
             let listed = listed(&root, until, look)?;
             return Ok(Spot::in_git(root, listed, top));
         }
@@ -380,5 +383,7 @@ mod tests {
             ))
         );
         assert_eq!(subfolders(&main_dir, LOOK), Ok(listed));
+        let dot_git = real(&repo.join(".git"));
+        assert_eq!(of(&dot_git, LOOK), Ok(Spot::in_folder(dot_git, None)));
     }
 }

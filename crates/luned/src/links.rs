@@ -2905,9 +2905,13 @@ fn repo_layout(dir: &Dir) -> Result<RepoLayout, String> {
             "{dir} is in a clone git made, and wt would make the worktree in its .git; wt clone \
              it first"
         )),
-        Layout::Unsaid => Err(format!(
-            "git did not say whether {dir} is in a clone wt made"
-        )),
+        Layout::Unsaid => {
+            git_reads(dir)?;
+            let _ = Repo::discover(Some(dir.as_path())).map_err(wt_add)?;
+            Err(format!(
+                "git did not say whether {dir} is in a clone wt made"
+            ))
+        }
     }
 }
 

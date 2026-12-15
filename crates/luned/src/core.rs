@@ -1355,10 +1355,18 @@ impl Known {
             | Located::Looking => None,
         });
         let present = |folder: &Dir| !self.missing.contains(folder);
+        let git_roots = self.projects.iter().flat_map(|projects| {
+            projects
+                .all()
+                .iter()
+                .filter(|project| matches!(project.holds(), Holds::Git(_)))
+                .map(|project| project.dir().clone())
+        });
         let folders = self
             .projects
             .iter()
             .flat_map(Projects::worktree_folders)
+            .chain(git_roots)
             .filter(present);
         FollowDirs::new(listed.chain(folders).collect())
     }
@@ -2397,6 +2405,9 @@ impl Known {
         };
         let mut places = BTreeMap::new();
         for project in projects.all() {
+            if matches!(project.holds(), Holds::Git(_)) {
+                places.insert(project.dir().clone(), project.name().as_str().to_owned());
+            }
             for (folder, _) in project.placed() {
                 places.insert(folder, project.name().as_str().to_owned());
             }

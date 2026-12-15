@@ -756,11 +756,11 @@ fn a_projects_file_luned_cannot_read_is_left_as_it_is_and_no_change_is_kept() {
     let host = Host::new();
     let file = kept(&host);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let newer = "{\"version\": 19, \"projects\": [], \"views\": []}\n";
+    let newer = "{\"version\": 20, \"projects\": [], \"views\": []}\n";
     fs::write(&file, newer).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut daemon = start(host.vars()).unwrap();
-    let unread = "of version 19, and this luned reads only 15 to 18";
+    let unread = "of version 20, and this luned reads only 15 to 19";
     daemon.says("luned says it cannot read the file", |line| {
         line.contains(unread)
     });
