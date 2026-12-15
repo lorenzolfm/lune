@@ -178,7 +178,7 @@ fn a_branch_starts_in_a_worktree_of_the_clone_wt_made_and_only_there() {
         &["clone", "-q", &up.display().to_string(), "plain"],
     );
     let plain = refused(&started(&owned.host, &scratch.join("plain"), "feat", &[]));
-    assert!(plain.contains("is in a clone git made"), "{plain}");
+    assert!(plain.contains("is a standard git clone"), "{plain}");
     git(
         &scratch,
         &[

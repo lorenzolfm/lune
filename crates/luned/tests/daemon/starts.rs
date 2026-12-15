@@ -39,6 +39,8 @@ pub(crate) use from_normal;
 
 pub const UNSHOWN: &str = "No worktree to show yet.";
 
+pub const NO_PROJECTS: &str = "No projects open yet.";
+
 pub const NORMAL: &str = from_normal!("");
 
 pub const MENU: &str = from_normal!(" ");

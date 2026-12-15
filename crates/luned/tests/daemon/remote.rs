@@ -2937,7 +2937,11 @@ fn a_machine_with_none_of_a_link_s_repository_says_so_apart() {
         let by_git = Pasted::new(link.clone(), vec![in_dir(&by_git)]);
         let by_git = pasted_on(&mut daemon, "far", &by_git).await.unwrap_err();
         assert_eq!(by_git.code(), Code::FailedPrecondition, "{by_git:?}");
-        assert!(by_git.message().contains("that git made"), "{by_git:?}");
+        assert!(
+            by_git.message().contains("standard git clone of o/n")
+                && by_git.message().contains("wt clone https://github.com/o/n"),
+            "{by_git:?}"
+        );
 
         let unsaid = Pasted::new(link, vec![in_dir(&unread)]);
         let unsaid = pasted_on(&mut daemon, "far", &unsaid).await.unwrap_err();
@@ -2993,7 +2997,11 @@ fn ssh_says_what_host_a_remote_names_and_is_asked_of_no_option() {
         let link = Work::Link(Link::parse("https://github.com/o/n/pull/7").unwrap());
         let answers = [
             (&option, Code::NotFound, "no session works in o/n"),
-            (&renamed, Code::FailedPrecondition, "that git made"),
+            (
+                &renamed,
+                Code::FailedPrecondition,
+                "standard git clone of o/n",
+            ),
         ];
         for (dir, code, says) in answers {
             let view = view_in(dir);
@@ -3790,8 +3798,8 @@ fn a_file_pasted_on_another_machine_s_row_is_read_and_made_there() {
         assert_eq!(
             refused_there(&mut daemon, &asked).await,
             format!(
-                "{} is in a clone git made, and wt would make the worktree in its .git; wt clone \
-                 it first",
+                "{} is a standard git clone (using .git rather than a wt .bare layout), so wt \
+                 cannot create worktrees here; re-clone it with `wt clone <repo-url>` first",
                 by_git.display()
             )
         );

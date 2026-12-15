@@ -9,12 +9,12 @@ use serde_json::json;
 use crate::host::{LUNE, script};
 use crate::own::Owned;
 use crate::projects::{project, worktree};
-use crate::starts::UNSHOWN;
 use crate::starts::{
     MENU, NORMAL, PULL_REQUEST, SPLIT, TAB, Window, cloned, directory, from_normal, grouped,
     in_sidebar, is_worktree_row, mode, mouse, project_row, projects_of, seats_in, shown,
     sidebar_view_rows, work_in, worktree_row,
 };
+use crate::starts::{NO_PROJECTS, UNSHOWN};
 use crate::worktree::{git, worktree_added};
 
 const TYPED: &str = "printf 'own-%s\\n' 42\r";
@@ -510,8 +510,8 @@ fn lune_started_with_no_worktree_gives_the_sidebar_the_keys() {
     let owned = Owned::new();
     let dir = directory("empty");
     let mut window = Window::open(&owned.host, &dir, &[]);
-    eventually("lune shows no worktree", || {
-        window.shows(UNSHOWN).then_some(())
+    eventually("lune shows no projects", || {
+        window.shows(NO_PROJECTS).then_some(())
     });
     assert!(!window.shows(LEGEND), "no legend shows yet");
     window.send("?");
