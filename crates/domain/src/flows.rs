@@ -10970,15 +10970,15 @@ impl FlowRegistry {
                 .flows
                 .get_mut(&worktree)
                 .expect("waiting push flow exists");
+            if run.on_pr_ended_on_github(snapshot, &mut effects) {
+                run.assert_invariants();
+                return effects;
+            }
             if run.local_checkout.is_none() && Self::known_pr(run).is_none() {
                 run.local_checkout = Some(LandingCheckout {
                     location: snapshot.location.clone(),
                     head: snapshot.head_oid.clone(),
                 });
-            }
-            if run.on_pr_ended_on_github(snapshot, &mut effects) {
-                run.assert_invariants();
-                return effects;
             }
             let FlowPhase::Landing(LandState::WaitingPush { order, place }) = &run.phase else {
                 unreachable!("handle_waiting_push_snapshot called only for WaitingPush");
@@ -15220,6 +15220,26 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_push_keeps_a_checkout_first_seen_after_its_pr_merged() {
+        let mut registry = FlowRegistry::default();
+        let project = ProjectId::of(1).unwrap();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        assert_eq!(
+            started(&mut registry, 1, true),
+            [FlowEffect::PushIfAhead { worktree: wt(1) }]
+        );
+        assert_eq!(started(&mut registry, 2, true), []);
+        assert!(registry.get(wt(2)).unwrap().phase.awaits_push());
+        let mut snapshot = green('b', MergeStateStatus::Clean);
+        snapshot.state = PrState::Merged;
+        polled(&mut registry, 2, snapshot, 1200);
+        let run = registry.get(wt(2)).unwrap();
+        assert_eq!(run.phase, FlowPhase::Done(FlowDone::Merged));
+        assert!(run.merged_cleanup().is_none());
+    }
+
+    #[test]
     fn an_external_merge_can_only_clean_the_checkout_that_contributed() {
         let mut waiting = FlowRegistry::default();
         landing_in(&mut waiting, 1, FlowMode::Interactive, 'a');
@@ -15245,11 +15265,11 @@ mod tests {
             waiting.get(wt(1)).unwrap().merged_cleanup(),
             Some(&MergedCleanup::Remove(pushed(oid('a'))))
         );
-        assert!(waiting.retain_worktrees(|_| false).is_empty());
+        assert_eq!(waiting.retain_worktrees(|_| false), []);
         assert!(waiting.worktree_removed(wt(1)));
         let encoded = serde_json::to_string(&waiting).unwrap();
         let mut waiting: FlowRegistry = serde_json::from_str(&encoded).unwrap();
-        assert!(waiting.retain_worktrees(|_| false).is_empty());
+        assert_eq!(waiting.retain_worktrees(|_| false), []);
         assert_eq!(
             waiting.get(wt(1)).unwrap().merged_cleanup(),
             Some(&MergedCleanup::DeleteBranch(pushed(oid('a'))))

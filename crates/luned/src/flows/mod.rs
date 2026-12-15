@@ -4419,7 +4419,7 @@ impl Actor {
 fn pr_poll_report(dir: &Dir, polled: Result<ops::PrPoll, github::GitHubError>) -> WorkerReport {
     match polled {
         Ok(ops::PrPoll::Found(snapshot)) => WorkerReport::PrPoll(Some(FlowEvent::PrSnapshot {
-            snapshot,
+            snapshot: *snapshot,
             now_secs: unix_now_secs(),
         })),
         Ok(ops::PrPoll::NoPullRequest) => WorkerReport::PrPoll(Some(FlowEvent::PrMissing)),

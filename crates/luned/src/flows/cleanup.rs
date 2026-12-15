@@ -60,7 +60,7 @@ impl Cleanups {
                     .is_some_and(|run| !run.recovers_missing_worktree())
             {
                 let (_, effects) = registry.remove(id);
-                assert!(effects.is_empty(), "finished cleanup holds no landing turn");
+                assert_eq!(effects, [], "finished cleanup holds no landing turn");
                 changed = true;
             }
         }

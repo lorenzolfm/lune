@@ -2255,7 +2255,7 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrPoll {
-    Found(PrSnapshot),
+    Found(Box<PrSnapshot>),
     NoPullRequest,
     Detached,
     Moved,
@@ -2287,7 +2287,7 @@ pub fn poll_pr_checked(
     Ok(
         match pulled_checked(dir, &mut github::Asker::default(), caller, cache_max_age)? {
             PulledBranch::Found { location, pulled } => {
-                PrPoll::Found(snapshot_of_pulled(location, *pulled))
+                PrPoll::Found(Box::new(snapshot_of_pulled(location, *pulled)))
             }
             PulledBranch::NoPullRequest => PrPoll::NoPullRequest,
             PulledBranch::Detached => PrPoll::Detached,
