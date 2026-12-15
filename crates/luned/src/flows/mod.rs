@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -18,15 +18,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, Alerted, AuditOutcome, BatchMember, FLOW_NAME_DEFAULT, FLOW_NAME_FIX,
-    FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode,
-    FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit,
-    GitOid, LateView, MergeMethod, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
-    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
-    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure,
-    StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
-    TakeOverOpens, TerminalExit, UnattendedStage, default_review_skills, review_stages_for,
-    step_and_skill,
+    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, FLOW_NAME_DEFAULT,
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
+    FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
+    GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, RemoteHeadOutcome, ReportStepEffect,
+    ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, SessionId,
+    ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
+    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
+    default_review_skills, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -554,6 +554,8 @@ impl Actor {
             pending_watch_notices: Vec::new(),
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
+            generation_cells: BTreeMap::new(),
+            last_push_generation: BTreeMap::new(),
             next_generation: NonZeroU64::MIN,
             steps_opened_count: 0,
             session_files: BTreeMap::new(),
@@ -725,6 +727,8 @@ struct Actor {
     pending_watch_notices: Vec<PendingWatchNotice>,
     worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, NonZeroU64>,
+    generation_cells: BTreeMap<WorktreeId, Arc<AtomicU64>>,
+    last_push_generation: BTreeMap<WorktreeId, NonZeroU64>,
     next_generation: NonZeroU64,
     steps_opened_count: u64,
     session_files: BTreeMap<WorktreeId, PathBuf>,
@@ -1120,6 +1124,15 @@ impl Actor {
         }
     }
 
+    fn generation_cell(&mut self, worktree: WorktreeId, generation: NonZeroU64) -> Arc<AtomicU64> {
+        let cell = self
+            .generation_cells
+            .entry(worktree)
+            .or_insert_with(|| Arc::new(AtomicU64::new(generation.get())));
+        cell.store(generation.get(), Ordering::Release);
+        Arc::clone(cell)
+    }
+
     fn bump_generation(&mut self, worktree: WorktreeId) -> NonZeroU64 {
         let minted = self.next_generation;
         self.next_generation = minted
@@ -1130,6 +1143,9 @@ impl Actor {
             earlier.is_none_or(|earlier| earlier < minted),
             "a worktree's generations only move forward"
         );
+        if let Some(cell) = self.generation_cells.get(&worktree) {
+            cell.store(minted.get(), Ordering::Release);
+        }
         self.pr_poll_in_flight.remove(&worktree);
         self.trust_check_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
@@ -1281,6 +1297,7 @@ impl Actor {
         self.last_pr_poll.remove(&worktree);
         self.pr_poll_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
+        self.last_push_generation.remove(&worktree);
     }
 
     fn load_config(&mut self) {
@@ -2179,6 +2196,14 @@ impl Actor {
                 self.delivered_sessions.retain(|id, _| worktrees.holds(*id));
                 let retain_effects = self.registry.retain_worktrees(|id| worktrees.holds(id));
                 self.generations.retain(|id, _| worktrees.holds(*id));
+                for (id, cell) in &self.generation_cells {
+                    if !worktrees.holds(*id) {
+                        cell.store(0, Ordering::Release);
+                    }
+                }
+                self.generation_cells.retain(|id, _| worktrees.holds(*id));
+                self.last_push_generation
+                    .retain(|id, _| worktrees.holds(*id));
                 self.session_files.retain(|id, _| worktrees.holds(*id));
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
                 self.last_pr_poll.retain(|id, _| worktrees.holds(*id));
@@ -2301,7 +2326,7 @@ impl Actor {
             self.trust_check_in_flight.remove(&worktree);
         }
         if Some(generation) != self.generation(worktree) {
-            self.abandoned(worktree, report, told_to_stop);
+            self.abandoned(worktree, generation, report, told_to_stop);
             return;
         }
         if let WorkerReport::GitHubRateLimited { effect, hit } = report {
@@ -2380,6 +2405,26 @@ impl Actor {
             FlowEvent::ViewOpened { view } => Some(*view),
             _ => None,
         };
+        let advances_remote_head = matches!(
+            &event,
+            FlowEvent::PushFinished { result: Ok(_), .. }
+                | FlowEvent::LeasePushFinished { result: Ok(_), .. }
+                | FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked { .. },
+                    ..
+                }
+                | FlowEvent::RemoteHeadReconciled {
+                    outcome: RemoteHeadOutcome::Adopted { .. },
+                    ..
+                }
+                | FlowEvent::MergeFinished {
+                    outcome: MergeOutcome::Merged,
+                    ..
+                }
+        );
+        if advances_remote_head {
+            self.last_push_generation.insert(worktree, generation);
+        }
         let effects = self.registry.handle(worktree, event, unix_now_secs());
         self.dirty = true;
         self.bump_for_cross_worktree_effects(Some(worktree), &effects);
@@ -2393,7 +2438,32 @@ impl Actor {
         }
     }
 
-    fn abandoned(&mut self, worktree: WorktreeId, report: WorkerReport, told_to_stop: bool) {
+    fn abandoned(
+        &mut self,
+        worktree: WorktreeId,
+        generation: NonZeroU64,
+        report: WorkerReport,
+        told_to_stop: bool,
+    ) {
+        if let WorkerReport::Operation(FlowEvent::BatchStacked {
+            outcome: BatchStackOutcome::Stacked { stack_head, .. },
+            ..
+        }) = &report
+        {
+            let supersedes = self
+                .last_push_generation
+                .get(&worktree)
+                .is_none_or(|&prev| generation > prev);
+            if supersedes
+                && self
+                    .registry
+                    .record_abandoned_batch_push(worktree, stack_head.clone())
+            {
+                self.last_push_generation.insert(worktree, generation);
+                self.dirty = true;
+            }
+            return;
+        }
         let (agent, view_name, view) = match report {
             WorkerReport::StepEnded(_) | WorkerReport::TakeOverFailed { .. } => {
                 self.say(
@@ -3301,6 +3371,7 @@ impl Actor {
                 replacing_head,
             } => {
                 let generation = self.current_generation(worktree);
+                let generation_cell = self.generation_cell(worktree, generation);
                 let dir = self.worktree_dir(worktree);
                 let rider_dirs: Vec<(WorktreeId, Result<Dir, String>)> = riders
                     .iter()
@@ -3318,8 +3389,9 @@ impl Actor {
                             &pr_url,
                             &rider_dirs,
                             replacing_head.as_ref(),
+                            || generation_cell.load(Ordering::Acquire) == generation.get(),
                         )?,
-                        Err(why) => lune_domain::flows::BatchStackOutcome::Failed(why),
+                        Err(why) => BatchStackOutcome::Failed(why),
                     };
                     Ok(FlowEvent::BatchStacked {
                         outcome,
@@ -7392,8 +7464,60 @@ mod tests {
         );
         assert_eq!(
             h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
+            Some(&oid('e')),
+            "abandoned BatchStacked that already pushed must record stack_head so solo push can replace it"
+        );
+
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: bumped_gen,
+                report: WorkerReport::Operation(FlowEvent::RebaseFinished(
+                    lune_domain::flows::RebaseOutcome::Clean { new_head: oid('f') },
+                )),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: bumped_gen,
+                report: WorkerReport::Operation(FlowEvent::LeasePushFinished {
+                    result: Ok(oid('f')),
+                    now_secs: 1040,
+                }),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
+            None
+        );
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: stale_gen,
+                report: WorkerReport::Operation(FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked {
+                        stack_head: oid('d'),
+                        included: vec![StackedMember {
+                            worktree: wt(2),
+                            pr: pr_url(2),
+                        }],
+                        excluded: Vec::new(),
+                    },
+                    now_secs: 1050,
+                }),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
             None,
-            "stale BatchStacked must not record stack_head"
+            "stale BatchStacked older than a completed solo push must not overwrite batch_pushed_head"
         );
     }
 }

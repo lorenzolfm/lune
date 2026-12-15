@@ -2613,6 +2613,7 @@ pub fn stack_batch_checked(
     leader_pr: &PullPage,
     riders: &[(WorktreeId, Result<Dir, String>)],
     replacing_head: Option<&GitOid>,
+    still_current: impl Fn() -> bool,
 ) -> Result<BatchStackOutcome, RateLimitHit> {
     assert!(!riders.is_empty(), "a batch stack has at least one rider");
     assert!(
@@ -2658,6 +2659,21 @@ pub fn stack_batch_checked(
         Err(GitHubError::RateLimited(hit)) => return Err(hit),
         Err(GitHubError::Failed(why)) => return Ok(BatchStackOutcome::Failed(why)),
     };
+
+    let leader_remote_ok = replacing_head == Some(&leader_snap.head_oid)
+        || git::tip_seen_by_branch(
+            leader_dir,
+            leader_branch.as_branch(),
+            &leader_head,
+            &leader_snap.head_oid,
+        )
+        .unwrap_or(false);
+    if !leader_remote_ok {
+        return Ok(BatchStackOutcome::LeaderConflict);
+    }
+    if !still_current() {
+        return Ok(BatchStackOutcome::SoloFallback);
+    }
 
     let base_name = leader_snap.base_name;
     let remote = match remote_for_pull(leader_dir, leader_pr) {
@@ -2786,12 +2802,17 @@ pub fn stack_batch_checked(
         riders.len(),
         "every candidate rider is either included or excluded"
     );
-    if included.is_empty() {
+    if included.is_empty() || !still_current() {
         return Ok(BatchStackOutcome::SoloFallback);
     }
 
+    let mut superseded = false;
     let push_result = retried_while_transient(
         || {
+            if !still_current() {
+                superseded = true;
+                return Err("batch stack superseded before push".to_owned());
+            }
             git::push_oid_force_with_lease(
                 leader_dir,
                 leader_branch.as_branch(),
@@ -2802,6 +2823,9 @@ pub fn stack_batch_checked(
         },
         thread::sleep,
     );
+    if superseded {
+        return Ok(BatchStackOutcome::SoloFallback);
+    }
     if let Err(why) = push_result {
         return Ok(BatchStackOutcome::Failed(why));
     }
@@ -5434,7 +5458,46 @@ mod tests {
 
             let pr1 = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
             let pr3 = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
+            let pr5 = PullPage::parse("https://github.com/owner/repo/pull/5").unwrap();
             let head1_before = git::head_oid(&wt1).unwrap();
+
+            let unseen_leader = stack_batch_checked(
+                &wt5,
+                &pr5,
+                &[(WorktreeId::of(3).unwrap(), Ok(wt3.clone()))],
+                None,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(
+                unseen_leader,
+                BatchStackOutcome::LeaderConflict,
+                "leader with unintegrated remote PR head must fall back instead of overwriting"
+            );
+
+            let superseded = stack_batch_checked(
+                &wt1,
+                &pr1,
+                &[(WorktreeId::of(3).unwrap(), Ok(wt3.clone()))],
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                superseded,
+                BatchStackOutcome::SoloFallback,
+                "superseded stack worker must abort without pushing"
+            );
+            let origin_str = origin.to_str().unwrap();
+            let remote_feat1_before = String::from_utf8(
+                git::scratch(
+                    origin.parent().unwrap(),
+                    &["--git-dir", origin_str, "rev-parse", "refs/heads/feat-1"],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(remote_feat1_before.trim(), head1_before.as_str());
 
             let rejected = stack_batch_checked(
                 &wt1,
@@ -5444,6 +5507,7 @@ mod tests {
                     (WorktreeId::of(5).unwrap(), Ok(wt5)),
                 ],
                 None,
+                || true,
             )
             .unwrap();
             assert_eq!(
@@ -5460,6 +5524,7 @@ mod tests {
                     (WorktreeId::of(3).unwrap(), Ok(wt3)),
                 ],
                 None,
+                || true,
             )
             .unwrap();
             let BatchStackOutcome::Stacked {
