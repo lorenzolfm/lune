@@ -98,6 +98,8 @@ const PAGE_LEAD: &str = " · ";
 
 const CONTINUE_ADVICE: &str = "resume to continue the same session, or retry to start over";
 
+const RESOLVE_REBASE_ADVICE: &str = "once the rebase is complete, resume to verify and push it";
+
 const REPEATED_ADVICE: &str = "resuming changed nothing; retry the step or take over";
 
 const REPEAT_WINDOW_SECS: u64 = 60;
@@ -187,6 +189,7 @@ const _: () = {
     }
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(RESOLVE_REBASE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
@@ -1337,6 +1340,12 @@ pub enum RunStageKind {
     Review(ReviewStage),
     ReviewFix,
     Land,
+}
+
+impl RunStageKind {
+    fn can_skip(&self) -> bool {
+        matches!(self, Self::Agent(_) | Self::Review(ReviewStage::Audit(_)))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4211,6 +4220,10 @@ impl PauseState {
             {
                 (Remedy::Resume, TAKEN_OVER_LIMIT_ADVICE)
             }
+            PauseBody::Stopped {
+                resumes: StoppedResumes::ResolveRebase { .. },
+                ..
+            } if self.reason == PauseReason::StepFailed => (Remedy::Resume, RESOLVE_REBASE_ADVICE),
             PauseBody::Stopped { .. } => self.reason.remedy(),
         }
     }
@@ -6932,17 +6945,16 @@ impl FlowRun {
             FlowPhase::Paused(paused) => {
                 let (remedy, _) = paused.remedy();
                 let interactive = self.mode == FlowMode::Interactive;
-                let can_skip = !matches!(
-                    self.current_stage().kind,
-                    RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
-                );
                 let resumes = !paused.repeated;
                 let mut controls = vec![remedy.control()];
                 let rest = [
                     resumes.then_some(FlowControl::Resume),
                     (interactive && resumes).then_some(FlowControl::AutoRest),
                     Some(FlowControl::RetryStep),
-                    can_skip.then_some(FlowControl::SkipStep),
+                    self.current_stage()
+                        .kind
+                        .can_skip()
+                        .then_some(FlowControl::SkipStep),
                     Some(FlowControl::TakeOver),
                     (!paused.notice_dismissed).then_some(FlowControl::DismissNotice),
                     Some(FlowControl::Abort),
@@ -8995,11 +9007,8 @@ impl FlowRun {
             }
             FlowControl::SkipStep => {
                 assert!(
-                    !matches!(
-                        self.current_stage().kind,
-                        RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
-                    ),
-                    "triage or review fix stage cannot be skipped"
+                    self.current_stage().kind.can_skip(),
+                    "only an agent or audit stage can be skipped"
                 );
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
                     &self.current_stage().kind
@@ -18068,6 +18077,15 @@ mod tests {
             rebase_run.summary().status.pause_reason(),
             Some(PauseReason::StepFailed)
         );
+        let controls = rebase_run.summary().controls;
+        assert_eq!(controls[0], FlowControl::Resume);
+        assert!(detail.contains(RESOLVE_REBASE_ADVICE), "{detail}");
+        assert!(!controls.contains(&FlowControl::SkipStep));
+        assert!(rebase_run.control(FlowControl::SkipStep).is_err());
+        assert!(matches!(
+            rebase_run.control(FlowControl::Resume).unwrap().as_slice(),
+            [FlowEffect::CheckRebasePostConditions { onto, .. }] if onto == "origin/main"
+        ));
 
         let report_payload = StepReport::new(StepSaid::parse("missing tool").unwrap());
         assert_eq!(

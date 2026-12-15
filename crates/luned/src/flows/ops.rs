@@ -44,9 +44,10 @@ const MERGE_LIMIT: Duration = Duration::from_mins(2);
 const BATCH_FETCH_LIMIT: Duration = Duration::from_mins(3);
 const BATCH_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 
-pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
-    (such as an expired `gh` login, a missing tool, or an unreachable service), run \
-    `lune flow report \"<why>\"` and stop.";
+pub const REPORT_BLOCKER_CLAUSE: &str = "Run `lune flow report \"<why>\"` and stop only if a \
+    blocker you cannot fix prevents you from completing this step's work. If a check needs \
+    another platform and runs in CI (for example, an iOS build needs macOS and Xcode), \
+    mention it in your final message once the step's work is complete.";
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -1878,7 +1879,6 @@ pub fn review_fix_prompt(
          - Use `\"status\": \"not-fixed\"` with a short single-line `reason` if a finding was already fixed, invalid, or intentionally skipped.\n\
          - Leave the working tree clean before finishing.\n",
     );
-    let _ = writeln!(prompt, "{REPORT_BLOCKER_CLAUSE}");
     if prompt.len() > STEP_PROMPT_BYTES_MAX {
         return Err(format!(
             "review fix prompt ({} bytes) exceeds limit of {STEP_PROMPT_BYTES_MAX} bytes",
@@ -4876,9 +4876,14 @@ mod tests {
             continue_implement.as_str(),
             continue_review.as_str(),
         ] {
-            let lower = prompt.to_ascii_lowercase();
-            assert!(!lower.contains("local checks"), "{prompt}");
-            assert!(!lower.contains("verify everything"), "{prompt}");
+            let rendered = with_report_instruction(prompt).unwrap();
+            let lower = rendered.as_str().to_ascii_lowercase();
+            assert!(!lower.contains("local checks"), "{lower}");
+            assert!(!lower.contains("verify everything"), "{lower}");
+            assert!(
+                !lower.contains("run the checks this machine supports"),
+                "{lower}"
+            );
         }
 
         for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
@@ -5421,7 +5426,18 @@ mod tests {
         review_store::save_review_dir(&review_dir, &report, Some("Own PR")).unwrap();
         let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
         let fix = ReviewFixContext::new(pr, reviewed, vec![f1]).unwrap();
-        let prompt = review_fix_prompt(&worktree, &review_dir, &fix).unwrap();
+        let prompt = crate::flows::StepPrompt::ReviewFixStage {
+            dir: worktree,
+            fix: Box::new((fix, review_dir)),
+        }
+        .text(
+            FlowHarness::ClaudeCode,
+            lune_domain::flows::FlowPolicy::default_policy().step_limits(),
+            || UNIX_EPOCH,
+        )
+        .unwrap();
+        let prompt = prompt.as_str();
+        assert_eq!(prompt.matches(REPORT_BLOCKER_CLAUSE).count(), 1, "{prompt}");
         assert!(prompt.contains("f1"), "{prompt}");
         assert!(prompt.contains("use checked_shl"), "{prompt}");
         assert!(!prompt.contains("ignore me"), "{prompt}");

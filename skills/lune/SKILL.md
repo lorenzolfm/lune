@@ -137,7 +137,10 @@ lune update [--mux]
   timeout with a captured session, `resume` continues the same session while
   `retry` starts the stage over. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
-  records why the step is blocked so the flow pauses with that reason when the step ends.
+  records a blocker the agent cannot fix and pauses the flow when the step ends.
+  In the final message, mention any check deferred to CI because it needs another platform.
+  If the rebase helper reports a blocker, finish the rebase and use `resume` to verify
+  and push it. A paused land stage cannot be skipped.
   Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
