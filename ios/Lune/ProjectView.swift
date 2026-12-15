@@ -22,6 +22,11 @@ struct ProjectView: View {
                             .foregroundStyle(Palette.mute)
                     }
                 }
+                if let orchestrator = project.orchestrator {
+                    Section {
+                        ViewRow(view: orchestrator.view, failed: $failed)
+                    }
+                }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
                     Section {
                         ForEach(worktree.views, id: \.id) { view in
@@ -227,7 +232,7 @@ private struct FlowBadge: View {
     }
 }
 
-private struct ViewRow: View {
+struct ViewRow: View {
     let view: LuneView
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
@@ -273,10 +278,25 @@ private struct ViewRow: View {
         return HStack(alignment: .firstTextBaseline) {
             MarkColumns(mark: mark)
             VStack(alignment: .leading) {
-                Text(view.title)
-                    .fontWeight(waits ? .bold : .regular)
-                    .foregroundStyle(waits ? Palette.accent : Palette.text)
-                    .lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if view.orchestrator != nil {
+                        Image(systemName: "safari")
+                            .font(.caption)
+                            .foregroundStyle(waits ? Palette.accent : Palette.mute)
+                            .accessibilityHidden(true)
+                    }
+                    Text(view.title)
+                        .fontWeight(waits ? .bold : .regular)
+                        .foregroundStyle(waits ? Palette.accent : Palette.text)
+                        .lineLimit(1)
+                    Spacer()
+                    if let lastPass = view.orchestrator?.lastPass {
+                        Text(lastPass, style: .relative)
+                            .font(.caption)
+                            .foregroundStyle(Palette.mute)
+                            .monospacedDigit()
+                    }
+                }
                 if let status {
                     Text(status)
                         .font(.caption)
