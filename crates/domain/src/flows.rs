@@ -14918,7 +14918,6 @@ mod tests {
             },
             0,
         );
-        // While flow 1 holds the turn, a committed CI fix defers its push instead of queuing CI.
         let deferred = registry.handle(
             wt(3),
             FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
@@ -14945,7 +14944,6 @@ mod tests {
             })
         ));
 
-        // A flow whose CI is already running (Placed with pending checks) holds up no one.
         let mut running_ci = FlowRegistry::default();
         for (worktree, head) in [(1, 'a'), (2, 'b'), (3, 'c')] {
             landing_in(&mut running_ci, worktree, FlowMode::Unattended, head);
@@ -18238,7 +18236,6 @@ mod tests {
         let mut registry = FlowRegistry::default();
         registry.set_slots(FlowSlots::of(FLOWS_MAX, FLOWS_MAX).unwrap());
 
-        // Holder (wt 99) holds the turn while flows 1..=8 line up green behind it.
         landing_in(&mut registry, 99, FlowMode::Unattended, 'f');
         assert_eq!(
             polled(
@@ -18264,7 +18261,6 @@ mod tests {
             assert!(registry.awaits_turn_behind_another(wt(id), 1200));
         }
 
-        // Release holder: main moved, so all 8 are behind main.
         registry.control(wt(99), FlowControl::Abort, 1300).unwrap();
         assert_eq!(registry.next_in_line_due(1300), vec![wt(1)]);
 
@@ -18319,7 +18315,6 @@ mod tests {
             );
             ci_cycles += 1;
 
-            // Verify persistence round-trip mid-batch.
             let saved = serde_json::to_value(&registry).unwrap();
             let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
             assert_eq!(reloaded, registry);
@@ -18332,7 +18327,6 @@ mod tests {
                 Some(format!("landing in batch with !{leader_id}").as_str())
             );
 
-            // Batch CI goes green -> MergeBatch emitted once for all 4 PRs.
             let merge_effects = polled(
                 &mut registry,
                 leader_id,
@@ -18414,7 +18408,6 @@ mod tests {
         }
         registry.control(wt(99), FlowControl::Abort, 1200).unwrap();
 
-        // Start batch [1, 2, 3, 4].
         let effects = polled(
             &mut registry,
             1,
@@ -18444,7 +18437,6 @@ mod tests {
             1220,
         );
 
-        // Red CI on batch of 4 -> bisects to [1, 2], releasing [3, 4] to InLine without pushing.
         let bisect_1 = polled(
             &mut registry,
             1,
@@ -18488,7 +18480,6 @@ mod tests {
             1320,
         );
 
-        // Red CI on batch of 2 -> bisects to solo [1], releasing [2] without pushing.
         let bisect_2 = polled(
             &mut registry,
             1,
@@ -18502,7 +18493,6 @@ mod tests {
         );
         assert!(registry.get(wt(2)).unwrap().awaits_turn());
 
-        // Solo flow 1 rebases and pushes (clearing batch_pushed_head), fails CI -> FixingChecks releases turn!
         registry.handle(
             wt(1),
             FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('a') }),
@@ -18528,7 +18518,6 @@ mod tests {
             [FlowEffect::KeepChecks { .. }]
         ));
 
-        // Flow 1 released the turn to fix its CI, so [2, 3, 4] immediately batch and proceed!
         assert_eq!(registry.next_in_line_due(1460), vec![wt(2)]);
         let next_batch = polled(
             &mut registry,
@@ -18559,7 +18548,6 @@ mod tests {
         registry.set_slots(FlowSlots::of(FLOWS_MAX, FLOWS_MAX).unwrap());
         registry.place((1..=9_u64).map(|id| (wt(id), project)).collect());
 
-        // Flow 1 enters Land first -> pushes normally as the front-runner.
         let first = registry
             .start_at(
                 wt(1),
@@ -18572,7 +18560,6 @@ mod tests {
             .unwrap();
         assert_eq!(first, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
 
-        // Flows 2..=9 enter Land while flow 1 is landing -> ZERO PushIfAhead emitted!
         for id in 2..=9_u64 {
             let effects = registry
                 .start_at(
@@ -18595,7 +18582,6 @@ mod tests {
         }
         assert_eq!(registry.next_in_line_due(1050), Vec::new());
 
-        // Flow 1 finishes -> only flow 2 is woken to poll (read-only).
         let pr_url = |id: u64| {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
@@ -18625,7 +18611,6 @@ mod tests {
             assert!(registry.awaits_turn_behind_another(wt(id), 1090));
         }
 
-        // Flow 2 polls read-only and immediately batches [2, 3, 4, 5] straight from WaitingPush!
         let mut snap_2 = green('b', MergeStateStatus::Behind);
         snap_2.url = pr_url(2);
         let batch_1 = polled(&mut registry, 2, snap_2, 1100);
@@ -18640,7 +18625,6 @@ mod tests {
             "{batch_1:?}"
         );
 
-        // Solo WaitingPush rebases before pushing so it never queues CI on an outdated base.
         let mut solo_reg = FlowRegistry::default();
         solo_reg.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
         assert_eq!(
@@ -18704,7 +18688,6 @@ mod tests {
             1050,
         );
 
-        // Flow 1, 2, 3 are unattended green; flow 4 is interactive (must NOT join a batch).
         for (id, mode, c) in [
             (1_u64, FlowMode::Unattended, 'a'),
             (2, FlowMode::Unattended, 'b'),
@@ -18737,7 +18720,6 @@ mod tests {
             "interactive flow 4 must not be pulled into a batch: {effects:?}"
         );
 
-        // Rider 2 conflicts and is excluded during stacking; [1, 3] proceed, rider 2 stays in line!
         registry.handle(
             wt(1),
             FlowEvent::BatchStacked {
@@ -18766,13 +18748,11 @@ mod tests {
             "excluded rider keeps its original FIFO place"
         );
 
-        // Aborting rider 3 mid-batch drops leader 1 back to solo rebase so aborted code never merges!
         let abort_effects = registry.control(wt(3), FlowControl::Abort, 1230).unwrap();
         assert_eq!(abort_effects, rebases(1));
         assert!(registry.get(wt(1)).unwrap().holds_turn());
         assert!(registry.validate().is_ok());
 
-        // Daemon restart pauses all active flows cleanly without breaking turn invariants.
         let _ = registry.on_daemon_restarted();
         assert!(registry.validate().is_ok());
     }
@@ -18796,7 +18776,6 @@ mod tests {
             }),
         };
 
-        // 1. Removing two riders at once via retain_worktrees emits ONE deduplicated fallback effect.
         let mut reg = FlowRegistry::default();
         landing_in(&mut reg, 99, FlowMode::Unattended, 'f');
         polled(
@@ -18825,7 +18804,6 @@ mod tests {
             matches!(started.as_slice(), [FlowEffect::StackBatch { riders, .. }] if riders.len() == 2)
         );
 
-        // 2. handle_batch_stacked updates InLine rider PR casing cleanly without invariant panic.
         let upper_pr2 = PullPage::parse("https://github.com/Acme/Widget/pull/2").unwrap();
         reg.handle(
             wt(1),
@@ -18850,12 +18828,10 @@ mod tests {
         );
         assert_eq!(reg.get(wt(2)).unwrap().last_pr_url(), Some(&upper_pr2));
 
-        // Removing both riders simultaneously via retain_worktrees deduplicates to a single solo rebase.
         let retain_effects = reg.retain_worktrees(|id| id == wt(1));
         assert_eq!(retain_effects, rebases(1));
         assert!(reg.validate().is_ok());
 
-        // 3. Rider detached during MergingBatch + BaseUpdatedRace re-stacks remaining riders (never re-polls tainted head).
         let mut merge_reg = FlowRegistry::default();
         landing_in(&mut merge_reg, 99, FlowMode::Unattended, 'f');
         polled(
@@ -18911,12 +18887,10 @@ mod tests {
             merge_eff.as_slice(),
             [FlowEffect::MergeBatch { .. }]
         ));
-        // Abort rider 2 while MergeBatch is in flight.
         merge_reg.control(wt(2), FlowControl::Abort, 1270).unwrap();
         let saved = serde_json::to_value(&merge_reg).unwrap();
         let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
         assert_eq!(reloaded, merge_reg);
-        // BaseUpdatedRace must re-stack [1, 3], NOT re-poll tainted head 'e'.
         let race_effects = merge_reg.handle(
             wt(1),
             FlowEvent::MergeFinished {
@@ -18936,7 +18910,6 @@ mod tests {
             ),
             "{race_effects:?}"
         );
-        // When Stacked returns empty valid_included, leader still records batch_pushed_head before solo fallback.
         let fallback_effects = merge_reg.handle(
             wt(1),
             FlowEvent::BatchStacked {
@@ -18955,7 +18928,6 @@ mod tests {
             Some(&oid('d'))
         );
 
-        // 4. Two holders in different repos of the same project + unplaced WaitingPush does not panic on summary().
         let project = ProjectId::of(1).unwrap();
         let mut cross_reg = FlowRegistry::default();
         let mut land_only = FlowSpec::default_spec();

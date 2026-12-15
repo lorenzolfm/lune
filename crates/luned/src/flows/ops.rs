@@ -5436,7 +5436,6 @@ mod tests {
             let pr3 = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
             let head1_before = git::head_oid(&wt1).unwrap();
 
-            // Riders with BLOCKED (unsaid) merge state or unintegrated remote commits must be excluded.
             let rejected = stack_batch_checked(
                 &wt1,
                 &pr1,
@@ -5495,7 +5494,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(remote_feat1.trim(), stack_head.as_str());
-            // Stacked tree must contain main v2 + feat-1 + feat-3.
             let files = String::from_utf8(
                 git::scratch(
                     origin.parent().unwrap(),
@@ -5561,7 +5559,6 @@ mod tests {
         git::scratch(&seed, &["commit", "-q", "-m", "base v1"]).unwrap();
         git::scratch(&seed, &["push", "-q", "-u", "origin", "main"]).unwrap();
 
-        // feat-1 (leader), feat-2 (conflicts with feat-1), feat-3 (clean rider).
         git::scratch(&seed, &["switch", "-q", "-c", "feat-1"]).unwrap();
         std::fs::write(seed.join("one.txt"), "one\n").unwrap();
         git::scratch(&seed, &["add", "one.txt"]).unwrap();
@@ -5583,7 +5580,6 @@ mod tests {
         git::scratch(&seed, &["push", "-q", "-u", "origin", "feat-3"]).unwrap();
         let h3 = String::from_utf8(git::scratch(&seed, &["rev-parse", "HEAD"]).unwrap()).unwrap();
 
-        // feat-4 (clean code, but BLOCKED on GitHub) and feat-5 (remote commit not in local worktree).
         git::scratch(&seed, &["switch", "-q", "-c", "feat-4", "main"]).unwrap();
         std::fs::write(seed.join("four.txt"), "four\n").unwrap();
         git::scratch(&seed, &["add", "four.txt"]).unwrap();
@@ -5596,10 +5592,8 @@ mod tests {
         git::scratch(&seed, &["add", "five.txt"]).unwrap();
         git::scratch(&seed, &["commit", "-q", "-m", "add five"]).unwrap();
         git::scratch(&seed, &["push", "-q", "-u", "origin", "feat-5"]).unwrap();
-        // Remote-only commit pushed after hub clones feat-5.
         let h5_unseen = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-        // Advance main on origin so all 3 branches are behind main.
         git::scratch(&seed, &["switch", "-q", "main"]).unwrap();
         std::fs::write(seed.join("base.txt"), "v2\n").unwrap();
         git::scratch(&seed, &["add", "base.txt"]).unwrap();
@@ -5608,6 +5602,12 @@ mod tests {
 
         let bare_str = bare.to_str().unwrap();
         git::scratch(&hub, &["clone", "--bare", "-q", origin_str, bare_str]).unwrap();
+        git::scratch(&hub, &["--git-dir", bare_str, "config", "user.name", "t"]).unwrap();
+        git::scratch(
+            &hub,
+            &["--git-dir", bare_str, "config", "user.email", "t@t"],
+        )
+        .unwrap();
         git::scratch(
             &hub,
             &[
@@ -5664,8 +5664,18 @@ mod tests {
                  exit 0\n\
              fi\n\
              if [ \"$1 $2 $3\" = 'pr view --json' ]; then\n\
-                 branch=$(git symbolic-ref --short HEAD 2>/dev/null || printf '')\n\
-                 if [ \"$5\" = '--' ]; then branch=$6; fi\n\
+                 branch=''\n\
+                 if [ \"$5\" = '--' ]; then\n\
+                     branch=$6\n\
+                 elif [ -f .git ]; then\n\
+                     IFS= read -r gitdir < .git || exit 1\n\
+                     gitdir=${{gitdir#'gitdir: '}}\n\
+                     IFS= read -r head < \"$gitdir/HEAD\" || exit 1\n\
+                     branch=${{head#'ref: refs/heads/'}}\n\
+                 elif [ -f .git/HEAD ]; then\n\
+                     IFS= read -r head < .git/HEAD || exit 1\n\
+                     branch=${{head#'ref: refs/heads/'}}\n\
+                 fi\n\
                  case \"$branch\" in\n\
                      feat-1) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/1\",\"baseRefName\":\"main\",\"headRefName\":\"feat-1\",\"headRefOid\":\"{h1}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
                      feat-2) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/2\",\"baseRefName\":\"main\",\"headRefName\":\"feat-2\",\"headRefOid\":\"{h2}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\

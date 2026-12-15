@@ -7271,7 +7271,6 @@ mod tests {
             revision(1),
         );
 
-        // 1. Admit from queue directly into WaitingPush (zero effects) must still mark actor dirty.
         h.actor.registry.set_slots(FlowSlots::of(1, 1).unwrap());
         let _ = h
             .actor
@@ -7307,7 +7306,6 @@ mod tests {
             "admitting a queued flow into WaitingPush must mark state dirty for persistence"
         );
 
-        // 2. Aborting a rider in InBatch bumps leader generation so stale StackBatch result is ignored.
         let pr_url = |id: u64| {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
@@ -7366,7 +7364,6 @@ mod tests {
             FlowPhase::Landing(LandState::Rebasing { .. })
         ));
 
-        // A stale BatchStacked arriving from the pre-abort StackBatch worker must be dropped.
         h.actor.handle_worker_done(
             WorkerDone {
                 worktree: wt(1),

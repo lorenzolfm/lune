@@ -12755,6 +12755,8 @@ mod tests {
         scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
         let origin_str = origin.to_str().unwrap();
         scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        scratch(&work, &["config", "user.name", "t"]).unwrap();
+        scratch(&work, &["config", "user.email", "t@t"]).unwrap();
 
         fs::write(work.join("base.txt"), "v1\n").unwrap();
         scratch(&work, &["add", "base.txt"]).unwrap();
@@ -12841,17 +12843,14 @@ mod tests {
         };
         assert_eq!(remote_a(), stack_ab);
 
-        // Without replacing_head, pushing over the unintegrated batch tip is refused.
         assert!(
             super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, None)
                 .is_err()
         );
-        // With replacing_head == stack_ab (bisect), pushing the smaller stack succeeds.
         super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, Some(&stack_ab))
             .unwrap();
         assert_eq!(remote_a(), stack_a);
 
-        // Restoring solo branch over stack_a via push_if_ahead_replacing succeeds.
         let restored =
             super::push_if_ahead_replacing(&work_dir, &branch_a, Some(&stack_a)).unwrap();
         assert_eq!(restored, head_a);
