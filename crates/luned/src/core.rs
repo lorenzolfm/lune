@@ -1214,7 +1214,6 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         .flat_map(Projects::worktree_folders)
                         .collect(),
                 );
-                continue;
             }
             Command::TerminalKey { view, answer } => {
                 let key = match known.terminals.get(&view) {
@@ -1224,7 +1223,6 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
                 };
                 let _ = answer.send(key);
-                continue;
             }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
@@ -1323,7 +1321,6 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::TalkView { dir, answer } => {
                 let _ = answer.send(known.talk_view(&dir));
-                continue;
             }
             Command::WorktreeForPull {
                 pr,
