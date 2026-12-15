@@ -23,6 +23,7 @@ struct InboxView: View {
             .toolbar {
                 if let model = luned.model {
                     if model.machines.count > 1 {
+                        let machine = shown(in: model)
                         Menu {
                             Picker("Machine", selection: $only) {
                                 Text("Every machine").tag(String?.none)
@@ -33,11 +34,12 @@ struct InboxView: View {
                         } label: {
                             Label(
                                 "Machine shown",
-                                systemImage: shown(in: model) == nil
+                                systemImage: machine == nil
                                     ? "line.3.horizontal.decrease.circle"
                                     : "line.3.horizontal.decrease.circle.fill")
                         }
-                        .accessibilityValue(shown(in: model) ?? "Every machine")
+                        .accessibilityValue(
+                            machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
                     }
                     Button("Machines", systemImage: "desktopcomputer") { naming = true }
                 }

@@ -1,12 +1,15 @@
 import SwiftUI
 
 struct PromptedTextField: View {
-    let label: String
+    let label: LocalizedStringKey
     @Binding var text: String
-    let prompt: String?
+    let prompt: LocalizedStringKey?
     let axis: Axis
 
-    init(_ label: String, text: Binding<String>, prompt: String? = nil, axis: Axis = .horizontal) {
+    init(
+        _ label: LocalizedStringKey, text: Binding<String>, prompt: LocalizedStringKey? = nil,
+        axis: Axis = .horizontal
+    ) {
         self.label = label
         self._text = text
         self.prompt = prompt
@@ -19,9 +22,9 @@ struct PromptedTextField: View {
 }
 
 struct LabeledProgressView: View {
-    let label: String
+    let label: LocalizedStringKey
 
-    init(_ label: String) {
+    init(_ label: LocalizedStringKey) {
         self.label = label
     }
 

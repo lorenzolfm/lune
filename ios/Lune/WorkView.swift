@@ -160,11 +160,7 @@ private struct Marking<Number: WorkItemNumber>: View {
     var body: some View {
         let isMarked = marked.contains(number)
         Button {
-            if isMarked {
-                marked.remove(number)
-            } else {
-                marked.insert(number)
-            }
+            marked.formSymmetricDifference([number])
         } label: {
             HStack {
                 Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
