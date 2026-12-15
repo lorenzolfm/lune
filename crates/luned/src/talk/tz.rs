@@ -4,6 +4,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 const SECONDS_PER_MINUTE: i64 = 60;
@@ -14,26 +15,99 @@ const TZIF_BYTES_MAX: usize = 512 * 1024;
 const TZIF_HEADER_BYTES: usize = 44;
 const TZIF_MAX_TRANSITIONS: usize = 65_536;
 const TZIF_MAX_TYPES: usize = 4096;
+const POSIX_TZ_BYTES_MAX: usize = 256;
 
 const OFFSET_SECS_MAX: i64 = 18 * SECONDS_PER_HOUR;
+const RULE_TIME_HOURS_MAX: i64 = 167;
+const DEFAULT_RULE_TIME_SECS: i64 = 2 * SECONDS_PER_HOUR;
 
 const _: () = assert!(TZIF_BYTES_MAX > TZIF_HEADER_BYTES);
 const _: () = assert!(TZIF_MAX_TRANSITIONS > 0);
 const _: () = assert!(TZIF_MAX_TYPES > 0);
+const _: () = assert!(POSIX_TZ_BYTES_MAX > 0);
 const _: () = assert!(OFFSET_SECS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawLocalDate")]
 pub struct LocalDate {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+#[derive(Deserialize)]
+struct RawLocalDate {
+    year: i32,
+    month: u8,
+    day: u8,
+}
+
+impl TryFrom<RawLocalDate> for LocalDate {
+    type Error = String;
+
+    fn try_from(raw: RawLocalDate) -> Result<Self, Self::Error> {
+        LocalDate::new(raw.year, raw.month, raw.day).ok_or_else(|| {
+            format!(
+                "invalid calendar date {:04}-{:02}-{:02}",
+                raw.year, raw.month, raw.day
+            )
+        })
+    }
+}
+
+#[must_use]
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+#[must_use]
+const fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 impl LocalDate {
     #[must_use]
+    pub const fn new(year: i32, month: u8, day: u8) -> Option<LocalDate> {
+        if month < 1 || month > 12 {
+            return None;
+        }
+        let max_day = days_in_month(year, month);
+        if day < 1 || day > max_day {
+            return None;
+        }
+        Some(LocalDate { year, month, day })
+    }
+
+    #[must_use]
+    pub const fn year(self) -> i32 {
+        self.year
+    }
+
+    #[must_use]
+    pub const fn month(self) -> u8 {
+        self.month
+    }
+
+    #[must_use]
+    pub const fn day(self) -> u8 {
+        self.day
+    }
+
+    #[must_use]
     pub fn from_days_since_epoch(days: i64) -> LocalDate {
         // Howard Hinnant's civil_from_days algorithm (valid for negative & positive dates).
-        let shifted = days + 719_468;
+        let shifted = days.saturating_add(719_468);
         let era = shifted.div_euclid(146_097);
         let day_of_era = shifted.rem_euclid(146_097);
         let year_of_era =
@@ -48,18 +122,20 @@ impl LocalDate {
             month_prime - 9
         };
         let year = year + i64::from(month <= 2);
-        let year = i32::try_from(year).unwrap_or(i32::MAX);
+        let year = i32::try_from(year.clamp(i64::from(i32::MIN), i64::from(i32::MAX)))
+            .expect("clamped year fits i32");
         let month = u8::try_from(month).expect("month fits u8");
         let day = u8::try_from(day).expect("day fits u8");
-        assert!((1..=12).contains(&month));
-        assert!((1..=31).contains(&day));
-        LocalDate { year, month, day }
+        let date = LocalDate::new(year, month, day).expect("civil_from_days yields valid date");
+        assert!((1..=12).contains(&date.month));
+        assert!((1..=days_in_month(date.year, date.month)).contains(&date.day));
+        date
     }
 
     #[must_use]
     pub fn days_since_epoch(self) -> i64 {
         assert!((1..=12).contains(&self.month));
-        assert!((1..=31).contains(&self.day));
+        assert!((1..=days_in_month(self.year, self.month)).contains(&self.day));
         let year = i64::from(self.year) - i64::from(self.month <= 2);
         let era = year.div_euclid(400);
         let year_of_era = year.rem_euclid(400);
@@ -72,10 +148,10 @@ impl LocalDate {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TimeOfDay {
-    pub hour: u8,
-    pub minute: u8,
+    hour: u8,
+    minute: u8,
 }
 
 impl TimeOfDay {
@@ -86,6 +162,16 @@ impl TimeOfDay {
         } else {
             None
         }
+    }
+
+    #[must_use]
+    pub const fn hour(self) -> u8 {
+        self.hour
+    }
+
+    #[must_use]
+    pub const fn minute(self) -> u8 {
+        self.minute
     }
 
     #[must_use]
@@ -116,16 +202,18 @@ impl LocalDateTime {
         let minute =
             u8::try_from((of_day % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE).expect("minute < 60");
         let second = u8::try_from(of_day % SECONDS_PER_MINUTE).expect("second < 60");
-        assert!(hour < 24 && minute < 60 && second < 60);
+        let time = TimeOfDay::new(hour, minute).expect("valid time of day");
+        assert!(second < 60);
         LocalDateTime {
             date: LocalDate::from_days_since_epoch(days),
-            time: TimeOfDay { hour, minute },
+            time,
             second,
         }
     }
 
     #[must_use]
     pub fn seconds_since_midnight(self) -> i64 {
+        assert!(self.second < 60);
         self.time.seconds_since_midnight() + i64::from(self.second)
     }
 }
@@ -151,7 +239,9 @@ pub fn system_time_to_unix_secs(at: SystemTime) -> i64 {
 #[must_use]
 pub fn unix_secs_to_system_time(unix_secs: i64) -> SystemTime {
     if unix_secs >= 0 {
-        UNIX_EPOCH + Duration::from_secs(unix_secs.cast_unsigned())
+        UNIX_EPOCH
+            .checked_add(Duration::from_secs(unix_secs.cast_unsigned()))
+            .unwrap_or(UNIX_EPOCH)
     } else {
         UNIX_EPOCH
             .checked_sub(Duration::from_secs(unix_secs.unsigned_abs()))
@@ -181,7 +271,9 @@ fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
     if path_spec.starts_with('/') {
         return offset_from_tzif_file(Path::new(path_spec), unix_secs);
     }
-    if let Some(offset) = parse_posix_tz_fixed_offset(tz) {
+    if !tz.starts_with(':')
+        && let Some(offset) = parse_posix_tz_offset(tz, unix_secs)
+    {
         return Some(offset);
     }
     if !path_spec.contains("..") {
@@ -200,7 +292,13 @@ fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
 }
 
 fn offset_from_tzif_file(path: &Path, unix_secs: i64) -> Option<i64> {
-    let file = File::open(path).ok()?;
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let limit = u64::try_from(TZIF_BYTES_MAX).expect("TZIF_BYTES_MAX fits u64");
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -290,6 +388,7 @@ fn resolve_block(
     time_size: usize,
     unix_secs: i64,
 ) -> Option<i64> {
+    assert!(time_size == 4 || time_size == 8);
     let data_len = header.data_len(time_size)?;
     let data_end = data_start.checked_add(data_len)?;
     if data_end > bytes.len() {
@@ -325,6 +424,11 @@ fn resolve_block(
     };
 
     if header.timecnt == 0 {
+        if time_size == 8
+            && let Some(footer_offset) = parse_tzif_footer_offset(&bytes[data_end..], unix_secs)
+        {
+            return Some(footer_offset);
+        }
         return read_ttinfo(0).map(|(utoff, _)| utoff);
     }
 
@@ -352,7 +456,7 @@ fn resolve_block(
 
     if lo == header.timecnt
         && time_size == 8
-        && let Some(footer_offset) = parse_tzif_footer_offset(&bytes[data_end..])
+        && let Some(footer_offset) = parse_tzif_footer_offset(&bytes[data_end..], unix_secs)
     {
         return Some(footer_offset);
     }
@@ -361,24 +465,146 @@ fn resolve_block(
     read_ttinfo(type_idx).map(|(utoff, _)| utoff)
 }
 
-fn parse_tzif_footer_offset(tail: &[u8]) -> Option<i64> {
+fn parse_tzif_footer_offset(tail: &[u8], unix_secs: i64) -> Option<i64> {
     let rest = tail.strip_prefix(b"\n")?;
     let end = rest.iter().position(|&b| b == b'\n')?;
     let line = std::str::from_utf8(&rest[..end]).ok()?.trim();
     if line.is_empty() {
         return None;
     }
-    // Only apply simple fixed-offset footers (no DST transition rule after comma);
-    // for DST rules, fall back to the last transition in the v2 table (which extends to 2038+).
-    if line.contains(',') {
-        return None;
-    }
-    parse_posix_tz_fixed_offset(line)
+    parse_posix_tz_offset(line, unix_secs)
 }
 
-pub(crate) fn parse_posix_tz_fixed_offset(spec: &str) -> Option<i64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleDate {
+    JulianNoLeap(u16),
+    JulianZeroBased(u16),
+    MonthWeekDay { month: u8, week: u8, day: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TransitionRule {
+    date: RuleDate,
+    time_secs: i64,
+}
+
+impl TransitionRule {
+    fn unix_secs_for_year(self, year: i32, offset_before_secs: i64) -> i64 {
+        let days = match self.date {
+            RuleDate::JulianNoLeap(n) => {
+                assert!((1..=365).contains(&n));
+                let jan1 = LocalDate::new(year, 1, 1)
+                    .expect("Jan 1 is valid")
+                    .days_since_epoch();
+                let zero_based = if is_leap_year(year) && n >= 60 {
+                    i64::from(n)
+                } else {
+                    i64::from(n - 1)
+                };
+                jan1 + zero_based
+            }
+            RuleDate::JulianZeroBased(n) => {
+                assert!(n <= 365);
+                let jan1 = LocalDate::new(year, 1, 1)
+                    .expect("Jan 1 is valid")
+                    .days_since_epoch();
+                jan1 + i64::from(n)
+            }
+            RuleDate::MonthWeekDay { month, week, day } => {
+                assert!((1..=12).contains(&month));
+                assert!((1..=5).contains(&week));
+                assert!(day <= 6);
+                let first = LocalDate::new(year, month, 1)
+                    .expect("day 1 is valid")
+                    .days_since_epoch();
+                // 1970-01-01 (day 0) was Thursday (4).
+                let first_dow = (first + 4).rem_euclid(7);
+                let shift = (i64::from(day) - first_dow).rem_euclid(7);
+                let mut dom = 1 + shift + i64::from(week - 1) * 7;
+                let max_day = i64::from(days_in_month(year, month));
+                if dom > max_day {
+                    dom -= 7;
+                }
+                assert!((1..=max_day).contains(&dom));
+                first + (dom - 1)
+            }
+        };
+        days.saturating_mul(SECONDS_PER_DAY)
+            .saturating_add(self.time_secs)
+            .saturating_sub(offset_before_secs)
+    }
+}
+
+pub(crate) fn parse_posix_tz_offset(spec: &str, unix_secs: i64) -> Option<i64> {
+    if spec.is_empty() || spec.len() > POSIX_TZ_BYTES_MAX {
+        return None;
+    }
     let bytes = spec.as_bytes();
-    let mut i = 0usize;
+    let i = skip_tz_name(bytes, 0)?;
+    let (std_offset, i) = parse_posix_offset(bytes, i)?;
+    if i == bytes.len() {
+        return Some(std_offset);
+    }
+    let i = skip_tz_name(bytes, i)?;
+    let (dst_offset, i) = if i < bytes.len() && bytes[i] != b',' {
+        parse_posix_offset(bytes, i)?
+    } else {
+        let candidate = std_offset.checked_add(SECONDS_PER_HOUR)?;
+        if candidate.abs() > OFFSET_SECS_MAX {
+            return None;
+        }
+        (candidate, i)
+    };
+    if bytes.get(i) != Some(&b',') {
+        return None;
+    }
+    let (start_rule, i) = parse_transition_rule(bytes, i + 1)?;
+    if bytes.get(i) != Some(&b',') {
+        return None;
+    }
+    let (end_rule, i) = parse_transition_rule(bytes, i + 1)?;
+    if i != bytes.len() {
+        return None;
+    }
+
+    let year = LocalDateTime::from_unix_with_offset(unix_secs, 0)
+        .date
+        .year();
+    let prev_year = year.saturating_sub(1);
+    let next_year = year.saturating_add(1);
+    let mut transitions = [
+        (
+            start_rule.unix_secs_for_year(prev_year, std_offset),
+            dst_offset,
+        ),
+        (
+            end_rule.unix_secs_for_year(prev_year, dst_offset),
+            std_offset,
+        ),
+        (start_rule.unix_secs_for_year(year, std_offset), dst_offset),
+        (end_rule.unix_secs_for_year(year, dst_offset), std_offset),
+        (
+            start_rule.unix_secs_for_year(next_year, std_offset),
+            dst_offset,
+        ),
+        (
+            end_rule.unix_secs_for_year(next_year, dst_offset),
+            std_offset,
+        ),
+    ];
+    transitions.sort_unstable_by_key(|&(at, _)| at);
+    let mut active = std_offset;
+    for &(at, offset) in &transitions {
+        if at <= unix_secs {
+            active = offset;
+        } else {
+            break;
+        }
+    }
+    Some(active)
+}
+
+fn skip_tz_name(bytes: &[u8], mut i: usize) -> Option<usize> {
     if bytes.get(i) == Some(&b'<') {
         i += 1;
         let start = i;
@@ -388,7 +614,7 @@ pub(crate) fn parse_posix_tz_fixed_offset(spec: &str) -> Option<i64> {
         if i == start || i >= bytes.len() {
             return None;
         }
-        i += 1;
+        Some(i + 1)
     } else {
         let start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
@@ -397,7 +623,11 @@ pub(crate) fn parse_posix_tz_fixed_offset(spec: &str) -> Option<i64> {
         if i - start < 3 {
             return None;
         }
+        Some(i)
     }
+}
+
+fn parse_posix_offset(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
     if i >= bytes.len() {
         return None;
     }
@@ -434,15 +664,103 @@ pub(crate) fn parse_posix_tz_fixed_offset(spec: &str) -> Option<i64> {
             i = next;
         }
     }
-    // If anything follows (such as DST rules), do not pretend it is a fixed offset.
-    if i != bytes.len() {
-        return None;
-    }
     let total = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
     if total > OFFSET_SECS_MAX {
         return None;
     }
-    Some(if west { -total } else { total })
+    Some((if west { -total } else { total }, i))
+}
+
+fn parse_transition_rule(bytes: &[u8], mut i: usize) -> Option<(TransitionRule, usize)> {
+    let date = match *bytes.get(i)? {
+        b'M' => {
+            let (month, next) = parse_digits(bytes, i + 1, 1..=2)?;
+            if bytes.get(next) != Some(&b'.') {
+                return None;
+            }
+            let (week, next) = parse_digits(bytes, next + 1, 1..=1)?;
+            if bytes.get(next) != Some(&b'.') {
+                return None;
+            }
+            let (day, next) = parse_digits(bytes, next + 1, 1..=1)?;
+            if !(1..=12).contains(&month) || !(1..=5).contains(&week) || !(0..=6).contains(&day) {
+                return None;
+            }
+            i = next;
+            RuleDate::MonthWeekDay {
+                month: u8::try_from(month).ok()?,
+                week: u8::try_from(week).ok()?,
+                day: u8::try_from(day).ok()?,
+            }
+        }
+        b'J' => {
+            let (n, next) = parse_digits(bytes, i + 1, 1..=3)?;
+            if !(1..=365).contains(&n) {
+                return None;
+            }
+            i = next;
+            RuleDate::JulianNoLeap(u16::try_from(n).ok()?)
+        }
+        b'0'..=b'9' => {
+            let (n, next) = parse_digits(bytes, i, 1..=3)?;
+            if !(0..=365).contains(&n) {
+                return None;
+            }
+            i = next;
+            RuleDate::JulianZeroBased(u16::try_from(n).ok()?)
+        }
+        _ => return None,
+    };
+
+    let time_secs = if bytes.get(i) == Some(&b'/') {
+        let (secs, next) = parse_rule_time(bytes, i + 1)?;
+        i = next;
+        secs
+    } else {
+        DEFAULT_RULE_TIME_SECS
+    };
+
+    Some((TransitionRule { date, time_secs }, i))
+}
+
+fn parse_rule_time(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
+    let negative = match *bytes.get(i)? {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        b'0'..=b'9' => false,
+        _ => return None,
+    };
+    let (hours, next) = parse_digits(bytes, i, 1..=3)?;
+    if hours > RULE_TIME_HOURS_MAX {
+        return None;
+    }
+    i = next;
+    let mut minutes = 0i64;
+    let mut seconds = 0i64;
+    if bytes.get(i) == Some(&b':') {
+        let (m, next) = parse_digits(bytes, i + 1, 2..=2)?;
+        if m >= 60 {
+            return None;
+        }
+        minutes = m;
+        i = next;
+        if bytes.get(i) == Some(&b':') {
+            let (s, next) = parse_digits(bytes, i + 1, 2..=2)?;
+            if s >= 60 {
+                return None;
+            }
+            seconds = s;
+            i = next;
+        }
+    }
+    let total = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
+    Some((if negative { -total } else { total }, i))
 }
 
 fn parse_digits(
@@ -467,178 +785,184 @@ fn parse_digits(
 mod tests {
     use super::*;
 
+    fn date(year: i32, month: u8, day: u8) -> LocalDate {
+        LocalDate::new(year, month, day).unwrap()
+    }
+
+    fn utc(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> i64 {
+        date(year, month, day).days_since_epoch() * SECONDS_PER_DAY
+            + i64::from(hour) * SECONDS_PER_HOUR
+            + i64::from(minute) * SECONDS_PER_MINUTE
+            + i64::from(second)
+    }
+
+    #[test]
+    fn rejects_invalid_calendar_dates_in_constructor_and_serde() {
+        assert!(LocalDate::new(2024, 2, 29).is_some());
+        assert!(LocalDate::new(2025, 2, 29).is_none());
+        assert!(LocalDate::new(2026, 0, 1).is_none());
+        assert!(LocalDate::new(2026, 13, 1).is_none());
+        assert!(LocalDate::new(2026, 4, 31).is_none());
+        assert!(serde_json::from_str::<LocalDate>(r#"{"year":2026,"month":2,"day":30}"#).is_err());
+        assert!(serde_json::from_str::<LocalDate>(r#"{"year":2026,"month":0,"day":1}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<LocalDate>(r#"{"year":2026,"month":12,"day":15}"#).unwrap(),
+            date(2026, 12, 15)
+        );
+    }
+
     #[test]
     fn civil_date_round_trips_across_leap_years_and_centuries() {
         let cases = [
-            (
-                0,
-                LocalDate {
-                    year: 1970,
-                    month: 1,
-                    day: 1,
-                },
-            ),
-            (
-                11_016,
-                LocalDate {
-                    year: 2000,
-                    month: 2,
-                    day: 29,
-                },
-            ),
-            (
-                11_017,
-                LocalDate {
-                    year: 2000,
-                    month: 3,
-                    day: 1,
-                },
-            ),
-            (
-                20_088,
-                LocalDate {
-                    year: 2024,
-                    month: 12,
-                    day: 31,
-                },
-            ),
-            (
-                20_801,
-                LocalDate {
-                    year: 2026,
-                    month: 12,
-                    day: 14,
-                },
-            ),
-            (
-                47_541,
-                LocalDate {
-                    year: 2100,
-                    month: 3,
-                    day: 1,
-                },
-            ),
-            (
-                -1,
-                LocalDate {
-                    year: 1969,
-                    month: 12,
-                    day: 31,
-                },
-            ),
+            (0, date(1970, 1, 1)),
+            (11_016, date(2000, 2, 29)),
+            (11_017, date(2000, 3, 1)),
+            (20_088, date(2024, 12, 31)),
+            (20_801, date(2026, 12, 14)),
+            (47_541, date(2100, 3, 1)),
+            (-1, date(1969, 12, 31)),
         ];
-        for (days, date) in cases {
-            assert_eq!(LocalDate::from_days_since_epoch(days), date, "{days}");
-            assert_eq!(date.days_since_epoch(), days, "{date:?}");
+        for (days, expected) in cases {
+            assert_eq!(LocalDate::from_days_since_epoch(days), expected, "{days}");
+            assert_eq!(expected.days_since_epoch(), days, "{expected:?}");
         }
     }
 
     #[test]
     fn unix_with_offset_shifts_date_across_midnight_both_ways() {
         // 2026-12-15 01:00:00 UTC -> 2026-12-14 22:00:00 at -03:00
-        let utc_secs = LocalDate {
-            year: 2026,
-            month: 12,
-            day: 15,
-        }
-        .days_since_epoch()
-            * SECONDS_PER_DAY
-            + SECONDS_PER_HOUR;
+        let utc_secs = utc(2026, 12, 15, 1, 0, 0);
         let sao_paulo = LocalDateTime::from_unix_with_offset(utc_secs, -3 * SECONDS_PER_HOUR);
         assert_eq!(
             sao_paulo,
             LocalDateTime {
-                date: LocalDate {
-                    year: 2026,
-                    month: 12,
-                    day: 14
-                },
-                time: TimeOfDay {
-                    hour: 22,
-                    minute: 0
-                },
+                date: date(2026, 12, 14),
+                time: TimeOfDay::new(22, 0).unwrap(),
                 second: 0,
             }
         );
 
         // 2026-12-14 22:30:00 UTC -> 2026-12-15 07:30:00 at +09:00
-        let utc_evening = LocalDate {
-            year: 2026,
-            month: 12,
-            day: 14,
-        }
-        .days_since_epoch()
-            * SECONDS_PER_DAY
-            + 22 * SECONDS_PER_HOUR
-            + 30 * SECONDS_PER_MINUTE;
+        let utc_evening = utc(2026, 12, 14, 22, 30, 0);
         let tokyo = LocalDateTime::from_unix_with_offset(utc_evening, 9 * SECONDS_PER_HOUR);
         assert_eq!(
             tokyo,
             LocalDateTime {
-                date: LocalDate {
-                    year: 2026,
-                    month: 12,
-                    day: 15
-                },
-                time: TimeOfDay {
-                    hour: 7,
-                    minute: 30
-                },
+                date: date(2026, 12, 15),
+                time: TimeOfDay::new(7, 30).unwrap(),
                 second: 0,
             }
         );
     }
 
     #[test]
-    fn parses_fixed_posix_tz_offsets_and_rejects_dst_or_malformed() {
-        assert_eq!(parse_posix_tz_fixed_offset("UTC0"), Some(0));
-        assert_eq!(parse_posix_tz_fixed_offset("BRT3"), Some(-3 * 3600));
-        assert_eq!(parse_posix_tz_fixed_offset("<-03>3"), Some(-3 * 3600));
-        assert_eq!(parse_posix_tz_fixed_offset("<+09>-9"), Some(9 * 3600));
+    fn parses_fixed_and_dst_posix_tz_offsets_across_hemispheres() {
+        let summer_2026 = utc(2026, 7, 15, 12, 0, 0);
+        let winter_2026 = utc(2026, 1, 15, 12, 0, 0);
+
+        assert_eq!(parse_posix_tz_offset("UTC0", winter_2026), Some(0));
+        assert_eq!(parse_posix_tz_offset("BRT3", winter_2026), Some(-3 * 3600));
         assert_eq!(
-            parse_posix_tz_fixed_offset("IST-5:30"),
+            parse_posix_tz_offset("<-03>3", winter_2026),
+            Some(-3 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset("<+09>-9", winter_2026),
+            Some(9 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset("IST-5:30", winter_2026),
             Some(5 * 3600 + 30 * 60)
         );
-        assert_eq!(parse_posix_tz_fixed_offset("EST5EDT,M3.2.0,M11.1.0"), None);
-        assert_eq!(parse_posix_tz_fixed_offset("America/Sao_Paulo"), None);
+        assert_eq!(
+            parse_posix_tz_offset("America/Sao_Paulo", winter_2026),
+            None
+        );
+
+        // US Eastern: 2026 DST starts Sun Mar 8 at 02:00 EST (07:00 UTC),
+        // ends Sun Nov 1 at 02:00 EDT (06:00 UTC).
+        let ny = "EST5EDT,M3.2.0,M11.1.0";
+        assert_eq!(parse_posix_tz_offset(ny, winter_2026), Some(-5 * 3600));
+        assert_eq!(parse_posix_tz_offset(ny, summer_2026), Some(-4 * 3600));
+        assert_eq!(
+            parse_posix_tz_offset(ny, utc(2026, 3, 8, 6, 59, 59)),
+            Some(-5 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(ny, utc(2026, 3, 8, 7, 0, 0)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(ny, utc(2026, 11, 1, 5, 59, 59)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_posix_tz_offset(ny, utc(2026, 11, 1, 6, 0, 0)),
+            Some(-5 * 3600)
+        );
+
+        // Europe/London: last Sunday of March at 01:00 UTC, last Sunday of Oct at 01:00 UTC.
+        let london = "GMT0BST,M3.5.0/1,M10.5.0";
+        assert_eq!(parse_posix_tz_offset(london, winter_2026), Some(0));
+        assert_eq!(parse_posix_tz_offset(london, summer_2026), Some(3600));
+
+        // Southern hemisphere (Sydney): DST from Oct to Apr.
+        let sydney = "AEST-10AEDT,M10.1.0,M4.1.0/3";
+        assert_eq!(parse_posix_tz_offset(sydney, winter_2026), Some(11 * 3600));
+        assert_eq!(parse_posix_tz_offset(sydney, summer_2026), Some(10 * 3600));
     }
 
     #[test]
-    fn parses_synthetic_tzif_v2_transitions() {
-        // Build a minimal valid TZif v2 file: empty v1 block, v2 block with 2 transitions.
-        let mut buf = Vec::new();
-        let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
-            out.extend_from_slice(b"TZif2");
-            out.extend_from_slice(&[0u8; 15]);
-            out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
-            out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
-            out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
-            out.extend_from_slice(&timecnt.to_be_bytes());
-            out.extend_from_slice(&typecnt.to_be_bytes());
-            out.extend_from_slice(&0u32.to_be_bytes()); // charcnt
+    fn parses_synthetic_slim_tzif_v2_with_dst_footer_and_empty_transitions() {
+        let build_tzif = |transitions: &[(i64, u8)], footer: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
+                out.extend_from_slice(b"TZif2");
+                out.extend_from_slice(&[0u8; 15]);
+                out.extend_from_slice(&0u32.to_be_bytes()); // isutcnt
+                out.extend_from_slice(&0u32.to_be_bytes()); // isstdcnt
+                out.extend_from_slice(&0u32.to_be_bytes()); // leapcnt
+                out.extend_from_slice(&timecnt.to_be_bytes());
+                out.extend_from_slice(&typecnt.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes()); // charcnt
+            };
+            // v1: 0 transitions, 1 type (+0)
+            push_header(&mut buf, 0, 1);
+            buf.extend_from_slice(&0i32.to_be_bytes());
+            buf.extend_from_slice(&[0, 0]);
+            // v2: transitions + 2 types (-5h std, -4h dst)
+            push_header(&mut buf, u32::try_from(transitions.len()).unwrap(), 2);
+            for &(t, _) in transitions {
+                buf.extend_from_slice(&t.to_be_bytes());
+            }
+            for &(_, ty) in transitions {
+                buf.push(ty);
+            }
+            buf.extend_from_slice(&(-18_000i32).to_be_bytes());
+            buf.extend_from_slice(&[0, 0]);
+            buf.extend_from_slice(&(-14_400i32).to_be_bytes());
+            buf.extend_from_slice(&[1, 0]);
+            buf.extend_from_slice(footer);
+            buf
         };
-        // v1: 0 transitions, 1 type (+0)
-        push_header(&mut buf, 0, 1);
-        buf.extend_from_slice(&0i32.to_be_bytes());
-        buf.extend_from_slice(&[0, 0]);
-        // v2: 2 transitions at t=1000 (-10800) and t=2000 (-7200)
-        push_header(&mut buf, 2, 2);
-        buf.extend_from_slice(&1000i64.to_be_bytes());
-        buf.extend_from_slice(&2000i64.to_be_bytes());
-        buf.extend_from_slice(&[0u8, 1u8]);
-        // type 0: -3h standard
-        buf.extend_from_slice(&(-10_800i32).to_be_bytes());
-        buf.extend_from_slice(&[0, 0]);
-        // type 1: -2h dst
-        buf.extend_from_slice(&(-7_200i32).to_be_bytes());
-        buf.extend_from_slice(&[1, 0]);
-        buf.extend_from_slice(b"\n<-03>3\n");
 
-        assert_eq!(parse_tzif_offset(&buf, 500), Some(-10_800));
-        assert_eq!(parse_tzif_offset(&buf, 1000), Some(-10_800));
-        assert_eq!(parse_tzif_offset(&buf, 1999), Some(-10_800));
-        // Past last transition, fixed footer <-03>3 applies (-10800).
-        assert_eq!(parse_tzif_offset(&buf, 2500), Some(-10_800));
+        // Slim TZif for New York whose last table transition was in 2007, relying on DST footer for 2026.
+        let slim_ny = build_tzif(&[(1_194_156_000, 0)], b"\nEST5EDT,M3.2.0,M11.1.0\n");
+        assert_eq!(
+            parse_tzif_offset(&slim_ny, utc(2026, 7, 15, 12, 0, 0)),
+            Some(-4 * 3600)
+        );
+        assert_eq!(
+            parse_tzif_offset(&slim_ny, utc(2026, 1, 15, 12, 0, 0)),
+            Some(-5 * 3600)
+        );
+
+        // Pure-rule TZif with timecnt == 0 still uses footer.
+        let zero_trans = build_tzif(&[], b"\nEST5EDT,M3.2.0,M11.1.0\n");
+        assert_eq!(
+            parse_tzif_offset(&zero_trans, utc(2026, 7, 15, 12, 0, 0)),
+            Some(-4 * 3600)
+        );
     }
 
     #[test]

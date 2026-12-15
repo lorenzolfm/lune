@@ -325,7 +325,7 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
-    let talk = talk::TalkHandle::start(core.clone(), projects_kept)?;
+    let talk = talk::TalkHandle::start(core.clone(), projects_kept, Arc::clone(&ask_sessions))?;
     owns::follow(
         core.clone(),
         layouts.clone(),

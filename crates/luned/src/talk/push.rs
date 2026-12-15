@@ -16,12 +16,58 @@ const _: () = assert!(DETAIL_KEY_BYTES_MAX > 0);
 const _: () = assert!(BODY_BYTES_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "scope", rename_all = "snake_case")]
+#[serde(try_from = "RawCauseKey", tag = "scope", rename_all = "snake_case")]
 pub enum CauseKey {
     /// Auth failures with the same detail across multiple flows share one cause.
     Auth { detail: String },
     /// Other user-clearable pauses are keyed per worktree and pause reason.
     Worktree { worktree: String, reason: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+enum RawCauseKey {
+    Auth { detail: String },
+    Worktree { worktree: String, reason: String },
+}
+
+impl TryFrom<RawCauseKey> for CauseKey {
+    type Error = String;
+
+    fn try_from(raw: RawCauseKey) -> Result<Self, Self::Error> {
+        match raw {
+            RawCauseKey::Auth { detail } => {
+                let normalized = normalized_key(&detail);
+                if normalized.is_empty() {
+                    return Err("auth cause detail must be non-empty".to_owned());
+                }
+                Ok(CauseKey::Auth { detail: normalized })
+            }
+            RawCauseKey::Worktree { worktree, reason } => {
+                let worktree = worktree.trim();
+                if worktree.is_empty() {
+                    return Err("worktree cause must name a worktree".to_owned());
+                }
+                let parsed = PauseReason::from_label(&reason)
+                    .filter(|r| r.needs_user_to_clear() && *r != PauseReason::AuthFailed)
+                    .ok_or_else(|| format!("invalid worktree pause reason {reason:?}"))?;
+                Ok(CauseKey::Worktree {
+                    worktree: worktree.to_owned(),
+                    reason: parsed.label().to_owned(),
+                })
+            }
+        }
+    }
+}
+
+fn pause_scope(noted: &Noted) -> Option<&str> {
+    noted
+        .worktree
+        .as_deref()
+        .or(noted.project.as_deref())
+        .or(noted.flow.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 impl CauseKey {
@@ -31,15 +77,14 @@ impl CauseKey {
         }
         if reason == PauseReason::AuthFailed {
             let detail = normalized_key(noted.detail.as_deref().unwrap_or(reason.label()));
+            if detail.is_empty() {
+                return Some(CauseKey::Auth {
+                    detail: reason.label().to_owned(),
+                });
+            }
             return Some(CauseKey::Auth { detail });
         }
-        let worktree = noted
-            .worktree
-            .as_deref()
-            .or(noted.project.as_deref())
-            .or(noted.flow.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
+        let worktree = pause_scope(noted)?;
         Some(CauseKey::Worktree {
             worktree: worktree.to_owned(),
             reason: reason.label().to_owned(),
@@ -107,6 +152,12 @@ impl PushDeduper {
         &self.notified
     }
 
+    /// Removes a remembered cause (for example, when push delivery failed so
+    /// a later occurrence can notify instead of being silently suppressed).
+    pub fn forget(&mut self, cause: &CauseKey) {
+        self.notified.remove(cause);
+    }
+
     /// Inspects a journal event and returns a `PushNotice` if and only if
     /// something new needs the user (a user-clearable flow pause) that has not
     /// already been pushed for this cause.
@@ -114,16 +165,20 @@ impl PushDeduper {
         match noted.kind {
             Kind::FlowPaused => self.on_pause(noted),
             Kind::FlowStarted | Kind::FlowLanded | Kind::FlowDone | Kind::FlowAborted => {
-                if let Some(worktree) = noted.worktree.as_deref() {
+                if let Some(worktree) = pause_scope(noted) {
                     self.notified
                         .retain(|cause| !cause.matches_worktree(worktree));
                 }
                 None
             }
             Kind::StepStarted => {
-                // A step starting again proves auth recovered if an auth pause was remembered.
-                self.notified
-                    .retain(|cause| !matches!(cause, CauseKey::Auth { .. }));
+                // A step starting proves auth recovered globally and that any prior
+                // pause on this worktree has cleared.
+                let worktree = pause_scope(noted);
+                self.notified.retain(|cause| {
+                    !matches!(cause, CauseKey::Auth { .. })
+                        && worktree.is_none_or(|wt| !cause.matches_worktree(wt))
+                });
                 None
             }
             _ => None,
@@ -271,5 +326,35 @@ mod tests {
             None
         );
         assert!(deduper.on_event(&dirty).is_some());
+
+        // Starting a new step on that worktree also clears its prior pause cause.
+        assert_eq!(
+            deduper.on_event(&Noted::of(Kind::StepStarted).worktree("/w/lune/feat")),
+            None
+        );
+        assert!(deduper.on_event(&dirty).is_some());
+    }
+
+    #[test]
+    fn forget_allows_retry_after_failed_delivery_and_serde_rejects_illegal_causes() {
+        let mut deduper = PushDeduper::default();
+        let dirty = paused("/w/lune/feat", PauseReason::DirtyTree, "uncommitted file");
+        let notice = deduper.on_event(&dirty).unwrap();
+        deduper.forget(&notice.cause);
+        assert!(deduper.on_event(&dirty).is_some());
+
+        assert!(
+            serde_json::from_str::<CauseKey>(
+                r#"{"scope":"worktree","worktree":"/w/a","reason":"not a real reason"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CauseKey>(
+                r#"{"scope":"worktree","worktree":"","reason":"uncommitted changes"}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<CauseKey>(r#"{"scope":"auth","detail":"   "}"#).is_err());
     }
 }

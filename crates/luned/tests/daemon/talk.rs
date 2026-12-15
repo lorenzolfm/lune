@@ -474,7 +474,11 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
 
     // Configure talk.brief_at to the current local minute so it fires immediately within grace.
     let now_local = luned::talk::tz::local_now(SystemTime::now());
-    let brief_at = format!("{:02}:{:02}", now_local.time.hour, now_local.time.minute);
+    let brief_at = format!(
+        "{:02}:{:02}",
+        now_local.time.hour(),
+        now_local.time.minute()
+    );
     let cfg_dir = home.join(".config/lune");
     fs::create_dir_all(&cfg_dir).unwrap();
     let cfg_path = cfg_dir.join("config.toml");

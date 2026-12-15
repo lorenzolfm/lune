@@ -41,11 +41,24 @@ type Subscriber = Box<dyn Fn(&Noted) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriberId {
-    Orchestrators = 0,
-    Talk = 1,
+    Orchestrators,
+    Talk,
 }
 
-const SUBSCRIBERS_MAX: usize = 2;
+impl SubscriberId {
+    const COUNT: usize = 2;
+
+    const fn index(self) -> usize {
+        match self {
+            SubscriberId::Orchestrators => 0,
+            SubscriberId::Talk => 1,
+        }
+    }
+}
+
+const SUBSCRIBERS_MAX: usize = SubscriberId::COUNT;
+
+const _: () = assert!(SUBSCRIBERS_MAX == SubscriberId::COUNT);
 
 static SUBSCRIBERS: RwLock<[Option<Subscriber>; SUBSCRIBERS_MAX]> = RwLock::new([None, None]);
 
@@ -375,7 +388,9 @@ pub fn start(machine: MachineId) -> Result<(), String> {
 
 pub fn subscribe(slot: SubscriberId, on_note: impl Fn(&Noted) + Send + Sync + 'static) {
     let mut subscribers = SUBSCRIBERS.write().unwrap_or_else(PoisonError::into_inner);
-    subscribers[slot as usize] = Some(Box::new(on_note));
+    let index = slot.index();
+    assert!(index < subscribers.len());
+    subscribers[index] = Some(Box::new(on_note));
 }
 
 pub fn note(noted: Noted) {

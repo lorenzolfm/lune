@@ -15,8 +15,6 @@ const CONFIG_BYTES_MAX: usize = 1024 * 1024;
 const CONFIG_KEYS_MAX: usize = 64;
 const CONFIG_WARNINGS_MAX: usize = 16;
 
-const TALK_KEYS: [&str; 1] = ["brief_at"];
-
 const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(CONFIG_KEYS_MAX > 0);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
@@ -53,7 +51,7 @@ impl BriefAt {
 
 impl fmt::Display for BriefAt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:02}:{:02}", self.0.hour, self.0.minute)
+        write!(f, "{:02}:{:02}", self.0.hour(), self.0.minute())
     }
 }
 
@@ -67,6 +65,8 @@ pub struct TalkConfig {
 struct FileStamp {
     dev: u64,
     ino: u64,
+    uid: u32,
+    mode: u32,
     modified: Option<SystemTime>,
     len: u64,
 }
@@ -92,23 +92,29 @@ impl CachedConfig {
             self.config = TalkConfig::default();
             return &self.config;
         };
-        let next = match fs::metadata(&path) {
+        self.current_at(&path)
+    }
+
+    pub fn current_at(&mut self, path: &Path) -> &TalkConfig {
+        let next = match fs::metadata(path) {
             Ok(meta) => StampState::Present(FileStamp {
                 dev: meta.dev(),
                 ino: meta.ino(),
+                uid: meta.uid(),
+                mode: meta.mode(),
                 modified: meta.modified().ok(),
                 len: meta.len(),
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => StampState::Missing,
             Err(_) => {
                 self.stamp = StampState::Unchecked;
-                self.config = load_from(&path);
+                self.config = load_from(path);
                 return &self.config;
             }
         };
         if next != self.stamp {
             self.stamp = next;
-            self.config = load_from(&path);
+            self.config = load_from(path);
         }
         &self.config
     }
@@ -173,20 +179,26 @@ pub fn parse_toml(content: &str) -> TalkConfig {
             );
             break;
         }
-        if !TALK_KEYS.contains(&key.as_str()) {
-            push_warning(&mut loaded.warnings, format!("unknown setting talk.{key}"));
-            continue;
-        }
-        let Some(raw) = value.as_str() else {
-            push_warning(
-                &mut loaded.warnings,
-                "talk.brief_at must be a string in \"HH:MM\" format".to_owned(),
-            );
-            continue;
-        };
-        match BriefAt::parse(raw) {
-            Ok(parsed) => loaded.brief_at = Some(parsed),
-            Err(why) => push_warning(&mut loaded.warnings, why),
+        match key.as_str() {
+            "brief_at" => {
+                let Some(raw) = value.as_str() else {
+                    push_warning(
+                        &mut loaded.warnings,
+                        "talk.brief_at must be a string in \"HH:MM\" format".to_owned(),
+                    );
+                    continue;
+                };
+                match BriefAt::parse(raw) {
+                    Ok(parsed) => loaded.brief_at = Some(parsed),
+                    Err(why) => push_warning(&mut loaded.warnings, why),
+                }
+            }
+            other => {
+                push_warning(
+                    &mut loaded.warnings,
+                    format!("unknown setting talk.{other}"),
+                );
+            }
         }
     }
     assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
@@ -298,5 +310,23 @@ mod tests {
         let ok = load_from(&file);
         assert_eq!(ok.brief_at, Some(BriefAt::parse("07:30").unwrap()));
         assert_eq!(ok.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn cached_config_reloads_when_file_permissions_are_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, "[talk]\nbrief_at = \"07:30\"\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+
+        let mut cache = CachedConfig::default();
+        let bad = cache.current_at(&file);
+        assert_eq!(bad.brief_at, None);
+        assert_eq!(bad.warnings.len(), 1);
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let reloaded = cache.current_at(&file);
+        assert_eq!(reloaded.brief_at, Some(BriefAt::parse("07:30").unwrap()));
+        assert_eq!(reloaded.warnings, Vec::<String>::new());
     }
 }

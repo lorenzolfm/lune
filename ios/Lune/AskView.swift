@@ -48,6 +48,7 @@ struct AskView: View {
     let opening: Opening?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [Turn] = []
     @State private var brief: TalkBrief?
     @State private var outbox = Outbox()
@@ -129,9 +130,14 @@ struct AskView: View {
                 await loadBrief()
             }
         }
+        .task(id: talkPollKey) {
+            guard place.isTalk, scenePhase == .active else {
+                return
+            }
+            await loadBriefUntilReady()
+        }
         .task {
             if place.isTalk {
-                await loadBrief()
                 return
             }
             guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
@@ -188,11 +194,34 @@ struct AskView: View {
         }
     }
 
+    private var talkPollKey: String {
+        guard place.isTalk else { return "" }
+        let host = place.machine ?? luned.hosts.first ?? ""
+        let reached = luned.model?.machines.first { $0.name == host }?.reached.isReached == true
+        return "\(host)-\(scenePhase == .active)-\(reached)"
+    }
+
     private func loadBrief() async {
         do {
             brief = try await luned.talkBrief(on: place.machine)
         } catch {
             // Leave any previously shown brief in place when offline.
+        }
+    }
+
+    private func loadBriefUntilReady() async {
+        // Bounded polling (~6 minutes) so the Talk tab updates automatically once a
+        // background brief finishes preparing, instead of sticking on "Preparing brief…".
+        let maxPolls = 180
+        await loadBrief()
+        for _ in 0..<maxPolls {
+            guard !Task.isCancelled, isPreparingBrief else { return }
+            do {
+                try await Task.sleep(for: .seconds(2))
+            } catch {
+                return
+            }
+            await loadBrief()
         }
     }
 

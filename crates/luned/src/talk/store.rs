@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
+use super::Session;
 use super::push::{CAUSES_MAX, CauseKey};
 use super::schedule::SchedulerState;
 use super::tz::LocalDate;
@@ -18,12 +19,15 @@ const BRIEF_FILE: &str = "brief.json";
 
 const STORE_VERSION: u32 = 1;
 const STORE_BYTES_MAX: usize = 512 * 1024;
-pub const BRIEF_BYTES_MAX: usize = 256 * 1024;
+pub const BRIEF_BYTES_MAX: usize = 64 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const _: () = assert!(STORE_BYTES_MAX > 0);
 const _: () = assert!(BRIEF_BYTES_MAX > 0);
+// Worst-case JSON string escaping expands a byte up to 6x (\u00XX); keep the
+// serialized DiskBrief guaranteed to fit within STORE_BYTES_MAX.
+const _: () = assert!(BRIEF_BYTES_MAX * 6 + 1024 <= STORE_BYTES_MAX);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoredProactive {
@@ -33,7 +37,7 @@ pub struct StoredProactive {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedBrief {
-    pub session: String,
+    pub session: Session,
     pub at: SystemTime,
     pub text: String,
 }
@@ -184,9 +188,18 @@ pub fn load_brief(talk_root: &Path) -> Result<Option<PreparedBrief>, String> {
             path.display()
         ));
     }
+    let session = Session::parse(&disk.session).ok_or_else(|| {
+        format!(
+            "{}: invalid Talk session {:?}",
+            path.display(),
+            disk.session
+        )
+    })?;
+    let at = millis_to_system_time(disk.at_millis)
+        .ok_or_else(|| format!("{}: brief timestamp out of range", path.display()))?;
     Ok(Some(PreparedBrief {
-        session: disk.session,
-        at: millis_to_system_time(disk.at_millis),
+        session,
+        at,
         text: disk.text,
     }))
 }
@@ -195,15 +208,13 @@ pub fn save_brief(talk_root: &Path, brief: &PreparedBrief) -> Result<(), String>
     let clamped = clamp_utf8(&brief.text, BRIEF_BYTES_MAX);
     let disk = DiskBrief {
         version: STORE_VERSION,
-        session: brief.session.clone(),
+        session: brief.session.as_str().to_owned(),
         at_millis: system_time_to_millis(brief.at),
         text: clamped,
     };
     let bytes = serde_json::to_vec_pretty(&disk)
         .map_err(|error| format!("talk brief did not serialize: {error}"))?;
-    if bytes.len() > STORE_BYTES_MAX {
-        return Err(format!("talk brief exceeds {STORE_BYTES_MAX} bytes"));
-    }
+    assert!(bytes.len() <= STORE_BYTES_MAX);
     write_private_atomic(&talk_root.join(BRIEF_FILE), &bytes)
 }
 
@@ -224,11 +235,25 @@ fn load_proactive(path: &Path) -> Result<(StoredProactive, Option<Vec<u8>>), Str
     while causes.len() > CAUSES_MAX {
         let _ = causes.pop_first();
     }
+    let last_input_at = match disk.last_input_millis {
+        Some(millis) => Some(
+            millis_to_system_time(millis)
+                .ok_or_else(|| format!("{}: last_input_millis out of range", path.display()))?,
+        ),
+        None => None,
+    };
+    let last_briefed_at = match disk.last_briefed_millis {
+        Some(millis) => Some(
+            millis_to_system_time(millis)
+                .ok_or_else(|| format!("{}: last_briefed_millis out of range", path.display()))?,
+        ),
+        None => None,
+    };
     let state = StoredProactive {
         scheduler: SchedulerState {
             last_scheduled_day: disk.last_scheduled_day,
-            last_input_at: disk.last_input_millis.map(millis_to_system_time),
-            last_briefed_at: disk.last_briefed_millis.map(millis_to_system_time),
+            last_input_at,
+            last_briefed_at,
         },
         notified_causes: causes,
     };
@@ -305,8 +330,8 @@ fn system_time_to_millis(at: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-fn millis_to_system_time(millis: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(millis)
+fn millis_to_system_time(millis: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_millis(millis))
 }
 
 fn clamp_utf8(text: &str, max_bytes: usize) -> String {
@@ -339,11 +364,7 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_secs(1_765_000_000);
         let saved = StoredProactive {
             scheduler: SchedulerState {
-                last_scheduled_day: Some(LocalDate {
-                    year: 2026,
-                    month: 12,
-                    day: 15,
-                }),
+                last_scheduled_day: Some(LocalDate::new(2026, 12, 15).unwrap()),
                 last_input_at: Some(at),
                 last_briefed_at: Some(at),
             },
@@ -356,12 +377,25 @@ mod tests {
         assert_eq!(reloaded.state(), &saved);
 
         let brief = PreparedBrief {
-            session: "abababab-abab-4bab-abab-abababababab".to_owned(),
+            session: Session::parse("abababab-abab-4bab-abab-abababababab").unwrap(),
             at,
             text: "Done: 3 PRs merged.".to_owned(),
         };
         save_brief(dir.path(), &brief).unwrap();
         assert_eq!(load_brief(dir.path()).unwrap(), Some(brief));
+    }
+
+    #[test]
+    fn rejects_brief_with_invalid_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BRIEF_FILE);
+        fs::write(
+            &path,
+            r#"{"version":1,"session":"not-a-uuid","at_millis":1000,"text":"hi"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_brief(dir.path()).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -22,18 +22,19 @@ use lune_protocol::telemetry::parse_rfc3339_utc;
 use tokio::sync::oneshot;
 
 use crate::answers;
-use crate::asks;
+use crate::asks::{self, AskMode, SessionModes};
 use crate::core;
 use crate::journal::{self, Kind, Noted, SubscriberId};
 use crate::log;
+use crate::program::Wanted;
 use crate::state;
 use crate::tasks;
-use crate::transcripts;
+use crate::transcripts::{self, SessionId};
 use crate::watch::Troubles;
 
 use config::CachedConfig;
 use push::{NoopTransport, PushDeduper, PushTransport};
-use schedule::{BriefTrigger, Now, Scheduler};
+use schedule::{BriefFinish, BriefTrigger, Now, Scheduler};
 use store::{PreparedBrief, ProactiveStore, StoredProactive, load_brief, save_brief};
 
 pub use schedule::AWAY;
@@ -537,7 +538,75 @@ pub struct BriefSnapshot {
     pub preparing: bool,
 }
 
-pub enum Command {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BriefOutcome {
+    Prepared,
+    DeliveredToLiveView,
+    Deferred,
+}
+
+/// Serializes headless Talk turns while allowing cancelled callers to stop
+/// waiting immediately instead of blocking for an entire turn timeout.
+#[derive(Default)]
+pub struct TurnGate {
+    busy: Mutex<bool>,
+    ready: Condvar,
+}
+
+pub struct TurnGateGuard {
+    gate: Arc<TurnGate>,
+}
+
+impl Drop for TurnGateGuard {
+    fn drop(&mut self) {
+        let mut busy = self
+            .gate
+            .busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(*busy, "TurnGateGuard always releases a busy gate");
+        *busy = false;
+        self.gate.ready.notify_one();
+    }
+}
+
+impl TurnGate {
+    pub(crate) fn acquire(self: &Arc<Self>, wanted: &Wanted) -> Option<TurnGateGuard> {
+        let wake_gate = Arc::clone(self);
+        let _watch = wanted.on_give_up(move || {
+            let _lock = wake_gate
+                .busy
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            wake_gate.ready.notify_all();
+        });
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            if !wanted.still() {
+                return None;
+            }
+            busy = self
+                .ready
+                .wait(busy)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if !wanted.still() {
+            return None;
+        }
+        *busy = true;
+        drop(busy);
+        Some(TurnGateGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    pub(crate) fn lock(self: &Arc<Self>) -> TurnGateGuard {
+        self.acquire(&Wanted::always())
+            .expect("Wanted::always never cancels")
+    }
+}
+
+enum Command {
     PhoneOpened {
         at: SystemTime,
     },
@@ -548,31 +617,51 @@ pub enum Command {
     BriefFinished {
         trigger: BriefTrigger,
         at: SystemTime,
-        result: Result<Option<PreparedBrief>, String>,
+        result: Result<BriefOutcome, String>,
     },
     GetBrief {
         answer: oneshot::Sender<BriefSnapshot>,
     },
+    Stop,
+}
+
+struct StopGuard {
+    stopped: Arc<AtomicBool>,
+    tx: SyncSender<Command>,
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.tx.try_send(Command::Stop);
+    }
 }
 
 #[derive(Clone)]
 pub struct TalkHandle {
     tx: SyncSender<Command>,
-    turn_gate: Arc<Mutex<()>>,
+    turn_gate: Arc<TurnGate>,
     preparing: Arc<AtomicBool>,
+    talk_root: Option<PathBuf>,
+    _stop: Arc<StopGuard>,
 }
 
 impl TalkHandle {
-    pub fn start(core: SyncSender<core::Command>, projects_kept: bool) -> io::Result<TalkHandle> {
-        Self::start_with_transport(core, projects_kept, Arc::new(NoopTransport))
+    pub fn start(
+        core: SyncSender<core::Command>,
+        projects_kept: bool,
+        ask_sessions: Arc<SessionModes>,
+    ) -> io::Result<TalkHandle> {
+        Self::start_with_transport(core, projects_kept, ask_sessions, Arc::new(NoopTransport))
     }
 
     pub fn start_with_transport(
         core: SyncSender<core::Command>,
         projects_kept: bool,
+        ask_sessions: Arc<SessionModes>,
         transport: Arc<dyn PushTransport>,
     ) -> io::Result<TalkHandle> {
-        Self::start_inner(core, projects_kept, None, true, transport)
+        Self::start_inner(core, projects_kept, ask_sessions, None, true, transport)
     }
 
     #[cfg(test)]
@@ -581,19 +670,28 @@ impl TalkHandle {
         talk_root: PathBuf,
         transport: Arc<dyn PushTransport>,
     ) -> io::Result<TalkHandle> {
-        Self::start_inner(core, true, Some(talk_root), false, transport)
+        Self::start_inner(
+            core,
+            true,
+            Arc::new(SessionModes::in_memory()),
+            Some(talk_root),
+            false,
+            transport,
+        )
     }
 
     fn start_inner(
         core: SyncSender<core::Command>,
         projects_kept: bool,
+        ask_sessions: Arc<SessionModes>,
         root_override: Option<PathBuf>,
         subscribe_journal: bool,
         transport: Arc<dyn PushTransport>,
     ) -> io::Result<TalkHandle> {
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
-        let turn_gate = Arc::new(Mutex::new(()));
+        let turn_gate = Arc::new(TurnGate::default());
         let preparing = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
 
         if subscribe_journal {
             let journal_tx = tx.clone();
@@ -613,6 +711,8 @@ impl TalkHandle {
         let self_tx = tx.clone();
         let actor_gate = Arc::clone(&turn_gate);
         let actor_preparing = Arc::clone(&preparing);
+        let actor_stopped = Arc::clone(&stopped);
+        let handle_root = root_override.clone();
         thread::Builder::new()
             .name("talk".to_owned())
             .spawn(move || {
@@ -634,6 +734,8 @@ impl TalkHandle {
                     self_tx,
                     turn_gate: actor_gate,
                     preparing: actor_preparing,
+                    stopped: actor_stopped,
+                    ask_sessions,
                     projects_kept,
                     talk_root,
                     store,
@@ -646,10 +748,16 @@ impl TalkHandle {
                 actor.run(&rx);
             })?;
 
+        let stop = Arc::new(StopGuard {
+            stopped,
+            tx: tx.clone(),
+        });
         Ok(TalkHandle {
             tx,
             turn_gate,
             preparing,
+            talk_root: handle_root,
+            _stop: stop,
         })
     }
 
@@ -657,15 +765,21 @@ impl TalkHandle {
     #[must_use]
     pub fn disconnected() -> TalkHandle {
         let (tx, _rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(StopGuard {
+            stopped: Arc::new(AtomicBool::new(true)),
+            tx: tx.clone(),
+        });
         TalkHandle {
             tx,
-            turn_gate: Arc::new(Mutex::new(())),
+            turn_gate: Arc::new(TurnGate::default()),
             preparing: Arc::new(AtomicBool::new(false)),
+            talk_root: None,
+            _stop: stop,
         }
     }
 
     #[must_use]
-    pub fn turn_gate(&self) -> Arc<Mutex<()>> {
+    pub fn turn_gate(&self) -> Arc<TurnGate> {
         Arc::clone(&self.turn_gate)
     }
 
@@ -683,11 +797,17 @@ impl TalkHandle {
 
     pub async fn brief(&self) -> BriefSnapshot {
         let (tx, rx) = oneshot::channel();
+        let fallback = || {
+            let preparing = self.preparing.load(Ordering::Relaxed);
+            match self.talk_root.as_deref() {
+                Some(root) => read_brief_snapshot_in(root, preparing),
+                None => read_brief_snapshot(preparing),
+            }
+        };
         if self.tx.try_send(Command::GetBrief { answer: tx }).is_err() {
-            return read_brief_snapshot(self.preparing.load(Ordering::Relaxed));
+            return fallback();
         }
-        rx.await
-            .unwrap_or_else(|_| read_brief_snapshot(self.preparing.load(Ordering::Relaxed)))
+        rx.await.unwrap_or_else(|_| fallback())
     }
 }
 
@@ -706,8 +826,10 @@ const fn is_push_journal_kind(kind: Kind) -> bool {
 struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
-    turn_gate: Arc<Mutex<()>>,
+    turn_gate: Arc<TurnGate>,
     preparing: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    ask_sessions: Arc<SessionModes>,
     projects_kept: bool,
     talk_root: Option<PathBuf>,
     store: ProactiveStore,
@@ -721,19 +843,26 @@ struct Actor {
 impl Actor {
     fn run(&mut self, rx: &Receiver<Command>) {
         self.tick();
-        loop {
+        while !self.stopped.load(Ordering::Acquire) {
             match rx.recv_timeout(TICK) {
                 Ok(command) => {
-                    self.handle(command);
+                    if !self.handle(command) {
+                        return;
+                    }
                     for _ in 0..DRAIN_MAX {
                         let Ok(next) = rx.try_recv() else {
                             break;
                         };
-                        self.handle(next);
+                        if !self.handle(next) {
+                            return;
+                        }
                     }
                     self.tick();
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    if self.stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     self.tick();
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -741,11 +870,12 @@ impl Actor {
         }
     }
 
-    fn handle(&mut self, command: Command) {
+    fn handle(&mut self, command: Command) -> bool {
         match command {
+            Command::Stop => return false,
             Command::PhoneOpened { at } => {
                 if !self.projects_kept {
-                    return;
+                    return true;
                 }
                 self.sync_external_last_talk();
                 let now = wall_now(at);
@@ -756,7 +886,7 @@ impl Actor {
             }
             Command::UserInput { at } => {
                 if !self.projects_kept {
-                    return;
+                    return true;
                 }
                 self.sync_external_last_talk();
                 let now = wall_now(at);
@@ -767,41 +897,49 @@ impl Actor {
             }
             Command::JournalEvent(noted) => {
                 if !self.projects_kept {
-                    return;
+                    return true;
                 }
-                if let Some(notice) = self.deduper.on_event(&noted) {
-                    if let Err(why) = self.transport.send(&notice) {
-                        self.troubles.say(format!("talk push failed: {why}"));
-                    }
-                    self.persist();
-                } else {
-                    self.persist();
+                if let Some(notice) = self.deduper.on_event(&noted)
+                    && let Err(why) = self.transport.send(&notice)
+                {
+                    self.deduper.forget(&notice.cause);
+                    self.troubles.say(format!("talk push failed: {why}"));
                 }
+                self.persist();
             }
             Command::BriefFinished {
                 trigger,
                 at,
                 result,
             } => {
-                self.preparing.store(false, Ordering::Relaxed);
-                let succeeded = match result {
-                    Ok(_) => true,
+                let finish = match result {
+                    Ok(BriefOutcome::Prepared | BriefOutcome::DeliveredToLiveView) => {
+                        BriefFinish::Completed
+                    }
+                    Ok(BriefOutcome::Deferred) => BriefFinish::Deferred,
                     Err(why) => {
                         self.troubles.say(format!(
                             "talk proactive brief ({}) failed: {why}",
                             trigger.label()
                         ));
-                        false
+                        BriefFinish::Failed
                     }
                 };
-                self.scheduler.on_brief_finished(trigger, at, succeeded);
+                self.scheduler.on_brief_finished(trigger, at, finish);
+                self.preparing
+                    .store(self.scheduler.is_preparing(), Ordering::Relaxed);
                 self.persist();
             }
             Command::GetBrief { answer } => {
-                let snapshot = read_brief_snapshot(self.scheduler.is_preparing());
+                let preparing = self.scheduler.is_preparing();
+                let snapshot = match self.talk_root.as_deref() {
+                    Some(root) => read_brief_snapshot_in(root, preparing),
+                    None => read_brief_snapshot(preparing),
+                };
                 let _ = answer.send(snapshot);
             }
         }
+        true
     }
 
     fn tick(&mut self) {
@@ -835,13 +973,15 @@ impl Actor {
         let reply = self.self_tx.clone();
         let core = self.core.clone();
         let turn_gate = Arc::clone(&self.turn_gate);
+        let ask_sessions = Arc::clone(&self.ask_sessions);
+        let root_override = self.talk_root.clone();
         tasks::shared().spawn_blocking(move || {
-            let result = prepare_brief(&core, &turn_gate);
-            let _ = reply.send(Command::BriefFinished {
+            let mut guard = BriefReplyGuard {
+                reply: Some(reply),
                 trigger,
-                at: SystemTime::now(),
-                result,
-            });
+            };
+            let result = prepare_brief(&core, &turn_gate, &ask_sessions, root_override.as_deref());
+            guard.finish(result);
         });
     }
 
@@ -857,6 +997,35 @@ impl Actor {
     }
 }
 
+struct BriefReplyGuard {
+    reply: Option<SyncSender<Command>>,
+    trigger: BriefTrigger,
+}
+
+impl BriefReplyGuard {
+    fn finish(&mut self, result: Result<BriefOutcome, String>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Command::BriefFinished {
+                trigger: self.trigger,
+                at: SystemTime::now(),
+                result,
+            });
+        }
+    }
+}
+
+impl Drop for BriefReplyGuard {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Command::BriefFinished {
+                trigger: self.trigger,
+                at: SystemTime::now(),
+                result: Err("talk brief task exited unexpectedly".to_owned()),
+            });
+        }
+    }
+}
+
 fn wall_now(utc: SystemTime) -> Now {
     Now {
         utc,
@@ -866,10 +1035,20 @@ fn wall_now(utc: SystemTime) -> Now {
 
 fn prepare_brief(
     core: &SyncSender<core::Command>,
-    turn_gate: &Arc<Mutex<()>>,
-) -> Result<Option<PreparedBrief>, String> {
-    let _guard = turn_gate.lock().unwrap_or_else(PoisonError::into_inner);
-    let talk_dir = dir()?;
+    turn_gate: &Arc<TurnGate>,
+    ask_sessions: &SessionModes,
+    root_override: Option<&Path>,
+) -> Result<BriefOutcome, String> {
+    let _guard = turn_gate.lock();
+    let talk_dir = match root_override {
+        Some(root) => {
+            let utf8 = root
+                .to_str()
+                .ok_or_else(|| format!("the Talk folder {} is not UTF-8", root.display()))?;
+            Dir::parse(utf8)?
+        }
+        None => dir()?,
+    };
     let root = PathBuf::from(talk_dir.as_str());
     let talk_folder = Folder::at(root.clone());
     talk_folder
@@ -877,40 +1056,54 @@ fn prepare_brief(
         .map_err(|error| format!("Talk's folder {talk_dir}: {error}"))?;
 
     // If a live interactive Talk view is running in lune-mux:
-    // - If it's actively Working, don't collide with it.
-    // - If it's resting at its prompt, deliver "brief me" directly to it.
+    // - A plain Shell view has no Claude running, so headless brief is safe.
+    // - If Claude is resting at its prompt, deliver "brief me" directly to it;
+    //   never fall through to headless `--resume` against a live interactive session.
+    // - Otherwise (Working, Blocked, Error, Unreported, None), defer and retry later.
     if let Some(view) = core::ask(core, |answer| core::Command::TalkView {
         dir: talk_dir.clone(),
         answer,
     })
     .flatten()
     {
-        if matches!(view.status, Some(AgentStatus::Working)) {
-            return Ok(None);
-        }
-        if matches!(
-            view.status,
-            Some(AgentStatus::Done { .. } | AgentStatus::Idle | AgentStatus::Stopped)
-        ) && answers::deliver_prompt(view.key, Harness::ClaudeCode, BRIEF).is_ok()
-        {
-            return Ok(None);
+        match view.status {
+            Some(AgentStatus::Shell) => {}
+            Some(AgentStatus::Done { .. } | AgentStatus::Idle | AgentStatus::Stopped) => {
+                answers::deliver_prompt(view.key, Harness::ClaudeCode, BRIEF)
+                    .map_err(|why| format!("live Talk view did not accept brief: {why}"))?;
+                return Ok(BriefOutcome::DeliveredToLiveView);
+            }
+            Some(
+                AgentStatus::Working
+                | AgentStatus::Blocked { .. }
+                | AgentStatus::Error { .. }
+                | AgentStatus::Other(_)
+                | AgentStatus::Unreported,
+            )
+            | None => return Ok(BriefOutcome::Deferred),
         }
     }
 
     let (session, text) = asks::run_talk_brief(&talk_folder)?;
+    if let Some(session_id) = SessionId::parse(session.as_str()) {
+        ask_sessions.record(session_id, AskMode::Talk);
+    }
+    if text.trim().is_empty() {
+        return Err("talk brief returned no text".to_owned());
+    }
     let now = SystemTime::now();
     if let Err(error) = talk_folder.briefed(now) {
         log::say(&format!("talk: last-talk not stamped: {error}"));
     }
     let brief = PreparedBrief {
-        session: session.to_string(),
+        session,
         at: now,
         text,
     };
     if let Err(why) = save_brief(&root, &brief) {
         log::say(&format!("talk: prepared brief not saved: {why}"));
     }
-    Ok(Some(brief))
+    Ok(BriefOutcome::Prepared)
 }
 
 #[must_use]
@@ -923,15 +1116,26 @@ pub fn read_brief_snapshot(preparing: bool) -> BriefSnapshot {
             preparing,
         };
     };
-    let talk_folder = Folder::at(root.clone());
+    read_brief_snapshot_in(&root, preparing)
+}
+
+#[must_use]
+pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
+    let talk_folder = Folder::at(root.to_owned());
     let session = talk_folder.session().ok().flatten();
     let last_talk = talk_folder.last_talk().ok().flatten();
-    let saved = load_brief(&root).ok().flatten();
+    let saved = match load_brief(root) {
+        Ok(brief) => brief,
+        Err(why) => {
+            log::say(&format!("talk: prepared brief unreadable: {why}"));
+            None
+        }
+    };
 
     let matching_saved = saved.filter(|brief| {
         session
             .as_ref()
-            .is_none_or(|current| current.as_str() == brief.session)
+            .is_none_or(|current| current == &brief.session)
     });
 
     let (briefed_at, brief) = match (matching_saved, last_talk) {
@@ -1061,5 +1265,72 @@ mod tests {
         );
         assert_eq!(sent[0].title, "lune: uncommitted changes");
         assert_eq!(sent[1].title, "lune: uncommitted changes");
+    }
+
+    #[test]
+    fn turn_gate_wakes_immediately_when_waiter_cancels() {
+        let gate = Arc::new(TurnGate::default());
+        let held = gate.lock();
+        let (cancel, wanted) = crate::program::cancel();
+        let waiting_gate = Arc::clone(&gate);
+        let waiter = thread::spawn(move || waiting_gate.acquire(&wanted).is_some());
+        // Let the waiter block, then cancel it while `held` is still live.
+        thread::sleep(Duration::from_millis(20));
+        cancel.give_up();
+        assert!(!waiter.join().unwrap(), "cancelled waiter must not acquire");
+        drop(held);
+        assert!(gate.acquire(&Wanted::always()).is_some());
+    }
+
+    #[test]
+    fn talk_actor_forgets_cause_when_push_transport_fails() {
+        use lune_domain::flows::PauseReason;
+        use push::{PushNotice, PushOutcome};
+
+        struct FailOnce(AtomicBool);
+        impl PushTransport for FailOnce {
+            fn send(&self, _notice: &PushNotice) -> Result<PushOutcome, String> {
+                if self.0.swap(true, Ordering::SeqCst) {
+                    Ok(PushOutcome::Sent)
+                } else {
+                    Err("apns timeout".to_owned())
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(FailOnce(AtomicBool::new(false)));
+        let (core_tx, _core_rx) = mpsc::sync_channel(4);
+        let handle = TalkHandle::start_in_dir(
+            core_tx,
+            dir.path().to_owned(),
+            Arc::clone(&transport) as Arc<dyn PushTransport>,
+        )
+        .unwrap();
+
+        let dirty = Noted::of(Kind::FlowPaused)
+            .project("lune")
+            .worktree("/w/lune/feat")
+            .reason(PauseReason::DirtyTree.label())
+            .detail("uncommitted edits");
+
+        handle
+            .tx
+            .send(Command::JournalEvent(dirty.clone()))
+            .unwrap();
+        // Synchronize after the failed send.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(handle.brief());
+
+        // Second occurrence must retry and succeed instead of being permanently suppressed.
+        handle.tx.send(Command::JournalEvent(dirty)).unwrap();
+        let _ = rt.block_on(handle.brief());
+        assert!(transport.0.load(Ordering::SeqCst));
+        let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.state().notified_causes.len(), 1);
     }
 }

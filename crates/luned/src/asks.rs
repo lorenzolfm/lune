@@ -105,8 +105,32 @@ pub const ALLOWED_COMMANDS: [&str; 11] = [
     "git worktree list",
 ];
 
-pub const TALK_ALLOWED_COMMANDS: [&str; 23] = [
-    "lune talk",
+/// Read-only commands allowed during unattended proactive Talk briefs.
+/// Matches interactive Talk's `.claude/settings.json` allowlist so background
+/// briefs reading untrusted GitHub titles/bodies cannot mutate flows, prune
+/// worktrees, or inject prompts into running agents.
+pub const TALK_BRIEF_ALLOWED_COMMANDS: [&str; 14] = [
+    "lune journal",
+    "lune flow list",
+    "lune flow status",
+    "lune agents",
+    "gh pr list",
+    "gh pr view",
+    "gh pr checks",
+    "gh search prs",
+    "gh search issues",
+    "gh issue view",
+    "gh issue list",
+    "timeout 60 agy usage",
+    "agy usage",
+    "df",
+];
+
+/// Commands allowed during interactive phone Talk turns (where the user gives
+/// direct orders). Notice `"lune talk"` is intentionally excluded from `:*`
+/// prefix matching; only exact `lune talk` and `lune talk --briefed` are
+/// granted so Talk cannot run `--new`, `--open`, or `--answered`.
+pub const TALK_ALLOWED_COMMANDS: [&str; 22] = [
     "lune journal",
     "lune flow list",
     "lune flow status",
@@ -242,6 +266,14 @@ const _: () = assert!(
 const _: () = assert!(
     all_commands_valid(&ALLOWED_COMMANDS),
     "each allowed command prefix is non-empty, trimmed, and holds no shell or control character"
+);
+const _: () = assert!(
+    !TALK_BRIEF_ALLOWED_COMMANDS.is_empty(),
+    "talk brief allows at least one command"
+);
+const _: () = assert!(
+    all_commands_valid(&TALK_BRIEF_ALLOWED_COMMANDS),
+    "each talk brief command prefix is non-empty, trimmed, and holds no shell or control character"
 );
 const _: () = assert!(
     !TALK_ALLOWED_COMMANDS.is_empty(),
@@ -1120,7 +1152,13 @@ impl Asked {
             if !highlighted.is_empty() {
                 return Err("talk: highlighted text is not allowed".to_owned());
             }
-            let _ = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+            let parsed_harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+            if parsed_harness != Harness::ClaudeCode {
+                return Err(format!(
+                    "talk: only Claude Code runs Talk, not {}",
+                    parsed_harness.program()
+                ));
+            }
             let turn = Turn::new(turn, before)?;
             let asked = Asked::talk_turn(&words, turn)?;
             return Ok((on, asked));
@@ -1319,10 +1357,13 @@ impl Asked {
     pub(crate) fn talk_with_gate(
         &self,
         wanted: &Wanted,
-        turn_gate: Option<&Arc<Mutex<()>>>,
+        turn_gate: Option<&Arc<talk::TurnGate>>,
         hear: &dyn Fn(Step),
     ) -> Option<Result<(), String>> {
-        let _guard = turn_gate.map(|gate| gate.lock().unwrap_or_else(PoisonError::into_inner));
+        let _guard = match turn_gate {
+            Some(gate) => Some(gate.acquire(wanted)?),
+            None => None,
+        };
         let run = match self.run() {
             Ok(run) => run,
             Err(why) => return Some(Err(why)),
@@ -1393,7 +1434,8 @@ impl Asked {
                 let session = folder
                     .resolve_headless_session(talk::transcript)
                     .map_err(failed)?;
-                let command = claude_talk(folder.root(), &session, Some(*turn));
+                let command =
+                    claude_talk(folder.root(), &session, Some(*turn), TalkTools::Interactive);
                 Ok(Run {
                     command,
                     reader: Reader::Claude,
@@ -1618,15 +1660,21 @@ fn claude_allowed_tools() -> Vec<String> {
         .collect()
 }
 
-fn claude_talk_allowed_tools() -> Vec<String> {
-    let mut tools = Vec::with_capacity(TALK_ALLOWED_COMMANDS.len() + 2);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TalkTools {
+    BriefOnly,
+    Interactive,
+}
+
+fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
+    let prefixes: &[&str] = match tools_mode {
+        TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
+        TalkTools::Interactive => &TALK_ALLOWED_COMMANDS,
+    };
+    let mut tools = Vec::with_capacity(prefixes.len() + 2);
     tools.push("Bash(lune talk)".to_owned());
     tools.push("Bash(lune talk --briefed)".to_owned());
-    tools.extend(
-        TALK_ALLOWED_COMMANDS
-            .into_iter()
-            .map(|command| format!("Bash({command}:*)")),
-    );
+    tools.extend(prefixes.iter().map(|command| format!("Bash({command}:*)")));
     tools
 }
 
@@ -1634,7 +1682,12 @@ fn talk_system() -> String {
     format!("{TALK_SYSTEM}\n\n{}\n\n{SKILL}", talk::SKILL)
 }
 
-fn claude_talk(folder: &Path, session: &HeadlessSession, turn: Option<Turn>) -> Command {
+fn claude_talk(
+    folder: &Path,
+    session: &HeadlessSession,
+    turn: Option<Turn>,
+    tools_mode: TalkTools,
+) -> Command {
     let mut claude = Asked::claude_base();
     claude.args([
         "--tools",
@@ -1654,7 +1707,7 @@ fn claude_talk(folder: &Path, session: &HeadlessSession, turn: Option<Turn>) -> 
     }
     claude
         .arg("--allowedTools")
-        .args(claude_talk_allowed_tools());
+        .args(claude_talk_allowed_tools(tools_mode));
     if let Some(turn) = turn {
         turn.name_in(&mut claude);
     }
@@ -1670,26 +1723,34 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
         .resolve_headless_session(talk::transcript)
         .map_err(failed)?;
     let session = resolved.session().clone();
-    let command = claude_talk(folder.root(), &resolved, None);
+    let command = claude_talk(folder.root(), &resolved, None, TalkTools::BriefOnly);
     let wanted = Wanted::always();
     let said = Mutex::new(String::new());
     let hear = |step: Step| {
         if let Step::Said(text) = step {
+            if text.is_empty() {
+                return;
+            }
             let mut out = said.lock().unwrap_or_else(PoisonError::into_inner);
-            if !out.is_empty() && !text.is_empty() {
+            if out.len() >= talk::store::BRIEF_BYTES_MAX {
+                return;
+            }
+            if !out.is_empty() {
+                if out.len() + 1 >= talk::store::BRIEF_BYTES_MAX {
+                    return;
+                }
                 out.push('\n');
             }
-            if out.len() < talk::store::BRIEF_BYTES_MAX {
-                let remaining = talk::store::BRIEF_BYTES_MAX - out.len();
-                let take = if text.len() <= remaining {
-                    text.len()
-                } else {
-                    (0..=remaining)
-                        .rfind(|&at| text.is_char_boundary(at))
-                        .unwrap_or(0)
-                };
-                out.push_str(&text[..take]);
-            }
+            let remaining = talk::store::BRIEF_BYTES_MAX - out.len();
+            let take = if text.len() <= remaining {
+                text.len()
+            } else {
+                (0..=remaining)
+                    .rfind(|&at| text.is_char_boundary(at))
+                    .unwrap_or(0)
+            };
+            out.push_str(&text[..take]);
+            assert!(out.len() <= talk::store::BRIEF_BYTES_MAX);
         }
     };
     let outcome = talk(
@@ -4195,13 +4256,22 @@ console.log(JSON.stringify({ entries, results }));
                 highlighted: "diff".to_owned(),
                 ..base.clone()
             },
+            AskRequest {
+                harness: Some(Harness::Pi.to_api().into()),
+                ..base.clone()
+            },
         ] {
             assert!(Asked::of(invalid.clone()).is_err(), "{invalid:?}");
         }
 
         let dir = Path::new("/state/lune/Talk");
         let id = talk::Session::of_bytes([0xcd; 16]);
-        let fresh = claude_talk(dir, &HeadlessSession::Fresh(id.clone()), None);
+        let fresh = claude_talk(
+            dir,
+            &HeadlessSession::Fresh(id.clone()),
+            None,
+            TalkTools::Interactive,
+        );
         assert_eq!(fresh.get_current_dir(), Some(dir));
         let fresh_args = args(&fresh);
         assert!(
@@ -4210,14 +4280,43 @@ console.log(JSON.stringify({ entries, results }));
                 .any(|w| w == ["--session-id", id.as_str()])
         );
         assert!(fresh_args.iter().any(|arg| arg == "Bash(lune talk)"));
+        assert!(
+            fresh_args
+                .iter()
+                .any(|arg| arg == "Bash(lune talk --briefed)")
+        );
+        assert!(
+            !fresh_args.iter().any(|arg| arg == "Bash(lune talk:*)"),
+            "interactive Talk must not allow arbitrary lune talk subcommands"
+        );
         assert!(fresh_args.iter().any(|arg| arg == "Bash(lune journal:*)"));
 
-        let resumed = claude_talk(dir, &HeadlessSession::Resumed(id.clone()), None);
-        let resumed_args = args(&resumed);
+        let brief = claude_talk(
+            dir,
+            &HeadlessSession::Resumed(id.clone()),
+            None,
+            TalkTools::BriefOnly,
+        );
+        let brief_args = args(&brief);
         assert!(
-            resumed_args
+            brief_args
                 .windows(2)
                 .any(|w| w == ["--resume", id.as_str()])
         );
+        assert!(brief_args.iter().any(|arg| arg == "Bash(lune journal:*)"));
+        assert!(brief_args.iter().any(|arg| arg == "Bash(df:*)"));
+        for forbidden in [
+            "Bash(lune talk:*)",
+            "Bash(lune prune:*)",
+            "Bash(lune flow abort:*)",
+            "Bash(lune flow resume:*)",
+            "Bash(lune ask:*)",
+            "Bash(lune start:*)",
+        ] {
+            assert!(
+                !brief_args.iter().any(|arg| arg == forbidden),
+                "unattended brief must not grant {forbidden}"
+            );
+        }
     }
 }

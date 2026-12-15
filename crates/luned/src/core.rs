@@ -1829,6 +1829,7 @@ impl Known {
             .find(|project| *project.dir() == *dir)?;
         let worktree = project.worktrees().next()?;
         let agents = self.agents();
+        let mut fallback: Option<crate::talk::TalkViewFact> = None;
         for terminal in worktree.layout().terminals() {
             let view_id = terminal.id().view();
             let key = match self.terminals.get(&view_id) {
@@ -1844,9 +1845,15 @@ impl Known {
                 .iter()
                 .find(|agent| agent.terminal.as_ref() == Some(&api_key))
                 .map(AgentStatus::of_api);
-            return Some(crate::talk::TalkViewFact { key, status });
+            let fact = crate::talk::TalkViewFact { key, status };
+            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+                return Some(fact);
+            }
+            if fallback.is_none() {
+                fallback = Some(fact);
+            }
         }
-        None
+        fallback
     }
 
     fn claude_telemetry_for(
