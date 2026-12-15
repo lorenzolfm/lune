@@ -3,8 +3,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Came, Core, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName, Landed,
-    Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
+    At, Came, Core, Explained, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName,
+    Landed, Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
     Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
     Worktree, gathered, waits,
 };
@@ -33,8 +33,12 @@ impl Observer for Told {
         let _ = self.0.lock().unwrap().send(Heard::Changed(telling));
     }
 
-    fn lost(&self, why: String) {
-        let _ = self.0.lock().unwrap().send(Heard::Lost(why));
+    fn lost(&self, why: Explained) {
+        let _ = self
+            .0
+            .lock()
+            .unwrap()
+            .send(Heard::Lost(why.diagnostic().to_owned()));
     }
 }
 
@@ -113,7 +117,7 @@ impl Phone {
         Watched {
             luned: self.name.clone(),
             reached: Reached::Unreached {
-                why: "luned is out of reach".to_owned(),
+                why: Explained::plain("luned is out of reach"),
                 since: None,
             },
             known,
@@ -253,7 +257,7 @@ fn names(model: &Model) -> Vec<&str> {
 
 fn refused<T: std::fmt::Debug>(answered: Result<T, Unanswered>) -> String {
     match answered {
-        Err(Unanswered::Refused { why }) => why,
+        Err(Unanswered::Refused { why }) => why.summary,
         answered => panic!("luned refuses it: {answered:?}"),
     }
 }

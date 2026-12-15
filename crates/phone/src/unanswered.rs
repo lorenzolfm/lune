@@ -62,25 +62,78 @@ pub struct Explained {
     pub detail: Option<String>,
 }
 
-#[uniffi::export]
-#[must_use]
-pub fn explain(why: &str) -> Explained {
-    match why.split_once('\n') {
-        Some((summary, detail)) if !summary.is_empty() && !detail.is_empty() => Explained {
-            summary: summary.to_owned(),
-            detail: Some(detail.to_owned()),
-        },
-        _ => Explained {
-            summary: why.to_owned(),
+impl Explained {
+    #[must_use]
+    pub fn plain(summary: impl Into<String>) -> Self {
+        Self {
+            summary: summary.into(),
             detail: None,
-        },
+        }
+    }
+
+    fn guided(summary: &str, detail: String) -> Self {
+        Self {
+            summary: summary.to_owned(),
+            detail: Some(detail),
+        }
+    }
+
+    pub(crate) fn of(status: &Status) -> Self {
+        let said = status.message();
+        let mut raw = if said.is_empty() {
+            format!("luned said {}", status.code())
+        } else {
+            said.to_owned()
+        };
+        let source = std::error::Error::source(status);
+        let causes = std::iter::successors(source, |&error| error.source());
+        for error in causes.take(CAUSES_TOLD_MAX) {
+            let told = error.to_string();
+            if !says(&raw, &told) {
+                raw.push_str(": ");
+                raw.push_str(&told);
+            }
+        }
+        assert_ne!(raw, "");
+        if status.code() == Code::Unauthenticated {
+            return Self::guided(
+                "This device is not authorized by luned. Check the machine's devices file.",
+                raw,
+            );
+        }
+        if source.is_some()
+            && let Some(summary) = transport_summary(&raw)
+        {
+            return Self::guided(summary, raw);
+        }
+        Self::plain(raw)
+    }
+
+    pub(crate) fn watch_timeout(within: Duration) -> Self {
+        Self::guided(TIMED_OUT, timeout_reason(within))
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        match self.detail {
+            Some(detail) => format!("{}\n{detail}", self.summary),
+            None => self.summary,
+        }
+    }
+
+    #[must_use]
+    pub fn diagnostic(&self) -> &str {
+        self.detail.as_deref().unwrap_or(&self.summary)
     }
 }
 
-fn plain_summary(code: Code, raw: &str) -> Option<&'static str> {
-    if code == Code::Unauthenticated {
-        return Some("This device is not authorized by luned. Check the machine's devices file.");
-    }
+const TIMED_OUT: &str =
+    "Connection timed out. Check that the machine is awake and both devices are on Tailscale.";
+
+fn timeout_reason(within: Duration) -> String {
+    format!("luned did not answer in {}s", within.as_secs())
+}
+
+fn transport_summary(raw: &str) -> Option<&'static str> {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("connection refused") {
         return Some(
@@ -121,12 +174,9 @@ fn plain_summary(code: Code, raw: &str) -> Option<&'static str> {
         || lower.contains("error trying to connect");
     if lower.contains("deadline has elapsed")
         || lower.contains("operation timed out")
-        || code == Code::DeadlineExceeded
         || (lower.contains("timed out") && is_transport)
     {
-        return Some(
-            "Connection timed out. Check that the machine is awake and both devices are on Tailscale.",
-        );
+        return Some(TIMED_OUT);
     }
     if is_transport {
         return Some(
@@ -138,32 +188,14 @@ fn plain_summary(code: Code, raw: &str) -> Option<&'static str> {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum Unanswered {
-    Refused { why: String },
-    InDoubt { why: String },
+    Refused { why: Explained },
+    InDoubt { why: Explained },
 }
 
 impl Unanswered {
     #[must_use]
     pub fn of(status: &Status, refusals: Refusals) -> Unanswered {
-        let said = status.message();
-        let mut raw = if said.is_empty() {
-            format!("luned said {}", status.code())
-        } else {
-            said.to_owned()
-        };
-        let causes =
-            std::iter::successors(std::error::Error::source(status), |&error| error.source());
-        for error in causes.take(CAUSES_TOLD_MAX) {
-            let told = error.to_string();
-            if !says(&raw, &told) {
-                raw = format!("{raw}: {told}");
-            }
-        }
-        assert_ne!(raw, "");
-        let why = match plain_summary(status.code(), &raw) {
-            Some(summary) => format!("{summary}\n{raw}"),
-            None => raw,
-        };
+        let why = Explained::of(status);
         if refusals.scope().is_refusal_i32(status.code() as i32) {
             Unanswered::Refused { why }
         } else {
@@ -174,24 +206,28 @@ impl Unanswered {
     #[must_use]
     pub fn late(within: Duration) -> Unanswered {
         Unanswered::InDoubt {
-            why: format!("luned did not answer in {}s", within.as_secs()),
+            why: Explained::plain(timeout_reason(within)),
         }
     }
 
     pub(crate) fn unread(why: impl fmt::Display) -> Unanswered {
         Unanswered::InDoubt {
-            why: format!("the core can't read luned's answer: {why}"),
+            why: Explained::plain(format!("the core can't read luned's answer: {why}")),
         }
     }
 
     pub(crate) fn refused(why: impl fmt::Display) -> Unanswered {
         Unanswered::Refused {
-            why: why.to_string(),
+            why: Explained::plain(why.to_string()),
         }
     }
 
     #[must_use]
     pub fn why(&self) -> &str {
+        self.explanation().diagnostic()
+    }
+
+    fn explanation(&self) -> &Explained {
         match self {
             Unanswered::Refused { why } | Unanswered::InDoubt { why } => why,
         }
@@ -201,8 +237,8 @@ impl Unanswered {
 impl fmt::Display for Unanswered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unanswered::Refused { why } => write!(f, "refused: {why}"),
-            Unanswered::InDoubt { why } => write!(f, "{why}, so it may have been done"),
+            Unanswered::Refused { .. } => write!(f, "refused: {}", self.why()),
+            Unanswered::InDoubt { .. } => write!(f, "{}, so it may have been done", self.why()),
         }
     }
 }
@@ -220,14 +256,14 @@ mod tests {
         assert_eq!(
             refused,
             Unanswered::Refused {
-                why: "fix has changes".to_owned()
+                why: Explained::plain("fix has changes")
             }
         );
         let in_doubt = Unanswered::of(&Status::unavailable("the bridge went"), Refusals::Changes);
         assert_eq!(
             in_doubt,
             Unanswered::InDoubt {
-                why: "the bridge went".to_owned()
+                why: Explained::plain("the bridge went")
             }
         );
         let unsaid = Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others);
@@ -260,7 +296,7 @@ mod tests {
         assert_eq!(status.message(), "transport error");
         let unreached = Unanswered::of(&status, Refusals::Others);
         assert!(matches!(unreached, Unanswered::InDoubt { .. }));
-        let explained = explain(unreached.why());
+        let explained = unreached.explanation();
         assert_eq!(
             explained.summary,
             "Could not reach luned on this machine. Make sure luned is running and listening on Tailscale."
@@ -276,7 +312,7 @@ mod tests {
         let mut status = Status::unavailable("tcp connect error");
         status.set_source(std::sync::Arc::new(transport));
         let late = Unanswered::of(&status, Refusals::Others);
-        let explained = explain(late.why());
+        let explained = late.explanation();
         assert_eq!(
             explained.summary,
             "Connection timed out. Check that the machine is awake and both devices are on Tailscale."
@@ -297,7 +333,7 @@ mod tests {
         );
         let status = Status::from_error(Box::new(trying));
         let unreached = Unanswered::of(&status, Refusals::Others);
-        let explained = explain(unreached.why());
+        let explained = unreached.explanation();
         assert_eq!(
             explained.summary,
             "Could not reach luned on this machine. Make sure luned is running and listening on Tailscale."
@@ -316,7 +352,7 @@ mod tests {
         );
         let transport = Said("transport error", Some(Box::new(dns)));
         let unreached = Unanswered::of(&Status::from_error(Box::new(transport)), Refusals::Others);
-        let explained = explain(unreached.why());
+        let explained = unreached.explanation();
         assert!(
             explained
                 .summary
@@ -332,7 +368,7 @@ mod tests {
         let reset = Said("Connection reset by peer (os error 54)", None);
         let transport = Said("transport error", Some(Box::new(reset)));
         let unreached = Unanswered::of(&Status::from_error(Box::new(transport)), Refusals::Others);
-        let explained = explain(unreached.why());
+        let explained = unreached.explanation();
         assert!(explained.summary.contains("devices file"));
         assert_eq!(
             explained.detail.as_deref(),
@@ -340,11 +376,11 @@ mod tests {
         );
 
         let unauth = Unanswered::of(&Status::unauthenticated("not allowed"), Refusals::Others);
-        let explained = explain(unauth.why());
+        let explained = unauth.explanation();
         assert!(explained.summary.contains("not authorized"));
         assert_eq!(explained.detail.as_deref(), Some("not allowed"));
 
-        let plain = explain("the bridge went");
+        let plain = Explained::of(&Status::unavailable("the bridge went"));
         assert_eq!(
             plain,
             Explained {
@@ -352,6 +388,19 @@ mod tests {
                 detail: None,
             }
         );
+    }
+
+    #[test]
+    fn daemon_failures_preserve_the_whole_message_even_when_they_mention_a_connection() {
+        for status in [
+            Status::failed_precondition("git push failed\nremote: connection refused"),
+            Status::unavailable("ssh: no route to host"),
+            Status::deadline_exceeded("lune-mux did not answer in time"),
+        ] {
+            let failed = Unanswered::of(&status, Refusals::Changes);
+            assert_eq!(failed.explanation(), &Explained::plain(status.message()));
+            assert_eq!(failed.why(), status.message());
+        }
     }
 
     #[derive(Debug)]

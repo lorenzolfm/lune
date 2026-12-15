@@ -16,18 +16,14 @@ struct LuneApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if luned.hosts.isEmpty {
-                    NavigationStack {
-                        MachineView()
-                    }
-                } else {
+                if let model = luned.model {
                     TabView {
                         Tab("Inbox", systemImage: "tray") {
-                            InboxView()
+                            InboxView(model: model)
                         }
-                        .badge(luned.model?.inbox.filter(\.waits).count ?? 0)
+                        .badge(model.inbox.filter(\.waits).count)
                         Tab("Tree", systemImage: "list.bullet.indent") {
-                            TreeView()
+                            TreeView(model: model)
                         }
                         Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
                             NavigationStack {
@@ -35,9 +31,13 @@ struct LuneApp: App {
                                     place: AskPlace(machine: nil, target: .talk, title: "Ask"),
                                     opening: nil
                                 )
-                                .id(luned.hosts.first)
+                                .id(luned.reaches.first?.host)
                             }
                         }
+                    }
+                } else {
+                    NavigationStack {
+                        MachineView()
                     }
                 }
             }

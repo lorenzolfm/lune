@@ -77,8 +77,7 @@ struct ReachWords: View {
             Text("Reached").foregroundStyle(Palette.mute)
         case .reaching:
             Text("Reaching…").foregroundStyle(Palette.mute)
-        case .unreached(let why, let since):
-            let explained = explain(why: why)
+        case .unreached(let explained, let since):
             VStack(alignment: .leading, spacing: 4) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
