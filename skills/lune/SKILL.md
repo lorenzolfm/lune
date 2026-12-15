@@ -44,10 +44,10 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
-lune review [--harness <claude|pi|agy>] [--skills <list>] <PR link>
+lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -362,10 +362,9 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness
   <claude|pi|agy|codex>` to override it for that run only without changing the
-  kept harness: `--ship` accepts `claude`, `pi`, or `agy` (flows do not run on
-  `codex`), and `--harness` without `--ship` applies only to an issue. An
-  issue's agent is told `Tackle <the issue's link>`. Don't start another agent
-  on it: `start` already has. Started again while its worktree has views, it
+  kept harness. All four can run flows. Without `--ship`, `--harness` applies
+  only to an issue. An issue's agent is told `Tackle <the issue's link>`.
+  Don't start another agent on it: `start` already has. Started again while its worktree has views, it
   starts no second agent; with none, the agent starts in it. If the worktree
   is on another branch than the issue's, no agent starts there. A pull request
   without `--ship` gets no agent; where its worktree is on another branch than

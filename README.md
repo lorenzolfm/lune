@@ -77,7 +77,7 @@ and on the others you watch, and what the agent in each terminal is doing.
   After a merge, luned removes the linked worktree, its local branch and its
   sidebar row. It keeps changed or occupied worktrees, including those with
   ignored local files or a terminal running a command.
-  Flows run on `claude`, `pi` and `agy` (not `codex` yet). `[running_flows]`
+  Flows run on `claude`, `pi`, `agy` and `codex`. `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
   and in one project (`project_max`); flows past a cap wait, `queued`, and
   start oldest first as running ones end.
@@ -126,13 +126,18 @@ lune calls these programs when it finds them on the `PATH`:
 | `gh`, logged in | pull requests, issues and their checks |
 | `zoxide` | the folders you work in, to open as projects |
 | `eza` | listing a folder's contents |
-| `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model; no ship runs on `codex` yet) |
+| `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model) |
 | `ssh` | watching another machine, which needs lune installed there too |
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
 in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
 clone with a folder per worktree, as lune expects of a project with several
 worktrees.
+
+When Lune opens or resumes interactive Codex in a managed worktree, it can
+supply folder trust for that launch. Lune defers to folder trust decisions in
+the local user, selected profile, and system configuration files. When Lune
+supplies trust, Codex 0.177.3 uses its embedded server for the session.
 
 ## Run
 
