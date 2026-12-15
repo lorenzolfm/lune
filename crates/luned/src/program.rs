@@ -369,10 +369,20 @@ fn running(
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match kills {
+    let child = match kills {
         Kills::Program => command.spawn()?,
         Kills::Group => spawn_alone(command)?,
     };
+    finish(child, deadline, wanted, kills, keeps)
+}
+
+fn finish(
+    mut child: Child,
+    deadline: Instant,
+    wanted: Option<&Wanted>,
+    kills: Kills,
+    keeps: Keeps,
+) -> io::Result<Option<(Ran, u64)>> {
     let heard = hear(&mut child, deadline, wanted, keeps);
     if !matches!(heard, Ok(Heard::Ended { .. })) {
         kill(&mut child, kills)?;
@@ -676,14 +686,14 @@ pub(crate) mod tests {
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use lune_waits::{Began, Lasted, OUTLASTING, eventually};
     use rustix::process::{self, Pid, Signal};
 
     use super::{
-        Ran, SAID_MAX, Wanted, alone, cancel, run, run_alone, run_reading, run_tail, run_up_to,
-        run_while, run_while_reading, saying,
+        FIRST, Kills, Ran, SAID_MAX, Wanted, alone, cancel, finish, has_ended, run, run_reading,
+        run_tail, run_up_to, run_while, run_while_reading, saying, spawn_alone,
     };
 
     const _: () = assert!(
@@ -893,20 +903,40 @@ pub(crate) mod tests {
         assert_eq!(session, Ok(pid));
     }
 
+    fn stuck_shell(script: &str, shell_exits: bool) -> (Pid, Pid) {
+        let dir = tempfile::tempdir().expect("a folder");
+        let started = dir.path().join("started");
+        let mut sh = Command::new("sh");
+        sh.args(["-c", script])
+            .arg(&started)
+            .arg(OUTLASTING.as_secs().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_alone(&mut sh).expect("sh runs");
+        let shell = Pid::from_child(&child);
+        let descendant = eventually("sh writes the PID of what it started", || {
+            let line = fs::read_to_string(&started).ok()?;
+            Pid::from_raw(line.strip_suffix('\n')?.parse().expect("a pid"))
+        });
+        if shell_exits {
+            eventually("sh exits while its descendant holds the pipes", || {
+                has_ended(shell).then_some(())
+            });
+        }
+        let ran =
+            finish(child, Instant::now(), None, Kills::Group, FIRST).expect("sh is waited for");
+        assert!(matches!(ran, Some((Ran::Stuck, _))), "{script}");
+        (shell, descendant)
+    }
+
     #[test]
     fn a_program_run_alone_that_is_stuck_is_killed_with_what_it_started() {
-        for script in [
-            r#"sleep 30 & echo $! > "$0"; wait"#,
-            r#"sleep 30 & echo $! > "$0""#,
+        for (script, shell_exits) in [
+            (r#"sleep "$1" & echo $! > "$0"; wait"#, false),
+            (r#"sleep "$1" & echo $! > "$0""#, true),
         ] {
-            let dir = tempfile::tempdir().expect("a folder");
-            let started = dir.path().join("started");
-            let mut sh = Command::new("sh");
-            sh.args(["-c", script]).arg(&started);
-            let ran = run_alone(&mut sh, Duration::from_millis(500)).expect("sh runs");
-            assert!(matches!(ran, Ran::Stuck), "{script}");
-            let pid = fs::read_to_string(&started).expect("sh says what it started");
-            let pid = Pid::from_raw(pid.trim().parse().expect("a pid")).expect("a pid");
+            let (_, pid) = stuck_shell(script, shell_exits);
             let ends = format!("what `{script}` started ends");
             eventually(&ends, || process::test_kill_process(pid).err());
         }
@@ -914,19 +944,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_program_run_alone_held_from_outside_its_group_is_stuck_and_waited_for() {
-        let dir = tempfile::tempdir().expect("a folder");
-        let (ran_as, started) = (dir.path().join("sh"), dir.path().join("started"));
-        let mut sh = Command::new("sh");
-        sh.args(["-c", r#"echo $$ > "$0"; set -m; sleep 30 & echo $! > "$1""#]);
-        let ran = run_alone(sh.arg(&ran_as).arg(&started), Duration::from_millis(500));
-        let pid = |path| {
-            let pid = fs::read_to_string(path).expect("sh says its pid and what it started");
-            Pid::from_raw(pid.trim().parse().expect("a pid")).expect("a pid")
-        };
-        process::kill_process(pid(&started), Signal::KILL).expect("what sh started runs on");
-        assert!(matches!(ran, Ok(Ran::Stuck)), "{:?}", ran.err());
+        let (shell, descendant) = stuck_shell(r#"set -m; sleep "$1" & echo $! > "$0""#, true);
+        process::kill_process(descendant, Signal::KILL).expect("what sh started runs on");
         assert!(
-            process::test_kill_process(pid(&ran_as)).is_err(),
+            process::test_kill_process(shell).is_err(),
             "sh was not waited for"
         );
     }
