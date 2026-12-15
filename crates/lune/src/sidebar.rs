@@ -17,10 +17,10 @@ use lune_domain::flows::{FlowBadgeKind, FlowControl, FlowStatus};
 use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Used, ViewId};
+use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
 use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::WatchedReviewRow;
-use lune_domain::rows::{self, FlowRow, NonTerminalKind, Told};
+use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
@@ -1150,6 +1150,27 @@ struct Shows<'a> {
     unread: bool,
 }
 
+enum PinnedOrchestrator<'a> {
+    Live {
+        worktree: &'a WorktreePlace,
+        worktree_name: &'a Said,
+        shows: Shows<'a>,
+        orchestrator: OrchestratorTerminal,
+    },
+    Sleeping {
+        worktree: &'a WorktreePlace,
+        worktree_name: &'a Said,
+        sleeping: &'a SleepingTerminal,
+        orchestrator: OrchestratorTerminal,
+    },
+}
+
+struct BuiltPinned {
+    row: Row,
+    found: Option<(Spot, Fit)>,
+    here: bool,
+}
+
 impl Shows<'_> {
     fn mark(&self) -> Option<&Mark> {
         self.marked.as_ref().map(|marked| &marked.mark)
@@ -1294,12 +1315,17 @@ struct ProjectBadges {
 }
 
 impl ProjectBadges {
+    #[cfg(test)]
     fn of(tally: Tally, folded: bool) -> Self {
+        Self::of_hidden(tally, tally, folded)
+    }
+
+    fn of_hidden(tally: Tally, hidden: Tally, folded: bool) -> Self {
         let badges = if folded {
             Self {
                 waiting: NonZeroUsize::new(tally.waiting),
-                unread: NonZeroUsize::new(tally.dots),
-                busy: NonZeroUsize::new(tally.busy),
+                unread: NonZeroUsize::new(hidden.dots),
+                busy: NonZeroUsize::new(hidden.busy),
             }
         } else {
             Self {
@@ -1379,6 +1405,7 @@ enum Row {
         icon: Option<&'static str>,
         label: String,
         hits: Vec<usize>,
+        orchestrator: Option<OrchestratorTerminal>,
     },
     Sleeping {
         machine: Machine,
@@ -1388,6 +1415,7 @@ enum Row {
         label: String,
         since: SystemTime,
         hits: Vec<usize>,
+        orchestrator: Option<OrchestratorTerminal>,
     },
     NonTerminal {
         machine: Machine,
@@ -1784,11 +1812,42 @@ impl Row {
         }
     }
 
+    fn orchestrator_role(&self) -> Option<Role> {
+        match self {
+            Row::View { orchestrator, .. } | Row::Sleeping { orchestrator, .. } => {
+                orchestrator.map(|orch| orch.role)
+            }
+            Row::Machine { .. }
+            | Row::Project { .. }
+            | Row::Worktree { .. }
+            | Row::NonTerminal { .. }
+            | Row::Making { .. } => None,
+        }
+    }
+
+    fn is_pinned_orchestrator(&self) -> bool {
+        self.orchestrator_role().is_some()
+    }
+
     fn since(&self) -> Option<SystemTime> {
         match self {
             Row::Machine { away, .. } => away.as_ref().and_then(|away| away.said().1),
-            Row::View { marked, .. } => marked.as_ref().and_then(|marked| marked.since),
-            Row::Sleeping { since, .. } => Some(*since),
+            Row::View {
+                marked,
+                orchestrator,
+                ..
+            } => match orchestrator {
+                Some(orch) => orch.status.and_then(|status| status.last_pass),
+                None => marked.as_ref().and_then(|marked| marked.since),
+            },
+            Row::Sleeping {
+                since,
+                orchestrator,
+                ..
+            } => match orchestrator {
+                Some(orch) => orch.status.and_then(|status| status.last_pass),
+                None => Some(*since),
+            },
             Row::Project { .. }
             | Row::Worktree { .. }
             | Row::NonTerminal { .. }
@@ -2013,7 +2072,7 @@ impl KnownWorktree {
                 view: *id,
                 kind: *kind,
             }),
-            KnownView::Terminal(KnownTerminal::Unfound(_)) => return None,
+            KnownView::Terminal(KnownTerminal::Unfound { .. }) => return None,
         };
         Some(place)
     }
@@ -2023,7 +2082,10 @@ impl KnownWorktree {
 enum KnownTerminal {
     Found(FoundTerminal),
     Sleeping(SleepingTerminal),
-    Unfound(ViewId),
+    Unfound {
+        id: ViewId,
+        orchestrator: Option<OrchestratorTerminal>,
+    },
 }
 
 impl KnownTerminal {
@@ -2031,6 +2093,7 @@ impl KnownTerminal {
         terminal: &rows::Terminal,
         was_asleep: impl FnOnce(ViewId) -> Option<&'a SleepingTerminal>,
     ) -> Self {
+        let orchestrator = terminal.orchestrator;
         match &terminal.found {
             rows::Found::Running {
                 key,
@@ -2048,6 +2111,7 @@ impl KnownTerminal {
                     .map(|said| said.as_str().to_owned()),
                 told: told.clone(),
                 ended: false,
+                orchestrator,
             }),
             rows::Found::Ended { key, titled } => KnownTerminal::Found(FoundTerminal {
                 id: terminal.id,
@@ -2060,6 +2124,7 @@ impl KnownTerminal {
                     .map(|said| said.as_str().to_owned()),
                 told: Told::Unhooked,
                 ended: true,
+                orchestrator,
             }),
             rows::Found::Unlisted(key) => KnownTerminal::Found(FoundTerminal {
                 id: terminal.id,
@@ -2069,6 +2134,7 @@ impl KnownTerminal {
                 topic: None,
                 told: Told::Unhooked,
                 ended: false,
+                orchestrator,
             }),
             rows::Found::Sleeping {
                 harness,
@@ -2081,18 +2147,26 @@ impl KnownTerminal {
                 topic: topic.clone(),
                 since: *since,
                 rest: Rest::Asleep,
+                orchestrator,
             }),
             rows::Found::Looking => match was_asleep(terminal.id) {
                 Some(was) => {
                     assert_eq!(was.id, terminal.id, "a view wakes under its own id");
                     KnownTerminal::Sleeping(SleepingTerminal {
                         rest: Rest::Waking,
+                        orchestrator,
                         ..was.clone()
                     })
                 }
-                None => KnownTerminal::Unfound(terminal.id),
+                None => KnownTerminal::Unfound {
+                    id: terminal.id,
+                    orchestrator,
+                },
             },
-            rows::Found::Lost => KnownTerminal::Unfound(terminal.id),
+            rows::Found::Lost => KnownTerminal::Unfound {
+                id: terminal.id,
+                orchestrator,
+            },
         }
     }
 
@@ -2100,21 +2174,29 @@ impl KnownTerminal {
         match self {
             KnownTerminal::Found(view) => view.id,
             KnownTerminal::Sleeping(view) => view.id,
-            KnownTerminal::Unfound(id) => *id,
+            KnownTerminal::Unfound { id, .. } => *id,
+        }
+    }
+
+    fn orchestrator(&self) -> Option<OrchestratorTerminal> {
+        match self {
+            KnownTerminal::Found(view) => view.orchestrator,
+            KnownTerminal::Sleeping(view) => view.orchestrator,
+            KnownTerminal::Unfound { orchestrator, .. } => *orchestrator,
         }
     }
 
     fn found(&self) -> Option<&FoundTerminal> {
         match self {
             KnownTerminal::Found(view) => Some(view),
-            KnownTerminal::Sleeping(_) | KnownTerminal::Unfound(_) => None,
+            KnownTerminal::Sleeping(_) | KnownTerminal::Unfound { .. } => None,
         }
     }
 
     fn sleeping(&self) -> Option<&SleepingTerminal> {
         match self {
             KnownTerminal::Sleeping(view) => Some(view),
-            KnownTerminal::Found(_) | KnownTerminal::Unfound(_) => None,
+            KnownTerminal::Found(_) | KnownTerminal::Unfound { .. } => None,
         }
     }
 }
@@ -2127,6 +2209,7 @@ struct SleepingTerminal {
     topic: Option<Said>,
     since: SystemTime,
     rest: Rest,
+    orchestrator: Option<OrchestratorTerminal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2146,6 +2229,9 @@ impl Rest {
 
 impl SleepingTerminal {
     fn label(&self) -> String {
+        if let Some(orch) = self.orchestrator {
+            return orchestrator_label(orch.role).to_owned();
+        }
         self.topic.as_ref().map_or_else(
             || self.harness.program().to_owned(),
             |topic| topic.as_str().to_owned(),
@@ -2162,6 +2248,7 @@ struct FoundTerminal {
     topic: Option<String>,
     told: Told,
     ended: bool,
+    orchestrator: Option<OrchestratorTerminal>,
 }
 
 impl Known {
@@ -2266,6 +2353,23 @@ impl Known {
 
     fn has_view(&self, id: ViewId) -> bool {
         self.terminals().any(|view| view.id == id)
+    }
+
+    fn is_main_orchestrator_only(&self) -> bool {
+        let KnownHolds::Folder(own) = &self.holds else {
+            return false;
+        };
+        if own.flow.is_some() {
+            return false;
+        }
+        let mut has_main = false;
+        for view in &own.views {
+            match view.terminal().and_then(KnownTerminal::orchestrator) {
+                Some(orch) if orch.role == Role::MainOrchestrator => has_main = true,
+                _ => return false,
+            }
+        }
+        has_main
     }
 }
 
@@ -2841,6 +2945,7 @@ pub enum Asked {
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange {
         asking: Held,
         on: Machine,
@@ -3862,6 +3967,7 @@ mod row_list {
             Row::Machine { .. } => usize::from(above.is_some()),
             Row::Project { under, .. } if under.folded() && above.is_some_and(folded_project) => 0,
             Row::Project { .. } | Row::Making { .. } => 1,
+            row if row.orchestrator_role() == Some(super::Role::MainOrchestrator) => 1,
             Row::Worktree { .. }
             | Row::View { .. }
             | Row::Sleeping { .. }
@@ -4871,7 +4977,7 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
+    pub fn tray(&self, wall: SystemTime) -> Vec<tray::Item> {
         self.state().tray(wall)
     }
 
@@ -5801,7 +5907,7 @@ impl SidebarState {
         self.view_titles_revision
     }
 
-    fn tray(&self, wall: SystemTime) -> Vec<tray::Worktree> {
+    fn tray(&self, wall: SystemTime) -> Vec<tray::Item> {
         assert!(
             self.folds.is_empty(),
             "the tray reads every row, so nothing is folded"
@@ -5810,7 +5916,7 @@ impl SidebarState {
             !self.typed(),
             "the tray reads every row, so nothing is searched for"
         );
-        let mut worktrees: Vec<tray::Worktree> = Vec::new();
+        let mut items: Vec<tray::Item> = Vec::new();
         for row in &self.rows {
             match row {
                 Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => {}
@@ -5832,7 +5938,7 @@ impl SidebarState {
                                 format!("{glyph}{}", flow.badge)
                             })
                         });
-                    worktrees.push(tray::Worktree {
+                    items.push(tray::Item::Worktree(tray::Worktree {
                         on: machine.clone(),
                         project: place.project.id(),
                         id: place.worktree,
@@ -5843,7 +5949,40 @@ impl SidebarState {
                         needs_you: tally.loudest.needs_you(),
                         folder: self.folder_of(machine, place),
                         views: Vec::new(),
-                    });
+                    }));
+                }
+                Row::View {
+                    machine,
+                    place,
+                    view_id,
+                    unread,
+                    marked,
+                    orchestrator: Some(orch),
+                    ..
+                } => {
+                    let worktree = place.worktree();
+                    let label = tray_orchestrator_name(
+                        machine,
+                        orch.role,
+                        worktree.project.listed().name(),
+                    );
+                    let waiting = marked
+                        .as_ref()
+                        .is_some_and(|marked| marked.mark.needs_you());
+                    items.push(tray::Item::Orchestrator(tray::Orchestrator {
+                        on: machine.clone(),
+                        project: worktree.project.id(),
+                        worktree: worktree.worktree,
+                        view: tray::View {
+                            id: *view_id,
+                            mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
+                            new: dotted(*unread, marked.as_ref()),
+                            label,
+                            age: row.since().map(|since| age(since, wall)),
+                        },
+                        waiting,
+                        folder: self.folder_of(machine, worktree),
+                    }));
                 }
                 Row::View {
                     machine,
@@ -5852,10 +5991,12 @@ impl SidebarState {
                     unread,
                     marked,
                     label,
+                    orchestrator: None,
                     ..
                 } => {
-                    let worktree = worktrees
+                    let worktree = items
                         .last_mut()
+                        .and_then(tray::Item::worktree_mut)
                         .expect("a view row comes after its worktree's row");
                     assert_eq!(worktree.on, *machine, "a view row follows its machine's");
                     assert_eq!(
@@ -5883,12 +6024,42 @@ impl SidebarState {
                     machine,
                     place,
                     rest,
-                    label,
-                    since,
+                    orchestrator: Some(orch),
                     ..
                 } => {
-                    let worktree = worktrees
+                    let worktree = &place.worktree;
+                    let label = tray_orchestrator_name(
+                        machine,
+                        orch.role,
+                        worktree.project.listed().name(),
+                    );
+                    items.push(tray::Item::Orchestrator(tray::Orchestrator {
+                        on: machine.clone(),
+                        project: worktree.project.id(),
+                        worktree: worktree.worktree,
+                        view: tray::View {
+                            id: place.view,
+                            mark: Some(rest.mark().tray_glyph()),
+                            new: false,
+                            label,
+                            age: row.since().map(|since| age(since, wall)),
+                        },
+                        waiting: false,
+                        folder: self.folder_of(machine, worktree),
+                    }));
+                }
+                Row::Sleeping {
+                    machine,
+                    place,
+                    rest,
+                    label,
+                    since,
+                    orchestrator: None,
+                    ..
+                } => {
+                    let worktree = items
                         .last_mut()
+                        .and_then(tray::Item::worktree_mut)
                         .expect("a sleeping row comes after its worktree's row");
                     assert_eq!(
                         worktree.on, *machine,
@@ -5912,8 +6083,9 @@ impl SidebarState {
                     });
                 }
                 Row::NonTerminal { machine, place, .. } => {
-                    let worktree = worktrees
+                    let worktree = items
                         .last_mut()
+                        .and_then(tray::Item::worktree_mut)
                         .expect("a view row comes after its worktree's row");
                     assert_eq!(worktree.on, *machine, "a view row follows its machine's");
                     assert_eq!(
@@ -5935,12 +6107,12 @@ impl SidebarState {
                 }
             }
         }
-        let waiting: usize = worktrees.iter().map(|worktree| worktree.waiting).sum();
+        let waiting: usize = items.iter().map(tray::Item::waiting).sum();
         assert_eq!(
             waiting, self.counts.waiting,
-            "the tray's worktrees hold every view that waits on you"
+            "the tray's items hold every view that waits on you"
         );
-        worktrees
+        items
     }
 
     fn folder_of(&self, machine: &Machine, place: &WorktreePlace) -> Option<std::path::PathBuf> {
@@ -7105,16 +7277,24 @@ impl SidebarState {
                         .collect()
                 })
                 .unwrap_or_default();
-            counts.projects += projects.len();
+            let mut main_orchestrator: Option<Row> = None;
+            counts.projects += projects
+                .iter()
+                .filter(|known| !known.is_main_orchestrator_only())
+                .count();
             for known in projects {
                 let listed = known.listed();
                 let project = known.project.id();
                 let folded = self.folds.contains(Fold::Project(&machine, project));
                 let colour = colour_of(project);
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
+                let main_only = known.is_main_orchestrator_only();
                 let mut worktrees = Vec::with_capacity(known.worktrees().len());
+                let mut main_pinned: Option<PinnedOrchestrator<'_>> = None;
+                let mut project_pinned: Option<PinnedOrchestrator<'_>> = None;
                 for worktree in known.worktrees() {
                     let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
+                    let mut titles = BTreeMap::new();
                     for terminal in worktree.found() {
                         counts.views += 1;
                         let key = listed.key(terminal.id);
@@ -7122,75 +7302,101 @@ impl SidebarState {
                             *at_machine == machine && *at_key == key
                         });
                         let unread = self.news.is_unread(key);
-                        if let Some(agent) = agent(terminal) {
+                        let (marked, default_label) = if let Some(agent) = agent(terminal) {
                             let (marked, done) = agent_marked(&self.news, agent, key, here);
                             if let Some(done) = done {
                                 finished.insert((machine.clone(), key), done);
                             }
-                            let label = label(Some(agent), terminal);
-                            by_view.push(Shows {
-                                terminal,
-                                marked: Some(marked),
-                                label,
-                                unread,
-                            });
-                            continue;
-                        }
-                        let Told::Doing(doing) = &terminal.told else {
-                            let label = label(None, terminal);
-                            by_view.push(Shows {
-                                terminal,
-                                marked: None,
-                                label,
-                                unread,
-                            });
-                            continue;
-                        };
-                        if let Some(long) = long_at(doing).filter(|long| *long > now) {
-                            due = Some(due.map_or(long, |due| due.min(long)));
-                        }
-                        let shell =
-                            ShellMark::of(doing, now).and_then(|(shell, command)| match shell {
-                                ShellMark::Active { mark, since } => Some((
-                                    Marked {
-                                        mark: mark.into(),
-                                        since: Some(since),
-                                    },
-                                    command,
-                                )),
-                                ShellMark::Ended { mark, at } => {
-                                    finished.insert((machine.clone(), key), at);
-                                    if here || !self.news.is_new(key, Some(at)) {
-                                        None
-                                    } else {
-                                        Some((
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| label(Some(agent), terminal));
+                            (Some(marked), default_label)
+                        } else if let Told::Doing(doing) = &terminal.told {
+                            if let Some(long) = long_at(doing).filter(|long| *long > now) {
+                                due = Some(due.map_or(long, |due| due.min(long)));
+                            }
+                            let shell =
+                                ShellMark::of(doing, now).and_then(
+                                    |(shell, command)| match shell {
+                                        ShellMark::Active { mark, since } => Some((
                                             Marked {
                                                 mark: mark.into(),
-                                                since: Some(at),
+                                                since: Some(since),
                                             },
                                             command,
-                                        ))
-                                    }
-                                }
-                            });
-                        let (marked, ran) = shell.unzip();
-                        let ran = ran.flatten().filter(|command| !command.trim().is_empty());
-                        let label = ran.unwrap_or_else(|| label(None, terminal));
+                                        )),
+                                        ShellMark::Ended { mark, at } => {
+                                            finished.insert((machine.clone(), key), at);
+                                            if here || !self.news.is_new(key, Some(at)) {
+                                                None
+                                            } else {
+                                                Some((
+                                                    Marked {
+                                                        mark: mark.into(),
+                                                        since: Some(at),
+                                                    },
+                                                    command,
+                                                ))
+                                            }
+                                        }
+                                    },
+                                );
+                            let (marked, ran) = shell.unzip();
+                            let ran = ran.flatten().filter(|command| !command.trim().is_empty());
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| ran.unwrap_or_else(|| label(None, terminal)));
+                            (marked, default_label)
+                        } else {
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| label(None, terminal));
+                            (None, default_label)
+                        };
+                        let label = match terminal.orchestrator {
+                            Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
+                            None => default_label
+                                .expect("non-orchestrator views always compute a label"),
+                        };
                         assert!(!label.trim().is_empty(), "a view label is non-empty");
-                        by_view.push(Shows {
+                        let shows = Shows {
                             terminal,
                             marked,
                             label,
                             unread,
-                        });
-                    }
-                    let mut titles = BTreeMap::new();
-                    for shows in &by_view {
+                        };
                         let replaced = titles.insert(shows.terminal.id, shows.label.clone());
                         assert!(
                             replaced.is_none(),
                             "each view in a worktree has a distinct id"
                         );
+                        if let Some(orchestrator) = terminal.orchestrator {
+                            let pinned = PinnedOrchestrator::Live {
+                                worktree: &worktree.place,
+                                worktree_name: &worktree.name,
+                                shows,
+                                orchestrator,
+                            };
+                            match orchestrator.role {
+                                Role::MainOrchestrator => {
+                                    assert!(
+                                        main_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one main orchestrator"
+                                    );
+                                }
+                                Role::ProjectOrchestrator => {
+                                    assert!(
+                                        project_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one project orchestrator"
+                                    );
+                                }
+                            }
+                        } else {
+                            by_view.push(shows);
+                        }
                     }
                     for sleeping in worktree.sleeping() {
                         counts.views += 1;
@@ -7199,6 +7405,28 @@ impl SidebarState {
                             replaced.is_none(),
                             "each view in a worktree has a distinct id"
                         );
+                        if let Some(orchestrator) = sleeping.orchestrator {
+                            let pinned = PinnedOrchestrator::Sleeping {
+                                worktree: &worktree.place,
+                                worktree_name: &worktree.name,
+                                sleeping,
+                                orchestrator,
+                            };
+                            match orchestrator.role {
+                                Role::MainOrchestrator => {
+                                    assert!(
+                                        main_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one main orchestrator"
+                                    );
+                                }
+                                Role::ProjectOrchestrator => {
+                                    assert!(
+                                        project_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one project orchestrator"
+                                    );
+                                }
+                            }
+                        }
                     }
                     counts.views += worktree
                         .views
@@ -7210,6 +7438,13 @@ impl SidebarState {
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
+                    if main_only {
+                        assert!(
+                            by_view.is_empty(),
+                            "a main-orchestrator-only project holds no non-orchestrator live views"
+                        );
+                        continue;
+                    }
                     let watch_badge = find_watched_review(
                         &watched_reviews,
                         pull_requests.get(worktree.folder.as_str()),
@@ -7224,11 +7459,124 @@ impl SidebarState {
                     counts.shell += tally.shell;
                     worktrees.push((worktree, by_view, tally, watch_badge));
                 }
-                let tally = Tally::sum(worktrees.iter().map(|(_, _, tally, _)| *tally));
+                let pinned_tally = |pinned: Option<&PinnedOrchestrator<'_>>| match pinned {
+                    Some(PinnedOrchestrator::Live { shows, .. }) => {
+                        Tally::of(std::slice::from_ref(shows), None, false)
+                    }
+                    Some(PinnedOrchestrator::Sleeping { .. }) | None => Tally::default(),
+                };
+                let main_orch_tally = pinned_tally(main_pinned.as_ref());
+                let project_orch_tally = pinned_tally(project_pinned.as_ref());
+                for orch_tally in [main_orch_tally, project_orch_tally] {
+                    counts.waiting += orch_tally.waiting;
+                    counts.new += orch_tally.dots;
+                    counts.busy += orch_tally.busy;
+                    counts.shell += orch_tally.shell;
+                }
+                let worktrees_tally = Tally::sum(worktrees.iter().map(|(_, _, tally, _)| *tally));
+                let tally = Tally::sum([project_orch_tally, worktrees_tally].into_iter());
                 let project_here = on && Self::seats_here(seated, listed);
-                machine_tally = Tally::sum([machine_tally, tally].into_iter());
+                machine_tally = Tally::sum([machine_tally, main_orch_tally, tally].into_iter());
                 machine_here |= project_here;
                 if machine_folded {
+                    continue;
+                }
+                let build_pinned = |pinned: PinnedOrchestrator<'_>,
+                                    allow_unmatched: bool|
+                 -> Option<BuiltPinned> {
+                    match pinned {
+                        PinnedOrchestrator::Live {
+                            worktree,
+                            worktree_name,
+                            shows:
+                                Shows {
+                                    terminal,
+                                    marked,
+                                    label,
+                                    unread,
+                                },
+                            orchestrator,
+                        } => {
+                            let dir = terminal.cwd.as_str();
+                            let (found, hits) = finder
+                                .as_ref()
+                                .and_then(|finder| finder.view(&label, None, worktree_name, dir))
+                                .unzip();
+                            if finder.is_some() && found.is_none() && !allow_unmatched {
+                                return None;
+                            }
+                            let place = ViewPlace::of(worktree, ViewKey::of(terminal.key));
+                            let here = on && here_view.as_ref() == Some(&place);
+                            let found = found
+                                .map(|fit| (Spot::on(&machine, Place::View(place.clone())), fit));
+                            let row = Row::View {
+                                machine: machine.clone(),
+                                place,
+                                view_id: terminal.id,
+                                here,
+                                unread,
+                                marked,
+                                icon: Some(icons::ORCHESTRATOR),
+                                label,
+                                hits: hits.unwrap_or_default(),
+                                orchestrator: Some(orchestrator),
+                            };
+                            Some(BuiltPinned { row, found, here })
+                        }
+                        PinnedOrchestrator::Sleeping {
+                            worktree,
+                            worktree_name,
+                            sleeping,
+                            orchestrator,
+                        } => {
+                            let label = sleeping.label();
+                            let dir = sleeping.cwd.as_str();
+                            let (found, hits) = finder
+                                .as_ref()
+                                .and_then(|finder| finder.view(&label, None, worktree_name, dir))
+                                .unzip();
+                            if finder.is_some() && found.is_none() && !allow_unmatched {
+                                return None;
+                            }
+                            let place = SleepingPlace {
+                                worktree: worktree.clone(),
+                                view: sleeping.id,
+                            };
+                            let found = found.map(|fit| {
+                                (Spot::on(&machine, Place::Sleeping(place.clone())), fit)
+                            });
+                            let row = Row::Sleeping {
+                                machine: machine.clone(),
+                                place,
+                                rest: sleeping.rest,
+                                icon: icons::ORCHESTRATOR,
+                                label,
+                                since: sleeping.since,
+                                hits: hits.unwrap_or_default(),
+                                orchestrator: Some(orchestrator),
+                            };
+                            Some(BuiltPinned {
+                                row,
+                                found,
+                                here: false,
+                            })
+                        }
+                    }
+                };
+                let mut main_orch_here = false;
+                if let Some(pinned) = main_pinned
+                    && let Some(BuiltPinned { row, found, here }) = build_pinned(pinned, false)
+                {
+                    main_orch_here = here;
+                    if let Some((at, fit)) = found {
+                        weigh(at, fit);
+                    }
+                    assert!(
+                        main_orchestrator.replace(row).is_none(),
+                        "each machine holds at most one main orchestrator"
+                    );
+                }
+                if main_only {
                     continue;
                 }
                 let (named, name_hits) = finder
@@ -7243,6 +7591,17 @@ impl SidebarState {
                         lead = Some((at, fit));
                     }
                 };
+                let mut project_orch_here = false;
+                if let Some(pinned) = project_pinned
+                    && let Some(BuiltPinned { row, found, here }) =
+                        build_pinned(pinned, named.is_some())
+                {
+                    project_orch_here = here;
+                    if let Some((at, fit)) = found {
+                        found_at(at, fit, &mut weigh);
+                    }
+                    project_rows.push(row);
+                }
                 if finder.is_some() || !folded {
                     for (worktree, by_view, tally, watch_badge) in worktrees {
                         let fold = Fold::Worktree(&machine, worktree.place.worktree);
@@ -7260,6 +7619,13 @@ impl SidebarState {
                         let mut by_view = by_view.into_iter();
                         let views = worktree.views.iter();
                         for known in views.filter(|_| !worktree_folded) {
+                            if known
+                                .terminal()
+                                .and_then(KnownTerminal::orchestrator)
+                                .is_some()
+                            {
+                                continue;
+                            }
                             match known {
                                 KnownView::Terminal(KnownTerminal::Found(live)) => {
                                     let next = by_view.next();
@@ -7309,6 +7675,7 @@ impl SidebarState {
                                         icon,
                                         label,
                                         hits: hits.unwrap_or_default(),
+                                        orchestrator: None,
                                     };
                                     shown.push((row, found));
                                 }
@@ -7343,10 +7710,11 @@ impl SidebarState {
                                         label,
                                         since: sleeping.since,
                                         hits: hits.unwrap_or_default(),
+                                        orchestrator: None,
                                     };
                                     shown.push((row, found));
                                 }
-                                KnownView::Terminal(KnownTerminal::Unfound(_)) => {}
+                                KnownView::Terminal(KnownTerminal::Unfound { .. }) => {}
                                 KnownView::NonTerminal { id, kind } => {
                                     let label = kind.label();
                                     let (found, hits) = finder
@@ -7433,12 +7801,10 @@ impl SidebarState {
                     let project_spot = || Spot::on(&machine, Place::Session(listed.clone()));
                     weigh(lead.map_or_else(project_spot, |(at, _)| at), named);
                 }
-                let under = if project_rows.is_empty() {
-                    if folded {
-                        Under::Folded(tally.loudest)
-                    } else {
-                        Under::Empty(tally.loudest)
-                    }
+                let under = if folded && finder.is_none() {
+                    Under::Folded(worktrees_tally.loudest)
+                } else if project_rows.is_empty() {
+                    Under::Empty(tally.loudest)
                 } else {
                     Under::Rows
                 };
@@ -7447,11 +7813,14 @@ impl SidebarState {
                     project: known.project.clone(),
                     hits: name_hits.unwrap_or_default(),
                     under,
-                    here: project_here,
+                    here: project_here && !project_orch_here && !main_orch_here,
                     colour,
-                    badges: ProjectBadges::of(tally, under.folded()),
+                    badges: ProjectBadges::of_hidden(tally, worktrees_tally, under.folded()),
                 });
                 machine_rows.append(&mut project_rows);
+            }
+            if let Some(main_row) = main_orchestrator {
+                machine_rows.insert(0, main_row);
             }
             let replaced = view_titles.insert(machine.clone(), machine_titles);
             assert!(replaced.is_none(), "each machine appears once in listed");
@@ -7503,15 +7872,26 @@ impl SidebarState {
         self.here_row = self.here_spot().and_then(|spot| self.row_for(&spot));
         self.place_making();
         let gone = |spot: Spot| self.row_of(&spot).is_none();
+        let unmovable = |spot: Spot| {
+            self.row_of(&spot)
+                .is_none_or(|at| self.rows[at].is_pinned_orchestrator())
+        };
         let reordered_gone =
-            matches!(self.modes.mode(), Mode::Reorder(movable) if gone(movable.spot()));
+            matches!(self.modes.mode(), Mode::Reorder(movable) if unmovable(movable.spot()));
         let lifted_gone = matches!(
             self.viewport.moving(),
-            Some(Moving::Lifted(Lift { lifted: movable, .. })) if gone(movable.spot())
+            Some(Moving::Lifted(Lift { lifted: movable, .. })) if unmovable(movable.spot())
         );
         let down_gone = matches!(
             self.viewport.moving(),
             Some(Moving::Down { on, .. }) if on.spot().is_some_and(gone)
+        );
+        let down_pinned = matches!(
+            self.viewport.moving(),
+            Some(Moving::Down {
+                on: Pressed::Movable(movable),
+                ..
+            }) if unmovable(movable.spot())
         );
         if reordered_gone {
             let _ = self.modes.unselect();
@@ -7521,6 +7901,11 @@ impl SidebarState {
                 *moving = Moving::Still;
             } else if down_gone && let Moving::Down { on, .. } = moving {
                 *on = Pressed::Space;
+            } else if down_pinned
+                && let Moving::Down { on, .. } = moving
+                && let Some(spot) = on.spot()
+            {
+                *on = Pressed::Row(spot);
             }
         }
         if let Some(Lit::Closing { spot, landing, .. }) = &self.lit
@@ -7643,10 +8028,12 @@ impl SidebarState {
 
     fn home_row(&self, at: usize) -> Option<usize> {
         let row = &self.rows[at];
-        if !matches!(
-            row,
-            Row::View { .. } | Row::Sleeping { .. } | Row::NonTerminal { .. }
-        ) {
+        if row.is_pinned_orchestrator()
+            || !matches!(
+                row,
+                Row::View { .. } | Row::Sleeping { .. } | Row::NonTerminal { .. }
+            )
+        {
             return None;
         }
         let home = self.row_of(&row.spot().worktree()?)?;
@@ -7690,12 +8077,18 @@ impl SidebarState {
                     if machine == of && place.project.id() == held.project.id()
             ),
             Mode::Reorder(Movable::View(of, held)) => match row {
-                Row::View { machine, place, .. } => {
-                    machine == of && place.worktree.same(held.worktree())
-                }
-                Row::Sleeping { machine, place, .. } => {
-                    machine == of && place.worktree.same(held.worktree())
-                }
+                Row::View {
+                    machine,
+                    place,
+                    orchestrator: None,
+                    ..
+                } => machine == of && place.worktree.same(held.worktree()),
+                Row::Sleeping {
+                    machine,
+                    place,
+                    orchestrator: None,
+                    ..
+                } => machine == of && place.worktree.same(held.worktree()),
                 Row::NonTerminal { machine, place, .. } => {
                     machine == of && place.worktree.same(held.worktree())
                 }
@@ -8033,11 +8426,24 @@ impl SidebarState {
         Some(stop)
     }
 
+    fn folding_of(&self, spot: &Spot) -> Folding {
+        match self
+            .row_of(spot)
+            .and_then(|at| self.rows[at].orchestrator_role())
+        {
+            Some(Role::MainOrchestrator) => Folding::Machine,
+            Some(Role::ProjectOrchestrator) => spot.place().map_or(Folding::Machine, |place| {
+                Folding::Project(place.listed().project())
+            }),
+            None => spot.folding(),
+        }
+    }
+
     fn toggle(&mut self, now: SystemTime) {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
         };
-        let folding = spot.folding();
+        let folding = self.folding_of(&spot);
         let folded = self.folded(&spot.machine(), folding);
         self.set_fold(&spot, folding, !folded, now);
     }
@@ -8046,7 +8452,7 @@ impl SidebarState {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
         };
-        let folding = spot.folding();
+        let folding = self.folding_of(&spot);
         let lifted = match self.row_of(&spot).map(|at| &self.rows[at]) {
             Some(Row::Worktree { under, .. }) if folded && under.hidden().is_some() => spot
                 .place()
@@ -8506,6 +8912,12 @@ impl SidebarState {
         let Some(spot) = self.lit_spot().cloned() else {
             return;
         };
+        if self
+            .row_of(&spot)
+            .is_some_and(|at| self.rows[at].is_pinned_orchestrator())
+        {
+            return;
+        }
         let Some(movable) = Movable::of(spot) else {
             return;
         };
@@ -8583,6 +8995,7 @@ impl SidebarState {
                     let after = self.rows.iter().enumerate().skip(start + 1);
                     let mut after = after.filter(|(_, row)| match row {
                         Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => true,
+                        row if row.orchestrator_role() == Some(Role::MainOrchestrator) => true,
                         Row::Worktree { .. }
                         | Row::View { .. }
                         | Row::Sleeping { .. }
@@ -8600,6 +9013,7 @@ impl SidebarState {
                 let first = self.row_of(&project).map_or(self.rows.len(), |at| at + 1);
                 let rows = self.rows.iter().enumerate().skip(first);
                 let rows = rows.take_while(|(_, row)| match row {
+                    row if row.orchestrator_role() == Some(Role::MainOrchestrator) => false,
                     Row::Worktree { .. }
                     | Row::View { .. }
                     | Row::Sleeping { .. }
@@ -8630,12 +9044,16 @@ impl SidebarState {
                         machine: of,
                         place,
                         view_id,
+                        orchestrator: None,
                         ..
                     } if of == machine && place.worktree.same(worktree) => {
                         Some((*view_id, at..at + 1))
                     }
                     Row::Sleeping {
-                        machine: of, place, ..
+                        machine: of,
+                        place,
+                        orchestrator: None,
+                        ..
                     } if of == machine && place.worktree.same(worktree) => {
                         Some((place.view, at..at + 1))
                     }
@@ -8823,6 +9241,9 @@ impl SidebarState {
     }
 
     fn lifting(&self, at: usize) -> Option<Movable> {
+        if self.rows[at].is_pinned_orchestrator() {
+            return None;
+        }
         let movable = Movable::of(self.rows[at].spot())?;
         (!self.alone(&movable)).then_some(movable)
     }
@@ -9813,6 +10234,7 @@ impl SidebarState {
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
+            Done::TalkInterrupt => Asked::TalkInterrupt,
             Done::Arrange {
                 on,
                 worktree,
@@ -12245,6 +12667,9 @@ fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
 
 fn transcript(agent: &Agent) -> Transcript {
     let Some(harness) = agents::of(agent) else {
+        if agent.runs_in() == api::Harness::Custom {
+            return Transcript::NotRead("custom agents have no transcript reader");
+        }
         return Transcript::NotRead("it runs in a harness this lune does not know");
     };
     if let Some(why) = harness.topics().unread_why() {
@@ -12427,6 +12852,24 @@ fn tray_name(machine: &Machine, project: &ProjectName, worktree: &str) -> String
     match machine {
         Machine::Local => named,
         Machine::Remote(destination) => format!("{destination}: {named}"),
+    }
+}
+
+fn tray_orchestrator_name(machine: &Machine, role: Role, project: &ProjectName) -> String {
+    let named = match role {
+        Role::MainOrchestrator => orchestrator_label(role).to_owned(),
+        Role::ProjectOrchestrator => format!("{project} · {}", orchestrator_label(role)),
+    };
+    match machine {
+        Machine::Local => named,
+        Machine::Remote(destination) => format!("{destination}: {named}"),
+    }
+}
+
+const fn orchestrator_label(role: Role) -> &'static str {
+    match role {
+        Role::MainOrchestrator => "Main orchestrator",
+        Role::ProjectOrchestrator => "Orchestrator",
     }
 }
 
@@ -13307,7 +13750,7 @@ fn row_lines(
             ..
         } => {
             let mark = marked.as_ref().map(|marked| &marked.mark);
-            let since = marked.as_ref().and_then(|marked| marked.since);
+            let since = row.since();
             let age = shed_age(since.map_or_default(|since| age(since, now)), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let dotted = dotted(*unread, marked.as_ref());
@@ -13362,11 +13805,15 @@ fn row_lines(
             rest,
             icon,
             label,
-            since,
             hits,
             ..
         } => {
-            let age = shed_age(age(*since, now), label, width);
+            let shown_since = row.since();
+            let age = shed_age(
+                shown_since.map_or_default(|since| age(since, now)),
+                label,
+                width,
+            );
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let look = Look::Seen;
             let label_style = look.label();
@@ -14210,6 +14657,7 @@ mod tests {
             topic: view.titled.as_ref().and_then(|titled| titled.topic.clone()),
             told: Told::of(view.shell.as_ref()),
             ended: view.held,
+            orchestrator: None,
         }
     }
 
@@ -14518,6 +14966,8 @@ mod tests {
                     held: view.held,
                     name: None,
                     state: None,
+                    role: None,
+                    orchestrator: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -14573,6 +15023,8 @@ mod tests {
             id: 0,
             forwards: Vec::new(),
             watched_reviews: Vec::new(),
+            github_budget: None,
+            needs: Vec::new(),
         }
     }
 
@@ -17581,7 +18033,14 @@ mod tests {
             own_session("b", 2, views(&[1], "/w/b")),
         ];
         sidebar.hear(host(sessions, agents));
-        let tray = sidebar.tray(test_wall());
+        let tray: Vec<_> = sidebar
+            .tray(test_wall())
+            .into_iter()
+            .filter_map(|item| match item {
+                tray::Item::Worktree(worktree) => Some(worktree),
+                tray::Item::Orchestrator(_) => None,
+            })
+            .collect();
         let said: Vec<_> = tray
             .iter()
             .map(|worktree| {
@@ -21223,32 +21682,20 @@ mod tests {
             assert_eq!(asks.as_deref(), prompt, "{keys}");
             assert_eq!(sidebar.notices.newest(), None, "{keys}");
         }
-        let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
-        let (sidebar, asked) = start(agents::Harness::Codex, " s", char('a'));
-        assert_eq!(asked, Asked::Nothing);
-        assert_eq!(
-            sidebar.notices.newest(),
-            Some(format!("ship: {unrun}").as_str())
-        );
-
-        let (mut sidebar, asked) = start(agents::Harness::Codex, " spdo it", enter);
-        assert_eq!(asked, Asked::Nothing);
-        let shown = screen(&mut sidebar, true, 40, 20).join(" ");
-        assert!(shown.contains("Codex"), "{shown}");
-        assert_eq!(
-            sidebar.key(&KeyEvent::from(KeyCode::Tab), moment(160_000)),
-            Asked::Nothing
-        );
-        let Asked::StartFlow {
-            harness,
-            start: FlowStart::Ship { prompt, .. },
-            ..
-        } = sidebar.key(&enter, moment(160_000))
-        else {
-            panic!("Tab inside the ship prompt switches harness and runs");
-        };
-        assert_eq!(harness, FlowHarness::ClaudeCode);
-        assert_eq!(prompt.as_deref(), Some("do it"));
+        for (keys, last, prompt) in [(" s", char('a'), None), (" spdo it", enter, Some("do it"))] {
+            let (sidebar, asked) = start(agents::Harness::Codex, keys, last);
+            let Asked::StartFlow {
+                harness,
+                start: FlowStart::Ship { prompt: asks, .. },
+                ..
+            } = asked
+            else {
+                panic!("{keys} starts a ship on Codex: {asked:?}");
+            };
+            assert_eq!(harness, FlowHarness::Codex, "{keys}");
+            assert_eq!(asks.as_deref(), prompt, "{keys}");
+            assert_eq!(sidebar.notices.newest(), None, "{keys}");
+        }
     }
 
     #[test]
@@ -23953,6 +24400,7 @@ mod tests {
             projects: Some(projects_of(sessions)),
             id: 0,
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         })
     }
 
@@ -28596,9 +29044,10 @@ mod tests {
         );
         let tray = sidebar.tray(moment(160_000).system);
         assert_eq!(tray.len(), 1);
-        assert_eq!(tray[0].waiting, 1);
-        assert!(tray[0].needs_you);
-        assert_eq!(tray[0].flow.as_deref(), Some("● 3 replies"));
+        let worktree = tray[0].worktree().expect("worktree item");
+        assert_eq!(worktree.waiting, 1);
+        assert!(worktree.needs_you);
+        assert_eq!(worktree.flow.as_deref(), Some("● 3 replies"));
     }
 
     fn flow_in(
@@ -29318,6 +29767,7 @@ mod tests {
                 icon: Some(icons::harness(lune_domain::agent::Harness::ClaudeCode)),
                 label: SHOWN_NAME.to_owned(),
                 hits: Vec::new(),
+                orchestrator: None,
             };
             let [narrow, wide] = NARROW_AND_WIDE.map(|width| drawn_row(&row, width));
             for lines in [&narrow, &wide] {
@@ -29401,6 +29851,7 @@ mod tests {
             label: SHOWN_NAME.to_owned(),
             since: SystemTime::UNIX_EPOCH,
             hits: Vec::new(),
+            orchestrator: None,
         };
         for width in NARROW_AND_WIDE {
             let lines = drawn_row(&sleeping, width);
@@ -29460,5 +29911,593 @@ mod tests {
             assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
             assert_eq!(cell_of(watch, LABEL).0, "3");
         }
+    }
+
+    fn orchestrator_terminal(
+        project: u64,
+        view_id: u32,
+        cwd: &str,
+        role: Role,
+        last_pass_secs: Option<i64>,
+    ) -> api::Terminal {
+        api::Terminal {
+            id: u64::from(view_id),
+            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            folder: cwd.to_owned(),
+            command: Some("claude".to_owned()),
+            role: Some(role.to_api().into()),
+            orchestrator: Some(api::OrchestratorStatus {
+                pacing: true,
+                last_pass: last_pass_secs.map(|seconds| Timestamp { seconds, nanos: 0 }),
+            }),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn regular_terminal(project: u64, view_id: u32, cwd: &str, command: &str) -> api::Terminal {
+        api::Terminal {
+            id: u64::from(view_id),
+            found: Some(api::terminal::Found::Key(key_in(project, view_id))),
+            folder: cwd.to_owned(),
+            command: Some(command.to_owned()),
+            ..api::Terminal::default()
+        }
+    }
+
+    fn clone_worktree(
+        project: u64,
+        tab: u32,
+        name: &str,
+        folder: &str,
+        terminals: Vec<api::Terminal>,
+    ) -> api::Worktree {
+        api::Worktree {
+            id: tab_of(project, tab).get(),
+            name: name.to_owned(),
+            folder: folder.to_owned(),
+            terminals,
+            seen: Some(api::worktree::Seen::Stage(api::Stage::Working.into())),
+            ..api::Worktree::default()
+        }
+    }
+
+    fn orchestrator_host() -> Host {
+        let talk = api::Project {
+            id: 10,
+            name: "Talk".to_owned(),
+            dir: "/state/Talk".to_owned(),
+            holds: Some(api::project::Holds::Folder(clone_worktree(
+                10,
+                0,
+                "Talk",
+                "/state/Talk",
+                vec![regular_terminal(10, 1, "/state/Talk", "claude")],
+            ))),
+            ..api::Project::default()
+        };
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![
+                    clone_worktree(
+                        20,
+                        0,
+                        "feat",
+                        "/w/lune/feat",
+                        vec![regular_terminal(20, 11, "/w/lune/feat", "nvim")],
+                    ),
+                    clone_worktree(
+                        20,
+                        1,
+                        "main",
+                        "/w/lune/main",
+                        vec![
+                            regular_terminal(20, 12, "/w/lune/main", "fish"),
+                            orchestrator_terminal(
+                                20,
+                                13,
+                                "/w/lune/main",
+                                Role::ProjectOrchestrator,
+                                Some(100),
+                            ),
+                            regular_terminal(20, 14, "/w/lune/main", "htop"),
+                        ],
+                    ),
+                ],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let garimpo = api::Project {
+            id: 30,
+            name: "garimpo".to_owned(),
+            dir: "/w/garimpo".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![clone_worktree(
+                    30,
+                    0,
+                    "main",
+                    "/w/garimpo/main",
+                    vec![
+                        regular_terminal(30, 21, "/w/garimpo/main", "fish"),
+                        orchestrator_terminal(
+                            30,
+                            22,
+                            "/w/garimpo/main",
+                            Role::ProjectOrchestrator,
+                            Some(130),
+                        ),
+                    ],
+                )],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let main_orch = api::Project {
+            id: 40,
+            name: "Orchestrator".to_owned(),
+            dir: "/state/Orchestrator".to_owned(),
+            holds: Some(api::project::Holds::Folder(clone_worktree(
+                40,
+                0,
+                "Orchestrator",
+                "/state/Orchestrator",
+                vec![orchestrator_terminal(
+                    40,
+                    31,
+                    "/state/Orchestrator",
+                    Role::MainOrchestrator,
+                    Some(40),
+                )],
+            ))),
+            ..api::Project::default()
+        };
+        let mut main_agent = in_own(agent("main", 31, Status::Waiting, Some("wrong")), 40, 31);
+        main_agent.status_since = Some(Timestamp {
+            seconds: 150,
+            nanos: 0,
+        });
+        let mut lune_agent = in_own(agent("lune", 13, Status::Busy, Some("topic")), 20, 13);
+        lune_agent.status_since = Some(Timestamp {
+            seconds: 155,
+            nanos: 0,
+        });
+        let garimpo_agent = in_own(agent("garimpo", 22, Status::Idle, None), 30, 22);
+        let kept = api::projects::Kept {
+            projects: vec![talk, lune, garimpo, main_orch],
+            version: None,
+        };
+        Host {
+            agents: vec![main_agent, lune_agent, garimpo_agent],
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(kept)),
+            }),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn project_orchestrator_is_pinned_first_in_work_and_when_folded() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let rows = rows_shown(&mut sidebar);
+        let lune_idx = rows
+            .iter()
+            .position(|row| row.contains("\u{f07c} lune"))
+            .expect("lune project row");
+        let orch_row = &rows[lune_idx + 1];
+        assert!(
+            orch_row.contains(icons::ORCHESTRATOR) && orch_row.contains("Orchestrator"),
+            "expected lune orchestrator first under lune:\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            orch_row.ends_with("1m"),
+            "expected last_pass age 1m, got {orch_row:?}"
+        );
+        assert!(
+            rows[lune_idx + 2].contains("feat"),
+            "feat worktree comes after orchestrator:\n{}",
+            rows.join("\n")
+        );
+        let orch_count = rows
+            .iter()
+            .filter(|row| row.contains(icons::ORCHESTRATOR) && !row.contains("Main orchestrator"))
+            .count();
+        assert_eq!(
+            orch_count,
+            2,
+            "one per project (lune and garimpo):\n{}",
+            rows.join("\n")
+        );
+
+        sidebar.light(Spot::on(
+            &Machine::Local,
+            Place::Session(listed("lune", 20)),
+        ));
+        sidebar.key(&char('h'), moment(160_000));
+        let folded_rows = rows_shown(&mut sidebar);
+        let folded_lune = folded_rows
+            .iter()
+            .position(|row| row.contains("\u{f07b} lune"))
+            .expect("lune is folded");
+        assert!(
+            folded_rows[folded_lune + 1].contains(icons::ORCHESTRATOR)
+                && folded_rows[folded_lune + 1].contains("Orchestrator"),
+            "folded project still shows its orchestrator first:\n{}",
+            folded_rows.join("\n")
+        );
+        assert!(
+            !folded_rows.iter().any(|row| row.contains("feat")),
+            "folded project hides its worktrees:\n{}",
+            folded_rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn main_orchestrator_is_first_in_sidebar_above_talk_and_every_project() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+
+        let rows = rows_shown(&mut sidebar);
+        assert!(
+            rows[0].contains(icons::ORCHESTRATOR)
+                && rows[0].contains("Main orchestrator")
+                && rows[0].contains("●")
+                && rows[0].ends_with("2m"),
+            "main orchestrator must be first row with status mark, glyph, and 2m last pass:\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("\u{f07c} Orchestrator")),
+            "wrapper Orchestrator project should not appear:\n{}",
+            rows.join("\n")
+        );
+        let talk_idx = rows
+            .iter()
+            .position(|row| row.contains("\u{f07c} Talk"))
+            .expect("Talk row");
+        assert!(talk_idx > 0, "Talk comes below main orchestrator");
+
+        let main_place = tab_view_of("Orchestrator", 40, 0, 31);
+        type_in(&mut sidebar, "Ggg");
+        assert_eq!(lit_place(&sidebar), Some(main_place.clone()));
+        assert_eq!(
+            sidebar.key(&KeyEvent::from(KeyCode::Enter), moment(160_000)),
+            go_here(main_place)
+        );
+    }
+
+    #[test]
+    fn dragging_and_j_k_reorder_cannot_move_orchestrators_or_put_rows_above_them() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let shifted = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+        let area = Rect::new(0, 0, 36, 30);
+        let left = MouseButton::Left;
+
+        let main_place = tab_view_of("Orchestrator", 40, 0, 31);
+        sidebar.light(Spot::on(&Machine::Local, main_place));
+        assert_eq!(sidebar.key(&char('v'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&shifted('J'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
+
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let line_of = |needle: &str| {
+            u16::try_from(
+                lines
+                    .iter()
+                    .position(|line| line.contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", lines.join("\n"))),
+            )
+            .unwrap()
+        };
+        let main_y = line_of("Main orchestrator");
+        let lune_y = line_of("\u{f07c} lune");
+
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Down(left), 10, main_y),
+            area,
+            test_wall(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Drag(left), 10, lune_y),
+                area,
+                test_wall(),
+            ),
+            Asked::Nothing
+        );
+        let released = sidebar.mouse_rows(
+            mouse(MouseEventKind::Up(left), 10, lune_y),
+            area,
+            test_wall(),
+        );
+        assert!(
+            !matches!(released, Asked::Move { .. }),
+            "dragging main orchestrator must never emit a move: {released:?}"
+        );
+        assert!(
+            rows_shown(&mut sidebar)[0].contains("Main orchestrator"),
+            "main orchestrator stays first after drag attempt"
+        );
+
+        sidebar.light(Spot::on(
+            &Machine::Local,
+            Place::Session(listed("Talk", 10)),
+        ));
+        sidebar.key(&char('v'), moment(160_000));
+        assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
+        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(160_000));
+
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Down(left), 10, lune_y),
+            area,
+            test_wall(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Drag(left), 10, main_y),
+                area,
+                test_wall(),
+            ),
+            Asked::Take
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Up(left), 10, main_y),
+                area,
+                test_wall(),
+            ),
+            Asked::Move {
+                on: Machine::Local,
+                order: projects(&[10, 20, 30, 40], &[20, 10, 30, 40]),
+                ticket: 1,
+            }
+        );
+        let rows_after_project_drag = rows_shown(&mut sidebar);
+        assert!(
+            rows_after_project_drag[0].contains("Main orchestrator"),
+            "Main orchestrator stays first after dragging lune to the top:\n{}",
+            rows_after_project_drag.join("\n")
+        );
+
+        let lune_orch_place = tab_view_of("lune", 20, 1, 13);
+        sidebar.light(Spot::on(&Machine::Local, lune_orch_place));
+        sidebar.key(&char('v'), moment(160_000));
+        assert_eq!(sidebar.key(&shifted('J'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
+
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let line_of2 = |needle: &str| {
+            u16::try_from(
+                lines
+                    .iter()
+                    .position(|line| line.contains(needle))
+                    .unwrap_or_else(|| panic!("missing {needle:?} in:\n{}", lines.join("\n"))),
+            )
+            .unwrap()
+        };
+        let lune_y2 = line_of2("\u{f07c} lune");
+        let lune_orch_y2 = lune_y2 + 1;
+        let main_wt_y2 = line_of2("\u{e725} main");
+
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Down(left), 10, lune_orch_y2),
+            area,
+            test_wall(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Drag(left), 10, main_wt_y2),
+                area,
+                test_wall(),
+            ),
+            Asked::Nothing
+        );
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Up(left), 10, main_wt_y2),
+            area,
+            test_wall(),
+        );
+
+        let feat_wt = Place::Worktree(WorktreePlace {
+            project: project_row("lune", 20),
+            worktree: tab_of(20, 0),
+        });
+        sidebar.light(Spot::on(&Machine::Local, feat_wt));
+        sidebar.key(&char('v'), moment(160_000));
+        assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
+        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(160_000));
+
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Down(left), 10, main_wt_y2),
+            area,
+            test_wall(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Drag(left), 10, lune_orch_y2),
+                area,
+                test_wall(),
+            ),
+            Asked::Take
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Up(left), 10, lune_orch_y2),
+                area,
+                test_wall(),
+            ),
+            Asked::Move {
+                on: Machine::Local,
+                order: Reorder::Worktrees {
+                    project: ProjectId::of(20).unwrap(),
+                    seen: vec![tab_of(20, 0), tab_of(20, 1)],
+                    wanted: vec![tab_of(20, 1), tab_of(20, 0)],
+                },
+                ticket: 2,
+            }
+        );
+        let rows_after_wt_drag = rows_shown(&mut sidebar);
+        let lune_idx = rows_after_wt_drag
+            .iter()
+            .position(|row| row.contains("\u{f07c} lune"))
+            .unwrap();
+        assert!(
+            rows_after_wt_drag[lune_idx + 1].contains(icons::ORCHESTRATOR),
+            "lune orchestrator stays first after worktree drag:\n{}",
+            rows_after_wt_drag.join("\n")
+        );
+        assert!(
+            rows_after_wt_drag[lune_idx + 2].contains("\u{e725} main"),
+            "main worktree lands below lune orchestrator:\n{}",
+            rows_after_wt_drag.join("\n")
+        );
+
+        let fish_place = tab_view_of("lune", 20, 1, 12);
+        sidebar.light(Spot::on(&Machine::Local, fish_place));
+        sidebar.key(&char('v'), moment(160_000));
+        assert_eq!(sidebar.key(&shifted('K'), moment(160_000)), Asked::Nothing);
+        sidebar.key(&KeyEvent::from(KeyCode::Esc), moment(160_000));
+
+        let lines = screen(&mut sidebar, true, area.width, area.height);
+        let htop_y3 =
+            u16::try_from(lines.iter().position(|line| line.contains("htop")).unwrap()).unwrap();
+        let lune_orch_y3 = u16::try_from(
+            lines
+                .iter()
+                .position(|line| line.contains("\u{f07c} lune"))
+                .unwrap()
+                + 1,
+        )
+        .unwrap();
+        sidebar.mouse_rows(
+            mouse(MouseEventKind::Down(left), 10, htop_y3),
+            area,
+            test_wall(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Drag(left), 10, lune_orch_y3),
+                area,
+                test_wall(),
+            ),
+            Asked::Take
+        );
+        assert_eq!(
+            sidebar.mouse_rows(
+                mouse(MouseEventKind::Up(left), 10, lune_orch_y3),
+                area,
+                test_wall(),
+            ),
+            Asked::Move {
+                on: Machine::Local,
+                order: Reorder::Views {
+                    worktree: tab_of(20, 1),
+                    seen: vec![
+                        ViewId::of(12).unwrap(),
+                        ViewId::of(13).unwrap(),
+                        ViewId::of(14).unwrap(),
+                    ],
+                    wanted: vec![
+                        ViewId::of(14).unwrap(),
+                        ViewId::of(13).unwrap(),
+                        ViewId::of(12).unwrap(),
+                    ],
+                },
+                ticket: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn tray_orders_main_and_project_orchestrators_matching_sidebar() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        let items = sidebar.tray(test_wall());
+        let labels: Vec<String> = items
+            .iter()
+            .map(|item| match item {
+                tray::Item::Orchestrator(orch) => {
+                    format!(
+                        "orch:{}:{}:{}",
+                        orch.view.label,
+                        orch.view.mark.as_deref().unwrap_or("-"),
+                        orch.view.age.as_deref().unwrap_or("-")
+                    )
+                }
+                tray::Item::Worktree(wt) => {
+                    let views: Vec<&str> = wt.views.iter().map(|v| v.label.as_str()).collect();
+                    format!("wt:{}:[{}]", wt.name, views.join(","))
+                }
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "orch:Main orchestrator:●:2m",
+                "wt:Talk:[claude]",
+                "orch:lune · Orchestrator:⠋:1m",
+                "wt:lune/feat:[nvim]",
+                "wt:lune/main:[lune/main,htop]",
+                "orch:garimpo · Orchestrator:✓:30s",
+                "wt:garimpo/main:[garimpo/main]",
+            ]
+        );
+    }
+
+    #[test]
+    fn promoting_a_view_to_orchestrator_cancels_active_reorder() {
+        let mut sidebar = fresh();
+        let make_host = |promoted: bool| {
+            let second = if promoted {
+                orchestrator_terminal(20, 12, "/w/lune/main", Role::ProjectOrchestrator, Some(100))
+            } else {
+                regular_terminal(20, 12, "/w/lune/main", "claude")
+            };
+            let lune = api::Project {
+                id: 20,
+                name: "lune".to_owned(),
+                dir: "/w/lune".to_owned(),
+                holds: Some(api::project::Holds::Clone(api::project::Clone {
+                    worktrees: vec![clone_worktree(
+                        20,
+                        0,
+                        "main",
+                        "/w/lune/main",
+                        vec![regular_terminal(20, 11, "/w/lune/main", "fish"), second],
+                    )],
+                    listing: None,
+                })),
+                ..api::Project::default()
+            };
+            Host {
+                projects: Some(api::Projects {
+                    held: Some(api::projects::Held::Kept(api::projects::Kept {
+                        projects: vec![lune],
+                        version: None,
+                    })),
+                }),
+                ..Host::default()
+            }
+        };
+        sidebar.hear(make_host(false));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 12)));
+        sidebar.key(&char('v'), moment(160_000));
+        assert!(matches!(sidebar.state().modes.mode(), Mode::Reorder(_)));
+
+        sidebar.hear(make_host(true));
+        assert!(
+            !matches!(sidebar.state().modes.mode(), Mode::Reorder(_)),
+            "promoting a selected view to orchestrator exits reorder mode"
+        );
     }
 }

@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::agent::{Harness, OscReads, Rung};
+use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
@@ -14,6 +14,7 @@ use lune_domain::projects::{
     WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
+use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::github::{GitHubPullPage, Issue, PullRequest};
 use lune_protocol::machine::MachineId;
@@ -29,6 +30,7 @@ use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
 use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
+use crate::custom_agents::{CustomAgentRegistry, CustomSeenAgent};
 use crate::git;
 use crate::github::Found;
 use crate::journal::{self, Kind, Noted};
@@ -99,12 +101,27 @@ impl Shown {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum MuxHarness {
+    Builtin(OscReads),
+    Custom { id: String, program: String },
+}
+
+impl MuxHarness {
+    fn dialogs(&self) -> Dialogs {
+        match self {
+            MuxHarness::Builtin(reads) => reads.dialogs(),
+            MuxHarness::Custom { .. } => Dialogs::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxTerminal {
     cwd: Option<Cwd>,
     root: AgentPid,
     front: Option<server::Foreground>,
     shell_idle: bool,
-    reads: OscReads,
+    harness: MuxHarness,
     status: ActiveStatus,
     at: Option<SystemTime>,
     subagents: Vec<Subagent>,
@@ -113,6 +130,14 @@ pub struct MuxTerminal {
 impl MuxTerminal {
     #[must_use]
     pub fn of(terminal: &server::Terminal) -> Option<MuxTerminal> {
+        Self::of_with(terminal, &CustomAgentRegistry::default())
+    }
+
+    #[must_use]
+    pub fn of_with(
+        terminal: &server::Terminal,
+        registry: &CustomAgentRegistry,
+    ) -> Option<MuxTerminal> {
         let Is::Running {
             root,
             front,
@@ -126,20 +151,30 @@ impl MuxTerminal {
         let children = statuses.children();
         let reads_of = |status: &ProgramStatus| {
             let app = status.app.as_ref()?;
-            Some((Harness::from_osc_7501_app(app.as_str())?, app.clone()))
+            if let Some(reads) = Harness::from_osc_7501_app(app.as_str()) {
+                return Some((MuxHarness::Builtin(reads), app.clone()));
+            }
+            let spec = registry.by_osc_7501_app(app.as_str())?;
+            Some((
+                MuxHarness::Custom {
+                    id: spec.id().to_owned(),
+                    program: spec.program().to_owned(),
+                },
+                app.clone(),
+            ))
         };
-        let (reads, app) = match &statuses.root {
+        let (harness, app) = match &statuses.root {
             Some(root) => reads_of(root)?,
             None => children.iter().find_map(|child| {
-                let (reads, app) = reads_of(&child.status)?;
-                let its_own = reads.dialogs().holds(child.id.as_str());
-                its_own.then_some((reads, app))
+                let (harness, app) = reads_of(&child.status)?;
+                let its_own = harness.dialogs().holds(child.id.as_str());
+                its_own.then_some((harness, app))
             })?,
         };
         let (dialogs, others): (Vec<&ChildProgramStatus>, Vec<&ChildProgramStatus>) = children
             .iter()
             .filter(|child| child.status.app.as_ref() == Some(&app))
-            .partition(|child| reads.dialogs().holds(child.id.as_str()));
+            .partition(|child| harness.dialogs().holds(child.id.as_str()));
         let asked = dialogs
             .iter()
             .map(|dialog| &dialog.status)
@@ -156,7 +191,7 @@ impl MuxTerminal {
             root: *root,
             front: front.clone(),
             shell_idle,
-            reads,
+            harness,
             status: osc_7501::phase(&told.phase),
             at: told.at,
             subagents,
@@ -177,6 +212,7 @@ pub struct SleepFacts {
     pub agents: Vec<Agent>,
     pub topics: BTreeMap<AgentPid, Said>,
     pub flow_views: BTreeSet<ViewId>,
+    pub orchestrator_views: BTreeSet<ViewId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -243,7 +279,9 @@ pub enum Command {
     Agents(Scan),
     PiAgents(Scan),
     AgyAgents(Vec<ReportedAgent>),
+    CodexAgents(Vec<ReportedAgent>),
     CodexThreads(codex::Held),
+    CustomAgents(Vec<CustomSeenAgent>),
     ClaudeTelemetry(Vec<ClaudeTelemetry>),
     MuxTerminals(BTreeMap<TerminalKey, MuxTerminal>),
     Terminals(BTreeMap<ViewId, Located>),
@@ -274,6 +312,11 @@ pub enum Command {
     },
     Dirs(oneshot::Sender<FollowDirs>),
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
+    WorktreeFolders(oneshot::Sender<BTreeSet<Dir>>),
+    TerminalKey {
+        view: ViewId,
+        answer: oneshot::Sender<Option<TerminalKey>>,
+    },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -301,6 +344,13 @@ pub enum Command {
         answer: oneshot::Sender<Option<(WorktreeId, crate::layouts::Rooted)>>,
     },
     Forwards(ForwardsSnapshot),
+    OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
+    OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -368,6 +418,7 @@ pub struct Local {
     pub projects: api::projects::Held,
     pub held_views: Result<Vec<HeldView>, String>,
     pub watched_reviews: Vec<api::WatchedReview>,
+    pub needs: Vec<api::Need>,
 }
 
 impl Local {
@@ -397,6 +448,8 @@ impl Local {
             }),
             forwards,
             watched_reviews: self.watched_reviews.clone(),
+            github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: self.needs.clone(),
         }
     }
 
@@ -415,6 +468,7 @@ impl Local {
                 held: Some(self.projects.clone()),
             }),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 }
@@ -500,6 +554,7 @@ impl LocalSnapshot {
                 projects,
                 held_views: Ok(Vec::new()),
                 watched_reviews: Vec::new(),
+                needs: Vec::new(),
             }),
         }
     }
@@ -827,11 +882,26 @@ struct CachedProcess {
     cwd: Option<Cwd>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomOscAgent {
+    id: AgentId,
+    custom_id: String,
+    cwd: Cwd,
+    started_at: Option<SystemTime>,
+    terminal: TerminalKey,
+    status: ActiveStatus,
+    at: Option<SystemTime>,
+    subagents: Vec<Subagent>,
+}
+
 struct Known {
     found: Scan,
     pi: Scan,
     agy: Vec<ReportedAgent>,
+    codex_agents: Vec<ReportedAgent>,
     codex: codex::Held,
+    custom_agents: Vec<CustomSeenAgent>,
+    custom_osc_agents: Vec<CustomOscAgent>,
     claude_telemetry: Vec<ClaudeTelemetry>,
     contested: HashMap<AgentId, Contest>,
     mux_terminals: BTreeMap<TerminalKey, MuxTerminal>,
@@ -860,6 +930,8 @@ struct Known {
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
+    orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -876,6 +948,7 @@ impl Known {
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
             held_views: Err(initial_projects.to_owned()),
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         };
         let known = Known {
             found: Scan {
@@ -887,7 +960,10 @@ impl Known {
                 unread: Vec::new(),
             },
             agy: Vec::new(),
+            codex_agents: Vec::new(),
             codex: codex::Held::new(),
+            custom_agents: Vec::new(),
+            custom_osc_agents: Vec::new(),
             claude_telemetry: Vec::new(),
             contested: HashMap::new(),
             mux_terminals: BTreeMap::new(),
@@ -916,6 +992,8 @@ impl Known {
             forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
+            orchestrators: BTreeMap::new(),
+            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -967,10 +1045,31 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.agy = now;
                 known.settle_readers();
             }
+            Command::CodexAgents(now) if now == known.codex_agents && !known.flows_owed => continue,
+            Command::CodexAgents(now) => {
+                assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
+                let pids: HashSet<AgentPid> =
+                    now.iter().map(|agent| agent.seen().id.pid()).collect();
+                assert_eq!(pids.len(), now.len(), "an agent's pid comes twice");
+                assert!(
+                    now.iter()
+                        .all(|agent| agent.report().reads() == codex::READS)
+                );
+                known.codex_agents = now;
+                known.settle_readers();
+            }
             Command::CodexThreads(now) if now == known.codex => continue,
             Command::CodexThreads(now) => {
                 assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
                 known.codex = now;
+                known.reconcile_osc_statuses();
+            }
+            Command::CustomAgents(now) if now == known.custom_agents => continue,
+            Command::CustomAgents(now) => {
+                assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
+                let pids: HashSet<AgentPid> = now.iter().map(CustomSeenAgent::pid).collect();
+                assert_eq!(pids.len(), now.len(), "a custom agent's pid comes twice");
+                known.custom_agents = now;
                 known.reconcile_osc_statuses();
             }
             Command::ClaudeTelemetry(now) if now == known.claude_telemetry => continue,
@@ -1094,6 +1193,26 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
                 continue;
             }
+            Command::WorktreeFolders(answer) => {
+                let _ = answer.send(
+                    known
+                        .projects
+                        .iter()
+                        .flat_map(Projects::worktree_folders)
+                        .collect(),
+                );
+                continue;
+            }
+            Command::TerminalKey { view, answer } => {
+                let key = match known.terminals.get(&view) {
+                    Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
+                        Some(*key)
+                    }
+                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                };
+                let _ = answer.send(key);
+                continue;
+            }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
                     .projects
@@ -1171,6 +1290,21 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::WatchedReviews(now) if now == known.watched_reviews => continue,
             Command::WatchedReviews(now) => known.watched_reviews = now,
+            Command::OrchestratorFacts(answer) => {
+                let _ = answer.send(known.orchestrator_facts());
+                continue;
+            }
+            Command::OrchestratorStatuses(now) if now == known.orchestrators => continue,
+            Command::OrchestratorStatuses(now) => known.orchestrators = now,
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                } else if needs == known.needs {
+                    continue;
+                }
+                known.needs = needs;
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
@@ -1309,6 +1443,7 @@ impl Known {
             &self.found.agents,
             &self.pi.agents,
             &self.agy,
+            &self.codex_agents,
             &self.contested,
         )
     }
@@ -1319,7 +1454,8 @@ impl Known {
                 .agents
                 .iter()
                 .chain(&self.pi.agents)
-                .chain(&self.agy),
+                .chain(&self.agy)
+                .chain(&self.codex_agents),
         );
         for (agent, contest) in &self.contested {
             for harness in Harness::ALL {
@@ -1342,11 +1478,14 @@ impl Known {
 
     fn reconcile_osc_statuses(&mut self) {
         let mut by_terminal: HashMap<(TerminalKey, Harness), Vec<&SeenAgent>> = HashMap::new();
+        let mut custom_by_terminal: HashMap<(TerminalKey, &str), Vec<&CustomSeenAgent>> =
+            HashMap::new();
         let mut known_pids: HashSet<AgentPid> = HashSet::new();
         for reported in standing(
             &self.found.agents,
             &self.pi.agents,
             &self.agy,
+            &self.codex_agents,
             &self.contested,
         ) {
             let seen = reported.seen();
@@ -1358,99 +1497,228 @@ impl Known {
                     .push(seen);
             }
         }
+        let mut custom_pids: HashSet<AgentPid> = HashSet::new();
+        for custom in &self.custom_agents {
+            custom_pids.insert(custom.pid());
+            if let Some(terminal) = custom.terminal {
+                custom_by_terminal
+                    .entry((terminal, custom.custom_id.as_str()))
+                    .or_default()
+                    .push(custom);
+            }
+        }
         let mut osc_reports = Vec::new();
         let mut osc_agents = Vec::new();
+        let mut custom_osc_agents = Vec::new();
         let mut active_processes = HashSet::new();
         for (&key, terminal) in &self.mux_terminals {
             assert!(terminal.subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
-            if let Some(candidates) = by_terminal.get(&(key, terminal.reads.harness())) {
-                let matched = terminal
-                    .front
-                    .as_ref()
-                    .and_then(|front| {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|seen| seen.id.pid() == front.pid)
-                    })
-                    .or_else(|| {
-                        candidates.iter().copied().min_by_key(|seen| {
-                            (!seen.at_a_prompt(), seen.started_at, seen.id.pid())
-                        })
-                    })
-                    .expect("terminal candidates entry is non-empty");
-                let in_foreground = match &terminal.front {
-                    None => true,
-                    Some(front) if front.pid == matched.id.pid() => true,
-                    Some(front) if front.pid == terminal.root => false,
-                    Some(front) => !known_pids.contains(&front.pid),
-                };
-                if in_foreground {
-                    osc_reports.push(osc_report(matched.id.clone(), terminal));
+            match &terminal.harness {
+                MuxHarness::Builtin(reads) => {
+                    if let Some(candidates) = by_terminal.get(&(key, reads.harness())) {
+                        let matched = terminal
+                            .front
+                            .as_ref()
+                            .and_then(|front| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .find(|seen| seen.id.pid() == front.pid)
+                            })
+                            .or_else(|| {
+                                candidates.iter().copied().min_by_key(|seen| {
+                                    (!seen.at_a_prompt(), seen.started_at, seen.id.pid())
+                                })
+                            })
+                            .expect("terminal candidates entry is non-empty");
+                        let in_foreground = match &terminal.front {
+                            None => true,
+                            Some(front) if front.pid == matched.id.pid() => true,
+                            Some(front) if front.pid == terminal.root => false,
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
+                        };
+                        if in_foreground {
+                            osc_reports.push(osc_report(*reads, matched.id.clone(), terminal));
+                        }
+                        continue;
+                    }
+                    if terminal.shell_idle {
+                        continue;
+                    }
+                    let Some(front) = &terminal.front else {
+                        continue;
+                    };
+                    if !argv_matches_harness(&front.argv, reads.harness()) {
+                        continue;
+                    }
+                    let pid = front.pid;
+                    if known_pids.contains(&pid) {
+                        continue;
+                    }
+                    let Some((id, started_at, cwd)) = resolve_osc_process(
+                        &mut self.osc_processes,
+                        &mut self.osc_troubles,
+                        key,
+                        terminal,
+                        pid,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
+                        && !osc_dated_since(recorded_at, started_at)
+                    {
+                        continue;
+                    }
+                    known_pids.insert(pid);
+                    active_processes.insert((key, pid));
+                    let entrypoint = reads
+                        .harness()
+                        .to_api()
+                        .prompt_word()
+                        .and_then(|word| Said::new(word.to_owned()));
+                    let thread = match reads.harness() {
+                        Harness::Codex => self.codex.get(&id),
+                        Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
+                    };
+                    osc_agents.push(SeenAgent {
+                        id: id.clone(),
+                        harness: reads.harness(),
+                        session_id: thread.map(|thread| thread.session.clone()),
+                        cwd,
+                        started_at,
+                        name: thread.and_then(|thread| thread.name.clone()),
+                        entrypoint,
+                        terminal: Some(key),
+                        telemetry: thread.and_then(|thread| thread.telemetry.clone()),
+                        transcript: None,
+                    });
+                    osc_reports.push(osc_report(*reads, id, terminal));
                 }
-                continue;
+                MuxHarness::Custom {
+                    id: custom_id,
+                    program,
+                } => {
+                    if let Some(candidates) = custom_by_terminal.get(&(key, custom_id.as_str())) {
+                        let matched = terminal
+                            .front
+                            .as_ref()
+                            .and_then(|front| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .find(|seen| seen.pid() == front.pid)
+                            })
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .min_by_key(|seen| (seen.started_at, seen.pid()))
+                            })
+                            .expect("custom terminal candidates entry is non-empty");
+                        let in_foreground = match &terminal.front {
+                            None => true,
+                            Some(front) if front.pid == matched.pid() => true,
+                            Some(front) if front.pid == terminal.root => false,
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
+                        };
+                        let dated = match (terminal.at, matched.started_at) {
+                            (Some(recorded_at), Some(started_at)) => {
+                                osc_dated_since(recorded_at, started_at)
+                            }
+                            _ => true,
+                        };
+                        if in_foreground && dated && !known_pids.contains(&matched.pid()) {
+                            known_pids.insert(matched.pid());
+                            custom_osc_agents.push(CustomOscAgent {
+                                id: matched.id.clone(),
+                                custom_id: custom_id.clone(),
+                                cwd: matched.cwd.clone(),
+                                started_at: matched.started_at,
+                                terminal: key,
+                                status: terminal.status.clone(),
+                                at: terminal.at,
+                                subagents: terminal.subagents.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    if terminal.shell_idle {
+                        continue;
+                    }
+                    let Some(front) = &terminal.front else {
+                        continue;
+                    };
+                    if !argv_matches_program(&front.argv, program) {
+                        continue;
+                    }
+                    let pid = front.pid;
+                    if known_pids.contains(&pid) {
+                        continue;
+                    }
+                    let Some((id, started_at, cwd)) = resolve_osc_process(
+                        &mut self.osc_processes,
+                        &mut self.osc_troubles,
+                        key,
+                        terminal,
+                        pid,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
+                        && !osc_dated_since(recorded_at, started_at)
+                    {
+                        continue;
+                    }
+                    known_pids.insert(pid);
+                    active_processes.insert((key, pid));
+                    custom_osc_agents.push(CustomOscAgent {
+                        id,
+                        custom_id: custom_id.clone(),
+                        cwd,
+                        started_at,
+                        terminal: key,
+                        status: terminal.status.clone(),
+                        at: terminal.at,
+                        subagents: terminal.subagents.clone(),
+                    });
+                }
             }
-            if terminal.shell_idle {
-                continue;
-            }
-            let Some(front) = &terminal.front else {
-                continue;
-            };
-            if !argv_matches_harness(&front.argv, terminal.reads.harness()) {
-                continue;
-            }
-            let pid = front.pid;
-            if known_pids.contains(&pid) {
-                continue;
-            }
-            let Some((id, started_at, cwd)) = resolve_osc_process(
-                &mut self.osc_processes,
-                &mut self.osc_troubles,
-                key,
-                terminal,
-                pid,
-            ) else {
-                continue;
-            };
-            if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
-                && !osc_dated_since(recorded_at, started_at)
-            {
-                continue;
-            }
-            known_pids.insert(pid);
-            active_processes.insert((key, pid));
-            let entrypoint = terminal
-                .reads
-                .harness()
-                .to_api()
-                .prompt_word()
-                .and_then(|word| Said::new(word.to_owned()));
-            let thread = match terminal.reads.harness() {
-                Harness::Codex => self.codex.get(&id),
-                Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
-            };
-            osc_agents.push(SeenAgent {
-                id: id.clone(),
-                harness: terminal.reads.harness(),
-                session_id: thread.map(|thread| thread.session.clone()),
-                cwd,
-                started_at,
-                name: thread.and_then(|thread| thread.name.clone()),
-                entrypoint,
-                terminal: Some(key),
-                telemetry: thread.and_then(|thread| thread.telemetry.clone()),
-                transcript: None,
-            });
-            osc_reports.push(osc_report(id, terminal));
         }
         self.osc_processes
             .retain(|key, _| active_processes.contains(key));
         self.osc_troubles.done();
         assert!(osc_agents.len() <= self.mux_terminals.len());
         assert!(osc_reports.len() <= self.mux_terminals.len());
+        assert!(custom_osc_agents.len() <= self.mux_terminals.len());
         assert!(self.osc_processes.len() <= self.mux_terminals.len());
         self.osc_agents = osc_agents;
+        self.custom_osc_agents = custom_osc_agents;
         self.agent_statuses.replace_rung(Rung::Osc7501, osc_reports);
+        let mut transcript_reports: Vec<Report> = self
+            .readers()
+            .map(ReportedAgent::report)
+            .filter(|report| report.reads() == codex::READS)
+            .cloned()
+            .collect();
+        let mut reported_transcript_ids: HashSet<AgentId> = transcript_reports
+            .iter()
+            .map(|report| report.agent().clone())
+            .collect();
+        for (id, thread) in &self.codex {
+            if let Some(report) = thread.report(id.clone())
+                && reported_transcript_ids.insert(id.clone())
+            {
+                transcript_reports.push(report);
+            }
+        }
+        self.agent_statuses
+            .replace_rung(Rung::Transcript, transcript_reports);
         let live: HashSet<AgentId> = self
             .readers()
             .map(|reported| reported.seen().id.clone())
@@ -1497,11 +1765,73 @@ impl Known {
             .filter_map(|summary| summary.active_view.and_then(ViewId::of))
             .collect();
         assert!(flow_views.len() <= self.flows.len());
+        let orchestrator_views: BTreeSet<ViewId> = self
+            .projects
+            .iter()
+            .flat_map(Projects::orchestrators)
+            .filter(|(_, _, terminal, _)| {
+                self.orchestrators
+                    .get(&terminal.id().view())
+                    .is_none_or(|status| status.pacing)
+            })
+            .map(|(_, _, terminal, _)| terminal.id().view())
+            .collect();
         SleepFacts {
             agents,
             topics,
             flow_views,
+            orchestrator_views,
         }
+    }
+
+    fn orchestrator_facts(&self) -> crate::orchestrators::OrchestratorFacts {
+        let Ok(projects) = self.projects.as_ref() else {
+            return crate::orchestrators::OrchestratorFacts {
+                kept: false,
+                views: Vec::new(),
+            };
+        };
+        let agents = self.agents();
+        let mut views = Vec::new();
+        for (project, worktree_id, terminal, role) in projects.orchestrators() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(
+                    Shown::Listed {
+                        key,
+                        program: Program::Running { .. },
+                        ..
+                    }
+                    | Shown::Unlisted(key),
+                )) => Some(*key),
+                _ => None,
+            };
+            let agent = key.and_then(|key| {
+                let api_key = api::TerminalKey::from(key);
+                agents
+                    .iter()
+                    .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+            });
+            let status = agent.map(AgentStatus::of_api);
+            let api_status = agent.and_then(|agent| match agent.status {
+                Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
+                _ => None,
+            });
+            let harness = agent.and_then(|agent| Harness::said(agent.harness).ok());
+            views.push(crate::orchestrators::OrchestratorFact {
+                project_id: project.id(),
+                project_name: project.name().as_str().to_owned(),
+                project_dir: project.dir().clone(),
+                worktree_id,
+                view_id,
+                role,
+                key,
+                harness,
+                status,
+                api_status,
+            });
+        }
+        crate::orchestrators::OrchestratorFacts { kept: true, views }
     }
 
     fn claude_telemetry_for(
@@ -1542,6 +1872,57 @@ impl Known {
                 agent.to_api(topic, telemetry)
             })
             .collect();
+        let custom_entrypoint = api::Harness::Custom.prompt_word().map(str::to_owned);
+        let mut seen_pids: HashSet<u32> = agents.iter().map(|agent| agent.pid).collect();
+        for custom in &self.custom_osc_agents {
+            if !seen_pids.insert(custom.id.pid().get()) {
+                continue;
+            }
+            let (legacy, waiting_for, reported) = custom.status.to_api();
+            agents.push(api::Agent {
+                pid: custom.id.pid().get(),
+                harness: Some(api::Harness::Custom.into()),
+                session_id: None,
+                cwd: custom.cwd.clone().into(),
+                status: Some(legacy),
+                status_since: custom.at.map(Into::into),
+                started_at: custom.started_at.map(Into::into),
+                name: None,
+                entrypoint: custom_entrypoint.clone(),
+                waiting_for,
+                terminal: Some(custom.terminal.into()),
+                topic: None,
+                reported_status: Some(reported),
+                status_rung: Some(Rung::Osc7501.to_api().into()),
+                subagents: custom.subagents.iter().map(Subagent::to_api).collect(),
+                telemetry: None,
+                custom_harness: Some(custom.custom_id.clone()),
+            });
+        }
+        for custom in &self.custom_agents {
+            if !seen_pids.insert(custom.id.pid().get()) {
+                continue;
+            }
+            agents.push(api::Agent {
+                pid: custom.id.pid().get(),
+                harness: Some(api::Harness::Custom.into()),
+                session_id: None,
+                cwd: custom.cwd.clone().into(),
+                status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+                status_since: custom.started_at.map(Into::into),
+                started_at: custom.started_at.map(Into::into),
+                name: None,
+                entrypoint: custom_entrypoint.clone(),
+                waiting_for: None,
+                terminal: custom.terminal.map(Into::into),
+                topic: None,
+                reported_status: Some(api::agent::ReportedStatus::Idle(())),
+                status_rung: None,
+                subagents: Vec::new(),
+                telemetry: None,
+                custom_harness: Some(custom.custom_id.clone()),
+            });
+        }
         bound_fair(
             &mut agents,
             |agent| Some(&mut agent.subagents),
@@ -1595,6 +1976,7 @@ impl Known {
             projects: self.built_projects(),
             held_views: self.built_held_views(),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 
@@ -1881,6 +2263,19 @@ impl Known {
                 false,
             ),
         };
+        let role = terminal.role();
+        let orchestrator = role.map(|_| {
+            let status = self.orchestrators.get(&id).copied().unwrap_or(
+                crate::orchestrators::pacer::PublicStatus {
+                    pacing: true,
+                    last_pass: None,
+                },
+            );
+            api::OrchestratorStatus {
+                pacing: status.pacing,
+                last_pass: status.last_pass.map(prost_types::Timestamp::from),
+            }
+        });
         let built = api::Terminal {
             id: id.get(),
             found: Some(told),
@@ -1891,6 +2286,8 @@ impl Known {
             held,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
+            role: role.map(|role| role.to_api().into()),
+            orchestrator,
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
         assert_eq!(
@@ -2129,6 +2526,7 @@ fn standing<'a>(
     claude: &'a [ReportedAgent],
     pi: &'a [ReportedAgent],
     agy: &'a [ReportedAgent],
+    codex: &'a [ReportedAgent],
     contested: &'a HashMap<AgentId, Contest>,
 ) -> impl Iterator<Item = &'a ReportedAgent> {
     let stands = |reported: &&ReportedAgent| {
@@ -2137,7 +2535,12 @@ fn standing<'a>(
             .get(&seen.id)
             .is_none_or(|contest| contest.won_by(seen.harness))
     };
-    claude.iter().chain(pi).chain(agy).filter(stands)
+    claude
+        .iter()
+        .chain(pi)
+        .chain(agy)
+        .chain(codex)
+        .filter(stands)
 }
 
 fn contested<'a>(reported: impl Iterator<Item = &'a ReportedAgent>) -> HashMap<AgentId, Contest> {
@@ -2185,9 +2588,9 @@ fn contest_of(claims: &[(Harness, Proof)]) -> Contest {
     }
 }
 
-fn osc_report(agent: AgentId, terminal: &MuxTerminal) -> Report {
+fn osc_report(reads: OscReads, agent: AgentId, terminal: &MuxTerminal) -> Report {
     let (status, subagents) = (terminal.status.clone(), terminal.subagents.clone());
-    Report::osc_7501(terminal.reads, agent, status, terminal.at, subagents)
+    Report::osc_7501(reads, agent, status, terminal.at, subagents)
 }
 
 const OSC_DATED_LATE: Duration = Duration::from_secs(1);
@@ -2257,6 +2660,44 @@ fn basename_lower(arg: &str) -> Option<String> {
     let base = arg.rsplit('/').next()?;
     let trimmed = base.trim_start_matches('-');
     (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
+fn argv_matches_program(argv: &[String], program: &str) -> bool {
+    let expected = program.to_ascii_lowercase();
+    let mut rest = argv;
+    for _ in 0..argv.len() {
+        let Some((first, tail)) = rest.split_first() else {
+            return false;
+        };
+        if arg_matches_name(first, &expected) {
+            return true;
+        }
+        let Some(runner) = basename_lower(first) else {
+            return false;
+        };
+        if !RUNNERS.contains(&runner.as_str()) {
+            return false;
+        }
+        let Some(next) = tail.iter().position(|word| {
+            let word = word.as_str();
+            !(word.is_empty() || word.starts_with('-') || (runner == "env" && word.contains('=')))
+        }) else {
+            return false;
+        };
+        rest = &tail[next..];
+    }
+    false
+}
+
+fn arg_matches_name(arg: &str, expected: &str) -> bool {
+    arg.split('/').any(|segment| {
+        let segment = segment.trim_start_matches('-').trim_start_matches('.');
+        let lower = segment.to_ascii_lowercase();
+        lower == expected
+            || lower
+                .strip_prefix(expected)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    })
 }
 
 fn arg_matches_harness(arg: &str, harness: Harness) -> bool {
@@ -2560,7 +3001,10 @@ mod tests {
                 .iter()
                 .map(|subagent| subagent.id.as_str().to_owned())
                 .collect();
-            Some((terminal.reads.harness(), terminal.status, subagents))
+            let MuxHarness::Builtin(reads) = terminal.harness else {
+                return None;
+            };
+            Some((reads.harness(), terminal.status, subagents))
         };
         let blocked = |reason| ActiveStatus::Blocked {
             reason,
@@ -2608,6 +3052,94 @@ mod tests {
         assert_eq!(told(rootless), None);
         let no_dialog = "\x1b]7501;state=working:app=codex:id=sub-1\x1b\\";
         assert_eq!(told(no_dialog), None, "a subagent alone names no agent");
+    }
+
+    #[test]
+    fn custom_agent_from_osc_7501_and_process_scan_reports_custom_harness() {
+        let registry = crate::custom_agents::parse_agents_toml(
+            r#"
+[agents.opencode]
+program = "opencode"
+osc_7501_app = "opencode"
+"#,
+        );
+        let screen_state = heard("\x1b]7501;state=working:app=opencode\x1b\\");
+        let terminal = MuxTerminal::of_with(&screen_state, &registry).unwrap();
+        assert_eq!(
+            terminal.harness,
+            MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            }
+        );
+        assert_eq!(terminal.status, ActiveStatus::Working);
+
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let pid = AgentPid::new(std::process::id()).unwrap();
+        let start_id = process::start(pid.get()).unwrap();
+        let id = AgentId::new(pid, start_id);
+        let seen = crate::custom_agents::CustomSeenAgent {
+            id,
+            custom_id: "opencode".to_owned(),
+            cwd: Cwd::parse("/w").unwrap(),
+            started_at: None,
+            terminal: Some(key(12)),
+        };
+        core.send(Command::CustomAgents(vec![seen])).unwrap();
+        let listed = ask(&core, Command::List).unwrap();
+        let custom = listed
+            .agents
+            .iter()
+            .find(|agent| agent.custom_harness.as_deref() == Some("opencode"))
+            .expect("custom agent is listed");
+        assert_eq!(custom.harness, Some(api::Harness::Custom.into()));
+        assert_eq!(custom.custom_harness.as_deref(), Some("opencode"));
+        assert_eq!(
+            custom.reported_status,
+            Some(api::agent::ReportedStatus::Idle(()))
+        );
+
+        let child_pid = AgentPid::new(pid.get().saturating_add(1)).unwrap();
+        let shell_pid = AgentPid::new(pid.get().saturating_add(2)).unwrap();
+        let mux_terminal = MuxTerminal {
+            cwd: Some(Cwd::parse("/w").unwrap()),
+            root: shell_pid,
+            front: Some(server::Foreground {
+                pid: child_pid,
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+            }),
+            shell_idle: false,
+            harness: MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            },
+            status: ActiveStatus::Working,
+            at: None,
+            subagents: Vec::new(),
+        };
+        core.send(Command::MuxTerminals(BTreeMap::from([(
+            key(12),
+            mux_terminal,
+        )])))
+        .unwrap();
+        let listed = ask(&core, Command::List).unwrap();
+        let working = listed
+            .agents
+            .iter()
+            .find(|agent| agent.custom_harness_name() == Some("opencode"))
+            .expect("custom agent stays listed while running child command");
+        assert_eq!(working.pid, pid.get());
+        assert_eq!(
+            working.reported_status,
+            Some(api::agent::ReportedStatus::Working(()))
+        );
+        assert_eq!(working.status_rung, Some(api::StatusRung::Osc7501.into()));
     }
 
     #[test]
@@ -4097,7 +4629,7 @@ mod tests {
             root: pid,
             front: None,
             shell_idle: false,
-            reads: OscReads::of(Harness::Codex),
+            harness: MuxHarness::Builtin(OscReads::of(Harness::Codex)),
             status: ActiveStatus::Working,
             at: None,
             subagents: Vec::new(),

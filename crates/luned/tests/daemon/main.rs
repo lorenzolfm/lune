@@ -27,6 +27,10 @@ mod journal;
 #[cfg(test)]
 mod layouts;
 #[cfg(test)]
+mod needs;
+#[cfg(test)]
+mod orchestrators;
+#[cfg(test)]
 mod own;
 #[cfg(test)]
 mod phone;
@@ -54,6 +58,8 @@ mod talk;
 mod terminate;
 #[cfg(test)]
 mod topics;
+#[cfg(test)]
+mod trust;
 #[cfg(test)]
 mod worktree;
 #[cfg(test)]

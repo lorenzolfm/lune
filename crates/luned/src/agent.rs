@@ -302,6 +302,7 @@ impl Agent {
             status_rung,
             subagents,
             telemetry: telemetry.map(|telemetry| telemetry.to_api()),
+            custom_harness: None,
         }
     }
 }

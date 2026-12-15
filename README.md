@@ -39,7 +39,10 @@ and on the others you watch, and what the agent in each terminal is doing.
   the lune that reads aloud listens, sends what you said to Talk when you stop,
   closes the mic while Talk works, and listens again once its answer is read.
   The status bar says listening, thinking or speaking. Say "stop" or "quiet" to
-  stop a reading, and "stop listening" to turn it off.
+  stop a reading, and "stop listening" to turn it off. `Talk` › `Interrupt
+  reading` (`Space k i`, on by default on macOS where voice processing echo
+  cancellation is available, off elsewhere) lets you speak over a reading to
+  stop it and send what you say as the next turn.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
   (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
@@ -80,6 +83,12 @@ and on the others you watch, and what the agent in each terminal is doing.
   agents waiting on you and ending, and reviews and ACKs posted.
   `lune journal [--since 2h] [--kind <kind>…] [--json]` reads it, oldest first,
   from this machine and every other one reached.
+- **Orchestrators**: `lune orchestrate <project>` and `lune orchestrate --main`
+  start agents that keep projects shipping, paced by luned, and taught by the
+  `lune-orchestrator` skill. They note each pass with `lune journal note`, and
+  ask you for what only you can do with `lune needs "<what>" --do "<action>"`:
+  said aloud once per cause, and shown in the Dashboard's Needs you, the tray
+  and Talk's brief until `lune needs --done <id>`.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
   `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
   terminals on demand, forward them to localhost over luned's ssh bridge, and

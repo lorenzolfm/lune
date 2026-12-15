@@ -2,7 +2,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use luned::api::{JournalEvent, JournalRequest, On};
+use luned::api::{
+    JournalEvent, JournalRequest, ListNeedsRequest, Need, NeedDoneRequest, NeedYouRequest,
+    NoteJournalRequest, On,
+};
 use luned::journal::{Kind, READ_MAX};
 use luned::{Destination, Shared};
 use serde::Serialize;
@@ -77,6 +80,249 @@ fn duration(spelled: &str) -> Option<Duration> {
         return None;
     }
     Some(Duration::from_secs(total))
+}
+
+#[derive(clap::Subcommand)]
+pub enum Write {
+    #[command(
+        about = "Write an orchestrator_note event for the project of the folder this runs in \
+                 (main elsewhere): what a pass started, resumed, filed, landed and is blocked on"
+    )]
+    Note {
+        #[arg(allow_hyphen_values = true, help = "The note, at most 1024 bytes")]
+        text: String,
+    },
+}
+
+pub enum Needs {
+    Open { what: String, action: String },
+    Done { id: u32, on: Option<Destination> },
+    List { json: bool, on: Option<Destination> },
+}
+
+fn here() -> Result<String, String> {
+    let here = std::env::current_dir().map_err(|error| format!("no folder to run in: {error}"))?;
+    here.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{} is not UTF-8", here.display()))
+}
+
+fn reached<T>(
+    folder: &Path,
+    asking: impl AsyncFnOnce(Shared) -> Result<T, String>,
+) -> Result<T, ExitCode> {
+    let tasks = luned::tasks::shared();
+    let daemon = tasks
+        .block_on(daemon::running(folder))
+        .map_err(|unreached| {
+            eprintln!("lune: {unreached}");
+            unreached.exit_code()
+        })?;
+    tasks.block_on(asking(daemon)).map_err(|why| {
+        eprintln!("lune: {why}");
+        ExitCode::FAILURE
+    })
+}
+
+pub fn note(text: &str, folder: &Path) -> ExitCode {
+    let here = match here() {
+        Ok(here) => here,
+        Err(why) => {
+            eprintln!("lune: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let request = NoteJournalRequest {
+        folder: here,
+        text: text.to_owned(),
+    };
+    let noted = reached(folder, async |daemon: Shared| {
+        let answer = daemon.note_journal(luned::ANSWER, request).await;
+        answer.map_err(|error| causes(&error))
+    });
+    match noted {
+        Ok(answer) => {
+            println!("noted for {}", answer.project);
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+pub fn needs(asked: &Needs, folder: &Path) -> ExitCode {
+    match asked {
+        Needs::Open { what, action } => {
+            let here = match here() {
+                Ok(here) => here,
+                Err(why) => {
+                    eprintln!("lune: {why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let request = NeedYouRequest {
+                folder: here,
+                what: what.clone(),
+                action: action.clone(),
+            };
+            let opened = reached(folder, async |daemon: Shared| {
+                let answer = daemon.need_you(luned::ANSWER, request).await;
+                answer.map_err(|error| causes(&error))
+            });
+            match opened {
+                Ok(answer) => {
+                    let need = answer.need.unwrap_or_default();
+                    let said = if answer.opened {
+                        "opened and said aloud"
+                    } else {
+                        "already open: not said again"
+                    };
+                    println!("need {} ({}): {said}", need.id, need.project);
+                    ExitCode::SUCCESS
+                }
+                Err(code) => code,
+            }
+        }
+        Needs::Done { id, on } => {
+            let request = NeedDoneRequest {
+                id: *id,
+                on: on.as_ref().map(|destination| On {
+                    destination: destination.as_str().to_owned(),
+                }),
+            };
+            let done = reached(folder, async |daemon: Shared| {
+                let answer = daemon.need_done(luned::ANSWER, request).await;
+                answer.map_err(|error| causes(&error))
+            });
+            match done {
+                Ok(answer) => {
+                    let need = answer.need.unwrap_or_default();
+                    let on = on.as_ref().map_or("here", Destination::as_str);
+                    println!(
+                        "need {} ({}) on {on} is done: {}",
+                        need.id, need.project, need.what
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(code) => code,
+            }
+        }
+        Needs::List { json, on } => {
+            let listed = reached(folder, async |daemon: Shared| {
+                Ok(listed_needs(&daemon, on.as_ref()).await)
+            });
+            match listed {
+                Ok(Ok(told)) => {
+                    print_needs(&told, *json);
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(why)) => {
+                    eprintln!("lune: {why}");
+                    ExitCode::FAILURE
+                }
+                Err(code) => code,
+            }
+        }
+    }
+}
+
+struct ToldNeed {
+    on: Option<Destination>,
+    need: Need,
+}
+
+async fn listed_needs(daemon: &Shared, on: Option<&Destination>) -> Result<Vec<ToldNeed>, String> {
+    let machines: Vec<Option<Destination>> = if let Some(on) = on {
+        vec![Some(on.clone())]
+    } else {
+        let mut machines = vec![None];
+        match forward_cli::reached_remotes(daemon).await {
+            Ok(remotes) => machines.extend(remotes.into_iter().map(Some)),
+            Err(why) => eprintln!("lune: other machines are not read: {why}"),
+        }
+        machines
+    };
+    let mut told = Vec::new();
+    for machine in machines {
+        let request = ListNeedsRequest {
+            on: machine.as_ref().map(|destination| On {
+                destination: destination.as_str().to_owned(),
+            }),
+        };
+        let answer = match (daemon.list_needs(luned::ANSWER, request).await, &machine) {
+            (Ok(answer), _) => answer,
+            (Err(error), None) => return Err(causes(&error)),
+            (Err(error), Some(destination)) if on.is_some() => {
+                return Err(format!("{destination}: {}", causes(&error)));
+            }
+            (Err(error), Some(destination)) => {
+                eprintln!("lune: {destination}: {}", causes(&error));
+                continue;
+            }
+        };
+        told.extend(answer.needs.into_iter().map(|need| ToldNeed {
+            on: machine.clone(),
+            need,
+        }));
+    }
+    told.sort_by_key(|told| told.need.since.map(|since| (since.seconds, since.nanos)));
+    Ok(told)
+}
+
+#[derive(Serialize)]
+struct NeedLine<'a> {
+    id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on: Option<&'a str>,
+    project: &'a str,
+    since: String,
+    what: &'a str,
+    action: &'a str,
+}
+
+impl<'a> NeedLine<'a> {
+    fn of(told: &'a ToldNeed) -> NeedLine<'a> {
+        let need = &told.need;
+        let since = need
+            .since
+            .and_then(|since| SystemTime::try_from(since).ok())
+            .map_or_else(String::new, luned::log::utc);
+        NeedLine {
+            id: need.id,
+            on: told.on.as_ref().map(Destination::as_str),
+            project: &need.project,
+            since,
+            what: &need.what,
+            action: &need.action,
+        }
+    }
+
+    fn readable(&self) -> String {
+        format!(
+            "{}  {}  need {}  {}  {} — do: {}",
+            self.since,
+            self.on.unwrap_or("here"),
+            self.id,
+            self.project,
+            self.what,
+            self.action
+        )
+    }
+}
+
+fn print_needs(told: &[ToldNeed], json: bool) {
+    if told.is_empty() && !json {
+        println!("nothing needs you");
+        return;
+    }
+    for told in told {
+        let line = NeedLine::of(told);
+        if json {
+            let json = serde_json::to_string(&line).expect("a need serializes");
+            println!("{json}");
+        } else {
+            println!("{}", line.readable());
+        }
+    }
 }
 
 pub struct Args {
@@ -201,6 +447,10 @@ struct Line<'a> {
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    need: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a str>,
 }
 
 impl<'a> Line<'a> {
@@ -220,6 +470,8 @@ impl<'a> Line<'a> {
             pr: event.pr.as_deref(),
             reason: event.reason.as_deref(),
             detail: event.detail.as_deref(),
+            need: event.need.as_deref(),
+            action: event.action.as_deref(),
         }
     }
 
@@ -234,6 +486,7 @@ impl<'a> Line<'a> {
             ("agent ", self.agent),
             ("", self.pr),
             ("", self.issue),
+            ("need ", self.need),
         ];
         for (prefix, field) in named {
             if let Some(field) = field {
@@ -249,6 +502,10 @@ impl<'a> Line<'a> {
         if let Some(told) = told {
             line.push_str(" — ");
             line.push_str(&told);
+        }
+        if let Some(action) = self.action {
+            line.push_str(" — do: ");
+            line.push_str(action);
         }
         line
     }
