@@ -4,15 +4,16 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 pub use model::{Board, Jump, State, Work};
 
 use model::BoardView;
 use render::{
-    LayoutMode, RowKind, SectionPlan, draw_frame, layout_mode, plan_frame, plan_unbounded,
+    LayoutMode, Notch, RowKind, Scroll, SectionPlan, draw_frame, layout_mode, plan_frame,
+    plan_unbounded,
 };
 
 pub const TAB: &str = "Dashboard";
@@ -103,8 +104,8 @@ impl Chosen {
 struct Nav {
     focused: Section,
     rows: [usize; 6],
-    box_scroll: [usize; 6],
-    narrow_scroll: usize,
+    box_scroll: [Scroll; 6],
+    narrow_scroll: Scroll,
     unfolded: [bool; 6],
     chosen: Option<Chosen>,
     last_area: Option<Rect>,
@@ -129,6 +130,191 @@ impl Nav {
         let plans = self.section_plans(view);
         self.sync_chosen_in(&plans);
     }
+
+    fn follow_focused(&mut self) -> bool {
+        let idx = self.focused.index();
+        let held = self.box_scroll[idx].is_held() || self.narrow_scroll.is_held();
+        self.box_scroll[idx] = self.box_scroll[idx].follows();
+        self.narrow_scroll = self.narrow_scroll.follows();
+        held
+    }
+
+    fn wheeled(&mut self, view: &BoardView<'_>, notch: Notch, at: Position) {
+        let Some(area) = self.last_area else {
+            return;
+        };
+        assert!(area.contains(at));
+        let plan = plan_frame(view, area, self.focused, self.unfolded);
+        match plan.mode {
+            LayoutMode::Wide => {
+                let Some(section) = Section::ALL
+                    .into_iter()
+                    .find(|section| plan.boxes[section.index()].contains(at))
+                else {
+                    return;
+                };
+                let idx = section.index();
+                let shown = &plan.sections[idx];
+                let most = shown.rows().len().saturating_sub(shown.viewport_rows);
+                self.box_scroll[idx] = self.box_scroll[idx].wheeled(notch, most);
+            }
+            LayoutMode::Narrow => {
+                let most = plan.narrow_lines().saturating_sub(plan.body_height);
+                self.narrow_scroll = self.narrow_scroll.wheeled(notch, most);
+            }
+        }
+    }
+
+    fn navigate(&mut self, key: &KeyEvent, view: &BoardView<'_>) -> DashboardAction {
+        let plans = self.section_plans(view);
+        let mode = self.last_area.map_or(LayoutMode::Wide, layout_mode);
+        let cur_sec = self.focused;
+        let cur_idx = cur_sec.index();
+        let cur_len = plans[cur_idx].rows().len();
+        let cur_last = cur_len.saturating_sub(1);
+        self.rows[cur_idx] = self.rows[cur_idx].min(cur_last);
+
+        match key.code {
+            KeyCode::Tab => {
+                self.focused = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    cur_sec.prev()
+                } else {
+                    cur_sec.next()
+                };
+                self.rows[self.focused.index()] = 0;
+                self.sync_chosen(view);
+                DashboardAction::Redraw
+            }
+            KeyCode::BackTab => {
+                self.focused = cur_sec.prev();
+                self.rows[self.focused.index()] = 0;
+                self.sync_chosen(view);
+                DashboardAction::Redraw
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.rows[cur_idx] < cur_last {
+                    self.rows[cur_idx] += 1;
+                    self.sync_chosen_in(&plans);
+                    DashboardAction::Redraw
+                } else if cur_sec != Section::Machines {
+                    self.focused = cur_sec.next();
+                    self.rows[self.focused.index()] = 0;
+                    self.sync_chosen(view);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.rows[cur_idx] > 0 {
+                    self.rows[cur_idx] -= 1;
+                    self.sync_chosen_in(&plans);
+                    DashboardAction::Redraw
+                } else if cur_sec != Section::NeedsYou {
+                    self.focused = cur_sec.prev();
+                    let next_plans = self.section_plans(view);
+                    let prev_idx = self.focused.index();
+                    self.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
+                    self.sync_chosen_in(&next_plans);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                if self.focused == Section::NeedsYou
+                    && self.rows[0] == 0
+                    && self.box_scroll[0].top() == 0
+                    && self.narrow_scroll.top() == 0
+                {
+                    return DashboardAction::None;
+                }
+                self.focused = Section::NeedsYou;
+                self.rows[0] = 0;
+                self.box_scroll[0] = Scroll::default();
+                self.narrow_scroll = Scroll::default();
+                self.sync_chosen(view);
+                DashboardAction::Redraw
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                let prev_focus = self.focused;
+                let prev_row = self.rows[Section::Machines.index()];
+                self.focused = Section::Machines;
+                let next_plans = self.section_plans(view);
+                let last = next_plans[Section::Machines.index()]
+                    .rows()
+                    .len()
+                    .saturating_sub(1);
+                if prev_focus == Section::Machines && prev_row == last {
+                    return DashboardAction::None;
+                }
+                self.rows[Section::Machines.index()] = last;
+                self.sync_chosen_in(&next_plans);
+                DashboardAction::Redraw
+            }
+            KeyCode::PageDown => {
+                let page = plans[cur_idx].viewport_rows.max(1);
+                if self.rows[cur_idx] < cur_last {
+                    self.rows[cur_idx] = (self.rows[cur_idx] + page).min(cur_last);
+                    self.sync_chosen_in(&plans);
+                    DashboardAction::Redraw
+                } else if mode == LayoutMode::Narrow && cur_sec != Section::Machines {
+                    self.focused = cur_sec.next();
+                    self.rows[self.focused.index()] = 0;
+                    self.sync_chosen(view);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::PageUp => {
+                let page = plans[cur_idx].viewport_rows.max(1);
+                if self.rows[cur_idx] > 0 {
+                    self.rows[cur_idx] = self.rows[cur_idx].saturating_sub(page);
+                    self.sync_chosen_in(&plans);
+                    DashboardAction::Redraw
+                } else if mode == LayoutMode::Narrow && cur_sec != Section::NeedsYou {
+                    self.focused = cur_sec.prev();
+                    let next_plans = self.section_plans(view);
+                    let prev_idx = self.focused.index();
+                    self.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
+                    self.sync_chosen_in(&next_plans);
+                    DashboardAction::Redraw
+                } else {
+                    DashboardAction::None
+                }
+            }
+            KeyCode::Enter => match plans[cur_idx]
+                .rows()
+                .get(self.rows[cur_idx])
+                .map(|row| &row.kind)
+            {
+                Some(RowKind::Unfold(section)) => {
+                    self.unfolded[section.index()] = true;
+                    self.sync_chosen(view);
+                    DashboardAction::Redraw
+                }
+                Some(RowKind::Jump(jump)) => DashboardAction::Jump(jump.clone()),
+                Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
+            },
+            _ => DashboardAction::None,
+        }
+    }
+}
+
+const fn navigates(code: KeyCode) -> bool {
+    matches!(
+        code,
+        KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Char('j' | 'k' | 'g' | 'G')
+            | KeyCode::Down
+            | KeyCode::Up
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageDown
+            | KeyCode::PageUp
+    )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +363,22 @@ impl DashboardPane {
         self.nav.focused
     }
 
+    pub fn mouse(&mut self, mouse: MouseEvent, local: Position) {
+        let notch = match mouse.kind {
+            MouseEventKind::ScrollUp => Notch::Up,
+            MouseEventKind::ScrollDown => Notch::Down,
+            _ => return,
+        };
+        let (Some(board), Some(area)) = (self.board.as_ref(), self.nav.last_area) else {
+            return;
+        };
+        if local.x >= area.width || local.y >= area.height {
+            return;
+        }
+        let at = Position::new(area.x + local.x, area.y + local.y);
+        self.nav.wheeled(&board.view(), notch, at);
+    }
+
     #[must_use]
     pub fn key(&mut self, key: &KeyEvent) -> DashboardAction {
         if key.kind == KeyEventKind::Release {
@@ -188,143 +390,21 @@ impl DashboardPane {
         let Some(board) = self.board.as_ref() else {
             return DashboardAction::None;
         };
-        let nav = &mut self.nav;
-        let view = board.view();
-        let plans = nav.section_plans(&view);
-        let mode = nav.last_area.map_or(LayoutMode::Wide, layout_mode);
-        let cur_sec = nav.focused;
-        let cur_idx = cur_sec.index();
-        let cur_len = plans[cur_idx].rows().len();
-        let cur_last = cur_len.saturating_sub(1);
-        nav.rows[cur_idx] = nav.rows[cur_idx].min(cur_last);
-
-        match key.code {
-            KeyCode::Tab => {
-                nav.focused = if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    cur_sec.prev()
-                } else {
-                    cur_sec.next()
-                };
-                nav.rows[nav.focused.index()] = 0;
-                nav.sync_chosen(&view);
-                DashboardAction::Redraw
-            }
-            KeyCode::BackTab => {
-                nav.focused = cur_sec.prev();
-                nav.rows[nav.focused.index()] = 0;
-                nav.sync_chosen(&view);
-                DashboardAction::Redraw
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if nav.rows[cur_idx] < cur_last {
-                    nav.rows[cur_idx] += 1;
-                    nav.sync_chosen_in(&plans);
-                    DashboardAction::Redraw
-                } else if cur_sec != Section::Machines {
-                    nav.focused = cur_sec.next();
-                    nav.rows[nav.focused.index()] = 0;
-                    nav.sync_chosen(&view);
-                    DashboardAction::Redraw
-                } else {
-                    DashboardAction::None
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if nav.rows[cur_idx] > 0 {
-                    nav.rows[cur_idx] -= 1;
-                    nav.sync_chosen_in(&plans);
-                    DashboardAction::Redraw
-                } else if cur_sec != Section::NeedsYou {
-                    nav.focused = cur_sec.prev();
-                    let next_plans = nav.section_plans(&view);
-                    let prev_idx = nav.focused.index();
-                    nav.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
-                    nav.sync_chosen_in(&next_plans);
-                    DashboardAction::Redraw
-                } else {
-                    DashboardAction::None
-                }
-            }
-            KeyCode::Char('g') | KeyCode::Home => {
-                if nav.focused == Section::NeedsYou
-                    && nav.rows[0] == 0
-                    && nav.box_scroll[0] == 0
-                    && nav.narrow_scroll == 0
-                {
-                    return DashboardAction::None;
-                }
-                nav.focused = Section::NeedsYou;
-                nav.rows[0] = 0;
-                nav.box_scroll[0] = 0;
-                nav.narrow_scroll = 0;
-                nav.sync_chosen(&view);
-                DashboardAction::Redraw
-            }
-            KeyCode::Char('G') | KeyCode::End => {
-                let prev_focus = nav.focused;
-                let prev_row = nav.rows[Section::Machines.index()];
-                nav.focused = Section::Machines;
-                let next_plans = nav.section_plans(&view);
-                let last = next_plans[Section::Machines.index()]
-                    .rows()
-                    .len()
-                    .saturating_sub(1);
-                if prev_focus == Section::Machines && prev_row == last {
-                    return DashboardAction::None;
-                }
-                nav.rows[Section::Machines.index()] = last;
-                nav.sync_chosen_in(&next_plans);
-                DashboardAction::Redraw
-            }
-            KeyCode::PageDown => {
-                let page = plans[cur_idx].viewport_rows.max(1);
-                if nav.rows[cur_idx] < cur_last {
-                    nav.rows[cur_idx] = (nav.rows[cur_idx] + page).min(cur_last);
-                    nav.sync_chosen_in(&plans);
-                    DashboardAction::Redraw
-                } else if mode == LayoutMode::Narrow && cur_sec != Section::Machines {
-                    nav.focused = cur_sec.next();
-                    nav.rows[nav.focused.index()] = 0;
-                    nav.sync_chosen(&view);
-                    DashboardAction::Redraw
-                } else {
-                    DashboardAction::None
-                }
-            }
-            KeyCode::PageUp => {
-                let page = plans[cur_idx].viewport_rows.max(1);
-                if nav.rows[cur_idx] > 0 {
-                    nav.rows[cur_idx] = nav.rows[cur_idx].saturating_sub(page);
-                    nav.sync_chosen_in(&plans);
-                    DashboardAction::Redraw
-                } else if mode == LayoutMode::Narrow && cur_sec != Section::NeedsYou {
-                    nav.focused = cur_sec.prev();
-                    let next_plans = nav.section_plans(&view);
-                    let prev_idx = nav.focused.index();
-                    nav.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
-                    nav.sync_chosen_in(&next_plans);
-                    DashboardAction::Redraw
-                } else {
-                    DashboardAction::None
-                }
-            }
-            KeyCode::Enter => match plans[cur_idx]
-                .rows()
-                .get(nav.rows[cur_idx])
-                .map(|row| &row.kind)
-            {
-                Some(RowKind::Unfold(section)) => {
-                    nav.unfolded[section.index()] = true;
-                    nav.sync_chosen(&view);
-                    DashboardAction::Redraw
-                }
-                Some(RowKind::Jump(jump)) => DashboardAction::Jump(jump.clone()),
-                Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
-            },
-            _ => DashboardAction::None,
+        let action = self.nav.navigate(key, &board.view());
+        let follows = match action {
+            DashboardAction::Redraw => true,
+            DashboardAction::None => navigates(key.code),
+            DashboardAction::Jump(_) => false,
+        };
+        if !follows {
+            return action;
         }
+        let was_held = self.nav.follow_focused();
+        if was_held && action == DashboardAction::None {
+            return DashboardAction::Redraw;
+        }
+        action
     }
-
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
         if area.is_empty() {
             return;

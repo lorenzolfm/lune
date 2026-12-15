@@ -31,6 +31,7 @@ use crate::forward_cli;
 use crate::handoff;
 use crate::journal_cli;
 use crate::machines::{self, Added};
+use crate::orchestrate;
 use crate::prune;
 use crate::rebase;
 use crate::resume;
@@ -532,6 +533,44 @@ pub enum Command {
         )]
         on: Option<Destination>,
     },
+    #[command(
+        about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
+                 lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
+                 default) and sooner when a flow of its project pauses, lands, or fails"
+    )]
+    Orchestrate {
+        #[arg(
+            value_name = "PROJECT",
+            conflicts_with_all = ["main", "list"],
+            help = "Project name (or path) whose orchestrator to start, show, or stop"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "list"],
+            help = "Act on the main orchestrator, kept in its own folder under lune's state directory"
+        )]
+        main: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "main", "stop", "harness"],
+            help = "List orchestrators and each one's last pass"
+        )]
+        list: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["list", "harness"],
+            help = "Stop pacing passes for this orchestrator and leave its view open"
+        )]
+        stop: bool,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["list", "stop"],
+            help = "Agent harness: claude (default), pi, agy, or codex"
+        )]
+        harness: Option<start::StartHarness>,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -699,6 +738,19 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
+        Command::Orchestrate {
+            project,
+            main,
+            list,
+            stop,
+            harness,
+        } => match orchestrate::Action::parse(project.as_deref(), *main, *list, *stop, *harness) {
+            Ok(action) => orchestrate::run(action, folder),
+            Err(why) => {
+                eprintln!("lune: orchestrate: {why}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -954,7 +1006,30 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(None) => {}
         Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
+    let quotas = tokio::task::spawn_blocking(|| {
+        luned::github_quota::read_within(luned::github_quota::READ_SOON)
+    });
+    if let Ok(Ok(quotas)) = quotas.await {
+        for line in quotas_low(&quotas) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+fn quotas_low(quotas: &luned::github_quota::Quotas) -> Vec<String> {
+    [("GraphQL", quotas.graphql), ("REST", quotas.core)]
+        .into_iter()
+        .filter(|(_, quota)| quota.is_low())
+        .map(|(named, quota)| {
+            format!(
+                "GitHub {named} quota low: {} of {} left until {} UTC",
+                quota.remaining,
+                quota.limit,
+                lune_domain::flows::utc_clock(quota.reset)
+            )
+        })
+        .collect()
 }
 
 fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {

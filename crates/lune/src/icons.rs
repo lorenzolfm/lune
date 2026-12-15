@@ -49,6 +49,8 @@ pub const FINDINGS: &str = "\u{eab3}";
 
 pub const WELCOME: &str = "\u{f186}";
 
+pub const ORCHESTRATOR: &str = "\u{f14e}";
+
 pub const CPU: &str = "\u{f4bc}";
 
 pub const MEMORY: &str = "\u{efc5}";
@@ -56,7 +58,7 @@ pub const MEMORY: &str = "\u{efc5}";
 pub const DISK: &str = "\u{f0a0}";
 
 #[cfg(test)]
-const ROWS: [&str; 14] = [
+const ROWS: [&str; 15] = [
     PROJECT,
     PROJECT_FOLDED,
     WORKTREE,
@@ -68,6 +70,7 @@ const ROWS: [&str; 14] = [
     FINDINGS,
     DASHBOARD,
     WELCOME,
+    ORCHESTRATOR,
     CPU,
     MEMORY,
     DISK,
@@ -105,7 +108,7 @@ pub fn agent(harness: Harness) -> Option<&'static str> {
         Harness::Pi => Some("pi"),
         Harness::Antigravity => Some("agy"),
         Harness::Codex => Some("codex"),
-        Harness::Unspecified => None,
+        Harness::Custom | Harness::Unspecified => None,
     }
 }
 

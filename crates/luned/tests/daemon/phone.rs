@@ -811,6 +811,9 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
     let talk = phone.core.clone().converse(None, cwd());
     assert!(!talk.resumes());
     let first = talk.clone().ask("which agents run".to_owned()).unwrap();
+    phone
+        .block_on(Patience::begun().awaited("luned takes the words", first.arrived()))
+        .unwrap();
     let ran = Step::Ran {
         id: "toolu_1".to_owned(),
         command: "lune agents".to_owned(),
@@ -895,6 +898,9 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
         .converse(None, None)
         .ask("please-fail".to_owned())
         .unwrap();
+    phone
+        .block_on(Patience::begun().awaited("luned takes the words", failing.arrived()))
+        .unwrap();
     assert_eq!(refused(phone.steps(&failing)), "Not logged in");
     let blank = phone
         .core
@@ -903,6 +909,46 @@ fn the_phone_asks_in_turns_and_tackles_what_it_marked() {
         .ask(" ".to_owned())
         .unwrap();
     assert!(refused(phone.steps(&blank)).contains("nothing asked"));
+}
+
+#[test]
+fn the_phone_hears_whether_luned_took_its_words_and_sends_them_again_once_luned_is_back() {
+    let mut owned = Owned::new();
+    claude_that_takes_turns(&owned.host);
+    let phone = Phone::of(&owned.host);
+    let talk = phone.core.clone().converse(None, None);
+    let arrived = |asking: &lune_phone::Asking| {
+        phone.block_on(Patience::begun().awaited("luned takes the words or not", asking.arrived()))
+    };
+
+    let blank = talk.clone().ask(" ".to_owned()).unwrap();
+    assert!(refused(arrived(&blank)).contains("nothing asked"));
+    assert_eq!(
+        phone.steps(&blank).unwrap(),
+        [],
+        "a turn luned refused says nothing more"
+    );
+    assert!(
+        arrived(&blank).is_err(),
+        "a turn luned refused never arrives"
+    );
+
+    owned.stop_daemon();
+    phone.loses("luned ended");
+    let unreached = talk.clone().ask("which agents run".to_owned()).unwrap();
+    let down = arrived(&unreached);
+    assert!(
+        matches!(down, Err(Unanswered::InDoubt { .. })),
+        "down: {down:?}"
+    );
+    drop(unreached);
+
+    owned.start_daemon();
+    let again = talk.clone().ask("which agents run".to_owned()).unwrap();
+    arrived(&again).unwrap();
+    arrived(&again).unwrap();
+    assert_eq!(phone.steps(&again).unwrap().len(), 2);
+    assert!(talk.resumes(), "the words sent again began the session");
 }
 
 #[test]
@@ -1364,6 +1410,27 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             &self,
             _: Request<api::UnwatchReviewRequest>,
         ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_orchestrator(
+            &self,
+            _: Request<api::StartOrchestratorRequest>,
+        ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: Request<api::StopOrchestratorRequest>,
+        ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: Request<api::ListOrchestratorsRequest>,
+        ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
             Err(Status::unimplemented("unused"))
         }
 

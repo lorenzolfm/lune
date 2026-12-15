@@ -36,6 +36,7 @@ impl<'a> Route<'a> {
                     at: At::luned(&watched.luned),
                     name: watched.luned.clone(),
                     reached: watched.reached.clone(),
+                    main_orchestrator: None,
                     held: Held::Untold,
                     tally: Tally::default(),
                 },
@@ -341,6 +342,7 @@ mod tests {
                 name,
                 at: at.clone(),
                 reached,
+                main_orchestrator: None,
                 held: Held::Kept {
                     projects: Vec::new(),
                 },

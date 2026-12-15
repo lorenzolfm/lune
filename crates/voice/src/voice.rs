@@ -8,6 +8,7 @@ use ptts::preprocess::Lang;
 use ptts::synth::{DeviceKind, Quant, Synth};
 use xn::threadpool::{PoolConfig, start_pool_with};
 
+use crate::echo::Echo;
 use crate::speaker::{Quiet, Speaker};
 
 const THREADS: usize = 2;
@@ -54,25 +55,28 @@ impl VoiceFiles {
 pub struct Mouth {
     files: VoiceFiles,
     loaded: Option<Synth>,
+    echo: Echo,
 }
 
 impl Mouth {
     #[must_use]
-    pub fn new(files: VoiceFiles) -> Self {
+    pub fn new(files: VoiceFiles, echo: Echo) -> Self {
         Self {
             files,
             loaded: None,
+            echo,
         }
     }
 
     pub fn read(&mut self, text: &str, quiet: &Quiet) -> Result<(), String> {
-        read(&self.files, &mut self.loaded, text, quiet)
+        read(&self.files, &mut self.loaded, &self.echo, text, quiet)
     }
 }
 
 fn read(
     model: &VoiceFiles,
     loaded: &mut Option<Synth>,
+    echo: &Echo,
     text: &str,
     quiet: &Quiet,
 ) -> Result<(), String> {
@@ -85,7 +89,7 @@ fn read(
         loaded.insert(load(model)?)
     };
     let failed = |error: ptts::Error| format!("the voice failed: {error}");
-    let mut speaker = Speaker::open(synth.sample_rate(), quiet.clone())?;
+    let mut speaker = Speaker::open(synth.sample_rate(), quiet.clone(), echo)?;
     for samples in synth.stream(text).map_err(failed)? {
         speaker.play(&samples.map_err(failed)?);
         if !speaker.wait(AHEAD)? {
@@ -135,7 +139,7 @@ mod tests {
 
     #[test]
     fn cut_returns_early_without_loading_the_model() {
-        let mut mouth = Mouth::new(sample_files());
+        let mut mouth = Mouth::new(sample_files(), Echo::new());
         let quiet = Quiet::default();
         quiet.cut.store(true, Ordering::Relaxed);
         assert_eq!(mouth.read("hello", &quiet), Ok(()));

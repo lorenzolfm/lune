@@ -178,6 +178,7 @@ pub enum StepHarness {
     Claude,
     Pi,
     Agy,
+    Codex,
 }
 
 impl StepHarness {
@@ -187,6 +188,7 @@ impl StepHarness {
             StepHarness::Claude => FlowHarness::ClaudeCode,
             StepHarness::Pi => FlowHarness::Pi,
             StepHarness::Agy => FlowHarness::Antigravity,
+            StepHarness::Codex => FlowHarness::Codex,
         }
     }
 
@@ -831,7 +833,7 @@ fn parse_step_session(
             let out = match (harness, session_out) {
                 (_, None) => InitialSessionOut::None,
                 (StepHarness::Pi, Some(path)) => InitialSessionOut::Fixed(path),
-                (StepHarness::Claude | StepHarness::Agy, Some(path)) => {
+                (StepHarness::Claude | StepHarness::Agy | StepHarness::Codex, Some(path)) => {
                     InitialSessionOut::UpdateFromStream(path)
                 }
             };
@@ -946,6 +948,18 @@ pub fn build_command(
             }
             command.args(["-p", "--", prompt.as_str()]);
         }
+        StepHarness::Codex => {
+            command.args(["exec", "--json", "--color", "never"]);
+            if let Some(guard) = review_guard {
+                guard.apply_harness_args(&mut command);
+            } else {
+                command.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            if let Some(id) = resume_handle {
+                command.args(["resume", id.as_str()]);
+            }
+            command.args(["--", prompt.as_str()]);
+        }
     }
     if let Some(guard) = review_guard {
         guard.apply_env(&mut command);
@@ -1041,6 +1055,7 @@ enum TurnParser {
     ClaudeCode,
     Antigravity(agy_tools::AgyToolSteps),
     Pi,
+    Codex { saw_error: bool },
 }
 
 impl TurnParser {
@@ -1049,6 +1064,7 @@ impl TurnParser {
             StepHarness::Claude => TurnParser::ClaudeCode,
             StepHarness::Agy => TurnParser::Antigravity(agy_tools::AgyToolSteps::default()),
             StepHarness::Pi => TurnParser::Pi,
+            StepHarness::Codex => TurnParser::Codex { saw_error: false },
         }
     }
 }
@@ -1846,6 +1862,12 @@ impl TurnParser {
                 };
                 parse_pi(&record)
             }
+            TurnParser::Codex { saw_error } => {
+                let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+                    return Ok(ParsedLine::MalformedJson);
+                };
+                parse_codex(&record, saw_error)
+            }
         };
         assert!(events.len() <= EVENTS_PER_LINE_MAX);
         if events.is_empty() {
@@ -1854,6 +1876,125 @@ impl TurnParser {
             Ok(ParsedLine::Events(events))
         }
     }
+}
+
+fn parse_codex(record: &Value, saw_error: &mut bool) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    match record["type"].as_str() {
+        Some("thread.started") => {
+            if let Some(id) = nonempty_str(&record["thread_id"]) {
+                events.push(StreamEvent::SessionId(id.to_owned()));
+            }
+        }
+        Some("turn.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+        }
+        Some("item.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+            let item = &record["item"];
+            match item["type"].as_str() {
+                Some("command_execution") => {
+                    let detail = nonempty_str(&item["command"])
+                        .map(|cmd| single_line_preview(cmd, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "bash".to_owned(),
+                        detail,
+                    });
+                }
+                Some("file_change") => {
+                    let detail = item["changes"]
+                        .as_array()
+                        .and_then(|changes| changes.first())
+                        .and_then(|change| nonempty_str(&change["path"]))
+                        .map(|path| single_line_preview(path, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "edit".to_owned(),
+                        detail,
+                    });
+                }
+                Some("mcp_tool_call") => {
+                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
+                    events.push(StreamEvent::ToolUse { name, detail: None });
+                }
+                Some("web_search") => {
+                    let detail = nonempty_str(&item["query"])
+                        .map(|query| single_line_preview(query, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "web_search".to_owned(),
+                        detail,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some("item.completed") => {
+            let item = &record["item"];
+            match item["type"].as_str() {
+                Some("agent_message") => {
+                    if let Some(text) = nonempty_str(&item["text"]) {
+                        if *saw_error {
+                            *saw_error = false;
+                            events.push(StreamEvent::Retried);
+                        }
+                        events.push(StreamEvent::TextBlock(text.to_owned()));
+                    }
+                }
+                Some("command_execution") => {
+                    let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        || item["status"].as_str() == Some("failed");
+                    if failed {
+                        events.push(StreamEvent::ToolResult {
+                            name: Some("bash".to_owned()),
+                            is_error: true,
+                        });
+                    }
+                }
+                Some("file_change") if item["status"].as_str() == Some("failed") => {
+                    events.push(StreamEvent::ToolResult {
+                        name: Some("edit".to_owned()),
+                        is_error: true,
+                    });
+                }
+                Some("mcp_tool_call") if item["status"].as_str() == Some("failed") => {
+                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
+                    events.push(StreamEvent::ToolResult {
+                        name: Some(name),
+                        is_error: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some("turn.completed") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+            events.push(StreamEvent::TurnFinished(Verdict::Succeeded(None)));
+        }
+        Some("turn.failed") => {
+            *saw_error = false;
+            let why = nonempty_str(&record["error"]["message"])
+                .or_else(|| nonempty_str(&record["message"]))
+                .map(str::to_owned);
+            events.push(finished(false, why, "codex reported a turn failure"));
+        }
+        Some("error") => {
+            *saw_error = true;
+            let why = nonempty_str(&record["message"])
+                .or_else(|| nonempty_str(&record["error"]["message"]))
+                .map(str::to_owned);
+            events.push(finished(false, why, "codex reported an error"));
+        }
+        _ => {}
+    }
+    events
 }
 
 fn parse_claude(record: &Value) -> Vec<StreamEvent> {
@@ -2439,7 +2580,138 @@ mod tests {
             let told = StepHarness::from_str(word, false);
             assert_eq!(told.map(StepHarness::flow), Ok(flow), "--harness {word}");
         }
-        assert!(StepHarness::from_str(Harness::Codex.program(), false).is_err());
+        assert!(StepHarness::from_str("unknown", false).is_err());
+    }
+
+    #[test]
+    fn codex_step_builds_expected_command_and_parses_exec_json_stream() {
+        let worktree = tempfile::tempdir().unwrap();
+        let standard = build_command(
+            StepTargetRef::Standard(StepHarness::Codex),
+            &prompt("$tigerstyle PR #1"),
+            None,
+        );
+        let args: Vec<&OsStr> = standard.get_args().collect();
+        assert_eq!(standard.get_program(), OsStr::new("codex"));
+        assert_eq!(
+            args,
+            [
+                "exec",
+                "--json",
+                "--color",
+                "never",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--",
+                "$tigerstyle PR #1",
+            ]
+            .map(OsStr::new)
+        );
+
+        let guard = ReviewGuard::prepare(StepHarness::Codex, worktree.path()).unwrap();
+        let review = build_command(
+            StepTargetRef::ReviewOnly(&guard),
+            &prompt("$thermo-nuclear-review"),
+            Some(&session("019a0000-0000-7000-8000-000000000001")),
+        );
+        let review_args: Vec<&OsStr> = review.get_args().collect();
+        assert_eq!(
+            review_args,
+            [
+                "exec",
+                "--json",
+                "--color",
+                "never",
+                "--sandbox",
+                "read-only",
+                "resume",
+                "019a0000-0000-7000-8000-000000000001",
+                "--",
+                "$thermo-nuclear-review",
+            ]
+            .map(OsStr::new)
+        );
+
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"thread.started","thread_id":"019a0000-0000-7000-8000-000000000001"}"#
+            ),
+            vec![StreamEvent::SessionId(
+                "019a0000-0000-7000-8000-000000000001".to_owned()
+            )]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test"}}"#
+            ),
+            vec![StreamEvent::ToolUse {
+                name: "bash".to_owned(),
+                detail: Some("cargo test".to_owned()),
+            }]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"All clear."}}"#
+            ),
+            vec![StreamEvent::TextBlock("All clear.".to_owned())]
+        );
+        assert_eq!(
+            parse_line(StepHarness::Codex, r#"{"type":"turn.completed"}"#),
+            vec![StreamEvent::TurnFinished(Verdict::Succeeded(None))]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"turn.failed","error":{"message":"rate limit"}}"#
+            ),
+            vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "rate limit".to_owned()
+            ))]
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let recovered = parser
+            .parse_line(
+                r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Done."}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            recovered,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TextBlock("Done.".to_owned()),
+            ])
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let completed = parser.parse_line(r#"{"type":"turn.completed"}"#).unwrap();
+        assert_eq!(
+            completed,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TurnFinished(Verdict::Succeeded(None)),
+            ])
+        );
     }
 
     #[test]

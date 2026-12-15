@@ -105,6 +105,7 @@ impl Listeners {
         let ended = mem::replace(&mut *locked(&self.0), Children::Ended);
         if let Children::Running(live) = ended {
             for (_, live) in live {
+                super::client::shared().set_stream_listening(live.page.url(), false);
                 stop(live.alone);
             }
         }
@@ -219,6 +220,7 @@ impl Streams {
             unwanted
         };
         for live in self.children.live(unwanted).unwrap_or_default() {
+            super::client::shared().set_stream_listening(live.page.url(), false);
             stop(live.alone);
         }
         self.retries.retain(|url, _| is_wanted(url));
@@ -258,22 +260,28 @@ impl Streams {
                     live.told.listening.swap(false, Ordering::AcqRel);
                     live.page.clone()
                 })?;
+                super::client::shared().set_stream_listening(page.url(), true);
                 self.retries.remove(page.url());
                 self.off = None;
                 Some(page)
             }
             Heard::Detached => {
-                self.children.of(id, |live| {
+                if let Some(page) = self.children.of(id, |live| {
                     live.told.detached.swap(false, Ordering::AcqRel);
-                });
+                    live.page.clone()
+                }) {
+                    super::client::shared().set_stream_listening(page.url(), false);
+                }
                 None
             }
             Heard::Event => self.children.of(id, |live| {
                 live.told.event.store(false, Ordering::Release);
+                super::client::shared().invalidate_pull(&live.page);
                 live.page.clone()
             }),
             Heard::Ended(failure) => {
                 if let Some(ended) = self.children.remove(id) {
+                    super::client::shared().set_stream_listening(ended.page.url(), false);
                     stop(ended.alone);
                     self.failed(&ended.page, failure, now);
                 }
