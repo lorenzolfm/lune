@@ -44,9 +44,10 @@ const MERGE_LIMIT: Duration = Duration::from_mins(2);
 const BATCH_FETCH_LIMIT: Duration = Duration::from_mins(3);
 const BATCH_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 
-pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
-    (such as an expired `gh` login, a missing tool, or an unreachable service), run \
-    `lune flow report \"<why>\"` and stop.";
+pub const REPORT_BLOCKER_CLAUSE: &str = "Run `lune flow report \"<why>\"` and stop only if a \
+    blocker you cannot fix prevents you from completing this step's work. Run the checks this \
+    machine supports. If a check needs another platform and runs in CI (for example, an iOS \
+    build needs macOS and Xcode), mention it in your final message and finish the step normally.";
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 

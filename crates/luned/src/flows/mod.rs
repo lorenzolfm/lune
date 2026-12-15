@@ -7027,6 +7027,7 @@ mod tests {
             fix_checks_prompt.as_str(),
             continue_helper_prompt.as_str(),
         ] {
+            assert!(prompt.contains(ops::REPORT_BLOCKER_CLAUSE), "{prompt}");
             let notice = limits_notice(prompt);
             assert!(notice.contains("1h15m"), "{notice}");
             assert!(notice.contains("no output for 9m"), "{notice}");
@@ -7047,111 +7048,51 @@ mod tests {
     }
 
     #[test]
-    fn every_unattended_step_prompt_names_lune_flow_report() {
+    fn unattended_step_prompts_distinguish_blockers_from_platform_checks() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
-        let review_dir = scratch.path().join("review");
-        let pr =
-            lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
-                .unwrap();
-        let head = lune_domain::flows::GitOid::parse(&"a".repeat(40)).unwrap();
-        let review = ReviewContext::new(pr, head);
         let limits = StepLimits::of(
             lune_domain::flows::StepTimeout::of(45 * 60).unwrap(),
             lune_domain::flows::StepIdle::of(7 * 60).unwrap(),
         );
         let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
 
-        let implement_prompt = StepPrompt::ShipStage {
-            dir: dir.clone(),
-            stage: AgentStage::Implement {
-                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
-                    .unwrap(),
-            },
-            pr_url: None,
+        let implement = AgentStage::Implement {
+            prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned()).unwrap(),
+        };
+        for harness in FlowHarness::ALL {
+            let steps = [
+                StepPrompt::ShipStage {
+                    dir: dir.clone(),
+                    stage: implement.clone(),
+                    pr_url: None,
+                },
+                StepPrompt::ShipStage {
+                    dir: dir.clone(),
+                    stage: AgentStage::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                    pr_url: None,
+                },
+                StepPrompt::Helper("resolve rebase conflicts".to_owned()),
+                StepPrompt::Helper("fix failing checks".to_owned()),
+                StepPrompt::Continue("continue work".to_owned()),
+            ];
+            for step in steps {
+                let prompt = step.text(harness, limits, || started).unwrap();
+                for instruction in [
+                    "lune flow report",
+                    "prevents you from completing this step's work",
+                    "runs in CI",
+                    "mention it in your final message",
+                ] {
+                    assert!(prompt.as_str().contains(instruction), "{}", prompt.as_str());
+                }
+            }
         }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            implement_prompt.as_str().contains("lune flow report"),
-            "{}",
-            implement_prompt.as_str()
-        );
 
-        let review_prompt = StepPrompt::ShipStage {
-            dir: dir.clone(),
-            stage: AgentStage::ReviewSkill(ReviewSkills::single(
-                SkillName::parse("tigerstyle").unwrap(),
-            )),
-            pr_url: None,
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            review_prompt.as_str().contains("lune flow report"),
-            "{}",
-            review_prompt.as_str()
-        );
-
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let audits = vec![(illegal.clone(), AuditOutcome::Pending)];
-        let audit_prompt = StepPrompt::ReviewStage {
-            dir: dir.clone(),
-            review: Box::new((review.clone(), review_dir.clone())),
-            stage: ReviewStage::Audit(illegal),
-            audits: audits.clone(),
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            audit_prompt.as_str().contains("lune flow report"),
-            "{}",
-            audit_prompt.as_str()
-        );
-
-        let triage_prompt = StepPrompt::ReviewStage {
-            dir: dir.clone(),
-            review: Box::new((review, review_dir)),
-            stage: ReviewStage::Triage,
-            audits,
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            triage_prompt.as_str().contains("lune flow report"),
-            "{}",
-            triage_prompt.as_str()
-        );
-
-        let helper_prompt = StepPrompt::Helper("fix failing checks".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
-            .unwrap();
-        assert!(
-            helper_prompt.as_str().contains("lune flow report"),
-            "{}",
-            helper_prompt.as_str()
-        );
-
-        let continue_prompt = StepPrompt::Continue("continue work".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
-            .unwrap();
-        assert!(
-            continue_prompt.as_str().contains("lune flow report"),
-            "{}",
-            continue_prompt.as_str()
-        );
-
-        let interactive = ops::interactive_stage_argv(
-            &dir,
-            FlowHarness::ClaudeCode,
-            &AgentStage::Implement {
-                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
-                    .unwrap(),
-            },
-            None,
-        )
-        .unwrap();
+        let interactive =
+            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
         assert!(
             !interactive
                 .words()
