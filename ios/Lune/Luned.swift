@@ -186,6 +186,11 @@ final class Luned {
     func close(_ worktree: Worktree, on machine: String) async throws {
         let (core, far) = try route(to: machine)
         var seen = worktree.views.map(\.id)
+        if let main = model?.machines.first(where: { $0.name == machine })?.mainOrchestrator,
+            main.worktree == worktree.id
+        {
+            seen.append(main.view.id)
+        }
         if let orchestrator = projects(on: machine)
             .compactMap(\.orchestrator)
             .first(where: { $0.worktree == worktree.id })

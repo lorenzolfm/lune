@@ -1155,13 +1155,13 @@ enum PinnedOrchestrator<'a> {
         worktree: &'a WorktreePlace,
         worktree_name: &'a Said,
         shows: Shows<'a>,
-        orch: OrchestratorTerminal,
+        orchestrator: OrchestratorTerminal,
     },
     Sleeping {
         worktree: &'a WorktreePlace,
         worktree_name: &'a Said,
         sleeping: &'a SleepingTerminal,
-        orch: OrchestratorTerminal,
+        orchestrator: OrchestratorTerminal,
     },
 }
 
@@ -2359,6 +2359,9 @@ impl Known {
         let KnownHolds::Folder(own) = &self.holds else {
             return false;
         };
+        if own.flow.is_some() {
+            return false;
+        }
         let mut has_main = false;
         for view in &own.views {
             match view.terminal().and_then(KnownTerminal::orchestrator) {
@@ -5965,9 +5968,6 @@ impl SidebarState {
                     );
                     let waiting = marked
                         .as_ref()
-                        .is_some_and(|marked| marked.mark == Mark::Waiting);
-                    let needs_you = marked
-                        .as_ref()
                         .is_some_and(|marked| marked.mark.needs_you());
                     items.push(tray::Item::Orchestrator(tray::Orchestrator {
                         on: machine.clone(),
@@ -5978,13 +5978,9 @@ impl SidebarState {
                             mark: marked.as_ref().map(|marked| marked.mark.tray_glyph()),
                             new: dotted(*unread, marked.as_ref()),
                             label,
-                            age: orch
-                                .status
-                                .and_then(|status| status.last_pass)
-                                .map(|since| age(since, wall)),
+                            age: row.since().map(|since| age(since, wall)),
                         },
                         waiting,
-                        needs_you,
                         folder: self.folder_of(machine, worktree),
                     }));
                 }
@@ -6046,13 +6042,9 @@ impl SidebarState {
                             mark: Some(rest.mark().tray_glyph()),
                             new: false,
                             label,
-                            age: orch
-                                .status
-                                .and_then(|status| status.last_pass)
-                                .map(|since| age(since, wall)),
+                            age: row.since().map(|since| age(since, wall)),
                         },
                         waiting: false,
-                        needs_you: false,
                         folder: self.folder_of(machine, worktree),
                     }));
                 }
@@ -7296,6 +7288,7 @@ impl SidebarState {
                 let folded = self.folds.contains(Fold::Project(&machine, project));
                 let colour = colour_of(project);
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
+                let main_only = known.is_main_orchestrator_only();
                 let mut worktrees = Vec::with_capacity(known.worktrees().len());
                 let mut main_pinned: Option<PinnedOrchestrator<'_>> = None;
                 let mut project_pinned: Option<PinnedOrchestrator<'_>> = None;
@@ -7309,21 +7302,16 @@ impl SidebarState {
                             *at_machine == machine && *at_key == key
                         });
                         let unread = self.news.is_unread(key);
-                        let shows = if let Some(agent) = agent(terminal) {
+                        let (marked, default_label) = if let Some(agent) = agent(terminal) {
                             let (marked, done) = agent_marked(&self.news, agent, key, here);
                             if let Some(done) = done {
                                 finished.insert((machine.clone(), key), done);
                             }
-                            let label = match terminal.orchestrator {
-                                Some(orch) => orchestrator_label(orch.role).to_owned(),
-                                None => label(Some(agent), terminal),
-                            };
-                            Shows {
-                                terminal,
-                                marked: Some(marked),
-                                label,
-                                unread,
-                            }
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| label(Some(agent), terminal));
+                            (Some(marked), default_label)
                         } else if let Told::Doing(doing) = &terminal.told {
                             if let Some(long) = long_at(doing).filter(|long| *long > now) {
                                 due = Some(due.map_or(long, |due| due.min(long)));
@@ -7356,44 +7344,55 @@ impl SidebarState {
                                 );
                             let (marked, ran) = shell.unzip();
                             let ran = ran.flatten().filter(|command| !command.trim().is_empty());
-                            let label = match terminal.orchestrator {
-                                Some(orch) => orchestrator_label(orch.role).to_owned(),
-                                None => ran.unwrap_or_else(|| label(None, terminal)),
-                            };
-                            assert!(!label.trim().is_empty(), "a view label is non-empty");
-                            Shows {
-                                terminal,
-                                marked,
-                                label,
-                                unread,
-                            }
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| ran.unwrap_or_else(|| label(None, terminal)));
+                            (marked, default_label)
                         } else {
-                            let label = match terminal.orchestrator {
-                                Some(orch) => orchestrator_label(orch.role).to_owned(),
-                                None => label(None, terminal),
-                            };
-                            Shows {
-                                terminal,
-                                marked: None,
-                                label,
-                                unread,
-                            }
+                            let default_label = terminal
+                                .orchestrator
+                                .is_none()
+                                .then(|| label(None, terminal));
+                            (None, default_label)
+                        };
+                        let label = match terminal.orchestrator {
+                            Some(orchestrator) => orchestrator_label(orchestrator.role).to_owned(),
+                            None => default_label
+                                .expect("non-orchestrator views always compute a label"),
+                        };
+                        assert!(!label.trim().is_empty(), "a view label is non-empty");
+                        let shows = Shows {
+                            terminal,
+                            marked,
+                            label,
+                            unread,
                         };
                         let replaced = titles.insert(shows.terminal.id, shows.label.clone());
                         assert!(
                             replaced.is_none(),
                             "each view in a worktree has a distinct id"
                         );
-                        if let Some(orch) = terminal.orchestrator {
+                        if let Some(orchestrator) = terminal.orchestrator {
                             let pinned = PinnedOrchestrator::Live {
                                 worktree: &worktree.place,
                                 worktree_name: &worktree.name,
                                 shows,
-                                orch,
+                                orchestrator,
                             };
-                            match orch.role {
-                                Role::MainOrchestrator => main_pinned = Some(pinned),
-                                Role::ProjectOrchestrator => project_pinned = Some(pinned),
+                            match orchestrator.role {
+                                Role::MainOrchestrator => {
+                                    assert!(
+                                        main_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one main orchestrator"
+                                    );
+                                }
+                                Role::ProjectOrchestrator => {
+                                    assert!(
+                                        project_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one project orchestrator"
+                                    );
+                                }
                             }
                         } else {
                             by_view.push(shows);
@@ -7406,16 +7405,26 @@ impl SidebarState {
                             replaced.is_none(),
                             "each view in a worktree has a distinct id"
                         );
-                        if let Some(orch) = sleeping.orchestrator {
+                        if let Some(orchestrator) = sleeping.orchestrator {
                             let pinned = PinnedOrchestrator::Sleeping {
                                 worktree: &worktree.place,
                                 worktree_name: &worktree.name,
                                 sleeping,
-                                orch,
+                                orchestrator,
                             };
-                            match orch.role {
-                                Role::MainOrchestrator => main_pinned = Some(pinned),
-                                Role::ProjectOrchestrator => project_pinned = Some(pinned),
+                            match orchestrator.role {
+                                Role::MainOrchestrator => {
+                                    assert!(
+                                        main_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one main orchestrator"
+                                    );
+                                }
+                                Role::ProjectOrchestrator => {
+                                    assert!(
+                                        project_pinned.replace(pinned).is_none(),
+                                        "each project holds at most one project orchestrator"
+                                    );
+                                }
                             }
                         }
                     }
@@ -7429,6 +7438,13 @@ impl SidebarState {
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
+                    if main_only {
+                        assert!(
+                            by_view.is_empty(),
+                            "a main-orchestrator-only project holds no non-orchestrator live views"
+                        );
+                        continue;
+                    }
                     let watch_badge = find_watched_review(
                         &watched_reviews,
                         pull_requests.get(worktree.folder.as_str()),
@@ -7479,7 +7495,7 @@ impl SidebarState {
                                     label,
                                     unread,
                                 },
-                            orch,
+                            orchestrator,
                         } => {
                             let dir = terminal.cwd.as_str();
                             let (found, hits) = finder
@@ -7503,7 +7519,7 @@ impl SidebarState {
                                 icon: Some(icons::ORCHESTRATOR),
                                 label,
                                 hits: hits.unwrap_or_default(),
-                                orchestrator: Some(orch),
+                                orchestrator: Some(orchestrator),
                             };
                             Some(BuiltPinned { row, found, here })
                         }
@@ -7511,7 +7527,7 @@ impl SidebarState {
                             worktree,
                             worktree_name,
                             sleeping,
-                            orch,
+                            orchestrator,
                         } => {
                             let label = sleeping.label();
                             let dir = sleeping.cwd.as_str();
@@ -7537,7 +7553,7 @@ impl SidebarState {
                                 label,
                                 since: sleeping.since,
                                 hits: hits.unwrap_or_default(),
-                                orchestrator: Some(orch),
+                                orchestrator: Some(orchestrator),
                             };
                             Some(BuiltPinned {
                                 row,
@@ -7547,15 +7563,20 @@ impl SidebarState {
                         }
                     }
                 };
+                let mut main_orch_here = false;
                 if let Some(pinned) = main_pinned
-                    && let Some(BuiltPinned { row, found, .. }) = build_pinned(pinned, false)
+                    && let Some(BuiltPinned { row, found, here }) = build_pinned(pinned, false)
                 {
+                    main_orch_here = here;
                     if let Some((at, fit)) = found {
                         weigh(at, fit);
                     }
-                    main_orchestrator = Some(row);
+                    assert!(
+                        main_orchestrator.replace(row).is_none(),
+                        "each machine holds at most one main orchestrator"
+                    );
                 }
-                if known.is_main_orchestrator_only() {
+                if main_only {
                     continue;
                 }
                 let (named, name_hits) = finder
@@ -7792,7 +7813,7 @@ impl SidebarState {
                     project: known.project.clone(),
                     hits: name_hits.unwrap_or_default(),
                     under,
-                    here: project_here && !project_orch_here,
+                    here: project_here && !project_orch_here && !main_orch_here,
                     colour,
                     badges: ProjectBadges::of_hidden(tally, worktrees_tally, under.folded()),
                 });
@@ -7851,15 +7872,26 @@ impl SidebarState {
         self.here_row = self.here_spot().and_then(|spot| self.row_for(&spot));
         self.place_making();
         let gone = |spot: Spot| self.row_of(&spot).is_none();
+        let unmovable = |spot: Spot| {
+            self.row_of(&spot)
+                .is_none_or(|at| self.rows[at].is_pinned_orchestrator())
+        };
         let reordered_gone =
-            matches!(self.modes.mode(), Mode::Reorder(movable) if gone(movable.spot()));
+            matches!(self.modes.mode(), Mode::Reorder(movable) if unmovable(movable.spot()));
         let lifted_gone = matches!(
             self.viewport.moving(),
-            Some(Moving::Lifted(Lift { lifted: movable, .. })) if gone(movable.spot())
+            Some(Moving::Lifted(Lift { lifted: movable, .. })) if unmovable(movable.spot())
         );
         let down_gone = matches!(
             self.viewport.moving(),
             Some(Moving::Down { on, .. }) if on.spot().is_some_and(gone)
+        );
+        let down_pinned = matches!(
+            self.viewport.moving(),
+            Some(Moving::Down {
+                on: Pressed::Movable(movable),
+                ..
+            }) if unmovable(movable.spot())
         );
         if reordered_gone {
             let _ = self.modes.unselect();
@@ -7869,6 +7901,11 @@ impl SidebarState {
                 *moving = Moving::Still;
             } else if down_gone && let Moving::Down { on, .. } = moving {
                 *on = Pressed::Space;
+            } else if down_pinned
+                && let Moving::Down { on, .. } = moving
+                && let Some(spot) = on.spot()
+            {
+                *on = Pressed::Row(spot);
             }
         }
         if let Some(Lit::Closing { spot, landing, .. }) = &self.lit
@@ -8976,6 +9013,7 @@ impl SidebarState {
                 let first = self.row_of(&project).map_or(self.rows.len(), |at| at + 1);
                 let rows = self.rows.iter().enumerate().skip(first);
                 let rows = rows.take_while(|(_, row)| match row {
+                    row if row.orchestrator_role() == Some(Role::MainOrchestrator) => false,
                     Row::Worktree { .. }
                     | Row::View { .. }
                     | Row::Sleeping { .. }
@@ -13709,14 +13747,10 @@ fn row_lines(
             icon,
             label,
             hits,
-            orchestrator,
             ..
         } => {
             let mark = marked.as_ref().map(|marked| &marked.mark);
-            let since = match orchestrator {
-                Some(orch) => orch.status.and_then(|status| status.last_pass),
-                None => marked.as_ref().and_then(|marked| marked.since),
-            };
+            let since = row.since();
             let age = shed_age(since.map_or_default(|since| age(since, now)), label, width);
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let dotted = dotted(*unread, marked.as_ref());
@@ -13771,15 +13805,10 @@ fn row_lines(
             rest,
             icon,
             label,
-            since,
             hits,
-            orchestrator,
             ..
         } => {
-            let shown_since = match orchestrator {
-                Some(orch) => orch.status.and_then(|status| status.last_pass),
-                None => Some(*since),
-            };
+            let shown_since = row.since();
             let age = shed_age(
                 shown_since.map_or_default(|since| age(since, now)),
                 label,
@@ -30419,6 +30448,54 @@ mod tests {
                 "orch:garimpo · Orchestrator:✓:30s",
                 "wt:garimpo/main:[garimpo/main]",
             ]
+        );
+    }
+
+    #[test]
+    fn promoting_a_view_to_orchestrator_cancels_active_reorder() {
+        let mut sidebar = fresh();
+        let make_host = |promoted: bool| {
+            let second = if promoted {
+                orchestrator_terminal(20, 12, "/w/lune/main", Role::ProjectOrchestrator, Some(100))
+            } else {
+                regular_terminal(20, 12, "/w/lune/main", "claude")
+            };
+            let lune = api::Project {
+                id: 20,
+                name: "lune".to_owned(),
+                dir: "/w/lune".to_owned(),
+                holds: Some(api::project::Holds::Clone(api::project::Clone {
+                    worktrees: vec![clone_worktree(
+                        20,
+                        0,
+                        "main",
+                        "/w/lune/main",
+                        vec![regular_terminal(20, 11, "/w/lune/main", "fish"), second],
+                    )],
+                    listing: None,
+                })),
+                ..api::Project::default()
+            };
+            Host {
+                projects: Some(api::Projects {
+                    held: Some(api::projects::Held::Kept(api::projects::Kept {
+                        projects: vec![lune],
+                        version: None,
+                    })),
+                }),
+                ..Host::default()
+            }
+        };
+        sidebar.hear(make_host(false));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 12)));
+        sidebar.key(&char('v'), moment(160_000));
+        assert!(matches!(sidebar.state().modes.mode(), Mode::Reorder(_)));
+
+        sidebar.hear(make_host(true));
+        assert!(
+            !matches!(sidebar.state().modes.mode(), Mode::Reorder(_)),
+            "promoting a selected view to orchestrator exits reorder mode"
         );
     }
 }

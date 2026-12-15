@@ -737,16 +737,43 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator
     let mut main_orchestrator = None;
     let mut projects = Vec::with_capacity(kept.projects.len());
     for it in &kept.projects {
-        let (project, main_orch, main_only) =
-            project_of(seat.name, it, &checkouts, &conflicts, noting);
-        if let Some(orch) = main_orch {
-            main_orchestrator = Some(orch);
-        }
-        if !main_only {
-            projects.push(project);
+        match project_of(
+            seat.name,
+            it,
+            &checkouts,
+            &conflicts,
+            noting,
+            main_orchestrator.is_some(),
+        ) {
+            BuiltProject::MainOnly(pinned) => {
+                assert!(
+                    main_orchestrator.replace(pinned).is_none(),
+                    "at most one main orchestrator is pinned per machine"
+                );
+            }
+            BuiltProject::Project {
+                project,
+                main_orchestrator: main_orch,
+            } => {
+                if let Some(pinned) = main_orch {
+                    assert!(
+                        main_orchestrator.replace(pinned).is_none(),
+                        "at most one main orchestrator is pinned per machine"
+                    );
+                }
+                projects.push(*project);
+            }
         }
     }
     (Held::Kept { projects }, main_orchestrator)
+}
+
+enum BuiltProject {
+    MainOnly(PinnedOrchestrator),
+    Project {
+        project: Box<Project>,
+        main_orchestrator: Option<PinnedOrchestrator>,
+    },
 }
 
 fn project_of(
@@ -755,7 +782,8 @@ fn project_of(
     checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
-) -> (Project, Option<PinnedOrchestrator>, bool) {
+    has_main: bool,
+) -> BuiltProject {
     let tag = ProjectTag {
         id: project.id,
         name: project.name.clone(),
@@ -766,14 +794,25 @@ fn project_of(
     let mut take_pinned = |worktree: &mut Worktree| {
         let mut kept = Vec::with_capacity(worktree.views.len());
         for view in std::mem::take(&mut worktree.views) {
-            if let Some(orch) = view.orchestrator {
+            let pin = view
+                .orchestrator
+                .and_then(|orchestrator| match orchestrator.role {
+                    OrchestratorRole::Main if !has_main && main_orchestrator.is_none() => {
+                        Some(OrchestratorRole::Main)
+                    }
+                    OrchestratorRole::Project if project_orchestrator.is_none() => {
+                        Some(OrchestratorRole::Project)
+                    }
+                    OrchestratorRole::Main | OrchestratorRole::Project => None,
+                });
+            if let Some(role) = pin {
                 let pinned = PinnedOrchestrator {
                     project: tag.clone(),
                     worktree: worktree.id,
                     worktree_name: worktree.name.clone(),
                     view,
                 };
-                match orch.role {
+                match role {
                     OrchestratorRole::Main => main_orchestrator = Some(pinned),
                     OrchestratorRole::Project => project_orchestrator = Some(pinned),
                 }
@@ -783,14 +822,24 @@ fn project_of(
         }
         worktree.views = kept;
     };
-    let mut main_only = false;
     let holds = match &project.holds {
         Some(project::Holds::Folder(worktree)) => {
             let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
             take_pinned(&mut worktree);
-            main_only = main_orchestrator.is_some()
-                && project_orchestrator.is_none()
-                && worktree.views.is_empty();
+            if project_orchestrator.is_none()
+                && worktree.views.is_empty()
+                && matches!(worktree.flow, WorktreeFlow::None)
+                && let Some(pinned) = main_orchestrator.take()
+            {
+                assert!(
+                    pinned
+                        .view
+                        .orchestrator
+                        .is_some_and(|orch| orch.role == OrchestratorRole::Main),
+                    "a main-only project pins the main orchestrator"
+                );
+                return BuiltProject::MainOnly(pinned);
+            }
             Holds::Folder { worktree }
         }
         Some(project::Holds::Clone(clone)) => {
@@ -825,7 +874,10 @@ fn project_of(
         holds,
         tally: Tally::default(),
     };
-    (built, main_orchestrator, main_only)
+    BuiltProject::Project {
+        project: Box::new(built),
+        main_orchestrator,
+    }
 }
 
 fn worktree_of(
@@ -2865,5 +2917,76 @@ mod tests {
                 .machine(),
             "other"
         );
+    }
+
+    #[test]
+    fn duplicate_orchestrators_on_phone_keep_first_pinned_without_dropping_extra_views() {
+        let orch = |id: u32, role: api::TerminalRole| api::Terminal {
+            id: u64::from(id),
+            found: Some(terminal::Found::Key(key(id))),
+            folder: "/w/lune/main".to_owned(),
+            role: Some(role.into()),
+            ..api::Terminal::default()
+        };
+        let first_main = api::Project {
+            id: 40,
+            name: "MainA".to_owned(),
+            dir: "/state/MainA".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "MainA".to_owned(),
+                folder: "/state/MainA".to_owned(),
+                terminals: vec![orch(41, api::TerminalRole::MainOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let second_main = api::Project {
+            id: 50,
+            name: "MainB".to_owned(),
+            dir: "/state/MainB".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 500,
+                name: "MainB".to_owned(),
+                folder: "/state/MainB".to_owned(),
+                terminals: vec![orch(51, api::TerminalRole::MainOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 201,
+                    name: "main".to_owned(),
+                    folder: "/w/lune/main".to_owned(),
+                    terminals: vec![
+                        orch(21, api::TerminalRole::ProjectOrchestrator),
+                        orch(22, api::TerminalRole::ProjectOrchestrator),
+                    ],
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![first_main, second_main, lune])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let machine = &model.machines[0];
+        assert_eq!(machine.main_orchestrator.as_ref().unwrap().view.id, 41);
+        let Held::Kept { projects } = &machine.held else {
+            panic!("kept projects");
+        };
+        let names: Vec<&str> = projects.iter().map(|p| p.tag.name.as_str()).collect();
+        assert_eq!(names, ["MainB", "lune"]);
+        assert_eq!(projects[0].holds.worktrees()[0].views[0].id, 51);
+        assert_eq!(projects[1].orchestrator.as_ref().unwrap().view.id, 21);
+        assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
     }
 }

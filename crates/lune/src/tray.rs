@@ -150,7 +150,6 @@ pub struct Orchestrator {
     pub worktree: WorktreeId,
     pub view: View,
     pub waiting: bool,
-    pub needs_you: bool,
     pub folder: Option<PathBuf>,
 }
 
@@ -186,7 +185,7 @@ impl Item {
     #[must_use]
     pub fn needs_you(&self) -> bool {
         match self {
-            Item::Orchestrator(orchestrator) => orchestrator.needs_you,
+            Item::Orchestrator(orchestrator) => orchestrator.waiting,
             Item::Worktree(worktree) => worktree.needs_you,
         }
     }
@@ -1963,7 +1962,6 @@ mod tests {
                 age: Some("2m".to_owned()),
             },
             waiting: true,
-            needs_you: true,
             folder: None,
         });
         let lune_orch = Item::Orchestrator(Orchestrator {
@@ -1978,7 +1976,6 @@ mod tests {
                 age: Some("4m".to_owned()),
             },
             waiting: false,
-            needs_you: false,
             folder: None,
         });
         let lune_main =
