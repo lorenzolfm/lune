@@ -110,8 +110,7 @@ in
           xargs -0 -r swift-check || status=1
         git ls-files -z --cached --others --exclude-standard 'crates/*.ts' |
           xargs -0 -r lune-typescript || status=1
-        git ls-files -z --cached --others --exclude-standard '.github/workflows/*.yml' '.github/workflows/*.yaml' |
-          xargs -0 -r lune-workflows || status=1
+        lune-workflows || status=1
         breaking || status=1
         exit "$status"
         ;;

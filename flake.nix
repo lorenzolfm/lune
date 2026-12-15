@@ -952,18 +952,21 @@
               in
               markerCheck "lune-workflows"
                 {
+                  nativeBuildInputs = [ pkgs.git ];
                   src = pkgs.lib.fileset.toSource {
                     root = ./.;
                     fileset = pkgs.lib.fileset.unions [
                       ./.github/workflows
                       ./.github/actionlint.yaml
+                      (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
                     ];
                   };
                 }
                 ''
-                  cd "$src"
-                  find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print0 |
-                    ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe workflows}
+                  cp -R "$src/." .
+                  git init --quiet
+                  git add --force .
+                  ${pkgs.lib.getExe workflows}
                   touch "$out"
                 '';
           };
