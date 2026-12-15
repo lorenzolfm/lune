@@ -3546,12 +3546,17 @@ impl Actor {
                 })
                 .ok()
                 .flatten();
-                let _ = tx.send(WorkerDone {
-                    worktree,
-                    generation,
-                    report: WorkerReport::TrustCheck(detected),
-                    slot: Some(slot),
-                });
+                if tx
+                    .send(WorkerDone {
+                        worktree,
+                        generation,
+                        report: WorkerReport::TrustCheck(detected),
+                        slot: Some(slot),
+                    })
+                    .is_err()
+                {
+                    log::say("flows actor stopped before trust check finished");
+                }
             });
         if let Err(error) = spawned {
             self.trust_check_in_flight.remove(&worktree);

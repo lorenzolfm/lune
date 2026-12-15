@@ -6195,12 +6195,18 @@ impl FlowRun {
 
     #[must_use]
     pub fn active_trust_check_view(&self) -> Option<ViewId> {
+        if self.harness == FlowHarness::Pi {
+            return None;
+        }
         match &self.phase {
-            FlowPhase::WaitingInteractive { view, .. } => Some(*view),
+            FlowPhase::WaitingInteractive {
+                view,
+                session_id: None,
+            } => Some(*view),
             FlowPhase::RunningStage(step)
             | FlowPhase::Landing(
                 LandState::FixingChecks { step, .. } | LandState::ResolvingRebase { step, .. },
-            ) => step.view,
+            ) if step.session_id.is_none() => step.view,
             _ => None,
         }
     }
@@ -15870,5 +15876,41 @@ mod tests {
             panic!("expected paused flow, got {:?}", exited.phase());
         };
         assert_eq!(paused.reason(), PauseReason::TrustPrompt);
+    }
+
+    #[test]
+    fn active_trust_check_view_stops_after_session_capture_and_skips_pi() {
+        let spec = FlowSpec::default_spec();
+        let (mut claude, _) = FlowRun::start(
+            wt(1),
+            spec.clone(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        let step_view = view(40);
+        claude.handle(FlowEvent::ViewOpened { view: step_view });
+        assert_eq!(claude.active_trust_check_view(), Some(step_view));
+        claude.handle(FlowEvent::SessionCaptured {
+            view: step_view,
+            session_id: "sess-1".to_owned(),
+        });
+        assert_eq!(claude.active_trust_check_view(), None);
+
+        let (mut pi, _) = FlowRun::start(
+            wt(2),
+            spec,
+            FlowMode::Unattended,
+            FlowHarness::Pi,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        pi.handle(FlowEvent::ViewOpened { view: view(41) });
+        assert_eq!(pi.active_trust_check_view(), None);
     }
 }

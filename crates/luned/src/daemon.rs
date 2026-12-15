@@ -1400,17 +1400,20 @@ impl Daemon for Host {
             let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
                 .map_err(PreconditionFailed::new)?;
             if let prunes::Pruned::Went(outcomes) = &pruned {
-                let trust = crate::trust::TrustStore::system();
-                for outcome in outcomes {
-                    if matches!(outcome.came, prunes::Came::Gone | prunes::Came::WentBut(_))
-                        && let Ok(folder) = Dir::parse(&outcome.folder)
-                        && let Err(error) = trust.untrust_worktree(&folder)
-                    {
-                        log::say(&format!(
-                            "prune: removing trust for {}: {error}",
-                            folder.as_str()
-                        ));
-                    }
+                let dropped: Vec<Dir> = outcomes
+                    .iter()
+                    .filter(|outcome| {
+                        matches!(outcome.came, prunes::Came::Gone | prunes::Came::WentBut(_))
+                    })
+                    .filter_map(|outcome| Dir::parse(&outcome.folder).ok())
+                    .collect();
+                if !dropped.is_empty()
+                    && let Err(error) =
+                        crate::trust::TrustStore::system().untrust_worktrees(&dropped)
+                {
+                    log::say(&format!(
+                        "prune: removing trust for pruned worktrees: {error}"
+                    ));
                 }
             }
             Ok::<_, PreconditionFailed>(PruneResponse::from(&pruned))
@@ -3832,45 +3835,64 @@ impl Host {
         let Some(target) = target else {
             return;
         };
-        let trust = crate::trust::TrustStore::system();
-        match target {
-            crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
-                let Ok(canonical) = fs::canonicalize(&cwd) else {
-                    return;
-                };
-                let Some(cwd_str) = canonical.to_str() else {
-                    return;
-                };
-                let Ok(cwd_dir) = Dir::parse(cwd_str) else {
-                    return;
-                };
+        let worktrees = match &target {
+            crate::asks::AskTrustTarget::WorktreeCwd { .. } => {
                 let Ok(worktrees) = self.ask(Command::WorktreeFolders).await else {
                     return;
                 };
-                let Some(root) = worktrees
-                    .into_iter()
-                    .find(|wt| wt.below(&cwd_dir).is_some())
-                else {
-                    return;
-                };
-                if let Err(error) = trust.trust_folder(harness, &cwd_dir, Some(&root)) {
-                    log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
+                Some(worktrees)
+            }
+            crate::asks::AskTrustTarget::BareFolder { .. } => None,
+        };
+        let joined = tokio::task::spawn_blocking(move || {
+            let trust = crate::trust::TrustStore::system();
+            match target {
+                crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
+                    let Ok(canonical) = fs::canonicalize(&cwd) else {
+                        return;
+                    };
+                    let Some(cwd_str) = canonical.to_str() else {
+                        return;
+                    };
+                    let Ok(cwd_dir) = Dir::parse(cwd_str) else {
+                        return;
+                    };
+                    let Some(root) = worktrees
+                        .into_iter()
+                        .flatten()
+                        .find(|wt| wt.below(&cwd_dir).is_some())
+                    else {
+                        return;
+                    };
+                    let Some(trust_target) =
+                        crate::trust::TrustTarget::in_worktree(cwd_dir.clone(), root)
+                    else {
+                        return;
+                    };
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
+                    }
+                }
+                crate::asks::AskTrustTarget::BareFolder { harness } => {
+                    let Ok(bare) = crate::headless::bare_folder() else {
+                        return;
+                    };
+                    let Some(bare_str) = bare.to_str() else {
+                        return;
+                    };
+                    let Ok(bare_dir) = Dir::parse(bare_str) else {
+                        return;
+                    };
+                    let trust_target = crate::trust::TrustTarget::standalone(bare_dir.clone());
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
+                    }
                 }
             }
-            crate::asks::AskTrustTarget::BareFolder { harness } => {
-                let Ok(bare) = crate::headless::bare_folder() else {
-                    return;
-                };
-                let Some(bare_str) = bare.to_str() else {
-                    return;
-                };
-                let Ok(bare_dir) = Dir::parse(bare_str) else {
-                    return;
-                };
-                if let Err(error) = trust.trust_folder(harness, &bare_dir, None) {
-                    log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
-                }
-            }
+        })
+        .await;
+        if let Err(error) = joined {
+            log::say(&format!("ask: trust task failed: {error}"));
         }
     }
 

@@ -1381,6 +1381,7 @@ fn drain_stderr(
     let mut scratch = [0u8; STDERR_DRAIN_CHUNK_BYTES];
     let mut ended = false;
     let mut notified = false;
+    let mut pending_prompt: Option<luned::choices::TrustPrompt> = None;
     for _ in 0..STDERR_DRAIN_CHUNKS_MAX {
         let read = stderr.read(&mut scratch)?;
         if read == 0 {
@@ -1388,14 +1389,30 @@ fn drain_stderr(
             break;
         }
         let room = STDERR_BYTES_MAX.saturating_sub(captured.len());
-        captured.extend_from_slice(&scratch[..read.min(room)]);
-        if !notified && let Some(tx) = notify {
-            let text = String::from_utf8_lossy(&captured);
-            if let Some(prompt) = luned::choices::detect_trust_prompt_text(&text) {
-                let _ = tx.try_send(LineItem::StderrTrustPrompt(prompt));
-                notified = true;
+        let added = read.min(room);
+        captured.extend_from_slice(&scratch[..added]);
+        if let Some(tx) = notify
+            && !notified
+        {
+            if pending_prompt.is_none() && added > 0 {
+                let text = String::from_utf8_lossy(&captured);
+                pending_prompt = luned::choices::detect_trust_prompt_text(&text);
+            }
+            if let Some(prompt) = pending_prompt {
+                match tx.try_send(LineItem::StderrTrustPrompt(prompt)) {
+                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                        notified = true;
+                        pending_prompt = None;
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                }
             }
         }
+    }
+    if let (Some(tx), Some(prompt)) = (notify, pending_prompt)
+        && !notified
+    {
+        let _closed_or_full = tx.try_send(LineItem::StderrTrustPrompt(prompt));
     }
     assert!(captured.len() <= STDERR_BYTES_MAX);
     if !ended {
@@ -3662,5 +3679,44 @@ mod tests {
                 "agy stopped at a folder trust prompt"
             ))
         );
+    }
+
+    #[test]
+    fn drain_stderr_retries_trust_prompt_notification_when_channel_is_full() {
+        struct ChunkedReader<'a> {
+            chunks: &'a [&'a [u8]],
+            index: usize,
+            rx: &'a mpsc::Receiver<LineItem>,
+        }
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.index == 1 {
+                    assert!(matches!(self.rx.try_recv(), Ok(LineItem::Line(_))));
+                }
+                let Some(chunk) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<LineItem>(1);
+        tx.send(LineItem::Line("queued".to_owned())).unwrap();
+        let reader = ChunkedReader {
+            chunks: &[b"Trust this folder?\n", b"waiting...\n"],
+            index: 0,
+            rx: &rx,
+        };
+        let drained = drain_stderr(reader, Some(&tx)).unwrap();
+        assert!(drained.contains("Trust this folder?"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(LineItem::StderrTrustPrompt(
+                luned::choices::TrustPrompt::FolderTrust
+            ))
+        ));
     }
 }

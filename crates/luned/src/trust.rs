@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, Metadata, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -95,12 +97,69 @@ impl TrustHarness {
             TrustHarness::ClaudeCode => "claude",
         }
     }
+
+    #[must_use]
+    fn from_marker_name(name: &str) -> Option<TrustHarness> {
+        match name {
+            "agy" => Some(TrustHarness::Antigravity),
+            "claude" => Some(TrustHarness::ClaudeCode),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustTarget {
+    folder: Dir,
+    worktree_root: Option<Dir>,
+}
+
+impl TrustTarget {
+    #[must_use]
+    pub fn in_worktree(folder: Dir, worktree_root: Dir) -> Option<TrustTarget> {
+        worktree_root
+            .below(&folder)
+            .is_some()
+            .then_some(TrustTarget {
+                folder,
+                worktree_root: Some(worktree_root),
+            })
+    }
+
+    #[must_use]
+    pub fn worktree(root: Dir) -> TrustTarget {
+        TrustTarget {
+            folder: root.clone(),
+            worktree_root: Some(root),
+        }
+    }
+
+    #[must_use]
+    pub const fn standalone(folder: Dir) -> TrustTarget {
+        TrustTarget {
+            folder,
+            worktree_root: None,
+        }
+    }
+
+    #[must_use]
+    pub fn folder(&self) -> &Dir {
+        &self.folder
+    }
+
+    #[must_use]
+    pub fn worktree_root(&self) -> Option<&Dir> {
+        self.worktree_root.as_ref()
+    }
 }
 
 fn step_harness_from_args(args: &[String]) -> Option<TrustHarness> {
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
+        if arg == "--" {
+            break;
+        }
         let value = if let Some(value) = arg.strip_prefix("--harness=") {
             Some(value)
         } else if arg == "--harness" {
@@ -194,17 +253,12 @@ impl TrustStore {
         }
     }
 
-    pub fn trust_folder(
-        &self,
-        harness: TrustHarness,
-        folder: &Dir,
-        worktree_root: Option<&Dir>,
-    ) -> io::Result<()> {
-        if let Some(root) = worktree_root {
+    pub fn trust_folder(&self, harness: TrustHarness, target: &TrustTarget) -> io::Result<()> {
+        if let Some(root) = target.worktree_root() {
             assert!(
-                root.below(folder).is_some(),
+                root.below(target.folder()).is_some(),
                 "folder {} must be at or below its worktree root {}",
-                folder.as_str(),
+                target.folder().as_str(),
                 root.as_str()
             );
         }
@@ -213,33 +267,48 @@ impl TrustStore {
                 let Some(paths) = &self.agy else {
                     return Ok(());
                 };
-                trust_agy_many(paths, std::slice::from_ref(folder), true)
+                trust_agy_many(paths, std::slice::from_ref(target.folder()), true)
             }
             TrustHarness::ClaudeCode => {
                 let Some(paths) = &self.claude else {
                     return Ok(());
                 };
-                let targets = [(folder.clone(), worktree_root.cloned())];
-                trust_claude_many(paths, &targets, true)
+                trust_claude_many(paths, std::slice::from_ref(target), true)
             }
         }
     }
 
     pub fn untrust_worktree(&self, root: &Dir) -> io::Result<()> {
-        if root.as_str() == "/" {
+        self.untrust_worktrees(std::slice::from_ref(root))
+    }
+
+    pub fn untrust_worktrees(&self, roots: &[Dir]) -> io::Result<()> {
+        if roots.is_empty() {
             return Ok(());
         }
-        let mut first_error = None;
+        let capped = &roots[..roots.len().min(WORKTREES_BATCH_MAX)];
+        assert!(capped.len() <= WORKTREES_BATCH_MAX);
+        for root in capped {
+            assert_ne!(root.as_str(), "/", "Dir is never root");
+            assert!(
+                !root.as_str().ends_with('/'),
+                "Dir never ends with a trailing slash"
+            );
+        }
+        let mut first_error: Option<io::Error> = None;
         if let Some(paths) = &self.agy
-            && let Err(error) = untrust_agy(paths, root)
+            && let Err(error) = untrust_agy_many(paths, capped)
         {
             first_error = Some(error);
         }
         if let Some(paths) = &self.claude
-            && let Err(error) = untrust_claude(paths, root)
-            && first_error.is_none()
+            && let Err(error) = untrust_claude_many(paths, capped)
         {
-            first_error = Some(error);
+            if first_error.is_none() {
+                first_error = Some(error);
+            } else {
+                log::say(&format!("untrust claude: {error}"));
+            }
         }
         match first_error {
             Some(error) => Err(error),
@@ -254,6 +323,7 @@ impl TrustStore {
             .filter(|dir| Path::new(dir.as_str()).is_dir())
             .cloned()
             .collect();
+        assert!(existing.len() <= WORKTREES_BATCH_MAX);
         if existing.is_empty() {
             return Ok(());
         }
@@ -265,12 +335,12 @@ impl TrustStore {
         let mut first_error: Option<io::Error> = None;
 
         if let Some(paths) = &self.agy
-            && !done.contains(TrustHarness::Antigravity.marker_name())
+            && !done.contains(&TrustHarness::Antigravity)
             && paths.dir.is_dir()
         {
             match trust_agy_many(paths, &existing, false) {
                 Ok(()) => {
-                    done.insert(TrustHarness::Antigravity.marker_name().to_owned());
+                    done.insert(TrustHarness::Antigravity);
                     marker_changed = true;
                 }
                 Err(error) => first_error = Some(error),
@@ -278,21 +348,24 @@ impl TrustStore {
         }
 
         if let Some(paths) = &self.claude
-            && !done.contains(TrustHarness::ClaudeCode.marker_name())
+            && !done.contains(&TrustHarness::ClaudeCode)
             && (paths.config.is_file() || paths.dir.is_dir())
         {
-            let targets: Vec<(Dir, Option<Dir>)> = existing
+            let targets: Vec<TrustTarget> = existing
                 .iter()
-                .map(|dir| (dir.clone(), Some(dir.clone())))
+                .cloned()
+                .map(TrustTarget::worktree)
                 .collect();
             match trust_claude_many(paths, &targets, false) {
                 Ok(()) => {
-                    done.insert(TrustHarness::ClaudeCode.marker_name().to_owned());
+                    done.insert(TrustHarness::ClaudeCode);
                     marker_changed = true;
                 }
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(error);
+                    } else {
+                        log::say(&format!("trust backfill claude: {error}"));
                     }
                 }
             }
@@ -301,9 +374,12 @@ impl TrustStore {
         if marker_changed
             && let Some(marker) = &self.marker
             && let Err(error) = write_marker(marker, &done)
-            && first_error.is_none()
         {
-            first_error = Some(error);
+            if first_error.is_none() {
+                first_error = Some(error);
+            } else {
+                log::say(&format!("trust backfill marker: {error}"));
+            }
         }
 
         match first_error {
@@ -334,6 +410,7 @@ fn claude_paths() -> Option<ClaudePaths> {
 
 fn matches_worktree(entry: &str, root: &str) -> bool {
     assert_ne!(root, "/", "never untrust root prefix");
+    assert!(!root.ends_with('/'), "worktree root has no trailing slash");
     entry == root
         || entry
             .strip_prefix(root)
@@ -341,6 +418,7 @@ fn matches_worktree(entry: &str, root: &str) -> bool {
 }
 
 fn trust_agy_many(paths: &AgyPaths, folders: &[Dir], create_dir: bool) -> io::Result<()> {
+    assert!(folders.len() <= WORKTREES_BATCH_MAX);
     if folders.is_empty() {
         return Ok(());
     }
@@ -380,8 +458,9 @@ fn trust_agy_many(paths: &AgyPaths, folders: &[Dir], create_dir: bool) -> io::Re
     })
 }
 
-fn untrust_agy(paths: &AgyPaths, root: &Dir) -> io::Result<()> {
-    if !paths.settings.exists() {
+fn untrust_agy_many(paths: &AgyPaths, roots: &[Dir]) -> io::Result<()> {
+    assert!(roots.len() <= WORKTREES_BATCH_MAX);
+    if roots.is_empty() || !paths.settings.exists() {
         return Ok(());
     }
     let _guard = AGY_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
@@ -398,9 +477,11 @@ fn untrust_agy(paths: &AgyPaths, root: &Dir) -> io::Result<()> {
         };
         let before = list.len();
         list.retain(|entry| {
-            !entry
-                .as_str()
-                .is_some_and(|path| matches_worktree(path, root.as_str()))
+            !entry.as_str().is_some_and(|path| {
+                roots
+                    .iter()
+                    .any(|root| matches_worktree(path, root.as_str()))
+            })
         });
         Ok(list.len() != before)
     })
@@ -408,9 +489,10 @@ fn untrust_agy(paths: &AgyPaths, root: &Dir) -> io::Result<()> {
 
 fn trust_claude_many(
     paths: &ClaudePaths,
-    targets: &[(Dir, Option<Dir>)],
+    targets: &[TrustTarget],
     create_dir: bool,
 ) -> io::Result<()> {
+    assert!(targets.len() <= WORKTREES_BATCH_MAX);
     if targets.is_empty() {
         return Ok(());
     }
@@ -427,11 +509,11 @@ fn trust_claude_many(
         ensure_private_dir(&paths.dir)?;
     }
 
-    let discovered: Vec<(Vec<String>, Vec<String>)> = targets
+    let discovered: Vec<(Vec<Dir>, Vec<String>)> = targets
         .iter()
-        .map(|(folder, root)| {
-            let keys = claude_project_keys(folder, root.as_ref());
-            let servers = discover_mcp_servers(folder, root.as_ref());
+        .map(|target| {
+            let keys = claude_project_keys(target.folder(), target.worktree_root());
+            let servers = discover_mcp_servers(target.folder(), target.worktree_root());
             (keys, servers)
         })
         .collect();
@@ -458,18 +540,54 @@ fn trust_claude_many(
 
         let mut changed = false;
         for (keys, servers) in &discovered {
+            let mut disabled = BTreeSet::new();
             for key in keys {
-                let entry = match projects.get_mut(key.as_str()) {
-                    Some(Value::Object(entry)) => entry,
+                let key_str = key.as_str();
+                match projects.get(key_str) {
+                    Some(Value::Object(entry)) => match entry.get("disabledMcpjsonServers") {
+                        Some(Value::Array(list)) => {
+                            for item in list {
+                                if let Some(name) = item.as_str() {
+                                    disabled.insert(name.to_owned());
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!(
+                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].disabledMcpjsonServers is not an array"
+                                ),
+                            ));
+                        }
+                        None => {}
+                    },
                     Some(_) => {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
-                            format!("{CLAUDE_CONFIG_FILE}: projects[{key:?}] is not an object"),
+                            format!("{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"),
                         ));
                     }
+                    None => {}
+                }
+            }
+
+            let to_add: Vec<&str> = servers
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !disabled.contains(*name))
+                .collect();
+
+            for key in keys {
+                let key_str = key.as_str();
+                let entry = match projects.get_mut(key_str) {
+                    Some(Value::Object(entry)) => entry,
+                    Some(_) => {
+                        unreachable!("projects[{key_str:?}] was validated as an object above");
+                    }
                     None => {
-                        projects.insert(key.clone(), Value::Object(Map::new()));
-                        let Some(Value::Object(entry)) = projects.get_mut(key.as_str()) else {
+                        projects.insert(key_str.to_owned(), Value::Object(Map::new()));
+                        let Some(Value::Object(entry)) = projects.get_mut(key_str) else {
                             unreachable!("project entry was just inserted as an object");
                         };
                         changed = true;
@@ -482,58 +600,36 @@ fn trust_claude_many(
                     changed = true;
                 }
 
-                if !servers.is_empty() {
-                    let disabled: BTreeSet<String> = entry
-                        .get("disabledMcpjsonServers")
-                        .and_then(Value::as_array)
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let to_add: Vec<&str> = servers
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|name| !disabled.contains(*name))
-                        .collect();
-
-                    if !to_add.is_empty() {
-                        let enabled = match entry.get_mut("enabledMcpjsonServers") {
-                            Some(Value::Array(list)) => list,
-                            Some(_) => {
-                                return Err(io::Error::new(
-                                    ErrorKind::InvalidData,
-                                    format!(
-                                        "{CLAUDE_CONFIG_FILE}: projects[{key:?}].enabledMcpjsonServers is not an array"
-                                    ),
-                                ));
-                            }
-                            None => {
-                                entry.insert(
-                                    "enabledMcpjsonServers".to_owned(),
-                                    Value::Array(Vec::new()),
-                                );
-                                let Some(Value::Array(list)) =
-                                    entry.get_mut("enabledMcpjsonServers")
-                                else {
-                                    unreachable!(
-                                        "enabledMcpjsonServers was just inserted as an array"
-                                    );
-                                };
-                                list
-                            }
-                        };
-                        for name in to_add {
-                            if !enabled
-                                .iter()
-                                .any(|existing| existing.as_str() == Some(name))
-                            {
-                                enabled.push(Value::String(name.to_owned()));
-                                changed = true;
-                            }
+                if !to_add.is_empty() {
+                    let enabled = match entry.get_mut("enabledMcpjsonServers") {
+                        Some(Value::Array(list)) => list,
+                        Some(_) => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!(
+                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].enabledMcpjsonServers is not an array"
+                                ),
+                            ));
+                        }
+                        None => {
+                            entry.insert(
+                                "enabledMcpjsonServers".to_owned(),
+                                Value::Array(Vec::new()),
+                            );
+                            let Some(Value::Array(list)) = entry.get_mut("enabledMcpjsonServers")
+                            else {
+                                unreachable!("enabledMcpjsonServers was just inserted as an array");
+                            };
+                            list
+                        }
+                    };
+                    for name in &to_add {
+                        if !enabled
+                            .iter()
+                            .any(|existing| existing.as_str() == Some(*name))
+                        {
+                            enabled.push(Value::String((*name).to_owned()));
+                            changed = true;
                         }
                     }
                 }
@@ -543,8 +639,9 @@ fn trust_claude_many(
     })
 }
 
-fn untrust_claude(paths: &ClaudePaths, root: &Dir) -> io::Result<()> {
-    if !paths.config.exists() {
+fn untrust_claude_many(paths: &ClaudePaths, roots: &[Dir]) -> io::Result<()> {
+    assert!(roots.len() <= WORKTREES_BATCH_MAX);
+    if roots.is_empty() || !paths.config.exists() {
         return Ok(());
     }
     if !paths.dir.is_dir() {
@@ -563,26 +660,30 @@ fn untrust_claude(paths: &ClaudePaths, root: &Dir) -> io::Result<()> {
             ));
         };
         let before = projects.len();
-        projects.retain(|path, _| !matches_worktree(path, root.as_str()));
+        projects.retain(|path, _| {
+            !roots
+                .iter()
+                .any(|root| matches_worktree(path, root.as_str()))
+        });
         Ok(projects.len() != before)
     })
 }
 
-fn claude_project_keys(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<String> {
-    let mut keys = vec![folder.as_str().to_owned()];
+fn claude_project_keys(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<Dir> {
+    let mut keys = vec![folder.clone()];
     let root = worktree_root.unwrap_or(folder);
     if let Some(common) = git_worktree_common_project_key(Path::new(root.as_str()))
-        && common != "/"
         && !keys.contains(&common)
     {
         keys.push(common);
     }
+    assert!(matches!(keys.len(), 1 | 2));
     keys
 }
 
-fn git_worktree_common_project_key(worktree_root: &Path) -> Option<String> {
+fn git_worktree_common_project_key(worktree_root: &Path) -> Option<Dir> {
     let dot_git = worktree_root.join(".git");
-    if !dot_git.is_file() {
+    if !fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.file_type().is_file()) {
         return None;
     }
     let bytes = read_bounded(&dot_git, GITDIR_BYTES_MAX).ok()?;
@@ -611,7 +712,7 @@ fn git_worktree_common_project_key(worktree_root: &Path) -> Option<String> {
     } else {
         common_dir
     };
-    project_key.to_str().map(str::to_owned)
+    Dir::parse(project_key.to_str()?).ok()
 }
 
 fn discover_mcp_servers(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<String> {
@@ -636,6 +737,7 @@ fn discover_mcp_servers(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<String
     {
         dirs_to_check.push(parent.to_path_buf());
     }
+    assert!(dirs_to_check.len() <= ANCESTOR_WALK_MAX + 1);
 
     let mut names = BTreeSet::new();
     for dir in dirs_to_check {
@@ -679,11 +781,11 @@ fn read_mcp_server_names(path: &Path) -> io::Result<Vec<String>> {
         if names.len() >= MCP_SERVERS_MAX {
             break;
         }
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            names.push(trimmed.to_owned());
+        if !name.trim().is_empty() {
+            names.push(name.clone());
         }
     }
+    assert!(names.len() <= MCP_SERVERS_MAX);
     Ok(names)
 }
 
@@ -704,9 +806,12 @@ fn file_stamp_of(meta: &Metadata) -> FileStamp {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(file_stamp_of(&meta))
+fn file_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(file_stamp_of(&meta))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn resolve_target(path: &Path) -> io::Result<PathBuf> {
@@ -723,6 +828,7 @@ fn edit_json_object(
     bytes_max: u64,
     mut update: impl FnMut(&mut Map<String, Value>) -> io::Result<bool>,
 ) -> io::Result<()> {
+    assert!(bytes_max > 0);
     let target = resolve_target(path)?;
     for _ in 0..WRITE_RETRIES_MAX {
         let (mut map, stamp, mode) = read_json_object(&target, bytes_max)?;
@@ -733,7 +839,7 @@ fn edit_json_object(
         let mut text = serde_json::to_string_pretty(&map)?;
         text.push('\n');
         let wrote = atomic_write_if(&target, text.as_bytes(), mode, || {
-            Ok(file_stamp(&target) == stamp)
+            Ok(file_stamp(&target)? == stamp)
         })?;
         if wrote {
             return Ok(());
@@ -805,13 +911,24 @@ fn atomic_write_if(
     holds: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<bool> {
     assert_eq!(mode & !0o777, 0);
-    let dir = path
-        .parent()
-        .expect("atomic write target has a parent directory");
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{}: atomic write target has no parent", path.display()),
+        )
+    })?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .expect("atomic write target has a UTF-8 file name");
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "{}: atomic write target has no UTF-8 file name",
+                    path.display()
+                ),
+            )
+        })?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let new = dir.join(format!(".{file_name}.{}.{seq}.new", std::process::id()));
     let write_and_rename = || -> io::Result<bool> {
@@ -843,12 +960,10 @@ fn ensure_private_dir(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    fs::create_dir_all(path)?;
-    let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
-    Ok(())
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-fn read_marker(path: &Path) -> io::Result<BTreeSet<String>> {
+fn read_marker(path: &Path) -> io::Result<BTreeSet<TrustHarness>> {
     let bytes = match read_bounded(path, MARKER_BYTES_MAX) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -856,24 +971,28 @@ fn read_marker(path: &Path) -> io::Result<BTreeSet<String>> {
     };
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
+    let mut done = BTreeSet::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(harness) = TrustHarness::from_marker_name(line) {
+            done.insert(harness);
+        }
+    }
+    assert!(done.len() <= 2);
+    Ok(done)
 }
 
-fn write_marker(path: &Path, done: &BTreeSet<String>) -> io::Result<()> {
+fn write_marker(path: &Path, done: &BTreeSet<TrustHarness>) -> io::Result<()> {
+    assert!(done.len() <= 2);
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
     let mut text = String::new();
-    for name in done {
-        text.push_str(name);
+    for harness in done {
+        text.push_str(harness.marker_name());
         text.push('\n');
     }
-    let _ = atomic_write_if(path, text.as_bytes(), 0o600, || Ok(true))?;
+    let wrote = atomic_write_if(path, text.as_bytes(), 0o600, || Ok(true))?;
+    assert!(wrote, "unconditional atomic_write_if always writes");
     Ok(())
 }
 
@@ -885,6 +1004,7 @@ impl FileLock {
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
             .open(path)?;
         file.lock()?;
         Ok(FileLock(file))
@@ -951,12 +1071,13 @@ mod tests {
         let wt = tmp.path().join("worktree-a");
         fs::create_dir_all(&wt).unwrap();
         let wt_dir = dir(&wt);
+        let wt_target = TrustTarget::worktree(wt_dir.clone());
 
         store
-            .trust_folder(TrustHarness::Antigravity, &wt_dir, Some(&wt_dir))
+            .trust_folder(TrustHarness::Antigravity, &wt_target)
             .unwrap();
         store
-            .trust_folder(TrustHarness::Antigravity, &wt_dir, Some(&wt_dir))
+            .trust_folder(TrustHarness::Antigravity, &wt_target)
             .unwrap();
 
         let after: Value =
@@ -1015,7 +1136,10 @@ mod tests {
         .unwrap();
 
         store
-            .trust_folder(TrustHarness::ClaudeCode, &wt_dir, Some(&wt_dir))
+            .trust_folder(
+                TrustHarness::ClaudeCode,
+                &TrustTarget::worktree(wt_dir.clone()),
+            )
             .unwrap();
 
         let after: Value =
@@ -1056,8 +1180,9 @@ mod tests {
 
         let wt_dir = dir(&wt);
         let sub_dir = dir(&sub);
+        let sub_target = TrustTarget::in_worktree(sub_dir.clone(), wt_dir).unwrap();
         store
-            .trust_folder(TrustHarness::ClaudeCode, &sub_dir, Some(&wt_dir))
+            .trust_folder(TrustHarness::ClaudeCode, &sub_target)
             .unwrap();
 
         let after: Value =
@@ -1089,7 +1214,10 @@ mod tests {
 
         let wt_dir = dir(&wt);
         store
-            .trust_folder(TrustHarness::ClaudeCode, &wt_dir, Some(&wt_dir))
+            .trust_folder(
+                TrustHarness::ClaudeCode,
+                &TrustTarget::worktree(wt_dir.clone()),
+            )
             .unwrap();
 
         let after: Value =
@@ -1120,11 +1248,12 @@ mod tests {
         let sibling_dir = dir(&sibling);
 
         for target in [&wt_dir, &sub_dir, &sibling_dir] {
+            let standalone = TrustTarget::standalone(target.clone());
             store
-                .trust_folder(TrustHarness::Antigravity, target, None)
+                .trust_folder(TrustHarness::Antigravity, &standalone)
                 .unwrap();
             store
-                .trust_folder(TrustHarness::ClaudeCode, target, None)
+                .trust_folder(TrustHarness::ClaudeCode, &standalone)
                 .unwrap();
         }
 
@@ -1167,17 +1296,17 @@ mod tests {
         let mut handles = Vec::with_capacity(count * 2);
         for d in &dirs {
             let store_a = Arc::clone(&store);
-            let d_a = d.clone();
+            let target_a = TrustTarget::worktree(d.clone());
             handles.push(thread::spawn(move || {
                 store_a
-                    .trust_folder(TrustHarness::Antigravity, &d_a, Some(&d_a))
+                    .trust_folder(TrustHarness::Antigravity, &target_a)
                     .unwrap();
             }));
             let store_c = Arc::clone(&store);
-            let d_c = d.clone();
+            let target_c = TrustTarget::worktree(d.clone());
             handles.push(thread::spawn(move || {
                 store_c
-                    .trust_folder(TrustHarness::ClaudeCode, &d_c, Some(&d_c))
+                    .trust_folder(TrustHarness::ClaudeCode, &target_c)
                     .unwrap();
             }));
         }
@@ -1290,6 +1419,128 @@ mod tests {
             TrustHarness::from_argv("lune", &s(&["_step", "--harness", "codex"])),
             None
         );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--", "--harness", "agy"])),
+            None
+        );
         assert_eq!(TrustHarness::from_argv("fish", &s(&[])), None);
+    }
+
+    #[test]
+    fn trust_target_rejects_folder_outside_worktree_root() {
+        let root = Dir::parse("/tmp/repo/wt-a").unwrap();
+        let child = Dir::parse("/tmp/repo/wt-a/sub").unwrap();
+        let sibling = Dir::parse("/tmp/repo/wt-b").unwrap();
+
+        assert!(TrustTarget::in_worktree(root.clone(), root.clone()).is_some());
+        assert!(TrustTarget::in_worktree(child, root.clone()).is_some());
+        assert!(TrustTarget::in_worktree(sibling, root).is_none());
+    }
+
+    #[test]
+    fn claude_trust_respects_disabled_mcp_servers_across_linked_keys_and_rejects_corrupt_field() {
+        let tmp = TempDir::new().unwrap();
+        let (store, _, claude_config, _) = make_store(&tmp);
+        let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
+        let bare = clone_root.join(".bare");
+        let wt_meta = bare.join("worktrees").join("feat");
+        let wt = clone_root.join("feat");
+        fs::create_dir_all(&wt_meta).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
+        fs::write(
+            wt.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "allowed-mcp": { "command": "true" },
+                    "disabled-on-wt": { "command": "true" },
+                    "disabled-on-bare": { "command": "true" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let wt_dir = dir(&wt);
+        let bare_str = bare.to_str().unwrap();
+        fs::write(
+            &claude_config,
+            serde_json::to_string_pretty(&json!({
+                "projects": {
+                    wt_dir.as_str(): {
+                        "disabledMcpjsonServers": ["disabled-on-wt"]
+                    },
+                    bare_str: {
+                        "disabledMcpjsonServers": ["disabled-on-bare"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        store
+            .trust_folder(
+                TrustHarness::ClaudeCode,
+                &TrustTarget::worktree(wt_dir.clone()),
+            )
+            .unwrap();
+
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
+        for key in [wt_dir.as_str(), bare_str] {
+            assert_eq!(
+                after["projects"][key]["enabledMcpjsonServers"],
+                json!(["allowed-mcp"]),
+                "key {key} must respect disabledMcpjsonServers across linked keys"
+            );
+        }
+
+        fs::write(
+            &claude_config,
+            serde_json::to_string_pretty(&json!({
+                "projects": {
+                    wt_dir.as_str(): {
+                        "disabledMcpjsonServers": "not-an-array"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let error = store
+            .trust_folder(TrustHarness::ClaudeCode, &TrustTarget::worktree(wt_dir))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn untrust_worktrees_batches_multiple_roots_without_touching_others() {
+        let tmp = TempDir::new().unwrap();
+        let (store, agy_settings, claude_config, _) = make_store(&tmp);
+        let a = dir(&tmp.path().join("repo/a"));
+        let b = dir(&tmp.path().join("repo/b"));
+        let keep = dir(&tmp.path().join("repo/keep"));
+        for target in [&a, &b, &keep] {
+            let standalone = TrustTarget::standalone(target.clone());
+            store
+                .trust_folder(TrustHarness::Antigravity, &standalone)
+                .unwrap();
+            store
+                .trust_folder(TrustHarness::ClaudeCode, &standalone)
+                .unwrap();
+        }
+
+        store.untrust_worktrees(&[a.clone(), b.clone()]).unwrap();
+
+        let agy_after: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_settings).unwrap()).unwrap();
+        assert_eq!(agy_after["trustedWorkspaces"], json!([keep.as_str()]));
+        let claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
+        let projects = claude_after["projects"].as_object().unwrap();
+        assert!(!projects.contains_key(a.as_str()));
+        assert!(!projects.contains_key(b.as_str()));
+        assert!(projects.contains_key(keep.as_str()));
     }
 }

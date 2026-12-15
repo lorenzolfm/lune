@@ -349,6 +349,10 @@ fn unnumbered(index: usize, label: &str) -> String {
     label.strip_prefix(&number).unwrap_or(label).to_owned()
 }
 
+const TRUST_TEXT_LINES_MAX: usize = 256;
+
+const _: () = assert!(TRUST_TEXT_LINES_MAX >= SCREEN_LINES_MAX);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustPrompt {
     FolderTrust,
@@ -388,7 +392,7 @@ pub fn detect_trust_prompt_text(text: &str) -> Option<TrustPrompt> {
     if let Some(found) = detect_trust_prompt(text) {
         return Some(found);
     }
-    for line in text.lines() {
+    for line in text.lines().take(TRUST_TEXT_LINES_MAX) {
         let Some(clean) = normalize_dialog_line(line) else {
             continue;
         };
@@ -460,14 +464,17 @@ fn classify_codex_menu(choices: &Choices) -> Option<TrustPrompt> {
 }
 
 fn detect_tui_trust_dialog(screen: &str) -> Option<TrustPrompt> {
-    let lines: Vec<&str> = screen.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(SCREEN_LINES_MAX)..];
+    let mut tail: Vec<&str> = screen.lines().rev().take(SCREEN_LINES_MAX).collect();
+    tail.reverse();
+    assert!(tail.len() <= SCREEN_LINES_MAX);
+    let live = past_input(&tail);
+    assert!(live <= tail.len());
     let mut has_folder_header = false;
     let mut has_folder_choice = false;
     let mut has_mcp_header = false;
     let mut has_mcp_choice = false;
 
-    for line in tail {
+    for line in &tail[live..] {
         let Some(clean) = normalize_dialog_line(line) else {
             continue;
         };
@@ -859,6 +866,19 @@ mod tests {
 ────────────────────────────────────────
 ";
         assert_eq!(detect_trust_prompt(diff_screen), None);
+
+        let answered_above_prompt = "\
+╭────────────────────────────────────────╮
+│ Trust this folder?                     │
+│ > Yes, I trust this folder             │
+│   No, exit                             │
+╰────────────────────────────────────────╯
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+";
+        assert_eq!(detect_trust_prompt(answered_above_prompt), None);
+
         assert_eq!(
             detect_trust_prompt_text("Error: workspace is not trusted"),
             Some(TrustPrompt::FolderTrust)
