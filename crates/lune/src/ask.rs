@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use lune_diff::{ExcerptBody, SelectionExcerpt};
 use lune_domain::projects::Dir;
 use luned::Destination;
@@ -16,7 +16,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 
-use crate::actions::PressedKey;
+use crate::actions::{Chord, PressedKey};
 use crate::brief::{self, Asking, BoxRoom};
 use crate::cadence::Cadence;
 use crate::copied::Excerpt;
@@ -31,6 +31,8 @@ use crate::spots::Spots;
 use crate::sweep::{self, Continuation, Join, NonEmptyRect, Page, Sweep};
 
 const TITLE: &str = "Ask";
+
+pub const COPY_KEY: Chord = (KeyCode::Char('y'), KeyModifiers::ALT);
 
 const STOPPED: &str = "stopped: the agent was ended where it was";
 
@@ -50,6 +52,7 @@ pub enum Mouse {
 pub enum Keyed {
     Nothing,
     Send,
+    Copy(Excerpt),
     Dismiss,
 }
 
@@ -58,6 +61,7 @@ pub enum DockedKeyed {
     Ignored,
     Changed,
     Send,
+    Copy(Excerpt),
     Interrupt,
 }
 
@@ -65,6 +69,7 @@ enum Edited {
     Ignored,
     Changed,
     Send,
+    Copy(Excerpt),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -153,6 +158,22 @@ impl Talk {
 
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    fn latest_reply(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|said| match said {
+                Said::Agent(text) if !text.is_empty() => Some(text.as_str()),
+                Said::You(_) | Said::Ran { .. } | Said::Agent(_) | Said::Wrong(_) => None,
+            })
+            .or_else(|| {
+                self.entries.iter().rev().find_map(|said| match said {
+                    Said::Wrong(text) if !text.is_empty() => Some(text.as_str()),
+                    Said::You(_) | Said::Ran { .. } | Said::Agent(_) | Said::Wrong(_) => None,
+                })
+            })
     }
 
     #[cfg(test)]
@@ -314,6 +335,7 @@ enum DrawnAsk {
     Shown {
         body: ShownBody,
         selecting: Selecting,
+        footer_spots: Spots<KeyEvent>,
     },
 }
 
@@ -657,7 +679,20 @@ impl Ask {
         self.number
     }
 
+    pub fn latest_reply(&self) -> Option<Excerpt> {
+        self.talk
+            .latest_reply()
+            .and_then(|text| Excerpt::of(text.to_owned()))
+    }
+
+    pub fn has_reply(&self) -> bool {
+        self.talk.latest_reply().is_some()
+    }
+
     fn edit_key(&mut self, key: &PressedKey) -> Edited {
+        if key.is_press() && key.chord() == COPY_KEY {
+            return self.latest_reply().map_or(Edited::Ignored, Edited::Copy);
+        }
         if self.turning() {
             return Edited::Ignored;
         }
@@ -699,6 +734,7 @@ impl Ask {
         }
         match self.edit_key(key) {
             Edited::Send => Keyed::Send,
+            Edited::Copy(excerpt) => Keyed::Copy(excerpt),
             Edited::Changed | Edited::Ignored => Keyed::Nothing,
         }
     }
@@ -714,6 +750,7 @@ impl Ask {
             Edited::Ignored => DockedKeyed::Ignored,
             Edited::Changed => DockedKeyed::Changed,
             Edited::Send => DockedKeyed::Send,
+            Edited::Copy(excerpt) => DockedKeyed::Copy(excerpt),
         }
     }
 
@@ -920,7 +957,19 @@ impl Ask {
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> Mouse {
         let at = Position::new(mouse.column, mouse.row);
-        let DrawnAsk::Shown { body, selecting } = &mut self.drawn else {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && let DrawnAsk::Shown { footer_spots, .. } = &self.drawn
+            && footer_spots
+                .at(at)
+                .is_some_and(|key| (key.code, key.modifiers) == COPY_KEY)
+        {
+            self.clear_selection();
+            return self.latest_reply().map_or(Mouse::Ignored, Mouse::Copied);
+        }
+        let DrawnAsk::Shown {
+            body, selecting, ..
+        } = &mut self.drawn
+        else {
             return Mouse::Ignored;
         };
         match mouse.kind {
@@ -1042,16 +1091,20 @@ impl Ask {
             return cadence;
         };
         let (inner, room) = (box_room.inner(), box_room.room());
-        let keys: &[(Hint, &str)] = if self.turning() {
-            &[(Hint::Esc, "Close")]
+        let mut keys = if self.turning() {
+            vec![(Hint::Esc, "Close")]
         } else {
-            &[
+            vec![
                 (Hint::Enter, "Send"),
                 (Hint::Alt('r'), "Dictate"),
                 (Hint::Esc, "Close"),
             ]
         };
-        let footer = [Line::default(), menu::keys_line(inner, keys)];
+        if self.has_reply() {
+            keys.insert(keys.len() - 1, (Hint::Alt('y'), "Copy"));
+        }
+        let (keys_line, spots) = menu::keyed(inner, &keys);
+        let footer = [Line::default(), keys_line];
         let body_rows_max = room.saturating_sub(footer.len());
         let mut body = self.body(inner, body_rows_max, true, sidebar::frame(wall));
         let kept_spinner = inner > 0 && body.truncate(body_rows_max);
@@ -1071,7 +1124,15 @@ impl Ask {
         let box_area = box_room.draw(buffer, TITLE, &right, body.lines().chain(&footer));
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        self.finish_draw(buffer, box_area, body);
+        let footer_spots = if room >= 2 {
+            let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
+            let footer_y = box_area.y + 1 + body_rows + 1;
+            let footer_area = Rect::new(box_area.x + 1, footer_y, box_area.width - 2, 1);
+            spots.placed(footer_area)
+        } else {
+            Spots::default()
+        };
+        self.finish_draw(buffer, box_area, body, footer_spots);
         if kept_spinner {
             cadence.spin();
         }
@@ -1105,21 +1166,36 @@ impl Ask {
         let body_rows_max = usize::from(most.saturating_sub(3));
         let mut body = self.body(inner, body_rows_max, cursor, sidebar::frame(wall));
         let kept_spinner = body.truncate(body_rows_max);
-        let footer = [menu::keys_line(inner, hints)];
+        let (keys_line, spots) = menu::keyed(inner, hints);
+        let footer = [keys_line];
         let total_lines = body.rows.len() + footer.len();
         let rows = u16::try_from(total_lines + 2).map_or(most, |rows| rows.min(most));
         assert!(rows <= area.height, "the prompt's box fits in the home");
         let asked = Rect::new(area.x, area.bottom() - rows, area.width, rows);
         let lines: Vec<&Line<'_>> = body.lines().chain(&footer).collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
-        self.finish_draw(buffer, asked, body);
+        let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
+        let footer_spots = if body_rows < asked.height.saturating_sub(2) {
+            let footer_y = asked.y + 1 + body_rows;
+            let footer_area = Rect::new(asked.x + 1, footer_y, asked.width - 2, 1);
+            spots.placed(footer_area)
+        } else {
+            Spots::default()
+        };
+        self.finish_draw(buffer, asked, body, footer_spots);
         if kept_spinner {
             cadence.spin();
         }
         (rows, cadence)
     }
 
-    fn finish_draw(&mut self, buffer: &mut Buffer, box_area: Rect, body: Body) {
+    fn finish_draw(
+        &mut self,
+        buffer: &mut Buffer,
+        box_area: Rect,
+        body: Body,
+        footer_spots: Spots<KeyEvent>,
+    ) {
         let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
         let inner = box_area.width.saturating_sub(2);
         let Some(text) = NonEmptyRect::of(Rect::new(
@@ -1158,6 +1234,7 @@ impl Ask {
         self.drawn = DrawnAsk::Shown {
             body: shown,
             selecting,
+            footer_spots,
         };
     }
 
@@ -1657,7 +1734,7 @@ mod tests {
             [
                 "│ ⠋ Asking sonnet…                               │",
                 "│                                                │",
-                "│ <ESC> - Close                                  │",
+                "│ <Alt y> - Copy, <ESC> - Close                  │",
                 "╰────────────────────────────────────────────────╯",
             ]
         );
@@ -1753,7 +1830,7 @@ mod tests {
                 "│                                      │",
                 "│ › _                                  │",
                 "│                                      │",
-                "│ <ENTER>/<Alt r>/<ESC>                │",
+                "│ <ENTER>/<Alt r>/<Alt y>/<ESC>        │",
                 "╰──────────────────────────────────────╯",
             ]
         );
@@ -2526,5 +2603,101 @@ mod tests {
         );
         assert!(after_shrink.height < before_shrink.height);
         assert!(!ask.pressed());
+    }
+
+    #[test]
+    fn latest_reply_prefers_agent_falls_back_to_wrong_and_alt_y_copies() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let alt_y = key_event(
+            KeyCode::Char('y'),
+            KeyModifiers::ALT,
+            crossterm::event::KeyEventKind::Press,
+        );
+        let alt_y_repeat = key_event(
+            KeyCode::Char('y'),
+            KeyModifiers::ALT,
+            crossterm::event::KeyEventKind::Repeat,
+        );
+
+        assert!(!ask.has_reply());
+        assert_eq!(ask.latest_reply(), None);
+        assert_eq!(ask.key(&alt_y), Keyed::Nothing);
+        assert_eq!(ask.key_docked(&alt_y), DockedKeyed::Ignored);
+
+        ask.talk.push(Said::You("check status".to_owned()));
+        assert!(!ask.has_reply());
+        assert_eq!(ask.key(&alt_y), Keyed::Nothing);
+
+        ask.talk.push(Said::Wrong("network timeout".to_owned()));
+        assert!(ask.has_reply());
+        assert_eq!(
+            ask.latest_reply(),
+            Excerpt::of("network timeout".to_owned())
+        );
+        assert_eq!(
+            ask.key(&alt_y),
+            Keyed::Copy(Excerpt::of("network timeout".to_owned()).unwrap())
+        );
+        assert_eq!(
+            ask.key_docked(&alt_y),
+            DockedKeyed::Copy(Excerpt::of("network timeout".to_owned()).unwrap())
+        );
+        assert_eq!(ask.key(&alt_y_repeat), Keyed::Nothing);
+        assert_eq!(ask.key_docked(&alt_y_repeat), DockedKeyed::Ignored);
+
+        ask.talk.push(Said::Agent("first answer".to_owned()));
+        ask.talk.push(Said::Wrong("later warning".to_owned()));
+        assert_eq!(ask.latest_reply(), Excerpt::of("first answer".to_owned()));
+
+        ask.talk.push(Said::Agent("latest answer".to_owned()));
+        assert_eq!(ask.latest_reply(), Excerpt::of("latest answer".to_owned()));
+        assert_eq!(
+            ask.key(&alt_y),
+            Keyed::Copy(Excerpt::of("latest answer".to_owned()).unwrap())
+        );
+    }
+
+    #[test]
+    fn clicking_the_floating_copy_hint_copies_latest_reply_without_dragging() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        let area = Rect::new(0, 0, 72, 12);
+        let t0 = SystemTime::UNIX_EPOCH;
+        let mut before = Buffer::empty(area);
+        ask.draw(&mut before, area, t0);
+        let before_text: String = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| before[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!before_text.contains("Copy"), "{before_text}");
+
+        ask.talk
+            .push(Said::Agent("Final answer to copy.".to_owned()));
+        let mut after = Buffer::empty(area);
+        ask.draw(&mut after, area, t0);
+        let (copy_x, copy_y) = (area.top()..area.bottom())
+            .find_map(|y| {
+                let cells: Vec<&str> = (area.left()..area.right())
+                    .map(|x| after[(x, y)].symbol())
+                    .collect();
+                cells
+                    .windows(4)
+                    .position(|window| window == ["C", "o", "p", "y"])
+                    .map(|col| (area.left() + u16::try_from(col).unwrap(), y))
+            })
+            .expect("floating Ask footer draws Copy hint when a reply exists");
+
+        let left = MouseButton::Left;
+        assert_eq!(
+            ask.mouse(mouse(MouseEventKind::Down(left), copy_x, copy_y)),
+            Mouse::Copied(Excerpt::of("Final answer to copy.".to_owned()).unwrap())
+        );
+        assert_eq!(
+            ask.mouse(mouse(MouseEventKind::Up(left), copy_x, copy_y)),
+            Mouse::Ignored
+        );
     }
 }

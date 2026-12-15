@@ -18,6 +18,7 @@ use unicode_width::UnicodeWidthStr as _;
 use crate::actions::PressedKey;
 use crate::ask::{self, Ask};
 use crate::cadence::Cadence;
+use crate::copied::Excerpt;
 use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
@@ -129,6 +130,7 @@ pub enum Keyed {
     Ignored,
     Changed,
     Send(ask::Pending),
+    Copy(Excerpt),
     Cancel(ask::TurnId),
 }
 
@@ -373,6 +375,7 @@ impl Home {
             ask::DockedKeyed::Send => ask
                 .prepare_turn(turns, self.marked.clone(), picked)
                 .map_or(Keyed::Changed, Keyed::Send),
+            ask::DockedKeyed::Copy(excerpt) => Keyed::Copy(excerpt),
             ask::DockedKeyed::Interrupt => {
                 self.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)
             }
@@ -410,6 +413,10 @@ impl Home {
 
     pub fn turning(&self) -> bool {
         self.turning_ask_turn().is_some()
+    }
+
+    pub fn has_reply(&self) -> bool {
+        matches!(&self.named, Named::As { ask, .. } if ask.has_reply())
     }
 
     pub fn turning_ask_turn(&self) -> Option<ask::TurnId> {
@@ -489,7 +496,7 @@ impl Home {
     }
 
     fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
-        match focus {
+        let mut hints = match focus {
             Focus::Unfocused => Vec::new(),
             Focus::Normal => vec![(Hint::Char('i'), "Insert"), (Hint::Space, "Menu")],
             Focus::Insert if self.turning() => vec![
@@ -502,7 +509,11 @@ impl Home {
                 (Hint::Tab, "Mark"),
                 (Hint::Enter, "Send"),
             ],
+        };
+        if focus != Focus::Unfocused && self.has_reply() {
+            hints.push((Hint::Alt('y'), "Copy"));
         }
+        hints
     }
 
     fn draw_lists(&self, buffer: &mut Buffer, area: Rect) {
@@ -1511,5 +1522,75 @@ mod tests {
             ratatui::style::Color::Reset
         );
         assert_eq!(tight_buffer[(tight_ellipsis_x - 1, 3)].fg, moonlight::RED);
+    }
+
+    #[test]
+    fn docked_ask_supports_alt_y_and_single_click_copy_hint() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let event = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut home = home();
+        let mut asks = Some(ask::AskId::of(1));
+        let mut turns = None;
+        let alt_y = PressedKey::press(KeyCode::Char('y'), KeyModifiers::ALT);
+
+        assert!(matches!(
+            home.key(&alt_y, &mut asks, &mut turns, Harness::ClaudeCode),
+            Keyed::Ignored
+        ));
+
+        let area = Rect::new(10, 0, 64, 16);
+        let mut before = Buffer::empty(area);
+        home.draw(&mut before, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        let before_text: String = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| before[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!before_text.contains("Copy"), "{before_text}");
+
+        let asked = home
+            .ask_numbered(ask::AskId::of(1))
+            .expect("named home holds ask");
+        let turn = asked.in_a_turn(Harness::ClaudeCode, None);
+        asked.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("Docked reply text.".to_owned())),
+        );
+        asked.heard(turn, ask::Heard::Ended(Ok(())));
+
+        let Keyed::Copy(excerpt) = home.key(&alt_y, &mut asks, &mut turns, Harness::ClaudeCode)
+        else {
+            panic!("Alt+y in docked Ask copies latest reply");
+        };
+        assert_eq!(&*excerpt, "Docked reply text.");
+
+        let mut after = Buffer::empty(area);
+        home.draw(&mut after, area, Focus::Insert, SystemTime::UNIX_EPOCH);
+        let (copy_x, copy_y) = (area.top()..area.bottom())
+            .find_map(|y| {
+                let cells: Vec<&str> = (area.left()..area.right())
+                    .map(|x| after[(x, y)].symbol())
+                    .collect();
+                cells
+                    .windows(4)
+                    .position(|window| window == ["C", "o", "p", "y"])
+                    .map(|col| (area.left() + u16::try_from(col).unwrap(), y))
+            })
+            .expect("docked Ask footer draws Copy hint when a reply exists");
+
+        let left = MouseButton::Left;
+        assert_eq!(
+            home.mouse(event(MouseEventKind::Down(left), copy_x, copy_y)),
+            ask::Mouse::Copied(Excerpt::of("Docked reply text.".to_owned()).unwrap())
+        );
     }
 }

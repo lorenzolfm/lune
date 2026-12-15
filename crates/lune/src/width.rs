@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use crate::sidebar;
 use crate::state;
 
+pub const STEP: u16 = 4;
+
 pub struct Width {
     columns: u16,
     file: Result<PathBuf, state::Unset>,
@@ -69,6 +71,17 @@ impl Width {
             .saturating_add(1)
             .min(terminal / 2)
             .max(sidebar::NARROWEST);
+    }
+
+    pub fn step(&mut self, delta: i16, terminal: u16) -> bool {
+        let next = self
+            .columns
+            .saturating_add_signed(delta)
+            .min(terminal / 2)
+            .max(sidebar::NARROWEST);
+        let changed = next != self.columns;
+        self.columns = next;
+        changed
     }
 
     pub fn keep(&self) -> Result<(), String> {
@@ -142,5 +155,34 @@ mod tests {
             (sidebar::COLUMNS, true)
         );
         assert!(width.keep().is_err_and(|why| why.contains("not a folder")));
+    }
+
+    #[test]
+    fn a_step_widens_narrows_and_clamps_within_bounds() {
+        let mut width = Width::default();
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+
+        assert!(width.step(STEP.cast_signed(), 120));
+        assert_eq!(width.columns(), sidebar::COLUMNS + STEP);
+
+        assert!(width.step(-STEP.cast_signed(), 120));
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+
+        for _ in 0..20 {
+            let _ = width.step(STEP.cast_signed(), 120);
+        }
+        assert_eq!(width.columns(), 60);
+        assert!(!width.step(STEP.cast_signed(), 120));
+        assert_eq!(width.columns(), 60);
+
+        for _ in 0..20 {
+            let _ = width.step(-STEP.cast_signed(), 120);
+        }
+        assert_eq!(width.columns(), sidebar::NARROWEST);
+        assert!(!width.step(-STEP.cast_signed(), 120));
+        assert_eq!(width.columns(), sidebar::NARROWEST);
+
+        assert!(!width.step(STEP.cast_signed(), 24));
+        assert_eq!(width.columns(), sidebar::NARROWEST);
     }
 }
