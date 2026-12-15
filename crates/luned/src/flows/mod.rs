@@ -6437,6 +6437,15 @@ mod tests {
         let bare_str = bare.to_str().unwrap();
         let work_str = work.to_str().unwrap();
         git::scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+        ] {
+            git::scratch(&work, &["config", key, value]).unwrap();
+        }
         let work_dir = Dir::parse(work_str).unwrap();
 
         fs::write(work.join("README"), "v1\n").unwrap();
@@ -6574,6 +6583,15 @@ mod tests {
         let bare_str = bare.to_str().unwrap();
         let work_str = work.to_str().unwrap();
         git::scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+        ] {
+            git::scratch(&work, &["config", key, value]).unwrap();
+        }
         let work_dir = Dir::parse(work_str).unwrap();
 
         fs::write(work.join("README"), "v1\n").unwrap();
