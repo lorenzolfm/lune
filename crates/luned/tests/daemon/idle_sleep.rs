@@ -653,7 +653,7 @@ fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
         "#!{node}\n\
          import fs from 'node:fs';\n\
          const args = process.argv.slice(2);\n\
-         if (args[0] === 'resume') {{\n\
+         if (args.includes('resume')) {{\n\
            fs.writeFileSync('{resumed}.tmp', args.join('\\0'));\n\
            fs.renameSync('{resumed}.tmp', '{resumed}');\n\
          }} else {{\n\
@@ -701,7 +701,10 @@ fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
     });
     assert_eq!(
         got,
-        format!("resume\0{CODEX_UUID}\0--model\0o3\0--full-auto")
+        format!(
+            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\0resume\0{CODEX_UUID}\0--model\0o3\0--full-auto",
+            serde_json::to_string(fs::canonicalize(&work).unwrap().to_str().unwrap()).unwrap()
+        )
     );
 }
 

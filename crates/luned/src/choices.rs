@@ -398,6 +398,7 @@ pub fn detect_trust_prompt_text(text: &str) -> Option<TrustPrompt> {
         };
         let lower = clean.to_ascii_lowercase();
         if lower == "trust this folder?"
+            || lower.starts_with("trust this folder? codex can ")
             || lower.starts_with("do you trust the files in this folder")
             || lower
                 .starts_with("quick safety check: is this a project you created or one you trust")
@@ -855,6 +856,15 @@ mod tests {
 ";
         assert_eq!(
             detect_trust_prompt(codex_trust),
+            Some(TrustPrompt::FolderTrust)
+        );
+
+        let folder_access = "Trust this folder? Codex can read, edit, and run files here,";
+        let menu =
+            format!("  Folder access\n  {folder_access}\n\n› 1. Trust and continue\n  2. Quit");
+        assert_eq!(detect_trust_prompt(&menu), Some(TrustPrompt::FolderTrust));
+        assert_eq!(
+            detect_trust_prompt_text(folder_access),
             Some(TrustPrompt::FolderTrust)
         );
 

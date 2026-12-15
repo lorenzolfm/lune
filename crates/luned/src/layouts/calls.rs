@@ -69,6 +69,19 @@ pub enum RunsOwned {
 }
 
 impl RunsOwned {
+    pub(super) fn prepend_arg(&mut self, arg: String) -> Result<(), String> {
+        match self {
+            RunsOwned::Command { args, .. } => args.insert(0, arg),
+            RunsOwned::ResumeInShell { argv, .. } => {
+                let mut words = argv.words().to_vec();
+                words.insert(1, arg);
+                *argv = ResumeArgv::parse(words)?;
+            }
+            RunsOwned::Shell(_) => return Err("a shell has no command arguments".to_owned()),
+        }
+        Ok(())
+    }
+
     fn runs(&self) -> Runs<'_> {
         match self {
             RunsOwned::Shell(shell) => Runs::Shell(shell),

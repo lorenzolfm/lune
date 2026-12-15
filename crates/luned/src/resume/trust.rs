@@ -119,14 +119,13 @@ pub fn evaluate(
                 reason: RuleUntrustedReason::LaunchUnreadable,
             };
         };
-        let Some(args_start) = program_args_start(launch_argv, rule.program()) else {
+        let Some(args) = launch_args(launch_argv, rule.program()) else {
             return TrustVerdict::UntrustedRule {
                 rule: rule_name,
                 reason: RuleUntrustedReason::ProgramDiffers,
             };
         };
-        assert!(args_start <= launch_argv.len());
-        let expected = match parse_launch_flags(&launch_argv[args_start..], flags_spec) {
+        let expected = match parse_launch_flags(args, flags_spec) {
             Ok(kept) => kept,
             Err(FlagError::NotListed) => {
                 return TrustVerdict::UntrustedRule {
@@ -177,11 +176,10 @@ pub fn extract_kept_args(
     program: &RuleProgram,
     flags_spec: &BTreeMap<String, FlagRule>,
 ) -> Result<Vec<String>, FlagError> {
-    let Some(args_start) = program_args_start(launch_argv, program) else {
+    let Some(args) = launch_args(launch_argv, program) else {
         return Ok(Vec::new());
     };
-    assert!(args_start <= launch_argv.len());
-    let kept = parse_launch_flags(&launch_argv[args_start..], flags_spec)?;
+    let kept = parse_launch_flags(args, flags_spec)?;
     let mut out = Vec::new();
     for occurrence in kept {
         if occurrence.name.starts_with("--")
@@ -341,6 +339,17 @@ fn matches_script_target(script: &str, target: &str) -> bool {
         return true;
     }
     false
+}
+
+fn launch_args<'a>(words: &'a [String], target: &RuleProgram) -> Option<&'a [String]> {
+    let args = words.get(program_args_start(words, target)?..)?;
+    if Path::new(target.as_str()).ends_with("codex")
+        && let Some((first, rest)) = args.split_first()
+        && crate::codex::is_worktree_trust_arg(first)
+    {
+        return Some(rest);
+    }
+    Some(args)
 }
 
 fn program_args_start(launch_argv: &[String], target: &RuleProgram) -> Option<usize> {
@@ -880,6 +889,9 @@ mod tests {
                 "codex",
                 &[
                     "codex",
+                    r#"-c=projects={"/home/u/code"={trust_level="trusted"}}"#,
+                    "--model",
+                    "my-model",
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--",
                     "Tackle #1141",
@@ -888,6 +900,8 @@ mod tests {
                     "codex",
                     "resume",
                     UUID,
+                    "--model",
+                    "my-model",
                     "--dangerously-bypass-approvals-and-sandbox",
                 ],
             ),
