@@ -31,7 +31,6 @@ use crate::github;
 use crate::links::{self, Link};
 use crate::log;
 use crate::panics::{self, Panicked};
-use crate::program;
 use crate::state;
 
 const COMMANDS_MAX: usize = 64;
@@ -443,11 +442,16 @@ fn fetch_pull_activity_with(
     {
         gh.current_dir(dir.as_str());
     }
-    let ran = program::run(&mut gh, github::LIMIT)
-        .map_err(|error| format!("gh api graphql for {} could not be run: {error}", pr.url()))?;
-    let stdout = ran
-        .answer()
-        .map_err(|why| format!("gh api graphql for {}: {why}", pr.url()))?;
+    let asked = format!("gh api graphql for {}", pr.url());
+    let stdout = github::client()
+        .run_gh(
+            github::Resource::GraphQl,
+            "review_watch::fetch_pull_activity",
+            &mut gh,
+            &asked,
+            github::LIMIT,
+        )
+        .map_err(|error| error.to_string())?;
     parse_pull_activity(&stdout, pr)
 }
 
@@ -1373,6 +1377,8 @@ mod tests {
         std::fs::write(dir.path().join("agent"), "agy\n").unwrap();
         assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Antigravity);
         std::fs::write(dir.path().join("agent"), "codex\n").unwrap();
+        assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::Codex);
+        std::fs::write(dir.path().join("agent"), "unknown\n").unwrap();
         assert_eq!(read_last_flow_harness(dir.path()), FlowHarness::ClaudeCode);
     }
 

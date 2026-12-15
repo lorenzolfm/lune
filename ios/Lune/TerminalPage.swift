@@ -114,11 +114,15 @@ struct TerminalPage: View {
                                 .font(.caption)
                                 .foregroundStyle(Palette.mute)
                             Spacer()
-                            Button("Fit phone") { sizeMode = .wantPhone }
-                                .font(.caption.bold())
+                            Button {
+                                sizeMode = .wantPhone
+                            } label: {
+                                Text("Fit phone")
+                                    .font(.caption.bold())
+                                    .touchTarget()
+                            }
                         }
                         .padding(.horizontal)
-                        .padding(.vertical, 6)
                         .background(Palette.surface)
                     }
                 }

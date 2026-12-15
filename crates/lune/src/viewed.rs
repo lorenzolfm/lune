@@ -1579,13 +1579,18 @@ impl Layout {
             return Moused::Nothing;
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
-            && view.found == Found::Review
+            && matches!(view.found, Found::Review | Found::Dashboard)
         {
             let inner = screen_rect(view_rect(Rect::default(), placed));
             if inner.contains(spot) {
                 let local = Position::new(spot.x - inner.x, spot.y - inner.y);
                 let id = view.id;
-                if let Some(pane) = self.reviews.get_mut(&id) {
+                let review = view.found == Found::Review;
+                if review {
+                    if let Some(pane) = self.reviews.get_mut(&id) {
+                        pane.mouse(mouse, local);
+                    }
+                } else if let Some(pane) = self.dashboards.get_mut(&id) {
                     pane.mouse(mouse, local);
                 }
             }
@@ -4376,6 +4381,68 @@ mod tests {
             layout.moused(down, spot(2, 3), 20),
             Moused::Focus(_)
         ));
+    }
+
+    #[test]
+    fn a_wheel_over_a_focused_dashboard_reaches_it_and_one_on_its_border_does_not() {
+        use show_response::laid::Shown as Said;
+        let mut layout = Layout::new(worktree(1), None);
+        let _ = layout.laid_out(
+            Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 30,
+                    rows: 9,
+                }),
+                views: vec![show_response::View {
+                    id: 11,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 30,
+                        rows: 9,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                }],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let id = ViewId::of(11).unwrap();
+        let empty = dashboard::Work {
+            machines: Vec::new(),
+            github_budget: None,
+        };
+        let board = Board::new(
+            empty,
+            &crate::hardware::Poll::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        layout.dashboards.get_mut(&id).unwrap().show(board);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 10));
+        let _ = layout.draw(
+            Clean::of_empty(&mut buffer, Rect::new(0, 0, 30, 10)),
+            None,
+            None,
+        );
+        let unscrolled = layout.dashboards[&id].clone();
+        let wheel = mouse(MouseEventKind::ScrollDown);
+
+        for border in [spot(1, 4), spot(5, 0), spot(5, 29), spot(9, 4)] {
+            assert_eq!(layout.moused(wheel, border, 30), Moused::Nothing);
+            assert_eq!(
+                layout.dashboards[&id], unscrolled,
+                "a wheel on the border at {border:?} is not the dashboard's"
+            );
+        }
+        assert_eq!(layout.moused(wheel, spot(5, 4), 30), Moused::Nothing);
+        assert_ne!(
+            layout.dashboards[&id], unscrolled,
+            "a wheel inside the focused dashboard scrolls it"
+        );
     }
 
     #[test]

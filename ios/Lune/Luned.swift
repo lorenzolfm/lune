@@ -185,8 +185,19 @@ final class Luned {
 
     func close(_ worktree: Worktree, on machine: String) async throws {
         let (core, far) = try route(to: machine)
-        try await core.closeWorktree(
-            on: far, worktree: worktree.id, seen: worktree.views.map(\.id))
+        var seen = worktree.views.map(\.id)
+        if let main = model?.machines.first(where: { $0.name == machine })?.mainOrchestrator,
+            main.worktree == worktree.id
+        {
+            seen.append(main.view.id)
+        }
+        if let orchestrator = projects(on: machine)
+            .compactMap(\.orchestrator)
+            .first(where: { $0.worktree == worktree.id })
+        {
+            seen.append(orchestrator.view.id)
+        }
+        try await core.closeWorktree(on: far, worktree: worktree.id, seen: seen)
     }
 
     func startFlow(
