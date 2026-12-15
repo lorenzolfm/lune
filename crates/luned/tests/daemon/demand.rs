@@ -1089,6 +1089,27 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in watches no reviews"))
     }
 
+    async fn start_orchestrator(
+        &self,
+        _: Request<api::StartOrchestratorRequest>,
+    ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+        Err(Status::unimplemented("a stand-in starts no orchestrators"))
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        _: Request<api::StopOrchestratorRequest>,
+    ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+        Err(Status::unimplemented("a stand-in stops no orchestrators"))
+    }
+
+    async fn list_orchestrators(
+        &self,
+        _: Request<api::ListOrchestratorsRequest>,
+    ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no orchestrators"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

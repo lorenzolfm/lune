@@ -61,6 +61,10 @@ lune talk --open
 lune talk --new
 lune talk --answered
 lune talk --asked
+lune orchestrate <project> [--harness <claude|pi|agy|codex>]
+lune orchestrate --main [--harness <claude|pi|agy|codex>]
+lune orchestrate --list
+lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -159,7 +163,8 @@ lune update [--mux]
   paused (with why), resumed, retried, taken over, aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
-  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
+  issues filed, and a `lune start --ship` that started no flow (with why).
+  `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
   `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
@@ -169,7 +174,9 @@ lune update [--mux]
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
   Code session, whether it speaks its answers, whether it is hands-free (**Talk**
   => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
-  and listens again once the answer is read), and its folder; `--briefed`
+  and listens again once the answer is read), whether speaking over a reading
+  interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
+  echo cancellation is available), and its folder; `--briefed`
   keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
@@ -180,6 +187,14 @@ lune update [--mux]
   **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
   `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
   Talk's agent to answer for listening. Don't run either yourself.
+- `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
+  in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
+  in its own state folder (`--harness` picks the harness; Claude Code by default). Its
+  brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
+  `main.md`, and luned paces passes on `orchestrators.pass_secs` in `config.toml`
+  (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
+  orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
+  leaves the view open.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
@@ -187,7 +202,10 @@ lune update [--mux]
   [Reset lune](#reset-lune).
 - `info` says which luned, lune-mux and lune run, each one's build and
   protocol level, whether luned is too old or too new for this lune, and which
-  of them runs older than the build installed on PATH.
+  of them runs older than the build installed on PATH, and GitHub's GraphQL or
+  REST quota once under a tenth of it is left. A flow that GitHub refuses for
+  its rate limit waits for the reset and goes on by itself; `lune flow list`
+  shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts

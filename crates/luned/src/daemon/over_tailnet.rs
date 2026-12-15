@@ -221,6 +221,27 @@ impl Daemon for OverTailnet {
         Err(unserved("UnwatchReview").into())
     }
 
+    async fn start_orchestrator(
+        &self,
+        _: Request<api::StartOrchestratorRequest>,
+    ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+        Err(unserved("StartOrchestrator").into())
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        _: Request<api::StopOrchestratorRequest>,
+    ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+        Err(unserved("StopOrchestrator").into())
+    }
+
+    async fn list_orchestrators(
+        &self,
+        _: Request<api::ListOrchestratorsRequest>,
+    ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+        Err(unserved("ListOrchestrators").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -701,6 +722,7 @@ mod tests {
             let (layouts, laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -718,6 +740,7 @@ mod tests {
                 layouts,
                 flows,
                 review_watch,
+                orchestrators,
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
@@ -1283,6 +1306,24 @@ mod tests {
             ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn start_orchestrator(
+                &self,
+                _: Request<api::StartOrchestratorRequest>,
+            ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn stop_orchestrator(
+                &self,
+                _: Request<api::StopOrchestratorRequest>,
+            ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_orchestrators(
+                &self,
+                _: Request<api::ListOrchestratorsRequest>,
+            ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -1569,6 +1610,7 @@ mod tests {
                 let (layouts, _laid) = mpsc::sync_channel(1);
                 let (flows, _flows) = mpsc::sync_channel(1);
                 let (review_watch, _review_watch) = mpsc::sync_channel(1);
+                let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
                 let forwards = Arc::new(crate::forwards::Forwards::new(
                     Arc::clone(&bridges),
                     core.clone(),
@@ -1584,6 +1626,7 @@ mod tests {
                     layouts,
                     flows,
                     review_watch,
+                    orchestrators,
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),

@@ -16,7 +16,7 @@ use crate::mux::TerminalKey;
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
-use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
+use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -244,11 +244,40 @@ pub enum Found {
     Looking,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorStatus {
+    pub pacing: bool,
+    pub last_pass: Option<SystemTime>,
+}
+
+impl OrchestratorStatus {
+    pub fn of_api(status: &api::OrchestratorStatus) -> Result<OrchestratorStatus, String> {
+        let last_pass = match status.last_pass {
+            None => None,
+            Some(at) => Some(
+                SystemTime::try_from(at)
+                    .map_err(|error| format!("orchestrator last_pass: {error}"))?,
+            ),
+        };
+        Ok(OrchestratorStatus {
+            pacing: status.pacing,
+            last_pass,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorTerminal {
+    pub role: Role,
+    pub status: Option<OrchestratorStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     pub id: ViewId,
     pub cwd: Dir,
     pub found: Found,
+    pub orchestrator: Option<OrchestratorTerminal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,10 +430,12 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
     let mut seen_projects = BTreeSet::new();
     let mut seen_worktrees = BTreeSet::new();
     let mut seen_views = BTreeSet::new();
+    let mut main_orchestrators: usize = 0;
     for project in &projects {
         if !seen_projects.insert(project.id) {
             return Err(format!("two projects have id {}", project.id));
         }
+        let mut project_orchestrators: usize = 0;
         for worktree in project.worktrees() {
             if !seen_worktrees.insert(worktree.id) {
                 return Err(format!("two worktrees share id {}", worktree.id));
@@ -413,9 +444,28 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
                 if !seen_views.insert(view.id()) {
                     return Err(format!("two views have id {}", view.id()));
                 }
+                if let Some(orchestrator) = view.terminal().and_then(|t| t.orchestrator) {
+                    project_orchestrators += 1;
+                    if orchestrator.role == Role::MainOrchestrator {
+                        main_orchestrators += 1;
+                    }
+                }
             }
         }
+        if project_orchestrators > 1 {
+            return Err(format!(
+                "project {} holds more than one orchestrator view",
+                project.name
+            ));
+        }
     }
+    if main_orchestrators > 1 {
+        return Err("more than one main orchestrator view is kept".to_owned());
+    }
+    assert!(
+        main_orchestrators <= 1,
+        "at most one main orchestrator view is kept"
+    );
     assert_eq!(
         seen_projects.len(),
         projects.len(),
@@ -548,7 +598,34 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     let found = found_of(terminal).map_err(|why| format!("terminal {id}: {why}"))?;
     let cwd = Dir::parse(&terminal.folder);
     let cwd = cwd.map_err(|why| format!("terminal {id}'s folder: {why}"))?;
-    Ok(Terminal { id, cwd, found })
+    let role = match terminal.role {
+        None => None,
+        Some(raw) => match Role::of_api(raw).map_err(|why| format!("terminal {id}: {why}"))? {
+            Some(role) => Some(role),
+            None => return Err(format!("terminal {id}: terminal role is unspecified")),
+        },
+    };
+    let status = terminal
+        .orchestrator
+        .as_ref()
+        .map(OrchestratorStatus::of_api)
+        .transpose()
+        .map_err(|why| format!("terminal {id}: {why}"))?;
+    let orchestrator = match (role, status) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(format!(
+                "terminal {id}: orchestrator status sent without terminal role"
+            ));
+        }
+        (Some(role), status) => Some(OrchestratorTerminal { role, status }),
+    };
+    Ok(Terminal {
+        id,
+        cwd,
+        found,
+        orchestrator,
+    })
 }
 
 fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {
@@ -1672,5 +1749,70 @@ mod tests {
                 .unwrap_err()
                 .contains("two views have id")
         );
+    }
+
+    #[test]
+    fn duplicate_orchestrators_are_rejected_at_the_wire_boundary() {
+        let orch = |id, key_id, role: api::TerminalRole| api::Terminal {
+            id,
+            found: Some(api::terminal::Found::Key(key(key_id))),
+            folder: "/w/p".to_owned(),
+            role: Some(role.into()),
+            ..api::Terminal::default()
+        };
+        let project = |id, name: &str, wt_id, terminals| api::Project {
+            id,
+            name: name.to_owned(),
+            dir: format!("/w/{name}"),
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                terminals,
+                ..row(wt_id, name)
+            })),
+            ..api::Project::default()
+        };
+        let two_in_one_project = [project(
+            1,
+            "lune",
+            10,
+            vec![
+                orch(21, 1, api::TerminalRole::ProjectOrchestrator),
+                orch(22, 2, api::TerminalRole::ProjectOrchestrator),
+            ],
+        )];
+        let err = listed(&two_in_one_project).unwrap_err();
+        assert!(err.contains("more than one orchestrator"), "{err}");
+
+        let two_mains = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "orch-b",
+                20,
+                vec![orch(22, 2, api::TerminalRole::MainOrchestrator)],
+            ),
+        ];
+        let err = listed(&two_mains).unwrap_err();
+        assert!(err.contains("more than one main orchestrator"), "{err}");
+
+        let valid = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "lune",
+                20,
+                vec![orch(22, 2, api::TerminalRole::ProjectOrchestrator)],
+            ),
+        ];
+        assert_eq!(listed(&valid).unwrap().len(), 2);
     }
 }
