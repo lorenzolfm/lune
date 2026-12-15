@@ -30,7 +30,7 @@ struct MachineView: View {
                 }
             }
             Section {
-                TextField("desktop", text: $typed)
+                PromptedTextField("Machine name", text: $typed, prompt: "desktop")
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .onSubmit(add)

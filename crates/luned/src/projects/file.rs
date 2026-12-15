@@ -886,11 +886,11 @@ pub(crate) mod tests {
             ("{", "EOF"),
             (
                 r#"{"version": 14, "projects": []}"#,
-                "version 14, and this luned reads only 15 to 17",
+                "version 14, and this luned reads only 15 to 18",
             ),
             (
-                r#"{"version": 18, "projects": []}"#,
-                "version 18, and this luned reads only 15 to 17",
+                r#"{"version": 19, "projects": []}"#,
+                "version 19, and this luned reads only 15 to 18",
             ),
             (
                 r#"{"version": 17, "projects": [], "views": []}"#,

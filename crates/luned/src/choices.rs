@@ -4,13 +4,30 @@ pub const SCREEN_LINES_MAX: usize = 40;
 
 pub const CHOICES_MAX: usize = 16;
 
-const CURSOR: &str = "❯ ";
+const CLAUDE_CURSOR: &str = "❯ ";
+
+const CODEX_CURSOR: &str = "› ";
 
 const CURSOR_WIDTH: usize = 2;
 
-const INPUT: char = '❯';
+const CLAUDE_INPUT: char = '❯';
 
 const RULE: char = '─';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptStyle {
+    Claude,
+    Codex,
+}
+
+impl PromptStyle {
+    const fn cursor(self) -> &'static str {
+        match self {
+            PromptStyle::Claude => CLAUDE_CURSOR,
+            PromptStyle::Codex => CODEX_CURSOR,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choices {
@@ -43,6 +60,11 @@ enum Row<'l> {
 impl Seen {
     #[must_use]
     pub fn of(screen: &str) -> Seen {
+        Seen::of_style(screen, PromptStyle::Claude)
+    }
+
+    #[must_use]
+    pub fn of_style(screen: &str, style: PromptStyle) -> Seen {
         let lines: Vec<&str> = screen.lines().collect();
         let tail = &lines[lines.len().saturating_sub(SCREEN_LINES_MAX)..];
         assert!(
@@ -50,14 +72,25 @@ impl Seen {
             "{} lines looked at",
             tail.len()
         );
-        let live = past_input(tail);
+        let live = match style {
+            PromptStyle::Claude => past_input(tail),
+            PromptStyle::Codex => 0,
+        };
         assert!(
             live <= tail.len(),
             "the lines past the input are of the screen"
         );
+        let cursor = style.cursor();
         for (at, line) in tail.iter().enumerate().skip(live).rev() {
-            if let Some((indent, chosen)) = cursor_on(line) {
-                return menu_at(tail, at, indent, chosen);
+            if let Some((indent, chosen)) = cursor_on(line, cursor) {
+                let seen = match style {
+                    PromptStyle::Claude => menu_at(tail, at, indent, chosen),
+                    PromptStyle::Codex => match codex_menu_at(tail, at, indent, chosen) {
+                        Some(seen) => seen,
+                        None => continue,
+                    },
+                };
+                return seen;
             }
         }
         Seen::Words
@@ -176,6 +209,101 @@ fn menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Seen {
     Seen::Menu(choices)
 }
 
+fn codex_menu_at(tail: &[&str], at: usize, indent: usize, chosen: &str) -> Option<Seen> {
+    assert!(at < tail.len(), "the cursor is on a line of the screen");
+    let (chosen_number, chosen_label) = numbered_choice(chosen)?;
+    let sibling = indent + CURSOR_WIDTH;
+    let mut above: Vec<&str> = Vec::new();
+    let mut first = at;
+    let mut expected_above = chosen_number - 1;
+    for (on, line) in tail[..at].iter().enumerate().rev() {
+        if expected_above == 0 {
+            break;
+        }
+        match row(line, sibling) {
+            Row::Choice(text) => {
+                let Some((number, label)) = numbered_choice(text) else {
+                    break;
+                };
+                if number != expected_above {
+                    break;
+                }
+                above.push(label);
+                first = on;
+                expected_above -= 1;
+            }
+            Row::Under => {}
+            Row::Apart => break,
+        }
+    }
+    if expected_above != 0 {
+        return None;
+    }
+    let mut below: Vec<&str> = Vec::new();
+    let mut expected_below = chosen_number + 1;
+    for line in &tail[at + 1..] {
+        match row(line, sibling) {
+            Row::Choice(text) => {
+                let Some((number, label)) = numbered_choice(text) else {
+                    break;
+                };
+                if number != expected_below {
+                    break;
+                }
+                below.push(label);
+                expected_below += 1;
+            }
+            Row::Under => {}
+            Row::Apart => break,
+        }
+    }
+    if above.is_empty() && below.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = above
+        .iter()
+        .rev()
+        .chain([&chosen_label])
+        .chain(below.iter())
+        .map(|label| (*label).to_owned())
+        .collect();
+    assert_eq!(labels.len(), above.len() + 1 + below.len());
+    if labels.len() > CHOICES_MAX {
+        return Some(Seen::TooMany(labels.len()));
+    }
+    let asked = tail[..first]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect();
+    let choices = Choices {
+        labels,
+        at: above.len(),
+        asked,
+    };
+    assert!(
+        choices.labels.len() >= 2,
+        "a menu offers a choice besides the cursor's"
+    );
+    assert!(
+        choices.at < choices.labels.len(),
+        "the cursor is on one of the choices"
+    );
+    Some(Seen::Menu(choices))
+}
+
+fn numbered_choice(text: &str) -> Option<(usize, &str)> {
+    let (digits, rest) = text.split_once(". ")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number: usize = digits.parse().ok()?;
+    let label = rest.trim();
+    if number == 0 || label.is_empty() {
+        return None;
+    }
+    Some((number, label))
+}
+
 fn past_input(lines: &[&str]) -> usize {
     let input = (1..lines.len())
         .rev()
@@ -193,13 +321,13 @@ fn is_rule(line: &str) -> bool {
 }
 
 fn is_input(line: &str) -> bool {
-    line.strip_prefix(INPUT)
+    line.strip_prefix(CLAUDE_INPUT)
         .is_some_and(|rest| !rest.starts_with(' '))
 }
 
-fn cursor_on(line: &str) -> Option<(usize, &str)> {
+fn cursor_on<'a>(line: &'a str, cursor: &str) -> Option<(usize, &'a str)> {
     let shown = line.trim_start_matches(' ');
-    let chosen = shown.strip_prefix(CURSOR)?.trim();
+    let chosen = shown.strip_prefix(cursor)?.trim();
     (!chosen.is_empty()).then_some((line.len() - shown.len(), chosen))
 }
 
@@ -219,6 +347,203 @@ fn row(line: &str, sibling: usize) -> Row<'_> {
 fn unnumbered(index: usize, label: &str) -> String {
     let number = format!("{}. ", index + 1);
     label.strip_prefix(&number).unwrap_or(label).to_owned()
+}
+
+const TRUST_TEXT_LINES_MAX: usize = 256;
+
+const _: () = assert!(TRUST_TEXT_LINES_MAX >= SCREEN_LINES_MAX);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustPrompt {
+    FolderTrust,
+    McpApproval,
+}
+
+impl TrustPrompt {
+    #[must_use]
+    pub fn describe(self, program: &str) -> String {
+        assert!(!program.is_empty(), "program name is non-empty");
+        match self {
+            TrustPrompt::FolderTrust => format!("{program} stopped at a folder trust prompt"),
+            TrustPrompt::McpApproval => {
+                format!("{program} stopped at an MCP server approval prompt")
+            }
+        }
+    }
+}
+
+#[must_use]
+pub fn detect_trust_prompt(screen: &str) -> Option<TrustPrompt> {
+    if let Seen::Menu(choices) = Seen::of_style(screen, PromptStyle::Claude)
+        && let Some(found) = classify_claude_menu(&choices)
+    {
+        return Some(found);
+    }
+    if let Seen::Menu(choices) = Seen::of_style(screen, PromptStyle::Codex)
+        && let Some(found) = classify_codex_menu(&choices)
+    {
+        return Some(found);
+    }
+    detect_tui_trust_dialog(screen)
+}
+
+#[must_use]
+pub fn detect_trust_prompt_text(text: &str) -> Option<TrustPrompt> {
+    if let Some(found) = detect_trust_prompt(text) {
+        return Some(found);
+    }
+    for line in text.lines().take(TRUST_TEXT_LINES_MAX) {
+        let Some(clean) = normalize_dialog_line(line) else {
+            continue;
+        };
+        let lower = clean.to_ascii_lowercase();
+        if lower == "trust this folder?"
+            || lower.starts_with("do you trust the files in this folder")
+            || lower
+                .starts_with("quick safety check: is this a project you created or one you trust")
+            || lower == "yes, i trust this folder"
+            || lower.contains("workspace is not trusted")
+            || lower.contains("untrusted workspace")
+            || lower.contains("folder is not trusted")
+        {
+            return Some(TrustPrompt::FolderTrust);
+        }
+        if lower.starts_with("new mcp server found in this project")
+            || lower.contains("new mcp servers found in this project")
+            || lower == "use this mcp server"
+            || lower == "continue without using this mcp server"
+        {
+            return Some(TrustPrompt::McpApproval);
+        }
+    }
+    None
+}
+
+fn classify_claude_menu(choices: &Choices) -> Option<TrustPrompt> {
+    let asked_lower = choices.asked.join("\n").to_ascii_lowercase();
+    let has_label = |needle: &str| {
+        choices
+            .labels
+            .iter()
+            .any(|label| label.to_ascii_lowercase().contains(needle))
+    };
+    if has_label("trust this folder")
+        || (has_label("yes, proceed")
+            && (asked_lower.contains("trust") || asked_lower.contains("safety check")))
+    {
+        return Some(TrustPrompt::FolderTrust);
+    }
+    if has_label("use this mcp server")
+        || has_label("continue without using this mcp server")
+        || (has_label("enable selected") && asked_lower.contains("mcp server"))
+    {
+        return Some(TrustPrompt::McpApproval);
+    }
+    None
+}
+
+fn classify_codex_menu(choices: &Choices) -> Option<TrustPrompt> {
+    let asked_lower = choices.asked.join("\n").to_ascii_lowercase();
+    let has_label = |needle: &str| {
+        choices
+            .labels
+            .iter()
+            .any(|label| label.to_ascii_lowercase().contains(needle))
+    };
+    let asks_trust = asked_lower.contains("trust")
+        && (asked_lower.contains("folder")
+            || asked_lower.contains("directory")
+            || asked_lower.contains("workspace"));
+    if has_label("trust this")
+        || (asks_trust
+            && (has_label("yes, continue") || has_label("yes, allow") || has_label("trust")))
+    {
+        return Some(TrustPrompt::FolderTrust);
+    }
+    None
+}
+
+fn detect_tui_trust_dialog(screen: &str) -> Option<TrustPrompt> {
+    let mut tail: Vec<&str> = screen.lines().rev().take(SCREEN_LINES_MAX).collect();
+    tail.reverse();
+    assert!(tail.len() <= SCREEN_LINES_MAX);
+    let live = past_input(&tail);
+    assert!(live <= tail.len());
+    let mut has_folder_header = false;
+    let mut has_folder_choice = false;
+    let mut has_mcp_header = false;
+    let mut has_mcp_choice = false;
+
+    for line in &tail[live..] {
+        let Some(clean) = normalize_dialog_line(line) else {
+            continue;
+        };
+        let lower = clean.to_ascii_lowercase();
+        if lower == "trust this folder?"
+            || lower.starts_with("do you trust the files in this folder")
+            || lower
+                .starts_with("quick safety check: is this a project you created or one you trust")
+        {
+            has_folder_header = true;
+        }
+        if lower == "yes, i trust this folder"
+            || lower == "no, exit"
+            || lower == "don't trust"
+            || lower == "do not trust"
+            || lower == "trust folder"
+        {
+            has_folder_choice = true;
+        }
+        if lower.starts_with("new mcp server found in this project")
+            || lower.contains("new mcp servers found in this project")
+        {
+            has_mcp_header = true;
+        }
+        if lower == "use this mcp server"
+            || lower == "continue without using this mcp server"
+            || lower == "enable selected"
+        {
+            has_mcp_choice = true;
+        }
+    }
+
+    if has_folder_header && has_folder_choice {
+        return Some(TrustPrompt::FolderTrust);
+    }
+    if has_mcp_header && has_mcp_choice {
+        return Some(TrustPrompt::McpApproval);
+    }
+    None
+}
+
+fn normalize_dialog_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('+')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+    {
+        return None;
+    }
+    let stripped = trimmed
+        .trim_start_matches(['│', '┃', '║', ' ', '>', '❯', '▸', '›', '•', '●'])
+        .trim_end_matches(['│', '┃', '║', ' ']);
+    let stripped = if let Some((_, rest)) = numbered_choice(stripped) {
+        rest
+    } else {
+        stripped
+    };
+    let stripped = stripped
+        .strip_prefix("[✔]")
+        .or_else(|| stripped.strip_prefix("[x]"))
+        .or_else(|| stripped.strip_prefix("[ ]"))
+        .map_or(stripped, str::trim);
+    (!stripped.is_empty()).then_some(stripped)
 }
 
 #[cfg(test)]
@@ -416,7 +741,151 @@ mod tests {
     }
 
     #[test]
+    fn codex_prompt_menu_is_parsed_and_navigated() {
+        let codex_menu = " Run command?\n › 1. Yes, proceed\n   2. No, cancel\n";
+        let Seen::Menu(choices) = Seen::of_style(codex_menu, PromptStyle::Codex) else {
+            panic!("codex menu should parse as a menu");
+        };
+        assert_eq!(choices.asked, [" Run command?"]);
+        assert_eq!(choices.labels, ["Yes, proceed", "No, cancel"]);
+        assert_eq!(choices.moves_to(0, "Yes, proceed"), Ok(Moves::Stay));
+        assert_eq!(choices.moves_to(1, "No, cancel"), Ok(Moves::Down(1)));
+        assert_eq!(Seen::of_style("› ", PromptStyle::Codex), Seen::Words);
+        assert_eq!(
+            Seen::of_style(
+                "› Ask Codex to do anything\n  ? for shortcuts\n",
+                PromptStyle::Codex
+            ),
+            Seen::Words
+        );
+        assert_eq!(
+            Seen::of_style(
+                "› prior prompt\n\n Run command?\n › 1. Yes, proceed\n   2. No, cancel\n",
+                PromptStyle::Codex
+            ),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 0,
+                asked: vec![
+                    "› prior prompt".to_owned(),
+                    String::new(),
+                    " Run command?".to_owned(),
+                ],
+            })
+        );
+        assert_eq!(
+            Seen::of_style(
+                " Run command?\n   1. Yes, proceed\n     runs cargo test\n › 2. No, cancel\n   Press enter to confirm or esc to cancel\n",
+                PromptStyle::Codex
+            ),
+            Seen::Menu(Choices {
+                labels: vec!["Yes, proceed".to_owned(), "No, cancel".to_owned()],
+                at: 1,
+                asked: vec![" Run command?".to_owned()],
+            })
+        );
+        assert_eq!(Seen::of("› quoted text from Claude output\n"), Seen::Words);
+    }
+
+    #[test]
     fn the_cursor_is_as_wide_as_its_characters() {
-        assert_eq!(CURSOR.chars().count(), CURSOR_WIDTH);
+        for cursor in [CLAUDE_CURSOR, CODEX_CURSOR] {
+            assert_eq!(cursor.chars().count(), CURSOR_WIDTH);
+        }
+    }
+
+    #[test]
+    fn detects_claude_agy_and_codex_trust_and_mcp_prompts_without_false_positives() {
+        assert_eq!(detect_trust_prompt(TRUST), Some(TrustPrompt::FolderTrust));
+        assert_eq!(detect_trust_prompt(PERMISSION), None);
+        assert_eq!(detect_trust_prompt(PROMPT), None);
+
+        let claude_mcp_single = "\
+────────────────────────────────────────
+ New MCP server found in this project: dummy-test-mcp
+
+ MCP servers may execute code or access system resources.
+
+   Use this MCP server
+   Use this and all future MCP servers in this project
+ ❯ Continue without using this MCP server
+
+ Enter to confirm · Esc to reject
+";
+        assert_eq!(
+            detect_trust_prompt(claude_mcp_single),
+            Some(TrustPrompt::McpApproval)
+        );
+
+        let claude_mcp_multi = "\
+────────────────────────────────────────
+ 2 new MCP servers found in this project
+ Select any you wish to enable.
+
+ ❯ [✔] mcp-a
+   [✔] mcp-b
+   Enable selected
+
+ Space to select · Esc to reject all
+";
+        assert_eq!(
+            detect_trust_prompt(claude_mcp_multi),
+            Some(TrustPrompt::McpApproval)
+        );
+
+        let agy_trust = "\
+╭────────────────────────────────────────╮
+│ Trust this folder?                     │
+│                                        │
+│ /home/lorenzo/Projects/misc/lune/feat  │
+│                                        │
+│ > Yes, I trust this folder             │
+│   No, exit                             │
+╰────────────────────────────────────────╯
+";
+        assert_eq!(
+            detect_trust_prompt(agy_trust),
+            Some(TrustPrompt::FolderTrust)
+        );
+
+        let codex_trust = "\
+ Do you trust the contents of this directory?
+ › 1. Yes, continue
+   2. No, quit
+";
+        assert_eq!(
+            detect_trust_prompt(codex_trust),
+            Some(TrustPrompt::FolderTrust)
+        );
+
+        let diff_screen = "\
++    const HEADER: &str = \"Trust this folder?\";
++    const CHOICE: &str = \"Yes, I trust this folder\";
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+";
+        assert_eq!(detect_trust_prompt(diff_screen), None);
+
+        let answered_above_prompt = "\
+╭────────────────────────────────────────╮
+│ Trust this folder?                     │
+│ > Yes, I trust this folder             │
+│   No, exit                             │
+╰────────────────────────────────────────╯
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+";
+        assert_eq!(detect_trust_prompt(answered_above_prompt), None);
+
+        assert_eq!(
+            detect_trust_prompt_text("Error: workspace is not trusted"),
+            Some(TrustPrompt::FolderTrust)
+        );
+        assert_eq!(
+            detect_trust_prompt_text("+ const s = \"Yes, I trust this folder\";"),
+            None
+        );
     }
 }

@@ -7,6 +7,8 @@ ignores:
   - crates/luned/src/statuses/**
   - crates/luned/src/osc_7501.rs
   - crates/luned/src/claude.rs
+  - crates/luned/src/codex.rs
+  - crates/luned/src/codex_rollout.rs
   - crates/luned/src/pi.rs
   - crates/luned/src/agy.rs
 message: >-

@@ -4,13 +4,13 @@ use super::layout::{NODES_MAX, Preordered, Towards};
 use super::{Dir, Holds, Line, Name, Project, ProjectName, Projects};
 use super::{Focus, KeptTab, Laid, Layout, Worktree, WorktreeId};
 use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX};
+use super::{Role, VIEWS_MAX, WORKTREES_MAX};
 use super::{Runs, Session, Subfolder, Terminal, TerminalViewId, Used, View};
-use super::{VIEWS_MAX, WORKTREES_MAX};
 use crate::agent::Harness;
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
-const VERSION: u32 = SchemaVersion::V17 as u32;
+const VERSION: u32 = SchemaVersion::V18 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -18,6 +18,7 @@ enum SchemaVersion {
     V15 = 15,
     V16 = 16,
     V17 = 17,
+    V18 = 18,
 }
 
 impl SchemaVersion {
@@ -26,6 +27,7 @@ impl SchemaVersion {
             15 => Ok(SchemaVersion::V15),
             16 => Ok(SchemaVersion::V16),
             17 => Ok(SchemaVersion::V17),
+            18 => Ok(SchemaVersion::V18),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -38,11 +40,18 @@ impl SchemaVersion {
     }
 
     fn allows_findings(self) -> bool {
-        matches!(self, SchemaVersion::V16 | SchemaVersion::V17)
+        matches!(
+            self,
+            SchemaVersion::V16 | SchemaVersion::V17 | SchemaVersion::V18
+        )
     }
 
     fn allows_dashboards(self) -> bool {
-        matches!(self, SchemaVersion::V17)
+        matches!(self, SchemaVersion::V17 | SchemaVersion::V18)
+    }
+
+    fn allows_roles(self) -> bool {
+        matches!(self, SchemaVersion::V18)
     }
 }
 
@@ -209,6 +218,15 @@ struct KeptTerminal {
     name: Option<String>,
     folder: String,
     runs: KeptRuns,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<KeptRole>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum KeptRole {
+    ProjectOrchestrator,
+    MainOrchestrator,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -271,6 +289,13 @@ fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
     if !version.allows_findings() && nodes().any(|it| matches!(it, KeptNode::Findings(_))) {
         return Err(format!(
             "it is of version {number}, which holds no findings"
+        ));
+    }
+    let roled =
+        |node: &KeptNode| matches!(node, KeptNode::Terminal(KeptTerminal { role: Some(_), .. }));
+    if !version.allows_roles() && nodes().any(roled) {
+        return Err(format!(
+            "it is of version {number}, which holds no terminal's role"
         ));
     }
     Ok(())
@@ -535,7 +560,8 @@ impl KeptTerminal {
                 session: Session::parse(&session).map_err(why)?,
             },
         };
-        Ok(Terminal::new(id, folder, runs).named(name))
+        let role = self.role.map(KeptRole::read);
+        Ok(Terminal::new(id, folder, runs).named(name).roled(role))
     }
 
     fn of(terminal: &Terminal) -> KeptTerminal {
@@ -553,6 +579,23 @@ impl KeptTerminal {
             name: terminal.name().map(|name| name.as_str().to_owned()),
             folder: terminal.folder().as_str().to_owned(),
             runs,
+            role: terminal.role().map(KeptRole::of),
+        }
+    }
+}
+
+impl KeptRole {
+    fn read(self) -> Role {
+        match self {
+            KeptRole::ProjectOrchestrator => Role::ProjectOrchestrator,
+            KeptRole::MainOrchestrator => Role::MainOrchestrator,
+        }
+    }
+
+    fn of(role: Role) -> KeptRole {
+        match role {
+            Role::ProjectOrchestrator => KeptRole::ProjectOrchestrator,
+            Role::MainOrchestrator => KeptRole::MainOrchestrator,
         }
     }
 }
@@ -657,17 +700,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_layout_family_versions_15_to_17_are_read() {
-        for version in [0, 1, 14, 18] {
+    fn only_the_active_layout_family_versions_15_to_18_are_read() {
+        for version in [0, 1, 14, 19] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
                 parse(&text).err(),
                 Some(format!(
-                    "it is of version {version}, and this luned reads only 15 to 17"
+                    "it is of version {version}, and this luned reads only 15 to 18"
                 ))
             );
         }
-        for version in [15, 16, 17] {
+        for version in [15, 16, 17, 18] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(parse(&text), Ok(Projects::default()));
         }
@@ -696,7 +739,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 17,
+  "version": 18,
   "projects": [
     {
       "id": "0000000000000001",
@@ -766,8 +809,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17] {
-            let text = want.replace(r#""version": 17"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18] {
+            let text = want.replace(r#""version": 18"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let unopened = r#""clone": [
@@ -775,9 +818,9 @@ mod tests {
             "id": "0000000000000008",
             "worktree": "old"
           },"#;
-        for version in [15, 16, 17] {
+        for version in [15, 16, 17, 18] {
             let missing = want
-                .replace(r#""version": 17"#, &format!(r#""version": {version}"#))
+                .replace(r#""version": 18"#, &format!(r#""version": {version}"#))
                 .replace(r#""clone": ["#, unopened);
             let refused = parse(&missing).unwrap_err();
             assert!(
@@ -858,7 +901,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 17,
+  "version": 18,
   "projects": [
     {
       "id": "0000000000000001",
@@ -928,8 +971,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17] {
-            let text = want.replace(r#""version": 17"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18] {
+            let text = want.replace(r#""version": 18"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let (_, top) = projects.find(worktree).unwrap();
@@ -1124,6 +1167,95 @@ mod tests {
         assert!(
             refused.contains("worktree 0000000000000002: a use at"),
             "{refused}"
+        );
+    }
+
+    #[test]
+    fn v18_keeps_orchestrator_roles_and_loads_v17_files() {
+        let v17 = r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "lune",
+            "dir": "/w/lune", "holds": {"folder": {"id": "0000000000000002",
+            "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+            "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+            "runs": "shell"}}]}]}}}}]}"#;
+        let loaded = parse(v17).unwrap();
+        let (_, term) = loaded.holding_terminal(ViewId::of(3).unwrap()).unwrap();
+        assert_eq!(term.role(), None);
+
+        let v17_with_role = r#"{"version": 17, "projects": [{"id": "0000000000000001", "name": "lune",
+            "dir": "/w/lune", "holds": {"folder": {"id": "0000000000000002",
+            "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+            "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+            "runs": "shell", "role": "project-orchestrator"}}]}]}}}}]}"#;
+        assert_eq!(
+            parse(v17_with_role),
+            Err("it is of version 17, which holds no terminal's role".to_owned())
+        );
+
+        let v18 = r#"{"version": 18, "projects": [
+            {"id": "0000000000000001", "name": "lune", "dir": "/w/lune",
+             "holds": {"folder": {"id": "0000000000000002",
+             "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+             "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+             "runs": "shell", "role": "project-orchestrator"}}]}]}}}},
+            {"id": "0000000000000004", "name": "Orchestrator", "dir": "/w/Orchestrator",
+             "holds": {"folder": {"id": "0000000000000005",
+             "layout": {"tabs": [{"focus": {"last": "0000000000000006"},
+             "tree": [{"terminal": {"id": "0000000000000006", "folder": "/w/Orchestrator",
+             "runs": "shell", "role": "main-orchestrator"}}]}]}}}}
+        ]}"#;
+        let kept = parse(v18).unwrap();
+        assert_eq!(
+            kept.holding_terminal(ViewId::of(3).unwrap())
+                .unwrap()
+                .1
+                .role(),
+            Some(Role::ProjectOrchestrator)
+        );
+        assert_eq!(
+            kept.holding_terminal(ViewId::of(6).unwrap())
+                .unwrap()
+                .1
+                .role(),
+            Some(Role::MainOrchestrator)
+        );
+        let serialized = written(&kept);
+        assert!(serialized.contains(r#""version": 18"#));
+        assert!(serialized.contains(r#""role": "project-orchestrator""#));
+        assert!(serialized.contains(r#""role": "main-orchestrator""#));
+        assert_eq!(parse(&serialized), Ok(kept));
+
+        let dup_project = r#"{"version": 18, "projects": [{"id": "0000000000000001", "name": "lune",
+            "dir": "/w/lune", "holds": {"folder": {"id": "0000000000000002",
+            "layout": {"tabs": [
+                {"focus": {"last": "0000000000000003"},
+                 "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/lune",
+                 "runs": "shell", "role": "project-orchestrator"}}]},
+                {"focus": {"last": "0000000000000004"},
+                 "tree": [{"terminal": {"id": "0000000000000004", "folder": "/w/lune",
+                 "runs": "shell", "role": "project-orchestrator"}}]}
+            ]}}}}]}"#;
+        assert!(
+            parse(dup_project)
+                .unwrap_err()
+                .contains("more than one orchestrator")
+        );
+
+        let dup_main = r#"{"version": 18, "projects": [
+            {"id": "0000000000000001", "name": "a", "dir": "/w/a",
+             "holds": {"folder": {"id": "0000000000000002",
+             "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+             "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/a",
+             "runs": "shell", "role": "main-orchestrator"}}]}]}}}},
+            {"id": "0000000000000004", "name": "b", "dir": "/w/b",
+             "holds": {"folder": {"id": "0000000000000005",
+             "layout": {"tabs": [{"focus": {"last": "0000000000000006"},
+             "tree": [{"terminal": {"id": "0000000000000006", "folder": "/w/b",
+             "runs": "shell", "role": "main-orchestrator"}}]}]}}}}
+        ]}"#;
+        assert!(
+            parse(dup_main)
+                .unwrap_err()
+                .contains("more than one main orchestrator")
         );
     }
 }

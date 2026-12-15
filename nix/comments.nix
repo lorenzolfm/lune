@@ -66,6 +66,7 @@ let
       languageGlobs = {
         bash = bashNames;
         dockerfile = dockerfileNames;
+        json = [ "*.jsonl" ];
       };
       languageInjections = [
         {

@@ -3142,6 +3142,15 @@ struct Parts {
     now: Moment,
 }
 
+fn is_user_activity(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.kind != KeyEventKind::Release,
+        Input::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+        Input::Paste(_) => true,
+        Input::FocusGained | Input::FocusLost | Input::Resize(..) => false,
+    }
+}
+
 struct Runner {
     luned: Option<RuntimeFolder>,
     events: Events,
@@ -3164,6 +3173,7 @@ struct Runner {
     watch: Option<AbortOnDrop<()>>,
     _watching: Vec<notify::RecommendedWatcher>,
     diff_panel_watch: Option<WorktreeWatch>,
+    last_input_noted: Option<Instant>,
 }
 
 impl Runner {
@@ -3188,6 +3198,7 @@ impl Runner {
             watch,
             _watching: watching,
             diff_panel_watch: None,
+            last_input_noted: None,
         }
     }
 
@@ -3200,6 +3211,9 @@ impl Runner {
 
     fn on_event(&mut self, event: &Event) {
         match event {
+            Event::Input(input) if is_user_activity(input) => {
+                self.note_input();
+            }
             Event::Briefed { number, .. } => {
                 if self.brief.as_ref().is_some_and(|(held, _)| held == number) {
                     self.brief = None;
@@ -3241,6 +3255,28 @@ impl Runner {
             }
             _ => {}
         }
+    }
+
+    fn note_input(&mut self) {
+        const INPUT_NOTE_GAP: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if self
+            .last_input_noted
+            .is_some_and(|prev| now.saturating_duration_since(prev) < INPUT_NOTE_GAP)
+        {
+            return;
+        }
+        let Some(path) = self.luned.as_ref().map(|f| f.as_path().to_path_buf()) else {
+            return;
+        };
+        self.last_input_noted = Some(now);
+        luned::tasks::shared().spawn(async move {
+            if let Ok(Some(folder)) = luned::folder::open(&path)
+                && let Some(daemon) = luned::kept(&folder)
+            {
+                let _ = daemon.note_input(luned::ANSWER).await;
+            }
+        });
     }
 
     fn keep_change(&mut self, change: Job) {
@@ -17550,10 +17586,38 @@ mod tests {
         );
 
         let latest = Duration::from_secs(2);
-        app.handle_at(Event::Daemon(Ok(make_host(true, true))), at(latest));
+        let mut host = make_host(true, true);
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("expected kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("expected a clone");
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Interactive.into(),
+            harness: Harness::Antigravity.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "1/2 implement".to_owned(),
+            status: Some(api::flow_summary::Status::WaitingInteractive(())),
+            active_view: Some(1),
+            ..api::FlowSummary::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(latest));
         let wall = at(latest).system;
         let bar = bar_on(&app, &on_agent, wall);
-        let own = bar.view.as_ref().unwrap().telemetry.as_ref().unwrap();
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
+        let own = view.telemetry.as_ref().unwrap();
         assert_eq!(own.usage().unwrap().windows()[0].label.as_str(), "7d");
         assert_eq!(
             subscriptions_shown(&bar),
@@ -17564,6 +17628,19 @@ mod tests {
             subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
             [claude(), agy()]
         );
+
+        let sleeping_before_host_update = on_view(viewed::FocusedView::Sleeping {
+            id: ViewId::of(1).unwrap(),
+            harness: agents::Harness::ClaudeCode,
+        });
+        let bar = bar_on(&app, &sleeping_before_host_update, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(view.label, "claude");
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(subscriptions_shown(&bar), [claude(), agy()]);
     }
 
     #[test]
@@ -18261,6 +18338,7 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),

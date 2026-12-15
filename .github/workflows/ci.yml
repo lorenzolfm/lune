@@ -100,22 +100,7 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs=""
-          if [[ -n $files ]]; then
-            status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            status=0
-            grep -qxF skills/lune/SKILL.md <<<"$files" || status=$?
-            case "$status" in
-              0) non_docs="${non_docs:+$non_docs$'\n'}skills/lune/SKILL.md" ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
-          fi
+          non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else
@@ -154,7 +139,7 @@ jobs:
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write
@@ -283,6 +268,7 @@ jobs:
             ${{ !github.event.pull_request.head.repo.fork && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
       - &prefetch-inputs
+        id: prefetch-inputs
         name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
         env:
           PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
@@ -336,6 +322,7 @@ jobs:
           >/dev/null
 
       - name: Advisories
+        if: ${{ !cancelled() && steps.prefetch-inputs.outcome == 'success' }}
         run: nix run .#dev.commands.deny -- advisories
 
       - name: Export missing Linux lint caches
@@ -351,7 +338,6 @@ jobs:
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
           HIT_CHECKS: ${{ steps.cache-checks.outputs.cache-hit }}
           HIT_LINT: ${{ steps.cache-lint-linux.outputs.cache-hit }}
-          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
           for hit in "${HIT_INPUTS:-}" "${HIT_TOOLCHAIN:-}" "${HIT_CHECKS:-}" "${HIT_LINT:-}"; do
@@ -363,28 +349,17 @@ jobs:
                 ;;
             esac
           done
-          case "${TAILSCALE:-}" in
-            "" | success | failure | cancelled | skipped) ;;
-            *)
-              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
-              exit 1
-              ;;
-          esac
-          export_args=()
-          if [[ ${TAILSCALE:-} == success ]]; then
-            export_args=(--substitute)
-          fi
           if [[ ${HIT_INPUTS:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group inputs
           fi
           if [[ ${HIT_TOOLCHAIN:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group toolchain ${export_args[@]+"${export_args[@]}"}
+            nix run .#dev.commands.ci-cache-export -- --group toolchain
           fi
           if [[ ${HIT_CHECKS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group checks ${export_args[@]+"${export_args[@]}"}
+            nix run .#dev.commands.ci-cache-export -- --group checks
           fi
           if [[ ${HIT_LINT:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group lint-linux ${export_args[@]+"${export_args[@]}"}
+            nix run .#dev.commands.ci-cache-export -- --group lint-linux
           fi
 
       - &save-inputs-cache
@@ -507,7 +482,6 @@ jobs:
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_LINT_CROSS: ${{ steps.cache-lint-cross.outputs.cache-hit }}
-          TAILSCALE: ${{ steps.tailscale.outcome }}
         run: |
           set -euo pipefail
           for hit in "${HIT_INPUTS:-}" "${HIT_LINT_CROSS:-}"; do
@@ -519,22 +493,11 @@ jobs:
                 ;;
             esac
           done
-          case "${TAILSCALE:-}" in
-            "" | success | failure | cancelled | skipped) ;;
-            *)
-              echo "export-caches: unexpected TAILSCALE value: $TAILSCALE" >&2
-              exit 1
-              ;;
-          esac
-          export_args=()
-          if [[ ${TAILSCALE:-} == success ]]; then
-            export_args=(--substitute)
-          fi
           if [[ ${HIT_INPUTS:-} != true ]]; then
             nix run .#dev.commands.ci-cache-export -- --group inputs
           fi
           if [[ ${HIT_LINT_CROSS:-} != true ]]; then
-            nix run .#dev.commands.ci-cache-export -- --group lint-cross ${export_args[@]+"${export_args[@]}"}
+            nix run .#dev.commands.ci-cache-export -- --group lint-cross
           fi
 
       - *save-inputs-cache
@@ -604,7 +567,11 @@ jobs:
           nix run .#dev.commands.lint -- --breaking
 
   tested:
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: code
+    if: >-
+      ${{ !cancelled() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code'
+      && !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

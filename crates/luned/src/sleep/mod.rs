@@ -18,6 +18,7 @@ pub use store::{Asleep, SleepStore};
 pub enum SleepBlocker {
     HostTerminal,
     FlowOwned,
+    Orchestrator,
     NotResumable,
     NotForeground,
     SiblingAgentActive,
@@ -75,6 +76,9 @@ pub fn can_sleep_manually(observation: &Observation, saw_working: bool) -> Resul
         }
         Some(SleepBlocker::FlowOwned) => {
             return Err("cannot put a flow's active step to sleep".to_owned());
+        }
+        Some(SleepBlocker::Orchestrator) => {
+            return Err("cannot put an active orchestrator to sleep".to_owned());
         }
         Some(SleepBlocker::NotResumable) => {
             return Err(format!(
