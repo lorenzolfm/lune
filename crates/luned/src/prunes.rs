@@ -1818,6 +1818,7 @@ mod tests {
             projects: crate::api::projects::Held::Kept(crate::api::projects::Kept::default()),
             held_views: Ok(Vec::new()),
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         }
     }
 

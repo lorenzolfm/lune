@@ -13,7 +13,7 @@ struct NewAgentView: View {
     var body: some View {
         MoonList {
             Section("Branch") {
-                TextField("fix-the-thing", text: $branch)
+                PromptedTextField("Branch name", text: $branch, prompt: "fix-the-thing")
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
