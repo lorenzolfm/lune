@@ -130,13 +130,8 @@ private struct FlowRow: View {
     var body: some View {
         NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(alert.worktreeName).font(.headline).lineLimit(1)
-                    Spacer()
-                    Text(alert.flow.badge)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Palette.flow(alert.flow.state))
-                }
+                Text(alert.worktreeName).font(.headline)
+                FlowBadge(flow: alert.flow)
                 OnMachine(machine: alert.machine) {
                     ProjectLabel(project: alert.project)
                         .font(.subheadline)
