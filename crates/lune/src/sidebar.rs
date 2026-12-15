@@ -15024,6 +15024,7 @@ mod tests {
             forwards: Vec::new(),
             watched_reviews: Vec::new(),
             github_budget: None,
+            needs: Vec::new(),
         }
     }
 
@@ -24399,6 +24400,7 @@ mod tests {
             projects: Some(projects_of(sessions)),
             id: 0,
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         })
     }
 

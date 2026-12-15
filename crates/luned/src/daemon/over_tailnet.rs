@@ -242,6 +242,34 @@ impl Daemon for OverTailnet {
         Err(unserved("ListOrchestrators").into())
     }
 
+    async fn note_journal(
+        &self,
+        _: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        Err(unserved("NoteJournal").into())
+    }
+
+    async fn need_you(
+        &self,
+        _: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        Err(unserved("NeedYou").into())
+    }
+
+    async fn need_done(
+        &self,
+        _: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        Err(unserved("NeedDone").into())
+    }
+
+    async fn list_needs(
+        &self,
+        _: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        Err(unserved("ListNeeds").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -1322,6 +1350,30 @@ mod tests {
                 &self,
                 _: Request<api::ListOrchestratorsRequest>,
             ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn note_journal(
+                &self,
+                _: Request<api::NoteJournalRequest>,
+            ) -> Result<Response<api::NoteJournalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn need_you(
+                &self,
+                _: Request<api::NeedYouRequest>,
+            ) -> Result<Response<api::NeedYouResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn need_done(
+                &self,
+                _: Request<api::NeedDoneRequest>,
+            ) -> Result<Response<api::NeedDoneResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_needs(
+                &self,
+                _: Request<api::ListNeedsRequest>,
+            ) -> Result<Response<api::ListNeedsResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

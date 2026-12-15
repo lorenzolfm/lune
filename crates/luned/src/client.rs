@@ -1123,6 +1123,50 @@ impl Shared {
         .await
     }
 
+    pub async fn note_journal(
+        &self,
+        answer: Answer,
+        request: api::NoteJournalRequest,
+    ) -> Result<api::NoteJournalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.note_journal(request).await
+        })
+        .await
+    }
+
+    pub async fn need_you(
+        &self,
+        answer: Answer,
+        request: api::NeedYouRequest,
+    ) -> Result<api::NeedYouResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.need_you(request).await
+        })
+        .await
+    }
+
+    pub async fn need_done(
+        &self,
+        answer: Answer,
+        request: api::NeedDoneRequest,
+    ) -> Result<api::NeedDoneResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.need_done(request).await
+        })
+        .await
+    }
+
+    pub async fn list_needs(
+        &self,
+        answer: Answer,
+        request: api::ListNeedsRequest,
+    ) -> Result<api::ListNeedsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_needs(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2643,6 +2687,34 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListOrchestratorsRequest>,
         ) -> Result<GrpcResponse<api::ListOrchestratorsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn note_journal(
+            &self,
+            _: GrpcRequest<api::NoteJournalRequest>,
+        ) -> Result<GrpcResponse<api::NoteJournalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn need_you(
+            &self,
+            _: GrpcRequest<api::NeedYouRequest>,
+        ) -> Result<GrpcResponse<api::NeedYouResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn need_done(
+            &self,
+            _: GrpcRequest<api::NeedDoneRequest>,
+        ) -> Result<GrpcResponse<api::NeedDoneResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_needs(
+            &self,
+            _: GrpcRequest<api::ListNeedsRequest>,
+        ) -> Result<GrpcResponse<api::ListNeedsResponse>, Status> {
             Err(unserved())
         }
 

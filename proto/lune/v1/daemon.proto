@@ -69,6 +69,10 @@ service Daemon {
   rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
   rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
   rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
+  rpc NoteJournal(NoteJournalRequest) returns (NoteJournalResponse);
+  rpc NeedYou(NeedYouRequest) returns (NeedYouResponse);
+  rpc NeedDone(NeedDoneRequest) returns (NeedDoneResponse);
+  rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
 }
 
 message On {
@@ -395,6 +399,7 @@ message Host {
   repeated ActiveForward forwards = 13;
   repeated WatchedReview watched_reviews = 14;
   optional GitHubBudget github_budget = 15;
+  repeated Need needs = 16;
 }
 
 message Say {
@@ -439,6 +444,7 @@ message Remote {
     fixed64 id = 8;
     repeated Issue issues = 9;
     repeated WatchedReview watched_reviews = 10;
+    repeated Need needs = 11;
   }
 
   message Unreached {
@@ -1981,6 +1987,8 @@ message JournalEvent {
   optional string pr = 10;
   optional string reason = 11;
   optional string detail = 12;
+  optional string need = 13;
+  optional string action = 14;
 }
 
 message JournalResponse {
@@ -2347,4 +2355,49 @@ message OrchestratorEntry {
   optional google.protobuf.Timestamp last_pass = 7;
   optional Harness harness = 8;
   optional Status agent_status = 9;
+}
+
+message NoteJournalRequest {
+  string folder = 1;
+  string text = 2;
+}
+
+message NoteJournalResponse {
+  string project = 1;
+}
+
+message Need {
+  uint32 id = 1;
+  string project = 2;
+  string what = 3;
+  string action = 4;
+  google.protobuf.Timestamp since = 5;
+}
+
+message NeedYouRequest {
+  string folder = 1;
+  string what = 2;
+  string action = 3;
+}
+
+message NeedYouResponse {
+  Need need = 1;
+  bool opened = 2;
+}
+
+message NeedDoneRequest {
+  uint32 id = 1;
+  On on = 2;
+}
+
+message NeedDoneResponse {
+  Need need = 1;
+}
+
+message ListNeedsRequest {
+  On on = 1;
+}
+
+message ListNeedsResponse {
+  repeated Need needs = 1;
 }
