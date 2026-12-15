@@ -144,6 +144,7 @@ pub struct Machine {
     pub name: String,
     pub at: At,
     pub reached: Reached,
+    pub main_orchestrator: Option<PinnedOrchestrator>,
     pub held: Held,
     pub tally: Tally,
 }
@@ -158,8 +159,18 @@ impl Machine {
         if self.name == name {
             return self;
         }
+        if let Some(orch) = &mut self.main_orchestrator
+            && let Found::Key { key } = &mut orch.view.found
+        {
+            *key = key.on_machine(name);
+        }
         if let Held::Kept { projects } = &mut self.held {
             for project in projects {
+                if let Some(orch) = &mut project.orchestrator
+                    && let Found::Key { key } = &mut orch.view.found
+                {
+                    *key = key.on_machine(name);
+                }
                 for worktree in project.holds.worktrees_mut() {
                     for view in &mut worktree.views {
                         if let Found::Key { key } = &mut view.found {
@@ -201,11 +212,33 @@ pub enum Held {
     Untold,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OrchestratorRole {
+    Project,
+    Main,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Orchestrator {
+    pub role: OrchestratorRole,
+    pub pacing: bool,
+    pub last_pass: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PinnedOrchestrator {
+    pub project: ProjectTag,
+    pub worktree: u64,
+    pub worktree_name: String,
+    pub view: View,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Project {
     pub tag: ProjectTag,
     pub dir: String,
     pub missing: bool,
+    pub orchestrator: Option<PinnedOrchestrator>,
     pub holds: Holds,
     pub tally: Tally,
 }
@@ -360,6 +393,7 @@ pub struct View {
     pub command: Option<String>,
     pub folder: String,
     pub stamp: Option<Stamp>,
+    pub orchestrator: Option<Orchestrator>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -587,18 +621,28 @@ impl Noting {
 
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
-    let held = held_of(seat, &noting);
+    let (held, main_orchestrator) = held_of(seat, &noting);
     let noted = noting.agents.into_iter().zip(noting.seated);
     let agents: Vec<Agent> = seat
         .agents
         .iter()
         .zip(noted)
-        .map(|(agent, (stamp, seated))| agent_of(seat, &held, agent, stamp, seated))
+        .map(|(agent, (stamp, seated))| {
+            agent_of(
+                seat,
+                &held,
+                main_orchestrator.as_ref(),
+                agent,
+                stamp,
+                seated,
+            )
+        })
         .collect();
     let mut machine = Machine {
         name: seat.name.to_owned(),
         at: seat.at.clone(),
         reached,
+        main_orchestrator,
         held,
         tally: Tally::default(),
     };
@@ -662,11 +706,11 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     flows
 }
 
-fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
+fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator>) {
     let kept = match seat.projects.and_then(|projects| projects.held.as_ref()) {
         Some(projects::Held::Kept(kept)) => kept,
-        Some(projects::Held::Unkept(why)) => return Held::Unkept { why: why.clone() },
-        None => return Held::Untold,
+        Some(projects::Held::Unkept(why)) => return (Held::Unkept { why: why.clone() }, None),
+        None => return (Held::Untold, None),
     };
     let statuses = ParsedGitStatuses::of_api(seat.git_statuses);
     let checkouts: HashMap<&str, Checkout> = statuses
@@ -690,12 +734,19 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
         .filter(|(_, pull)| pull.has_conflicts())
         .map(|(&dir, _)| dir)
         .collect();
-    let projects = kept
-        .projects
-        .iter()
-        .map(|it| project_of(seat.name, it, &checkouts, &conflicts, noting))
-        .collect();
-    Held::Kept { projects }
+    let mut main_orchestrator = None;
+    let mut projects = Vec::with_capacity(kept.projects.len());
+    for it in &kept.projects {
+        let (project, main_orch, main_only) =
+            project_of(seat.name, it, &checkouts, &conflicts, noting);
+        if let Some(orch) = main_orch {
+            main_orchestrator = Some(orch);
+        }
+        if !main_only {
+            projects.push(project);
+        }
+    }
+    (Held::Kept { projects }, main_orchestrator)
 }
 
 fn project_of(
@@ -704,16 +755,53 @@ fn project_of(
     checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
-) -> Project {
+) -> (Project, Option<PinnedOrchestrator>, bool) {
+    let tag = ProjectTag {
+        id: project.id,
+        name: project.name.clone(),
+        colour: project_colour::of(project.id).into(),
+    };
+    let mut main_orchestrator = None;
+    let mut project_orchestrator = None;
+    let mut take_pinned = |worktree: &mut Worktree| {
+        let mut kept = Vec::with_capacity(worktree.views.len());
+        for view in std::mem::take(&mut worktree.views) {
+            if let Some(orch) = view.orchestrator {
+                let pinned = PinnedOrchestrator {
+                    project: tag.clone(),
+                    worktree: worktree.id,
+                    worktree_name: worktree.name.clone(),
+                    view,
+                };
+                match orch.role {
+                    OrchestratorRole::Main => main_orchestrator = Some(pinned),
+                    OrchestratorRole::Project => project_orchestrator = Some(pinned),
+                }
+            } else {
+                kept.push(view);
+            }
+        }
+        worktree.views = kept;
+    };
+    let mut main_only = false;
     let holds = match &project.holds {
-        Some(project::Holds::Folder(worktree)) => Holds::Folder {
-            worktree: worktree_of(machine, worktree, checkouts, conflicts, noting),
-        },
+        Some(project::Holds::Folder(worktree)) => {
+            let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
+            take_pinned(&mut worktree);
+            main_only = main_orchestrator.is_some()
+                && project_orchestrator.is_none()
+                && worktree.views.is_empty();
+            Holds::Folder { worktree }
+        }
         Some(project::Holds::Clone(clone)) => {
             let worktrees = clone
                 .worktrees
                 .iter()
-                .map(|it| worktree_of(machine, it, checkouts, conflicts, noting))
+                .map(|it| {
+                    let mut worktree = worktree_of(machine, it, checkouts, conflicts, noting);
+                    take_pinned(&mut worktree);
+                    worktree
+                })
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
@@ -729,17 +817,15 @@ fn project_of(
         }
         None => Holds::Untold,
     };
-    Project {
-        tag: ProjectTag {
-            id: project.id,
-            name: project.name.clone(),
-            colour: project_colour::of(project.id).into(),
-        },
+    let built = Project {
+        tag,
         dir: project.dir.clone(),
         missing: project.missing,
+        orchestrator: project_orchestrator,
         holds,
         tally: Tally::default(),
-    }
+    };
+    (built, main_orchestrator, main_only)
 }
 
 fn worktree_of(
@@ -980,6 +1066,28 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         | Found::Unread { .. }
         | Found::Untold => None,
     };
+    let orchestrator = view
+        .role
+        .and_then(|raw| lune_domain::projects::Role::of_api(raw).ok().flatten())
+        .map(|role| {
+            let (pacing, last_pass) = match view.orchestrator.as_ref() {
+                Some(status) => (
+                    status.pacing,
+                    status
+                        .last_pass
+                        .and_then(|at| SystemTime::try_from(at).ok()),
+                ),
+                None => (false, None),
+            };
+            Orchestrator {
+                role: match role {
+                    lune_domain::projects::Role::ProjectOrchestrator => OrchestratorRole::Project,
+                    lune_domain::projects::Role::MainOrchestrator => OrchestratorRole::Main,
+                },
+                pacing,
+                last_pass,
+            }
+        });
     View {
         id: view.id,
         found,
@@ -988,32 +1096,57 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         command,
         folder: view.folder.clone(),
         stamp,
+        orchestrator,
     }
 }
 
-fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seated: bool) -> Agent {
+fn agent_of(
+    seat: &Seat<'_>,
+    held: &Held,
+    main_orchestrator: Option<&PinnedOrchestrator>,
+    agent: &api::Agent,
+    stamp: Stamp,
+    seated: bool,
+) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
         .and_then(|key| TerminalKey::of(seat.name, key).ok());
-    let placed = match (held, &terminal) {
-        (Held::Kept { projects }, Some(terminal)) => projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .holds
-                    .worktrees()
-                    .iter()
-                    .map(move |it| (project, it))
-            })
-            .find(|(_, worktree)| worktree.views.iter().any(|it| it.key() == Some(terminal)))
-            .map(|(project, worktree)| Placed {
-                project: project.tag.clone(),
-                worktree: worktree.id,
-                worktree_name: worktree.name.clone(),
-            }),
-        _ => None,
-    };
+    let placed = terminal.as_ref().and_then(|terminal| {
+        if let Some(main) = main_orchestrator
+            && main.view.key() == Some(terminal)
+        {
+            return Some(Placed {
+                project: main.project.clone(),
+                worktree: main.worktree,
+                worktree_name: main.worktree_name.clone(),
+            });
+        }
+        let Held::Kept { projects } = held else {
+            return None;
+        };
+        projects.iter().find_map(|project| {
+            if let Some(orch) = &project.orchestrator
+                && orch.view.key() == Some(terminal)
+            {
+                return Some(Placed {
+                    project: project.tag.clone(),
+                    worktree: orch.worktree,
+                    worktree_name: orch.worktree_name.clone(),
+                });
+            }
+            project
+                .holds
+                .worktrees()
+                .iter()
+                .find(|worktree| worktree.views.iter().any(|it| it.key() == Some(terminal)))
+                .map(|worktree| Placed {
+                    project: project.tag.clone(),
+                    worktree: worktree.id,
+                    worktree_name: worktree.name.clone(),
+                })
+        })
+    });
     Agent {
         machine: seat.name.to_owned(),
         terminal,
@@ -2551,5 +2684,186 @@ mod tests {
             Holds::Untold => panic!("expected worktree views"),
         };
         assert!(matches!(view.found, Found::Unread { .. }));
+    }
+
+    #[test]
+    fn orchestrators_pin_main_above_projects_and_each_project_orchestrator_first() {
+        let last_pass_main = 1_700_000_120;
+        let last_pass_lune = 1_700_000_240;
+        let main_term = api::Terminal {
+            id: 31,
+            found: Some(terminal::Found::Key(key(31))),
+            folder: "/state/Orchestrator".to_owned(),
+            role: Some(api::TerminalRole::MainOrchestrator.into()),
+            orchestrator: Some(api::OrchestratorStatus {
+                pacing: true,
+                last_pass: Some(Timestamp {
+                    seconds: last_pass_main,
+                    nanos: 0,
+                }),
+            }),
+            ..api::Terminal::default()
+        };
+        let lune_orch_term = api::Terminal {
+            id: 13,
+            found: Some(terminal::Found::Key(key(13))),
+            folder: "/w/lune/main".to_owned(),
+            role: Some(api::TerminalRole::ProjectOrchestrator.into()),
+            orchestrator: Some(api::OrchestratorStatus {
+                pacing: true,
+                last_pass: Some(Timestamp {
+                    seconds: last_pass_lune,
+                    nanos: 0,
+                }),
+            }),
+            ..api::Terminal::default()
+        };
+        let regular_term = api::Terminal {
+            id: 12,
+            found: Some(terminal::Found::Key(key(12))),
+            folder: "/w/lune/main".to_owned(),
+            command: Some("fish".to_owned()),
+            ..api::Terminal::default()
+        };
+        let talk = api::Project {
+            id: 10,
+            name: "Talk".to_owned(),
+            dir: "/state/Talk".to_owned(),
+            holds: Some(project::Holds::Folder(worktree_with(100, "Talk", 1))),
+            ..api::Project::default()
+        };
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![
+                    worktree_with(200, "feat", 11),
+                    api::Worktree {
+                        id: 201,
+                        name: "main".to_owned(),
+                        folder: "/w/lune/main".to_owned(),
+                        terminals: vec![regular_term, lune_orch_term],
+                        ..api::Worktree::default()
+                    },
+                ],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let main_wrapper = api::Project {
+            id: 40,
+            name: "Orchestrator".to_owned(),
+            dir: "/state/Orchestrator".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "Orchestrator".to_owned(),
+                folder: "/state/Orchestrator".to_owned(),
+                terminals: vec![main_term],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Waiting, 1_700_000_010, Some(31)),
+                agent(2, api::Status::Busy, 1_700_000_020, Some(13)),
+            ],
+            projects: Some(kept(vec![talk, lune, main_wrapper])),
+            ..api::Host::default()
+        };
+
+        let model = told("nixos", &host);
+        let machine = &model.machines[0];
+        let main = machine
+            .main_orchestrator
+            .as_ref()
+            .expect("main orchestrator pinned on machine");
+        assert_eq!(main.view.id, 31);
+        assert_eq!(
+            main.view.orchestrator,
+            Some(Orchestrator {
+                role: OrchestratorRole::Main,
+                pacing: true,
+                last_pass: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_120)),
+            })
+        );
+        assert_eq!(
+            main.view.stamp.as_ref().map(|s| &s.mark),
+            Some(&crate::marks::Mark::Waiting)
+        );
+        assert_eq!(machine.tally.waiting, 1);
+        assert_eq!(machine.tally.busy, 1);
+
+        let Held::Kept { projects } = &machine.held else {
+            panic!("kept projects");
+        };
+        let names: Vec<&str> = projects.iter().map(|p| p.tag.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Talk", "lune"],
+            "main orchestrator wrapper project is omitted"
+        );
+        let lune_project = &projects[1];
+        let lune_orch = lune_project
+            .orchestrator
+            .as_ref()
+            .expect("lune orchestrator pinned on project");
+        assert_eq!(lune_orch.view.id, 13);
+        assert_eq!(lune_orch.worktree, 201);
+        assert_eq!(lune_project.tally.busy, 1);
+        assert_eq!(
+            lune_orch.view.orchestrator,
+            Some(Orchestrator {
+                role: OrchestratorRole::Project,
+                pacing: true,
+                last_pass: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_240)),
+            })
+        );
+        let wt_names: Vec<&str> = lune_project
+            .holds
+            .worktrees()
+            .iter()
+            .map(|wt| wt.name.as_str())
+            .collect();
+        assert_eq!(wt_names, ["feat", "main"]);
+        assert_eq!(
+            lune_project.holds.worktrees()[1]
+                .views
+                .iter()
+                .map(|v| v.id)
+                .collect::<Vec<_>>(),
+            [12]
+        );
+        assert!(
+            model.inbox.iter().all(|agent| agent.placed.is_some()),
+            "every orchestrator agent is placed: {:#?}",
+            model.inbox
+        );
+        let renamed = machine.clone().shown_as("other");
+        assert_eq!(
+            renamed
+                .main_orchestrator
+                .unwrap()
+                .view
+                .key()
+                .unwrap()
+                .machine(),
+            "other"
+        );
+        let Held::Kept { projects } = renamed.held else {
+            panic!("kept projects");
+        };
+        assert_eq!(
+            projects[1]
+                .orchestrator
+                .as_ref()
+                .unwrap()
+                .view
+                .key()
+                .unwrap()
+                .machine(),
+            "other"
+        );
     }
 }
