@@ -2034,6 +2034,11 @@ impl KnownView {
 }
 
 impl KnownWorktree {
+    fn flow_harness(&self, view: ViewId) -> Option<agents::Harness> {
+        let (active, harness) = self.flow.as_ref()?.active_agent()?;
+        (active == view).then_some(harness)
+    }
+
     fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
         self.views
             .iter()
@@ -6985,6 +6990,7 @@ impl SidebarState {
                         .and_then(|view| worktree.place_of_view(view))
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     flows.push(FlowEntry {
+                        harness: flow.harness,
                         on: machine.clone(),
                         machine: named.clone(),
                         at: worktree.place.clone(),
@@ -7767,7 +7773,10 @@ impl SidebarState {
                                     let place =
                                         ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
                                     let here = on && here_view.as_ref() == Some(&place);
-                                    let icon = program.and_then(icons::of);
+                                    let icon = worktree
+                                        .flow_harness(terminal.id)
+                                        .map(icons::harness)
+                                        .or_else(|| program.and_then(icons::of));
                                     let found = found.map(|fit| {
                                         (Spot::on(&machine, Place::View(place.clone())), fit)
                                     });
@@ -7813,7 +7822,11 @@ impl SidebarState {
                                         machine: machine.clone(),
                                         place,
                                         rest: sleeping.rest,
-                                        icon: icons::harness(sleeping.harness),
+                                        icon: icons::harness(
+                                            worktree
+                                                .flow_harness(sleeping.id)
+                                                .unwrap_or(sleeping.harness),
+                                        ),
                                         label,
                                         since: sleeping.since,
                                         hits: hits.unwrap_or_default(),
@@ -12937,7 +12950,9 @@ fn build_view_status(
             title.clone(),
         )),
         FocusedView::Sleeping { id, harness } => {
-            let sleeping = worktree?.sleeping().find(|term| term.id == *id);
+            let worktree = worktree?;
+            let harness = worktree.flow_harness(*id).unwrap_or(*harness);
+            let sleeping = worktree.sleeping().find(|term| term.id == *id);
             let label =
                 sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
             let since = sleeping.map(|term| term.since);
@@ -12946,20 +12961,22 @@ fn build_view_status(
                     mark: LiveMark::Sleeping,
                     since,
                 }),
-                icon: Some(icons::harness(*harness)),
+                icon: Some(icons::harness(harness)),
                 label,
-                harness: Some(*harness),
+                harness: Some(harness),
                 telemetry: None,
             })
         }
         FocusedView::Terminal { id, key } => {
-            let terminal = worktree?
+            let worktree = worktree?;
+            let terminal = worktree
                 .found()
                 .find(|term| key.is_some_and(|key| term.key == key) || term.id == *id)?;
+            let flow_harness = worktree.flow_harness(terminal.id);
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
-                let harness = agents::of(agent);
-                let icon = icons::agent(agent.runs_in()).and_then(icons::of);
+                let harness = flow_harness.or_else(|| agents::of(agent));
+                let icon = harness.map(icons::harness);
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
@@ -12989,16 +13006,18 @@ fn build_view_status(
             };
             let ran = ran.filter(|cmd| !cmd.trim().is_empty());
             let view_label = ran.unwrap_or_else(|| label(None, terminal));
-            let icon = terminal
-                .command
-                .as_deref()
-                .and_then(icons::program)
-                .and_then(icons::of);
+            let icon = flow_harness.map(icons::harness).or_else(|| {
+                terminal
+                    .command
+                    .as_deref()
+                    .and_then(icons::program)
+                    .and_then(icons::of)
+            });
             Some(statusbar::ViewInfo {
                 marked,
                 icon,
                 label: view_label,
-                harness: None,
+                harness: flow_harness,
                 telemetry: None,
             })
         }
@@ -14475,7 +14494,10 @@ fn flow_line(
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
-    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icons::FLOW, style);
+    let (icon, tint) = flow.harness.map_or((icons::FLOW, style), |harness| {
+        (icons::harness(harness), Style::new().fg(moonlight::TEXT))
+    });
+    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icon, tint);
     spans.push(Span::styled(badge, style));
     Line::from(spans)
 }
@@ -21869,6 +21891,7 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
@@ -22013,6 +22036,7 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
@@ -29275,6 +29299,98 @@ mod tests {
         sidebar
     }
 
+    #[test]
+    fn each_flow_shows_its_agent_in_both_sections_and_only_on_its_step_view() {
+        use FlowStatus::{Merged, Queued, Running};
+        use agents::Harness::{Antigravity, ClaudeCode, Codex, Pi};
+        let cases = [
+            (
+                ClaudeCode,
+                "search-index",
+                Running,
+                1,
+                "implement",
+                "1/4 implement",
+            ),
+            (Pi, "offline-cache", Running, 2, "review", "2/4 review"),
+            (Antigravity, "quick-open", Queued, 1, "implement", "queued"),
+            (Codex, "dark-mode", Merged, 4, "land", "merged"),
+        ];
+        let mut views: Vec<View> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, status, _, stage, _))| {
+                let tab = u32::try_from(i).unwrap();
+                let command = if *status == Running {
+                    format!("lune step {stage}")
+                } else {
+                    "fish".to_owned()
+                };
+                View {
+                    tab_name: (*name).to_owned(),
+                    ..view(tab + 1, tab, &format!("/w/{name}"), &command)
+                }
+            })
+            .collect();
+        views.push(view(5, 0, "/w/search-index", "fish"));
+        let mut host = host(vec![own_session("lune", 1, views)], Vec::new());
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("kept projects")
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone")
+        };
+        for (worktree, (harness, _, status, step, stage, badge)) in
+            clone.worktrees.iter_mut().zip(cases)
+        {
+            worktree.flow = Some(api::FlowSummary {
+                worktree: worktree.id,
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: harness.to_api().into(),
+                step_number: step,
+                step_total: 4,
+                stage_label: stage.to_owned(),
+                badge: badge.to_owned(),
+                badge_kind: status.kind().to_api().into(),
+                status: Some(status.to_api_status()),
+                active_view: (status == Running).then_some(worktree.terminals[0].id),
+                since_secs: Some(100),
+                ..api::FlowSummary::default()
+            });
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        let work = drawn_whole(&mut sidebar, 46, 24);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        let flows = drawn_whole(&mut sidebar, 46, 24);
+        for (harness, name, status, _, stage, badge) in cases {
+            let icon = icons::harness(harness);
+            assert!(work.contains(&format!("{icon} {badge}")), "{work}");
+            assert_eq!(
+                work.matches(icon).count(),
+                1 + usize::from(status == Running),
+                "{work}"
+            );
+            if status == Running {
+                assert!(
+                    work.contains(&format!("{icon} lune step {stage}")),
+                    "{work}"
+                );
+            }
+            let entry = flows
+                .lines()
+                .skip_while(|line| !line.contains(name))
+                .nth(1)
+                .unwrap();
+            assert!(entry.contains(icon) && entry.contains(badge), "{entry}");
+        }
+    }
+
     fn saved_review(
         number: u64,
         stage: lune_domain::reviews::ReviewStage,
@@ -29645,6 +29761,7 @@ mod tests {
     fn shown_flow(status: FlowStatus) -> FlowRow {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -30062,7 +30179,14 @@ mod tests {
                     (glyph.to_owned(), Some(colour)),
                     "{status:?}"
                 );
-                assert_eq!(cell_of(flow, 5).0, icons::FLOW, "{status:?}");
+                assert_eq!(
+                    cell_of(flow, 5),
+                    (
+                        icons::harness(agents::Harness::ClaudeCode).to_owned(),
+                        Some(moonlight::TEXT)
+                    ),
+                    "{status:?}"
+                );
                 assert_eq!(cell_of(flow, LABEL).0, "r", "{status:?}");
             }
             let spins = row_lines(&row, 48, SpinnerFrame::F3, SystemTime::UNIX_EPOCH, None);
