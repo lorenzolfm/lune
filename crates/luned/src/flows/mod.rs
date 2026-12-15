@@ -18,14 +18,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, Alerted, AuditOutcome, FLOW_NAME_DEFAULT, FLOW_NAME_FIX, FLOW_NAME_REVIEW,
-    FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode, FlowPhase, FlowPolicy,
-    FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit, GitOid, LateView,
-    MergeMethod, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN,
-    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    SessionId, ShipReviewSkills, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
-    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
-    default_review_skills, review_stages_for, step_and_skill,
+    AgentStage, Alerted, AuditOutcome, BatchMember, FLOW_NAME_DEFAULT, FLOW_NAME_FIX,
+    FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent, FlowMode,
+    FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary, GitHubLimit,
+    GitOid, LateView, MergeMethod, PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX,
+    PR_UNKNOWN_SNAPSHOTS_MIN, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure,
+    StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
+    TakeOverOpens, TerminalExit, UnattendedStage, default_review_skills, review_stages_for,
+    step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -249,6 +250,11 @@ enum RetryableGitHub {
         require_open_pr: bool,
     },
     RunRebase,
+    StackBatch {
+        pr_url: PullPage,
+        riders: Vec<BatchMember>,
+        replacing_head: Option<GitOid>,
+    },
     KeepChecks {
         pr_url: PullPage,
     },
@@ -259,6 +265,12 @@ enum RetryableGitHub {
         pr_url: PullPage,
         merge_method: MergeMethod,
         expected_head: GitOid,
+    },
+    MergeBatch {
+        pr_url: PullPage,
+        merge_method: MergeMethod,
+        expected_head: GitOid,
+        riders: Vec<StackedMember>,
     },
     PollPr,
 }
@@ -1260,7 +1272,7 @@ impl Actor {
         if queued.is_empty() {
             return;
         }
-        let effects = self.registry.admit();
+        let effects = self.registry.admit_at(unix_now_secs());
         self.say_admitted(&queued);
         if effects.is_empty() {
             return;
@@ -1375,7 +1387,9 @@ impl Actor {
             spec.policy.step_timeout.secs(),
         );
         let queued = self.registry.queued();
-        let effects = self.registry.start(worktree, spec, mode, harness, entry)?;
+        let effects =
+            self.registry
+                .start_at(worktree, spec, mode, harness, entry, unix_now_secs())?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
@@ -2567,6 +2581,16 @@ impl Actor {
                 }
             }
             RetryableGitHub::RunRebase => FlowEffect::RunRebase { worktree },
+            RetryableGitHub::StackBatch {
+                pr_url,
+                riders,
+                replacing_head,
+            } => FlowEffect::StackBatch {
+                worktree,
+                pr_url,
+                riders,
+                replacing_head,
+            },
             RetryableGitHub::KeepChecks { pr_url } => FlowEffect::KeepChecks { worktree, pr_url },
             RetryableGitHub::CheckFixChecksPostConditions { previous_head } => {
                 FlowEffect::CheckFixChecksPostConditions {
@@ -2583,6 +2607,18 @@ impl Actor {
                 pr_url,
                 merge_method,
                 expected_head,
+            },
+            RetryableGitHub::MergeBatch {
+                pr_url,
+                merge_method,
+                expected_head,
+                riders,
+            } => FlowEffect::MergeBatch {
+                worktree,
+                pr_url,
+                merge_method,
+                expected_head,
+                riders,
             },
             RetryableGitHub::PollPr => {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
@@ -2690,6 +2726,9 @@ impl Actor {
                 about,
                 ..
             } => {
+                if matches!(about, Alerted::Done(_)) {
+                    self.settle_ended(worktree);
+                }
                 self.say_alert(AlertSaid {
                     worktree,
                     title,
@@ -3084,6 +3123,11 @@ impl Actor {
             FlowEffect::PushIfAhead { worktree } => {
                 let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
+                let replacing = self
+                    .registry
+                    .get(worktree)
+                    .and_then(FlowRun::batch_pushed_head)
+                    .cloned();
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -3092,7 +3136,7 @@ impl Actor {
                     move || {
                         let result = dir.and_then(|dir| {
                             let pushed = ops::retried_while_transient(
-                                || ops::push_if_ahead(&dir),
+                                || ops::push_if_ahead_replacing(&dir, replacing.as_ref()),
                                 thread::sleep,
                             );
                             if pushed.is_ok()
@@ -3115,6 +3159,11 @@ impl Actor {
             } => {
                 let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
+                let replacing = self
+                    .registry
+                    .get(worktree)
+                    .and_then(FlowRun::batch_pushed_head)
+                    .cloned();
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -3123,7 +3172,13 @@ impl Actor {
                     move || {
                         let result = dir.and_then(|dir| {
                             let pushed = ops::retried_while_transient(
-                                || ops::push_force_with_lease(&dir, &expected_head),
+                                || {
+                                    ops::push_force_with_lease_replacing(
+                                        &dir,
+                                        &expected_head,
+                                        replacing.as_ref(),
+                                    )
+                                },
                                 thread::sleep,
                             );
                             if pushed.is_ok()
@@ -3204,6 +3259,39 @@ impl Actor {
                     },
                 )
             }
+            FlowEffect::StackBatch {
+                worktree,
+                pr_url,
+                riders,
+                replacing_head,
+            } => {
+                let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
+                let rider_dirs: Vec<(WorktreeId, Result<Dir, String>)> = riders
+                    .iter()
+                    .map(|member| (member.worktree, self.worktree_dir(member.worktree)))
+                    .collect();
+                let retry = RetryableGitHub::StackBatch {
+                    pr_url: pr_url.clone(),
+                    riders,
+                    replacing_head: replacing_head.clone(),
+                };
+                self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
+                    let outcome = match dir {
+                        Ok(dir) => ops::stack_batch_checked(
+                            &dir,
+                            &pr_url,
+                            &rider_dirs,
+                            replacing_head.as_ref(),
+                        )?,
+                        Err(why) => lune_domain::flows::BatchStackOutcome::Failed(why),
+                    };
+                    Ok(FlowEvent::BatchStacked {
+                        outcome,
+                        now_secs: unix_now_secs(),
+                    })
+                })
+            }
             FlowEffect::CheckRebasePostConditions { worktree, onto } => {
                 let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
@@ -3279,6 +3367,45 @@ impl Actor {
                     let outcome = match dir {
                         Ok(dir) => ops::merged_unless_lasting_checked(
                             || ops::merge_pr_checked(&dir, &pr_url, merge_method, &expected_head),
+                            thread::sleep,
+                        )?,
+                        Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
+                    };
+                    let _ = wake_github.try_send(());
+                    Ok(FlowEvent::MergeFinished {
+                        outcome,
+                        now_secs: unix_now_secs(),
+                    })
+                })
+            }
+            FlowEffect::MergeBatch {
+                worktree,
+                pr_url,
+                merge_method,
+                expected_head,
+                riders,
+            } => {
+                let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
+                let wake_github = self.wake_github.clone();
+                let retry = RetryableGitHub::MergeBatch {
+                    pr_url: pr_url.clone(),
+                    merge_method,
+                    expected_head: expected_head.clone(),
+                    riders: riders.clone(),
+                };
+                self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
+                    let outcome = match dir {
+                        Ok(dir) => ops::merged_unless_lasting_checked(
+                            || {
+                                ops::merge_batch_checked(
+                                    &dir,
+                                    &pr_url,
+                                    merge_method,
+                                    &expected_head,
+                                    &riders,
+                                )
+                            },
                             thread::sleep,
                         )?,
                         Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
