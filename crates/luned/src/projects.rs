@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
-use lune_domain::projects::{Ask, BARE, Change, Dir, Id, Listed, PROJECTS_MAX, Spot};
+use lune_domain::projects::{Ask, BARE, Change, Dir, GIT, Id, Listed, PROJECTS_MAX, Spot};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
@@ -124,10 +124,9 @@ pub fn follow(
                 let Some(plain) = core::ask(&core, Command::Plain) else {
                     return;
                 };
-                for root in plain
-                    .into_iter()
-                    .filter(|it| !missing.contains(it) && spot::holds_bare(it))
-                {
+                for root in plain.into_iter().filter(|it| {
+                    !missing.contains(it) && (spot::holds_bare(it) || spot::holds_git(it))
+                }) {
                     let spot = match spot::of(&root, SPOT_LOOK) {
                         Ok(spot) => spot,
                         Err(why) => {
@@ -136,7 +135,7 @@ pub fn follow(
                             continue;
                         }
                     };
-                    let held = |it: &&Listed| *spot.dir() == root && !it.subfolders().is_empty();
+                    let held = |it: &&Listed| *spot.dir() == root && !it.is_empty();
                     let Some(listed) = spot.listed().filter(held).cloned() else {
                         continue;
                     };
@@ -261,14 +260,21 @@ impl WorktreeWatches {
                 clones_seen <= PROJECTS_MAX,
                 "clones watched never exceed kept projects"
             );
-            let bare_at = Path::new(root.as_str()).join(BARE);
-            let bare = match fs::canonicalize(&bare_at) {
+            let root_path = Path::new(root.as_str());
+            let bare_at = root_path.join(BARE);
+            let git_dir_at = if bare_at.is_dir() {
+                bare_at
+            } else {
+                let git_at = root_path.join(GIT);
+                if git_at.is_dir() { git_at } else { bare_at }
+            };
+            let bare = match fs::canonicalize(&git_dir_at) {
                 Ok(bare) => bare,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => {
                     troubles.say(format!(
                         "{} is read on the sweep alone: {error}",
-                        bare_at.display()
+                        git_dir_at.display()
                     ));
                     continue;
                 }

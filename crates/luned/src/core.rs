@@ -2148,6 +2148,18 @@ impl Known {
                 };
                 api::project::Holds::Clone(clone)
             }
+            Holds::Git(rows) => {
+                let listing = Some(self.listing_git(project.dir(), rows));
+                let rows = rows.iter().map(|(folder, it)| {
+                    let given = self.branch(folder).unwrap_or_else(|| folder.last());
+                    worktree(folder.clone(), given, it.as_ref())
+                });
+                let clone = api::project::Clone {
+                    worktrees: rows.collect(),
+                    listing,
+                };
+                api::project::Holds::Clone(clone)
+            }
         };
         let project = |project: &Project| api::Project {
             id: project.id().get(),
@@ -2177,6 +2189,27 @@ impl Known {
         };
         let opened: BTreeSet<&Subfolder> = rows.iter().map(|(subfolder, _)| subfolder).collect();
         let unopened = listed.subfolders().iter().filter(|it| !opened.contains(it));
+        let subfolders: Vec<String> = unopened.map(|it| it.as_str().to_owned()).collect();
+        Said::Unopened(api::project::Unopened { subfolders })
+    }
+
+    fn listing_git(
+        &self,
+        dir: &Dir,
+        rows: &[(Dir, Worktree<Laid>)],
+    ) -> api::project::clone::Listing {
+        use api::project::clone::Listing as Said;
+        let listed = match self.listed.get(dir) {
+            None => return Said::Unlisted("not listed yet".to_owned()),
+            Some(Listing::Unlisted(why)) => return Said::Unlisted(why.clone()),
+            Some(Listing::Listed(listed)) => listed,
+        };
+        let opened: BTreeSet<&Dir> = rows.iter().map(|(folder, _)| folder).collect();
+        let unopened = listed
+            .dirs()
+            .into_iter()
+            .flatten()
+            .filter(|it| !opened.contains(it));
         let subfolders: Vec<String> = unopened.map(|it| it.as_str().to_owned()).collect();
         Said::Unopened(api::project::Unopened { subfolders })
     }

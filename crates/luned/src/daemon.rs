@@ -2333,7 +2333,7 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let (root, finish) = match target {
                 MakeTarget::Project(project) => match rooted(&layouts, project)? {
-                    Root::Clone(root) => (root, MakeFinish::AddWorktree(project)),
+                    Root::Clone(root) | Root::Git(root) => (root, MakeFinish::AddWorktree(project)),
                     Root::Folder { name, .. } => {
                         let one = folder_has_one_worktree(name.as_str());
                         return Err(PreconditionFailed::new(one).into());
@@ -2342,7 +2342,7 @@ impl Daemon for Host {
                 MakeTarget::Folder(asked) => {
                     let raw = asked.to_string();
                     let spot = projects::spot(&raw).map_err(PreconditionFailed::new)?;
-                    if !spot.is_clone() {
+                    if !spot.is_clone() && !spot.is_git() {
                         let name = ProjectName::of_folder(spot.dir())
                             .map_or_else(|_| raw, |name| name.to_string());
                         return Err(PreconditionFailed::new(folder_has_one_worktree(&name)).into());

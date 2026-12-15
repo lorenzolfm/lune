@@ -777,10 +777,13 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
     let open: BTreeSet<&Dir> = open.iter().map(|it| &it.folder).collect();
     let mut unopened = Vec::new();
     for said in listed {
-        let subfolder = Subfolder::parse(said).map_err(|why| format!("{said}: {why}"))?;
-        let folder = dir
-            .try_at(&subfolder)
-            .map_err(|why| format!("{said}: {why}"))?;
+        let folder = if said.starts_with('/') {
+            Dir::parse(said).map_err(|why| format!("{said}: {why}"))?
+        } else {
+            let subfolder = Subfolder::parse(said).map_err(|why| format!("{said}: {why}"))?;
+            dir.try_at(&subfolder)
+                .map_err(|why| format!("{said}: {why}"))?
+        };
         if open.contains(&folder) {
             return Err(format!(
                 "{said} is said not open, and a worktree is open there"

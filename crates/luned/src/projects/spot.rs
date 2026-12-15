@@ -1,8 +1,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{BARE, Subfolder};
-use lune_domain::projects::{Bareness, CloneRoot, Dir, Listed, Spot, clone_root, porcelain};
+use lune_domain::projects::{BARE, GIT, Subfolder};
+use lune_domain::projects::{
+    Bareness, CloneRoot, Dir, Listed, Spot, clone_root, porcelain, porcelain_git,
+};
 
 use crate::git::{self, Common, Git, OsDir};
 use crate::program::Ran;
@@ -36,6 +38,10 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
             let at = top.and_then(|top| root.subfolder(&top));
             return Ok(Spot::in_clone(root, listed, at));
         }
+        CloneRoot::Git(root) => {
+            let listed = listed(&root, until, look)?;
+            return Ok(Spot::in_git(root, listed, top));
+        }
         CloneRoot::Unparsed(why) => {
             return Err(format!(
                 "{} is in a clone wt made in a folder lune cannot keep: {why}",
@@ -55,6 +61,16 @@ pub fn holds_bare(folder: &Dir) -> bool {
 #[must_use]
 pub fn bare_in(folder: &Path) -> bool {
     folder.join(BARE).is_dir()
+}
+
+#[must_use]
+pub fn holds_git(folder: &Dir) -> bool {
+    git_in(folder.as_path())
+}
+
+#[must_use]
+pub fn git_in(folder: &Path) -> bool {
+    folder.join(GIT).is_dir()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,9 +101,11 @@ fn listed(root: &Dir, until: Instant, look: Duration) -> Result<Listed, String> 
 }
 
 fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, Unlisted> {
-    let bare = Subfolder::parse(BARE).expect("BARE is a valid subfolder");
-    let bare = OsDir::from(root.try_at(&bare).map_err(Unlisted::Invalid)?);
-    let mut git = Git::of(&bare, "worktree");
+    let is_git = !bare_in(root.as_path()) && git_in(root.as_path());
+    let git_dir = if is_git { GIT } else { BARE };
+    let git_sub = Subfolder::parse(git_dir).expect("git metadata folder is a valid subfolder");
+    let git_dir = OsDir::from(root.try_at(&git_sub).map_err(Unlisted::Invalid)?);
+    let mut git = Git::of(&git_dir, "worktree");
     git.args(["list", "--porcelain", "-z"]);
     let limit = left(until, look).map_err(Unlisted::Transient)?;
     let outcome = git
@@ -95,7 +113,11 @@ fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, 
         .map_err(|error| Unlisted::Transient(format!("git worktree list did not run: {error}")))?;
     match outcome {
         Ran::Ended { status, stdout, .. } if status.success() => {
-            porcelain(root, &stdout).map_err(Unlisted::Invalid)
+            if is_git {
+                porcelain_git(root, &stdout).map_err(Unlisted::Invalid)
+            } else {
+                porcelain(root, &stdout).map_err(Unlisted::Invalid)
+            }
         }
         Ran::Ended { status, .. } => {
             let signaled = status.code().is_none();
@@ -246,15 +268,19 @@ mod tests {
             Ok(clone_at(Some("main")))
         );
         let src = real(&plain.join("src"));
-        assert_eq!(
-            of(&src),
-            Ok(Spot::in_folder(src.clone(), Some(real(&plain))))
+        let plain_real = real(&plain);
+        let plain_listed = Listed::of_dirs(BTreeSet::from([plain_real.clone()])).unwrap();
+        let plain_spot = Spot::in_git(
+            plain_real.clone(),
+            plain_listed.clone(),
+            Some(plain_real.clone()),
         );
+        assert_eq!(of(&src), Ok(plain_spot.clone()));
+        assert_eq!(of(&plain_real), Ok(plain_spot.clone()));
         let linked = scratch.join("linked");
         std::os::unix::fs::symlink(&plain, &linked).unwrap();
         let through = dir(linked.join("src").to_str().unwrap());
-        let alone_there = Spot::in_folder(through.clone(), None);
-        assert_eq!(of(&through), Ok(alone_there), "the top git names is real");
+        assert_eq!(of(&through), Ok(plain_spot), "the top git names is real");
         let notes = real(&alone.join("notes"));
         assert_eq!(of(&notes), Ok(Spot::in_folder(notes.clone(), None)));
         assert_eq!(clone_at(Some("main")).place(), real(&clone.join("main")));
@@ -304,5 +330,55 @@ mod tests {
             refused.contains("in a clone wt made in a folder lune cannot keep"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn standard_git_clone_discovers_main_and_external_linked_worktrees() {
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fs::canonicalize(scratch.path()).unwrap();
+        let repo = scratch.join("repo");
+        let linked = scratch.join("xdg/lune/worktrees/repo-key/feat-auth");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/auth",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        let main_dir = real(&repo);
+        let linked_dir = real(&linked);
+        let listed =
+            Listed::of_dirs(BTreeSet::from([main_dir.clone(), linked_dir.clone()])).unwrap();
+
+        assert_eq!(
+            of(&main_dir, LOOK),
+            Ok(Spot::in_git(
+                main_dir.clone(),
+                listed.clone(),
+                Some(main_dir.clone())
+            ))
+        );
+        assert_eq!(
+            of(&linked_dir, LOOK),
+            Ok(Spot::in_git(
+                main_dir.clone(),
+                listed.clone(),
+                Some(linked_dir.clone())
+            ))
+        );
+        assert_eq!(subfolders(&main_dir, LOOK), Ok(listed));
     }
 }

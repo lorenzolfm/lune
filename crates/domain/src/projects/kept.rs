@@ -10,7 +10,7 @@ use crate::agent::Harness;
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
-const VERSION: u32 = SchemaVersion::V18 as u32;
+const VERSION: u32 = SchemaVersion::V19 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -19,6 +19,7 @@ enum SchemaVersion {
     V16 = 16,
     V17 = 17,
     V18 = 18,
+    V19 = 19,
 }
 
 impl SchemaVersion {
@@ -28,6 +29,7 @@ impl SchemaVersion {
             16 => Ok(SchemaVersion::V16),
             17 => Ok(SchemaVersion::V17),
             18 => Ok(SchemaVersion::V18),
+            19 => Ok(SchemaVersion::V19),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -42,16 +44,23 @@ impl SchemaVersion {
     fn allows_findings(self) -> bool {
         matches!(
             self,
-            SchemaVersion::V16 | SchemaVersion::V17 | SchemaVersion::V18
+            SchemaVersion::V16 | SchemaVersion::V17 | SchemaVersion::V18 | SchemaVersion::V19
         )
     }
 
     fn allows_dashboards(self) -> bool {
-        matches!(self, SchemaVersion::V17 | SchemaVersion::V18)
+        matches!(
+            self,
+            SchemaVersion::V17 | SchemaVersion::V18 | SchemaVersion::V19
+        )
     }
 
     fn allows_roles(self) -> bool {
-        matches!(self, SchemaVersion::V18)
+        matches!(self, SchemaVersion::V18 | SchemaVersion::V19)
+    }
+
+    fn allows_git(self) -> bool {
+        matches!(self, SchemaVersion::V19)
     }
 }
 
@@ -104,6 +113,19 @@ struct KeptProject {
 enum KeptHolds {
     Folder(KeptFolderWorktree),
     Clone(Vec<KeptCloneWorktree>),
+    Git(Vec<KeptGitWorktree>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptGitWorktree {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    folder: String,
+    layout: KeptLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    used_millis: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -298,6 +320,15 @@ fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
             "it is of version {number}, which holds no terminal's role"
         ));
     }
+    if !version.allows_git()
+        && kept
+            .iter()
+            .any(|project| matches!(project.holds, KeptHolds::Git(_)))
+    {
+        return Err(format!(
+            "it is of version {number}, which holds no git clone"
+        ));
+    }
     Ok(())
 }
 
@@ -306,16 +337,20 @@ impl KeptProject {
         match &self.holds {
             KeptHolds::Folder(_) => 1,
             KeptHolds::Clone(rows) => rows.len(),
+            KeptHolds::Git(rows) => rows.len(),
         }
     }
 
     fn nodes(&self) -> impl Iterator<Item = &KeptNode> {
-        let (own, rows): (_, &[KeptCloneWorktree]) = match &self.holds {
-            KeptHolds::Folder(own) => (own.layout.as_ref(), &[]),
-            KeptHolds::Clone(rows) => (None, rows),
-        };
+        let (own, clone_rows, git_rows): (_, &[KeptCloneWorktree], &[KeptGitWorktree]) =
+            match &self.holds {
+                KeptHolds::Folder(own) => (own.layout.as_ref(), &[], &[]),
+                KeptHolds::Clone(rows) => (None, rows, &[]),
+                KeptHolds::Git(rows) => (None, &[], rows),
+            };
         own.into_iter()
-            .chain(rows.iter().map(|row| &row.layout))
+            .chain(clone_rows.iter().map(|row| &row.layout))
+            .chain(git_rows.iter().map(|row| &row.layout))
             .flat_map(KeptLayout::nodes)
     }
 
@@ -327,6 +362,10 @@ impl KeptProject {
             KeptHolds::Clone(rows) => {
                 let rows = rows.into_iter().map(KeptCloneWorktree::read);
                 Holds::Clone(rows.collect::<Result<_, _>>()?)
+            }
+            KeptHolds::Git(rows) => {
+                let rows = rows.into_iter().map(KeptGitWorktree::read);
+                Holds::Git(rows.collect::<Result<_, _>>()?)
             }
         };
         Ok(Project {
@@ -345,6 +384,12 @@ impl KeptProject {
                     .iter()
                     .map(|(subfolder, it)| KeptCloneWorktree::of(subfolder, it));
                 KeptHolds::Clone(rows.collect())
+            }
+            Holds::Git(rows) => {
+                let rows = rows
+                    .iter()
+                    .map(|(folder, it)| KeptGitWorktree::of(folder, it));
+                KeptHolds::Git(rows.collect())
             }
         };
         KeptProject {
@@ -419,6 +464,29 @@ impl KeptCloneWorktree {
             id: worktree.id.to_string(),
             name: worktree.renamed.as_ref().map(|name| name.0.clone()),
             subfolder: subfolder.as_str().to_owned(),
+            layout: KeptLayout::of(&worktree.layout),
+            used_millis: worktree.used.map(Used::millis),
+        }
+    }
+}
+
+impl KeptGitWorktree {
+    fn read(self) -> Result<(Dir, Worktree<Laid>), String> {
+        let id: WorktreeId = self.id.parse()?;
+        let layout = self
+            .layout
+            .read()
+            .map_err(|why| format!("worktree {id}'s layout: {why}"))?;
+        let worktree = read_worktree(id, self.name.as_deref(), layout, self.used_millis)?;
+        let at = |why: String| format!("worktree {}: {why}", worktree.id);
+        Ok((Dir::parse(&self.folder).map_err(at)?, worktree))
+    }
+
+    fn of(folder: &Dir, worktree: &Worktree<Laid>) -> KeptGitWorktree {
+        KeptGitWorktree {
+            id: worktree.id.to_string(),
+            name: worktree.renamed.as_ref().map(|name| name.0.clone()),
+            folder: folder.as_str().to_owned(),
             layout: KeptLayout::of(&worktree.layout),
             used_millis: worktree.used.map(Used::millis),
         }
@@ -700,17 +768,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_layout_family_versions_15_to_18_are_read() {
-        for version in [0, 1, 14, 19] {
+    fn only_the_active_layout_family_versions_15_to_19_are_read() {
+        for version in [0, 1, 14, 20] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
                 parse(&text).err(),
                 Some(format!(
-                    "it is of version {version}, and this luned reads only 15 to 18"
+                    "it is of version {version}, and this luned reads only 15 to 19"
                 ))
             );
         }
-        for version in [15, 16, 17, 18] {
+        for version in [15, 16, 17, 18, 19] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(parse(&text), Ok(Projects::default()));
         }
@@ -739,7 +807,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 18,
+  "version": 19,
   "projects": [
     {
       "id": "0000000000000001",
@@ -809,8 +877,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18] {
-            let text = want.replace(r#""version": 18"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19] {
+            let text = want.replace(r#""version": 19"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let unopened = r#""clone": [
@@ -818,9 +886,9 @@ mod tests {
             "id": "0000000000000008",
             "worktree": "old"
           },"#;
-        for version in [15, 16, 17, 18] {
+        for version in [15, 16, 17, 18, 19] {
             let missing = want
-                .replace(r#""version": 18"#, &format!(r#""version": {version}"#))
+                .replace(r#""version": 19"#, &format!(r#""version": {version}"#))
                 .replace(r#""clone": ["#, unopened);
             let refused = parse(&missing).unwrap_err();
             assert!(
@@ -901,7 +969,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 18,
+  "version": 19,
   "projects": [
     {
       "id": "0000000000000001",
@@ -971,8 +1039,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18] {
-            let text = want.replace(r#""version": 18"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19] {
+            let text = want.replace(r#""version": 19"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let (_, top) = projects.find(worktree).unwrap();
@@ -1219,7 +1287,7 @@ mod tests {
             Some(Role::MainOrchestrator)
         );
         let serialized = written(&kept);
-        assert!(serialized.contains(r#""version": 18"#));
+        assert!(serialized.contains(r#""version": 19"#));
         assert!(serialized.contains(r#""role": "project-orchestrator""#));
         assert!(serialized.contains(r#""role": "main-orchestrator""#));
         assert_eq!(parse(&serialized), Ok(kept));
@@ -1256,6 +1324,33 @@ mod tests {
             parse(dup_main)
                 .unwrap_err()
                 .contains("more than one main orchestrator")
+        );
+    }
+
+    #[test]
+    fn v19_keeps_standard_git_clone_worktrees_and_v18_refuses_them() {
+        let v19 = r#"{"version": 19, "projects": [{"id": "0000000000000001", "name": "app",
+            "dir": "/w/app", "holds": {"git": [
+                {"id": "0000000000000002", "folder": "/w/app",
+                 "layout": {"tabs": [{"focus": {"last": "0000000000000003"},
+                 "tree": [{"terminal": {"id": "0000000000000003", "folder": "/w/app",
+                 "runs": "shell"}}]}]}},
+                {"id": "0000000000000004", "folder": "/data/lune/worktrees/app-1234/feat",
+                 "layout": {"tabs": [{"focus": {"last": "0000000000000005"},
+                 "tree": [{"terminal": {"id": "0000000000000005",
+                 "folder": "/data/lune/worktrees/app-1234/feat", "runs": "shell"}}]}]}}
+            ]}}]}"#;
+        let kept = parse(v19).unwrap();
+        let serialized = written(&kept);
+        assert!(serialized.contains(r#""version": 19"#));
+        assert!(serialized.contains(r#""git":"#));
+        assert!(serialized.contains(r#""folder": "/data/lune/worktrees/app-1234/feat""#));
+        assert_eq!(parse(&serialized), Ok(kept));
+
+        let v18 = v19.replace(r#""version": 19"#, r#""version": 18"#);
+        assert_eq!(
+            parse(&v18),
+            Err("it is of version 18, which holds no git clone".to_owned())
         );
     }
 }

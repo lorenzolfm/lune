@@ -10,10 +10,10 @@ pub enum Helper {
     #[command(
         hide = true,
         about = "Make a worktree of a branch, or of a pull request by its link, in a repository \
-                 `wt clone` made, as `wt add` does, and print where it is, or where one of the \
+                 `wt clone` or `git clone` made, and print where it is, or where one of the \
                  branch is already. luned makes the worktree of a link pasted in lune's sidebar \
-                 so, with wt's code, and no `wt` on the `PATH`, in a process of its own that it \
-                 can end. Why it made none comes last on stderr, after `luned: `"
+                 so, in a process of its own that it can end. Why it made none comes last on \
+                 stderr, after `luned: `"
     )]
     Worktree {
         #[arg(long, value_name = "DIR", help = "A directory of the repository")]

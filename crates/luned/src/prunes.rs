@@ -1340,8 +1340,31 @@ fn worktree_removed(common: &OsDir, target: VerifiedWorktree<'_>) -> Result<(), 
     says(
         git.named([target.folder.as_str()]).run(REMOVING),
         "worktree remove",
-    )
-    .map(|_| ())
+    )?;
+    cleanup_managed_parent(target.folder.as_path());
+    Ok(())
+}
+
+fn cleanup_managed_parent(worktree: &Path) {
+    let Ok(managed_root) = crate::state::worktrees_folder() else {
+        return;
+    };
+    cleanup_managed_parent_in(worktree, &managed_root);
+}
+
+fn cleanup_managed_parent_in(worktree: &Path, managed_root: &Path) {
+    let Ok(managed_root) = fs::canonicalize(managed_root) else {
+        return;
+    };
+    let Some(parent) = worktree.parent() else {
+        return;
+    };
+    let Ok(canonical_parent) = fs::canonicalize(parent) else {
+        return;
+    };
+    if canonical_parent.parent() == Some(managed_root.as_path()) {
+        let _ = fs::remove_dir(&canonical_parent);
+    }
 }
 
 fn far_branch_deleted(
@@ -2971,5 +2994,35 @@ mod tests {
                 "{code:?} leaves deletion in doubt"
             );
         }
+    }
+
+    #[test]
+    fn cleanup_managed_parent_removes_empty_repo_key_folder_only() {
+        let scratch = tempfile::tempdir().unwrap();
+        let managed_root = scratch.path().join("xdg/lune/worktrees");
+        let repo_parent = managed_root.join("app-1234567890abcdef");
+        let wt_a = repo_parent.join("feat-a");
+        let wt_b = repo_parent.join("feat-b");
+        fs::create_dir_all(&wt_a).unwrap();
+        fs::create_dir_all(&wt_b).unwrap();
+
+        fs::remove_dir_all(&wt_a).unwrap();
+        cleanup_managed_parent_in(&wt_a, &managed_root);
+        assert!(repo_parent.is_dir(), "non-empty managed parent stays");
+
+        fs::remove_dir_all(&wt_b).unwrap();
+        cleanup_managed_parent_in(&wt_b, &managed_root);
+        assert!(!repo_parent.exists(), "empty managed parent is removed");
+        assert!(managed_root.is_dir(), "managed root itself stays");
+
+        let external_parent = scratch.path().join("elsewhere");
+        let external_wt = external_parent.join("feat");
+        fs::create_dir_all(&external_wt).unwrap();
+        fs::remove_dir_all(&external_wt).unwrap();
+        cleanup_managed_parent_in(&external_wt, &managed_root);
+        assert!(
+            external_parent.is_dir(),
+            "unmanaged parent is never removed"
+        );
     }
 }

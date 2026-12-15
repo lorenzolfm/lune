@@ -262,6 +262,16 @@ impl Git {
         self
     }
 
+    pub fn create_branch(&mut self, branch: &str) -> &mut Git {
+        assert!(
+            !branch.is_empty() && !branch.starts_with('-') && !branch.contains('\0'),
+            "a created branch name is non-empty, has no NUL, and never starts with a dash"
+        );
+        self.words.push("-b".into());
+        self.words.push(branch.into());
+        self
+    }
+
     pub fn leased(&mut self, branch: &ShortBranch, lease: Lease<'_>) -> &mut Git {
         let expect = match lease {
             Lease::At(oid) => oid.as_str(),

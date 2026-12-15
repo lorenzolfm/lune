@@ -246,6 +246,7 @@ pub struct RunningTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Root {
     Clone(Dir),
+    Git(Dir),
     Folder { dir: Dir, name: ProjectName },
 }
 
@@ -253,7 +254,7 @@ impl Root {
     #[must_use]
     pub fn dir(&self) -> &Dir {
         match self {
-            Root::Clone(dir) | Root::Folder { dir, .. } => dir,
+            Root::Clone(dir) | Root::Git(dir) | Root::Folder { dir, .. } => dir,
         }
     }
 }
@@ -773,18 +774,28 @@ enum ClosedPlace {
         subfolder: Subfolder,
         worktree_name: Option<Name>,
     },
+    Git {
+        project: ProjectId,
+        worktree: WorktreeId,
+        folder: Dir,
+        worktree_name: Option<Name>,
+    },
 }
 
 impl ClosedPlace {
     fn project(&self) -> ProjectId {
         match self {
-            ClosedPlace::Folder { project, .. } | ClosedPlace::Clone { project, .. } => *project,
+            ClosedPlace::Folder { project, .. }
+            | ClosedPlace::Clone { project, .. }
+            | ClosedPlace::Git { project, .. } => *project,
         }
     }
 
     fn worktree(&self) -> WorktreeId {
         match self {
-            ClosedPlace::Folder { worktree, .. } | ClosedPlace::Clone { worktree, .. } => *worktree,
+            ClosedPlace::Folder { worktree, .. }
+            | ClosedPlace::Clone { worktree, .. }
+            | ClosedPlace::Git { worktree, .. } => *worktree,
         }
     }
 }
@@ -826,6 +837,12 @@ enum PreparedTarget {
         project: ProjectId,
         listed: Listed,
         subfolder: Subfolder,
+        name: Option<Name>,
+    },
+    ReopenGit {
+        project: ProjectId,
+        listed: Listed,
+        folder: Dir,
         name: Option<Name>,
     },
 }
@@ -3102,6 +3119,7 @@ impl Layouts {
         let dir = held.dir().clone();
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
+            Holds::Git(_) => Root::Git(dir),
             Holds::Folder(_) => Root::Folder {
                 dir,
                 name: held.name().clone(),
@@ -3422,6 +3440,15 @@ impl Layouts {
                     {
                         return Ok(MainWorktree::Unopened(folder));
                     }
+                }
+                Err(format!("project {} has no main worktree", project.name()))
+            }
+            Holds::Git(rows) => {
+                if let Some((_, wt)) = rows.iter().find(|(dir, _)| dir == project.dir()) {
+                    return Ok(MainWorktree::Open(wt.id()));
+                }
+                if Path::new(project.dir().as_str()).is_dir() {
+                    return Ok(MainWorktree::Unopened(project.dir().clone()));
                 }
                 Err(format!("project {} has no main worktree", project.name()))
             }
@@ -5109,6 +5136,17 @@ impl Layouts {
                     worktree_name: worktree.renamed().cloned(),
                 }
             }
+            Holds::Git(_) => {
+                let folder = project
+                    .folder(worktree.id())
+                    .expect("a git worktree has a folder");
+                ClosedPlace::Git {
+                    project: project.id(),
+                    worktree: worktree.id(),
+                    folder,
+                    worktree_name: worktree.renamed().cloned(),
+                }
+            }
         };
         let last_listed = match source {
             CloseSource::Live => None,
@@ -5336,8 +5374,50 @@ impl Layouts {
                             )
                         }
                     }
-                    (Holds::Folder(_), ClosedPlace::Clone { .. })
-                    | (Holds::Clone(_), ClosedPlace::Folder { .. }) => {
+                    (
+                        Holds::Git(rows),
+                        ClosedPlace::Git {
+                            folder,
+                            worktree_name,
+                            ..
+                        },
+                    ) => {
+                        if let Some((_, existing)) = rows.iter().find(|(it, _)| it == folder) {
+                            (
+                                folder.clone(),
+                                self.prepared_existing_laid(existing.id(), existing.layout()),
+                            )
+                        } else {
+                            if !is_folder_cached(folder, folder_cache).map_err(Failed::Refused)? {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            let Some(listed) = clone_listed_cached(
+                                project.id(),
+                                project.dir(),
+                                folder_cache,
+                                clone_cache,
+                            )
+                            .map_err(Failed::Refused)?
+                            else {
+                                return Ok(TargetResolution::Gone);
+                            };
+                            if !listed.dirs().is_some_and(|dirs| dirs.contains(folder)) {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            (
+                                folder.clone(),
+                                PreparedTarget::ReopenGit {
+                                    project: project.id(),
+                                    listed,
+                                    folder: folder.clone(),
+                                    name: worktree_name.clone(),
+                                },
+                            )
+                        }
+                    }
+                    (Holds::Folder(_), ClosedPlace::Clone { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Clone(_), ClosedPlace::Folder { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. }) => {
                         return Ok(TargetResolution::Gone);
                     }
                 }
@@ -5511,6 +5591,28 @@ impl Layouts {
                         project,
                         listed,
                         subfolder,
+                        name,
+                        view,
+                    })
+                    .map_err(ReviveFailure::Requeue)?;
+                (
+                    RevivedWorktree::Reopened(worktree),
+                    worktree,
+                    layout::lone(UNSHOWN_SIZE),
+                )
+            }
+            PreparedTarget::ReopenGit {
+                project,
+                listed,
+                folder,
+                name,
+            } => {
+                let worktree = self
+                    .store
+                    .revive_git_worktree(lune_domain::projects::ReviveGitWorktree {
+                        project,
+                        listed,
+                        folder,
                         name,
                         view,
                     })
@@ -6658,7 +6760,7 @@ impl Layouts {
                     .ok_or_else(|| format!("no worktree {to}"))?;
                 (target.layout(), Some(*to))
             }
-            MoveTo::Made { .. } => (LayoutRef::EMPTY, None),
+            MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
         let shown = self
             .clients
@@ -7577,11 +7679,24 @@ fn clone_listed_cached(
         return Ok(cached.clone());
     }
     let bare_subfolder = Subfolder::parse(BARE).expect(".bare is a valid subfolder");
-    let Ok(bare_dir) = root.try_at(&bare_subfolder) else {
-        clone_cache.insert(project, None);
-        return Ok(None);
+    let git_subfolder =
+        Subfolder::parse(lune_domain::projects::GIT).expect(".git is a valid subfolder");
+    let has_bare = root
+        .try_at(&bare_subfolder)
+        .ok()
+        .map(|dir| is_folder_cached(&dir, folder_cache))
+        .transpose()?
+        .unwrap_or(false);
+    let has_git = if has_bare {
+        false
+    } else {
+        root.try_at(&git_subfolder)
+            .ok()
+            .map(|dir| is_folder_cached(&dir, folder_cache))
+            .transpose()?
+            .unwrap_or(false)
     };
-    if !is_folder_cached(&bare_dir, folder_cache)? {
+    if !has_bare && !has_git {
         clone_cache.insert(project, None);
         return Ok(None);
     }
