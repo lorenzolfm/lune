@@ -742,6 +742,71 @@ fn find(
     Ok(Some(pulled))
 }
 
+pub(crate) enum MergeConfirmation {
+    Merged,
+    Pending,
+    NotMerged,
+}
+
+pub(crate) fn confirm_merge(
+    page: &PullPage,
+    head: &GitOid,
+) -> Result<MergeConfirmation, GitHubError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MergeStatus {
+        state: Stands,
+        url: String,
+        #[serde(with = "lune_domain::flows::git_oid")]
+        head_ref_oid: GitOid,
+    }
+
+    let repo = RepositoryName::of_page(page);
+    let number = page.number().get().to_string();
+    let asked = format!("gh pr view {number} of {repo}");
+    let mut gh = Command::new("gh");
+    git::local(gh.args([
+        "pr",
+        "view",
+        "--json",
+        "state,url,headRefOid",
+        "--",
+        &number,
+    ]))
+    .env("GH_REPO", repo.to_string());
+    let said = match client().run_gh(
+        Resource::GraphQl,
+        "flows::confirm_merge",
+        &mut gh,
+        &asked,
+        LIMIT,
+    ) {
+        Ok(said) => said,
+        Err(GitHubError::Failed(why))
+            if why
+                .strip_prefix(&format!("{asked}: "))
+                .is_some_and(|message| NONE.iter().any(|none| message.starts_with(none))) =>
+        {
+            return Ok(MergeConfirmation::NotMerged);
+        }
+        Err(error) => return Err(error),
+    };
+    let status: MergeStatus = serde_json::from_slice(&said)
+        .map_err(|why| GitHubError::Failed(format!("{asked}: {why}")))?;
+    let found = PullPage::parse(&status.url).map_err(GitHubError::Failed)?;
+    if !page.same_repository(&found)
+        || page.number() != found.number()
+        || status.head_ref_oid != *head
+    {
+        return Ok(MergeConfirmation::NotMerged);
+    }
+    Ok(match status.state {
+        Stands::Open => MergeConfirmation::Pending,
+        Stands::Closed => MergeConfirmation::NotMerged,
+        Stands::Merged => MergeConfirmation::Merged,
+    })
+}
+
 fn suites_may_pend(pulled: &Pulled) -> bool {
     match pulled.pull_request.state {
         State::Open {
