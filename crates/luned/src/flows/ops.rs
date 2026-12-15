@@ -12,9 +12,9 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid,
     MergeMethod, MergeOutcome, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
-    ReviewContext, ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX,
-    SessionId, SkillName, StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout,
-    UnattendedStage,
+    RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX,
+    STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StageGateFailure, StepLimits, StepPromptText,
+    StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir};
@@ -1955,14 +1955,122 @@ pub fn refuse_default_branch(dir: &Dir) -> Result<NonDefaultBranch, String> {
     Ok(NonDefaultBranch(branch))
 }
 
-pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
-    let branch = refuse_default_branch(dir)?;
-    git::push_if_ahead(dir, branch.as_branch())
+fn push_or_reconcile(
+    dir: &Dir,
+    branch: &ShortBranch,
+    result: Result<GitOid, git::PushRejection>,
+) -> Result<GitOid, String> {
+    match result {
+        Ok(head) => Ok(head),
+        Err(git::PushRejection::Other(why)) => Err(why),
+        Err(git::PushRejection::Stale { local_head, why }) => {
+            match git::reconcile_remote_head(dir, branch, &local_head, None) {
+                Ok(git::RemoteHeadCheck::SameAsLocal(head)) => {
+                    assert_eq!(head, local_head, "SameAsLocal matches the local head");
+                    Ok(head)
+                }
+                Ok(git::RemoteHeadCheck::FastForwarded(remote_head)) => {
+                    assert_ne!(
+                        remote_head, local_head,
+                        "fast-forward moves past the local head"
+                    );
+                    log::say(&format!(
+                        "flows {dir}: fast-forwarded {branch} from {local_head} to remote head {remote_head}"
+                    ));
+                    Ok(remote_head)
+                }
+                Ok(git::RemoteHeadCheck::Adopted(remote_head)) => {
+                    assert_ne!(
+                        remote_head, local_head,
+                        "same-tree adoption moves past the local head"
+                    );
+                    log::say(&format!(
+                        "flows {dir}: adopted remote head {remote_head} for {branch} (same tree as {local_head})"
+                    ));
+                    Ok(remote_head)
+                }
+                Ok(git::RemoteHeadCheck::Diverged {
+                    local_head: diverged_local,
+                    remote_head,
+                }) => {
+                    assert_eq!(
+                        diverged_local, local_head,
+                        "diverged local head matches the push head"
+                    );
+                    assert_ne!(
+                        remote_head, local_head,
+                        "diverged remote head differs from the local head"
+                    );
+                    Err(format!(
+                        "remote head {remote_head} differs from local head {local_head}: {why}"
+                    ))
+                }
+                Err(fetch_err) => Err(format!("{why}; could not compare remote head: {fetch_err}")),
+            }
+        }
+    }
 }
 
-pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<(), String> {
+pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
     let branch = refuse_default_branch(dir)?;
-    git::push_force_with_lease(dir, branch.as_branch(), expected_head)
+    let result = git::push_if_ahead(dir, branch.as_branch());
+    push_or_reconcile(dir, branch.as_branch(), result)
+}
+
+pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<GitOid, String> {
+    let branch = refuse_default_branch(dir)?;
+    let result = git::push_force_with_lease(dir, branch.as_branch(), expected_head);
+    push_or_reconcile(dir, branch.as_branch(), result)
+}
+
+pub fn reconcile_remote_head(
+    dir: &Dir,
+    expected_head: &GitOid,
+    base_name: &str,
+) -> Result<RemoteHeadOutcome, String> {
+    let branch = refuse_default_branch(dir)?;
+    let base = ShortBranch::parse(base_name)
+        .map_err(|why| format!("PR base branch {base_name:?} in {dir}: {why}"))?;
+    match git::reconcile_remote_head(dir, branch.as_branch(), expected_head, Some(&base))? {
+        git::RemoteHeadCheck::SameAsLocal(head) => {
+            assert_eq!(head, *expected_head, "SameAsLocal matches expected_head");
+            Ok(RemoteHeadOutcome::MatchesLocal)
+        }
+        git::RemoteHeadCheck::FastForwarded(new_head) => {
+            assert_ne!(
+                new_head, *expected_head,
+                "fast-forward moves past expected_head"
+            );
+            log::say(&format!(
+                "flows {dir}: fast-forwarded {branch} from {expected_head} to remote head {new_head}"
+            ));
+            Ok(RemoteHeadOutcome::Adopted { new_head })
+        }
+        git::RemoteHeadCheck::Adopted(new_head) => {
+            assert_ne!(
+                new_head, *expected_head,
+                "same-tree adoption moves past expected_head"
+            );
+            log::say(&format!(
+                "flows {dir}: adopted remote head {new_head} for {branch} (same tree as {expected_head})"
+            ));
+            Ok(RemoteHeadOutcome::Adopted { new_head })
+        }
+        git::RemoteHeadCheck::Diverged {
+            local_head,
+            remote_head,
+        } => {
+            assert_eq!(
+                local_head, *expected_head,
+                "diverged local head matches expected_head"
+            );
+            assert_ne!(
+                remote_head, *expected_head,
+                "diverged remote head differs from expected_head"
+            );
+            Ok(RemoteHeadOutcome::Diverged { remote_head })
+        }
+    }
 }
 
 pub fn check_rebase_post_conditions(dir: &Dir, onto_ref: &str) -> Result<GitOid, String> {

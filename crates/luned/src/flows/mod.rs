@@ -3140,6 +3140,48 @@ impl Actor {
                     },
                 )
             }
+            FlowEffect::ReconcileRemoteHead {
+                worktree,
+                expected_head,
+                base_name,
+            } => {
+                let generation = self.current_generation(worktree);
+                let dir = self.worktree_dir(worktree);
+                self.spawn_worker(
+                    worktree,
+                    generation,
+                    WorkerReport::Operation,
+                    worker_tx,
+                    move || {
+                        let outcome = match dir {
+                            Ok(dir) => {
+                                let checked = ops::retried_while_transient(
+                                    || ops::reconcile_remote_head(&dir, &expected_head, &base_name),
+                                    thread::sleep,
+                                );
+                                match checked {
+                                    Ok(outcome) => {
+                                        if matches!(
+                                            outcome,
+                                            lune_domain::flows::RemoteHeadOutcome::Adopted { .. }
+                                        ) && let Some(repo) = github::local_repository(&dir)
+                                        {
+                                            github::client().invalidate_repo(&repo);
+                                        }
+                                        outcome
+                                    }
+                                    Err(why) => lune_domain::flows::RemoteHeadOutcome::Failed(why),
+                                }
+                            }
+                            Err(why) => lune_domain::flows::RemoteHeadOutcome::Failed(why),
+                        };
+                        FlowEvent::RemoteHeadReconciled {
+                            outcome,
+                            now_secs: unix_now_secs(),
+                        }
+                    },
+                )
+            }
             FlowEffect::PollPr { worktree } => {
                 let _ = self.wake_github.try_send(());
                 self.dispatch_pr_poll(worktree, worker_tx, None);
@@ -6264,6 +6306,7 @@ mod tests {
         fs::write(work.join("feat.txt"), "rewritten\n").unwrap();
         git::scratch(&work, &["add", "feat.txt"]).unwrap();
         git::scratch(&work, &["commit", "-q", "--amend", "-m", "rewritten"]).unwrap();
+        let rewritten_head = git::head_oid(&work_dir).unwrap();
 
         h.actor
             .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
@@ -6276,7 +6319,206 @@ mod tests {
         let detail = paused.detail().unwrap();
         assert!(detail.contains("--force-with-lease"), "{detail}");
         assert!(detail.contains("stale info"), "{detail}");
+        assert!(detail.contains(rewritten_head.as_str()), "{detail}");
+        assert!(detail.contains(&peer_head), "{detail}");
         assert_eq!(remote_feat(), peer_head);
+    }
+
+    #[test]
+    fn landing_reconciles_remote_head_for_descendant_same_tree_merge_and_divergence() {
+        use crate::git;
+        use lune_domain::flows::{MergeStateStatus, Mergeable, PrSnapshot, PrState, RebaseOutcome};
+        use lune_protocol::github::{Checks, PullPage};
+
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        let bot = root.join("bot");
+        fs::create_dir(&bare).unwrap();
+        git::scratch(&bare, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let bare_str = bare.to_str().unwrap();
+        let work_str = work.to_str().unwrap();
+        git::scratch(&root, &["clone", "-q", bare_str, work_str]).unwrap();
+        let work_dir = Dir::parse(work_str).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        git::scratch(&work, &["add", "README"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        git::scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        git::scratch(&root, &["clone", "-q", bare_str, bot.to_str().unwrap()]).unwrap();
+
+        git::scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "one\n").unwrap();
+        git::scratch(&work, &["add", "feat.txt"]).unwrap();
+        git::scratch(&work, &["commit", "-q", "-m", "feat one"]).unwrap();
+        let initial_feat = git::head_oid(&work_dir).unwrap();
+
+        let remote_feat = || {
+            let out = git::scratch(
+                &root,
+                &["--git-dir", bare_str, "rev-parse", "refs/heads/feat"],
+            )
+            .unwrap();
+            GitOid::parse(String::from_utf8(out).unwrap().trim()).unwrap()
+        };
+        let snapshot_at = |head_oid: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
+            state: PrState::Open,
+            head_oid,
+            base_name: "main".to_owned(),
+            mergeable: Mergeable::Mergeable,
+            merge_state,
+            checks: Some(Checks {
+                pending: 0,
+                failed: 0,
+                passed: 1,
+            }),
+        };
+        let drive_event = |h: &mut Harnessed, matches_event: fn(&FlowEvent) -> bool| {
+            for _ in 0..8 {
+                let done = h.next_worker_done();
+                if let WorkerReport::Operation(ref event) = done.report
+                    && matches_event(event)
+                {
+                    h.actor.handle_worker_done(done, &h.worker_tx);
+                    return;
+                }
+            }
+            panic!("expected worker event did not arrive");
+        };
+
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let rooted = Rooted {
+            dir: work_dir.clone(),
+            project: project(1),
+            revision: Revision::default(),
+        };
+        h.actor
+            .start_flow(
+                wt(1),
+                rooted,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                &ShipReviewSkills::Default,
+                &h.worker_tx,
+            )
+            .unwrap();
+        drive_event(&mut h, |e| matches!(e, FlowEvent::PushFinished { .. }));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if expected_head == initial_feat
+        ));
+
+        fs::write(bot.join("README"), "v2\n").unwrap();
+        git::scratch(&bot, &["add", "README"]).unwrap();
+        git::scratch(&bot, &["commit", "-q", "-m", "main v2"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "origin", "main"]).unwrap();
+
+        git::scratch(&bot, &["fetch", "-q", "origin", "feat"]).unwrap();
+        git::scratch(&bot, &["switch", "-q", "-c", "feat", "FETCH_HEAD"]).unwrap();
+        git::scratch(&bot, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "origin", "feat"]).unwrap();
+        let bot_descendant = remote_feat();
+        assert_ne!(bot_descendant, initial_feat);
+
+        let seen = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot: snapshot_at(bot_descendant.clone(), MergeStateStatus::Clean),
+                now_secs: 100,
+            },
+        );
+        h.actor.handle_worker_done(seen, &h.worker_tx);
+        drive_event(&mut h, |e| {
+            matches!(e, FlowEvent::RemoteHeadReconciled { .. })
+        });
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if expected_head == bot_descendant
+        ));
+        assert_eq!(git::head_oid(&work_dir).unwrap(), bot_descendant);
+
+        git::scratch(&bot, &["switch", "-q", "main"]).unwrap();
+        fs::write(bot.join("README"), "v3\n").unwrap();
+        git::scratch(&bot, &["add", "README"]).unwrap();
+        git::scratch(&bot, &["commit", "-q", "-m", "main v3"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "origin", "main"]).unwrap();
+
+        git::scratch(&bot, &["switch", "-q", "feat"]).unwrap();
+        git::scratch(&bot, &["merge", "-q", "--no-edit", "main"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "origin", "feat"]).unwrap();
+        let bot_same_tree = remote_feat();
+
+        let behind = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot: snapshot_at(bot_descendant.clone(), MergeStateStatus::Behind),
+                now_secs: 200,
+            },
+        );
+        h.actor.handle_worker_done(behind, &h.worker_tx);
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Landing(LandState::Rebasing { .. })
+        ));
+
+        git::scratch(&work, &["fetch", "-q", "origin", "main"]).unwrap();
+        git::scratch(&work, &["rebase", "-q", "origin/main"]).unwrap();
+        let local_rebased = git::head_oid(&work_dir).unwrap();
+        assert_ne!(local_rebased, bot_same_tree);
+
+        let rebased_event = worker_done(
+            &h,
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean {
+                new_head: local_rebased.clone(),
+            }),
+        );
+        h.actor.handle_worker_done(rebased_event, &h.worker_tx);
+        drive_event(&mut h, |e| matches!(e, FlowEvent::LeasePushFinished { .. }));
+        assert!(
+            matches!(
+                h.phase(),
+                FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if expected_head == bot_same_tree
+            ),
+            "stale rebase push with identical tree adopts remote head, got {:?}",
+            h.phase()
+        );
+        assert_eq!(git::head_oid(&work_dir).unwrap(), bot_same_tree);
+        assert_eq!(remote_feat(), bot_same_tree);
+
+        fs::write(bot.join("extra.txt"), "diverged\n").unwrap();
+        git::scratch(&bot, &["add", "extra.txt"]).unwrap();
+        git::scratch(&bot, &["commit", "-q", "--amend", "-m", "diverged tree"]).unwrap();
+        git::scratch(&bot, &["push", "-q", "--force", "origin", "feat"]).unwrap();
+        let bot_diverged = remote_feat();
+        assert_ne!(bot_diverged, bot_same_tree);
+
+        let diverged = worker_done(
+            &h,
+            FlowEvent::PrSnapshot {
+                snapshot: snapshot_at(bot_diverged.clone(), MergeStateStatus::Clean),
+                now_secs: 300,
+            },
+        );
+        h.actor.handle_worker_done(diverged, &h.worker_tx);
+        drive_event(&mut h, |e| {
+            matches!(e, FlowEvent::RemoteHeadReconciled { .. })
+        });
+        let FlowPhase::Paused(paused) = h.phase() else {
+            panic!("diverged remote head must pause, got {:?}", h.phase());
+        };
+        assert_eq!(
+            paused.reason(),
+            lune_domain::flows::PauseReason::PullRequestHeadMismatch
+        );
+        let detail = paused.detail().unwrap();
+        assert!(detail.contains(bot_same_tree.as_str()), "{detail}");
+        assert!(detail.contains(bot_diverged.as_str()), "{detail}");
+        assert_eq!(git::head_oid(&work_dir).unwrap(), bot_same_tree);
     }
 
     #[test]
