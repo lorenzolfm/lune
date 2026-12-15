@@ -12951,7 +12951,7 @@ fn build_view_status(
         )),
         FocusedView::Sleeping { id, harness } => {
             let worktree = worktree?;
-            let harness = worktree.flow_harness(*id).unwrap_or(*harness);
+            let icon = icons::harness(worktree.flow_harness(*id).unwrap_or(*harness));
             let sleeping = worktree.sleeping().find(|term| term.id == *id);
             let label =
                 sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
@@ -12961,9 +12961,9 @@ fn build_view_status(
                     mark: LiveMark::Sleeping,
                     since,
                 }),
-                icon: Some(icons::harness(harness)),
+                icon: Some(icon),
                 label,
-                harness: Some(harness),
+                harness: Some(*harness),
                 telemetry: None,
             })
         }
@@ -12975,8 +12975,8 @@ fn build_view_status(
             let flow_harness = worktree.flow_harness(terminal.id);
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
-                let harness = flow_harness.or_else(|| agents::of(agent));
-                let icon = harness.map(icons::harness);
+                let agent_harness = agents::of(agent);
+                let icon = flow_harness.or(agent_harness).map(icons::harness);
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
@@ -12986,7 +12986,7 @@ fn build_view_status(
                     }),
                     icon,
                     label: view_label,
-                    harness,
+                    harness: agent_harness,
                     telemetry,
                 });
             }
