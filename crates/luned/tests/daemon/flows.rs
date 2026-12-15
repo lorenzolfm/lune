@@ -70,6 +70,14 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     cloned_as_wt(&scratch, &up, &clone);
     let (main, feat) = (clone.join("main"), clone.join("feat"));
     said(&lune(&owned.host, &main, &["start", "feat"]));
+    git(
+        &feat,
+        &[
+            "config",
+            "branch.feat.lune-issue",
+            "https://github.com/acme/widget/issues/42",
+        ],
+    );
     fake_claude(owned.host.bin());
     let dir = feat.display().to_string();
 
@@ -111,7 +119,10 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(log.contains(&output.display().to_string()), "{log}");
     let printed = fs::read_to_string(output).unwrap();
     assert!(printed.contains(SAID), "{printed}");
-    assert!(printed.contains("═══ implement (claude) ═══"), "{printed}");
+    assert!(
+        printed.contains("Claude Code · implement · #42"),
+        "{printed}"
+    );
     assert!(!printed.contains('\x1b'), "{printed:?}");
 
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));

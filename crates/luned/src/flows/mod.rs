@@ -4217,6 +4217,13 @@ impl Actor {
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
+        let pr = self.registry.get(worktree).and_then(|run| {
+            run.last_pr_url()
+                .map(PullPage::number)
+                .or_else(|| run.review().map(|r| r.pr().number()))
+                .or_else(|| run.review_fix().map(|r| r.pr().number()))
+        });
+        let dir = self.worktrees.folder(worktree).cloned();
         let layouts = self.layouts.clone();
         self.spawn_tracked_worker(
             worktree,
@@ -4246,6 +4253,17 @@ impl Actor {
                     FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => MuxEnv::new(),
                 };
                 if let Some(step_stamp) = step_stamp {
+                    let subject = pr.map(|p| format!("PR #{}", p.get())).or_else(|| {
+                        let dir = dir.as_ref()?;
+                        let branch = crate::git::branch(dir).ok()??;
+                        Some(github::stored_issue(dir, &branch).ok()??.label())
+                    });
+                    if let Some(subject) = subject {
+                        let var = MuxEnvVar::parse(lune_domain::flows::STEP_SUBJECT_ENV, subject)
+                            .expect("a validated issue label or PR number fits in an env var");
+                        env.try_push(var)
+                            .expect("a step subject fits beside the harness auth");
+                    }
                     let var = MuxEnvVar::parse(STEP_STAMP_ENV, step_stamp.as_str())
                         .expect("step stamp env var is valid");
                     if let Err(error) = env.try_push(var) {

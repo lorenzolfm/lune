@@ -31,7 +31,7 @@ fn write_script(dir: &Path, name: &str, body: &str) {
 }
 
 #[test]
-fn claude_captures_session_and_emits_osc() {
+fn claude_captures_session_and_pipes_plain_lines() {
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("invocations.log");
     let session_out = dir.path().join("session.id");
@@ -68,14 +68,9 @@ fn claude_captures_session_and_emits_osc() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Fixed and pushed."), "{stdout}");
-    assert!(
-        stdout.contains("7501;state=working:app=claude-code"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("7501;state=done:app=claude-code"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("Claude Code · tigerstyle"), "{stdout}");
+    assert!(stdout.contains("Completed"), "{stdout}");
+    assert!(!stdout.contains('\x1b'), "{stdout}");
     assert_eq!(fs::read_to_string(&session_out).unwrap().trim(), "sess-77");
     let calls = fs::read_to_string(&log_file).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
@@ -130,25 +125,18 @@ fn agy_attaches_prompt_captures_session_and_renders_stream() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
-        stdout.matches("▸ run_command: git diff main..HEAD").count(),
+        stdout.matches("✓ git diff main..HEAD").count(),
         1,
         "{stdout}"
     );
     assert_eq!(
-        stdout.matches("▸ read_file: /w/missing.rs").count(),
+        stdout.matches("✗ Read /w/missing.rs").count(),
         1,
         "{stdout}"
     );
-    assert!(stdout.contains("✗ read_file failed"), "{stdout}");
+    assert!(stdout.contains("file does not exist"), "{stdout}");
     assert!(stdout.contains("Fixed and pushed."), "{stdout}");
-    assert!(
-        stdout.contains("7501;state=working:app=antigravity"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("7501;state=done:app=antigravity"),
-        "{stdout}"
-    );
+    assert!(!stdout.contains('\x1b'), "{stdout}");
     assert_eq!(fs::read_to_string(&session_out).unwrap().trim(), "conv-88");
     let calls = fs::read_to_string(&log_file).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
@@ -313,7 +301,7 @@ fn a_step_whose_agent_keeps_printing_outlives_its_idle_limit_and_ends_at_the_cap
     assert!(!status.success());
     let mut stdout = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
-    assert!(stdout.contains("working"), "{stdout}");
+    assert!(stdout.contains("Claude Code"), "{stdout}");
     assert!(
         stdout.contains("error: the step ran past its 8s limit"),
         "{stdout}"
@@ -610,7 +598,7 @@ fn an_agent_ends_with_a_step_that_is_killed() {
     });
 }
 
-fn leading_a_terminal(command: &mut Command) -> OwnedFd {
+fn terminal_pair() -> (OwnedFd, OwnedFd) {
     let controller = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).expect("open a terminal");
     fcntl_setfd(&controller, FdFlags::CLOEXEC).expect("keep the terminal from the agent");
     pty::grantpt(&controller).expect("grant the terminal");
@@ -621,8 +609,125 @@ fn leading_a_terminal(command: &mut Command) -> OwnedFd {
         .expect("the terminal's name is UTF-8");
     let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
     let tty = rustix::fs::open(&path, flags, Mode::empty()).expect("open the terminal's far end");
+    (controller, tty)
+}
+
+fn leading_a_terminal(command: &mut Command) -> OwnedFd {
+    let (controller, tty) = terminal_pair();
     lune_mux::leads(command, tty);
     controller
+}
+
+#[test]
+fn recorded_steps_draw_at_phone_laptop_and_desktop_widths() {
+    use lune_mux::screen::{Screen, Size};
+    use rustix::termios::{Winsize, tcsetwinsize};
+    use std::io::Read as _;
+
+    use lune_protocol::moonlight::{DARK, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT, LIGHT};
+    let themes = [
+        ("dark", DARK),
+        ("light", LIGHT),
+        ("high-contrast-dark", HIGH_CONTRAST_DARK),
+        ("high-contrast-light", HIGH_CONTRAST_LIGHT),
+    ];
+    // Recordings retain the display events from real runs in a scratch repository.
+    // Session identifiers and unrelated model/usage metadata have been removed.
+    for (i, harness) in ["claude", "pi", "agy", "codex"].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("lune");
+        fs::create_dir(&config).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/step")
+            .join(format!("{harness}.jsonl"));
+        write_script(dir.path(), harness, "#!/bin/sh\ncat \"$STEP_RECORDING\"\n");
+        for (j, width) in [60, 100, 160].into_iter().enumerate() {
+            let (theme, palette) = themes[(i + j) % themes.len()];
+            fs::write(config.join("config.toml"), format!("theme = \"{theme}\"\n")).unwrap();
+            let output = dir.path().join("step.log");
+            let words = dir.path().join("words.md");
+            let mut command = step_command(dir.path(), harness);
+            command
+                .env("TERM", "xterm-256color")
+                .env_remove("NO_COLOR")
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("STEP_RECORDING", &fixture)
+                .env("LUNE_FLOW_STEP_SUBJECT", "PR #42")
+                .arg("--output-file")
+                .arg(&output)
+                .arg("--text-out")
+                .arg(&words);
+            let (controller, tty) = terminal_pair();
+            tcsetwinsize(
+                &tty,
+                Winsize {
+                    ws_col: width,
+                    ws_row: 32,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                },
+            )
+            .unwrap();
+            command.stdout(tty.try_clone().unwrap());
+            lune_mux::leads(&mut command, tty);
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let mut terminal = fs::File::from(controller);
+            let mut bytes = Vec::new();
+            // Linux ends a PTY read with EIO after its last writer exits, macOS with EOF.
+            if let Err(e) = terminal.read_to_end(&mut bytes) {
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(rustix::io::Errno::IO.raw_os_error()),
+                    "{e}"
+                );
+            }
+            assert!(child.wait().unwrap().success());
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            let red = palette.red;
+            assert!(
+                wire.contains(&format!("38;2;{};{};{}m", red.red, red.green, red.blue)),
+                "{theme}"
+            );
+            assert!(
+                wire.contains("\x1b]7501;state=working") && wire.contains("\x1b]7501;state=done")
+            );
+            let mut screen = Screen::new(Size::new(width, 32).unwrap(), 64 * 1024).unwrap();
+            screen.write(&bytes).unwrap();
+            let drawn = screen.dumped_text().unwrap();
+            for expected in [
+                "tigerstyle · PR #42",
+                "Explored  1 read",
+                "✗ cat schedule.txt",
+                "exit 1",
+                "cat: schedule.txt: No such file or directory",
+                "08:00 UTC",
+                "Completed · 2 calls",
+            ] {
+                assert!(
+                    drawn.contains(expected),
+                    "{harness} at {width} columns: missing {expected:?} in {drawn}"
+                );
+            }
+            assert_eq!(drawn.matches("✗ cat schedule.txt").count(), 1, "{drawn}");
+            assert!(
+                !drawn.contains("**") && !drawn.contains("bash -lc"),
+                "{drawn}"
+            );
+            let log = fs::read_to_string(&output).unwrap();
+            assert!(log.contains("cat schedule.txt") && log.contains("No such file or directory"));
+            if harness == "codex" {
+                assert!(log.contains("/run/current-system/sw/bin/bash -lc"));
+            }
+            let markdown = fs::read_to_string(&words).unwrap();
+            assert!(
+                markdown.contains("**")
+                    && !markdown.contains("Explored")
+                    && !markdown.contains("✗"),
+                "{markdown}"
+            );
+        }
+    }
 }
 
 #[test]

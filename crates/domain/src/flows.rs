@@ -76,6 +76,8 @@ pub const STEP_FAILURE_BYTES_MAX: usize = 8 * STEP_SAID_BYTES_MAX;
 
 pub const STEP_SAID_NOTHING: &str = "it gave no reason";
 
+pub const STEP_SUBJECT_ENV: &str = "LUNE_FLOW_STEP_SUBJECT";
+
 pub const STEP_STAMP_ENV: &str = "LUNE_FLOW_STEP_STAMP";
 
 pub const STEP_STAMP_BYTES_MAX: usize = 64;
