@@ -351,6 +351,10 @@ pub enum Command {
         said: Option<ToSay>,
         at: SystemTime,
     },
+    TalkView {
+        dir: Dir,
+        answer: oneshot::Sender<Option<crate::talk::TalkViewFact>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1305,6 +1309,10 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 }
                 known.needs = needs;
             }
+            Command::TalkView { dir, answer } => {
+                let _ = answer.send(known.talk_view(&dir));
+                continue;
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
@@ -1832,6 +1840,41 @@ impl Known {
             });
         }
         crate::orchestrators::OrchestratorFacts { kept: true, views }
+    }
+
+    fn talk_view(&self, dir: &Dir) -> Option<crate::talk::TalkViewFact> {
+        let projects = self.projects.as_ref().ok()?;
+        let project = projects
+            .all()
+            .iter()
+            .find(|project| *project.dir() == *dir)?;
+        let worktree = project.worktrees().next()?;
+        let agents = self.agents();
+        let mut fallback: Option<crate::talk::TalkViewFact> = None;
+        for terminal in worktree.layout().terminals() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(Shown::Listed {
+                    key,
+                    program: Program::Running { .. },
+                    ..
+                })) => *key,
+                _ => continue,
+            };
+            let api_key = api::TerminalKey::from(key);
+            let status = agents
+                .iter()
+                .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+                .map(AgentStatus::of_api);
+            let fact = crate::talk::TalkViewFact { key, status };
+            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+                return Some(fact);
+            }
+            if fallback.is_none() {
+                fallback = Some(fact);
+            }
+        }
+        fallback
     }
 
     fn claude_telemetry_for(

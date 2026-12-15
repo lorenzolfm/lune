@@ -1167,6 +1167,24 @@ impl Shared {
         .await
     }
 
+    pub async fn talk_brief(
+        &self,
+        answer: Answer,
+        request: api::TalkBriefRequest,
+    ) -> Result<api::TalkBriefResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.talk_brief(request).await
+        })
+        .await
+    }
+
+    pub async fn note_input(&self, answer: Answer) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.note_input(api::NoteInputRequest {}).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2715,6 +2733,20 @@ mod tests {
             &self,
             _: GrpcRequest<api::ListNeedsRequest>,
         ) -> Result<GrpcResponse<api::ListNeedsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn talk_brief(
+            &self,
+            _: GrpcRequest<api::TalkBriefRequest>,
+        ) -> Result<GrpcResponse<api::TalkBriefResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn note_input(
+            &self,
+            _: GrpcRequest<api::NoteInputRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
             Err(unserved())
         }
 

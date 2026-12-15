@@ -3548,6 +3548,43 @@ impl PauseReason {
             .find(|reason| reason.to_api() == said)
             .ok_or_else(|| format!("flow pause reason {raw} is unspecified"))
     }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<PauseReason> {
+        PauseReason::ALL
+            .into_iter()
+            .find(|reason| reason.label() == label)
+    }
+
+    #[must_use]
+    pub const fn needs_user_to_clear(self) -> bool {
+        match self {
+            PauseReason::UserPaused
+            | PauseReason::DaemonRestarted
+            | PauseReason::PullRequestUnstable
+            | PauseReason::PullRequestHeadMismatch
+            | PauseReason::PullRequestStateUnknown
+            | PauseReason::ChecksTimedOut
+            | PauseReason::ChecksFetchFailed
+            | PauseReason::GitHubRateLimited => false,
+            PauseReason::StepFailed
+            | PauseReason::AuthFailed
+            | PauseReason::DirtyTree
+            | PauseReason::NoPullRequest
+            | PauseReason::PullRequestClosed
+            | PauseReason::PullRequestDraft
+            | PauseReason::PullRequestBlocked
+            | PauseReason::RebaseFailed
+            | PauseReason::RebasePostConditionFailed
+            | PauseReason::RebaseAttemptsExhausted
+            | PauseReason::ChecksNeverStarted
+            | PauseReason::ChecksUnchangedHead
+            | PauseReason::FixChecksAttemptsExhausted
+            | PauseReason::PushFailed
+            | PauseReason::MergeFailed
+            | PauseReason::TrustPrompt => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

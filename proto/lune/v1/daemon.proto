@@ -73,6 +73,8 @@ service Daemon {
   rpc NeedYou(NeedYouRequest) returns (NeedYouResponse);
   rpc NeedDone(NeedDoneRequest) returns (NeedDoneResponse);
   rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
+  rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
+  rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
 }
 
 message On {
@@ -223,6 +225,7 @@ message AskRequest {
   repeated uint32 marked_pulls = 9;
   bool review_only = 10;
   optional Harness harness = 11;
+  bool talk = 12;
 }
 
 message AskReviewRequest {
@@ -2402,3 +2405,16 @@ message ListNeedsRequest {
 message ListNeedsResponse {
   repeated Need needs = 1;
 }
+
+message TalkBriefRequest {
+  On on = 1;
+}
+
+message TalkBriefResponse {
+  optional string session = 1;
+  optional google.protobuf.Timestamp briefed_at = 2;
+  optional string brief = 3;
+  bool preparing = 4;
+}
+
+message NoteInputRequest {}

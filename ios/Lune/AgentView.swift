@@ -83,7 +83,8 @@ struct AgentView: View {
             {
                 Button("Ask here", systemImage: "bubble.left") {
                     asking = AskPlace(
-                        machine: agent.machine, cwd: worktree.folder, title: worktree.name)
+                        machine: agent.machine, target: .folder(worktree.folder),
+                        title: worktree.name)
                 }
             }
         }
