@@ -232,11 +232,12 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 7] = [
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
     (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::char(Section::Orchestrators.key()), "Orchestrators"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
@@ -2949,6 +2950,7 @@ impl Context {
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::TalkSpeaks => Offer::TalkSpeaks,

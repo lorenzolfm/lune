@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::FlowStatus;
-use lune_domain::projects::WorktreeId;
+use lune_domain::projects::{Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
 use luned::flows::review_store::SavedReview;
 use ratatui::style::{Modifier, Style};
@@ -16,7 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::icons;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::{self, Place, WorktreePlace};
+use crate::sidebar::{self, LiveMark, Place, SpinnerFrame, WorktreePlace};
 use crate::state;
 use crate::sweep::cells;
 
@@ -45,14 +45,16 @@ pub enum Section {
     Flows,
     Reviews,
     Dashboard,
+    Orchestrators,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 5] = [
         Section::Work,
         Section::Flows,
         Section::Reviews,
         Section::Dashboard,
+        Section::Orchestrators,
     ];
 
     #[must_use]
@@ -62,6 +64,7 @@ impl Section {
             Section::Flows => "Flows",
             Section::Reviews => "Reviews",
             Section::Dashboard => "Dashboard",
+            Section::Orchestrators => "Orchestrators",
         }
     }
 
@@ -72,6 +75,7 @@ impl Section {
             Section::Flows => icons::FLOWS,
             Section::Reviews => icons::REVIEWS,
             Section::Dashboard => icons::DASHBOARD,
+            Section::Orchestrators => icons::ORCHESTRATOR,
         }
     }
 
@@ -82,6 +86,7 @@ impl Section {
             Section::Flows => '2',
             Section::Reviews => '3',
             Section::Dashboard => '4',
+            Section::Orchestrators => '5',
         }
     }
 
@@ -104,6 +109,7 @@ impl Section {
             Section::Flows => Some(Showing::Flows),
             Section::Reviews => Some(Showing::Reviews),
             Section::Dashboard => None,
+            Section::Orchestrators => Some(Showing::Orchestrators),
         }
     }
 }
@@ -129,10 +135,16 @@ pub enum Showing {
     Work,
     Flows,
     Reviews,
+    Orchestrators,
 }
 
 impl Showing {
-    pub const ALL: [Showing; 3] = [Showing::Work, Showing::Flows, Showing::Reviews];
+    pub const ALL: [Showing; 4] = [
+        Showing::Work,
+        Showing::Flows,
+        Showing::Reviews,
+        Showing::Orchestrators,
+    ];
 
     #[must_use]
     pub const fn section(self) -> Section {
@@ -140,6 +152,7 @@ impl Showing {
             Showing::Work => Section::Work,
             Showing::Flows => Section::Flows,
             Showing::Reviews => Section::Reviews,
+            Showing::Orchestrators => Section::Orchestrators,
         }
     }
 
@@ -166,6 +179,7 @@ impl Showing {
             Showing::Work => "work",
             Showing::Flows => "flows",
             Showing::Reviews => "reviews",
+            Showing::Orchestrators => "orchestrators",
         }
     }
 
@@ -246,6 +260,7 @@ pub struct Counts {
     pub work: usize,
     pub flows: usize,
     pub reviews: usize,
+    pub orchestrators: usize,
 }
 
 impl Counts {
@@ -256,6 +271,7 @@ impl Counts {
             Section::Flows => self.flows,
             Section::Reviews => self.reviews,
             Section::Dashboard => 0,
+            Section::Orchestrators => self.orchestrators,
         }
     }
 }
@@ -387,7 +403,7 @@ pub trait Entry {
 
     fn group(&self) -> Self::Group;
 
-    fn heading(group: Self::Group) -> &'static str;
+    fn heading(group: Self::Group) -> Option<&'static str>;
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>>;
 
@@ -486,20 +502,25 @@ impl<E: Entry> Sheet<E> {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut sinces = Vec::new();
         if self.entries.is_empty() {
-            lines.push(Line::styled(
-                format!(" {empty}"),
-                Style::new().add_modifier(Modifier::DIM),
+            let style = Style::new().add_modifier(Modifier::DIM);
+            lines.extend(pieced(
+                vec![Piece::kept(empty.to_owned(), style)],
+                "",
+                NAME_INDENT,
+                width,
             ));
         }
         let mut group = None;
         for entry in &self.entries {
             let this = entry.group();
-            if group != Some(this) {
+            if group != Some(this)
+                && let Some(title) = E::heading(this)
+            {
                 if group.is_some() {
                     lines.push(Line::default());
                 }
                 let count = self.entries.iter().filter(|it| it.group() == this).count();
-                lines.extend(heading(E::heading(this), count, width));
+                lines.extend(heading(title, count, width));
                 group = Some(this);
             }
             let start = lines.len();
@@ -575,6 +596,11 @@ impl<E: Entry> Sheet<E> {
     pub fn entry_at(&self, line: usize, width: usize) -> Option<usize> {
         let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
         laid.entries.iter().position(|span| span.contains(&line))
+    }
+
+    pub fn pick(&mut self, shown: usize, width: usize) -> Option<usize> {
+        self.entry_at(self.top + shown, width)
+            .inspect(|at| self.light(*at))
     }
 
     fn assert_invariants(&self) {
@@ -723,6 +749,113 @@ fn named_lines(
         .collect()
 }
 
+pub struct OrchestratorEntry {
+    pub on: Machine,
+    pub worktree: WorktreePlace,
+    pub view: ViewId,
+    pub place: Option<Place>,
+    pub role: Role,
+    pub mark: LiveMark,
+    pub unread: bool,
+    pub last_pass: Option<SystemTime>,
+    pub flows: usize,
+}
+
+impl Entry for OrchestratorEntry {
+    type Key = (Machine, ViewId);
+    type Group = ();
+
+    fn key(&self) -> Self::Key {
+        (self.on.clone(), self.view)
+    }
+
+    fn group(&self) {}
+
+    fn heading((): ()) -> Option<&'static str> {
+        None
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        let project = self.worktree.project.listed().name();
+        let mut name = match self.role {
+            Role::MainOrchestrator => format!("Main · {project}"),
+            Role::ProjectOrchestrator => project.to_string(),
+        };
+        if let Machine::Remote(host) = &self.on {
+            name.push_str(DOT);
+            name.push_str(host.as_str());
+        }
+        if self.unread {
+            name.push_str(" •");
+        }
+        let (_, style) = self.mark.glyph(SpinnerFrame::REST);
+        let status = match self.mark {
+            LiveMark::Busy => "working".to_owned(),
+            LiveMark::Idle => "idle".to_owned(),
+            LiveMark::Waiting => "waits on you".to_owned(),
+            LiveMark::Sleeping => "sleeping".to_owned(),
+            LiveMark::Error => "error".to_owned(),
+            LiveMark::Shell => "shell".to_owned(),
+            LiveMark::Other(c) => c.to_string(),
+            LiveMark::Unreported => "unreported".to_owned(),
+        };
+        let icon = Span::styled(format!("{} ", icons::ORCHESTRATOR), style);
+        let mut lines = named_lines(&icon, &name, Style::new().fg(moonlight::TEXT), width);
+        let mute = Style::new().fg(moonlight::MUTE);
+        let pass = self.last_pass.map_or_else(
+            || "no pass yet".to_owned(),
+            |at| format!("last pass {}", sidebar::age(at, wall)),
+        );
+        let flows = match self.flows {
+            1 => "1 flow".to_owned(),
+            n => format!("{n} flows"),
+        };
+        if let [title] = lines.as_slice() {
+            let timestamp = self.last_pass.map_or_else(
+                || pass.clone(),
+                |at| {
+                    let since_epoch = at
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    format!(
+                        "last pass {}",
+                        luned::log::utc_clock_secs(since_epoch.as_secs())
+                    )
+                },
+            );
+            let mut row = title.clone();
+            for span in [
+                Span::styled(status.clone(), style),
+                Span::styled(flows.clone(), mute),
+                Span::styled(timestamp, mute),
+            ] {
+                row.push_span(Span::styled(DOT, mute));
+                row.push_span(span);
+            }
+            if row.width() <= width {
+                return vec![row];
+            }
+        }
+        lines.extend(pieced(
+            vec![Piece::kept(status, style), Piece::kept(flows, mute)],
+            DOT,
+            DETAIL_INDENT,
+            width,
+        ));
+        lines.extend(pieced(
+            vec![Piece::kept(pass, mute)],
+            "",
+            DETAIL_INDENT,
+            width,
+        ));
+        lines
+    }
+
+    fn since(&self) -> Option<SystemTime> {
+        self.last_pass
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FlowGroup {
     NeedsYou,
@@ -794,14 +927,14 @@ impl Entry for FlowEntry {
         }
     }
 
-    fn heading(group: FlowGroup) -> &'static str {
-        match group {
+    fn heading(group: FlowGroup) -> Option<&'static str> {
+        Some(match group {
             FlowGroup::NeedsYou => "Needs you",
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
             FlowGroup::Queued => "Queued",
             FlowGroup::Done => "Done today",
-        }
+        })
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -882,8 +1015,8 @@ impl Entry for ReviewEntry {
         self.saved.stage
     }
 
-    fn heading(group: ReviewStage) -> &'static str {
-        group.name()
+    fn heading(group: ReviewStage) -> Option<&'static str> {
+        Some(group.name())
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -1017,6 +1150,7 @@ mod tests {
             work: 0,
             flows: 2,
             reviews: 0,
+            orchestrators: 0,
         };
         let wide = strip(60, Showing::Work, counts, true);
         let shown = wide.line.to_string();
@@ -1024,7 +1158,7 @@ mod tests {
             assert!(shown.contains(section.name()), "{shown}");
         }
         assert!(shown.contains("Flows 2"), "{shown}");
-        assert_eq!(wide.tabs.len(), 4);
+        assert_eq!(wide.tabs.len(), Section::ALL.len());
 
         let narrow = strip(31, Showing::Flows, counts, true);
         let shown = narrow.line.to_string();
@@ -1032,7 +1166,7 @@ mod tests {
         assert!(!shown.contains("Work"), "{shown}");
         assert!(!shown.contains('…'), "{shown}");
         assert!(cells(&shown) <= 31, "{shown}");
-        assert_eq!(narrow.tabs.len(), 4);
+        assert_eq!(narrow.tabs.len(), Section::ALL.len());
 
         let tiny = strip(6, Showing::Reviews, counts, false);
         let shown = tiny.line.to_string();
@@ -1259,9 +1393,11 @@ mod tests {
         let file = scratch.path().join("lune").join(FILE);
         let (mut kept, unread) = Kept::within(file.clone());
         assert_eq!((kept.showing(), unread), (Showing::Work, None));
-        kept.keep(Showing::Reviews).unwrap();
-        let (again, unread) = Kept::within(file.clone());
-        assert_eq!((again.showing(), unread), (Showing::Reviews, None));
+        for showing in Showing::ALL {
+            kept.keep(showing).unwrap();
+            let (again, unread) = Kept::within(file.clone());
+            assert_eq!((again.showing(), unread), (showing, None));
+        }
         fs::write(&file, "dashboard\n").unwrap();
         let (bad, unread) = Kept::within(file);
         assert_eq!(bad.showing(), Showing::Work);
@@ -1273,10 +1409,10 @@ mod tests {
         for section in Section::ALL {
             assert_eq!(Section::keyed(section.key()), Some(section));
         }
-        assert_eq!(Section::keyed('5'), None);
+        assert_eq!(Section::keyed('6'), None);
         assert_eq!(Showing::Work.next(), Showing::Flows);
-        assert_eq!(Showing::Reviews.next(), Showing::Work);
-        assert_eq!(Showing::Work.before(), Showing::Reviews);
+        assert_eq!(Showing::Reviews.next(), Showing::Orchestrators);
+        assert_eq!(Showing::Work.before(), Showing::Orchestrators);
         assert_eq!(Section::Dashboard.showing(), None);
     }
 }
