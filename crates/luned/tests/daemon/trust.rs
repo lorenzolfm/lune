@@ -435,6 +435,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
                     marked_pulls: Vec::new(),
                     review_only: false,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
+                    talk: false,
                 })
                 .await
                 .unwrap()

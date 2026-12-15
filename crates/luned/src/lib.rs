@@ -66,6 +66,7 @@ pub mod state;
 mod statuses;
 mod streams;
 mod tailnet;
+pub mod talk;
 pub mod tasks;
 pub mod terminate;
 pub mod theme;
