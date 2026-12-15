@@ -580,156 +580,168 @@ const ACTIONS: &str = "github-actions";
 #[derive(Deserialize)]
 struct SuitesSaid {
     total_count: u32,
-    check_suites: Vec<SuiteSaid>,
+    check_suites: Vec<Suite>,
 }
 
 #[derive(Deserialize)]
-struct SuiteSaid {
+struct Suite {
     status: Option<SuiteStatus>,
     latest_check_runs_count: u32,
     #[serde(default)]
-    app: Option<SuiteApp>,
+    app: SuiteApp,
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq)]
+#[serde(from = "Option<RestSuiteApp>")]
+enum SuiteApp {
+    Known {
+        id: u64,
+        actions: bool,
+    },
+    #[default]
+    Absent,
+    Hidden,
 }
 
 #[derive(Deserialize)]
-struct SuiteApp {
+struct RestSuiteApp {
     id: u64,
-    #[serde(default)]
     slug: Option<String>,
+}
+
+impl From<Option<RestSuiteApp>> for SuiteApp {
+    fn from(app: Option<RestSuiteApp>) -> Self {
+        app.map_or(Self::Absent, |app| Self::Known {
+            id: app.id,
+            actions: app.slug.as_deref() == Some(ACTIONS),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SuiteStatus {
+enum SuiteStatus {
     #[serde(alias = "COMPLETED")]
     Completed,
     #[serde(other)]
     Unfinished,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Suite {
-    status: Option<SuiteStatus>,
-    latest_check_runs_count: u32,
-    app_id: Option<u64>,
-    app_slug: Option<String>,
-}
-
-impl Suite {
-    fn ran(&self) -> bool {
-        self.latest_check_runs_count > 0
-    }
-
-    fn of_actions(&self) -> bool {
-        self.app_slug.as_deref() == Some(ACTIONS)
-    }
-
-    fn app_id(&self) -> Option<u64> {
-        self.app_id
-    }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GraphQlCheckSuites {
+    total_count: Option<u32>,
+    page_info: Option<GraphQlSuitePageInfo>,
+    nodes: Option<Vec<Option<GraphQlSuiteNode>>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct GraphQlCheckSuites {
-    total_count: u32,
-    #[serde(default)]
-    page_info: GraphQlSuitePageInfo,
-    #[serde(default)]
-    nodes: Vec<Option<GraphQlSuiteNode>>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
 struct GraphQlSuitePageInfo {
-    #[serde(default)]
-    has_next_page: bool,
+    has_next_page: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphQlSuiteNode {
-    #[serde(default)]
     status: Option<SuiteStatus>,
-    #[serde(default)]
     app: Option<GraphQlSuiteApp>,
-    #[serde(default)]
     check_runs: Option<GraphQlCheckRunsCount>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphQlSuiteApp {
-    #[serde(default)]
     database_id: Option<u64>,
-    #[serde(default)]
     slug: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphQlCheckRunsCount {
-    total_count: u32,
+    total_count: Option<u32>,
 }
 
-fn count_unfinished_suites(total_count: u32, suites: &[Suite]) -> Result<u32, String> {
-    let named = usize::try_from(total_count).unwrap_or(usize::MAX);
-    if named.max(suites.len()) > SUITES_MAX {
-        return Err(format!(
-            "it named {} check suites, above the {SUITES_MAX} limit",
-            named.max(suites.len())
-        ));
-    }
-    let apps_that_ran: Vec<u64> = suites
+fn count_unfinished_suites(suites: &[Suite]) -> Result<u32, String> {
+    assert!(suites.len() <= SUITES_MAX);
+    let mut apps_that_ran = Vec::new();
+    let mut hidden_app_ran = false;
+    for suite in suites
         .iter()
-        .filter(|suite| suite.ran())
-        .filter_map(Suite::app_id)
-        .collect();
-    assert!(apps_that_ran.len() <= suites.len());
-    let will_run = |suite: &&Suite| {
-        suite.ran()
-            || suite.of_actions()
-            || suite.app_id().is_some_and(|id| apps_that_ran.contains(&id))
-    };
-    let unfinished = suites
+        .filter(|suite| suite.latest_check_runs_count > 0)
+    {
+        match suite.app {
+            SuiteApp::Known { id, .. } => apps_that_ran.push(id),
+            SuiteApp::Hidden => hidden_app_ran = true,
+            SuiteApp::Absent => {}
+        }
+    }
+    let mut unfinished = 0;
+    for suite in suites
         .iter()
         .filter(|suite| suite.status != Some(SuiteStatus::Completed))
-        .filter(will_run)
-        .count();
-    assert!(unfinished <= SUITES_MAX);
-    Ok(u32::try_from(unfinished).expect("the suites counted are bounded"))
+    {
+        let will_run = match suite.app {
+            _ if suite.latest_check_runs_count > 0 => true,
+            SuiteApp::Known { actions: true, .. } => true,
+            SuiteApp::Known { id, .. } if apps_that_ran.contains(&id) => true,
+            SuiteApp::Known { .. } if hidden_app_ran => {
+                return Err("the app that ran is hidden".to_owned());
+            }
+            SuiteApp::Hidden => return Err("the app of an unfinished suite is hidden".to_owned()),
+            SuiteApp::Absent | SuiteApp::Known { .. } => false,
+        };
+        unfinished += u32::from(will_run);
+    }
+    assert!(unfinished as usize <= suites.len());
+    Ok(unfinished)
+}
+
+fn complete_suite_count(total: u32, received: usize) -> Result<(), String> {
+    let named = usize::try_from(total).unwrap_or(usize::MAX);
+    if named.max(received) > SUITES_MAX {
+        return Err(format!(
+            "it named {} check suites, above the {SUITES_MAX} limit",
+            named.max(received)
+        ));
+    }
+    if named != received {
+        return Err(format!(
+            "it named {total} check suites but returned {received}"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     let said: SuitesSaid = serde_json::from_slice(said).map_err(|error| error.to_string())?;
-    let suites: Vec<Suite> = said
-        .check_suites
-        .into_iter()
-        .map(|suite| Suite {
-            status: suite.status,
-            latest_check_runs_count: suite.latest_check_runs_count,
-            app_id: suite.app.as_ref().map(|app| app.id),
-            app_slug: suite.app.and_then(|app| app.slug),
-        })
-        .collect();
-    count_unfinished_suites(said.total_count, &suites)
+    complete_suite_count(said.total_count, said.check_suites.len())?;
+    count_unfinished_suites(&said.check_suites)
 }
 
-pub(crate) fn unfinished_graphql_suites(suites: &GraphQlCheckSuites) -> Option<u32> {
-    if suites.page_info.has_next_page || suites.nodes.len() > SUITES_MAX {
+pub(crate) fn unfinished_graphql_suites(suites: GraphQlCheckSuites) -> Option<u32> {
+    if suites.page_info?.has_next_page? {
         return None;
     }
-    let mut items = Vec::with_capacity(suites.nodes.len());
-    for node in &suites.nodes {
-        let node = node.as_ref()?;
+    let nodes = suites.nodes?;
+    complete_suite_count(suites.total_count?, nodes.len()).ok()?;
+    let mut items = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let node = node?;
+        let app = match node.app.and_then(|app| Some((app.database_id?, app.slug?))) {
+            Some((id, slug)) => SuiteApp::Known {
+                id,
+                actions: slug == ACTIONS,
+            },
+            None => SuiteApp::Hidden,
+        };
         items.push(Suite {
             status: node.status,
-            latest_check_runs_count: node.check_runs.as_ref().map_or(0, |runs| runs.total_count),
-            app_id: node.app.as_ref().and_then(|app| app.database_id),
-            app_slug: node.app.as_ref().and_then(|app| app.slug.clone()),
+            latest_check_runs_count: node.check_runs?.total_count?,
+            app,
         });
     }
-    count_unfinished_suites(suites.total_count, &items).ok()
+    count_unfinished_suites(&items).ok()
 }
 
 pub(crate) fn asked_suites_checked(page: &PullPage, head: &GitOid) -> Result<u32, GitHubError> {
@@ -2260,7 +2272,7 @@ mod tests {
             });
             let gql: GraphQlCheckSuites = serde_json::from_value(gql_payload).unwrap();
             let rest_result = unfinished_suites(rest_payload.to_string().as_bytes()).ok();
-            let gql_result = unfinished_graphql_suites(&gql);
+            let gql_result = unfinished_graphql_suites(gql);
             assert_eq!(rest_result, expected);
             assert_eq!(gql_result, rest_result);
         };
@@ -2300,7 +2312,7 @@ mod tests {
             ],
             Some(1),
         );
-        check_pair(&[(None, None, Some("queued"), 0)], Some(0));
+        check_pair(&[(None, None, Some("completed"), 0)], Some(0));
         check_pair(&[(Some("ci-app"), Some(7), Some("waiting"), 3)], Some(1));
         check_pair(&[(Some("ci-app"), Some(7), None, 2)], Some(1));
         check_pair(
@@ -2318,7 +2330,7 @@ mod tests {
             "nodes": [gql_suite(Some(ACTIONS), Some(15368), Some("completed"), 1)],
         }))
         .unwrap();
-        assert_eq!(unfinished_graphql_suites(&paged_gql), None);
+        assert_eq!(unfinished_graphql_suites(paged_gql), None);
 
         let over_total_gql: GraphQlCheckSuites = serde_json::from_value(serde_json::json!({
             "totalCount": SUITES_MAX + 1,
@@ -2326,7 +2338,7 @@ mod tests {
             "nodes": vec![gql_suite(Some(ACTIONS), Some(15368), Some("completed"), 1); SUITES_MAX],
         }))
         .unwrap();
-        assert_eq!(unfinished_graphql_suites(&over_total_gql), None);
+        assert_eq!(unfinished_graphql_suites(over_total_gql), None);
 
         let null_node_gql: GraphQlCheckSuites = serde_json::from_value(serde_json::json!({
             "totalCount": 1,
@@ -2334,6 +2346,52 @@ mod tests {
             "nodes": [null],
         }))
         .unwrap();
-        assert_eq!(unfinished_graphql_suites(&null_node_gql), None);
+        assert_eq!(unfinished_graphql_suites(null_node_gql), None);
+    }
+    #[test]
+    fn incomplete_suite_connections_cannot_clear_pending_checks() {
+        use serde_json::json;
+
+        let page = json!({"hasNextPage": false});
+        let queued = json!({"status": "QUEUED", "app": {"databaseId": 7, "slug": "ci"}});
+        for payload in [
+            json!({"totalCount": 0, "nodes": []}),
+            json!({"totalCount": 0, "pageInfo": {}, "nodes": []}),
+            json!({"totalCount": 0, "pageInfo": page, "nodes": null}),
+            json!({"totalCount": 1, "pageInfo": page, "nodes": []}),
+            json!({"totalCount": 1, "pageInfo": page, "nodes": [queued]}),
+            json!({"totalCount": 1, "pageInfo": page, "nodes": [{
+                "status": "QUEUED", "app": {"databaseId": 7, "slug": "ci"}, "checkRuns": null
+            }]}),
+        ] {
+            let suites = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(unfinished_graphql_suites(suites), None, "{payload}");
+        }
+        assert!(unfinished_suites(br#"{"total_count":1,"check_suites":[]}"#).is_err());
+    }
+
+    #[test]
+    fn hidden_graphql_apps_need_rest_only_when_their_identity_can_change_the_count() {
+        use serde_json::{Value, json};
+
+        let suite = |status: &str, app: Value, runs: u32| json!({"status": status, "app": app, "checkRuns": {"totalCount": runs}});
+        let count = |nodes: Vec<Value>| {
+            let suites = serde_json::from_value(json!({
+                "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}, "nodes": nodes,
+            }))
+            .unwrap();
+            unfinished_graphql_suites(suites)
+        };
+        let hidden_ran = suite("COMPLETED", Value::Null, 1);
+        let ci = json!({"databaseId": 7, "slug": "ci"});
+        let queued_ci = suite("QUEUED", ci.clone(), 0);
+        assert_eq!(count(vec![suite("QUEUED", Value::Null, 0)]), None);
+        assert_eq!(count(vec![queued_ci.clone(), hidden_ran.clone()]), None);
+        assert_eq!(count(vec![suite("IN_PROGRESS", Value::Null, 1)]), Some(1));
+        assert_eq!(count(vec![hidden_ran.clone()]), Some(0));
+        assert_eq!(
+            count(vec![queued_ci, hidden_ran, suite("COMPLETED", ci, 1)]),
+            Some(1)
+        );
     }
 }

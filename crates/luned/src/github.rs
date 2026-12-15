@@ -35,7 +35,7 @@ pub mod client;
 pub mod quota;
 mod streams;
 
-pub use client::{BatchOutcome, BatchPull, GitHubClient, GitHubError, RateLimitHit, Resource};
+pub use client::{BatchOutcome, GitHubClient, GitHubError, RateLimitHit, Resource};
 pub use streams::Listeners;
 
 use streams::{Streams, Wanted};
@@ -628,6 +628,17 @@ enum CacheLookup {
     Miss,
 }
 
+fn branch_cache_key<'a>(
+    selector: Option<&'a ViewSelector>,
+    branch_hint: Option<&'a str>,
+) -> Option<&'a str> {
+    match selector {
+        Some(ViewSelector::Bare(name) | ViewSelector::Qualified(name)) => Some(name.as_str()),
+        Some(ViewSelector::Pull(_)) => None,
+        None => branch_hint,
+    }
+}
+
 fn cached_find_with(
     client: &GitHubClient,
     repo_hint: Option<&RepositoryName>,
@@ -635,12 +646,7 @@ fn cached_find_with(
     branch_hint: Option<&str>,
     max_age: Duration,
 ) -> Result<CacheLookup, GitHubError> {
-    let cache_key = match selector {
-        Some(ViewSelector::Bare(name) | ViewSelector::Qualified(name)) => Some(name.as_str()),
-        Some(ViewSelector::Pull(_)) => None,
-        None => branch_hint,
-    };
-    if let (Some(repo), Some(key)) = (repo_hint, cache_key)
+    if let (Some(repo), Some(key)) = (repo_hint, branch_cache_key(selector, branch_hint))
         && let Some(cached) = client.cached_pull_by_branch(repo, key, max_age)
     {
         return match cached {
@@ -648,20 +654,11 @@ fn cached_find_with(
                 pulled,
                 suites_checked,
             } => {
-                let pulled = if !suites_checked && suites_may_pend(&pulled) {
-                    let unfinished = checks::asked_suites_checked_with(
-                        client,
-                        &pulled.pull_request.page,
-                        &pulled.head,
-                    )?;
-                    let resolved = with_unfinished_suites(*pulled, unfinished);
-                    client.cache_pulled(&resolved);
-                    client.cache_branch_pull(repo, key, Some(resolved.clone()));
-                    Box::new(resolved)
-                } else {
-                    pulled
+                let item = client::CachedPagePull {
+                    pulled: *pulled,
+                    suites_checked,
                 };
-                Ok(CacheLookup::Hit(Some(pulled)))
+                resolve_batch_pull_with(client, item).map(|p| CacheLookup::Hit(Some(Box::new(p))))
             }
             client::CachedPull::Missing => Ok(CacheLookup::Hit(None)),
         };
@@ -676,19 +673,8 @@ fn cached_find_with(
         ))
         && let Some(cached) = client.cached_pull_by_page(&page, max_age)
     {
-        let pulled = if !cached.suites_checked && suites_may_pend(&cached.pulled) {
-            let unfinished = checks::asked_suites_checked_with(
-                client,
-                &cached.pulled.pull_request.page,
-                &cached.pulled.head,
-            )?;
-            let resolved = with_unfinished_suites(cached.pulled, unfinished);
-            client.cache_pulled(&resolved);
-            resolved
-        } else {
-            cached.pulled
-        };
-        return Ok(CacheLookup::Hit(Some(Box::new(pulled))));
+        return resolve_batch_pull_with(client, cached)
+            .map(|p| CacheLookup::Hit(Some(Box::new(p))));
     }
     Ok(CacheLookup::Miss)
 }
@@ -702,11 +688,7 @@ fn find(
     branch_hint: Option<&str>,
 ) -> Result<Option<Pulled>, GitHubError> {
     let repo_hint = base.cloned().or_else(|| local_repository(dir));
-    let cache_key = match selector {
-        Some(ViewSelector::Bare(name) | ViewSelector::Qualified(name)) => Some(name.as_str()),
-        Some(ViewSelector::Pull(_)) => None,
-        None => branch_hint,
-    };
+    let cache_key = branch_cache_key(selector, branch_hint);
     if let Some(max_age) = cache_max_age
         && let CacheLookup::Hit(found) =
             cached_find_with(client(), repo_hint.as_ref(), selector, branch_hint, max_age)?
@@ -771,8 +753,13 @@ fn suites_may_pend(pulled: &Pulled) -> bool {
 }
 
 pub(crate) fn with_unfinished_suites(mut pulled: Pulled, unfinished: u32) -> Pulled {
+    set_unfinished_suites(&mut pulled, unfinished);
+    pulled
+}
+
+fn set_unfinished_suites(pulled: &mut Pulled, unfinished: u32) {
     assert!(
-        suites_may_pend(&pulled),
+        suites_may_pend(pulled),
         "only a pull request with no pending check counts suites"
     );
     if let State::Open {
@@ -782,7 +769,6 @@ pub(crate) fn with_unfinished_suites(mut pulled: Pulled, unfinished: u32) -> Pul
     {
         checks.pending = unfinished;
     }
-    pulled
 }
 
 fn viewed_repository(
@@ -2451,21 +2437,21 @@ struct BatchBranchTask {
     had_known_pr: bool,
 }
 
-fn resolve_batch_pull_with(client: &GitHubClient, item: BatchPull) -> Result<Pulled, GitHubError> {
-    let resolved = if !item.suites_checked && suites_may_pend(&item.pulled) {
-        let unfinished = checks::asked_suites_checked_with(
-            client,
-            &item.pulled.pull_request.page,
-            &item.pulled.head,
-        )?;
-        with_unfinished_suites(item.pulled, unfinished)
-    } else {
-        item.pulled
-    };
-    if !item.suites_checked {
-        client.cache_pulled(&resolved);
+fn resolve_batch_pull_with(
+    client: &GitHubClient,
+    item: client::CachedPagePull,
+) -> Result<Pulled, GitHubError> {
+    if item.suites_checked || !suites_may_pend(&item.pulled) {
+        return Ok(item.pulled);
     }
-    Ok(resolved)
+    let requested_at = Instant::now();
+    let unfinished = checks::asked_suites_checked_with(
+        client,
+        &item.pulled.pull_request.page,
+        &item.pulled.head,
+    )?;
+    client.cache_unfinished_suites(&item.pulled, unfinished, requested_at);
+    Ok(with_unfinished_suites(item.pulled, unfinished))
 }
 
 fn dispatch_follow_batches(
@@ -4262,6 +4248,7 @@ mod tests {
             "commits": {
                 "nodes": [{
                     "commit": {
+                        "oid": format!("{n:040x}"),
                         "statusCheckRollup": {
                             "contexts": {
                                 "pageInfo": { "hasNextPage": false },
@@ -4502,6 +4489,42 @@ mod tests {
                 }),
                 mergeability: Some(Mergeability::Mergeable),
             }
+        );
+
+        let selector = ViewSelector::Pull(found.pull_request.number());
+        let CacheLookup::Hit(Some(by_page)) = cached_find_with(
+            &client,
+            Some(&repo),
+            Some(&selector),
+            None,
+            Duration::from_secs(15),
+        )
+        .unwrap() else {
+            panic!("resolved suites must be cached by PR number")
+        };
+        assert_eq!(by_page, found);
+
+        let old = &pulls[1].pulled;
+        let page = &old.pull_request.page;
+        client.cache_unfinished_suites(old, 2, Instant::now());
+        assert_eq!(
+            client
+                .cached_pull_by_page(page, Duration::from_secs(15))
+                .unwrap()
+                .pulled,
+            follow_resolved
+        );
+        client.invalidate_pull(page);
+        client.cache_unfinished_suites(old, 2, Instant::now());
+        assert!(
+            client
+                .cached_pull_by_page(page, Duration::from_secs(15))
+                .is_none()
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, &old.head_name, Duration::from_secs(15))
+                .is_none()
         );
 
         assert_eq!(*transport.graphql_calls.lock().unwrap(), 1);
