@@ -70,6 +70,14 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     cloned_as_wt(&scratch, &up, &clone);
     let (main, feat) = (clone.join("main"), clone.join("feat"));
     said(&lune(&owned.host, &main, &["start", "feat"]));
+    git(
+        &feat,
+        &[
+            "config",
+            "branch.feat.lune-issue",
+            "https://github.com/acme/widget/issues/42",
+        ],
+    );
     fake_claude(owned.host.bin());
     let dir = feat.display().to_string();
 
@@ -111,7 +119,10 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(log.contains(&output.display().to_string()), "{log}");
     let printed = fs::read_to_string(output).unwrap();
     assert!(printed.contains(SAID), "{printed}");
-    assert!(printed.contains("═══ implement (claude) ═══"), "{printed}");
+    assert!(
+        printed.contains("Claude Code · implement · #42"),
+        "{printed}"
+    );
     assert!(!printed.contains('\x1b'), "{printed:?}");
 
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
@@ -517,8 +528,9 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     };
 
     said(&lune(&owned.host, &first, &start));
-    ready(&first);
+    assert!(ready(&first).contains("harness: claude\n"));
     let queued = said(&lune(&owned.host, &second, &start));
+    assert!(queued.contains("harness: claude\n"), "{queued}");
     assert!(queued.contains("status: queued\n"), "{queued}");
     assert!(
         queued.contains("detail: #1 in the queue: this machine runs 1 flow, at its limit of 1\n"),
@@ -528,7 +540,7 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
     assert!(
         listed.contains(&format!(
-            "{}  land (interactive)  queued\n",
+            "{}  land (interactive)  claude  queued\n",
             second.display()
         )),
         "{listed}"
@@ -547,14 +559,9 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     said(&lune(&owned.host, &second, &["flow", "abort"]));
 }
 
-#[test]
-fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase() {
-    let mut owned = Owned::new();
-    owned.spawn_mux(|_| {});
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
+fn github_clone(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
+    cloned_as_wt(scratch, &up, &clone);
     let bare = clone.join(".bare");
     let origin_url = "git@github.com:owner/repo.git";
     git(&bare, &["config", "remote.origin.url", origin_url]);
@@ -597,6 +604,156 @@ fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase
     );
     let main = clone.join("main");
     git(&main, &["merge", "-q", "--ff-only", "origin/main"]);
+    (up, clone, main)
+}
+
+fn land_only(host: &Host) {
+    let config_dir = host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+}
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone, main) = github_clone(&scratch);
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    let feat = clone.join("feat");
+    fs::write(feat.join("feat.txt"), "feat\n").unwrap();
+    git(&feat, &["add", "feat.txt"]);
+    git(&feat, &["commit", "-q", "-m", "feat"]);
+    git(&feat, &["push", "-q", "-u", "origin", "feat"]);
+    let head = head_oid(&feat);
+
+    fake_claude(owned.host.bin());
+    land_only(&owned.host);
+    let url = "https://github.com/owner/repo/pull/1";
+    let pull = |state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": url,
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"
+            }]
+        })
+    };
+    owned.host.gh.open("feat", &pull("OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("OPEN"));
+    owned.host.gh.limit_merges();
+
+    said(&lune(
+        &owned.host,
+        &feat,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    let listed = eventually("the merge waits for GitHub's rate limit", || {
+        let listed = said(&lune(&owned.host, &feat, &["flow", "list"]));
+        listed
+            .contains("API rate limit already exceeded")
+            .then_some(listed)
+    });
+    assert!(listed.contains("1/1 waiting for GitHub"), "{listed}");
+    assert_eq!(
+        owned.host.gh.merges(),
+        1,
+        "a rate limit is not tried again at once"
+    );
+    let dir = feat.display().to_string();
+    assert!(
+        !logged(&owned.host).contains(&format!("flow {dir}: Flow paused: merge failed")),
+        "a rate limit is a wait, not a pause"
+    );
+    owned.host.gh.lift_merge_limit();
+
+    eventually("the flow merges again once the wait is out", || {
+        (owned.host.gh.merges() == 2).then_some(())
+    });
+    eventually(
+        "cleanup checks the submitted merge by pull request number",
+        || {
+            owned
+                .host
+                .gh
+                .asked()
+                .iter()
+                .any(|ask| ask == "github.com/owner/repo 1")
+                .then_some(())
+        },
+    );
+    assert!(feat.exists());
+    git(&main, &["rev-parse", "--verify", "refs/heads/feat"]);
+    owned.stop_daemon();
+    owned.host.gh.open("feat", &pull("MERGED"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("MERGED"));
+    owned.start_daemon();
+    let vars = owned.host.vars();
+    eventually("the merge is seen and the flow lands", || {
+        let events = journal(vars, &["--kind", "flow_landed"]);
+        (!events.is_empty()).then_some(())
+    });
+    eventually("the landed worktree leaves Git and the sidebar", || {
+        let projects = owned.host.host().projects?.held?;
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return None;
+        };
+        let [project] = kept.projects.as_slice() else {
+            return None;
+        };
+        let rows = project.worktrees()?;
+        (!feat.exists() && rows.iter().all(|row| row.folder != dir)).then_some(())
+    });
+    eventually("the local feature branch is deleted", || {
+        let mut branches = Command::new("git");
+        let listed = luned::local_git(&mut branches)
+            .current_dir(&main)
+            .args(["branch", "--list", "feat"])
+            .output()
+            .unwrap();
+        said(&listed).is_empty().then_some(())
+    });
+    git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
+    assert!(
+        !logged(&owned.host).contains(&format!("flow {dir}: Flow paused")),
+        "a rate limit never paused the flow"
+    );
+    assert_eq!(
+        owned.host.gh.quotas_read(),
+        0,
+        "the client's wait needs no gh api rate_limit"
+    );
+}
+
+#[test]
+fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone, main) = github_clone(&scratch);
 
     said(&lune(&owned.host, &main, &["start", "first"]));
     said(&lune(&owned.host, &main, &["start", "second"]));
@@ -619,13 +776,7 @@ fn a_flow_waiting_on_resolve_rebase_does_not_pause_as_no_pull_request_mid_rebase
     git(&up, &["commit", "-q", "-m", "main conflict"]);
 
     fake_claude(owned.host.bin());
-    let config_dir = owned.host.home.path().join(".config/lune");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[flows.land]\nstages = [\"land\"]\n",
-    )
-    .unwrap();
+    land_only(&owned.host);
 
     owned.host.gh.open(
         "first",
@@ -813,13 +964,7 @@ fn waiting_flows_pause_and_release_turn_on_unreadable_selector_or_detached_head(
     git(&up, &["commit", "-q", "-m", "main conflict"]);
 
     fake_claude(owned.host.bin());
-    let config_dir = owned.host.home.path().join(".config/lune");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[flows.land]\nstages = [\"land\"]\n",
-    )
-    .unwrap();
+    land_only(&owned.host);
 
     owned.host.gh.open(
         "first",
@@ -1164,12 +1309,6 @@ esac
     let lune_state_dir = owned.host.home.path().join(".local/state/lune");
     fs::create_dir_all(&lune_state_dir).unwrap();
     fs::write(lune_state_dir.join("agent"), "codex\n").unwrap();
-    let codex_refused = lune(
-        &owned.host,
-        &main,
-        &["review", "https://github.com/acme/widget/pull/42"],
-    );
-    assert!(!codex_refused.status.success());
 
     let out = said(&lune(
         &owned.host,

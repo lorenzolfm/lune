@@ -23,6 +23,7 @@ struct InboxView: View {
             .toolbar {
                 if let model = luned.model {
                     if model.machines.count > 1 {
+                        let machine = shown(in: model)
                         Menu {
                             Picker("Machine", selection: $only) {
                                 Text("Every machine").tag(String?.none)
@@ -33,10 +34,12 @@ struct InboxView: View {
                         } label: {
                             Label(
                                 "Machine shown",
-                                systemImage: shown(in: model) == nil
+                                systemImage: machine == nil
                                     ? "line.3.horizontal.decrease.circle"
                                     : "line.3.horizontal.decrease.circle.fill")
                         }
+                        .accessibilityValue(
+                            machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
                     }
                     Button("Machines", systemImage: "desktopcomputer") { naming = true }
                 }
@@ -127,13 +130,8 @@ private struct FlowRow: View {
     var body: some View {
         NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(alert.worktreeName).font(.headline).lineLimit(1)
-                    Spacer()
-                    Text(alert.flow.badge)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Palette.flow(alert.flow.state))
-                }
+                Text(alert.worktreeName).font(.headline)
+                FlowBadge(flow: alert.flow)
                 OnMachine(machine: alert.machine) {
                     ProjectLabel(project: alert.project)
                         .font(.subheadline)
