@@ -430,10 +430,12 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
     let mut seen_projects = BTreeSet::new();
     let mut seen_worktrees = BTreeSet::new();
     let mut seen_views = BTreeSet::new();
+    let mut main_orchestrators: usize = 0;
     for project in &projects {
         if !seen_projects.insert(project.id) {
             return Err(format!("two projects have id {}", project.id));
         }
+        let mut project_orchestrators: usize = 0;
         for worktree in project.worktrees() {
             if !seen_worktrees.insert(worktree.id) {
                 return Err(format!("two worktrees share id {}", worktree.id));
@@ -442,9 +444,28 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
                 if !seen_views.insert(view.id()) {
                     return Err(format!("two views have id {}", view.id()));
                 }
+                if let Some(orchestrator) = view.terminal().and_then(|t| t.orchestrator) {
+                    project_orchestrators += 1;
+                    if orchestrator.role == Role::MainOrchestrator {
+                        main_orchestrators += 1;
+                    }
+                }
             }
         }
+        if project_orchestrators > 1 {
+            return Err(format!(
+                "project {} holds more than one orchestrator view",
+                project.name
+            ));
+        }
     }
+    if main_orchestrators > 1 {
+        return Err("more than one main orchestrator view is kept".to_owned());
+    }
+    assert!(
+        main_orchestrators <= 1,
+        "at most one main orchestrator view is kept"
+    );
     assert_eq!(
         seen_projects.len(),
         projects.len(),
@@ -1728,5 +1749,70 @@ mod tests {
                 .unwrap_err()
                 .contains("two views have id")
         );
+    }
+
+    #[test]
+    fn duplicate_orchestrators_are_rejected_at_the_wire_boundary() {
+        let orch = |id, key_id, role: api::TerminalRole| api::Terminal {
+            id,
+            found: Some(api::terminal::Found::Key(key(key_id))),
+            folder: "/w/p".to_owned(),
+            role: Some(role.into()),
+            ..api::Terminal::default()
+        };
+        let project = |id, name: &str, wt_id, terminals| api::Project {
+            id,
+            name: name.to_owned(),
+            dir: format!("/w/{name}"),
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                terminals,
+                ..row(wt_id, name)
+            })),
+            ..api::Project::default()
+        };
+        let two_in_one_project = [project(
+            1,
+            "lune",
+            10,
+            vec![
+                orch(21, 1, api::TerminalRole::ProjectOrchestrator),
+                orch(22, 2, api::TerminalRole::ProjectOrchestrator),
+            ],
+        )];
+        let err = listed(&two_in_one_project).unwrap_err();
+        assert!(err.contains("more than one orchestrator"), "{err}");
+
+        let two_mains = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "orch-b",
+                20,
+                vec![orch(22, 2, api::TerminalRole::MainOrchestrator)],
+            ),
+        ];
+        let err = listed(&two_mains).unwrap_err();
+        assert!(err.contains("more than one main orchestrator"), "{err}");
+
+        let valid = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "lune",
+                20,
+                vec![orch(22, 2, api::TerminalRole::ProjectOrchestrator)],
+            ),
+        ];
+        assert_eq!(listed(&valid).unwrap().len(), 2);
     }
 }
