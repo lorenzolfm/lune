@@ -2386,13 +2386,8 @@ pub enum LateView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteHeadOutcome {
     MatchesLocal,
-    Adopted {
-        new_head: GitOid,
-    },
-    Diverged {
-        local_head: GitOid,
-        remote_head: GitOid,
-    },
+    Adopted { new_head: GitOid },
+    Diverged { remote_head: GitOid },
     Failed(String),
 }
 
@@ -2963,6 +2958,14 @@ impl WaitTurn {
     fn awaits(&self) -> bool {
         matches!(self, WaitTurn::InLine(_))
     }
+
+    fn into_push(self) -> PushTurn {
+        match self {
+            WaitTurn::Unasked => PushTurn::Unasked,
+            WaitTurn::Placed(ticket) | WaitTurn::InLine(ticket) => PushTurn::Placed(ticket),
+            WaitTurn::Held(ticket) => PushTurn::Held(ticket),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2974,6 +2977,14 @@ pub enum PushTurn {
 }
 
 impl PushTurn {
+    #[must_use]
+    pub fn ticket(&self) -> Option<&TurnTicket> {
+        match self {
+            PushTurn::Unasked => None,
+            PushTurn::Placed(ticket) | PushTurn::Held(ticket) => Some(ticket),
+        }
+    }
+
     fn from_place(place: Option<TurnTicket>) -> PushTurn {
         match place {
             Some(ticket) => PushTurn::Placed(ticket),
@@ -3051,7 +3062,7 @@ pub enum LandState {
         settle_skipped: bool,
         #[serde(default)]
         unknown_streak: Option<UnknownStreak>,
-        turn: WaitTurn,
+        turn: PushTurn,
     },
     WaitingTurn {
         resumes: RebaseResume,
@@ -4755,7 +4766,7 @@ impl FlowPhase {
                     ..
                 }
                 | LandState::ReconcilingRemoteHead {
-                    turn: WaitTurn::Held(turn),
+                    turn: PushTurn::Held(turn),
                     ..
                 }
                 | LandState::Rebasing { turn }
@@ -4801,12 +4812,10 @@ impl FlowPhase {
         match self {
             FlowPhase::ConfirmingMerge { turn, .. } => Some(turn),
             FlowPhase::Landing(land) => match land {
-                LandState::Pushing { turn } => match turn {
-                    PushTurn::Unasked => None,
-                    PushTurn::Placed(ticket) | PushTurn::Held(ticket) => Some(ticket),
-                },
-                LandState::WaitingPr { turn, .. }
-                | LandState::ReconcilingRemoteHead { turn, .. } => turn.ticket(),
+                LandState::Pushing { turn } | LandState::ReconcilingRemoteHead { turn, .. } => {
+                    turn.ticket()
+                }
+                LandState::WaitingPr { turn, .. } => turn.ticket(),
                 LandState::WaitingTurn { turn, .. }
                 | LandState::Rebasing { turn }
                 | LandState::ResolvingRebase { turn, .. }
@@ -5987,23 +5996,25 @@ impl FlowRun {
 
     fn validate_land(&self, land: &LandState) -> Result<(), String> {
         match land {
-            LandState::Pushing { .. } | LandState::WaitingPr { .. } | LandState::Merging { .. } => {
+            LandState::Pushing { .. } | LandState::Merging { .. } => Ok(()),
+            LandState::WaitingPr {
+                expected_head,
+                checked_remote_head,
+                ..
+            } => {
+                if checked_remote_head.as_ref() == Some(expected_head) {
+                    return Err("checked remote head must differ from expected head".to_owned());
+                }
                 Ok(())
             }
             LandState::ReconcilingRemoteHead {
                 expected_head,
                 observed_head,
-                turn,
                 ..
             } => {
                 if expected_head == observed_head {
                     return Err(
                         "remote head reconciliation requires a differing observed head".to_owned(),
-                    );
-                }
-                if turn.awaits() {
-                    return Err(
-                        "remote head reconciliation does not wait in line for a turn".to_owned(),
                     );
                 }
                 Ok(())
@@ -7578,7 +7589,7 @@ impl FlowRun {
                     settle_skipped,
                     unknown_streak,
                     checked_remote_head: Some(observed_head),
-                    turn,
+                    turn: turn.into_wait(),
                 });
             }
             RemoteHeadOutcome::Adopted { new_head } => {
@@ -7587,14 +7598,15 @@ impl FlowRun {
                     "adopting a remote head moves past the local head"
                 );
                 self.merge_race_repolls = 0;
-                self.wait_for_pr(new_head, now_secs, turn, effects);
+                self.wait_for_pr(new_head, now_secs, turn.into_wait(), effects);
             }
-            RemoteHeadOutcome::Diverged {
-                local_head,
-                remote_head,
-            } => {
+            RemoteHeadOutcome::Diverged { remote_head } => {
+                assert_ne!(
+                    remote_head, expected_head,
+                    "a diverged remote head differs from the local head"
+                );
                 let detail =
-                    format!("remote head {remote_head} differs from local head {local_head}");
+                    format!("remote head {remote_head} differs from local head {expected_head}");
                 self.pause(
                     PauseState::bare_restart(PauseReason::PullRequestHeadMismatch, detail),
                     effects,
@@ -7911,12 +7923,9 @@ impl FlowRun {
         }
 
         if snapshot.head_oid != expected_head {
-            let waiting_turn = match turn {
-                WaitTurn::InLine(ticket) => WaitTurn::Placed(ticket),
-                other => other,
-            };
+            let push_turn = turn.into_push();
             if checked_remote_head.as_ref() == Some(&snapshot.head_oid) {
-                self.set_waiting_turn(waiting_turn);
+                self.set_waiting_turn(push_turn.into_wait());
                 if waited_secs >= PR_INDEX_SECS_MAX {
                     let detail = format!(
                         "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
@@ -7932,7 +7941,7 @@ impl FlowRun {
                 pushed_at_secs,
                 settle_skipped,
                 unknown_streak: unknown_streak_stored,
-                turn: waiting_turn,
+                turn: push_turn,
             });
             effects.push(FlowEffect::ReconcileRemoteHead {
                 worktree: self.worktree,
@@ -13198,7 +13207,7 @@ mod tests {
         assert!(matches!(
             registry.get(wt(2)).unwrap().phase,
             FlowPhase::Landing(LandState::ReconcilingRemoteHead {
-                turn: WaitTurn::Placed(TurnTicket {
+                turn: PushTurn::Placed(TurnTicket {
                     since_secs: 1110,
                     ..
                 }),
@@ -13915,7 +13924,6 @@ mod tests {
         });
         diverged.handle(FlowEvent::RemoteHeadReconciled {
             outcome: RemoteHeadOutcome::Diverged {
-                local_head: oid('a'),
                 remote_head: oid('d'),
             },
             now_secs: 1015,
@@ -13958,6 +13966,42 @@ mod tests {
                 ..
             }) if *expected_head == oid('e')
         ));
+
+        let mut bad_checked = serde_json::to_value(&rebasing).unwrap();
+        bad_checked["phase"]["Landing"]["WaitingPr"]["checked_remote_head"] =
+            serde_json::Value::String(oid('e').as_str().to_owned());
+        assert!(serde_json::from_value::<FlowRun>(bad_checked).is_err());
+
+        let mut reconciling = land_only(FlowMode::Unattended);
+        reconciling.handle(FlowEvent::PushFinished {
+            result: Ok(oid('a')),
+            now_secs: 1000,
+        });
+        reconciling.handle(FlowEvent::PrSnapshot {
+            snapshot: pr(
+                'b',
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Clean,
+                1,
+                0,
+                0,
+            ),
+            now_secs: 1010,
+        });
+        let mut bad_inline = serde_json::to_value(&reconciling).unwrap();
+        bad_inline["phase"]["Landing"]["ReconcilingRemoteHead"]["turn"] = serde_json::json!({
+            "InLine": {
+                "pr": "https://github.com/lorenzolfm/lune/pull/1",
+                "since_secs": 1010
+            }
+        });
+        assert!(serde_json::from_value::<FlowRun>(bad_inline).is_err());
+
+        let mut same_observed = serde_json::to_value(&reconciling).unwrap();
+        same_observed["phase"]["Landing"]["ReconcilingRemoteHead"]["observed_head"] =
+            serde_json::Value::String(oid('a').as_str().to_owned());
+        assert!(serde_json::from_value::<FlowRun>(same_observed).is_err());
     }
 
     #[test]

@@ -2586,10 +2586,13 @@ enum PushMode<'a> {
 }
 
 fn is_stale_push_rejection(reason: &str) -> bool {
-    reason.starts_with("! [rejected]")
-        && (reason.contains("(stale info)")
-            || reason.contains("(fetch first)")
-            || reason.contains("(non-fast-forward)"))
+    assert!(!reason.is_empty(), "push rejection reason is non-empty");
+    if !reason.starts_with("! [rejected]") {
+        return false;
+    }
+    reason.contains("(stale info)")
+        || reason.contains("(fetch first)")
+        || reason.contains("(non-fast-forward)")
 }
 
 fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
@@ -2849,21 +2852,29 @@ fn fetch_remote_branch(
     branch: &ShortBranch,
     tracking_ref: Option<&str>,
 ) -> Result<GitOid, String> {
-    let refspec = match tracking_ref {
-        Some(tracking_ref) => format!("+refs/heads/{branch}:{tracking_ref}"),
+    let remote_tracking_ref = tracking_ref.filter(|refname| refname.starts_with("refs/remotes/"));
+    let refspec = match remote_tracking_ref {
+        Some(tracking_ref) => {
+            assert!(
+                tracking_ref.starts_with("refs/remotes/"),
+                "fetch destination stays under refs/remotes/"
+            );
+            assert!(!tracking_ref.contains('\0'), "tracking ref has no NUL");
+            format!("+refs/heads/{branch}:{tracking_ref}")
+        }
         None => format!("refs/heads/{branch}"),
     };
     let mut git = Git::at(dir, "fetch");
     git.configured(&NO_WORKTREE_SIDE_EFFECTS)
         .saying_in_english()
-        .arg("--no-tags");
+        .args(["--no-tags", "--refmap="]);
     let ran = git
         .named([remote.as_str(), refspec.as_str()])
         .run_alone(PUSH_LIMIT)
         .map_err(|error| format!("git fetch in {dir} could not be run: {error}"))?;
     ran.answer()
         .map_err(|why| format!("git fetch {remote} {branch} in {dir}: {why}"))?;
-    let resolved_ref = tracking_ref.unwrap_or("FETCH_HEAD");
+    let resolved_ref = remote_tracking_ref.unwrap_or("FETCH_HEAD");
     commit_oid(dir, resolved_ref)?.ok_or_else(|| {
         format!("fetched {branch} from {remote} in {dir}, but {resolved_ref} has no commit")
     })
@@ -2878,7 +2889,7 @@ fn base_remote_and_branch(
         Some(base) => {
             let remote = match default_branch(dir, LIMIT) {
                 Ok(DefaultBranch::Remote { remote, .. }) => {
-                    RemoteName::parse(remote).unwrap_or_else(|_| push_remote.clone())
+                    RemoteName::parse(remote).expect("DEFAULT_REMOTES entries are valid remotes")
                 }
                 Ok(DefaultBranch::Local { .. }) | Err(_) => push_remote.clone(),
             };
@@ -2886,8 +2897,8 @@ fn base_remote_and_branch(
         }
         None => match default_branch(dir, LIMIT)? {
             DefaultBranch::Remote { remote, branch } => {
-                let remote = RemoteName::parse(remote)
-                    .map_err(|why| format!("default branch remote in {dir}: {why}"))?;
+                let remote =
+                    RemoteName::parse(remote).expect("DEFAULT_REMOTES entries are valid remotes");
                 let branch = ShortBranch::parse(&branch)
                     .map_err(|why| format!("default branch {branch} in {dir}: {why}"))?;
                 Ok((remote, branch))
@@ -2939,25 +2950,40 @@ fn fast_forward_to(dir: &Dir, target: &GitOid) -> Result<(), String> {
         .arg("--ff-only");
     let ran = git
         .named([target.as_str()])
-        .run(LIMIT)
+        .run_alone(LIMIT)
         .map_err(|error| format!("git merge --ff-only in {dir} could not be run: {error}"))?;
     ran.answer()
         .map(|_| ())
         .map_err(|why| format!("git merge --ff-only {target} in {dir}: {why}"))
 }
 
-fn reset_hard_to(dir: &Dir, target: &GitOid) -> Result<(), String> {
-    let mut git = Git::at(dir, "reset");
+fn adopt_same_tree_ref(
+    dir: &Dir,
+    branch: &ShortBranch,
+    expected_head: &GitOid,
+    target: &GitOid,
+) -> Result<(), String> {
+    assert_ne!(
+        target, expected_head,
+        "adopting a remote head moves to a distinct commit"
+    );
+    let local_ref = format!("refs/heads/{branch}");
+    let mut git = Git::at(dir, "update-ref");
     git.configured(&NO_WORKTREE_SIDE_EFFECTS)
         .saying_in_english()
-        .arg("--hard");
+        .args(["-m", "luned: adopt matching remote head"]);
     let ran = git
-        .named([target.as_str()])
-        .run(LIMIT)
-        .map_err(|error| format!("git reset --hard in {dir} could not be run: {error}"))?;
-    ran.answer()
-        .map(|_| ())
-        .map_err(|why| format!("git reset --hard {target} in {dir}: {why}"))
+        .named([local_ref.as_str(), target.as_str(), expected_head.as_str()])
+        .run_alone(LIMIT)
+        .map_err(|error| format!("git update-ref in {dir} could not be run: {error}"))?;
+    ran.answer().map(|_| ()).map_err(|why| {
+        if let Ok(Some(current)) = commit_oid(dir, &local_ref)
+            && current != *expected_head
+        {
+            return format!("HEAD moved to {current} (expected {expected_head})");
+        }
+        format!("git update-ref {local_ref} {target} in {dir}: {why}")
+    })
 }
 
 pub fn reconcile_remote_head(
@@ -3007,12 +3033,16 @@ pub fn reconcile_remote_head(
     if local_tree == remote_tree {
         let base_oid = fetch_base_oid(dir, &target.remote, base_branch)?;
         if is_ancestor(dir, base_oid.as_str(), remote_head.as_str())? {
+            assert_eq!(
+                local_tree, remote_tree,
+                "same-tree adoption only updates refs when trees match"
+            );
             verify_clean_branch_at(dir, branch, local_head)?;
-            reset_hard_to(dir, &remote_head)?;
+            adopt_same_tree_ref(dir, branch, local_head, &remote_head)?;
             let updated = branch_commit_oid(dir, branch)?;
             if updated != remote_head {
                 return Err(format!(
-                    "{dir} is at {updated} after resetting to remote head, expected {remote_head}"
+                    "{dir} is at {updated} after adopting remote head, expected {remote_head}"
                 ));
             }
             if tracking.upstream == UpstreamConfig::None {
@@ -10902,6 +10932,7 @@ mod tests {
             RemoteHeadCheck::Adopted(bot_merge.clone())
         );
         assert_eq!(head_oid(work_dir).unwrap(), bot_merge);
+        assert!(is_clean(work_dir).unwrap());
 
         scratch(&bot, &["switch", "-q", "main"]).unwrap();
         scratch(
@@ -10945,6 +10976,39 @@ mod tests {
                 remote_head: bot_diverged,
             }
         );
+        assert_eq!(head_oid(work_dir).unwrap(), local_with_v4);
+
+        let local_main_before = super::commit_oid(work_dir, "refs/heads/main")
+            .unwrap()
+            .unwrap();
+        scratch(
+            &work,
+            &[
+                "config",
+                "--replace-all",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/heads/*",
+            ],
+        )
+        .unwrap();
+        let fetched_main = super::fetch_base_oid(
+            work_dir,
+            &super::RemoteName::parse("origin").unwrap(),
+            Some(&main_branch),
+        )
+        .unwrap();
+        assert_ne!(fetched_main, local_main_before);
+        assert_eq!(
+            super::commit_oid(work_dir, "refs/heads/main")
+                .unwrap()
+                .unwrap(),
+            local_main_before
+        );
+
+        let stale_cas =
+            super::adopt_same_tree_ref(work_dir, &feat_branch, &feat_one, &bot_merge).unwrap_err();
+        assert!(stale_cas.contains("HEAD moved to"), "{stale_cas}");
+        assert!(!stale_cas.contains(" but expected "), "{stale_cas}");
         assert_eq!(head_oid(work_dir).unwrap(), local_with_v4);
     }
 

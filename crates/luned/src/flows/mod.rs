@@ -3156,13 +3156,7 @@ impl Actor {
                         let outcome = match dir {
                             Ok(dir) => {
                                 let checked = ops::retried_while_transient(
-                                    || {
-                                        ops::reconcile_remote_head(
-                                            &dir,
-                                            &expected_head,
-                                            Some(&base_name),
-                                        )
-                                    },
+                                    || ops::reconcile_remote_head(&dir, &expected_head, &base_name),
                                     thread::sleep,
                                 );
                                 match checked {
