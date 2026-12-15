@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, AuditOutcome, BatchStackOutcome, Blocker, FetchedChecks, FixChecksGateFailure,
-    FixedChecks, FlowEntry, GitOid, MergeMethod, MergeOutcome, MergeStateStatus, Nudge,
+    AgentStage, AuditOutcome, BatchStackOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks,
+    FlowEntry, GitOid, LAND_BATCH_MAX, MergeMethod, MergeOutcome, MergeStateStatus, Nudge,
     PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, RemoteHeadOutcome, ReviewContext,
     ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
     StackedMember, StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout,
@@ -2575,6 +2575,11 @@ fn batch_squash_subject_and_body(
     leader_pr: &PullPage,
     riders: &[StackedMember],
 ) -> (String, String) {
+    assert!(!riders.is_empty(), "a batch squash has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "a batch squash stays within LAND_BATCH_MAX"
+    );
     let mut numbers = Vec::with_capacity(riders.len() + 1);
     numbers.push(format!("#{}", leader_pr.number().get()));
     for member in riders {
@@ -2586,6 +2591,8 @@ fn batch_squash_subject_and_body(
     for member in riders {
         let _ = writeln!(body, "- {}", member.pr.url());
     }
+    assert!(!subject.contains('\0'));
+    assert!(!body.contains('\0'));
     (subject, body)
 }
 
@@ -2607,6 +2614,11 @@ pub fn stack_batch_checked(
     riders: &[(WorktreeId, Result<Dir, String>)],
     replacing_head: Option<&GitOid>,
 ) -> Result<BatchStackOutcome, RateLimitHit> {
+    assert!(!riders.is_empty(), "a batch stack has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "a batch stack stays within LAND_BATCH_MAX"
+    );
     let Ok(true) = git::is_clean(leader_dir) else {
         return Ok(BatchStackOutcome::LeaderConflict);
     };
@@ -2698,7 +2710,11 @@ pub fn stack_batch_checked(
         let rebasing = git::rebase_in_progress(rider_dir).unwrap_or(true);
         let same_common =
             matches!(git::common(rider_dir), Common::Of(common) if common == leader_common);
-        if !clean || rebasing || !same_common || refuse_default_branch(rider_dir).is_err() {
+        let Ok(rider_branch) = refuse_default_branch(rider_dir) else {
+            excluded.push(*rider_wt);
+            continue;
+        };
+        if !clean || rebasing || !same_common {
             excluded.push(*rider_wt);
             continue;
         }
@@ -2710,17 +2726,16 @@ pub fn stack_batch_checked(
             }
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
         };
-        let review_blocked = matches!(
+        let merge_state_ok = matches!(
             rider_snap.merge_state,
-            MergeStateStatus::Blocked(Blocker::ReviewRequired | Blocker::ChangesRequested)
-                | MergeStateStatus::Draft
+            MergeStateStatus::Clean | MergeStateStatus::HasHooks | MergeStateStatus::Behind
         );
-        let checks_failing = rider_snap.checks.is_some_and(|checks| checks.failed > 0);
+        let checks_ok = rider_snap.checks.is_some_and(|checks| checks.failed == 0);
         if rider_snap.state != PrState::Open
             || !rider_snap.url.same_repository(leader_pr)
             || rider_snap.base_name != base_name
-            || review_blocked
-            || checks_failing
+            || !merge_state_ok
+            || !checks_ok
             || seen_prs.contains(&rider_snap.url.number())
         {
             excluded.push(*rider_wt);
@@ -2730,6 +2745,17 @@ pub fn stack_batch_checked(
             excluded.push(*rider_wt);
             continue;
         };
+        let remote_integrated = git::tip_seen_by_branch(
+            rider_dir,
+            rider_branch.as_branch(),
+            &rider_head,
+            &rider_snap.head_oid,
+        )
+        .unwrap_or(false);
+        if !remote_integrated {
+            excluded.push(*rider_wt);
+            continue;
+        }
         let Ok(rider_mb) = git::merge_base(leader_dir, &onto_oid, &rider_head) else {
             excluded.push(*rider_wt);
             continue;
@@ -2755,6 +2781,11 @@ pub fn stack_batch_checked(
         });
     }
 
+    assert_eq!(
+        included.len() + excluded.len(),
+        riders.len(),
+        "every candidate rider is either included or excluded"
+    );
     if included.is_empty() {
         return Ok(BatchStackOutcome::SoloFallback);
     }
@@ -2764,6 +2795,7 @@ pub fn stack_batch_checked(
             git::push_oid_force_with_lease(
                 leader_dir,
                 leader_branch.as_branch(),
+                &leader_head,
                 &acc,
                 replacing_head,
             )
@@ -2790,6 +2822,11 @@ pub fn merge_batch_checked(
     expected_head: &GitOid,
     riders: &[StackedMember],
 ) -> Result<MergeOutcome, RateLimitHit> {
+    assert!(!riders.is_empty(), "a batch merge has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "a batch merge stays within LAND_BATCH_MAX"
+    );
     let mut gh = Command::new("gh");
     let mut args = vec![
         "pr".to_owned(),
@@ -5390,12 +5427,31 @@ mod tests {
             let wt1 = Dir::parse(parts[0]).unwrap();
             let wt2 = Dir::parse(parts[1]).unwrap();
             let wt3 = Dir::parse(parts[2]).unwrap();
-            let origin = Path::new(parts[3]);
-            let log_path = Path::new(parts[4]);
+            let wt4 = Dir::parse(parts[3]).unwrap();
+            let wt5 = Dir::parse(parts[4]).unwrap();
+            let origin = Path::new(parts[5]);
+            let log_path = Path::new(parts[6]);
 
             let pr1 = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
             let pr3 = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
             let head1_before = git::head_oid(&wt1).unwrap();
+
+            // Riders with BLOCKED (unsaid) merge state or unintegrated remote commits must be excluded.
+            let rejected = stack_batch_checked(
+                &wt1,
+                &pr1,
+                &[
+                    (WorktreeId::of(4).unwrap(), Ok(wt4)),
+                    (WorktreeId::of(5).unwrap(), Ok(wt5)),
+                ],
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                rejected,
+                BatchStackOutcome::SoloFallback,
+                "blocked or unintegrated-remote riders must never join a batch"
+            );
 
             let outcome = stack_batch_checked(
                 &wt1,
@@ -5489,6 +5545,8 @@ mod tests {
         let wt1_path = hub.join("wt1");
         let wt2_path = hub.join("wt2");
         let wt3_path = hub.join("wt3");
+        let wt4_path = hub.join("wt4");
+        let wt5_path = hub.join("wt5");
         let bin = root.join("bin");
         let log_path = root.join("gh.log");
         std::fs::create_dir_all(&origin).unwrap();
@@ -5525,6 +5583,22 @@ mod tests {
         git::scratch(&seed, &["push", "-q", "-u", "origin", "feat-3"]).unwrap();
         let h3 = String::from_utf8(git::scratch(&seed, &["rev-parse", "HEAD"]).unwrap()).unwrap();
 
+        // feat-4 (clean code, but BLOCKED on GitHub) and feat-5 (remote commit not in local worktree).
+        git::scratch(&seed, &["switch", "-q", "-c", "feat-4", "main"]).unwrap();
+        std::fs::write(seed.join("four.txt"), "four\n").unwrap();
+        git::scratch(&seed, &["add", "four.txt"]).unwrap();
+        git::scratch(&seed, &["commit", "-q", "-m", "add four"]).unwrap();
+        git::scratch(&seed, &["push", "-q", "-u", "origin", "feat-4"]).unwrap();
+        let h4 = String::from_utf8(git::scratch(&seed, &["rev-parse", "HEAD"]).unwrap()).unwrap();
+
+        git::scratch(&seed, &["switch", "-q", "-c", "feat-5", "main"]).unwrap();
+        std::fs::write(seed.join("five.txt"), "five\n").unwrap();
+        git::scratch(&seed, &["add", "five.txt"]).unwrap();
+        git::scratch(&seed, &["commit", "-q", "-m", "add five"]).unwrap();
+        git::scratch(&seed, &["push", "-q", "-u", "origin", "feat-5"]).unwrap();
+        // Remote-only commit pushed after hub clones feat-5.
+        let h5_unseen = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
         // Advance main on origin so all 3 branches are behind main.
         git::scratch(&seed, &["switch", "-q", "main"]).unwrap();
         std::fs::write(seed.join("base.txt"), "v2\n").unwrap();
@@ -5550,6 +5624,8 @@ mod tests {
             (&wt1_path, "feat-1"),
             (&wt2_path, "feat-2"),
             (&wt3_path, "feat-3"),
+            (&wt4_path, "feat-4"),
+            (&wt5_path, "feat-5"),
         ] {
             git::scratch(
                 &hub,
@@ -5594,6 +5670,8 @@ mod tests {
                      feat-1) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/1\",\"baseRefName\":\"main\",\"headRefName\":\"feat-1\",\"headRefOid\":\"{h1}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
                      feat-2) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/2\",\"baseRefName\":\"main\",\"headRefName\":\"feat-2\",\"headRefOid\":\"{h2}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
                      feat-3) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/3\",\"baseRefName\":\"main\",\"headRefName\":\"feat-3\",\"headRefOid\":\"{h3}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
+                     feat-4) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/4\",\"baseRefName\":\"main\",\"headRefName\":\"feat-4\",\"headRefOid\":\"{h4}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BLOCKED\"}}' ;;\n\
+                     feat-5) printf '%s\\n' '{{\"state\":\"OPEN\",\"isDraft\":false,\"url\":\"https://github.com/owner/repo/pull/5\",\"baseRefName\":\"main\",\"headRefName\":\"feat-5\",\"headRefOid\":\"{h5_unseen}\",\"mergeable\":\"MERGEABLE\",\"mergeStateStatus\":\"BEHIND\"}}' ;;\n\
                      *) printf 'no pull requests found for branch \"%s\"\\n' \"$branch\" >&2; exit 1 ;;\n\
                  esac\n\
                  exit 0\n\
@@ -5604,6 +5682,8 @@ mod tests {
             h1 = h1.trim(),
             h2 = h2.trim(),
             h3 = h3.trim(),
+            h4 = h4.trim(),
+            h5_unseen = h5_unseen,
         );
         let gh = bin.join("gh");
         std::fs::write(&gh, gh_script).unwrap();
@@ -5619,10 +5699,12 @@ mod tests {
             .env(
                 INNER,
                 format!(
-                    "{}\n{}\n{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}",
                     wt1_path.display(),
                     wt2_path.display(),
                     wt3_path.display(),
+                    wt4_path.display(),
+                    wt5_path.display(),
                     origin.display(),
                     log_path.display(),
                 ),

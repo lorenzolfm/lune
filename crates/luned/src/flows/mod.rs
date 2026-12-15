@@ -1136,6 +1136,28 @@ impl Actor {
         minted
     }
 
+    fn bump_for_cross_worktree_effects(
+        &mut self,
+        source: Option<WorktreeId>,
+        effects: &[FlowEffect],
+    ) {
+        for effect in effects {
+            let target = effect.worktree();
+            if Some(target) == source {
+                continue;
+            }
+            if matches!(
+                effect,
+                FlowEffect::StackBatch { .. }
+                    | FlowEffect::RunRebase { .. }
+                    | FlowEffect::PushIfAhead { .. }
+                    | FlowEffect::PushForceWithLease { .. }
+            ) {
+                self.bump_generation(target);
+            }
+        }
+    }
+
     fn summaries(&self) -> BTreeMap<WorktreeId, FlowSummary> {
         let now_secs = unix_now_secs();
         let mut summaries = self.registry.summaries();
@@ -1257,6 +1279,8 @@ impl Actor {
             None => self.forget_flow_files(worktree),
         }
         self.last_pr_poll.remove(&worktree);
+        self.pr_poll_in_flight.remove(&worktree);
+        self.github_waits.remove(&worktree);
     }
 
     fn load_config(&mut self) {
@@ -1273,7 +1297,11 @@ impl Actor {
             return;
         }
         let effects = self.registry.admit_at(unix_now_secs());
+        let admitted = self.registry.queued() != queued;
         self.say_admitted(&queued);
+        if admitted {
+            self.dirty = true;
+        }
         if effects.is_empty() {
             return;
         }
@@ -1794,6 +1822,7 @@ impl Actor {
         if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
+        self.bump_for_cross_worktree_effects(Some(worktree), &effects);
         self.control_failure = None;
         if stops_the_step {
             self.stop_step_opening(worktree);
@@ -2148,7 +2177,7 @@ impl Actor {
                 let worktrees = &self.worktrees;
                 self.stop_files.retain(|id, _| worktrees.holds(*id));
                 self.delivered_sessions.retain(|id, _| worktrees.holds(*id));
-                self.registry.retain_worktrees(|id| worktrees.holds(id));
+                let retain_effects = self.registry.retain_worktrees(|id| worktrees.holds(id));
                 self.generations.retain(|id, _| worktrees.holds(*id));
                 self.session_files.retain(|id, _| worktrees.holds(*id));
                 self.failure_files.retain(|id, _| worktrees.holds(*id));
@@ -2157,8 +2186,12 @@ impl Actor {
                 self.trust_check_in_flight
                     .retain(|id, _| worktrees.holds(*id));
                 self.github_waits.retain(|id, _| worktrees.holds(*id));
-                if self.registry.len() != before {
+                if self.registry.len() != before || !retain_effects.is_empty() {
                     self.dirty = true;
+                }
+                if !retain_effects.is_empty() {
+                    self.bump_for_cross_worktree_effects(None, &retain_effects);
+                    self.dispatch(retain_effects, worker_tx);
                 }
             }
             Command::AttachReviewWatch(watch) => {
@@ -2349,6 +2382,7 @@ impl Actor {
         };
         let effects = self.registry.handle(worktree, event, unix_now_secs());
         self.dirty = true;
+        self.bump_for_cross_worktree_effects(Some(worktree), &effects);
         self.settle_ended(worktree);
         self.dispatch(effects, worker_tx);
         if let Some(view) = opened
@@ -2522,6 +2556,7 @@ impl Actor {
                         self.registry
                             .handle(worktree, FlowEvent::WorkerFailed { why }, now_secs);
                     self.dirty = true;
+                    self.bump_for_cross_worktree_effects(Some(worktree), &effects);
                     self.settle_ended(worktree);
                     self.dispatch(effects, worker_tx);
                 }
@@ -7214,5 +7249,154 @@ mod tests {
             "expired GitHub wait must be cleared and retried on sweep"
         );
         assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+    }
+
+    #[test]
+    fn rider_abort_bumps_leader_generation_and_admitting_into_waiting_push_marks_dirty() {
+        use lune_domain::flows::{
+            BatchStackOutcome, FlowSlots, LandState, MergeStateStatus, Mergeable, PrSnapshot,
+            PrState,
+        };
+        use lune_protocol::github::Checks;
+
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let dir_str = h.dir();
+        h.known(
+            BTreeMap::from([
+                (wt(1), dir_str.clone()),
+                (wt(2), dir_str.clone()),
+                (wt(3), dir_str),
+            ]),
+            revision(1),
+        );
+
+        // 1. Admit from queue directly into WaitingPush (zero effects) must still mark actor dirty.
+        h.actor.registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        let _ = h
+            .actor
+            .registry
+            .start_at(
+                wt(1),
+                spec.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        let _ = h
+            .actor
+            .registry
+            .start_at(
+                wt(2),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1001,
+            )
+            .unwrap();
+        assert!(h.actor.registry.get(wt(2)).unwrap().is_queued());
+        h.actor.registry.set_slots(FlowSlots::of(4, 4).unwrap());
+        h.actor.dirty = false;
+        h.actor.admit_queued(&h.worker_tx);
+        assert!(h.actor.registry.get(wt(2)).unwrap().phase().awaits_push());
+        assert!(
+            h.actor.dirty,
+            "admitting a queued flow into WaitingPush must mark state dirty for persistence"
+        );
+
+        // 2. Aborting a rider in InBatch bumps leader generation so stale StackBatch result is ignored.
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+        };
+        let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
+        let snap = |id: u64, head: GitOid| PrSnapshot {
+            url: pr_url(id),
+            state: PrState::Open,
+            head_oid: head,
+            base_name: "main".to_owned(),
+            mergeable: Mergeable::Mergeable,
+            merge_state: MergeStateStatus::Behind,
+            checks: Some(Checks {
+                pending: 0,
+                failed: 0,
+                passed: 2,
+            }),
+        };
+        let _ = h.actor.registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(oid('a')),
+                now_secs: 1010,
+            },
+            1010,
+        );
+        let stack_effects = h.actor.registry.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: snap(1, oid('a')),
+                now_secs: 1020,
+            },
+            1020,
+        );
+        assert!(matches!(
+            stack_effects.as_slice(),
+            [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
+        ));
+        let stale_gen = h.actor.current_generation(wt(1));
+        assert!(matches!(
+            h.actor.registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::StackingBatch { .. })
+        ));
+        assert!(h.actor.registry.get(wt(2)).unwrap().phase().is_in_batch());
+
+        let outcome = h
+            .actor
+            .applied_control(wt(2), FlowControl::Abort, None, &h.worker_tx);
+        assert!(matches!(outcome, ControlOutcome::Done(result) if result.is_ok()));
+        let bumped_gen = h.actor.generation(wt(1)).unwrap();
+        assert!(
+            bumped_gen > stale_gen,
+            "aborting rider must bump leader generation ({bumped_gen} > {stale_gen})"
+        );
+        assert!(matches!(
+            h.actor.registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Rebasing { .. })
+        ));
+
+        // A stale BatchStacked arriving from the pre-abort StackBatch worker must be dropped.
+        h.actor.handle_worker_done(
+            WorkerDone {
+                worktree: wt(1),
+                generation: stale_gen,
+                report: WorkerReport::Operation(FlowEvent::BatchStacked {
+                    outcome: BatchStackOutcome::Stacked {
+                        stack_head: oid('e'),
+                        included: vec![StackedMember {
+                            worktree: wt(2),
+                            pr: pr_url(2),
+                        }],
+                        excluded: Vec::new(),
+                    },
+                    now_secs: 1030,
+                }),
+                slot: None,
+            },
+            &h.worker_tx,
+        );
+        assert!(
+            matches!(
+                h.actor.registry.get(wt(1)).unwrap().phase(),
+                FlowPhase::Landing(LandState::Rebasing { .. })
+            ),
+            "stale BatchStacked must not move leader out of solo Rebasing"
+        );
+        assert_eq!(
+            h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
+            None,
+            "stale BatchStacked must not record stack_head"
+        );
     }
 }

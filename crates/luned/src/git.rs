@@ -2553,6 +2553,18 @@ fn remote_head_seen_by_branch(
     Ok(String::from_utf8_lossy(&said).trim().is_empty())
 }
 
+pub fn tip_seen_by_branch(
+    dir: &Dir,
+    branch: &ShortBranch,
+    head: &GitOid,
+    remote_head: &GitOid,
+) -> Result<bool, String> {
+    if head == remote_head {
+        return Ok(true);
+    }
+    remote_head_seen_by_branch(dir, branch, head, remote_head)
+}
+
 fn classify_remote_tip<'a>(
     dir: &Dir,
     branch: &ShortBranch,
@@ -2832,6 +2844,7 @@ pub fn push_force_with_lease_replacing(
 pub fn push_oid_force_with_lease(
     dir: &Dir,
     branch: &ShortBranch,
+    expected_local_head: &GitOid,
     target_oid: &GitOid,
     replacing_head: Option<&GitOid>,
 ) -> Result<(), String> {
@@ -2842,6 +2855,12 @@ pub fn push_oid_force_with_lease(
     }
     verify_checked_out_branch(dir, branch)?;
     let local_head = branch_commit_oid(dir, branch)?;
+    if local_head != *expected_local_head {
+        return Err(format!(
+            "HEAD moved to {local_head} after the batch was stacked at {expected_local_head}; \
+             not pushing"
+        ));
+    }
     push_oid_force_with_lease_checked(dir, branch, &local_head, target_oid, replacing_head)
         .map_err(|err| err.to_string())
 }
@@ -12795,7 +12814,17 @@ mod tests {
         );
 
         let branch_a = super::ShortBranch::parse("feat-a").unwrap();
-        super::push_oid_force_with_lease(&work_dir, &branch_a, &stack_ab, None).unwrap();
+        assert!(super::tip_seen_by_branch(&work_dir, &branch_a, &head_a, &head_a).unwrap());
+        assert!(
+            !super::tip_seen_by_branch(&work_dir, &branch_a, &head_a, &head_b).unwrap(),
+            "commit on another branch is not seen by feat-a"
+        );
+        assert!(
+            super::push_oid_force_with_lease(&work_dir, &branch_a, &head_b, &stack_ab, None)
+                .is_err(),
+            "push_oid_force_with_lease must refuse when local HEAD moved"
+        );
+        super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_ab, None).unwrap();
         assert_eq!(
             super::head_oid(&work_dir).unwrap(),
             head_a,
@@ -12813,9 +12842,13 @@ mod tests {
         assert_eq!(remote_a(), stack_ab);
 
         // Without replacing_head, pushing over the unintegrated batch tip is refused.
-        assert!(super::push_oid_force_with_lease(&work_dir, &branch_a, &stack_a, None).is_err());
+        assert!(
+            super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, None)
+                .is_err()
+        );
         // With replacing_head == stack_ab (bisect), pushing the smaller stack succeeds.
-        super::push_oid_force_with_lease(&work_dir, &branch_a, &stack_a, Some(&stack_ab)).unwrap();
+        super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, Some(&stack_ab))
+            .unwrap();
         assert_eq!(remote_a(), stack_a);
 
         // Restoring solo branch over stack_a via push_if_ahead_replacing succeeds.

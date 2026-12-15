@@ -3096,6 +3096,81 @@ pub struct StackedMember {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PushPlace {
+    Unplaced {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_secs: Option<u64>,
+    },
+    Placed(TurnTicket),
+}
+
+impl PushPlace {
+    fn ticket(&self) -> Option<&TurnTicket> {
+        match self {
+            PushPlace::Unplaced { .. } => None,
+            PushPlace::Placed(ticket) => Some(ticket),
+        }
+    }
+
+    fn since_secs(&self) -> Option<u64> {
+        match self {
+            PushPlace::Unplaced { since_secs } => *since_secs,
+            PushPlace::Placed(ticket) => Some(ticket.since_secs),
+        }
+    }
+
+    fn line_key(&self, order: u64, worktree: WorktreeId) -> (bool, u64, WorktreeId) {
+        match self.since_secs() {
+            Some(since) => (false, since, worktree),
+            None => (true, order, worktree),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatchMergeRiders {
+    Intact(Vec<StackedMember>),
+    Detached { remaining: Vec<StackedMember> },
+}
+
+impl BatchMergeRiders {
+    fn as_slice(&self) -> &[StackedMember] {
+        match self {
+            BatchMergeRiders::Intact(riders) => riders.as_slice(),
+            BatchMergeRiders::Detached { remaining } => remaining.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn detach(&mut self, rider_wt: WorktreeId) -> bool {
+        match self {
+            BatchMergeRiders::Intact(riders) => {
+                let before = riders.len();
+                riders.retain(|member| member.worktree != rider_wt);
+                if riders.len() == before {
+                    return false;
+                }
+                let remaining = std::mem::take(riders);
+                *self = BatchMergeRiders::Detached { remaining };
+                true
+            }
+            BatchMergeRiders::Detached { remaining } => {
+                let before = remaining.len();
+                remaining.retain(|member| member.worktree != rider_wt);
+                remaining.len() != before
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchPlace {
     InLine {
         #[serde(with = "git_oid")]
@@ -3105,11 +3180,8 @@ pub enum BatchPlace {
         turn: TurnTicket,
     },
     WaitingPush {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        since_secs: Option<u64>,
         order: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        place: Option<TurnTicket>,
+        place: PushPlace,
     },
 }
 
@@ -3117,7 +3189,7 @@ impl BatchPlace {
     fn ticket(&self) -> Option<&TurnTicket> {
         match self {
             BatchPlace::InLine { turn, .. } => Some(turn),
-            BatchPlace::WaitingPush { place, .. } => place.as_ref(),
+            BatchPlace::WaitingPush { place, .. } => place.ticket(),
         }
     }
 
@@ -3137,15 +3209,7 @@ impl BatchPlace {
                 turn: WaitTurn::InLine(turn),
                 readiness: LineReadiness::Batchable,
             },
-            BatchPlace::WaitingPush {
-                since_secs,
-                order,
-                place,
-            } => LandState::WaitingPush {
-                since_secs,
-                order,
-                place,
-            },
+            BatchPlace::WaitingPush { order, place } => LandState::WaitingPush { order, place },
         }
     }
 }
@@ -3156,11 +3220,8 @@ pub enum LandState {
         turn: PushTurn,
     },
     WaitingPush {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        since_secs: Option<u64>,
         order: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        place: Option<TurnTicket>,
+        place: PushPlace,
     },
     WaitingPr {
         #[serde(with = "git_oid")]
@@ -3226,7 +3287,7 @@ pub enum LandState {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
         turn: TurnTicket,
-        riders: Vec<StackedMember>,
+        riders: BatchMergeRiders,
     },
     InBatch {
         #[serde(with = "worktree_id")]
@@ -4955,7 +5016,8 @@ impl FlowPhase {
                 }
                 | LandState::WaitingTurn { turn, .. }
                 | LandState::WaitingPush {
-                    place: Some(turn), ..
+                    place: PushPlace::Placed(turn),
+                    ..
                 },
             ) => Some(turn),
             _ => None,
@@ -4988,8 +5050,8 @@ impl FlowPhase {
                 LandState::Pushing { turn } | LandState::ReconcilingRemoteHead { turn, .. } => {
                     turn.ticket()
                 }
-                LandState::WaitingPush { place, .. }
-                | LandState::FetchingChecks { place, .. }
+                LandState::WaitingPush { place, .. } => place.ticket(),
+                LandState::FetchingChecks { place, .. }
                 | LandState::FixingChecks { place, .. }
                 | LandState::CheckingFixChecks { place, .. } => place.as_ref(),
                 LandState::WaitingPr { turn, .. } => turn.ticket(),
@@ -6207,16 +6269,51 @@ impl FlowRun {
         Ok(())
     }
 
+    fn validate_stacked_riders(
+        &self,
+        turn: &TurnTicket,
+        riders: &[StackedMember],
+    ) -> Result<(), String> {
+        let mut seen_worktrees = BTreeSet::new();
+        let mut seen_prs = BTreeSet::new();
+        seen_prs.insert(turn.pr.number());
+        for member in riders {
+            if member.worktree == self.worktree {
+                return Err("a batch leader cannot list itself as a rider".to_owned());
+            }
+            if !seen_worktrees.insert(member.worktree) {
+                return Err(format!(
+                    "a batch leader cannot list rider {} more than once",
+                    member.worktree
+                ));
+            }
+            if !member.pr.same_repository(&turn.pr) || !seen_prs.insert(member.pr.number()) {
+                return Err(
+                    "a batch rider must target a distinct pull request in the same repository"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn validate_land(&self, land: &LandState) -> Result<(), String> {
         match land {
-            LandState::Pushing { .. } | LandState::Merging { .. } => Ok(()),
+            LandState::Pushing { .. }
+            | LandState::WaitingPush { .. }
+            | LandState::Merging { .. } => Ok(()),
             LandState::WaitingPr {
                 expected_head,
                 checked_remote_head,
+                turn,
+                readiness,
                 ..
             } => {
                 if checked_remote_head.as_ref() == Some(expected_head) {
                     return Err("checked remote head must differ from expected head".to_owned());
+                }
+                if !turn.awaits() && *readiness != LineReadiness::Solo {
+                    return Err("only a flow waiting in line can be batchable".to_owned());
                 }
                 Ok(())
             }
@@ -6232,19 +6329,6 @@ impl FlowRun {
                 }
                 Ok(())
             }
-            LandState::WaitingPush {
-                since_secs, place, ..
-            } => {
-                if let Some(ticket) = place
-                    && *since_secs != Some(ticket.since_secs)
-                {
-                    return Err(
-                        "a flow waiting to push disagrees with its turn ticket timestamp"
-                            .to_owned(),
-                    );
-                }
-                Ok(())
-            }
             LandState::StackingBatch { turn, riders } => {
                 if self.mode != FlowMode::Unattended {
                     return Err("only an unattended flow can lead a landing batch".to_owned());
@@ -6256,13 +6340,22 @@ impl FlowRun {
                         riders.len()
                     ));
                 }
-                if riders.iter().any(|member| member.worktree == self.worktree) {
-                    return Err("a batch leader cannot list itself as a rider".to_owned());
-                }
+                let mut seen_worktrees = BTreeSet::new();
+                let mut seen_prs = BTreeSet::new();
+                seen_prs.insert(turn.pr.number());
                 for member in riders {
+                    if member.worktree == self.worktree {
+                        return Err("a batch leader cannot list itself as a rider".to_owned());
+                    }
+                    if !seen_worktrees.insert(member.worktree) {
+                        return Err(format!(
+                            "a batch leader cannot list rider {} more than once",
+                            member.worktree
+                        ));
+                    }
                     if let Some(ticket) = &member.turn
                         && (!ticket.pr.same_repository(&turn.pr)
-                            || ticket.pr.number() == turn.pr.number())
+                            || !seen_prs.insert(ticket.pr.number()))
                     {
                         return Err(
                             "a batch rider must target a distinct pull request in the same repository"
@@ -6272,8 +6365,7 @@ impl FlowRun {
                 }
                 Ok(())
             }
-            LandState::WaitingBatchPr { turn, riders, .. }
-            | LandState::MergingBatch { turn, riders, .. } => {
+            LandState::WaitingBatchPr { turn, riders, .. } => {
                 if self.mode != FlowMode::Unattended {
                     return Err("only an unattended flow can lead a landing batch".to_owned());
                 }
@@ -6284,20 +6376,34 @@ impl FlowRun {
                         riders.len()
                     ));
                 }
-                if riders.iter().any(|member| member.worktree == self.worktree) {
-                    return Err("a batch leader cannot list itself as a rider".to_owned());
+                self.validate_stacked_riders(turn, riders)
+            }
+            LandState::MergingBatch { turn, riders, .. } => {
+                if self.mode != FlowMode::Unattended {
+                    return Err("only an unattended flow can lead a landing batch".to_owned());
                 }
-                for member in riders {
-                    if !member.pr.same_repository(&turn.pr)
-                        || member.pr.number() == turn.pr.number()
-                    {
-                        return Err(
-                            "a batch rider must target a distinct pull request in the same repository"
-                                .to_owned(),
-                        );
+                match riders {
+                    BatchMergeRiders::Intact(riders) => {
+                        if riders.is_empty() || riders.len() >= LAND_BATCH_MAX {
+                            return Err(format!(
+                                "a landing batch must carry 1..{} riders, not {}",
+                                LAND_BATCH_MAX,
+                                riders.len()
+                            ));
+                        }
+                        self.validate_stacked_riders(turn, riders)
+                    }
+                    BatchMergeRiders::Detached { remaining } => {
+                        if remaining.len() >= LAND_BATCH_MAX - 1 {
+                            return Err(format!(
+                                "a detached batch merge must carry fewer than {} riders, not {}",
+                                LAND_BATCH_MAX - 1,
+                                remaining.len()
+                            ));
+                        }
+                        self.validate_stacked_riders(turn, remaining)
                     }
                 }
-                Ok(())
             }
             LandState::InBatch { leader, .. } => {
                 if self.mode != FlowMode::Unattended {
@@ -6847,10 +6953,9 @@ impl FlowRun {
                         "running CI for {} PRs together",
                         riders.len() + 1
                     ))),
-                    LandState::MergingBatch { riders, .. } => Some(clamp_reason(&format!(
-                        "merging batch of {} PRs",
-                        riders.len() + 1
-                    ))),
+                    LandState::MergingBatch { riders, .. } if !riders.is_empty() => Some(
+                        clamp_reason(&format!("merging batch of {} PRs", riders.len() + 1)),
+                    ),
                     _ => None,
                 };
                 (format!("{step} {tag}"), FlowStatus::Running, detail)
@@ -9501,6 +9606,7 @@ impl FlowRegistry {
     }
 
     fn validate_turns(&self) -> Result<(), String> {
+        assert!(self.flows.len() <= FLOWS_MAX);
         let mut holders: BTreeMap<String, WorktreeId> = BTreeMap::new();
         let mut expected_riders: BTreeMap<WorktreeId, WorktreeId> = BTreeMap::new();
         for (&worktree, run) in &self.flows {
@@ -9552,45 +9658,21 @@ impl FlowRegistry {
                         }
                     }
                 }
-                FlowPhase::Landing(
-                    LandState::WaitingBatchPr { turn, riders, .. }
-                    | LandState::MergingBatch { turn, riders, .. },
-                ) => {
-                    let mut seen_worktrees = BTreeSet::new();
-                    let mut seen_prs = BTreeSet::new();
-                    seen_prs.insert(turn.pr.number());
-                    for member in riders {
-                        if !seen_worktrees.insert(member.worktree) {
-                            return Err(format!(
-                                "batch leader {worktree} lists rider {} more than once",
-                                member.worktree
-                            ));
-                        }
-                        if !seen_prs.insert(member.pr.number()) {
-                            return Err(format!(
-                                "batch leader {worktree} lists duplicate pull request {}",
-                                member.pr.number()
-                            ));
-                        }
-                        let Some(rider) = self.flows.get(&member.worktree) else {
-                            return Err(format!(
-                                "batch leader {worktree} references missing rider {}",
-                                member.worktree
-                            ));
-                        };
-                        if rider.phase.batch_leader() != Some(worktree) {
-                            return Err(format!(
-                                "batch rider {} does not point to leader {worktree}",
-                                member.worktree
-                            ));
-                        }
-                        if expected_riders.insert(member.worktree, worktree).is_some() {
-                            return Err(format!(
-                                "batch rider {} belongs to multiple batches",
-                                member.worktree
-                            ));
-                        }
-                    }
+                FlowPhase::Landing(LandState::WaitingBatchPr { turn, riders, .. }) => {
+                    self.validate_stacked_turn_riders(
+                        worktree,
+                        turn,
+                        riders.as_slice(),
+                        &mut expected_riders,
+                    )?;
+                }
+                FlowPhase::Landing(LandState::MergingBatch { turn, riders, .. }) => {
+                    self.validate_stacked_turn_riders(
+                        worktree,
+                        turn,
+                        riders.as_slice(),
+                        &mut expected_riders,
+                    )?;
                 }
                 _ => {}
             }
@@ -9601,6 +9683,51 @@ impl FlowRegistry {
             {
                 return Err(format!(
                     "batch rider {worktree} references leader {leader} that does not include it"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_stacked_turn_riders(
+        &self,
+        worktree: WorktreeId,
+        turn: &TurnTicket,
+        riders: &[StackedMember],
+        expected_riders: &mut BTreeMap<WorktreeId, WorktreeId>,
+    ) -> Result<(), String> {
+        let mut seen_worktrees = BTreeSet::new();
+        let mut seen_prs = BTreeSet::new();
+        seen_prs.insert(turn.pr.number());
+        for member in riders {
+            if !seen_worktrees.insert(member.worktree) {
+                return Err(format!(
+                    "batch leader {worktree} lists rider {} more than once",
+                    member.worktree
+                ));
+            }
+            if !seen_prs.insert(member.pr.number()) {
+                return Err(format!(
+                    "batch leader {worktree} lists duplicate pull request {}",
+                    member.pr.number()
+                ));
+            }
+            let Some(rider) = self.flows.get(&member.worktree) else {
+                return Err(format!(
+                    "batch leader {worktree} references missing rider {}",
+                    member.worktree
+                ));
+            };
+            if rider.phase.batch_leader() != Some(worktree) {
+                return Err(format!(
+                    "batch rider {} does not point to leader {worktree}",
+                    member.worktree
+                ));
+            }
+            if expected_riders.insert(member.worktree, worktree).is_some() {
+                return Err(format!(
+                    "batch rider {} belongs to multiple batches",
+                    member.worktree
                 ));
             }
         }
@@ -9648,9 +9775,9 @@ impl FlowRegistry {
                 }
                 | LandState::WaitingTurn { turn: ticket, .. },
             ) => Some((false, ticket.since_secs, worktree)),
-            FlowPhase::Landing(LandState::WaitingPush {
-                since_secs, order, ..
-            }) => Some((since_secs.is_none(), since_secs.unwrap_or(*order), worktree)),
+            FlowPhase::Landing(LandState::WaitingPush { order, place }) => {
+                Some(place.line_key(*order, worktree))
+            }
             _ => None,
         }
     }
@@ -9732,16 +9859,14 @@ impl FlowRegistry {
         let FlowPhase::Landing(LandState::Pushing { turn }) = &run.phase else {
             unreachable!("checked above");
         };
-        let (since_secs, place) = match turn.clone() {
-            PushTurn::Placed(ticket) => (Some(ticket.since_secs), Some(ticket)),
-            PushTurn::Unasked => (now_secs, None),
+        let place = match turn.clone() {
+            PushTurn::Placed(ticket) => PushPlace::Placed(ticket),
+            PushTurn::Unasked => PushPlace::Unplaced {
+                since_secs: now_secs,
+            },
             PushTurn::Held(_) => unreachable!("a held push never defers"),
         };
-        run.phase = FlowPhase::Landing(LandState::WaitingPush {
-            since_secs,
-            order,
-            place,
-        });
+        run.phase = FlowPhase::Landing(LandState::WaitingPush { order, place });
         run.assert_invariants();
         effects.retain(|effect| {
             !matches!(effect, FlowEffect::PushIfAhead { worktree: target } if *target == worktree)
@@ -9759,9 +9884,9 @@ impl FlowRegistry {
                     (false, ticket.since_secs, worktree)
                 }
                 _ => match &run.phase {
-                    FlowPhase::Landing(LandState::WaitingPush {
-                        since_secs, order, ..
-                    }) => (since_secs.is_none(), since_secs.unwrap_or(*order), worktree),
+                    FlowPhase::Landing(LandState::WaitingPush { order, place }) => {
+                        place.line_key(*order, worktree)
+                    }
                     _ => (false, now_secs, worktree),
                 },
             },
@@ -9803,12 +9928,13 @@ impl FlowRegistry {
         let Some(own_key) = Self::line_key(worktree, run) else {
             return false;
         };
+        let own_pr = Self::known_pr(run);
         for (&id, other) in &self.flows {
             if id == worktree {
                 continue;
             }
             let other_pr = Self::known_pr(other);
-            if !self.same_line_scope(worktree, None, id, other_pr) {
+            if !self.same_line_scope(worktree, own_pr, id, other_pr) {
                 continue;
             }
             if other.phase.held_turn().is_some() || Self::is_front_runner(&other.phase) {
@@ -9880,12 +10006,18 @@ impl FlowRegistry {
                 continue;
             }
             if let Some(held) = other.phase.held_turn() {
-                assert!(
-                    holder.is_none(),
-                    "at most one flow holds a repository's turn"
-                );
+                if page.is_some() {
+                    assert!(
+                        holder.is_none(),
+                        "at most one flow holds a repository's turn"
+                    );
+                }
                 let asks = matches!(other.phase, FlowPhase::ConfirmingMerge { .. });
-                holder = Some((held.pr.number(), asks));
+                if holder.is_none() {
+                    holder = Some((held.pr.number(), asks));
+                } else {
+                    ahead_count += 1;
+                }
             } else if let Some(other_key) = Self::line_key(id, other)
                 && other_key < ticket
             {
@@ -10209,7 +10341,8 @@ impl FlowRegistry {
     pub fn remove(&mut self, worktree: WorktreeId) -> Option<FlowRun> {
         let removed = self.flows.remove(&worktree);
         if let Some(ref run) = removed {
-            self.cleanup_removed_from_batch(worktree, &run.phase);
+            let mut ignored = Vec::new();
+            self.cleanup_removed_from_batch(worktree, &run.phase, &mut ignored);
         }
         self.assert_turns();
         removed
@@ -10220,9 +10353,14 @@ impl FlowRegistry {
             FlowPhase::Landing(LandState::StackingBatch { riders, .. }) => {
                 riders.iter().map(|member| member.worktree).collect()
             }
-            FlowPhase::Landing(
-                LandState::WaitingBatchPr { riders, .. } | LandState::MergingBatch { riders, .. },
-            ) => riders.iter().map(|member| member.worktree).collect(),
+            FlowPhase::Landing(LandState::WaitingBatchPr { riders, .. }) => {
+                riders.iter().map(|member| member.worktree).collect()
+            }
+            FlowPhase::Landing(LandState::MergingBatch { riders, .. }) => riders
+                .as_slice()
+                .iter()
+                .map(|member| member.worktree)
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -10248,14 +10386,18 @@ impl FlowRegistry {
         }
     }
 
-    fn cleanup_removed_from_batch(&mut self, worktree: WorktreeId, removed_phase: &FlowPhase) {
+    fn cleanup_removed_from_batch(
+        &mut self,
+        worktree: WorktreeId,
+        removed_phase: &FlowPhase,
+        effects: &mut Vec<FlowEffect>,
+    ) {
         let riders = Self::batch_riders_of_phase(removed_phase);
         if !riders.is_empty() {
             self.release_batch_riders(worktree, &riders);
         }
         if let Some(leader_wt) = removed_phase.batch_leader() {
-            let mut ignored = Vec::new();
-            self.detach_rider_from_leader(worktree, leader_wt, &mut ignored);
+            self.detach_rider_from_leader(worktree, leader_wt, effects);
         }
     }
 
@@ -10275,6 +10417,7 @@ impl FlowRegistry {
                 if riders.len() == before {
                     return;
                 }
+                effects.retain(|effect| effect.worktree() != leader_wt);
                 let turn = turn.clone();
                 if riders.is_empty() {
                     Self::fallback_leader_to_solo(leader, turn, effects);
@@ -10297,6 +10440,7 @@ impl FlowRegistry {
                 if riders.len() == before {
                     return;
                 }
+                effects.retain(|effect| effect.worktree() != leader_wt);
                 let turn = turn.clone();
                 let remaining: Vec<WorktreeId> = riders.iter().map(|m| m.worktree).collect();
                 if remaining.is_empty() {
@@ -10332,21 +10476,10 @@ impl FlowRegistry {
                     });
                 }
             }
-            FlowPhase::Landing(LandState::MergingBatch {
-                expected_head,
-                turn,
-                riders,
-            }) => {
-                riders.retain(|member| member.worktree != rider_wt);
-                if riders.is_empty() {
-                    let expected_head = expected_head.clone();
-                    let turn = turn.clone();
-                    leader.phase = FlowPhase::Landing(LandState::Merging {
-                        expected_head,
-                        turn,
-                    });
+            FlowPhase::Landing(LandState::MergingBatch { riders, .. }) => {
+                if riders.detach(rider_wt) {
+                    leader.assert_invariants();
                 }
-                leader.assert_invariants();
             }
             _ => {}
         }
@@ -10411,12 +10544,8 @@ impl FlowRegistry {
                         },
                     ));
                 }
-                FlowPhase::Landing(LandState::WaitingPush {
-                    since_secs,
-                    order,
-                    place,
-                }) => {
-                    if let Some(ticket) = place {
+                FlowPhase::Landing(LandState::WaitingPush { order, place }) => {
+                    if let Some(ticket) = place.ticket() {
                         if !ticket.pr.same_repository(leader_pr)
                             || ticket.pr.number() == leader_pr.number()
                         {
@@ -10426,10 +10555,10 @@ impl FlowRegistry {
                         continue;
                     }
                     candidates.push((
-                        (since_secs.is_none(), since_secs.unwrap_or(*order), id),
+                        place.line_key(*order, id),
                         BatchMember {
                             worktree: id,
-                            turn: place.clone(),
+                            turn: place.ticket().cloned(),
                         },
                     ));
                 }
@@ -10482,15 +10611,12 @@ impl FlowRegistry {
                     settle_skipped: *settle_skipped,
                     turn: ticket.clone(),
                 },
-                FlowPhase::Landing(LandState::WaitingPush {
-                    since_secs,
-                    order,
-                    place,
-                }) => BatchPlace::WaitingPush {
-                    since_secs: *since_secs,
-                    order: *order,
-                    place: place.clone(),
-                },
+                FlowPhase::Landing(LandState::WaitingPush { order, place }) => {
+                    BatchPlace::WaitingPush {
+                        order: *order,
+                        place: place.clone(),
+                    }
+                }
                 other => unreachable!("only InLine or WaitingPush joins a batch: {other:?}"),
             };
             rider.phase = FlowPhase::Landing(LandState::InBatch {
@@ -10593,24 +10719,19 @@ impl FlowRegistry {
         turn_access: TurnAccess,
     ) -> Vec<FlowEffect> {
         let mut effects = Vec::new();
-        let (ticket, mode, conflicting, blocker) = {
+        let (ticket, mode, conflicting, blocker, can_rebase) = {
             let run = self
                 .flows
                 .get_mut(&worktree)
                 .expect("waiting push flow exists");
-            let FlowPhase::Landing(LandState::WaitingPush {
-                since_secs,
-                order,
-                place,
-            }) = &run.phase
-            else {
+            let FlowPhase::Landing(LandState::WaitingPush { order, place }) = &run.phase else {
                 unreachable!("handle_waiting_push_snapshot called only for WaitingPush");
             };
             let ticket_since = place
-                .as_ref()
+                .ticket()
                 .filter(|ticket| ticket.pr.same_repository(&snapshot.url))
                 .map(|ticket| ticket.since_secs)
-                .or(*since_secs)
+                .or_else(|| place.since_secs())
                 .unwrap_or(now_secs);
             let order = *order;
             let ticket = TurnTicket {
@@ -10619,9 +10740,8 @@ impl FlowRegistry {
             };
             run.last_pr_url = Some(snapshot.url.clone());
             run.phase = FlowPhase::Landing(LandState::WaitingPush {
-                since_secs: Some(ticket_since),
                 order,
-                place: Some(ticket.clone()),
+                place: PushPlace::Placed(ticket.clone()),
             });
             if run.on_pr_ended_on_github(snapshot, &mut effects) {
                 run.assert_invariants();
@@ -10651,7 +10771,8 @@ impl FlowRegistry {
                 }
                 _ => None,
             };
-            (ticket, run.mode, conflicting, blocker)
+            let can_rebase = run.policy.rebase_attempts_max > 0;
+            (ticket, run.mode, conflicting, blocker, can_rebase)
         };
         if let Some(detail) = blocker {
             let run = self
@@ -10666,14 +10787,15 @@ impl FlowRegistry {
             run.assert_invariants();
             return effects;
         }
-        if mode == FlowMode::Unattended && !conflicting {
+        if mode == FlowMode::Unattended && !conflicting && can_rebase {
             let riders = self.collect_batch_riders(worktree, &ticket.pr);
             if !riders.is_empty() {
                 let leader = self
                     .flows
                     .get_mut(&worktree)
                     .expect("waiting push leader exists");
-                leader.rebase_attempts = 1.min(leader.policy.rebase_attempts_max);
+                leader.rebase_attempts = 1;
+                assert!(leader.rebase_attempts <= leader.policy.rebase_attempts_max);
                 self.start_batch(worktree, ticket, riders, &mut effects);
                 return effects;
             }
@@ -10741,20 +10863,24 @@ impl FlowRegistry {
                     {
                         if let Some(rider) = self.flows.get_mut(&member.worktree) {
                             rider.last_pr_url = Some(member.pr.clone());
-                            if let FlowPhase::Landing(LandState::InBatch {
-                                place:
-                                    BatchPlace::WaitingPush {
-                                        since_secs, place, ..
-                                    },
-                                ..
-                            }) = &mut rider.phase
-                            {
-                                let since = since_secs.unwrap_or(now_secs);
-                                *since_secs = Some(since);
-                                *place = Some(TurnTicket {
-                                    pr: member.pr.clone(),
-                                    since_secs: since,
-                                });
+                            match &mut rider.phase {
+                                FlowPhase::Landing(LandState::InBatch {
+                                    place: BatchPlace::InLine { turn, .. },
+                                    ..
+                                }) => {
+                                    turn.pr = member.pr.clone();
+                                }
+                                FlowPhase::Landing(LandState::InBatch {
+                                    place: BatchPlace::WaitingPush { place, .. },
+                                    ..
+                                }) => {
+                                    let since_secs = place.since_secs().unwrap_or(now_secs);
+                                    *place = PushPlace::Placed(TurnTicket {
+                                        pr: member.pr.clone(),
+                                        since_secs,
+                                    });
+                                }
+                                _ => {}
                             }
                             rider.assert_invariants();
                         }
@@ -10766,16 +10892,17 @@ impl FlowRegistry {
                         self.release_rider(rider_wt, worktree);
                     }
                 }
+                assert!(valid_included.len() < LAND_BATCH_MAX);
                 let leader = self
                     .flows
                     .get_mut(&worktree)
                     .expect("batch leader exists after stacking");
+                leader.batch_pushed_head = Some(stack_head.clone());
                 if valid_included.is_empty() {
                     Self::fallback_leader_to_solo(leader, turn, &mut effects);
                     leader.assert_invariants();
                     return effects;
                 }
-                leader.batch_pushed_head = Some(stack_head.clone());
                 leader.merge_race_repolls = 0;
                 leader.phase = FlowPhase::Landing(LandState::WaitingBatchPr {
                     expected_head: stack_head,
@@ -10897,7 +11024,8 @@ impl FlowRegistry {
                 let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
                 leader.last_pr_url = Some(snapshot.url.clone());
                 leader.batch_pushed_head = None;
-                let _ = leader.on_pr_ended_on_github(&snapshot, &mut effects);
+                let ended = leader.on_pr_ended_on_github(&snapshot, &mut effects);
+                assert!(ended, "a merged PR snapshot always ends the wait");
                 leader.assert_invariants();
             }
             return effects;
@@ -10906,7 +11034,8 @@ impl FlowRegistry {
             self.release_batch_riders(worktree, &rider_ids);
             let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
             leader.last_pr_url = Some(snapshot.url.clone());
-            let _ = leader.on_pr_ended_on_github(&snapshot, &mut effects);
+            let ended = leader.on_pr_ended_on_github(&snapshot, &mut effects);
+            assert!(ended, "a closed PR snapshot always ends the wait");
             leader.assert_invariants();
             return effects;
         }
@@ -11070,7 +11199,8 @@ impl FlowRegistry {
             let total = 1 + riders.len();
             assert!(total >= 2, "a batch always carries at least two flows");
             let left_count = total / 2;
-            assert!(left_count >= 1 && left_count < total);
+            assert!(left_count >= 1);
+            assert!(left_count < total);
             let left_rider_count = left_count - 1;
             let (left_riders, right_riders) = riders.split_at(left_rider_count);
             let right_ids: Vec<WorktreeId> = right_riders.iter().map(|m| m.worktree).collect();
@@ -11160,7 +11290,7 @@ impl FlowRegistry {
                 leader.phase = FlowPhase::Landing(LandState::MergingBatch {
                     expected_head: expected_head.clone(),
                     turn,
-                    riders: riders.clone(),
+                    riders: BatchMergeRiders::Intact(riders.clone()),
                 });
                 leader.assert_invariants();
                 effects.push(FlowEffect::MergeBatch {
@@ -11203,39 +11333,73 @@ impl FlowRegistry {
             };
             (expected_head.clone(), turn.clone(), riders.clone())
         };
-        let rider_ids: Vec<WorktreeId> = riders.iter().map(|m| m.worktree).collect();
+        let rider_ids: Vec<WorktreeId> = riders.as_slice().iter().map(|m| m.worktree).collect();
         match outcome {
             MergeOutcome::Merged => {
-                self.complete_batch_merged(worktree, &turn.pr, &riders, &mut effects);
+                self.complete_batch_merged(worktree, &turn.pr, riders.as_slice(), &mut effects);
             }
-            MergeOutcome::BaseUpdatedRace => {
-                let can_repoll = {
-                    let leader = self.flows.get(&worktree).expect("batch leader exists");
-                    leader.merge_race_repolls < MERGE_RACE_REPOLL_MAX
-                };
-                if can_repoll {
-                    let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
-                    leader.merge_race_repolls += 1;
-                    assert!(leader.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
-                    leader.phase = FlowPhase::Landing(LandState::WaitingBatchPr {
-                        expected_head,
-                        pushed_at_secs: now_secs,
-                        settle_skipped: true,
-                        unknown_streak: None,
-                        turn,
-                        riders,
-                    });
-                    leader.assert_invariants();
-                    effects.push(FlowEffect::PollPr { worktree });
-                } else {
-                    self.release_batch_riders(worktree, &rider_ids);
-                    let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
-                    let detail = "the base branch moved during each merge attempt".to_owned();
-                    let paused = PauseState::bare_restart(PauseReason::MergeFailed, detail);
-                    leader.pause(paused, &mut effects, true);
-                    leader.assert_invariants();
+            MergeOutcome::BaseUpdatedRace => match riders {
+                BatchMergeRiders::Intact(riders) => {
+                    let can_repoll = {
+                        let leader = self.flows.get(&worktree).expect("batch leader exists");
+                        leader.merge_race_repolls < MERGE_RACE_REPOLL_MAX
+                    };
+                    if can_repoll {
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        leader.merge_race_repolls += 1;
+                        assert!(leader.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
+                        leader.phase = FlowPhase::Landing(LandState::WaitingBatchPr {
+                            expected_head,
+                            pushed_at_secs: now_secs,
+                            settle_skipped: true,
+                            unknown_streak: None,
+                            turn,
+                            riders,
+                        });
+                        leader.assert_invariants();
+                        effects.push(FlowEffect::PollPr { worktree });
+                    } else {
+                        self.release_batch_riders(worktree, &rider_ids);
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        let detail = "the base branch moved during each merge attempt".to_owned();
+                        let paused = PauseState::bare_restart(PauseReason::MergeFailed, detail);
+                        leader.pause(paused, &mut effects, true);
+                        leader.assert_invariants();
+                    }
                 }
-            }
+                BatchMergeRiders::Detached { remaining } => {
+                    if remaining.is_empty() {
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        Self::fallback_leader_to_solo(leader, turn, &mut effects);
+                        leader.assert_invariants();
+                    } else {
+                        let remaining_members: Vec<BatchMember> = remaining
+                            .iter()
+                            .map(|member| BatchMember {
+                                worktree: member.worktree,
+                                turn: self
+                                    .flows
+                                    .get(&member.worktree)
+                                    .and_then(|run| run.phase.turn_ticket().cloned()),
+                            })
+                            .collect();
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        let pr_url = turn.pr.clone();
+                        let replacing_head = leader.batch_pushed_head.clone();
+                        leader.phase = FlowPhase::Landing(LandState::StackingBatch {
+                            turn,
+                            riders: remaining_members.clone(),
+                        });
+                        leader.assert_invariants();
+                        effects.push(FlowEffect::StackBatch {
+                            worktree,
+                            pr_url,
+                            riders: remaining_members,
+                            replacing_head,
+                        });
+                    }
+                }
+            },
             MergeOutcome::Failed(why) => {
                 self.release_batch_riders(worktree, &rider_ids);
                 let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
@@ -11507,7 +11671,7 @@ impl FlowRegistry {
         effects
     }
 
-    pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) {
+    pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) -> Vec<FlowEffect> {
         let removed: Vec<(WorktreeId, FlowPhase)> = self
             .flows
             .iter()
@@ -11515,11 +11679,13 @@ impl FlowRegistry {
             .map(|(&id, run)| (id, run.phase.clone()))
             .collect();
         self.flows.retain(|&id, _| keep(id));
+        let mut effects = Vec::new();
         for (id, phase) in removed {
-            self.cleanup_removed_from_batch(id, &phase);
+            self.cleanup_removed_from_batch(id, &phase, &mut effects);
         }
         assert!(self.flows.len() <= FLOWS_MAX);
         self.assert_turns();
+        effects
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (WorktreeId, &FlowRun)> {
@@ -14771,7 +14937,7 @@ mod tests {
         assert!(matches!(
             registry.get(wt(3)).unwrap().phase,
             FlowPhase::Landing(LandState::WaitingPush {
-                place: Some(TurnTicket {
+                place: PushPlace::Placed(TurnTicket {
                     since_secs: 1105,
                     ..
                 }),
@@ -15266,7 +15432,9 @@ mod tests {
         let mut saved = serde_json::to_value(&registry).unwrap();
         let text = saved.to_string();
         assert!(text.contains("\"InLine\":"), "{text}");
-        let fixed = text.replace("\"InLine\":", "\"Held\":");
+        let fixed = text
+            .replace("\"InLine\":", "\"Held\":")
+            .replace("\"Batchable\"", "\"Solo\"");
         saved = serde_json::from_str(&fixed).unwrap();
         let loaded = serde_json::from_value::<FlowRegistry>(saved);
         assert!(
@@ -18607,6 +18775,244 @@ mod tests {
         // Daemon restart pauses all active flows cleanly without breaking turn invariants.
         let _ = registry.on_daemon_restarted();
         assert!(registry.validate().is_ok());
+    }
+
+    #[test]
+    fn in_line_flows_handle_rider_removal_detached_merge_race_and_cross_repo_queue_summary() {
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
+        };
+        let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            url,
+            state: PrState::Open,
+            head_oid: head,
+            base_name: "main".to_owned(),
+            mergeable: Mergeable::Mergeable,
+            merge_state,
+            checks: Some(Checks {
+                pending: 0,
+                failed: 0,
+                passed: 3,
+            }),
+        };
+
+        // 1. Removing two riders at once via retain_worktrees emits ONE deduplicated fallback effect.
+        let mut reg = FlowRegistry::default();
+        landing_in(&mut reg, 99, FlowMode::Unattended, 'f');
+        polled(
+            &mut reg,
+            99,
+            snap(pr_url(99), oid('f'), MergeStateStatus::Behind),
+            1050,
+        );
+        for (id, c) in [(1_u64, 'a'), (2, 'b'), (3, 'c')] {
+            landing_in(&mut reg, id, FlowMode::Unattended, c);
+            polled(
+                &mut reg,
+                id,
+                snap(pr_url(id), oid(c), MergeStateStatus::Behind),
+                1100 + id,
+            );
+        }
+        reg.control(wt(99), FlowControl::Abort, 1200).unwrap();
+        let started = polled(
+            &mut reg,
+            1,
+            snap(pr_url(1), oid('a'), MergeStateStatus::Behind),
+            1210,
+        );
+        assert!(
+            matches!(started.as_slice(), [FlowEffect::StackBatch { riders, .. }] if riders.len() == 2)
+        );
+
+        // 2. handle_batch_stacked updates InLine rider PR casing cleanly without invariant panic.
+        let upper_pr2 = PullPage::parse("https://github.com/Acme/Widget/pull/2").unwrap();
+        reg.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    stack_head: oid('e'),
+                    included: vec![
+                        StackedMember {
+                            worktree: wt(2),
+                            pr: upper_pr2.clone(),
+                        },
+                        StackedMember {
+                            worktree: wt(3),
+                            pr: pr_url(3),
+                        },
+                    ],
+                    excluded: Vec::new(),
+                },
+                now_secs: 1220,
+            },
+            1220,
+        );
+        assert_eq!(reg.get(wt(2)).unwrap().last_pr_url(), Some(&upper_pr2));
+
+        // Removing both riders simultaneously via retain_worktrees deduplicates to a single solo rebase.
+        let retain_effects = reg.retain_worktrees(|id| id == wt(1));
+        assert_eq!(retain_effects, rebases(1));
+        assert!(reg.validate().is_ok());
+
+        // 3. Rider detached during MergingBatch + BaseUpdatedRace re-stacks remaining riders (never re-polls tainted head).
+        let mut merge_reg = FlowRegistry::default();
+        landing_in(&mut merge_reg, 99, FlowMode::Unattended, 'f');
+        polled(
+            &mut merge_reg,
+            99,
+            snap(pr_url(99), oid('f'), MergeStateStatus::Behind),
+            1050,
+        );
+        for (id, c) in [(1_u64, 'a'), (2, 'b'), (3, 'c')] {
+            landing_in(&mut merge_reg, id, FlowMode::Unattended, c);
+            polled(
+                &mut merge_reg,
+                id,
+                snap(pr_url(id), oid(c), MergeStateStatus::Behind),
+                1100 + id,
+            );
+        }
+        merge_reg.control(wt(99), FlowControl::Abort, 1200).unwrap();
+        polled(
+            &mut merge_reg,
+            1,
+            snap(pr_url(1), oid('a'), MergeStateStatus::Behind),
+            1210,
+        );
+        merge_reg.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    stack_head: oid('e'),
+                    included: vec![
+                        StackedMember {
+                            worktree: wt(2),
+                            pr: pr_url(2),
+                        },
+                        StackedMember {
+                            worktree: wt(3),
+                            pr: pr_url(3),
+                        },
+                    ],
+                    excluded: Vec::new(),
+                },
+                now_secs: 1220,
+            },
+            1220,
+        );
+        let merge_eff = polled(
+            &mut merge_reg,
+            1,
+            snap(pr_url(1), oid('e'), MergeStateStatus::Clean),
+            1260,
+        );
+        assert!(matches!(
+            merge_eff.as_slice(),
+            [FlowEffect::MergeBatch { .. }]
+        ));
+        // Abort rider 2 while MergeBatch is in flight.
+        merge_reg.control(wt(2), FlowControl::Abort, 1270).unwrap();
+        let saved = serde_json::to_value(&merge_reg).unwrap();
+        let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
+        assert_eq!(reloaded, merge_reg);
+        // BaseUpdatedRace must re-stack [1, 3], NOT re-poll tainted head 'e'.
+        let race_effects = merge_reg.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::BaseUpdatedRace,
+                now_secs: 1280,
+            },
+            1280,
+        );
+        assert!(
+            matches!(
+                race_effects.as_slice(),
+                [FlowEffect::StackBatch { worktree, riders, replacing_head: Some(prev), .. }]
+                    if *worktree == wt(1)
+                        && riders.len() == 1
+                        && riders[0].worktree == wt(3)
+                        && *prev == oid('e')
+            ),
+            "{race_effects:?}"
+        );
+        // When Stacked returns empty valid_included, leader still records batch_pushed_head before solo fallback.
+        let fallback_effects = merge_reg.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    stack_head: oid('d'),
+                    included: Vec::new(),
+                    excluded: vec![wt(3)],
+                },
+                now_secs: 1290,
+            },
+            1290,
+        );
+        assert_eq!(fallback_effects, rebases(1));
+        assert_eq!(
+            merge_reg.get(wt(1)).unwrap().batch_pushed_head(),
+            Some(&oid('d'))
+        );
+
+        // 4. Two holders in different repos of the same project + unplaced WaitingPush does not panic on summary().
+        let project = ProjectId::of(1).unwrap();
+        let mut cross_reg = FlowRegistry::default();
+        let mut land_only = FlowSpec::default_spec();
+        land_only.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        landing_in(&mut cross_reg, 1, FlowMode::Unattended, 'a');
+        landing_in(&mut cross_reg, 2, FlowMode::Unattended, 'b');
+        let repo_a = PullPage::parse("https://github.com/org/repo-a/pull/1").unwrap();
+        let repo_b = PullPage::parse("https://github.com/fork/repo-b/pull/2").unwrap();
+        assert_eq!(
+            polled(
+                &mut cross_reg,
+                1,
+                snap(repo_a, oid('a'), MergeStateStatus::Behind),
+                1000
+            ),
+            rebases(1)
+        );
+        assert_eq!(
+            polled(
+                &mut cross_reg,
+                2,
+                snap(repo_b, oid('b'), MergeStateStatus::Behind),
+                1005
+            ),
+            rebases(2)
+        );
+        cross_reg.place(BTreeMap::from([
+            (wt(1), project),
+            (wt(2), project),
+            (wt(3), project),
+        ]));
+        assert_eq!(
+            cross_reg
+                .start_at(
+                    wt(3),
+                    land_only,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    1010,
+                )
+                .unwrap(),
+            vec![]
+        );
+        let summary = cross_reg.summary(wt(3)).unwrap();
+        assert_eq!(summary.badge, "1/1 in line");
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("then 1 more")),
+            "expected detail naming holder and extra ahead flow, got {:?}",
+            summary.detail
+        );
     }
 
     #[test]
