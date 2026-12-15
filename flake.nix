@@ -218,6 +218,7 @@
             ./proto
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
+            ./skills/lune-orchestrator/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];

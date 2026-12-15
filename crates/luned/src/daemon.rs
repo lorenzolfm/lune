@@ -101,8 +101,8 @@ use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
     agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
-    fetches, flows, git, github, journal, keeps, log, machine, orchestrators, owns, pi, ports,
-    printed, program, projects, release, remote, repositories, review_watch, skills, state,
+    fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
+    ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
     tailnet, terminate, topics, watch, work,
 };
 
@@ -379,6 +379,7 @@ pub async fn serve(
         started,
         SWEEP,
     )?;
+    publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
     log::say(&format!("listening on {}", claim.socket.display()));
     if let Some(why) = unkept {
@@ -1826,6 +1827,108 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(response))
+    }
+
+    async fn note_journal(
+        &self,
+        request: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        let api::NoteJournalRequest { folder, text } = request.into_inner();
+        let project = project_of(&folder)?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(InvalidRequest::new("the note is blank").into());
+        }
+        if text.len() > journal::TEXT_MAX {
+            return Err(InvalidRequest::new(format!(
+                "the note is {} bytes, over the {} a journal line keeps: write two",
+                text.len(),
+                journal::TEXT_MAX
+            ))
+            .into());
+        }
+        journal::note(
+            journal::Noted::of(journal::Kind::OrchestratorNote)
+                .project(&project)
+                .detail(text),
+        );
+        Ok(Response::new(api::NoteJournalResponse { project }))
+    }
+
+    async fn need_you(
+        &self,
+        request: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        let api::NeedYouRequest {
+            folder,
+            what,
+            action,
+        } = request.into_inner();
+        let project = project_of(&folder)?;
+        let asked = needs::Asked::of(&project, &what, &action).map_err(InvalidRequest::new)?;
+        let core = self.core.clone();
+        let opened = blocking(move || {
+            let at = SystemTime::now();
+            needs::open(&asked, at, |opened, open| {
+                let said = match opened {
+                    needs::Opened::New(need) => {
+                        journal::note(need.noted(journal::Kind::NeedsYou));
+                        let utterance = api::Utterance { text: need.said() };
+                        ToSay::parse(api::say::Does::InTurn(utterance)).ok()
+                    }
+                    needs::Opened::Already(_) => None,
+                };
+                let needs = open.iter().map(needs::Need::to_api).collect();
+                let _ = core.send(Command::Needs { needs, said, at });
+            })
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::NeedYouResponse {
+            need: Some(opened.need().to_api()),
+            opened: matches!(opened, needs::Opened::New(_)),
+        }))
+    }
+
+    async fn need_done(
+        &self,
+        request: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        let api::NeedDoneRequest { id } = request.into_inner();
+        let core = self.core.clone();
+        let done = blocking(move || {
+            needs::done(id, |need, open| {
+                journal::note(need.noted(journal::Kind::NeedsYouDone));
+                let needs = open.iter().map(needs::Need::to_api).collect();
+                let at = SystemTime::now();
+                let _ = core.send(Command::Needs {
+                    needs,
+                    said: None,
+                    at,
+                });
+            })
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::NeedDoneResponse {
+            need: Some(done.to_api()),
+        }))
+    }
+
+    async fn list_needs(
+        &self,
+        request: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        let api::ListNeedsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_needs(api::ListNeedsRequest { on: None }).await;
+        }
+        let open = blocking(needs::open_ones)
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::ListNeedsResponse {
+            needs: open.iter().map(needs::Need::to_api).collect(),
+        }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3312,6 +3415,29 @@ where
         }
     });
     ReceiverStream::new(steps)
+}
+
+fn project_of(folder: &str) -> Result<String, InvalidRequest> {
+    let folder = Path::new(folder);
+    if !folder.is_absolute() {
+        return Err(InvalidRequest::new("the folder is not an absolute path"));
+    }
+    Ok(journal::project_of(folder).unwrap_or_else(|| needs::MAIN.to_owned()))
+}
+
+fn publish_needs(core: &SyncSender<Command>) {
+    match needs::open_ones() {
+        Ok(open) => {
+            let needs = open.iter().map(needs::Need::to_api).collect();
+            let at = SystemTime::now();
+            let _ = core.send(Command::Needs {
+                needs,
+                said: None,
+                at,
+            });
+        }
+        Err(why) => log::say(&format!("open needs are not shown: {why}")),
+    }
 }
 
 async fn blocking<T: Send + 'static>(

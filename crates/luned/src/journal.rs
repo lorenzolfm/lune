@@ -31,7 +31,7 @@ pub const KINDS_MAX: usize = Kind::ALL.len();
 const PLACES_MAX: usize =
     lune_domain::projects::PROJECTS_MAX * lune_domain::projects::WORKTREES_MAX;
 
-const _: () = assert!(TEXT_MAX * 12 < LINE_MAX);
+const _: () = assert!(TEXT_MAX * 14 < LINE_MAX);
 
 static STARTED: OnceLock<Journal> = OnceLock::new();
 
@@ -66,10 +66,13 @@ pub enum Kind {
     ReviewPosted,
     AckPosted,
     IssueFiled,
+    OrchestratorNote,
+    NeedsYou,
+    NeedsYouDone,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 22] = [
+    pub const ALL: [Kind; 25] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -92,6 +95,9 @@ impl Kind {
         Kind::ReviewPosted,
         Kind::AckPosted,
         Kind::IssueFiled,
+        Kind::OrchestratorNote,
+        Kind::NeedsYou,
+        Kind::NeedsYouDone,
     ];
 
     #[must_use]
@@ -119,6 +125,9 @@ impl Kind {
             Kind::ReviewPosted => "review_posted",
             Kind::AckPosted => "ack_posted",
             Kind::IssueFiled => "issue_filed",
+            Kind::OrchestratorNote => "orchestrator_note",
+            Kind::NeedsYou => "needs_you",
+            Kind::NeedsYouDone => "needs_you_done",
         }
     }
 }
@@ -164,6 +173,10 @@ pub struct Noted {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
 }
 
 impl Noted {
@@ -180,6 +193,8 @@ impl Noted {
             pr: None,
             reason: None,
             detail: None,
+            need: None,
+            action: None,
         }
     }
 
@@ -237,6 +252,18 @@ impl Noted {
         self
     }
 
+    #[must_use]
+    pub fn need(mut self, need: u32) -> Noted {
+        self.need = Some(need.to_string());
+        self
+    }
+
+    #[must_use]
+    pub fn action(mut self, action: &str) -> Noted {
+        self.action = Some(action.to_owned());
+        self
+    }
+
     fn placed(mut self, places: &BTreeMap<Dir, String>) -> Noted {
         if self.project.is_some() {
             return self;
@@ -264,6 +291,8 @@ impl Noted {
             pr: text(self.pr),
             reason: text(self.reason),
             detail: text(self.detail),
+            need: text(self.need),
+            action: text(self.action),
         }
     }
 }
@@ -298,6 +327,8 @@ impl Event {
             pr: noted.pr.clone(),
             reason: noted.reason.clone(),
             detail: noted.detail.clone(),
+            need: noted.need.clone(),
+            action: noted.action.clone(),
         }
     }
 }
@@ -375,6 +406,19 @@ pub fn say(line: &str, noted: Noted) {
 pub fn places(projects: BTreeMap<Dir, String>) {
     assert!(projects.len() <= PLACES_MAX);
     *PLACES.write().unwrap_or_else(PoisonError::into_inner) = projects;
+}
+
+#[must_use]
+pub fn project_of(folder: &Path) -> Option<String> {
+    let places = PLACES.read().unwrap_or_else(PoisonError::into_inner);
+    project_in(&places, folder)
+}
+
+fn project_in(places: &BTreeMap<Dir, String>, folder: &Path) -> Option<String> {
+    folder.ancestors().find_map(|above| {
+        let dir = Dir::parse(above.to_str()?).ok()?;
+        places.get(&dir).cloned()
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -800,5 +844,41 @@ mod tests {
             .worktree("/w/lune/feat")
             .project("kept");
         assert_eq!(named.placed(&places).project.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn a_folder_s_project_is_the_one_of_the_worktree_it_is_in() {
+        let dir = lune_domain::projects::Dir::parse("/w/lune/main").unwrap();
+        let places = std::collections::BTreeMap::from([(dir, "lune".to_owned())]);
+        let project = |folder: &str| super::project_in(&places, std::path::Path::new(folder));
+        assert_eq!(project("/w/lune/main").as_deref(), Some("lune"));
+        assert_eq!(
+            project("/w/lune/main/crates/luned").as_deref(),
+            Some("lune")
+        );
+        assert_eq!(project("/w/lune"), None);
+        assert_eq!(project("/w/lune/mainly"), None);
+    }
+
+    #[test]
+    fn a_need_s_id_and_action_are_kept_on_its_line() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join(NAME);
+        let journal = journal(&path);
+        let needed = Noted::of(Kind::NeedsYou)
+            .project("elo")
+            .need(7)
+            .detail("gh's token lacks the workflow scope")
+            .action("gh auth refresh -s workflow");
+        journal.write(needed.clone(), at(5)).unwrap();
+        let read = read_at(&path, &Asked::default()).unwrap();
+        let [event] = read.events.as_slice() else {
+            panic!("{read:?}");
+        };
+        assert_eq!(event.noted, needed);
+        let api = event.to_api();
+        assert_eq!(api.kind, "needs_you");
+        assert_eq!(api.need.as_deref(), Some("7"));
+        assert_eq!(api.action.as_deref(), Some("gh auth refresh -s workflow"));
     }
 }

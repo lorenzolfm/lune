@@ -159,6 +159,12 @@ fn lune_orchestrate_opens_one_view_on_main_worktree_shows_same_view_and_survives
             .find(|(_, _, term)| term.role == Some(TerminalRole::MainOrchestrator as i32))
     });
     assert_eq!(main_orch.1, main_state_dir(&home).display().to_string());
+    let skill = main_state_dir(&home).join(".claude/skills/lune-orchestrator/SKILL.md");
+    assert_eq!(
+        fs::read_to_string(skill).unwrap(),
+        luned::orchestrators::config::SKILL,
+        "the main orchestrator's folder holds the skill its brief names"
+    );
     let main_view_id = main_orch.2.id;
 
     let main_again = lune_ok(&owned.host, &["orchestrate", "--main"]);

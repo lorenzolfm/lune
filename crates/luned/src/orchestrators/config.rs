@@ -28,6 +28,10 @@ pub const MAIN_STATE_FOLDER: &str = "Orchestrator";
 
 pub const PASS_PROMPT: &str = "run one pass";
 
+pub const SKILL: &str = include_str!("../../../../skills/lune-orchestrator/SKILL.md");
+
+pub const SKILLED: &str = "the lune-orchestrator skill, and run one pass.";
+
 const CONFIG_BYTES_MAX: usize = 1024 * 1024;
 
 const CONFIG_KEYS_MAX: usize = 64;
@@ -178,7 +182,22 @@ pub fn main_folder() -> Result<Dir, String> {
     let utf8 = real
         .to_str()
         .ok_or_else(|| format!("main orchestrator folder {} is not UTF-8", real.display()))?;
+    skilled(&real)
+        .map_err(|error| format!("main orchestrator folder {}: {error}", real.display()))?;
     Dir::parse(utf8)
+}
+
+fn skilled(folder: &Path) -> std::io::Result<()> {
+    let skills = folder.join(".claude").join("skills");
+    for (name, text) in [("lune-orchestrator", SKILL), ("lune", crate::asks::SKILL)] {
+        let path = skills.join(name).join("SKILL.md");
+        if fs::read_to_string(&path).is_ok_and(|there| there == text) {
+            continue;
+        }
+        fs::create_dir_all(skills.join(name))?;
+        fs::write(&path, text)?;
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -305,10 +324,10 @@ pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
     } else {
         match target {
             BriefTarget::Main => {
-                "You are the main orchestrator. Follow the rules above and run one pass.".to_owned()
+                format!("You are the main orchestrator. Follow the rules above and {SKILLED}")
             }
             BriefTarget::Project(name) => {
-                format!("You are the {name} orchestrator. Follow the rules above and run one pass.")
+                format!("You are the {name} orchestrator. Follow the rules above and {SKILLED}")
             }
         }
     };
@@ -327,8 +346,10 @@ pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
 
 fn default_brief(target: &BriefTarget) -> String {
     match target {
-        BriefTarget::Main => "You are the main orchestrator. Run one pass.".to_owned(),
-        BriefTarget::Project(name) => format!("You are the {name} orchestrator. Run one pass."),
+        BriefTarget::Main => format!("You are the main orchestrator. Follow {SKILLED}"),
+        BriefTarget::Project(name) => {
+            format!("You are the {name} orchestrator. Follow {SKILLED}")
+        }
     }
 }
 
@@ -432,6 +453,9 @@ mod tests {
         assert!(lune.contains("Shared rules."));
         assert!(lune.contains("Lune priorities."));
         assert!(lune.contains("You are the lune orchestrator."));
+        assert!(lune.ends_with(
+            "Follow the rules above and the lune-orchestrator skill, and run one pass."
+        ));
 
         let main = brief_in(dir.path(), &BriefTarget::Main).unwrap();
         assert!(main.contains("Shared rules."));
@@ -443,7 +467,10 @@ mod tests {
     fn missing_brief_files_fall_back_to_default_brief() {
         let dir = tempfile::tempdir().unwrap();
         let brief = brief_in(dir.path(), &BriefTarget::Project("lune".to_owned())).unwrap();
-        assert_eq!(brief, "You are the lune orchestrator. Run one pass.");
+        assert_eq!(
+            brief,
+            "You are the lune orchestrator. Follow the lune-orchestrator skill, and run one pass."
+        );
     }
 
     #[test]

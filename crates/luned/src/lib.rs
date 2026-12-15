@@ -37,6 +37,7 @@ pub mod links;
 pub mod log;
 mod machine;
 pub mod mux;
+pub mod needs;
 pub mod orchestrators;
 mod osc_7501;
 mod owns;

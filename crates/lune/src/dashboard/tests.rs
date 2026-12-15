@@ -17,8 +17,8 @@ use crate::machines::Machine;
 use crate::moonlight;
 
 use super::model::{
-    AgentLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach, ReviewLine,
-    Spot,
+    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach,
+    ReviewLine, Spot,
 };
 use super::plots::{
     Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
@@ -311,6 +311,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let mac_work = MachineWork {
@@ -408,6 +409,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let homelab_work = MachineWork {
@@ -420,6 +422,7 @@ fn mock_fixture() -> Board {
         flows: Vec::new(),
         pulls: Vec::new(),
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let nixos_samples: Vec<Use> = (0..30)
@@ -484,6 +487,7 @@ fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLin
             flows,
             pulls,
             reviews: Vec::new(),
+            asks: Vec::new(),
         }],
         github_budget: None,
     };
@@ -1105,6 +1109,47 @@ fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
         text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
         "{text}"
     );
+}
+
+#[test]
+fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
+    let mut fixture = mock_fixture();
+    let before = {
+        let mut pane = DashboardPane::default();
+        pane.show(fixture.clone());
+        screen(&mut pane, 160, 40).join("\n")
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: "need 3".to_owned(),
+        project: "elo".to_owned(),
+        what: "gh's token lacks the workflow scope".to_owned(),
+        action: "gh auth refresh -s workflow".to_owned(),
+        since: Some(wall() - Duration::from_secs(600)),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    let text = screen(&mut pane, 160, 40).join("\n");
+    let row = text
+        .lines()
+        .find(|line| line.contains("asked"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for said in [
+        "elo",
+        "need 3",
+        "gh's token lacks the workflow scope",
+        "do: gh auth refresh -s workflow",
+    ] {
+        assert!(row.contains(said), "{said}: {row}");
+    }
+    let count = |text: &str| {
+        let at = text.find("Needs you ").unwrap();
+        let digits: String = text[at + "Needs you ".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<usize>().unwrap()
+    };
+    assert_eq!(count(&text), count(&before) + 1);
 }
 
 #[test]

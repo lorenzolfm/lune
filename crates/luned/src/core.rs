@@ -341,6 +341,11 @@ pub enum Command {
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
     OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -408,6 +413,7 @@ pub struct Local {
     pub projects: api::projects::Held,
     pub held_views: Result<Vec<HeldView>, String>,
     pub watched_reviews: Vec<api::WatchedReview>,
+    pub needs: Vec<api::Need>,
 }
 
 impl Local {
@@ -438,6 +444,7 @@ impl Local {
             forwards,
             watched_reviews: self.watched_reviews.clone(),
             github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: self.needs.clone(),
         }
     }
 
@@ -456,6 +463,7 @@ impl Local {
                 held: Some(self.projects.clone()),
             }),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 }
@@ -897,6 +905,7 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -913,6 +922,7 @@ impl Known {
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
             held_views: Err(initial_projects.to_owned()),
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         };
         let known = Known {
             found: Scan {
@@ -957,6 +967,7 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1239,6 +1250,15 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::OrchestratorStatuses(now) if now == known.orchestrators => continue,
             Command::OrchestratorStatuses(now) => known.orchestrators = now,
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                } else if needs == known.needs {
+                    continue;
+                }
+                known.needs = needs;
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
@@ -1910,6 +1930,7 @@ impl Known {
             projects: self.built_projects(),
             held_views: self.built_held_views(),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 
