@@ -1159,9 +1159,7 @@
           );
 
           releaseEval = markerCheck "lune-release-eval" { } (
-            builtins.deepSeq (map (built: builtins.unsafeDiscardStringContext built.luned.drvPath) (
-              builtins.attrValues bySystem
-            )) ''touch "$out"''
+            builtins.deepSeq (map (built: built.luned.drvPath) (builtins.attrValues bySystem)) ''touch "$out"''
           );
 
           gateChecks = {
