@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::api::{
     self, ask_response, list_work_response, make_worktree_response, prune_request, prune_response,
@@ -658,6 +659,25 @@ impl Filed {
             url: said.url,
             title: said.title,
         })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct TalkBrief {
+    pub session: Option<String>,
+    pub briefed_at: Option<SystemTime>,
+    pub brief: Option<String>,
+    pub preparing: bool,
+}
+
+impl TalkBrief {
+    pub(crate) fn of(said: api::TalkBriefResponse) -> TalkBrief {
+        TalkBrief {
+            session: said.session,
+            briefed_at: said.briefed_at.and_then(|ts| SystemTime::try_from(ts).ok()),
+            brief: said.brief,
+            preparing: said.preparing,
+        }
     }
 }
 

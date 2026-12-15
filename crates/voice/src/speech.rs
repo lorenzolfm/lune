@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use transcribe_cpp::{Model, RunOptions, Session, SessionOptions, Stream, StreamOptions};
 
+use crate::echo::Echo;
 use crate::mic::{self, Mic};
+use crate::over::{self, Over, PreRoll};
 
 const TAIL: Duration = Duration::from_millis(200);
 
@@ -23,6 +25,13 @@ const STRETCH: usize = mic::RATE as usize * 3 / 100;
 
 const QUIET: f32 = 1e-5;
 
+const PAUSE: Duration = Duration::from_millis(1500);
+
+const UNSPOKEN: Duration = Duration::from_secs(30);
+
+const _: () = assert!(PAUSE.as_millis() > TAIL.as_millis());
+const _: () = assert!(UNSPOKEN.as_secs() < LONGEST.as_secs());
+
 const THREADS: usize = 16;
 
 const _: () = assert!(THREADS >= 1);
@@ -34,8 +43,16 @@ const UNHEARD: &str = "the microphone heard nothing: is it muted?";
 pub enum Hearing {
     Loading,
     Listening,
+    CutIn,
     Level(f32),
     Words(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Asked,
+    Paused,
+    Over,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,30 +70,39 @@ impl SpeechFile {
 pub struct Ears {
     model: SpeechFile,
     loaded: Option<Session>,
+    echo: Echo,
 }
 
 impl Ears {
     #[must_use]
-    pub fn new(model: SpeechFile) -> Self {
+    pub fn new(model: SpeechFile, echo: Echo) -> Self {
         Self {
             model,
             loaded: None,
+            echo,
         }
     }
 
-    pub fn hear(&mut self, stop: &Receiver<()>, said: &dyn Fn(Hearing)) -> Result<String, String> {
-        heard(&self.model, &mut self.loaded, stop, said)
+    pub fn hear(
+        &mut self,
+        stop: &Receiver<()>,
+        ends: Ends,
+        said: &dyn Fn(Hearing),
+    ) -> Result<String, String> {
+        heard(&self.model, &mut self.loaded, &self.echo, stop, ends, said)
     }
 }
 
 fn heard(
     model: &SpeechFile,
     loaded: &mut Option<Session>,
+    echo: &Echo,
     stop: &Receiver<()>,
+    ends: Ends,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
     let (sender, heard) = mpsc::channel();
-    let mic = Mic::open(sender)?;
+    let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
     let session = if let Some(session) = loaded {
         session
     } else {
@@ -87,20 +113,29 @@ fn heard(
         .stream(&RunOptions::default(), &StreamOptions::default())
         .map_err(|error| format!("the speech model does not start: {error}"))?;
     said(Hearing::Listening);
-    let started = Instant::now();
+    let mut started = Instant::now();
     let (mut loudest, mut batch, mut fed) = (Loudest::default(), Vec::new(), 0);
     let mut leveled: Option<Instant> = None;
     let mut off: Option<Instant> = None;
+    let mut pause = Pause::default();
+    let mut waiting = (ends == Ends::Over).then(|| (Over::new(mode), PreRoll::new(over::PREROLL)));
     loop {
         match stop.try_recv() {
             Ok(()) => {
+                if waiting.is_some() {
+                    drop(mic);
+                    return Ok(String::new());
+                }
                 off.get_or_insert_with(|| Instant::now() + TAIL);
             }
             Err(TryRecvError::Disconnected) => return Err("given up".to_owned()),
             Err(TryRecvError::Empty) => {}
         }
         let now = Instant::now();
-        if off.is_some_and(|off| now >= off) || now - started >= LONGEST {
+        if off.is_some_and(|off| now >= off)
+            || now - started >= LONGEST
+            || (waiting.is_none() && pause.over(ends, started, now))
+        {
             break;
         }
         let samples = match heard.recv_timeout(LOOK) {
@@ -108,38 +143,62 @@ fn heard(
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return Err("the microphone went".to_owned()),
         };
-        loudest.hear(&samples);
         if leveled.is_none_or(|leveled| now - leveled >= LEVEL) {
             said(Hearing::Level(level(&samples)));
             leveled = Some(now);
         }
-        batch.extend(samples);
+        let incoming = if let Some((detector, preroll)) = &mut waiting {
+            preroll.push(&samples);
+            let Some(onset) = detector.hear(&samples, echo.recent_playback_rms()) else {
+                continue;
+            };
+            let kept = preroll.take_recent(onset);
+            waiting = None;
+            started = now;
+            said(Hearing::CutIn);
+            kept
+        } else {
+            samples
+        };
+        loudest.hear(&incoming);
+        batch.extend(incoming);
         if batch.len() >= BATCH {
             fed += batch.len();
-            feed(&mut stream, &batch, said)?;
+            if let Some(words) = feed(&mut stream, &batch)? {
+                pause.heard(&words, now);
+                said(Hearing::Words(words));
+            }
             batch.clear();
         }
     }
     drop(mic);
+    if waiting.is_some() {
+        return Ok(String::new());
+    }
     for samples in heard.try_iter().flatten() {
         loudest.hear(&samples);
         batch.extend(samples);
     }
     if !loudest.heard() {
-        return Err(UNHEARD.to_owned());
+        return match ends {
+            Ends::Asked => Err(UNHEARD.to_owned()),
+            Ends::Paused | Ends::Over => Ok(String::new()),
+        };
     }
     batch.resize(
         batch.len() + SHORTEST.saturating_sub(fed + batch.len()),
         0.0,
     );
-    if !batch.is_empty() {
-        feed(&mut stream, &batch, said)?;
+    if !batch.is_empty()
+        && let Some(words) = feed(&mut stream, &batch)?
+    {
+        said(Hearing::Words(words));
     }
     stream
         .finalize()
         .map_err(|error| format!("the speech model failed: {error}"))?;
     let text = stream.text().full.trim().to_owned();
-    if text.is_empty() {
+    if text.is_empty() && ends == Ends::Asked {
         return Err("the speech model made out no words".to_owned());
     }
     Ok(text)
@@ -165,7 +224,7 @@ fn load(model: &SpeechFile) -> Result<Session, String> {
     session.map_err(|error| format!("the speech model does not start: {error}"))
 }
 
-fn feed(stream: &mut Stream<'_>, samples: &[f32], said: &dyn Fn(Hearing)) -> Result<(), String> {
+fn feed(stream: &mut Stream<'_>, samples: &[f32]) -> Result<Option<String>, String> {
     assert!(
         !samples.is_empty(),
         "the speech model is fed no empty batch"
@@ -173,10 +232,31 @@ fn feed(stream: &mut Stream<'_>, samples: &[f32], said: &dyn Fn(Hearing)) -> Res
     let update = stream
         .feed(samples)
         .map_err(|error| format!("the speech model failed: {error}"))?;
-    if update.committed_changed || update.tentative_changed {
-        said(Hearing::Words(stream.text().display()));
+    let changed = update.committed_changed || update.tentative_changed;
+    Ok(changed.then(|| stream.text().display()))
+}
+
+#[derive(Debug, Default)]
+struct Pause {
+    changed: Option<Instant>,
+}
+
+impl Pause {
+    fn heard(&mut self, words: &str, at: Instant) {
+        if !words.trim().is_empty() {
+            self.changed = Some(at);
+        }
     }
-    Ok(())
+
+    fn over(&self, ends: Ends, started: Instant, now: Instant) -> bool {
+        match (ends, self.changed) {
+            (Ends::Asked, _) => false,
+            (Ends::Paused | Ends::Over, Some(changed)) => {
+                now.saturating_duration_since(changed) >= PAUSE
+            }
+            (Ends::Paused | Ends::Over, None) => now.saturating_duration_since(started) >= UNSPOKEN,
+        }
+    }
 }
 
 fn level(samples: &[f32]) -> f32 {
@@ -250,6 +330,27 @@ mod tests {
         assert!(!loudest.heard());
         loudest.hear(last);
         assert!(loudest.heard());
+    }
+
+    #[test]
+    fn a_pause_after_words_ends_the_hearing_and_silence_alone_ends_it_later() {
+        let started = Instant::now();
+        let after = |past: Duration| started + past;
+        let short_of = |past: Duration| after(past.saturating_sub(TAIL));
+        let mut pause = Pause::default();
+        assert!(!pause.over(Ends::Paused, started, short_of(UNSPOKEN)));
+        assert!(pause.over(Ends::Paused, started, after(UNSPOKEN)));
+        assert!(!pause.over(Ends::Asked, started, after(LONGEST)));
+
+        pause.heard(" ", after(PAUSE));
+        assert!(!pause.over(Ends::Paused, started, after(PAUSE)));
+        pause.heard("What is", after(PAUSE));
+        assert!(!pause.over(Ends::Paused, started, short_of(PAUSE * 2)));
+        pause.heard("What is next?", short_of(PAUSE * 2));
+        assert!(!pause.over(Ends::Paused, started, after(PAUSE * 2)));
+        assert!(pause.over(Ends::Paused, started, short_of(PAUSE * 3)));
+        assert!(pause.over(Ends::Over, started, short_of(PAUSE * 3)));
+        assert!(!pause.over(Ends::Asked, started, after(PAUSE * 3)));
     }
 
     #[test]

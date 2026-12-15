@@ -93,7 +93,13 @@ extension Mergeability {
 
 extension LuneView {
     var title: String {
-        name ?? topic ?? command ?? "shell"
+        if let orchestrator {
+            switch orchestrator.role {
+            case .main: return "Main orchestrator"
+            case .project: return "Orchestrator"
+            }
+        }
+        return name ?? topic ?? command ?? "shell"
     }
 
     var key: TerminalKey? {
@@ -156,7 +162,7 @@ extension Flow {
     var canStartNew: Bool {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
-        case .running, .waitingInteractive, .confirmMerge, .paused: false
+        case .queued, .running, .waitingInteractive, .confirmMerge, .paused: false
         }
     }
 
@@ -164,7 +170,7 @@ extension Flow {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
         case .confirmMerge: true
-        case .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
+        case .queued, .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 }

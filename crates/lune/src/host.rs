@@ -35,7 +35,6 @@ use lune_domain::rows;
 use lune_protocol::git::GitStatus;
 use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
 use lune_protocol::said::Said;
-use lune_protocol::telemetry::AgentUsage;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
 use luned::asks::Marked;
@@ -84,6 +83,7 @@ use crate::flash;
 use crate::flow::FlowStart;
 use crate::folds::{self, Folds};
 use crate::forwards::{self, AfterOpen, AfterOpenAction, FetchToken, ForwardsModal};
+use crate::hands_free::{self, Mic, Talking};
 use crate::hardware;
 use crate::home::{self, Home, HomeId};
 use crate::images::{self, Went};
@@ -95,6 +95,7 @@ use crate::machines::{self, Added, Machine};
 use crate::making::Shown;
 use crate::menu::{self, Choice, MenuId, Origin, Rename};
 use crate::models::Fetched;
+use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
@@ -119,10 +120,11 @@ use crate::sidebar::{
     Sitting, SpinnerFrame, ViewKey,
 };
 use crate::skills::{self, Skill, Skills};
-use crate::speech::{self, Speech, Spoken};
+use crate::speech::{self, Listening, Speech, Spoken};
 use crate::spots::{Burst, Drawn, DrawnHover, Hit, Settling, Spots};
 use crate::state;
 use crate::statusbar;
+use crate::subscriptions;
 use crate::talk;
 use crate::toasts;
 use crate::update;
@@ -400,6 +402,7 @@ pub enum Event {
         number: NonZeroU64,
         spoken: Spoken,
     },
+    TalkSent(Result<(), String>),
     Nameable {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
@@ -467,6 +470,11 @@ pub enum Event {
     Peers(peers::Heard),
     VoicePeers(peers::VoiceHeard),
 }
+
+const HANDS_FREE_LOOK: Duration = Duration::from_secs(1);
+
+const UNSENT_TO_TALK: &str = "talk: hands-free heard you, but Talk has no Claude Code session \
+    to send it to: open Talk with Space k o";
 
 const TICK: Duration = Duration::from_secs(1);
 
@@ -1258,6 +1266,38 @@ enum Over {
 struct Fetch {
     _asking: Asking,
     got: u64,
+}
+
+#[derive(Debug)]
+struct Ear {
+    number: NonZeroU64,
+    mic: Mic,
+    _listening: Listening,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandsTurn {
+    Over,
+    Off,
+}
+
+#[derive(Debug)]
+struct HandsFree {
+    talk: hands_free::Loop,
+    ear: Option<Ear>,
+    looked: Option<Instant>,
+    interrupts: bool,
+}
+
+impl Default for HandsFree {
+    fn default() -> Self {
+        Self {
+            talk: hands_free::Loop::default(),
+            ear: None,
+            looked: None,
+            interrupts: voiced::ECHO_CANCELLATION,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2091,8 +2131,23 @@ impl Pacing {
     }
 }
 
+fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
+    if !matches!(
+        flow.status,
+        Some(luned::api::flow_summary::Status::Queued(()))
+    ) {
+        return None;
+    }
+    let waits = flow
+        .detail
+        .as_deref()
+        .unwrap_or("it starts once a running flow ends");
+    Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowState {
+    Queued,
     Running,
     WaitingInteractive,
     ConfirmMerge,
@@ -2108,6 +2163,7 @@ enum FlowState {
 impl FlowState {
     fn of(status: flows::FlowStatus, detail: Option<&str>) -> FlowState {
         match status {
+            flows::FlowStatus::Queued => FlowState::Queued,
             flows::FlowStatus::Running | flows::FlowStatus::StoppingForTakeOver => {
                 FlowState::Running
             }
@@ -2436,6 +2492,15 @@ enum Effect {
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
     TalkSpeaks(PathBuf),
+    TalkHandsFree {
+        root: PathBuf,
+        turn: HandsTurn,
+    },
+    TalkInterrupt(PathBuf),
+    TalkSend {
+        key: TerminalKey,
+        said: String,
+    },
 }
 
 const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
@@ -2696,7 +2761,7 @@ pub struct App {
     drawn: Drawn,
     drawn_aloud: Spots<aloud::Button>,
     drawn_bar_links: Spots<pull::PageLink>,
-    last_usage: Option<(agents::Harness, AgentUsage)>,
+    heard_subscriptions: subscriptions::Heard,
     hardware: hardware::Poll,
     updates: update::Updates,
     restart: Option<update::Restart>,
@@ -2709,6 +2774,7 @@ pub struct App {
     title: Option<String>,
     pacing: Pacing,
     colours: Colours,
+    appearance: moonlight::Appearance,
     briefs: Option<BriefId>,
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
@@ -2726,9 +2792,11 @@ pub struct App {
     aloud_repeats: dictation::Repeats,
     left_insert: Option<LeftInsert>,
     aloud: Option<Aloud>,
+    echo: voiced::Echo,
     copies: Copies,
     speech: Option<Speech>,
     fetching: Option<Fetch>,
+    hands_free: HandsFree,
     releases: bool,
     diff: DiffFetch,
     ribbons: Ribbons,
@@ -2830,6 +2898,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             news,
             unkept,
             colours: answers.colours,
+            theme: luned::theme::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3041,6 +3110,7 @@ struct Arriving {
     news: News,
     unkept: Option<String>,
     colours: Colours,
+    theme: luned::theme::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -3072,6 +3142,15 @@ struct Parts {
     now: Moment,
 }
 
+fn is_user_activity(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.kind != KeyEventKind::Release,
+        Input::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+        Input::Paste(_) => true,
+        Input::FocusGained | Input::FocusLost | Input::Resize(..) => false,
+    }
+}
+
 struct Runner {
     luned: Option<RuntimeFolder>,
     events: Events,
@@ -3094,6 +3173,7 @@ struct Runner {
     watch: Option<AbortOnDrop<()>>,
     _watching: Vec<notify::RecommendedWatcher>,
     diff_panel_watch: Option<WorktreeWatch>,
+    last_input_noted: Option<Instant>,
 }
 
 impl Runner {
@@ -3118,6 +3198,7 @@ impl Runner {
             watch,
             _watching: watching,
             diff_panel_watch: None,
+            last_input_noted: None,
         }
     }
 
@@ -3130,6 +3211,9 @@ impl Runner {
 
     fn on_event(&mut self, event: &Event) {
         match event {
+            Event::Input(input) if is_user_activity(input) => {
+                self.note_input();
+            }
             Event::Briefed { number, .. } => {
                 if self.brief.as_ref().is_some_and(|(held, _)| held == number) {
                     self.brief = None;
@@ -3171,6 +3255,28 @@ impl Runner {
             }
             _ => {}
         }
+    }
+
+    fn note_input(&mut self) {
+        const INPUT_NOTE_GAP: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if self
+            .last_input_noted
+            .is_some_and(|prev| now.saturating_duration_since(prev) < INPUT_NOTE_GAP)
+        {
+            return;
+        }
+        let Some(path) = self.luned.as_ref().map(|f| f.as_path().to_path_buf()) else {
+            return;
+        };
+        self.last_input_noted = Some(now);
+        luned::tasks::shared().spawn(async move {
+            if let Ok(Some(folder)) = luned::folder::open(&path)
+                && let Some(daemon) = luned::kept(&folder)
+            {
+                let _ = daemon.note_input(luned::ANSWER).await;
+            }
+        });
     }
 
     fn keep_change(&mut self, change: Job) {
@@ -4022,6 +4128,28 @@ impl Runner {
                 let (level, said) = talk_speaks(&talk::Folder::at(root));
                 app.notice_at(level, said, now);
             }
+            Effect::TalkHandsFree { root, turn } => {
+                let folder = talk::Folder::at(root);
+                let freed = match turn {
+                    HandsTurn::Over => folder.free_hands_otherwise(),
+                    HandsTurn::Off => folder.free_hands(false).map(|()| false),
+                };
+                app.hands_free_turned(&folder, turn, freed, now);
+            }
+            Effect::TalkInterrupt(root) => {
+                let folder = talk::Folder::at(root);
+                let turned = folder.interrupt_otherwise(voiced::ECHO_CANCELLATION);
+                app.talk_interrupt_turned(&folder, turned, now);
+            }
+            Effect::TalkSend { key, said } => {
+                let sent = self
+                    .luned()
+                    .map(Path::to_path_buf)
+                    .and_then(|folder| talk_send(folder, key, said, &self.events));
+                if let Err(why) = sent {
+                    app.apply_at(Event::TalkSent(Err(why)), now);
+                }
+            }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(read) = alerts::read(due, luned, &self.events) {
@@ -4488,9 +4616,17 @@ impl Runner {
                 let mut client = Luned::at(&luned, &on, reach::ANSWER)?;
                 start.send(&mut client, worktree, harness)
             });
-            if let Err(why) = result {
-                let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
-                events.deliver(Event::Notice(Level::Error, note));
+            match result {
+                Err(why) => {
+                    let note = Said::new(format!("flow: {why}")).expect("a flow failure says why");
+                    events.deliver(Event::Notice(Level::Error, note));
+                }
+                Ok(Some(flow)) => {
+                    if let Some(note) = queued_note(&flow) {
+                        events.deliver(Event::Notice(Level::Info, note));
+                    }
+                }
+                Ok(None) => {}
             }
         }));
     }
@@ -4795,6 +4931,7 @@ impl App {
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
         let reported = Reported::Unfocused;
         let focused = true;
+        let echo = voiced::Echo::default();
         App {
             pane,
             window_move: WindowMove::Idle,
@@ -4824,7 +4961,7 @@ impl App {
             drawn: Drawn::Nothing,
             drawn_aloud: Spots::default(),
             drawn_bar_links: Spots::default(),
-            last_usage: None,
+            heard_subscriptions: subscriptions::Heard::default(),
             hardware: hardware::Poll::default(),
             updates: update::Updates::default(),
             restart: None,
@@ -4837,6 +4974,7 @@ impl App {
             title: None,
             pacing: Pacing::default(),
             colours,
+            appearance: moonlight::Appearance::default(),
             briefs: None,
             asks: None,
             ask_turns: None,
@@ -4855,10 +4993,12 @@ impl App {
             left_insert: None,
             aloud: voiced::VOICE
                 .ok()
-                .map(|voiced| Aloud::new(voiced, events.clone())),
+                .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
+            echo,
             copies: Copies::default(),
             speech: None,
             fetching: None,
+            hands_free: HandsFree::default(),
             releases,
             diff: DiffFetch::new(),
             ribbons: Ribbons::new(graphics.supported()),
@@ -4906,6 +5046,7 @@ impl App {
             news,
             unkept,
             colours,
+            theme,
             releases,
             graphics,
             desktop,
@@ -4953,6 +5094,10 @@ impl App {
                 Level::Warn,
                 format!("what goes wrong is kept in no log: {why}"),
             );
+        }
+        app.appearance = moonlight::Appearance::of_env(theme.chosen());
+        if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
         match folds_watched {
@@ -5290,8 +5435,13 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) => {
+            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } | Effect::TalkInterrupt(_) => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
+            }
+            Effect::TalkSend { .. } => {
+                self.hands_free.talk.sent(false, now.steady);
+                let why = format!("talk: what you said was not sent: {why}");
+                self.notice_at(Level::Error, why, now);
             }
             Effect::Ssh(_)
             | Effect::Forget(_)
@@ -6718,6 +6868,17 @@ impl App {
                     false
                 }
             }
+            Event::Spoken { number, spoken } if self.hears_hands_free(number) => {
+                self.hands_free_spoken(spoken, now)
+            }
+            Event::TalkSent(sent) => {
+                self.hands_free.talk.sent(sent.is_ok(), now.steady);
+                if let Err(why) = sent {
+                    let why = format!("talk: what you said was not sent: {why}");
+                    self.notice_at(Level::Error, why, now);
+                }
+                true
+            }
             Event::Spoken { number, spoken } => {
                 if let Some(Over::Dictation(dictation, _)) = &mut self.over
                     && dictation.number() == number
@@ -6822,9 +6983,8 @@ impl App {
 
     fn record_usage(&mut self, wall: SystemTime) {
         let target = self.right_target();
-        if let Some(usage) = self.sidebar.focused_subscription_usage(&target, wall) {
-            self.last_usage = Some(usage);
-        }
+        let live = self.sidebar.live_subscriptions(target.machine(), wall);
+        self.heard_subscriptions.hear(live);
     }
 
     fn mode(&self) -> statusbar::Mode {
@@ -6999,12 +7159,13 @@ impl App {
         };
         let mut snapshot = self.sidebar.status_bar(
             &target,
-            self.last_usage.as_ref(),
+            &self.heard_subscriptions,
             self.hardware.used(target.machine()),
             focus,
             wall,
         );
         snapshot.update = self.updates.mark();
+        snapshot.talk = self.hands_free.talk.mark();
         if let Machine::Remote(destination) = target.machine() {
             snapshot.forwards = self
                 .active_forwards
@@ -7092,6 +7253,7 @@ impl App {
             .chain(self.alerts.due())
             .chain(self.hardware.due())
             .chain(self.updates.due())
+            .chain(self.hands_free.talk.due())
             .chain(shows)
             .chain(home)
             .min()
@@ -7104,6 +7266,7 @@ impl App {
         self.alerting(now.steady);
         dirty |= self.sidebar.ticked(now, self.focused);
         dirty |= self.sync_aloud();
+        dirty |= self.sync_hands_free(now);
         dirty |= self.sync_tabs();
         if let Some(painted) = self.pacing.clean()
             && painted.cadence.due(painted.at, now)
@@ -7917,6 +8080,13 @@ impl App {
                 {
                     if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
                         self.open_flash(now.system);
+                        return true;
+                    }
+                    if self.viewed().is_some_and(Viewed::showing_dashboard)
+                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && key.code == KeyCode::Char(menu::ALL_KEYS)
+                    {
+                        self.open_all_keys(now.system);
                         return true;
                     }
                     return self.key_to_session(&pressed, now.system) | dirty;
@@ -9605,6 +9775,27 @@ impl App {
                 self.open_dashboard(&on, worktree, wall);
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
+            Asked::TalkHandsFree => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    let turn = HandsTurn::Over;
+                    self.queue_effect(Effect::TalkHandsFree { root, turn });
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
+            Asked::TalkInterrupt => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    self.queue_effect(Effect::TalkInterrupt(root));
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
             Asked::TalkSpeaks => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -11703,8 +11894,11 @@ impl App {
                 if let Skills::Failed(why) = &skills {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
-                let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
-                let listening = speech.listen(number, &self.events);
+                let echo = &self.echo;
+                let speech = self
+                    .speech
+                    .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+                let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
                 Dictation::hearing(
                     number,
                     listening,
@@ -11749,9 +11943,10 @@ impl App {
     }
 
     fn aloud(&mut self, voiced: Voiced) -> &mut Aloud {
+        let echo = &self.echo;
         let events = &self.events;
         self.aloud
-            .get_or_insert_with(|| Aloud::new(voiced, events.clone()))
+            .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), events.clone()))
     }
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
@@ -11804,9 +11999,10 @@ impl App {
             }
         };
         if let Some(voiced) = voiced {
+            let echo = &self.echo;
             let aloud = self
                 .aloud
-                .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
+                .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), self.events.clone()));
             match aloud.key(self.copies.excerpt()) {
                 Ok(()) => {}
                 Err(aloud::Unread::Nothing(nothing)) => {
@@ -11896,6 +12092,262 @@ impl App {
             Reader::Another(holder) => holder.stopped(),
             Reader::Nobody(_) => {}
         }
+    }
+
+    fn sync_echo(&self) {
+        self.echo
+            .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
+    }
+
+    fn hands_free_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turn: HandsTurn,
+        freed: io::Result<bool>,
+        now: Moment,
+    ) {
+        let (level, said) = match freed {
+            Ok(true) => {
+                let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
+                self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
+                let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
+                    (Err(voiced::NoVoice), _) => format!(
+                        "talk: hands-free is on, for a lune with a voice: {}",
+                        voiced::NoVoice::TEXT
+                    ),
+                    (Ok(_), true) => "talk: hands-free is on: talk, and what you say goes to \
+                        Talk when you stop. Its answers are read aloud. Say \"stop listening\" \
+                        to turn it off"
+                        .to_owned(),
+                    (Ok(_), false) => "talk: hands-free is on: the lune that reads aloud \
+                        listens. Say \"stop listening\" to turn it off"
+                        .to_owned(),
+                };
+                (Level::Info, said)
+            }
+            Ok(false) => {
+                let _ = self.hands_free.talk.turn(false);
+                self.hands_free.ear = None;
+                self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
+                if turn == HandsTurn::Off {
+                    return;
+                }
+                (Level::Info, "talk: hands-free is off".to_owned())
+            }
+            Err(error) => (
+                Level::Error,
+                format!(
+                    "talk: hands-free stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
+    fn talk_interrupt_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turned: io::Result<bool>,
+        now: Moment,
+    ) {
+        let (level, said) = match turned {
+            Ok(on) => {
+                self.hands_free.interrupts = on;
+                self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
+                let said = if on {
+                    if voiced::ECHO_CANCELLATION {
+                        "talk: interrupt reading is on: speak over a reading to stop it and \
+                         send your next turn (using echo cancellation)"
+                    } else {
+                        "talk: interrupt reading is on: speak louder than playback to stop a \
+                         reading and send your next turn (no echo cancellation on this machine)"
+                    }
+                } else {
+                    "talk: interrupt reading is off: say \"stop\" or \"quiet\" to stop a reading"
+                };
+                (Level::Info, said.to_owned())
+            }
+            Err(error) => (
+                Level::Error,
+                format!(
+                    "talk: interrupt reading stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
+    fn hears_hands_free(&self, number: NonZeroU64) -> bool {
+        self.hands_free
+            .ear
+            .as_ref()
+            .is_some_and(|ear| ear.number == number)
+    }
+
+    #[must_use]
+    fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
+        if matches!(spoken, Spoken::CutIn) {
+            let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
+                if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
+                    ear.mic = Mic::Turn;
+                    true
+                } else {
+                    false
+                }
+            });
+            if promoted {
+                self.hush();
+            }
+            return promoted;
+        }
+        let Spoken::Ended(ended) = spoken else {
+            return false;
+        };
+        let ear = self
+            .hands_free
+            .ear
+            .take()
+            .expect("a hands-free ear heard it");
+        let said = match ended {
+            Ok(said) => said,
+            Err(why) => {
+                self.hands_free_off();
+                let why = format!("talk: hands-free is off: {why}");
+                self.notice_at(Level::Error, why, now);
+                return true;
+            }
+        };
+        match self.hands_free.talk.heard(&said, ear.mic) {
+            hands_free::Heard::Nothing => false,
+            hands_free::Heard::Hush => {
+                self.hush();
+                false
+            }
+            hands_free::Heard::Off => {
+                self.hands_free_off();
+                self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                true
+            }
+            hands_free::Heard::Send(said) => {
+                if let Some((key, _)) = self.sidebar.talk_agent() {
+                    self.queue_effect(Effect::TalkSend { key, said });
+                } else {
+                    self.hands_free.talk.sent(false, now.steady);
+                    self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+                }
+                true
+            }
+        }
+    }
+
+    fn hands_free_off(&mut self) {
+        let _ = self.hands_free.talk.turn(false);
+        self.hands_free.ear = None;
+        self.sync_echo();
+        if let Ok(at) = self.sidebar.talk() {
+            let root = PathBuf::from(at.as_str());
+            self.queue_effect(Effect::TalkHandsFree {
+                root,
+                turn: HandsTurn::Off,
+            });
+        }
+    }
+
+    #[must_use]
+    fn sync_hands_free(&mut self, now: Moment) -> bool {
+        let holds = self.desktop.reads_aloud();
+        let mut dirty = false;
+        let look = self
+            .hands_free
+            .looked
+            .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
+        if look {
+            self.hands_free.looked = Some(now.steady);
+            let (free, interrupts) =
+                self.sidebar
+                    .talk()
+                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
+                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                        let free = folder.hands_free().unwrap_or(false);
+                        let interrupts = folder
+                            .interrupts(voiced::ECHO_CANCELLATION)
+                            .unwrap_or(voiced::ECHO_CANCELLATION);
+                        (free, interrupts)
+                    });
+            self.hands_free.interrupts = interrupts;
+            dirty |= self.hands_free.talk.turn(holds && free);
+        } else if !holds {
+            dirty |= self.hands_free.talk.turn(false);
+        }
+        self.sync_echo();
+        let reading = self.aloud_shown().is_some();
+        let status = self.sidebar.talk_agent().map(|(_, status)| status);
+        let talking = Talking::of(status.as_ref());
+        dirty |= self.hands_free.talk.seen(reading, talking, now.steady);
+        let dictating = matches!(self.over, Some(Over::Dictation(..)));
+        let wanted = if dictating {
+            Mic::Closed
+        } else {
+            self.hands_free.talk.mic(self.hands_free.interrupts)
+        };
+        if self.hands_free.ear.as_ref().map(|ear| ear.mic) != Some(wanted) {
+            self.hands_free.ear = None;
+            if wanted != Mic::Closed {
+                self.hands_free.ear = self.open_ear(wanted);
+            }
+        }
+        dirty
+    }
+
+    fn open_ear(&mut self, mic: Mic) -> Option<Ear> {
+        assert_ne!(mic, Mic::Closed, "only an open mic has an ear");
+        let Reader::This(voiced) = self.desktop.reader() else {
+            return None;
+        };
+        if !speech::fetched() {
+            if self.fetching.is_none() {
+                match speech::fetch(voiced, &self.events) {
+                    Ok(asking) => {
+                        self.fetching = Some(Fetch {
+                            _asking: asking,
+                            got: 0,
+                        });
+                        let said = "talk: hands-free listens once lune has fetched its speech \
+                            model";
+                        self.sidebar.notify(Level::Info, said.to_owned());
+                    }
+                    Err(busy) => {
+                        self.hands_free_off();
+                        let why = format!(
+                            "talk: hands-free is off: the speech model did not come: {busy}"
+                        );
+                        self.sidebar.notify(Level::Error, why);
+                    }
+                }
+            }
+            return None;
+        }
+        let number = self.next_dictation();
+        let echo = &self.echo;
+        let speech = self
+            .speech
+            .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+        let ends = if mic == Mic::Over {
+            voiced::Ends::Over
+        } else {
+            voiced::Ends::Paused
+        };
+        let listening = speech.listen(number, ends, &self.events);
+        Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        })
     }
 
     fn dictation_stopping(&self, under: &Where) -> dictation::Stopping {
@@ -12007,12 +12459,23 @@ impl App {
             Fetched::Ended(ended) => {
                 self.fetching = None;
                 let shown = matches!(self.over, Some(Over::Dictation(..)));
-                if let (Err(why), false) = (ended, shown) {
-                    self.sidebar.notify(
-                        Level::Error,
-                        format!("the speech model did not come: {why}"),
-                    );
-                    dirty = true;
+                if let Err(why) = ended {
+                    if self.hands_free.talk.on() {
+                        self.hands_free_off();
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!(
+                                "talk: hands-free is off: the speech model did not come: {why}"
+                            ),
+                        );
+                        dirty = true;
+                    } else if !shown {
+                        self.sidebar.notify(
+                            Level::Error,
+                            format!("the speech model did not come: {why}"),
+                        );
+                        dirty = true;
+                    }
                 }
             }
         }
@@ -12791,6 +13254,18 @@ impl App {
         self.tell();
     }
 
+    fn open_all_keys(&mut self, wall: SystemTime) {
+        if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
+            return;
+        }
+        let previous_side = self.pane.side();
+        if !previous_side.is_sidebar() || self.over.is_some() {
+            let target = SplitSide::Sidebar(previous_side.sidebar_browsing());
+            self.give(target, None, wall);
+        }
+        self.sidebar.open_all_keys();
+    }
+
     fn open_flash(&mut self, wall: SystemTime) {
         if self.overlay() != PanelOverlay::None || self.sidebar.pressed() {
             return;
@@ -12936,7 +13411,12 @@ impl App {
         dirty
     }
 
+    fn look(&self) -> moonlight::Look {
+        self.appearance.look(self.colours.background())
+    }
+
     fn answered(&mut self, answer: Answer) -> bool {
+        let before = self.look();
         let mut dirty = false;
         match answer {
             Answer::Foreground(_) | Answer::Background(_) => self.colours.hear(answer),
@@ -12949,7 +13429,7 @@ impl App {
             }
             Answer::Device | Answer::Kitty => {}
         }
-        dirty
+        dirty || self.look() != before
     }
 
     fn failure(&self) -> Option<String> {
@@ -13307,6 +13787,7 @@ impl App {
         )
         .then_some(cursor)
         .flatten();
+        self.look().recolour(buffer);
         if let Some(cursor) = cursor_position {
             frame.set_cursor_position(cursor);
         }
@@ -13434,6 +13915,7 @@ fn flow_transition(
             notice_dismissed: true,
             ..
         }
+        | flows::FlowStatus::Queued
         | flows::FlowStatus::Running
         | flows::FlowStatus::StoppingForTakeOver
         | flows::FlowStatus::WaitingInteractive => None,
@@ -13480,6 +13962,22 @@ fn cursor_style(style: CursorStyle) -> SetCursorStyle {
         (viewed::Shape::Block, true) => SetCursorStyle::BlinkingBlock,
         (viewed::Shape::Block, false) => SetCursorStyle::SteadyBlock,
     }
+}
+
+fn talk_send(
+    folder: PathBuf,
+    key: TerminalKey,
+    said: String,
+    events: &Events,
+) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+    slot.run_due(events, Event::TalkSent, move |due| {
+        due.pay(
+            Luned::at(&folder, &Machine::Local, reach::ANSWER)
+                .and_then(|mut luned| luned.typed(key, &said)),
+        );
+    });
+    Ok(())
 }
 
 fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
@@ -13838,6 +14336,7 @@ mod tests {
             news: News::within(dir.path()),
             unkept: None,
             colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -16973,8 +17472,23 @@ mod tests {
         );
     }
 
+    fn subscriptions_shown(snapshot: &statusbar::Snapshot) -> Vec<(agents::Harness, Vec<String>)> {
+        snapshot
+            .subscriptions
+            .iter()
+            .map(|subscription| {
+                let labels = subscription
+                    .windows()
+                    .iter()
+                    .map(|window| window.label.as_str().to_owned())
+                    .collect();
+                (subscription.harness(), labels)
+            })
+            .collect()
+    }
+
     #[test]
-    fn status_bar_shows_an_agent_only_the_limits_of_its_own_harness() {
+    fn status_bar_shows_an_agent_its_own_harness_first_and_never_another_s_as_its_own() {
         use luned::api::{self, Harness};
 
         let (mut app, _inbox, _state) = test_app(160, 12);
@@ -16995,7 +17509,7 @@ mod tests {
             }),
             ..api::AgentTelemetry::default()
         };
-        let make_host = |sibling: bool| {
+        let make_host = |sibling: bool, own: bool| {
             let mut host = busy_host(3, "Work on status bar");
             let made_at = Some(prost_types::Timestamp::default());
             let mut focused = host.agents[0].clone();
@@ -17003,7 +17517,11 @@ mod tests {
             focused.terminal = Some(api::TerminalKey { id: 1, made_at });
             focused.telemetry = Some(api::AgentTelemetry {
                 model: Some("Fable 5.2".to_owned()),
-                ..api::AgentTelemetry::default()
+                ..if own {
+                    windowed("7d", 640)
+                } else {
+                    api::AgentTelemetry::default()
+                }
             });
             let mut other = host.agents[0].clone();
             other.pid = 2;
@@ -17027,58 +17545,106 @@ mod tests {
             id: ViewId::of(1).unwrap(),
             key: None,
         });
-        let labels = |snapshot: &statusbar::Snapshot| {
-            let (harness, usage) = snapshot.fallback_usage.as_ref()?;
-            let labels: Vec<String> = usage
-                .windows()
-                .iter()
-                .map(|window| window.label.as_str().to_owned())
-                .collect();
-            Some((*harness, labels))
-        };
-
-        app.handle_at(Event::Daemon(Ok(make_host(true))), at(Duration::ZERO));
-        let wall = at(Duration::ZERO).system;
-        let bar =
+        let heard = subscriptions::Heard::default();
+        let bar_on = |app: &App, target: &RightTarget, wall| {
             app.sidebar
-                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
+                .status_bar(target, &heard, None, statusbar::BarFocus::default(), wall)
+        };
+        let claude = || (agents::Harness::ClaudeCode, vec!["7d".to_owned()]);
+        let agy = || (agents::Harness::Antigravity, vec!["5h".to_owned()]);
+
+        app.handle_at(
+            Event::Daemon(Ok(make_host(true, false))),
+            at(Duration::ZERO),
+        );
+        let wall = at(Duration::ZERO).system;
+        let bar = bar_on(&app, &on_agent, wall);
         let view = bar.view.as_ref().unwrap();
         assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
         let model = view.telemetry.as_ref().unwrap().model().unwrap();
         assert_eq!(model.as_str(), "Fable 5.2");
         assert_eq!(
-            labels(&bar),
-            Some((agents::Harness::ClaudeCode, vec!["7d".to_owned()]))
+            subscriptions_shown(&bar),
+            [claude(), agy()],
+            "the agent's account comes first, the others after it"
         );
 
         let later = Duration::from_secs(1);
-        app.handle_at(Event::Daemon(Ok(make_host(false))), at(later));
+        app.handle_at(Event::Daemon(Ok(make_host(false, false))), at(later));
         let wall = at(later).system;
-        let bar =
-            app.sidebar
-                .status_bar(&on_agent, None, None, statusbar::BarFocus::default(), wall);
+        let bar = bar_on(&app, &on_agent, wall);
         assert!(bar.view.is_some());
         assert_eq!(
-            labels(&bar),
-            None,
-            "another harness's limits are not this agent's"
+            subscriptions_shown(&bar),
+            [agy()],
+            "another harness's limits show under its own name, not this agent's"
         );
         let on_welcome = on_view(viewed::FocusedView::Welcome);
-        let bar = app.sidebar.status_bar(
-            &on_welcome,
-            None,
-            None,
-            statusbar::BarFocus::default(),
-            wall,
+        assert_eq!(
+            subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
+            [agy()]
+        );
+
+        let latest = Duration::from_secs(2);
+        let mut host = make_host(true, true);
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("expected kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("expected a clone");
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Interactive.into(),
+            harness: Harness::Antigravity.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "1/2 implement".to_owned(),
+            status: Some(api::flow_summary::Status::WaitingInteractive(())),
+            active_view: Some(1),
+            ..api::FlowSummary::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(latest));
+        let wall = at(latest).system;
+        let bar = bar_on(&app, &on_agent, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
+        let own = view.telemetry.as_ref().unwrap();
+        assert_eq!(own.usage().unwrap().windows()[0].label.as_str(), "7d");
+        assert_eq!(
+            subscriptions_shown(&bar),
+            [agy()],
+            "the agent's own limits are not shown twice"
         );
         assert_eq!(
-            labels(&bar),
-            Some((agents::Harness::Antigravity, vec!["5h".to_owned()]))
+            subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
+            [claude(), agy()]
         );
+
+        let sleeping_before_host_update = on_view(viewed::FocusedView::Sleeping {
+            id: ViewId::of(1).unwrap(),
+            harness: agents::Harness::ClaudeCode,
+        });
+        let bar = bar_on(&app, &sleeping_before_host_update, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(view.label, "claude");
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(subscriptions_shown(&bar), [claude(), agy()]);
     }
 
     #[test]
-    fn status_bar_falls_back_past_a_harness_whose_windows_have_all_reset() {
+    fn status_bar_shows_a_subscription_past_a_harness_whose_windows_have_all_reset() {
         use luned::api::{self, Harness};
 
         let (mut app, _inbox, _state) = test_app(160, 12);
@@ -17116,33 +17682,128 @@ mod tests {
         };
         let bar = app.sidebar.status_bar(
             &on_welcome,
-            None,
+            &subscriptions::Heard::default(),
             None,
             statusbar::BarFocus::default(),
             wall,
         );
-        let (harness, usage) = bar.fallback_usage.as_ref().unwrap();
-        assert_eq!(*harness, agents::Harness::Antigravity);
-        assert_eq!(usage.windows()[0].label.as_str(), "5h");
+        assert_eq!(
+            subscriptions_shown(&bar),
+            [(agents::Harness::Antigravity, vec!["5h".to_owned()])]
+        );
 
-        let on_reset = RightTarget::Worktree {
-            on: Machine::Local,
-            worktree: WorktreeId::of(100).unwrap(),
-            focused: Some(viewed::FocusedView::Terminal {
-                id: ViewId::of(3).unwrap(),
-                key: None,
-            }),
+        let harnesses = |wall| -> Vec<agents::Harness> {
+            app.sidebar
+                .live_subscriptions(&Machine::Local, wall)
+                .iter()
+                .map(subscriptions::Subscription::harness)
+                .collect()
         };
         let before = wall - Duration::from_secs(1);
-        assert!(
-            app.sidebar
-                .focused_subscription_usage(&on_reset, before)
-                .is_some()
+        assert_eq!(
+            harnesses(before),
+            [agents::Harness::ClaudeCode, agents::Harness::Antigravity]
         );
         assert_eq!(
-            app.sidebar.focused_subscription_usage(&on_reset, wall),
-            None,
-            "a usage whose windows have all reset is not the last one seen"
+            harnesses(wall),
+            [agents::Harness::Antigravity],
+            "a usage whose windows have all reset is not heard"
+        );
+    }
+
+    #[test]
+    fn status_bar_on_another_machine_shows_this_one_s_harnesses_it_does_not_run() {
+        use luned::api::{self, Harness};
+
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007),
+        };
+        let wall = now.system;
+        let windowed = |label: &str, used_permille| api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: label.to_owned(),
+                    used_permille,
+                    resets_at: Some((wall + Duration::from_mins(90)).into()),
+                }],
+                session_cost_micro_usd: None,
+            }),
+            ..api::AgentTelemetry::default()
+        };
+        let mut host = busy_host(1, "Work on status bar");
+        let mut far_agent = host.agents[0].clone();
+        far_agent.harness = Some(Harness::Codex.into());
+        far_agent.telemetry = Some(windowed("5h", 120));
+        let far = api::remote::Host {
+            agents: vec![far_agent],
+            ..api::remote::Host::default()
+        };
+        host.agents[0].telemetry = Some(windowed("7d", 640));
+        host.remotes.push(api::Remote {
+            destination: "box.example".to_owned(),
+            reached: Some(api::remote::Reached::Host(far)),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+
+        let remote = Machine::Remote("box.example".parse().unwrap());
+        let shown: Vec<(agents::Harness, u16)> = app
+            .sidebar
+            .live_subscriptions(&remote, wall)
+            .iter()
+            .map(|subscription| {
+                let window = &subscription.windows()[0];
+                (subscription.harness(), window.used_permille.get())
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (agents::Harness::ClaudeCode, 640),
+                (agents::Harness::Codex, 120)
+            ],
+            "this machine's Claude is live, not frozen at what was last heard"
+        );
+    }
+
+    #[test]
+    fn status_bar_keeps_a_subscription_heard_once_its_agents_have_gone() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(160, 12);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let at = |offset| Moment {
+            steady: start + offset,
+            system: system + offset,
+        };
+        let resets_at = system + Duration::from_mins(90);
+        let mut host = busy_host(1, "Work on status bar");
+        host.agents[0].harness = Some(api::Harness::Codex.into());
+        host.agents[0].telemetry = Some(api::AgentTelemetry {
+            usage: Some(api::AgentUsage {
+                windows: vec![api::UsageWindow {
+                    label: "5h".to_owned(),
+                    used_permille: 120,
+                    resets_at: Some(resets_at.into()),
+                }],
+                session_cost_micro_usd: Some(9_000),
+            }),
+            ..api::AgentTelemetry::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(Duration::ZERO));
+        let mut gone = busy_host(1, "Work on status bar");
+        gone.agents.clear();
+        app.handle_at(Event::Daemon(Ok(gone)), at(Duration::from_secs(1)));
+
+        let codex = (agents::Harness::Codex, vec!["5h".to_owned()]);
+        let shown = |offset| subscriptions_shown(&app.status_bar_snapshot(at(offset).system));
+        assert_eq!(shown(Duration::from_secs(1)), [codex]);
+        assert_eq!(
+            shown(Duration::from_mins(90)),
+            [],
+            "what was heard goes once its windows reset"
         );
     }
 
@@ -17647,8 +18308,37 @@ mod tests {
     }
 
     #[test]
+    fn a_flow_started_past_the_limit_says_it_is_queued_and_why() {
+        let started = |status| luned::api::FlowSummary {
+            worktree: 1,
+            flow_name: "default".to_owned(),
+            mode: luned::api::FlowMode::Unattended.into(),
+            harness: luned::api::Harness::ClaudeCode.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "review".to_owned(),
+            badge: "queued".to_owned(),
+            badge_kind: luned::api::FlowBadgeKind::Running.into(),
+            detail: Some(
+                "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
+            ),
+            status: Some(status),
+            ..luned::api::FlowSummary::default()
+        };
+        assert_eq!(
+            queued_note(&started(luned::api::flow_summary::Status::Queued(()))).as_deref(),
+            Some("flow queued, #2 in the queue: this machine runs 4 flows, at its limit of 4")
+        );
+        assert_eq!(
+            queued_note(&started(luned::api::flow_summary::Status::Running(()))),
+            None
+        );
+    }
+
+    #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),
@@ -17847,6 +18537,87 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn a_light_terminal_paints_the_frame_in_light_moonlight() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let dark = painted_buffer(&mut app, 100, 24, now);
+        let worn = |buffer: &Buffer| -> HashSet<ratatui::style::Color> {
+            buffer
+                .content()
+                .iter()
+                .flat_map(|cell| [cell.fg, cell.bg])
+                .filter(|colour| matches!(colour, ratatui::style::Color::Rgb(..)))
+                .collect()
+        };
+        let dark_worn = worn(&dark);
+        assert!(dark_worn.contains(&moonlight::TEXT));
+        assert!(
+            dark_worn
+                .iter()
+                .all(|colour| moonlight::all().contains(colour))
+        );
+
+        let white = answers::Rgb {
+            r: 0xff,
+            g: 0xff,
+            b: 0xff,
+        };
+        assert!(
+            app.answered(Answer::Background(white)),
+            "a light background repaints the frame"
+        );
+        assert!(!app.answered(Answer::Background(white)));
+        let light = painted_buffer(&mut app, 100, 24, now);
+        let light_colours = lune_protocol::moonlight::LIGHT
+            .all()
+            .map(moonlight::colour_of);
+        let light_worn = worn(&light);
+        assert!(light_worn.contains(&moonlight::colour_of(lune_protocol::moonlight::LIGHT.text)));
+        assert!(
+            light_worn
+                .iter()
+                .all(|colour| light_colours.contains(colour)),
+            "{light_worn:?}"
+        );
+        for (dark_cell, light_cell) in dark.content().iter().zip(light.content()) {
+            assert_eq!(dark_cell.symbol(), light_cell.symbol());
+            assert_eq!(dark_cell.modifier, light_cell.modifier);
+        }
+
+        assert!(app.answered(Answer::Background(answers::Rgb {
+            r: 0x1c,
+            g: 0x1b,
+            b: 0x29,
+        })));
+        assert_eq!(painted_buffer(&mut app, 100, 24, now), dark);
+    }
+
+    #[test]
+    fn no_color_paints_no_moonlight_colour() {
+        let mut app = App::new(100, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        app.appearance = moonlight::Appearance::Colourless;
+        let buffer = painted_buffer(&mut app, 100, 24, now);
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .all(|cell| !matches!(cell.fg, ratatui::style::Color::Rgb(..))
+                    && !matches!(cell.bg, ratatui::style::Color::Rgb(..))),
+            "NO_COLOR leaves lune's own colours off"
+        );
+        assert!(
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
+            "NO_COLOR keeps the lit rows in reverse"
+        );
     }
 
     #[test]
@@ -19106,7 +19877,7 @@ mod tests {
         );
         let status = app.sidebar.status_bar(
             &RightTarget::None,
-            None,
+            &subscriptions::Heard::default(),
             None,
             statusbar::BarFocus::View {
                 mode: statusbar::Mode::Normal,
@@ -22857,6 +23628,370 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    #[test]
+    fn hands_free_turns_on_from_the_menu_with_speak_answers_and_keeps_it() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        for (free, said) in [(true, "hands-free is on"), (false, "hands-free is off")] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+            assert_eq!(asked, Asked::TalkHandsFree);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            let folder = talk::Folder::at(root.clone());
+            assert_eq!(folder.hands_free().unwrap(), free);
+            assert!(folder.speaks().unwrap(), "hands-free speaks its answers");
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            assert!(told.contains(said), "{told}");
+        }
+        assert!(
+            !app.hands_free.talk.on(),
+            "a lune that does not hold the voice does not listen"
+        );
+    }
+
+    #[test]
+    fn talk_s_claude_code_session_is_found_by_its_folder() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        assert_eq!(app.sidebar.talk_agent(), None);
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let (key, status) = app.sidebar.talk_agent().expect("Talk's agent is seen");
+        assert_eq!(key.id.get(), 30);
+        assert_eq!(status, lune_protocol::agent_status::AgentStatus::Idle);
+        app.sidebar
+            .talk_at(Dir::parse("/s/lune/Elsewhere").unwrap());
+        assert_eq!(app.sidebar.talk_agent(), None);
+    }
+
+    fn hands_free_listening(app: &mut App, mic: Mic) -> NonZeroU64 {
+        assert!(app.hands_free.talk.turn(true));
+        app.hands_free.interrupts = mic == Mic::Over;
+        if matches!(mic, Mic::Controls | Mic::Over) {
+            assert!(
+                app.hands_free
+                    .talk
+                    .seen(true, Talking::Ended, Instant::now())
+            );
+        }
+        assert_eq!(app.hands_free.talk.mic(app.hands_free.interrupts), mic);
+        let number = app.next_dictation();
+        let (listening, _stop) = Listening::new();
+        app.hands_free.ear = Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        });
+        number
+    }
+
+    #[test]
+    fn what_hands_free_hears_is_typed_into_talk_and_it_thinks_until_sent() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        let words = Spoken::Words("What needs".to_owned());
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: words,
+            },
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "words go on until they pause"
+        );
+
+        let said = Spoken::Ended(Ok("What needs me today?".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: said,
+            },
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkSend { key, said }] if key.id.get() == 30 && said == "What needs me today?"
+            ),
+            "{effects:?}"
+        );
+        assert!(
+            app.hands_free.ear.is_none(),
+            "the mic is closed while Talk thinks"
+        );
+        assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Thinking));
+        app.handle_at(Event::TalkSent(Ok(())), now);
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Closed);
+        assert_eq!(
+            app.status_bar_snapshot(now.system).talk,
+            Some(hands_free::Mark::Thinking)
+        );
+    }
+
+    #[test]
+    fn hands_free_with_no_talk_session_types_nothing_and_listens_on() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        let said = Spoken::Ended(Ok("Brief me.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: said,
+            },
+            now,
+        );
+        assert!(app.take_effects().is_empty());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("open Talk"), "{told}");
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Turn);
+    }
+
+    #[test]
+    fn hands_free_drops_what_it_hears_while_reading_and_stops_when_told() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let _ = app.take_effects();
+        let number = hands_free_listening(&mut app, Mic::Controls);
+        let echo = Spoken::Ended(Ok("Two pull requests need you.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: echo,
+            },
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "its own reading is never sent"
+        );
+        assert!(app.hands_free.talk.on());
+
+        let number = hands_free_listening_again(&mut app, Mic::Controls);
+        let off = Spoken::Ended(Ok("Stop listening.".to_owned()));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: off,
+            },
+            now,
+        );
+        assert!(!app.hands_free.talk.on());
+        assert!(app.hands_free.ear.is_none());
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_speech_model_that_does_not_come_turns_hands_free_off_once() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        assert!(app.hands_free.talk.turn(true));
+        let ended = Fetched::Ended(Err("offline".to_owned()));
+        app.handle_at(Event::Fetched(ended), now);
+        assert!(!app.hands_free.talk.on(), "no fetch is tried again");
+        let told = app
+            .sidebar
+            .notices()
+            .newest()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(told.contains("hands-free is off"), "{told}");
+        assert!(told.contains("offline"), "{told}");
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
+            ),
+            "{effects:?}"
+        );
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        for effect in effects {
+            app.queue_effect(effect);
+        }
+        runner.perform(&mut app, &mut Vec::new(), now).unwrap();
+        assert_eq!(
+            app.sidebar.notices().newest().unwrap_or_default(),
+            told,
+            "the turn off is told once"
+        );
+    }
+
+    fn hands_free_listening_again(app: &mut App, mic: Mic) -> NonZeroU64 {
+        let number = app.next_dictation();
+        let (listening, _stop) = Listening::new();
+        app.hands_free.ear = Some(Ear {
+            number,
+            mic,
+            _listening: listening,
+        });
+        number
+    }
+
+    #[test]
+    fn talk_interrupt_toggles_from_the_menu_and_keeps_the_choice() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let default = voiced::ECHO_CANCELLATION;
+        for expected in [!default, default] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkInterrupt, agent, now.system);
+            assert_eq!(asked, Asked::TalkInterrupt);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            let folder = talk::Folder::at(root.clone());
+            assert_eq!(folder.interrupts(default).unwrap(), expected);
+            assert_eq!(app.hands_free.interrupts, expected);
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            let want = if expected {
+                "interrupt reading is on"
+            } else {
+                "interrupt reading is off"
+            };
+            assert!(told.contains(want), "{told}");
+        }
+    }
+
+    #[test]
+    fn speaking_over_a_reading_keeps_the_ear_and_sends_the_next_turn() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Speaking));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        assert_eq!(
+            app.hands_free.talk.mark(),
+            Some(hands_free::Mark::Listening),
+            "cutting in moves from speaking to listening"
+        );
+        let ear = app
+            .hands_free
+            .ear
+            .as_ref()
+            .expect("the same ear stays open to capture the rest of the turn");
+        assert_eq!((ear.number, ear.mic), (number, Mic::Turn));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::Ended(Ok("Wait, merge 1201 first.".to_owned())),
+            },
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkSend { key, said }] if key.id.get() == 30 && said == "Wait, merge 1201 first."
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn speaking_over_a_reading_stops_the_voice_holder() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        let mut peers = peers::VoicePeers::default();
+        let stopped = |peers: &mut peers::VoicePeers| {
+            let mut stopped = false;
+            while let Ok(event) = holder_heard.try_recv() {
+                match event {
+                    Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) => {
+                        peers.heard(number, peered);
+                    }
+                    Event::StopAloud(_) => stopped = true,
+                    _ => {}
+                }
+            }
+            stopped
+        };
+        lune_waits::eventually("the peer reaches the voice holder", || {
+            let _ = stopped(&mut peers);
+            matches!(app.desktop.reader(), Reader::Another(_)).then_some(())
+        });
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        lune_waits::eventually("cutting in stops the reading", || {
+            stopped(&mut peers).then_some(())
+        });
+    }
+
     #[cfg(feature = "voice")]
     #[test]
     fn a_key_in_talk_stops_the_reading_and_a_key_elsewhere_does_not() {
@@ -22942,6 +24077,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
         let now = Moment::now();
         let mut host = busy_host(2, "work");
         let made_at = Some(prost_types::Timestamp::default());
@@ -23035,12 +24171,12 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
         assert!(app.viewed().is_some_and(Viewed::showing_dashboard));
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        assert!(shown.contains("Needs you (1)"), "{shown}");
-        assert!(
-            shown.contains("● asks first · lune/issue-7 · blocked (input)"),
-            "{shown}"
-        );
-        assert!(shown.contains("● work · lune/main · working"), "{shown}");
+        assert!(shown.contains("Needs you 1"), "{shown}");
+        assert!(shown.contains("asks first"), "{shown}");
+        assert!(shown.contains("lune/issue-7"), "{shown}");
+        assert!(shown.contains("waits for input"), "{shown}");
+        assert!(shown.contains("● work"), "{shown}");
+        assert!(shown.contains("lune/main"), "{shown}");
         assert!(shown.contains("hardware not read yet"), "{shown}");
         let _ = app.take_effects();
         app.tick(now);
@@ -23065,19 +24201,41 @@ diff --git a/src/two.rs b/src/two.rs\n\
             now,
         );
         let shown = painted_text(&painted_buffer(&mut app, 140, 30, now)).join("\n");
-        let gauge = |label: &str| {
-            let line = shown.lines().find(|line| line.contains(label));
-            let line = line.unwrap_or_else(|| panic!("no {label} gauge: {shown}"));
-            let read = line.split_once(label).expect("the label is on its line").1;
-            read.split_whitespace()
-                .nth(1)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(gauge(" cpu "), "43%");
-        assert_eq!(gauge(" mem "), "61%");
-        assert_eq!(gauge(" disk "), "30%");
+        assert!(shown.contains("cpu ") && shown.contains("43%"), "{shown}");
+        assert!(shown.contains("mem ") && shown.contains("61%"), "{shown}");
+        assert!(
+            shown.contains("disk  30%") || shown.contains("disk 30%"),
+            "{shown}"
+        );
 
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Tab,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::PageUp,
+            KeyModifiers::NONE,
+            now,
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+            now,
+        );
         press_key(
             &mut app,
             &mut terminal,
@@ -23088,7 +24246,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(
             app.viewed().map(Viewed::worktree),
             WorktreeId::of(200),
-            "Enter on the waiting agent goes to its worktree"
+            "Tab/PgDn/PgUp/Shift-Tab stayed on the dashboard and returned to Needs you, then Enter jumped"
         );
     }
 

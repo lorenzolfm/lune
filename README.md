@@ -31,16 +31,33 @@ and on the others you watch, and what the agent in each terminal is doing.
   `Talk` › `New` (`Space k n`) starts a fresh one seeded with the last.
   Talk by voice: in Talk, `Alt r` sends what you said when you stop, and with
   `Talk` › `Speak answers` (`Space k s`) on, each answer is read aloud as it
-  finishes, without its links and long ids. A key in Talk, or `Alt r`, stops
-  the reading.
+  finishes, without its links and long ids. Talk's agent is told so on every
+  turn and answers for listening: short, the most important thing first. A
+  long answer is read up to about 55 seconds, then "the rest is on screen". A
+  key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
+  (`Space k h`) talks back and forth with no keys, whatever view is on screen:
+  the lune that reads aloud listens, sends what you said to Talk when you stop,
+  closes the mic while Talk works, and listens again once its answer is read.
+  The status bar says listening, thinking or speaking. Say "stop" or "quiet" to
+  stop a reading, and "stop listening" to turn it off. `Talk` › `Interrupt
+  reading` (`Space k i`, on by default on macOS where voice processing echo
+  cancellation is available, off elsewhere) lets you speak over a reading to
+  stop it and send what you say as the next turn.
 - **Sidebar sections**: a tab strip splits the sidebar into Work (the tree),
   Flows (every flow by needs you, running, landing and done today), Reviews
-  (what `lune review` reviewed, by what is next for it) and Dashboard; `1`–`4`
-  or `Tab` switch them, and a count says how many need you.
-- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) shows what needs you,
-  agents, flows and pull requests across every watched machine, with hardware
-  gauges, sparklines, usage windows and session spend; `Enter` jumps to the
-  selected view, worktree or machine.
+  (what `lune review` reviewed, by what is next for it), Dashboard and
+  Orchestrators. Keys `1`–`5` pick a tab, and a count says how many need you.
+- **Dashboard**: `Layout` › `Dashboard` (`Space l d`) ranks six sections by
+  urgency — Needs you, Flows, Agents, Pull requests, Usage (quota meters with
+  pace markers and spend by project) and Machines (CPU/memory meters and 3m
+  sparkline) — with each item shown once, `Tab` / `Shift Tab` between sections,
+  `j`/`k` and `PgUp`/`PgDn` to move and scroll, and `Enter` to open an item or
+  unfold `+ N` rows.
+- **Status bar**: the bottom line tells you about the view you are on (its
+  project, worktree, branch, pull request and agent), the machine's hardware,
+  and how much of each AI subscription you have used: the focused agent's
+  limits first, then every other harness in use under its icon, each window
+  with the time until it resets.
 - **Pull request reviews and follow-ups**: `lune review` (or `Review` › `From
   link…`, `Space r l`) runs multi-skill audits and triages them into a
   `Findings` view (`Review` › `Findings`, `Space r f`, or `o` in the sidebar) to
@@ -57,12 +74,21 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
-  Flows run on `claude`, `pi` and `agy` (not `codex` yet).
+  Flows run on `claude`, `pi` and `agy` (not `codex` yet). `[running_flows]`
+  in `config.toml` caps how many run at once on the machine (`machine_max`)
+  and in one project (`project_max`); flows past a cap wait, `queued`, and
+  start oldest first as running ones end.
 - **Journal**: luned keeps one event per thing that matters, as flows starting,
   pausing and landing, pull requests opening, failing checks and merging,
   agents waiting on you and ending, and reviews and ACKs posted.
   `lune journal [--since 2h] [--kind <kind>…] [--json]` reads it, oldest first,
   from this machine and every other one reached.
+- **Orchestrators**: `lune orchestrate <project>` and `lune orchestrate --main`
+  start agents that keep projects shipping, paced by luned, and taught by the
+  `lune-orchestrator` skill. They note each pass with `lune journal note`, and
+  ask you for what only you can do with `lune needs "<what>" --do "<action>"`:
+  said aloud once per cause, and shown in the Dashboard's Needs you, the tray
+  and Talk's brief until `lune needs --done <id>`.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
   `lune forward <open|ls|ports|close>` list listening TCP ports inside remote
   terminals on demand, forward them to localhost over luned's ssh bridge, and
@@ -190,14 +216,16 @@ A strip of tabs under the sidebar's title splits it into sections: **Work**
 every machine, grouped into needs you, running, landing and done today, each
 with its worktree, step and how long it has been there), **Reviews** (the pull
 requests `lune review` reviewed, grouped into findings to act on, ready to
-post, posted and ACKed) and **Dashboard** (opens the dashboard view). A count
-beside a section's name says how many there need you. In Normal in the
-sidebar, `1`, `2`, `3` and `4` pick a section, `Tab` and `Shift Tab` step to
-the next one and the one before, and a click on a tab picks it; so do `Space l
-w`, `Space l f`, `Space l r` and `Space l d`. `Enter` on a flow goes to its
-worktree and on a review opens its findings, and `y y` yanks the flow's or the
-review's pull request link. Each section keeps its own cursor and scroll, and
-the sidebar opens on the section it showed last.
+post, posted and ACKed), **Dashboard** (opens the dashboard view) and
+**Orchestrators** (main first, then each project's orchestrator with its agent
+status, last pass and active flow count). A count beside a
+section's name says how many there need you. In Normal in the sidebar, `1`
+through `5` pick a section. `Tab` and `Shift Tab` cycle through the lists.
+Click a tab or use `Space l w`, `Space l f`, `Space l r`, `Space l d` or
+`Space l o`. The sections are also in the command palette (`Cmd+K`).
+`Enter` opens the selected orchestrator's view, a flow's worktree or a review's
+findings. `y y` yanks the flow's or the review's pull request link. Each list keeps
+its own cursor and scroll, and the sidebar opens on the list it showed last.
 
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text

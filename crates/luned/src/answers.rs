@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 
 use crate::api::{WaitingResponse, answer_request, waiting_response};
-use crate::choices::{CHOICES_MAX, Choices, Moves, SCREEN_LINES_MAX, Seen};
+use crate::choices::{CHOICES_MAX, Choices, Moves, PromptStyle, SCREEN_LINES_MAX, Seen};
 use crate::log;
 use crate::mux::Failure;
 use crate::mux::own::api::{self as mux, Named, pressed};
@@ -49,6 +50,7 @@ enum Asked {
 #[derive(Debug)]
 pub enum Runs {
     Claude { transcript: Option<PathBuf> },
+    Codex { transcript: Option<PathBuf> },
     Unread(String),
 }
 
@@ -127,16 +129,12 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
     let (asks, said) = match runs {
         Runs::Unread(why) => (Asks::Unread(why.clone()), None),
         Runs::Claude { transcript } => {
-            let asks = match Seen::of(&screen) {
-                Seen::Words => Asks::Words(()),
-                Seen::Menu(menu) => Asks::Menu(waiting_response::Menu {
-                    choices: menu.labels().to_vec(),
-                    chosen: u32::try_from(menu.at()).expect("a menu's choices are few"),
-                }),
-                Seen::TooMany(count) => Asks::Unread(too_many(count)),
-                Seen::Alone(chosen) => Asks::Unread(alone(&chosen)),
-            };
+            let asks = seen_asks(&screen, PromptStyle::Claude);
             (asks, transcript.as_deref().and_then(said_in))
+        }
+        Runs::Codex { transcript } => {
+            let asks = seen_asks(&screen, PromptStyle::Codex);
+            (asks, transcript.as_deref().and_then(codex_said_in))
         }
     };
     Ok(WaitingResponse {
@@ -148,15 +146,20 @@ pub fn waiting(key: TerminalKey, runs: &Runs) -> Result<WaitingResponse, Failure
 }
 
 pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unanswered> {
-    if let Runs::Unread(why) = runs {
-        return Err(Unanswered::Refused(why.clone()));
-    }
+    let style = match runs {
+        Runs::Claude { .. } => PromptStyle::Claude,
+        Runs::Codex { .. } => PromptStyle::Codex,
+        Runs::Unread(why) => return Err(Unanswered::Refused(why.clone())),
+    };
     let Answer { shown, asked } = answer;
     let looked = Terminals.looked(key)?;
     if looked.shown != shown {
         return Err(Unanswered::Changed);
     }
-    match (asked, Seen::of(&tail(&looked.text, SCREEN_LINES_MAX))) {
+    match (
+        asked,
+        Seen::of_style(&tail(&looked.text, SCREEN_LINES_MAX), style),
+    ) {
         (Asked::Escape, _) => press(key, shown, vec![named_key(Named::Escape)]),
         (Asked::Text(_) | Asked::Choice { .. }, Seen::TooMany(count)) => {
             Err(Unanswered::Refused(too_many(count)))
@@ -172,7 +175,7 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
         (Asked::Text(text), Seen::Words) => {
             let pasted = pressed::Event::Paste(mux::Paste { text });
             press(key, shown, vec![pasted])?;
-            entered_after_paste(key)
+            entered_after_paste(key, style)
         }
         (Asked::Choice { .. }, Seen::Words) => Err(Unanswered::Refused(
             "the screen shows no choices".to_owned(),
@@ -189,9 +192,97 @@ pub fn answer(key: TerminalKey, runs: &Runs, answer: Answer) -> Result<(), Unans
                 moves.len()
             );
             press(key, shown, moves)?;
-            entered_at(key, &menu, index)
+            entered_at(key, &menu, index, style)
         }
     }
+}
+
+const DELIVER_TRIES_MAX: u32 = 8;
+
+const DELIVER_PAUSE: Duration = Duration::from_millis(250);
+
+const _: () = assert!(DELIVER_TRIES_MAX > 0);
+
+pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<(), Unanswered> {
+    if text.trim().is_empty() {
+        return Err(Unanswered::Refused("the prompt is blank".to_owned()));
+    }
+    if text.len() > ANSWER_BYTES_MAX {
+        return Err(Unanswered::Refused(format!(
+            "the prompt is over {ANSWER_BYTES_MAX} bytes"
+        )));
+    }
+    assert_ne!(text.trim(), "");
+    assert!(text.len() <= ANSWER_BYTES_MAX);
+    for attempt in 0..DELIVER_TRIES_MAX {
+        match harness {
+            Harness::ClaudeCode => {
+                let runs = Runs::Claude { transcript: None };
+                let waited = waiting(key, &runs)?;
+                match waited.asks {
+                    Some(waiting_response::Asks::Words(())) => {}
+                    Some(waiting_response::Asks::Menu(_)) => {
+                        return Err(Unanswered::Refused(
+                            "terminal shows a menu instead of its input box".to_owned(),
+                        ));
+                    }
+                    Some(waiting_response::Asks::Unread(why)) => {
+                        return Err(Unanswered::Refused(why));
+                    }
+                    None => {
+                        return Err(Unanswered::Refused(
+                            "luned read nothing from the terminal screen".to_owned(),
+                        ));
+                    }
+                }
+                let answer_req = Answer {
+                    shown: Shown::of(waited.shown),
+                    asked: Asked::Text(text.to_owned()),
+                };
+                match answer(key, &runs, answer_req) {
+                    Ok(()) => return Ok(()),
+                    Err(Unanswered::Changed) => {
+                        if attempt + 1 < DELIVER_TRIES_MAX {
+                            thread::sleep(DELIVER_PAUSE);
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            Harness::Pi | Harness::Antigravity | Harness::Codex => {
+                let looked = Terminals.looked(key)?;
+                let pasted = pressed::Event::Paste(mux::Paste {
+                    text: text.to_owned(),
+                });
+                match press(key, looked.shown, vec![pasted]) {
+                    Ok(()) => return enter_after_raw_paste(key),
+                    Err(Unanswered::Changed) => {
+                        if attempt + 1 < DELIVER_TRIES_MAX {
+                            thread::sleep(DELIVER_PAUSE);
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        }
+    }
+    Err(Unanswered::Changed)
+}
+
+fn enter_after_raw_paste(key: TerminalKey) -> Result<(), Unanswered> {
+    thread::sleep(PASTE_SETTLE);
+    for _ in 0..MOVED_LOOKS_MAX {
+        let looked = Terminals.looked(key)?;
+        match Terminals.pressed(key, looked.shown, vec![named_key(Named::Enter)])? {
+            Pressed::Done => return Ok(()),
+            Pressed::Changed => thread::sleep(MOVED_LOOK),
+        }
+    }
+    Err(Unanswered::LeftUnsent(
+        "the words were pasted and left unsent: the screen changed each time Enter was to be \
+         pressed"
+            .to_owned(),
+    ))
 }
 
 fn press(key: TerminalKey, shown: Shown, events: Vec<pressed::Event>) -> Result<(), Unanswered> {
@@ -201,11 +292,16 @@ fn press(key: TerminalKey, shown: Shown, events: Vec<pressed::Event>) -> Result<
     }
 }
 
-fn entered_at(key: TerminalKey, asked: &Choices, index: usize) -> Result<(), Unanswered> {
+fn entered_at(
+    key: TerminalKey,
+    asked: &Choices,
+    index: usize,
+    style: PromptStyle,
+) -> Result<(), Unanswered> {
     let label = &asked.labels()[index];
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
-        let there = match Seen::of(&tail(&text, SCREEN_LINES_MAX)) {
+        let there = match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {
             Seen::Menu(menu) => menu.at() == index && menu.asks_as(asked),
             Seen::Words | Seen::TooMany(_) | Seen::Alone(_) => false,
         };
@@ -223,11 +319,11 @@ fn entered_at(key: TerminalKey, asked: &Choices, index: usize) -> Result<(), Una
     Err(Unanswered::Refused(why))
 }
 
-fn entered_after_paste(key: TerminalKey) -> Result<(), Unanswered> {
+fn entered_after_paste(key: TerminalKey, style: PromptStyle) -> Result<(), Unanswered> {
     thread::sleep(PASTE_SETTLE);
     for _ in 0..MOVED_LOOKS_MAX {
         let Looked { text, shown } = Terminals.looked(key)?;
-        match Seen::of(&tail(&text, SCREEN_LINES_MAX)) {
+        match Seen::of_style(&tail(&text, SCREEN_LINES_MAX), style) {
             Seen::Words => {}
             Seen::Menu(_) | Seen::TooMany(_) | Seen::Alone(_) => {
                 return Err(Unanswered::LeftUnsent(
@@ -269,8 +365,34 @@ fn tail(text: &str, lines_max: usize) -> String {
     kept
 }
 
+fn seen_asks(screen: &str, style: PromptStyle) -> waiting_response::Asks {
+    use waiting_response::Asks;
+    match Seen::of_style(screen, style) {
+        Seen::Words => Asks::Words(()),
+        Seen::Menu(menu) => Asks::Menu(waiting_response::Menu {
+            choices: menu.labels().to_vec(),
+            chosen: u32::try_from(menu.at()).expect("a menu's choices are few"),
+        }),
+        Seen::TooMany(count) => Asks::Unread(too_many(count)),
+        Seen::Alone(chosen) => Asks::Unread(alone(&chosen)),
+    }
+}
+
 fn said_in(transcript: &Path) -> Option<String> {
     match transcripts::last_said(transcript, SAID_CHARS_MAX) {
+        Ok(said) => said,
+        Err(error) => {
+            log::say(&format!(
+                "{} is unread, so no last words: {error}",
+                transcript.display()
+            ));
+            None
+        }
+    }
+}
+
+fn codex_said_in(transcript: &Path) -> Option<String> {
+    match transcripts::codex_last_said(transcript, SAID_CHARS_MAX) {
         Ok(said) => said,
         Err(error) => {
             log::say(&format!(

@@ -1,20 +1,51 @@
 import LunePhone
 import SwiftUI
+import UIKit
 
 enum Palette {
-    private static let moon = moonlight()
-    static let ink = Color(moon.ink)
-    static let text = Color(moon.text)
-    static let surface = Color(moon.surface)
-    static let lifted = Color(moon.lifted)
-    static let red = Color(moon.red)
-    static let green = Color(moon.green)
-    static let yellow = Color(moon.yellow)
-    static let mute = Color(moon.mute)
-    static let accent = Color(moon.accent)
+    nonisolated private static func theme(_ traits: UITraitCollection) -> Moonlight {
+        moonlight(
+            scheme: traits.userInterfaceStyle == .light ? .light : .dark,
+            contrast: traits.accessibilityContrast == .high ? .increased : .standard
+        )
+    }
+
+    nonisolated private static func adapting(
+        _ pick: @escaping @Sendable (Moonlight) -> Rgb
+    ) -> Color {
+        Color(uiColor: UIColor { traits in UIColor(pick(theme(traits))) })
+    }
+
+    static let ink = adapting(\.ink)
+    static let text = adapting(\.text)
+    static let surface = adapting(\.surface)
+    static let lifted = adapting(\.lifted)
+    static let red = adapting(\.red)
+    static let green = adapting(\.green)
+    static let yellow = adapting(\.yellow)
+    static let blue = adapting(\.blue)
+    static let mauve = adapting(\.mauve)
+    static let cyan = adapting(\.cyan)
+    static let peach = adapting(\.peach)
+    static let mute = adapting(\.mute)
+    static let accent = adapting(\.accent)
+
+    static func hue(_ hue: MoonlightHue) -> Color {
+        switch hue {
+        case .red: red
+        case .green: green
+        case .yellow: yellow
+        case .blue: blue
+        case .mauve: mauve
+        case .cyan: cyan
+        case .peach: peach
+        case .mute: mute
+        case .accent: accent
+        }
+    }
 
     static func flow(_ state: FlowState) -> Color {
-        Color(flowHue(state: state))
+        hue(flowHue(state: state))
     }
 
     static func status(waits: Bool) -> Color {
@@ -39,6 +70,10 @@ extension View {
             .scrollContentBackground(.hidden)
             .background(Palette.ink.ignoresSafeArea())
     }
+
+    func touchTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
 }
 
 extension Color {
@@ -46,5 +81,13 @@ extension Color {
         self.init(
             red: Double(rgb.red) / 255, green: Double(rgb.green) / 255,
             blue: Double(rgb.blue) / 255)
+    }
+}
+
+extension UIColor {
+    nonisolated convenience init(_ rgb: Rgb) {
+        self.init(
+            red: CGFloat(rgb.red) / 255, green: CGFloat(rgb.green) / 255,
+            blue: CGFloat(rgb.blue) / 255, alpha: 1)
     }
 }

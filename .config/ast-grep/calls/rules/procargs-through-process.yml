@@ -3,6 +3,7 @@ language: rust
 files:
   - crates/**
 ignores:
+  - crates/macos-proc/src/lib.rs
   - crates/luned/src/process/macos.rs
   - crates/mux/src/process/macos.rs
 message: >-
@@ -10,7 +11,11 @@ message: >-
   process::environ, or lune-mux's process::argv: they bound it by
   lune_protocol::process::EXEC_STRINGS_BYTES_MAX and parse it with
   laid_in_procargs, which reads argc arguments, empty ones too, before it
-  looks at the environment.
+  looks at the environment. lune_macos_proc::procargs takes any bound and
+  parses nothing, so only those two files call it.
 rule:
-  kind: identifier
-  regex: ^KERN_PROCARGS2$
+  any:
+    - kind: identifier
+      regex: ^KERN_PROCARGS2$
+    - kind: scoped_identifier
+      regex: ^lune_macos_proc::procargs$

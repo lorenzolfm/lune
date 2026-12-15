@@ -255,6 +255,7 @@ pub struct Written {
     pub resume_reports: VecDeque<Vec<u8>>,
     pub copied: Option<ClipboardOp>,
     pub pushed: Pushed,
+    pub resized: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +393,7 @@ impl Screen {
             resume_reports,
             copied,
             pushed,
+            resized: resized_back,
         })
     }
 
@@ -2032,5 +2034,15 @@ mod tests {
             let expected_glyphs: Vec<&Glyph> = expected.cells().iter().map(|c| &c.glyph).collect();
             assert_eq!(actual_glyphs, expected_glyphs);
         }
+    }
+
+    #[test]
+    fn program_triggered_resize_sets_written_resized() {
+        let mut screen = scrolling(10, 5);
+        assert!(!screen.write(b"hello\r\n").unwrap().resized);
+        assert!(screen.write(b"\x1b[?40h\x1b[?3hwide").unwrap().resized);
+        assert!(!screen.write(b"after\r\n").unwrap().resized);
+        assert!(screen.write(b"\x1b[?3l").unwrap().resized);
+        assert!(!screen.write(b"done\r\n").unwrap().resized);
     }
 }

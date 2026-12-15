@@ -178,6 +178,7 @@ pub enum StepHarness {
     Claude,
     Pi,
     Agy,
+    Codex,
 }
 
 impl StepHarness {
@@ -187,6 +188,7 @@ impl StepHarness {
             StepHarness::Claude => FlowHarness::ClaudeCode,
             StepHarness::Pi => FlowHarness::Pi,
             StepHarness::Agy => FlowHarness::Antigravity,
+            StepHarness::Codex => FlowHarness::Codex,
         }
     }
 
@@ -342,6 +344,7 @@ pub use lune_domain::flows::StepPromptText as Prompt;
 
 enum LineItem {
     Line(String),
+    StderrTrustPrompt(luned::choices::TrustPrompt),
     Eof,
     Error(io::Error),
 }
@@ -380,6 +383,7 @@ impl Stopping {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Unfinished {
     StoppedByFlow(String),
     TimedOut(NonZeroU64),
@@ -388,6 +392,7 @@ enum Unfinished {
         limit_secs: NonZeroU64,
     },
     Auth(String),
+    TrustPrompt(String),
     Said(String),
     Reported(StepSaid),
     UnreadableReport(String),
@@ -404,6 +409,7 @@ impl Unfinished {
                 limit_secs: *limit_secs,
             }),
             Unfinished::Auth(why) => Some(StepFailure::auth(why)),
+            Unfinished::TrustPrompt(why) => Some(StepFailure::trust_prompt(why)),
             Unfinished::Said(why) | Unfinished::UnreadableReport(why) => {
                 Some(StepFailure::said(why))
             }
@@ -415,13 +421,17 @@ impl Unfinished {
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unfinished::Auth(why) | Unfinished::Said(why) | Unfinished::UnreadableReport(why)
+            Unfinished::Auth(why)
+            | Unfinished::TrustPrompt(why)
+            | Unfinished::Said(why)
+            | Unfinished::UnreadableReport(why)
                 if why.trim().is_empty() =>
             {
                 f.write_str(STEP_SAID_NOTHING)
             }
             Unfinished::StoppedByFlow(why)
             | Unfinished::Auth(why)
+            | Unfinished::TrustPrompt(why)
             | Unfinished::Said(why)
             | Unfinished::UnreadableReport(why) => f.write_str(why),
             Unfinished::Reported(why) => f.write_str(why.as_str()),
@@ -831,7 +841,7 @@ fn parse_step_session(
             let out = match (harness, session_out) {
                 (_, None) => InitialSessionOut::None,
                 (StepHarness::Pi, Some(path)) => InitialSessionOut::Fixed(path),
-                (StepHarness::Claude | StepHarness::Agy, Some(path)) => {
+                (StepHarness::Claude | StepHarness::Agy | StepHarness::Codex, Some(path)) => {
                     InitialSessionOut::UpdateFromStream(path)
                 }
             };
@@ -946,6 +956,18 @@ pub fn build_command(
             }
             command.args(["-p", "--", prompt.as_str()]);
         }
+        StepHarness::Codex => {
+            command.args(["exec", "--json", "--color", "never"]);
+            if let Some(guard) = review_guard {
+                guard.apply_harness_args(&mut command);
+            } else {
+                command.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            if let Some(id) = resume_handle {
+                command.args(["resume", id.as_str()]);
+            }
+            command.args(["--", prompt.as_str()]);
+        }
     }
     if let Some(guard) = review_guard {
         guard.apply_env(&mut command);
@@ -1041,6 +1063,7 @@ enum TurnParser {
     ClaudeCode,
     Antigravity(agy_tools::AgyToolSteps),
     Pi,
+    Codex { saw_error: bool },
 }
 
 impl TurnParser {
@@ -1049,6 +1072,7 @@ impl TurnParser {
             StepHarness::Claude => TurnParser::ClaudeCode,
             StepHarness::Agy => TurnParser::Antigravity(agy_tools::AgyToolSteps::default()),
             StepHarness::Pi => TurnParser::Pi,
+            StepHarness::Codex => TurnParser::Codex { saw_error: false },
         }
     }
 }
@@ -1106,6 +1130,7 @@ fn run_turn(
     let stderr = child.stderr.take().expect("spawned child has piped stderr");
 
     let (line_tx, line_rx) = mpsc::sync_channel::<LineItem>(LINE_QUEUE_MAX);
+    let stderr_line_tx = line_tx.clone();
     let stdout_thread = thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(TURN_BYTES_MAX));
         for _ in 0..LINES_PER_TURN_MAX {
@@ -1128,7 +1153,7 @@ fn run_turn(
 
     let (stderr_tx, stderr_rx) = mpsc::sync_channel::<io::Result<String>>(1);
     thread::spawn(move || {
-        let drained = drain_stderr(stderr);
+        let drained = drain_stderr(stderr, Some(&stderr_line_tx));
         let _receiver_left = stderr_tx.send(drained);
     });
 
@@ -1166,12 +1191,14 @@ fn run_turn(
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
-                failure = heard_line(step, &line, &mut heard, renderer)
-                    .err()
-                    .map(Unfinished::Said);
+                failure = heard_line(step, &line, &mut heard, renderer).err();
                 if failure.is_some() {
                     break;
                 }
+            }
+            Ok(LineItem::StderrTrustPrompt(prompt)) => {
+                failure = Some(Unfinished::TrustPrompt(prompt.describe(harness.program())));
+                break;
             }
             Ok(LineItem::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 ended = true;
@@ -1240,6 +1267,8 @@ fn run_turn(
     .map_err(|why| {
         if step_harness == StepHarness::Agy && luned::agy_auth::is_auth_error(&why) {
             Unfinished::Auth(why)
+        } else if let Some(prompt) = luned::choices::detect_trust_prompt_text(&why) {
+            Unfinished::TrustPrompt(prompt.describe(harness.program()))
         } else {
             Unfinished::Said(why)
         }
@@ -1285,11 +1314,18 @@ fn heard_line(
     line: &str,
     heard: &mut Heard<'_>,
     renderer: &mut Renderer<impl Write>,
-) -> Result<(), String> {
-    match heard.parser.parse_line(line)? {
+) -> Result<(), Unfinished> {
+    match heard.parser.parse_line(line).map_err(Unfinished::Said)? {
         ParsedLine::Ignored => {}
         ParsedLine::MalformedJson => heard.unparsed_lines += 1,
-        ParsedLine::PlainText(text) => renderer.block(text),
+        ParsedLine::PlainText(text) => {
+            renderer.block(text);
+            if let Some(prompt) = luned::choices::detect_trust_prompt_text(text) {
+                return Err(Unfinished::TrustPrompt(
+                    prompt.describe(step.target.harness().into_harness().program()),
+                ));
+            }
+        }
         ParsedLine::Events(events) => {
             assert!(events.len() <= EVENTS_PER_LINE_MAX);
             for event in events {
@@ -1297,12 +1333,12 @@ fn heard_line(
                     StreamEvent::SessionId(raw) => {
                         if let StreamSessionCapture::Waiting(path) = heard.session_capture {
                             let id = SessionId::parse(&raw).map_err(|why| {
-                                format!(
+                                Unfinished::Said(format!(
                                     "{} reported an unusable session id: {why}",
                                     step.target.harness().into_harness().program()
-                                )
+                                ))
                             })?;
-                            write_session_id(path, &id)?;
+                            write_session_id(path, &id).map_err(Unfinished::Said)?;
                             heard.session_capture = StreamSessionCapture::Done;
                         }
                     }
@@ -1334,13 +1370,18 @@ fn heard_line(
             }
         }
     }
-    renderer.failure()
+    renderer.failure().map_err(Unfinished::Said)
 }
 
-fn drain_stderr(mut stderr: impl io::Read) -> io::Result<String> {
+fn drain_stderr(
+    mut stderr: impl io::Read,
+    notify: Option<&mpsc::SyncSender<LineItem>>,
+) -> io::Result<String> {
     let mut captured = Vec::new();
     let mut scratch = [0u8; STDERR_DRAIN_CHUNK_BYTES];
     let mut ended = false;
+    let mut notified = false;
+    let mut pending_prompt: Option<luned::choices::TrustPrompt> = None;
     for _ in 0..STDERR_DRAIN_CHUNKS_MAX {
         let read = stderr.read(&mut scratch)?;
         if read == 0 {
@@ -1348,7 +1389,30 @@ fn drain_stderr(mut stderr: impl io::Read) -> io::Result<String> {
             break;
         }
         let room = STDERR_BYTES_MAX.saturating_sub(captured.len());
-        captured.extend_from_slice(&scratch[..read.min(room)]);
+        let added = read.min(room);
+        captured.extend_from_slice(&scratch[..added]);
+        if let Some(tx) = notify
+            && !notified
+        {
+            if pending_prompt.is_none() && added > 0 {
+                let text = String::from_utf8_lossy(&captured);
+                pending_prompt = luned::choices::detect_trust_prompt_text(&text);
+            }
+            if let Some(prompt) = pending_prompt {
+                match tx.try_send(LineItem::StderrTrustPrompt(prompt)) {
+                    Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                        notified = true;
+                        pending_prompt = None;
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {}
+                }
+            }
+        }
+    }
+    if let (Some(tx), Some(prompt)) = (notify, pending_prompt)
+        && !notified
+    {
+        let _closed_or_full = tx.try_send(LineItem::StderrTrustPrompt(prompt));
     }
     assert!(captured.len() <= STDERR_BYTES_MAX);
     if !ended {
@@ -1846,6 +1910,12 @@ impl TurnParser {
                 };
                 parse_pi(&record)
             }
+            TurnParser::Codex { saw_error } => {
+                let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+                    return Ok(ParsedLine::MalformedJson);
+                };
+                parse_codex(&record, saw_error)
+            }
         };
         assert!(events.len() <= EVENTS_PER_LINE_MAX);
         if events.is_empty() {
@@ -1854,6 +1924,125 @@ impl TurnParser {
             Ok(ParsedLine::Events(events))
         }
     }
+}
+
+fn parse_codex(record: &Value, saw_error: &mut bool) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    match record["type"].as_str() {
+        Some("thread.started") => {
+            if let Some(id) = nonempty_str(&record["thread_id"]) {
+                events.push(StreamEvent::SessionId(id.to_owned()));
+            }
+        }
+        Some("turn.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+        }
+        Some("item.started") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+            let item = &record["item"];
+            match item["type"].as_str() {
+                Some("command_execution") => {
+                    let detail = nonempty_str(&item["command"])
+                        .map(|cmd| single_line_preview(cmd, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "bash".to_owned(),
+                        detail,
+                    });
+                }
+                Some("file_change") => {
+                    let detail = item["changes"]
+                        .as_array()
+                        .and_then(|changes| changes.first())
+                        .and_then(|change| nonempty_str(&change["path"]))
+                        .map(|path| single_line_preview(path, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "edit".to_owned(),
+                        detail,
+                    });
+                }
+                Some("mcp_tool_call") => {
+                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
+                    events.push(StreamEvent::ToolUse { name, detail: None });
+                }
+                Some("web_search") => {
+                    let detail = nonempty_str(&item["query"])
+                        .map(|query| single_line_preview(query, DETAIL_CHARS_MAX));
+                    events.push(StreamEvent::ToolUse {
+                        name: "web_search".to_owned(),
+                        detail,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some("item.completed") => {
+            let item = &record["item"];
+            match item["type"].as_str() {
+                Some("agent_message") => {
+                    if let Some(text) = nonempty_str(&item["text"]) {
+                        if *saw_error {
+                            *saw_error = false;
+                            events.push(StreamEvent::Retried);
+                        }
+                        events.push(StreamEvent::TextBlock(text.to_owned()));
+                    }
+                }
+                Some("command_execution") => {
+                    let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        || item["status"].as_str() == Some("failed");
+                    if failed {
+                        events.push(StreamEvent::ToolResult {
+                            name: Some("bash".to_owned()),
+                            is_error: true,
+                        });
+                    }
+                }
+                Some("file_change") if item["status"].as_str() == Some("failed") => {
+                    events.push(StreamEvent::ToolResult {
+                        name: Some("edit".to_owned()),
+                        is_error: true,
+                    });
+                }
+                Some("mcp_tool_call") if item["status"].as_str() == Some("failed") => {
+                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
+                    events.push(StreamEvent::ToolResult {
+                        name: Some(name),
+                        is_error: true,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some("turn.completed") => {
+            if *saw_error {
+                *saw_error = false;
+                events.push(StreamEvent::Retried);
+            }
+            events.push(StreamEvent::TurnFinished(Verdict::Succeeded(None)));
+        }
+        Some("turn.failed") => {
+            *saw_error = false;
+            let why = nonempty_str(&record["error"]["message"])
+                .or_else(|| nonempty_str(&record["message"]))
+                .map(str::to_owned);
+            events.push(finished(false, why, "codex reported a turn failure"));
+        }
+        Some("error") => {
+            *saw_error = true;
+            let why = nonempty_str(&record["message"])
+                .or_else(|| nonempty_str(&record["error"]["message"]))
+                .map(str::to_owned);
+            events.push(finished(false, why, "codex reported an error"));
+        }
+        _ => {}
+    }
+    events
 }
 
 fn parse_claude(record: &Value) -> Vec<StreamEvent> {
@@ -2439,7 +2628,138 @@ mod tests {
             let told = StepHarness::from_str(word, false);
             assert_eq!(told.map(StepHarness::flow), Ok(flow), "--harness {word}");
         }
-        assert!(StepHarness::from_str(Harness::Codex.program(), false).is_err());
+        assert!(StepHarness::from_str("unknown", false).is_err());
+    }
+
+    #[test]
+    fn codex_step_builds_expected_command_and_parses_exec_json_stream() {
+        let worktree = tempfile::tempdir().unwrap();
+        let standard = build_command(
+            StepTargetRef::Standard(StepHarness::Codex),
+            &prompt("$tigerstyle PR #1"),
+            None,
+        );
+        let args: Vec<&OsStr> = standard.get_args().collect();
+        assert_eq!(standard.get_program(), OsStr::new("codex"));
+        assert_eq!(
+            args,
+            [
+                "exec",
+                "--json",
+                "--color",
+                "never",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--",
+                "$tigerstyle PR #1",
+            ]
+            .map(OsStr::new)
+        );
+
+        let guard = ReviewGuard::prepare(StepHarness::Codex, worktree.path()).unwrap();
+        let review = build_command(
+            StepTargetRef::ReviewOnly(&guard),
+            &prompt("$thermo-nuclear-review"),
+            Some(&session("019a0000-0000-7000-8000-000000000001")),
+        );
+        let review_args: Vec<&OsStr> = review.get_args().collect();
+        assert_eq!(
+            review_args,
+            [
+                "exec",
+                "--json",
+                "--color",
+                "never",
+                "--sandbox",
+                "read-only",
+                "resume",
+                "019a0000-0000-7000-8000-000000000001",
+                "--",
+                "$thermo-nuclear-review",
+            ]
+            .map(OsStr::new)
+        );
+
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"thread.started","thread_id":"019a0000-0000-7000-8000-000000000001"}"#
+            ),
+            vec![StreamEvent::SessionId(
+                "019a0000-0000-7000-8000-000000000001".to_owned()
+            )]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test"}}"#
+            ),
+            vec![StreamEvent::ToolUse {
+                name: "bash".to_owned(),
+                detail: Some("cargo test".to_owned()),
+            }]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"All clear."}}"#
+            ),
+            vec![StreamEvent::TextBlock("All clear.".to_owned())]
+        );
+        assert_eq!(
+            parse_line(StepHarness::Codex, r#"{"type":"turn.completed"}"#),
+            vec![StreamEvent::TurnFinished(Verdict::Succeeded(None))]
+        );
+        assert_eq!(
+            parse_line(
+                StepHarness::Codex,
+                r#"{"type":"turn.failed","error":{"message":"rate limit"}}"#
+            ),
+            vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "rate limit".to_owned()
+            ))]
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let recovered = parser
+            .parse_line(
+                r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Done."}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            recovered,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TextBlock("Done.".to_owned()),
+            ])
+        );
+
+        let mut parser = TurnParser::new(StepHarness::Codex);
+        let err = parser
+            .parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#)
+            .unwrap();
+        assert_eq!(
+            err,
+            ParsedLine::Events(vec![StreamEvent::TurnFinished(Verdict::Failed(
+                "Reconnecting... 1/5".to_owned()
+            ))])
+        );
+        let completed = parser.parse_line(r#"{"type":"turn.completed"}"#).unwrap();
+        assert_eq!(
+            completed,
+            ParsedLine::Events(vec![
+                StreamEvent::Retried,
+                StreamEvent::TurnFinished(Verdict::Succeeded(None)),
+            ])
+        );
     }
 
     #[test]
@@ -3324,5 +3644,79 @@ mod tests {
             !text_path.exists(),
             "truncated text_out must be discarded so it is not promoted as a complete report"
         );
+    }
+
+    #[test]
+    fn heard_line_stops_immediately_on_plain_text_trust_prompt() {
+        let step = StepPlan {
+            target: StepTarget::Standard(StepHarness::Agy),
+            stage: "implement",
+            prompt: Prompt::parse("do work".to_owned()).unwrap(),
+            session: StepSession::Fresh { stream_out: None },
+            report_file: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+            timeout_secs: NonZeroU64::new(60).unwrap(),
+            idle_secs: NonZeroU64::new(IDLE_SECS_DEFAULT).unwrap(),
+        };
+        let mut heard = Heard {
+            session_capture: step.session.stream_capture(),
+            verdict: None,
+            unparsed_lines: 0,
+            parser: TurnParser::new(step.target.harness()),
+        };
+        let mut terminal = Vec::new();
+        let mut renderer = Renderer::new(&mut terminal);
+        let outcome = heard_line(&step, "Trust this folder?", &mut heard, &mut renderer);
+        assert_eq!(
+            outcome,
+            Err(Unfinished::TrustPrompt(
+                "agy stopped at a folder trust prompt".to_owned()
+            ))
+        );
+        assert_eq!(
+            outcome.unwrap_err().failure(),
+            Some(StepFailure::trust_prompt(
+                "agy stopped at a folder trust prompt"
+            ))
+        );
+    }
+
+    #[test]
+    fn drain_stderr_retries_trust_prompt_notification_when_channel_is_full() {
+        struct ChunkedReader<'a> {
+            chunks: &'a [&'a [u8]],
+            index: usize,
+            rx: &'a mpsc::Receiver<LineItem>,
+        }
+        impl io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.index == 1 {
+                    assert!(matches!(self.rx.try_recv(), Ok(LineItem::Line(_))));
+                }
+                let Some(chunk) = self.chunks.get(self.index) else {
+                    return Ok(0);
+                };
+                self.index += 1;
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<LineItem>(1);
+        tx.send(LineItem::Line("queued".to_owned())).unwrap();
+        let reader = ChunkedReader {
+            chunks: &[b"Trust this folder?\n", b"waiting...\n"],
+            index: 0,
+            rx: &rx,
+        };
+        let drained = drain_stderr(reader, Some(&tx)).unwrap();
+        assert!(drained.contains("Trust this folder?"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(LineItem::StderrTrustPrompt(
+                luned::choices::TrustPrompt::FolderTrust
+            ))
+        ));
     }
 }

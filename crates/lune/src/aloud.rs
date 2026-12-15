@@ -22,7 +22,7 @@ use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
 use crate::spots::Spots;
 use crate::voice::{self, Reading, Voice};
-use crate::voiced::Voiced;
+use crate::voiced::{Echo, Voiced};
 
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('u'), KeyModifiers::ALT);
 
@@ -524,6 +524,54 @@ fn path(word: &str) -> bool {
     named && (home || nested)
 }
 
+pub const REST_ON_SCREEN: &str = "The rest is on screen.";
+
+pub fn heard_first(written: &str, bytes_max: usize) -> String {
+    assert!(
+        bytes_max > REST_ON_SCREEN.len() + ". ".len(),
+        "the first part and its end fit"
+    );
+    let whole = heard(written, usize::MAX);
+    if whole.len() <= bytes_max {
+        return whole;
+    }
+    let room = bytes_max - REST_ON_SCREEN.len() - ". ".len();
+    let first = first_part(&whole, room);
+    assert!(first.len() <= room);
+    assert!(whole.starts_with(first), "the first part is read as it is");
+    let mut spoken = first.to_owned();
+    if !spoken.is_empty() {
+        end_sentence(&mut spoken);
+        spoken.push(' ');
+    }
+    spoken.push_str(REST_ON_SCREEN);
+    assert!(spoken.len() <= bytes_max);
+    spoken
+}
+
+fn first_part(whole: &str, bytes_max: usize) -> &str {
+    assert!(whole.len() > bytes_max, "only what does not fit is parted");
+    assert!(
+        !whole.contains("  "),
+        "{whole:?} parts words with one space"
+    );
+    let mut word_end = 0;
+    let mut sentence_end = None;
+    for (at, _) in whole.match_indices(' ') {
+        if at > bytes_max {
+            break;
+        }
+        word_end = at;
+        if whole[..at].ends_with(['.', '!', '?']) {
+            sentence_end = Some(at);
+        }
+    }
+    match sentence_end {
+        Some(end) => &whole[..end],
+        None => whole[..word_end].trim_end_matches([',', ';', ':', ' ']),
+    }
+}
+
 fn within(spoken: &str, bytes_max: usize) -> &str {
     if spoken.len() <= bytes_max {
         return spoken;
@@ -544,6 +592,7 @@ pub struct Aloud {
     model: VoiceModel,
     dictating: bool,
     held: Arc<AtomicBool>,
+    echo: Echo,
     events: Events,
 }
 
@@ -559,7 +608,7 @@ struct Fetching {
 }
 
 impl Aloud {
-    pub fn new(voiced: Voiced, events: Events) -> Aloud {
+    pub fn new(voiced: Voiced, echo: Echo, events: Events) -> Aloud {
         Aloud {
             voiced,
             queue: Queue::default(),
@@ -567,6 +616,7 @@ impl Aloud {
             model: VoiceModel::Unfetched,
             dictating: false,
             held: Arc::default(),
+            echo,
             events,
         }
     }
@@ -710,9 +760,10 @@ impl Aloud {
             text,
         } = self.queue.next(Instant::now())?;
         let held = &self.held;
+        let echo = &self.echo;
         let voice = self
             .voice
-            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held)));
+            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held), echo.clone()));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
         let reading = voice.read(number, spoken, &self.events);
@@ -1019,7 +1070,7 @@ mod tests {
 
     #[cfg(feature = "voice")]
     fn aloud_reading() -> (Aloud, Quiet) {
-        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
         let (reading, quiet) = Reading::new(Arc::clone(&aloud.held));
         let whose = Whose::Selection;
         aloud.queue.now = Some(Now {
@@ -1092,7 +1143,7 @@ mod tests {
     #[cfg(feature = "voice")]
     #[test]
     fn a_button_with_nothing_left_to_do_does_nothing() {
-        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
         for button in [Button::Pause, Button::GoOn] {
             aloud.press(button);
             assert!(!aloud.queue.paused);
@@ -1432,6 +1483,35 @@ mod tests {
         assert_eq!(heard(long, 40), "One sentence here. Another one there.");
         assert_eq!(heard(long, 10), "One senten");
         assert_eq!(heard("ééé", 3), "é");
+    }
+
+    #[test]
+    fn a_long_answer_is_heard_up_to_a_sentence_and_the_rest_is_left_on_screen() {
+        let short = "## Done\n- [#1154](https://x.y/1183) merged.\n";
+        assert_eq!(heard_first(short, 64), heard(short, 64));
+        let long = "One sentence here. Another one there. A third one.";
+        assert_eq!(
+            heard_first(long, long.len() - 1),
+            format!("One sentence here. {REST_ON_SCREEN}")
+        );
+        assert_eq!(heard_first(long, long.len()), long);
+        let unbroken = "words without an end ".repeat(4);
+        assert_eq!(
+            heard_first(&unbroken, 48),
+            format!("words without an end. {REST_ON_SCREEN}"),
+            "a sentence too long to fit is cut between words"
+        );
+        assert_eq!(
+            heard_first(&"x".repeat(80), 30),
+            REST_ON_SCREEN,
+            "a first word too long to fit leaves only the pointer"
+        );
+        let dotted = "It took 1.5 hours to read lune.log and more after that, then a good while longer than we thought.";
+        assert_eq!(
+            heard_first(dotted, 79),
+            format!("It took 1.5 hours to read lune.log and more after that. {REST_ON_SCREEN}"),
+            "a dot inside a word ends no sentence, and a comma before the cut gives way to a stop"
+        );
     }
 
     #[cfg(feature = "voice")]

@@ -54,12 +54,19 @@ lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
+lune journal note "<text>"
+lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
 lune talk --open
 lune talk --new
 lune talk --answered
+lune talk --asked
+lune orchestrate <project> [--harness <claude|pi|agy|codex>]
+lune orchestrate --main [--harness <claude|pi|agy|codex>]
+lune orchestrate --list
+lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -111,7 +118,14 @@ lune update [--mux]
   (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
-  the branch's pull request open. A control the flow does not offer at that moment (its `controls:` line) is
+  the branch's pull request open. `[running_flows]` in `config.toml` caps the
+  flows that run at once: `machine_max` on this machine and `project_max` in
+  one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
+  shows as `queued` with its place in the queue and runs no agent; luned starts
+  the oldest queued flow that fits once a running flow lands, is aborted, or has
+  its pause dismissed. A paused flow keeps its place until then, and one whose
+  notice was dismissed is refused `resume`, `retry`, `skip` and `takeover` while
+  the caps are full. A control the flow does not offer at that moment (its `controls:` line) is
   refused. `pause`, `takeover` and `abort` stop an unattended step that is
   running; `resume`, `retry` and `skip` refuse while a stopped step is still
   ending, so run them again once its view says it ended. `dismiss` clears a
@@ -151,23 +165,54 @@ lune update [--mux]
   paused (with why), resumed, retried, taken over, aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
-  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
+  issues filed, a `lune start --ship` that started no flow (with why),
+  orchestrators' notes, and needs opened and done.
+  `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
   `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
-  `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
+  `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
+  `orchestrator_note`, `needs_you` or `needs_you_done`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
+  `lune journal note "<text>"` writes an `orchestrator_note` for the project of
+  the folder it runs in (`main` in any other folder): what a pass started,
+  resumed, filed, landed and is blocked on, in at most 1024 bytes.
+- `needs` asks the user for what only they can do: `lune needs "<what>" --do
+  "<exact action>"` opens a need for the project of the folder it runs in
+  (`main` elsewhere), journals it as `needs_you`, and reads "<project> needs
+  you: <what>" aloud once. The same words for the same project again, on any
+  later pass, find it open and say nothing. lune shows the open ones in the
+  Dashboard's Needs you and the tray until `lune needs --done <id>` clears
+  one (`needs_you_done`; ids are per machine, so `--on <machine>` clears one
+  that machine keeps). `lune needs` alone lists the open ones, with ids, on
+  this machine and every other one reached (`--on` reads one, `--json` prints
+  one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, and its folder; `--briefed`
+  Code session, whether it speaks its answers, whether it is hands-free (**Talk**
+  => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
+  and listens again once the answer is read), whether speaking over a reading
+  interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
+  echo cancellation is available), and its folder; `--briefed`
   keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
   last, and closes the last one's view. `--answered` is Talk's Stop hook: it
   reads the answer in the hook's JSON on stdin aloud, without links and long
-  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
-  it is off. Don't run it yourself.
+  ids and only up to about 55 seconds, then "the rest is on screen", where
+  **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
+  `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
+  Talk's agent to answer for listening. Don't run either yourself.
+- `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
+  in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
+  in its own state folder (`--harness` picks the harness; Claude Code by default). Its
+  brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
+  `main.md`, and tells it to follow the `lune-orchestrator` skill. luned paces
+  passes on `orchestrators.pass_secs` in `config.toml`
+  (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
+  orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
+  leaves the view open.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
@@ -175,7 +220,10 @@ lune update [--mux]
   [Reset lune](#reset-lune).
 - `info` says which luned, lune-mux and lune run, each one's build and
   protocol level, whether luned is too old or too new for this lune, and which
-  of them runs older than the build installed on PATH.
+  of them runs older than the build installed on PATH, and GitHub's GraphQL or
+  REST quota once under a tenth of it is left. A flow that GitHub refuses for
+  its rate limit waits for the reset and goes on by itself; `lune flow list`
+  shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
@@ -271,10 +319,12 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
-- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
-  needs you, agents, flows and pull requests across every watched machine,
-  hardware gauges and sparklines, usage windows and session spend, with `Enter`
-  jumping to any view, worktree or machine.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
+  urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
+  quota pace markers and project spend bars, and Machines) showing each item in
+  one place; `Tab` and `Shift Tab` switch sections, `PgUp` and `PgDn` scroll
+  the focused section, and `Enter` opens a view, worktree or machine or unfolds
+  a `+ N` row.
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row

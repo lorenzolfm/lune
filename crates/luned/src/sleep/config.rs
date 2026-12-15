@@ -163,7 +163,7 @@ fn parse_after_secs(value: &Value) -> Result<SleepAfter, String> {
     }
 }
 
-fn read_config_file(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_config_file(path: &Path) -> Result<Option<String>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

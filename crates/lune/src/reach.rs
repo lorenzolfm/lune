@@ -16,13 +16,14 @@ use luned::ack::{
 };
 use luned::api::keep_checks_response::{self, failed};
 use luned::api::{
-    AskResponse, BuildsRequest, BuildsResponse, ControlFlowRequest, FlowControl, FlowSummary,
-    HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
+    AnswerRequest, AskResponse, BuildsRequest, BuildsResponse, ControlFlowRequest, FlowControl,
+    FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
     ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
     StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WatchReviewRequest,
+    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
+    answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -71,6 +72,10 @@ const _: () = assert!(
 );
 
 const SLOW: Duration = Duration::from_secs(1);
+
+const TYPINGS_MAX: usize = 8;
+
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
 
 enum AnswerError {
     Refused(String),
@@ -752,6 +757,59 @@ impl Luned {
             }
             slow();
             kept.await
+        })
+    }
+
+    pub fn typed(&mut self, key: TerminalKey, text: &str) -> Result<(), String> {
+        assert!(!text.trim().is_empty(), "something is typed");
+        if text.len() > luned::ANSWER_BYTES_MAX {
+            return Err(format!(
+                "what was said is over the {} bytes lune types",
+                luned::ANSWER_BYTES_MAX
+            ));
+        }
+        let (on, daemon) = (self.asked_on(), self.daemon.clone());
+        let told = self.on.destination();
+        let id = key.id;
+        self.tasks.block_on(async move {
+            for _ in 0..TYPINGS_MAX {
+                let terminal = Some(luned::api::TerminalKey::from(key));
+                let request = WaitingRequest {
+                    on: on.clone(),
+                    terminal,
+                };
+                let waiting = daemon.waiting(luned::ANSWER, request).await;
+                let waiting = waiting.map_err(|unasked| unasked.said(told))?;
+                match waiting.asks {
+                    Some(waiting_response::Asks::Words(())) => {}
+                    Some(waiting_response::Asks::Menu(menu)) => {
+                        let choices = menu.choices.join(", ");
+                        return Err(format!(
+                            "terminal {id} shows a menu ({choices}), so nothing was typed"
+                        ));
+                    }
+                    Some(waiting_response::Asks::Unread(why)) => {
+                        return Err(format!("terminal {id} was not typed into: {why}"));
+                    }
+                    None => return Err("luned said nothing of the screen".to_owned()),
+                }
+                let request = AnswerRequest {
+                    on: on.clone(),
+                    terminal: Some(luned::api::TerminalKey::from(key)),
+                    shown: Some(waiting.shown),
+                    answer: Some(answer_request::Answer::Text(text.to_owned())),
+                };
+                match daemon.answer(luned::ANSWER, request).await {
+                    Ok(()) => return Ok(()),
+                    Err(Unasked::Asked(status)) if status.code() == Code::Aborted => {
+                        tokio::time::sleep(TYPING_PAUSE).await;
+                    }
+                    Err(unasked) => return Err(unasked.said(told)),
+                }
+            }
+            Err(format!(
+                "terminal {id}'s screen changed each of {TYPINGS_MAX} times lune went to type"
+            ))
         })
     }
 

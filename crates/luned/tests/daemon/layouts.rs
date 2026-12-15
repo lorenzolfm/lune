@@ -354,13 +354,8 @@ fn tabs_of(laid: &Laid) -> Vec<Vec<u64>> {
 
 fn kept_grouped(owned: &Owned, worktree: u64) -> Option<Grouped> {
     let persisted = fs::read_to_string(kept(&owned.host)).ok()?;
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .ok()?;
-    let (_, held) = parsed.projects.find(WorktreeId::of(worktree)?)?;
+    let parsed = lune_domain::projects::parse(&persisted).ok()?;
+    let (_, held) = parsed.find(WorktreeId::of(worktree)?)?;
     held.layout().grouped()
 }
 
@@ -1445,7 +1440,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 17,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 18,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
@@ -2141,7 +2136,7 @@ fn a_project_closes_with_each_worktree_s_terminals_and_one_with_none_is_forgotte
 
 #[test]
 fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
-    let changed = "{\"version\": 10, \"projects\": []}\n";
+    let changed = "{\"version\": 17, \"projects\": []}\n";
     for closing in ["view", "worktree", "project"] {
         let owned = Owned::new();
         let (project, worktree, other) = two_in_a_clone(&owned, "clone");
@@ -4667,16 +4662,8 @@ fn revive_view_persists_its_one_view_when_reopening_an_empty_plain_folder() {
 
     let projects_file = owned.host.home.path().join(".local/state/lune/projects");
     let persisted = fs::read_to_string(&projects_file).unwrap();
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .unwrap();
-    let (_, persisted_worktree) = parsed
-        .projects
-        .find(WorktreeId::of(worktree).unwrap())
-        .unwrap();
+    let parsed = lune_domain::projects::parse(&persisted).unwrap();
+    let (_, persisted_worktree) = parsed.find(WorktreeId::of(worktree).unwrap()).unwrap();
     assert_eq!(
         persisted_worktree.layout().grouped(),
         Some(lune_domain::projects::Grouped::Lone),
