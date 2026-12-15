@@ -129,7 +129,7 @@ struct Cli {
     #[arg(
         help = "A project's name, to show it wherever lune starts. In a project of a clone wt \
                 made, a name no project has is a branch: lune shows its worktree, made as \
-                `n w` makes one if there is none. Outside every project, a project of that name \
+                `w n` makes one if there is none. Outside every project, a project of that name \
                 is made of this directory. Without a name, lune shows the worktree of this \
                 directory, or else the one you used last"
     )]
@@ -728,6 +728,42 @@ mod tests {
             exits(stale),
             BTreeSet::from([1, 3, 7]),
             "a code across a line"
+        );
+    }
+
+    #[test]
+    fn cli_help_shortcuts_match_live_actions() {
+        lune_protocol::stamp!();
+        let sub_path = |action: Action| match action.placement() {
+            actions::Placement::Sub { domain, key, .. } => format!("{} {key}", domain.key()),
+            other => panic!("expected sub-path placement for {action:?}, got {other:?}"),
+        };
+        let new_worktree = sub_path(Action::NewWorktree);
+        let new_machine = sub_path(Action::NewMachine);
+
+        let mut root = cli();
+        let root_help = root.render_long_help().to_string();
+        assert!(
+            root_help.contains(&format!("`{new_worktree}`")),
+            "expected root help to contain `{new_worktree}`, got:\n{root_help}"
+        );
+        assert!(
+            !root_help.contains("`n w`"),
+            "root help should not advertise obsolete `n w`:\n{root_help}"
+        );
+
+        let ssh_help = root
+            .find_subcommand_mut("ssh")
+            .expect("ssh subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(
+            ssh_help.contains(&format!("`{new_machine}`")),
+            "expected ssh help to contain `{new_machine}`, got:\n{ssh_help}"
+        );
+        assert!(
+            !ssh_help.contains("`n m`"),
+            "ssh help should not advertise obsolete `n m`:\n{ssh_help}"
         );
     }
 }

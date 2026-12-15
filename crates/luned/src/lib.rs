@@ -78,6 +78,7 @@ pub mod tasks;
 pub mod terminate;
 pub mod theme;
 mod titles;
+pub mod tools;
 mod topics;
 pub mod transcripts;
 pub mod tray_config;

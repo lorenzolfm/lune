@@ -114,7 +114,7 @@ pub enum Command {
     )]
     Bridge,
     #[command(
-        about = "Have luned watch another machine through ssh, as the sidebar's `n m` does: add \
+        about = "Have luned watch another machine through ssh, as the sidebar's `m a` does: add \
                  it to lune's hosts file, and say how the first ssh to it goes, where luned \
                  runs. luned's ssh asks you nothing, so a machine whose host key ssh has yet to \
                  know is reached once you have run `ssh` to it yourself"
