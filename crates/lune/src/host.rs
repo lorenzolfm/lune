@@ -211,6 +211,7 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
+const NO_PROJECTS_HEADING: &str = "No projects open yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -13633,6 +13634,7 @@ impl App {
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
+        let has_projects = self.sidebar.has_projects();
         let mut views_clean = Some(views_clean);
         let (cursor, overlays) = self
             .pane
@@ -13653,7 +13655,7 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views),
+                            None => draw_unshown(buffer, views, has_projects),
                         }
                         (None, Vec::new())
                     }
@@ -13664,7 +13666,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views);
+                draw_unshown(buffer, views, has_projects);
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -13848,7 +13850,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -13857,12 +13859,25 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let hint = format!(
-        "{} or {} on a project's row opens one.",
-        menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
-        menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-    );
-    let lines = [UNSHOWN_HEADING, hint.as_str()];
+    let (heading, hint) = if has_projects {
+        (
+            UNSHOWN_HEADING,
+            format!(
+                "{} or {} on a project's row opens one.",
+                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+            ),
+        )
+    } else {
+        (
+            NO_PROJECTS_HEADING,
+            format!(
+                "{} opens a project, or run lune <path>.",
+                menu::spelled(crate::actions::Action::Projects, Origin::Sidebar),
+            ),
+        )
+    };
+    let lines = [heading, hint.as_str()];
     let rows = u16::try_from(lines.len()).expect("a few rows");
     let top = area.y + area.height.saturating_sub(rows) / 2;
     for (line, y) in lines.iter().zip(top..area.bottom()) {
@@ -28385,6 +28400,40 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    #[test]
+    fn draw_unshown_guides_zero_project_and_with_project_states() {
+        let rendered = |has_projects: bool| -> String {
+            let area = Rect::new(0, 0, 80, 10);
+            let mut buffer = Buffer::empty(area);
+            draw_unshown(&mut buffer, area, has_projects);
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let open_projects = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
+        let zero = rendered(false);
+        assert!(zero.contains(NO_PROJECTS_HEADING), "{zero}");
+        assert!(zero.contains(&open_projects), "{zero}");
+        assert!(zero.contains("lune <path>"), "{zero}");
+        assert!(
+            !zero.contains("on a project's row"),
+            "zero-project state must not point to a nonexistent project row:\n{zero}"
+        );
+
+        let with_projects = rendered(true);
+        assert!(with_projects.contains(UNSHOWN_HEADING), "{with_projects}");
+        assert!(
+            with_projects.contains("on a project's row opens one."),
+            "{with_projects}"
         );
     }
 }

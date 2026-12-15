@@ -34,6 +34,7 @@ use crate::api::{On, PasteRequest, PasteResponse};
 use crate::git::{self, Common, Git, NamedBranch, Symbolic, directory_gone, one_line};
 use crate::program::{self, Ran};
 use crate::projects::{self, SPOT_LOOK};
+use crate::tools::{self, Tool};
 use crate::{Destination, github, log, remote, zoxide};
 
 mod doing;
@@ -1784,16 +1785,10 @@ fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
         }
     };
     if let Some(dir) = laid_out(Layout::Git) {
-        return Unready::Failed(format!(
-            "{dir} is in a clone of {repository} that git made, and wt would make the worktree \
-             in its .git; wt clone it first"
-        ));
+        return Unready::Failed(tools::git_clone_layout(dir, Some(&repository)));
     }
     if let Some(dir) = laid_out(Layout::BareElsewhere) {
-        return Unready::Failed(format!(
-            "{dir} is in a bare clone of {repository} that is not a .bare, and wt would make \
-             the worktree inside it; wt clone it first"
-        ));
+        return Unready::Failed(tools::bare_elsewhere_layout(dir, Some(&repository)));
     }
     if let Some((dir, why)) = seen.iter().filter_map(refused).min() {
         return Unready::Failed(format!(
@@ -1816,10 +1811,7 @@ fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
         Some((dir, why)) => Unready::Failed(format!(
             "git did not say whether {dir} is of {repository}: {why}"
         )),
-        None => Unready::Nowhere(format!(
-            "no session works in {repository}, nor does zoxide know a clone of it; wt clone it \
-             first"
-        )),
+        None => Unready::Nowhere(tools::no_clone_found(&repository)),
     }
 }
 
@@ -1919,9 +1911,13 @@ fn said(ran: io::Result<Ran>) -> Option<String> {
 }
 
 fn page(link: &Link) -> Result<Link, String> {
+    page_with("gh", link)
+}
+
+fn page_with(binary: &str, link: &Link) -> Result<Link, String> {
     let number = link.number().to_string();
     let repository = format!("{GITHUB}/{}", link.repository());
-    let mut gh = Command::new("gh");
+    let mut gh = Command::new(binary);
     gh.args([
         "issue",
         "view",
@@ -1934,10 +1930,10 @@ fn page(link: &Link) -> Result<Link, String> {
         ".url",
     ]);
     let ran = program::run(&mut gh, ASKING)
-        .map_err(|error| format!("gh issue view could not be run: {error}"))?;
+        .map_err(|error| tools::unrun(Tool::Gh, "gh issue view", &error))?;
     let said = ran
         .answer()
-        .map_err(|why| format!("gh issue view: {why}"))?;
+        .map_err(|why| tools::gh_failed("gh issue view", &why))?;
     let said = String::from_utf8_lossy(&said);
     let said = said.trim();
     Link::parse(said).ok_or_else(|| format!("gh issue view said {said}, which is no link"))
@@ -2426,7 +2422,7 @@ fn made_of(found: &Repo, plan: &Plan) -> Result<Dir, String> {
 }
 
 fn wt_add(error: impl fmt::Display) -> String {
-    format!("wt add: {error:#}")
+    tools::wt_add_failed(&format!("{error:#}"))
 }
 
 pub fn followed(dir: &Dir) -> Result<(), String> {
@@ -2533,17 +2529,11 @@ fn wt_made(dir: &Dir) -> Result<Dir, String> {
         Layout::WtRefused(why) => Err(format!(
             "{dir} is in a clone wt made in a folder lune cannot keep: {why}"
         )),
-        Layout::BareElsewhere => Err(format!(
-            "{dir} is in a bare repository that is not a .bare, and wt would make the worktree \
-             inside it; wt clone it first"
-        )),
+        Layout::BareElsewhere => Err(tools::bare_elsewhere_layout(dir, None)),
         Layout::InBare => Err(format!(
             "{dir} is in a bare repository, not in a worktree of it; {READ_BY_WORKTREES}"
         )),
-        Layout::Git => Err(format!(
-            "{dir} is in a clone git made, and wt would make the worktree in its .git; wt clone \
-             it first"
-        )),
+        Layout::Git => Err(tools::git_clone_layout(dir, None)),
         Layout::Unsaid => Err(format!(
             "git did not say whether {dir} is in a clone wt made"
         )),
@@ -3043,18 +3033,13 @@ mod tests {
         let stuck = || Looked::Unsaid("it did not answer in time".to_owned());
         assert_eq!(
             no_clone(&link(), &seen(&[("/dots", Looked::NotOf)])),
-            Unready::Nowhere(
-                "no session works in cashubtc/cdk, nor does zoxide know a clone of it; wt clone \
-                 it first"
-                    .to_owned()
-            )
+            Unready::Nowhere(tools::no_clone_found("cashubtc/cdk"))
         );
         let by_git = || {
-            Unready::Failed(
-                "/w/cdk/src is in a clone of cashubtc/cdk that git made, and wt would make the \
-                 worktree in its .git; wt clone it first"
-                    .to_owned(),
-            )
+            Unready::Failed(tools::git_clone_layout(
+                &directory("/w/cdk/src"),
+                Some("cashubtc/cdk"),
+            ))
         };
         assert_eq!(
             no_clone(
@@ -3074,11 +3059,10 @@ mod tests {
             ),
             by_git()
         );
-        let bare = Unready::Failed(
-            "/w/cdk.git is in a bare clone of cashubtc/cdk that is not a .bare, and wt would make \
-             the worktree inside it; wt clone it first"
-                .to_owned(),
-        );
+        let bare = Unready::Failed(tools::bare_elsewhere_layout(
+            &directory("/w/cdk.git"),
+            Some("cashubtc/cdk"),
+        ));
         assert_eq!(
             no_clone(
                 &link(),
@@ -4343,5 +4327,34 @@ mod tests {
             pasted.answered(with_file),
             Err("file: \"/w/plan.md\" is of no Linear issue".to_owned())
         );
+    }
+
+    #[test]
+    fn page_and_wt_add_surface_plain_language_recovery_commands() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let missing = page_with("lune-missing-gh-binary", &link())
+            .expect_err("missing gh binary should return an error");
+        assert!(missing.contains("gh"), "{missing}");
+        assert!(missing.contains("gh auth login"), "{missing}");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_gh = temp.path().join("fake-gh");
+        fs::write(
+            &fake_gh,
+            "#!/bin/sh\necho 'not logged into any GitHub hosts' >&2\nexit 1\n",
+        )
+        .expect("write fake gh");
+        let mut perms = fs::metadata(&fake_gh).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_gh, perms).expect("chmod fake gh");
+
+        let unauth = page_with(fake_gh.to_str().expect("utf-8 path"), &link())
+            .expect_err("unauthenticated gh should return an error");
+        assert!(unauth.contains("not authenticated"), "{unauth}");
+        assert!(unauth.contains("gh auth login"), "{unauth}");
+
+        let layout = wt_add("not a bare repository");
+        assert!(layout.contains("wt clone"), "{layout}");
     }
 }
