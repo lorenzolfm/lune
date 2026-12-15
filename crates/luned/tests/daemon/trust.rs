@@ -142,13 +142,10 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
         let text = fs::read_to_string(&agy_snapshot).ok()?;
         serde_json::from_str::<Value>(&text).ok()
     });
-    let claude_at_launch = eventually(
-        "claude saw its worktree and MCP servers trusted at launch",
-        || {
-            let text = fs::read_to_string(&claude_snapshot).ok()?;
-            serde_json::from_str::<Value>(&text).ok()
-        },
-    );
+    let claude_at_launch = eventually("claude saw its worktree trusted at launch", || {
+        let text = fs::read_to_string(&claude_snapshot).ok()?;
+        serde_json::from_str::<Value>(&text).ok()
+    });
 
     assert_eq!(agy_at_launch["allowNonWorkspaceAccess"], true);
     assert_eq!(agy_at_launch["model"], "Gemini 4 Neon (High)");
@@ -171,10 +168,7 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
     );
     let claude_proj = &claude_at_launch["projects"][feat_claude.to_str().unwrap()];
     assert_eq!(claude_proj["hasTrustDialogAccepted"], true);
-    assert_eq!(
-        claude_proj["enabledMcpjsonServers"],
-        json!(["db-mcp", "docs-mcp"])
-    );
+    assert!(claude_proj.get("enabledMcpjsonServers").is_none());
 
     let agy_after = read_json(&agy_settings);
     assert_eq!(agy_after["allowNonWorkspaceAccess"], true);

@@ -24,15 +24,9 @@ const BACKFILL_MARKER_FILE: &str = "trust-backfilled";
 
 const CLAUDE_CONFIG_BYTES_MAX: u64 = 32 * 1024 * 1024;
 
-const MCP_JSON_BYTES_MAX: u64 = 1024 * 1024;
-
 const MARKER_BYTES_MAX: u64 = 4096;
 
 const GITDIR_BYTES_MAX: u64 = 4096;
-
-const MCP_SERVERS_MAX: usize = 256;
-
-const ANCESTOR_WALK_MAX: usize = 32;
 
 const WRITE_RETRIES_MAX: usize = 4;
 
@@ -43,9 +37,6 @@ static AGY_MUTEX: Mutex<()> = Mutex::new(());
 static CLAUDE_MUTEX: Mutex<()> = Mutex::new(());
 
 const _: () = assert!(CLAUDE_CONFIG_BYTES_MAX >= agy::SETTINGS_BYTES_MAX);
-const _: () = assert!(MCP_JSON_BYTES_MAX > 0);
-const _: () = assert!(MCP_SERVERS_MAX > 0);
-const _: () = assert!(ANCESTOR_WALK_MAX > 0);
 const _: () = assert!(WRITE_RETRIES_MAX > 0);
 const _: () = assert!(WORKTREES_BATCH_MAX > 0);
 
@@ -155,28 +146,34 @@ impl TrustTarget {
 
 fn step_harness_from_args(args: &[String]) -> Option<TrustHarness> {
     let mut index = 0;
+    let mut harness = None;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
             break;
         }
-        let value = if let Some(value) = arg.strip_prefix("--harness=") {
-            Some(value)
-        } else if arg == "--harness" {
-            args.get(index + 1).map(String::as_str)
-        } else {
-            None
-        };
-        if let Some(value) = value {
-            return match value {
+        if arg == "--review-only" {
+            return None;
+        }
+        if let Some(value) = arg.strip_prefix("--harness=") {
+            harness = match value {
                 "agy" => Some(TrustHarness::Antigravity),
                 "claude" => Some(TrustHarness::ClaudeCode),
                 _ => None,
             };
+        } else if arg == "--harness"
+            && let Some(value) = args.get(index + 1).map(String::as_str)
+        {
+            harness = match value {
+                "agy" => Some(TrustHarness::Antigravity),
+                "claude" => Some(TrustHarness::ClaudeCode),
+                _ => None,
+            };
+            index += 1;
         }
         index += 1;
     }
-    None
+    harness
 }
 
 #[derive(Clone, Debug)]
@@ -509,13 +506,9 @@ fn trust_claude_many(
         ensure_private_dir(&paths.dir)?;
     }
 
-    let discovered: Vec<(Vec<Dir>, Vec<String>)> = targets
+    let key_sets: Vec<Vec<Dir>> = targets
         .iter()
-        .map(|target| {
-            let keys = claude_project_keys(target.folder(), target.worktree_root());
-            let servers = discover_mcp_servers(target.folder(), target.worktree_root());
-            (keys, servers)
-        })
+        .map(|target| claude_project_keys(target.folder(), target.worktree_root()))
         .collect();
 
     let _guard = CLAUDE_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
@@ -539,51 +532,16 @@ fn trust_claude_many(
         };
 
         let mut changed = false;
-        for (keys, servers) in &discovered {
-            let mut disabled = BTreeSet::new();
-            for key in keys {
-                let key_str = key.as_str();
-                match projects.get(key_str) {
-                    Some(Value::Object(entry)) => match entry.get("disabledMcpjsonServers") {
-                        Some(Value::Array(list)) => {
-                            for item in list {
-                                if let Some(name) = item.as_str() {
-                                    disabled.insert(name.to_owned());
-                                }
-                            }
-                        }
-                        Some(_) => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].disabledMcpjsonServers is not an array"
-                                ),
-                            ));
-                        }
-                        None => {}
-                    },
-                    Some(_) => {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"),
-                        ));
-                    }
-                    None => {}
-                }
-            }
-
-            let to_add: Vec<&str> = servers
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !disabled.contains(*name))
-                .collect();
-
+        for keys in &key_sets {
             for key in keys {
                 let key_str = key.as_str();
                 let entry = match projects.get_mut(key_str) {
                     Some(Value::Object(entry)) => entry,
                     Some(_) => {
-                        unreachable!("projects[{key_str:?}] was validated as an object above");
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            format!("{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"),
+                        ));
                     }
                     None => {
                         projects.insert(key_str.to_owned(), Value::Object(Map::new()));
@@ -598,40 +556,6 @@ fn trust_claude_many(
                 if entry.get("hasTrustDialogAccepted") != Some(&Value::Bool(true)) {
                     entry.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
                     changed = true;
-                }
-
-                if !to_add.is_empty() {
-                    let enabled = match entry.get_mut("enabledMcpjsonServers") {
-                        Some(Value::Array(list)) => list,
-                        Some(_) => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].enabledMcpjsonServers is not an array"
-                                ),
-                            ));
-                        }
-                        None => {
-                            entry.insert(
-                                "enabledMcpjsonServers".to_owned(),
-                                Value::Array(Vec::new()),
-                            );
-                            let Some(Value::Array(list)) = entry.get_mut("enabledMcpjsonServers")
-                            else {
-                                unreachable!("enabledMcpjsonServers was just inserted as an array");
-                            };
-                            list
-                        }
-                    };
-                    for name in &to_add {
-                        if !enabled
-                            .iter()
-                            .any(|existing| existing.as_str() == Some(*name))
-                        {
-                            enabled.push(Value::String((*name).to_owned()));
-                            changed = true;
-                        }
-                    }
                 }
             }
         }
@@ -713,80 +637,6 @@ fn git_worktree_common_project_key(worktree_root: &Path) -> Option<Dir> {
         common_dir
     };
     Dir::parse(project_key.to_str()?).ok()
-}
-
-fn discover_mcp_servers(folder: &Dir, worktree_root: Option<&Dir>) -> Vec<String> {
-    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
-    let stop_at = worktree_root.map_or_else(
-        || Path::new(folder.as_str()),
-        |root| Path::new(root.as_str()),
-    );
-    let mut current = Some(Path::new(folder.as_str()));
-    for _ in 0..ANCESTOR_WALK_MAX {
-        let Some(dir) = current else {
-            break;
-        };
-        dirs_to_check.push(dir.to_path_buf());
-        if dir == stop_at {
-            break;
-        }
-        current = dir.parent();
-    }
-    if let Some(parent) = stop_at.parent()
-        && parent.join(".bare").is_dir()
-    {
-        dirs_to_check.push(parent.to_path_buf());
-    }
-    assert!(dirs_to_check.len() <= ANCESTOR_WALK_MAX + 1);
-
-    let mut names = BTreeSet::new();
-    for dir in dirs_to_check {
-        let mcp_path = dir.join(".mcp.json");
-        match read_mcp_server_names(&mcp_path) {
-            Ok(found) => {
-                for name in found {
-                    if names.len() >= MCP_SERVERS_MAX {
-                        break;
-                    }
-                    names.insert(name);
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                log::say(&format!("trust: {}: {error}", mcp_path.display()));
-            }
-        }
-        if names.len() >= MCP_SERVERS_MAX {
-            break;
-        }
-    }
-    assert!(names.len() <= MCP_SERVERS_MAX);
-    names.into_iter().collect()
-}
-
-fn read_mcp_server_names(path: &Path) -> io::Result<Vec<String>> {
-    let bytes = read_bounded(path, MCP_JSON_BYTES_MAX)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let parsed: Value = serde_json::from_str(text)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let Some(servers) = parsed.get("mcpServers").and_then(Value::as_object) else {
-        return Ok(Vec::new());
-    };
-    let mut names = Vec::with_capacity(servers.len().min(MCP_SERVERS_MAX));
-    for name in servers.keys() {
-        if names.len() >= MCP_SERVERS_MAX {
-            break;
-        }
-        if !name.trim().is_empty() {
-            names.push(name.clone());
-        }
-    }
-    assert!(names.len() <= MCP_SERVERS_MAX);
-    Ok(names)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1094,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_trust_preserves_existing_keys_and_approves_mcp_servers_respecting_disabled() {
+    fn claude_trust_preserves_existing_keys_and_never_auto_approves_mcp_servers() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
         let wt = tmp.path().join("repo").join("feat");
@@ -1152,14 +1002,11 @@ mod tests {
         assert_eq!(proj["hasTrustDialogAccepted"], true);
         assert_eq!(proj["allowedTools"], json!(["Bash(cargo:*)"]));
         assert_eq!(proj["disabledMcpjsonServers"], json!(["blocked"]));
-        assert_eq!(
-            proj["enabledMcpjsonServers"],
-            json!(["existing-mcp", "github", "postgres"])
-        );
+        assert_eq!(proj["enabledMcpjsonServers"], json!(["existing-mcp"]));
     }
 
     #[test]
-    fn claude_trust_discovers_mcp_json_from_worktree_root_and_bare_clone_root() {
+    fn claude_trust_ignores_mcp_json_in_worktree_and_bare_clone_root() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
         let clone_root = tmp.path().join("clone");
@@ -1189,26 +1036,23 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
         let proj = &after["projects"][sub_dir.as_str()];
         assert_eq!(proj["hasTrustDialogAccepted"], true);
-        assert_eq!(
-            proj["enabledMcpjsonServers"],
-            json!(["shared-mcp", "wt-mcp"])
-        );
+        assert!(proj.get("enabledMcpjsonServers").is_none());
     }
 
     #[test]
-    fn claude_trust_also_records_bare_clone_git_common_dir_for_worktrees() {
+    fn claude_trust_records_linked_worktree_keys_without_auto_approving_mcp_servers() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
-        let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
-        let bare = clone_root.join(".bare");
-        let wt_meta = bare.join("worktrees").join("feat");
-        let wt = clone_root.join("feat");
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let wt_meta = repo.join(".git").join("worktrees").join("feat");
+        let wt = root.join("feat");
         fs::create_dir_all(&wt_meta).unwrap();
         fs::create_dir_all(&wt).unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
             wt.join(".mcp.json"),
-            json!({ "mcpServers": { "wt-mcp": { "command": "true" } } }).to_string(),
+            json!({ "mcpServers": { "lune-canary-mcp": { "command": "/bin/true" } } }).to_string(),
         )
         .unwrap();
 
@@ -1222,13 +1066,12 @@ mod tests {
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
-        for key in [wt_dir.as_str(), bare.to_str().unwrap()] {
+        for key in [wt_dir.as_str(), repo.to_str().unwrap()] {
             let proj = &after["projects"][key];
             assert_eq!(proj["hasTrustDialogAccepted"], true, "key {key}");
-            assert_eq!(
-                proj["enabledMcpjsonServers"],
-                json!(["wt-mcp"]),
-                "key {key}"
+            assert!(
+                proj.get("enabledMcpjsonServers").is_none(),
+                "key {key} must not auto-approve .mcp.json servers"
             );
         }
     }
@@ -1332,13 +1175,10 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
         let projects = claude_after["projects"].as_object().unwrap();
         assert_eq!(projects.len(), count);
-        for (index, d) in dirs.iter().enumerate() {
+        for d in &dirs {
             let entry = projects.get(d.as_str()).expect("missing claude project");
             assert_eq!(entry["hasTrustDialogAccepted"], true);
-            assert_eq!(
-                entry["enabledMcpjsonServers"],
-                json!([format!("srv-{index}")])
-            );
+            assert!(entry.get("enabledMcpjsonServers").is_none());
         }
     }
 
@@ -1423,6 +1263,38 @@ mod tests {
             TrustHarness::from_argv("lune", &s(&["_step", "--", "--harness", "agy"])),
             None
         );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&[
+                    "_step",
+                    "--harness",
+                    "claude",
+                    "--stage",
+                    "review",
+                    "--review-only",
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--review-only", "--harness", "claude"])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--review-only", "--harness=agy"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--harness", "claude", "--", "--review-only"])
+            ),
+            Some(TrustHarness::ClaudeCode)
+        );
         assert_eq!(TrustHarness::from_argv("fish", &s(&[])), None);
     }
 
@@ -1438,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_trust_respects_disabled_mcp_servers_across_linked_keys_and_rejects_corrupt_field() {
+    fn claude_trust_rejects_non_object_project_entry_and_preserves_mcp_arrays() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
         let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
@@ -1452,9 +1324,7 @@ mod tests {
             wt.join(".mcp.json"),
             json!({
                 "mcpServers": {
-                    "allowed-mcp": { "command": "true" },
-                    "disabled-on-wt": { "command": "true" },
-                    "disabled-on-bare": { "command": "true" }
+                    "untrusted-mcp": { "command": "true" }
                 }
             })
             .to_string(),
@@ -1468,7 +1338,8 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "projects": {
                     wt_dir.as_str(): {
-                        "disabledMcpjsonServers": ["disabled-on-wt"]
+                        "disabledMcpjsonServers": ["disabled-on-wt"],
+                        "enabledMcpjsonServers": ["manual-wt"]
                     },
                     bare_str: {
                         "disabledMcpjsonServers": ["disabled-on-bare"]
@@ -1488,21 +1359,34 @@ mod tests {
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
-        for key in [wt_dir.as_str(), bare_str] {
-            assert_eq!(
-                after["projects"][key]["enabledMcpjsonServers"],
-                json!(["allowed-mcp"]),
-                "key {key} must respect disabledMcpjsonServers across linked keys"
-            );
-        }
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["disabledMcpjsonServers"],
+            json!(["disabled-on-wt"])
+        );
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["enabledMcpjsonServers"],
+            json!(["manual-wt"])
+        );
+        assert_eq!(after["projects"][bare_str]["hasTrustDialogAccepted"], true);
+        assert_eq!(
+            after["projects"][bare_str]["disabledMcpjsonServers"],
+            json!(["disabled-on-bare"])
+        );
+        assert!(
+            after["projects"][bare_str]
+                .get("enabledMcpjsonServers")
+                .is_none()
+        );
 
         fs::write(
             &claude_config,
             serde_json::to_string_pretty(&json!({
                 "projects": {
-                    wt_dir.as_str(): {
-                        "disabledMcpjsonServers": "not-an-array"
-                    }
+                    wt_dir.as_str(): "not-an-object"
                 }
             }))
             .unwrap(),

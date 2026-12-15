@@ -1330,13 +1330,7 @@ impl Asked {
                     TrustHarness::Antigravity => Some(AskTrustTarget::BareFolder {
                         harness: TrustHarness::Antigravity,
                     }),
-                    TrustHarness::ClaudeCode => {
-                        let cwd = self.cwd.clone()?;
-                        Some(AskTrustTarget::WorktreeCwd {
-                            harness: TrustHarness::ClaudeCode,
-                            cwd,
-                        })
-                    }
+                    TrustHarness::ClaudeCode => None,
                 }
             }
         }
@@ -4161,8 +4155,25 @@ console.log(JSON.stringify({ entries, results }));
             talk: false,
         })
         .unwrap();
+        assert_eq!(claude_review.trust_target(), None);
+
+        let (_, claude_general) = Asked::of(AskRequest {
+            on: None,
+            cwd: Some("/tmp/repo/wt".to_owned()),
+            words: "help".to_owned(),
+            resumed: None,
+            highlighted: String::new(),
+            turn: 1,
+            before: None,
+            marked_issues: Vec::new(),
+            marked_pulls: Vec::new(),
+            review_only: false,
+            harness: Some(crate::api::Harness::ClaudeCode.into()),
+            talk: false,
+        })
+        .unwrap();
         assert_eq!(
-            claude_review.trust_target(),
+            claude_general.trust_target(),
             Some(AskTrustTarget::WorktreeCwd {
                 harness: TrustHarness::ClaudeCode,
                 cwd: PathBuf::from("/tmp/repo/wt"),
