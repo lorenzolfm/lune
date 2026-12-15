@@ -10,7 +10,8 @@ use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::FlowHarness;
-use crate::projects::{ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
+use crate::git::{OsDir, ShortBranch};
+use crate::projects::{Dir, ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
 use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
 
 pub const STAGES_MAX: usize = 16;
@@ -2330,8 +2331,7 @@ pub enum Blocker {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrSnapshot {
-    pub local_branch: String,
-    pub common_dir: String,
+    pub location: CheckoutLocation,
     pub url: PullPage,
     pub state: PrState,
     pub head_oid: GitOid,
@@ -2342,13 +2342,8 @@ pub struct PrSnapshot {
 }
 
 impl PrSnapshot {
-    fn checkout(&self) -> LandingCheckout {
-        LandingCheckout {
-            submitted: None,
-            common_dir: self.common_dir.clone(),
-            branch: self.local_branch.clone(),
-            head: self.head_oid.clone(),
-        }
+    fn matches_checkout(&self, checkout: &LandingCheckout) -> bool {
+        self.location == checkout.location && self.head_oid == checkout.head
     }
 }
 
@@ -2402,13 +2397,41 @@ pub struct SubmittedMerge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutLocation {
+    #[serde(with = "checkout_folder")]
+    pub folder: Dir,
+    pub common_dir: OsDir,
+    pub branch: ShortBranch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingCheckout {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submitted: Option<Box<SubmittedMerge>>,
-    pub common_dir: String,
-    pub branch: String,
+    pub location: CheckoutLocation,
     #[serde(with = "git_oid")]
     pub head: GitOid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergedCleanup {
+    Confirm {
+        checkout: LandingCheckout,
+        submitted: SubmittedMerge,
+    },
+    Remove(LandingCheckout),
+    DeleteBranch(LandingCheckout),
+    CloseRow(#[serde(with = "checkout_folder")] Dir),
+}
+
+impl MergedCleanup {
+    #[must_use]
+    pub fn folder(&self) -> &Dir {
+        match self {
+            Self::Confirm { checkout, .. }
+            | Self::Remove(checkout)
+            | Self::DeleteBranch(checkout) => &checkout.location.folder,
+            Self::CloseRow(folder) => folder,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2465,11 +2488,11 @@ pub enum FlowEvent {
     },
     StagePostConditionsChecked(Result<(), StageGateFailure>),
     PushFinished {
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
     },
     LeasePushFinished {
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
     },
     RemoteHeadReconciled {
@@ -5602,7 +5625,9 @@ pub struct FlowRun {
     #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
     batch_pushed_head: Option<GitOid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    landing_checkout: Option<LandingCheckout>,
+    local_checkout: Option<LandingCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_cleanup: Option<MergedCleanup>,
 }
 
 #[derive(Deserialize)]
@@ -5636,7 +5661,11 @@ struct FlowRunOnDisk {
     #[serde(default, with = "git_oid_opt")]
     batch_pushed_head: Option<GitOid>,
     #[serde(default)]
-    landing_checkout: Option<LandingCheckout>,
+    local_checkout: Option<LandingCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_cleanup: Option<MergedCleanup>,
+    #[serde(default, rename = "landing_checkout")]
+    _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
 
 impl TryFrom<FlowRunOnDisk> for FlowRun {
@@ -5702,7 +5731,8 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             heals: said.heals,
             resumed: said.resumed,
             batch_pushed_head: said.batch_pushed_head,
-            landing_checkout: said.landing_checkout,
+            local_checkout: said.local_checkout,
+            merged_cleanup: said.merged_cleanup,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -5844,7 +5874,8 @@ impl FlowRun {
             heals: Heals::default(),
             resumed: None,
             batch_pushed_head: None,
-            landing_checkout: None,
+            local_checkout: None,
+            merged_cleanup: None,
         };
         run.assert_invariants();
         run
@@ -6125,6 +6156,18 @@ impl FlowRun {
                 self.merge_race_repolls
             ));
         }
+        if self.merged_cleanup.is_some() && (!self.landing() || self.last_pr_url.is_none()) {
+            return Err(
+                "merged cleanup requires a landing stage and a known pull request".to_owned(),
+            );
+        }
+        if matches!(self.phase, FlowPhase::Done(FlowDone::Merged)) {
+            if self.local_checkout.is_some() {
+                return Err("a merged flow still holds a pre-merge checkout".to_owned());
+            }
+        } else if self.merged_cleanup.is_some() {
+            return Err("only a merged flow can remove a checkout or close its row".to_owned());
+        }
         self.validate_phase()
     }
 
@@ -6139,11 +6182,16 @@ impl FlowRun {
     }
 
     #[must_use]
-    pub fn merged_checkout(&self) -> Option<&LandingCheckout> {
-        match self.phase {
-            FlowPhase::Done(FlowDone::Merged) => self.landing_checkout.as_ref(),
-            _ => None,
-        }
+    pub fn merged_cleanup(&self) -> Option<&MergedCleanup> {
+        self.merged_cleanup.as_ref()
+    }
+
+    #[must_use]
+    pub fn recovers_missing_worktree(&self) -> bool {
+        matches!(
+            self.merged_cleanup,
+            Some(MergedCleanup::Remove(_) | MergedCleanup::DeleteBranch(_))
+        )
     }
 
     #[must_use]
@@ -7996,7 +8044,7 @@ impl FlowRun {
 
     fn on_push_finished(
         &mut self,
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -8005,7 +8053,9 @@ impl FlowRun {
         };
         let turn = turn.clone();
         match result {
-            Ok(head) => {
+            Ok(checkout) => {
+                let head = checkout.head.clone();
+                self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
                 self.wait_for_pr(head, now_secs, turn.into_wait(), effects);
             }
@@ -8018,7 +8068,7 @@ impl FlowRun {
 
     fn on_lease_push_finished(
         &mut self,
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -8031,7 +8081,9 @@ impl FlowRun {
         };
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match result {
-            Ok(head) => {
+            Ok(checkout) => {
+                let head = checkout.head.clone();
+                self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
                 self.wait_for_pr(head, now_secs, WaitTurn::Held(turn), effects);
             }
@@ -8099,6 +8151,9 @@ impl FlowRun {
                 );
                 self.batch_pushed_head = None;
                 self.merge_race_repolls = 0;
+                if let Some(checkout) = &mut self.local_checkout {
+                    checkout.head = new_head.clone();
+                }
                 self.wait_for_pr(new_head, now_secs, turn.into_wait(), effects);
             }
             RemoteHeadOutcome::Diverged { remote_head } => {
@@ -8183,9 +8238,13 @@ impl FlowRun {
         submitted: Option<&SubmittedMerge>,
         effects: &mut Vec<FlowEffect>,
     ) {
-        if let Some(checkout) = &mut self.landing_checkout {
-            checkout.submitted = submitted.cloned().map(Box::new);
-        }
+        self.merged_cleanup = self.local_checkout.take().map(|checkout| match submitted {
+            Some(submitted) => MergedCleanup::Confirm {
+                checkout,
+                submitted: submitted.clone(),
+            },
+            None => MergedCleanup::Remove(checkout),
+        });
         self.batch_pushed_head = None;
         self.phase = FlowPhase::Done(FlowDone::Merged);
         effects.push(FlowEffect::Alert {
@@ -8206,13 +8265,31 @@ impl FlowRun {
             self.expects_pr_snapshots(),
             "only a flow awaiting its PR acts on a GitHub snapshot"
         );
-        assert!(
-            self.last_pr_url.is_some(),
-            "a flow records its pull request before handling a snapshot"
-        );
+        if !matches!(snapshot.state, PrState::Merged | PrState::Closed) {
+            return false;
+        }
+        let known = self
+            .phase
+            .turn_ticket()
+            .map(|turn| &turn.pr)
+            .or(self.last_pr_url.as_ref());
+        if known.is_some_and(|pr| {
+            !pr.same_repository(&snapshot.url) || pr.number() != snapshot.url.number()
+        }) {
+            self.pause_land_wait(
+                PauseReason::PullRequestHeadMismatch,
+                "the worktree now names a different pull request".to_owned(),
+                effects,
+            );
+            return true;
+        }
+        self.last_pr_url = Some(snapshot.url.clone());
         match snapshot.state {
             PrState::Merged => {
-                self.landing_checkout = Some(snapshot.checkout());
+                self.local_checkout = self
+                    .local_checkout
+                    .take()
+                    .filter(|tip| snapshot.matches_checkout(tip));
                 self.merged(snapshot.url.url().to_owned(), None, effects);
                 true
             }
@@ -8273,6 +8350,9 @@ impl FlowRun {
         if !self.expects_pr_snapshots() {
             return;
         }
+        if self.on_pr_ended_on_github(&snapshot, effects) {
+            return;
+        }
         if let FlowPhase::ConfirmingMerge {
             turn,
             expected_head,
@@ -8281,10 +8361,16 @@ impl FlowRun {
             let (turn, expected_head) = (turn.clone(), expected_head.clone());
             let same_repository = turn.pr.same_repository(&snapshot.url);
             let same_number = turn.pr.number() == snapshot.url.number();
-            self.last_pr_url = Some(snapshot.url.clone());
-            if self.on_pr_ended_on_github(&snapshot, effects) {
-                return;
+            if !same_repository
+                || !same_number
+                || self
+                    .local_checkout
+                    .as_ref()
+                    .is_some_and(|checkout| !snapshot.matches_checkout(checkout))
+            {
+                self.local_checkout = None;
             }
+            self.last_pr_url = Some(snapshot.url.clone());
             if same_repository && same_number {
                 self.phase = FlowPhase::ConfirmingMerge {
                     turn: TurnTicket {
@@ -8363,9 +8449,6 @@ impl FlowRun {
                 resumes: resumes.clone(),
                 turn: ticket.clone(),
             });
-            if self.on_pr_ended_on_github(&snapshot, effects) {
-                return;
-            }
             if turn_access == TurnAccess::Free {
                 self.start_rebase_resume(resumes, ticket, effects);
             }
@@ -8427,10 +8510,6 @@ impl FlowRun {
         self.last_pr_url = Some(snapshot.url.clone());
         self.set_waiting_turn(turn.clone());
         let url = snapshot.url.url().to_owned();
-
-        if self.on_pr_ended_on_github(&snapshot, effects) {
-            return;
-        }
 
         if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
             self.pause_land_wait(
@@ -8600,7 +8679,10 @@ impl FlowRun {
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
                 if may_take_turn {
-                    self.landing_checkout = Some(snapshot.checkout());
+                    self.local_checkout = self
+                        .local_checkout
+                        .take()
+                        .filter(|tip| snapshot.matches_checkout(tip));
                     if !held_already {
                         self.rebase_attempts = 0;
                     }
@@ -8812,8 +8894,8 @@ impl FlowRun {
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match outcome {
             MergeOutcome::Merged => {
-                self.landing_checkout = self
-                    .landing_checkout
+                self.local_checkout = self
+                    .local_checkout
                     .take()
                     .filter(|tip| tip.head == expected_head);
                 let detail = turn.pr.url().to_owned();
@@ -10421,11 +10503,43 @@ impl FlowRegistry {
         self.flows.get(&worktree)
     }
 
+    pub fn merge_confirmed(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::Confirm { checkout, .. }) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::Remove(checkout.clone()));
+        true
+    }
+
+    pub fn worktree_removed(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::Remove(checkout)) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::DeleteBranch(checkout.clone()));
+        true
+    }
+
+    pub fn branch_settled(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::DeleteBranch(checkout)) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::CloseRow(checkout.location.folder.clone()));
+        true
+    }
+
     pub fn settle_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
-        self.flows.get_mut(&worktree).is_some_and(|run| {
-            matches!(run.phase, FlowPhase::Done(FlowDone::Merged))
-                && run.landing_checkout.take().is_some()
-        })
+        self.flows
+            .get_mut(&worktree)
+            .is_some_and(|run| run.merged_cleanup.take().is_some())
     }
 
     #[must_use]
@@ -10856,6 +10970,16 @@ impl FlowRegistry {
                 .flows
                 .get_mut(&worktree)
                 .expect("waiting push flow exists");
+            if run.local_checkout.is_none() && Self::known_pr(run).is_none() {
+                run.local_checkout = Some(LandingCheckout {
+                    location: snapshot.location.clone(),
+                    head: snapshot.head_oid.clone(),
+                });
+            }
+            if run.on_pr_ended_on_github(snapshot, &mut effects) {
+                run.assert_invariants();
+                return effects;
+            }
             let FlowPhase::Landing(LandState::WaitingPush { order, place }) = &run.phase else {
                 unreachable!("handle_waiting_push_snapshot called only for WaitingPush");
             };
@@ -10875,10 +10999,6 @@ impl FlowRegistry {
                 order,
                 place: PushPlace::Placed(ticket.clone()),
             });
-            if run.on_pr_ended_on_github(snapshot, &mut effects) {
-                run.assert_invariants();
-                return effects;
-            }
             if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
                 run.pause_land_wait(
                     PauseReason::PullRequestDraft,
@@ -11006,7 +11126,7 @@ impl FlowRegistry {
                 let mut riders = Vec::with_capacity(valid_included.len());
                 for (member, checkout) in valid_included {
                     if let Some(rider) = self.flows.get_mut(&member.worktree) {
-                        rider.landing_checkout = Some(checkout);
+                        rider.local_checkout = Some(checkout);
                         rider.last_pr_url = Some(member.pr.clone());
                         match &mut rider.phase {
                             FlowPhase::Landing(LandState::InBatch {
@@ -11042,7 +11162,7 @@ impl FlowRegistry {
                     .get_mut(&worktree)
                     .expect("batch leader exists after stacking");
                 leader.batch_pushed_head = Some(stack_head.clone());
-                leader.landing_checkout = Some(leader_checkout);
+                leader.local_checkout = Some(leader_checkout);
                 if riders.is_empty() {
                     Self::fallback_leader_to_solo(leader, turn, &mut effects);
                     leader.assert_invariants();
@@ -11738,10 +11858,11 @@ impl FlowRegistry {
         let removed: Vec<(WorktreeId, FlowPhase)> = self
             .flows
             .iter()
-            .filter(|&(&id, _)| !keep(id))
+            .filter(|&(&id, run)| !keep(id) && !run.recovers_missing_worktree())
             .map(|(&id, run)| (id, run.phase.clone()))
             .collect();
-        self.flows.retain(|&id, _| keep(id));
+        self.flows
+            .retain(|&id, run| keep(id) || run.recovers_missing_worktree());
         let mut effects = Vec::new();
         for (id, phase) in removed {
             self.cleanup_removed_from_batch(id, &phase, &mut effects);
@@ -11816,6 +11937,20 @@ fn clamp_bytes(detail: &str, max: usize) -> String {
     let clamped = format!("{}{ELLIPSIS}", &trimmed[..end]);
     assert!(clamped.len() <= max);
     clamped
+}
+
+mod checkout_folder {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::projects::Dir;
+
+    pub fn serialize<S: Serializer>(folder: &Dir, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(folder.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Dir, D::Error> {
+        Dir::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 mod pull_page {
@@ -11983,10 +12118,23 @@ mod tests {
 
     fn checkout(id: u64) -> LandingCheckout {
         LandingCheckout {
-            submitted: None,
-            common_dir: "/repo/.git".to_owned(),
-            branch: format!("feature-{id}"),
+            location: location(&format!("feature-{id}")),
             head: oid(char::from(b'a' + (id % 6) as u8)),
+        }
+    }
+
+    fn location(branch: &str) -> CheckoutLocation {
+        CheckoutLocation {
+            folder: Dir::parse(&format!("/repo/{branch}")).unwrap(),
+            common_dir: OsDir::parse("/repo/.git").unwrap(),
+            branch: ShortBranch::parse(branch).unwrap(),
+        }
+    }
+
+    fn pushed(head: GitOid) -> LandingCheckout {
+        LandingCheckout {
+            location: location("feature"),
+            head,
         }
     }
 
@@ -12012,8 +12160,7 @@ mod tests {
         passed: u32,
     ) -> PrSnapshot {
         PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url: page(),
             state,
             head_oid: oid(head),
@@ -12125,7 +12272,7 @@ mod tests {
         assert_eq!(run.summary().badge, "2/2 CI");
 
         let effects = run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 100,
         });
         assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(1) }]);
@@ -12562,7 +12709,7 @@ mod tests {
     fn a_flow_saved_waiting_on_its_pull_request_before_unknown_was_timed_still_loads() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let mut saved = serde_json::to_value(&run).unwrap();
@@ -12802,7 +12949,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -12856,7 +13003,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
 
@@ -12986,7 +13133,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('2')),
+            result: Ok(pushed(oid('2'))),
             now_secs: 200,
         });
 
@@ -13043,7 +13190,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('3')),
+            result: Ok(pushed(oid('3'))),
             now_secs: 300,
         });
 
@@ -13137,7 +13284,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -13190,7 +13337,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -13209,7 +13356,7 @@ mod tests {
             new_head: oid('2'),
         }));
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('2')),
+            result: Ok(pushed(oid('2'))),
             now_secs: 50,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -13294,7 +13441,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let clean = pr(
@@ -13404,7 +13551,7 @@ mod tests {
         )
         .unwrap();
         merging.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         merging.handle(FlowEvent::PrSnapshot {
@@ -13448,7 +13595,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -13722,7 +13869,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::PushFinished {
-                result: Ok(oid(head)),
+                result: Ok(pushed(oid(head))),
                 now_secs: 1000,
             },
             0,
@@ -13766,7 +13913,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::LeasePushFinished {
-                result: Ok(new_head_oid.clone()),
+                result: Ok(pushed(new_head_oid.clone())),
                 now_secs: 2000,
             },
             0,
@@ -13838,7 +13985,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: at_secs + 1,
             },
             at_secs + 1,
@@ -13917,7 +14064,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1000,
             },
             1000,
@@ -14851,7 +14998,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -14882,7 +15029,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -14934,7 +15081,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('b')),
+                result: Ok(pushed(oid('b'))),
                 now_secs: 1400,
             },
             0,
@@ -15073,6 +15220,58 @@ mod tests {
     }
 
     #[test]
+    fn an_external_merge_can_only_clean_the_checkout_that_contributed() {
+        let mut waiting = FlowRegistry::default();
+        landing_in(&mut waiting, 1, FlowMode::Interactive, 'a');
+        let snapshot = green('a', MergeStateStatus::Clean);
+        polled(&mut waiting, 1, snapshot.clone(), 1100);
+        let mut merged = snapshot;
+        merged.state = PrState::Merged;
+        let mut other_branch = merged.clone();
+        other_branch.location.branch = ShortBranch::parse("other").unwrap();
+        let mut other_pr = merged.clone();
+        other_pr.url = PullPage::parse("https://github.com/owner/other/pull/42").unwrap();
+        let mut other_head = merged.clone();
+        other_head.head_oid = oid('b');
+        let mut other_folder = merged.clone();
+        other_folder.location.folder = Dir::parse("/repo/other-folder").unwrap();
+        for changed in [other_branch, other_pr, other_head, other_folder] {
+            let mut run = waiting.clone();
+            polled(&mut run, 1, changed, 1200);
+            assert!(run.get(wt(1)).unwrap().merged_cleanup().is_none());
+        }
+        polled(&mut waiting, 1, merged, 1200);
+        assert_eq!(
+            waiting.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Remove(pushed(oid('a'))))
+        );
+        assert!(waiting.retain_worktrees(|_| false).is_empty());
+        assert!(waiting.worktree_removed(wt(1)));
+        let encoded = serde_json::to_string(&waiting).unwrap();
+        let mut waiting: FlowRegistry = serde_json::from_str(&encoded).unwrap();
+        assert!(waiting.retain_worktrees(|_| false).is_empty());
+        assert_eq!(
+            waiting.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::DeleteBranch(pushed(oid('a'))))
+        );
+        assert!(waiting.branch_settled(wt(1)));
+        let saved = serde_json::to_string(&waiting).unwrap();
+        let mut restored: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        let mut without_pull = restored.clone();
+        without_pull.flows.get_mut(&wt(1)).unwrap().last_pr_url = None;
+        let invalid = serde_json::to_string(&without_pull).unwrap();
+        assert!(serde_json::from_str::<FlowRegistry>(&invalid).is_err());
+        assert_eq!(
+            restored.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::CloseRow(location("feature").folder))
+        );
+        assert!(!restored.merge_confirmed(wt(1)));
+        assert!(!restored.worktree_removed(wt(1)));
+        assert!(restored.settle_merged_checkout(wt(1)));
+        assert!(!restored.settle_merged_checkout(wt(1)));
+    }
+
+    #[test]
     fn an_asking_holder_whose_pull_request_is_merged_on_github_lets_the_turn_go() {
         let mut registry = FlowRegistry::default();
         landing_in(&mut registry, 1, FlowMode::Interactive, 'a');
@@ -15122,7 +15321,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -15268,7 +15467,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1150,
             },
             0,
@@ -15554,7 +15753,7 @@ mod tests {
     fn fixing_failed_checks() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let failed = pr(
@@ -15634,7 +15833,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1300,
         });
         assert!(run.expects_pr_snapshots());
@@ -15656,7 +15855,7 @@ mod tests {
     fn resolving_rebase() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -15798,7 +15997,7 @@ mod tests {
     fn a_restart_mid_rebase_resumes_the_rebase_and_not_a_plain_push() {
         let mut rebasing = land_only(FlowMode::Unattended);
         rebasing.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         rebasing.handle(FlowEvent::PrSnapshot {
@@ -15831,7 +16030,7 @@ mod tests {
     fn a_block_waits_for_a_required_check_to_report_unless_a_review_is_due() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let open = |merge_state, pending, passed| {
@@ -15878,7 +16077,7 @@ mod tests {
     fn waiting_on_unknown_merge_state() -> (FlowRun, PrSnapshot) {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let unknown = pr(
@@ -15989,7 +16188,7 @@ mod tests {
     fn reconciling_remote_head_adopts_new_head_or_pauses_with_both_heads_on_divergence() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1000,
         });
 
@@ -16075,7 +16274,7 @@ mod tests {
             new_head: oid('c'),
         }));
         let effects = rebasing.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('e')),
+            result: Ok(pushed(oid('e'))),
             now_secs: 1120,
         });
         assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(9) }]);
@@ -16095,7 +16294,7 @@ mod tests {
 
         let mut reconciling = land_only(FlowMode::Unattended);
         reconciling.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1000,
         });
         reconciling.handle(FlowEvent::PrSnapshot {
@@ -16129,7 +16328,7 @@ mod tests {
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let open = |head: char, mergeable, merge_state, pending| {
@@ -16355,7 +16554,7 @@ mod tests {
     fn paused_after_retrying_a_rebase_whose_view_was_opening() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -16391,7 +16590,7 @@ mod tests {
 
         let mut run = paused_after_retrying_a_rebase_whose_view_was_opening();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 102,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -16984,7 +17183,7 @@ mod tests {
 
         let mut fix = land_only(FlowMode::Unattended);
         fix.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         fix.handle(FlowEvent::PrSnapshot {
@@ -17797,13 +17996,12 @@ mod tests {
 
         let mut rebase_run = land_only(FlowMode::Unattended);
         rebase_run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1,
         });
         rebase_run.handle(FlowEvent::PrSnapshot {
             snapshot: PrSnapshot {
-                local_branch: "feature".to_owned(),
-                common_dir: "/repo/.git".to_owned(),
+                location: location("feature"),
                 url: page(),
                 state: PrState::Open,
                 head_oid: oid('a'),
@@ -18306,8 +18504,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18408,7 +18605,7 @@ mod tests {
             other_pr.state = PrState::Merged;
             polled(&mut reloaded, leader_id, other_pr, t_base + 90);
             for id in [leader_id].into_iter().chain(rider_ids) {
-                assert!(reloaded.get(wt(id)).unwrap().merged_checkout().is_none());
+                assert!(reloaded.get(wt(id)).unwrap().merged_cleanup().is_none());
             }
             assert_eq!(
                 registry
@@ -18452,13 +18649,13 @@ mod tests {
             assert!(!registry.get(wt(leader_id)).unwrap().is_active());
             for id in [leader_id].into_iter().chain(rider_ids) {
                 assert_eq!(
-                    registry.get(wt(id)).unwrap().merged_checkout(),
-                    Some(&LandingCheckout {
-                        submitted: Some(Box::new(SubmittedMerge {
+                    registry.get(wt(id)).unwrap().merged_cleanup(),
+                    Some(&MergedCleanup::Confirm {
+                        submitted: SubmittedMerge {
                             pr: pr_url(leader_id),
                             head: stack_head.clone()
-                        })),
-                        ..checkout(id)
+                        },
+                        checkout: checkout(id)
                     })
                 );
             }
@@ -18476,8 +18673,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus, failed: u32| PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18600,7 +18796,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::LeasePushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1420,
             },
             1420,
@@ -18687,7 +18883,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1060,
             },
             1060,
@@ -18765,8 +18961,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18862,8 +19057,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -19079,8 +19273,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/{repo}/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
-            local_branch: "feature".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feature"),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -19113,7 +19306,7 @@ mod tests {
         cross_reg.handle(
             wt(1),
             FlowEvent::LeasePushFinished {
-                result: Ok(oid('b')),
+                result: Ok(pushed(oid('b'))),
                 now_secs: 1010,
             },
             1010,

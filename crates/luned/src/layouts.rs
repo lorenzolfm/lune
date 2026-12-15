@@ -212,6 +212,11 @@ pub enum Command {
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    CanRemoveMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: oneshot::Sender<Result<MergedRow, String>>,
+    },
     CloseMergedWorktree {
         worktree: WorktreeId,
         folder: Dir,
@@ -237,6 +242,13 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MergedRow {
+    Ready,
+    Gone,
+    Keep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1637,6 +1649,13 @@ impl Layouts {
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CanRemoveMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let _ = answer.send(self.can_remove_merged_worktree(worktree, &folder));
+            }
             Command::CloseMergedWorktree {
                 worktree,
                 folder,
@@ -2838,20 +2857,54 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
+    fn can_remove_merged_worktree(
+        &self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<MergedRow, String> {
+        let Some((project, shown)) = self.kept()?.find(worktree) else {
+            return Ok(MergedRow::Gone);
+        };
+        if project.folder(worktree).as_ref() != Some(folder) {
+            return Ok(MergedRow::Keep);
+        }
+        for terminal in shown.layout().terminals() {
+            if !self.looked {
+                return Err("waiting for the terminal listing".to_owned());
+            }
+            let listed = self
+                .known
+                .get(&terminal.id())
+                .and_then(|known| self.listed.get(&known.key));
+            if !idle_for_cleanup(listed, terminal.runs(), &self.shell) {
+                return Ok(MergedRow::Keep);
+            }
+        }
+        Ok(MergedRow::Ready)
+    }
+
     fn close_merged_worktree(
         &mut self,
         worktree: WorktreeId,
         folder: &Dir,
     ) -> Result<Changing, Failed> {
-        let projects = self.kept().map_err(Failed::NotKept)?;
-        let Some((project, shown)) = projects.find(worktree) else {
+        if self
+            .can_remove_merged_worktree(worktree, folder)
+            .map_err(Failed::NotKept)?
+            != MergedRow::Ready
+        {
             return Ok(Changing::Done(Outcome::Done));
-        };
-        if project.folder(worktree).as_ref() != Some(folder) {
-            return Err(Failed::Stale(format!(
-                "worktree {worktree} moved from {folder}"
-            )));
         }
+        match std::fs::symlink_metadata(folder) {
+            Ok(_) => return Ok(Changing::Done(Outcome::Done)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failed::Refused(format!("cannot inspect {folder}: {error}"))),
+        }
+        let (project, shown) = self
+            .kept()
+            .map_err(Failed::NotKept)?
+            .find(worktree)
+            .expect("the matched row is still held");
         let seen = shown
             .layout()
             .terminals()
@@ -7904,6 +7957,20 @@ fn laid(
     }
 }
 
+fn idle_for_cleanup(listed: Option<&server::Terminal>, saved: &Runs, shell: &Shell) -> bool {
+    let Some(listed) = listed else {
+        return matches!(saved, Runs::Shell);
+    };
+    match &listed.is {
+        Is::Ended { .. } => true,
+        Is::Running { viewers, .. } => {
+            *viewers == 0
+                && !runs_in_front(&listed.is)
+                && matches!(runs_of(listed, saved, shell), Runs::Shell)
+        }
+    }
+}
+
 fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
     let Is::Running {
         root, front, doing, ..
@@ -8051,6 +8118,17 @@ mod tests {
         fs::write(&path, "").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let shell = Shell::of(path.into_os_string()).unwrap();
+        let idle = |listed: &server::Terminal| idle_for_cleanup(Some(listed), &Runs::Shell, &shell);
+        let mut prompt = running(Some((10, &["-xonsh"])), Some(Doing::Ready));
+        assert!(idle(&prompt));
+        let Is::Running { viewers, .. } = &mut prompt.is else {
+            unreachable!()
+        };
+        *viewers = 1;
+        assert!(!idle(&prompt));
+        assert!(!idle(&running(Some((10, &["nvim"])), None)));
+        assert!(!idle(&running(Some((20, &["bash"])), None)));
+        assert!(!idle(&running(None, Some(going(None)))));
         let before = command("htop");
         let of = |listed: &server::Terminal| runs_of(listed, &before, &shell);
         let claude = running(Some((20, &["claude"])), Some(going(Some("claude"))));

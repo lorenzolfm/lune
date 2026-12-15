@@ -376,7 +376,7 @@ if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$
     fi
     branch=$(git symbolic-ref --quiet HEAD) || exit 1
     branch=${branch#refs/heads/}
-elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ] && [ "$5" = -- ] && [ -n "$6" ]; then
+elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && { [ "$4" = "$viewed" ] || [ "$4" = state,url,headRefOid ]; } && [ "$5" = -- ] && [ -n "$6" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
         rm "$pulls/switch"

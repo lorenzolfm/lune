@@ -11,12 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, AuditOutcome, BatchStackOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks,
-    FlowEntry, GitOid, LAND_BATCH_MAX, LandingCheckout, MergeMethod, MergeOutcome,
-    MergeStateStatus, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome,
-    RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX,
-    STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StackedMember, StageGateFailure, StepLimits,
-    StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    AgentStage, AuditOutcome, BatchStackOutcome, CheckoutLocation, FetchedChecks,
+    FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX, LandingCheckout,
+    MergeMethod, MergeOutcome, MergeStateStatus, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState,
+    RebaseOutcome, RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage,
+    STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StackedMember, StageGateFailure,
+    StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir, WorktreeId};
@@ -2016,27 +2016,36 @@ fn push_or_reconcile(
 }
 
 pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
-    push_if_ahead_replacing(dir, None)
+    push_if_ahead_replacing(dir, None).map(|checkout| checkout.head)
 }
 
 pub fn push_if_ahead_replacing(
     dir: &Dir,
     replacing_head: Option<&GitOid>,
-) -> Result<GitOid, String> {
+) -> Result<LandingCheckout, String> {
+    let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
     let result = git::push_if_ahead_replacing(dir, branch.as_branch(), replacing_head);
-    push_or_reconcile(dir, branch.as_branch(), result)
+    Ok(LandingCheckout {
+        head: push_or_reconcile(dir, branch.as_branch(), result)?,
+        location: CheckoutLocation {
+            folder: dir.clone(),
+            common_dir: common,
+            branch: branch.0,
+        },
+    })
 }
 
 pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<GitOid, String> {
-    push_force_with_lease_replacing(dir, expected_head, None)
+    push_force_with_lease_replacing(dir, expected_head, None).map(|checkout| checkout.head)
 }
 
 pub fn push_force_with_lease_replacing(
     dir: &Dir,
     expected_head: &GitOid,
     replacing_head: Option<&GitOid>,
-) -> Result<GitOid, String> {
+) -> Result<LandingCheckout, String> {
+    let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
     let result = git::push_force_with_lease_replacing(
         dir,
@@ -2044,7 +2053,14 @@ pub fn push_force_with_lease_replacing(
         expected_head,
         replacing_head,
     );
-    push_or_reconcile(dir, branch.as_branch(), result)
+    Ok(LandingCheckout {
+        head: push_or_reconcile(dir, branch.as_branch(), result)?,
+        location: CheckoutLocation {
+            folder: dir.clone(),
+            common_dir: common,
+            branch: branch.0,
+        },
+    })
 }
 
 pub fn reconcile_remote_head(
@@ -2248,8 +2264,7 @@ pub enum PrPoll {
 
 enum PulledBranch {
     Found {
-        local_branch: String,
-        common: git::OsDir,
+        location: CheckoutLocation,
         pulled: Box<Pulled>,
     },
     NoPullRequest,
@@ -2271,15 +2286,9 @@ pub fn poll_pr_checked(
 ) -> Result<PrPoll, GitHubError> {
     Ok(
         match pulled_checked(dir, &mut github::Asker::default(), caller, cache_max_age)? {
-            PulledBranch::Found {
-                local_branch,
-                common,
-                pulled,
-            } => PrPoll::Found(snapshot_of_pulled(
-                local_branch,
-                common.to_string(),
-                *pulled,
-            )),
+            PulledBranch::Found { location, pulled } => {
+                PrPoll::Found(snapshot_of_pulled(location, *pulled))
+            }
             PulledBranch::NoPullRequest => PrPoll::NoPullRequest,
             PulledBranch::Detached => PrPoll::Detached,
             PulledBranch::Moved => PrPoll::Moved,
@@ -2297,20 +2306,16 @@ fn pulled_checked(
     let Some(branch) = git::branch_or_rebasing(dir).map_err(GitHubError::Failed)? else {
         return Ok(PulledBranch::Detached);
     };
-    let repository = match git::common(dir) {
-        Common::Of(common) => common,
-        Common::NoRepository => {
-            return Err(GitHubError::Failed(format!("{dir} is in no repository")));
-        }
-        Common::Gone => return Err(GitHubError::Failed(format!("{dir} is gone"))),
-        Common::BareUnread(bare) => return Err(GitHubError::Failed(Common::bare_unread(&bare))),
-        Common::Unsaid(why) => return Err(GitHubError::Failed(why)),
-    };
+    let repository = git::common_dir(dir).map_err(GitHubError::Failed)?;
     Ok(
         match asker.pull_of_worktree_checked(dir, &repository, &branch, caller, cache_max_age)? {
             PullLookup::Found(found) => PulledBranch::Found {
-                local_branch: branch.name().to_string(),
-                common: repository,
+                location: CheckoutLocation {
+                    folder: dir.clone(),
+                    common_dir: repository,
+                    branch: ShortBranch::parse(branch.name().as_str())
+                        .map_err(GitHubError::Failed)?,
+                },
                 pulled: found,
             },
             PullLookup::None => PulledBranch::NoPullRequest,
@@ -2323,7 +2328,7 @@ fn pulled_checked(
 }
 
 #[must_use]
-pub fn snapshot_of_pulled(local_branch: String, common_dir: String, pulled: Pulled) -> PrSnapshot {
+pub fn snapshot_of_pulled(location: CheckoutLocation, pulled: Pulled) -> PrSnapshot {
     let (state, checks) = match pulled.pull_request.state {
         State::Open {
             draft: false,
@@ -2339,8 +2344,7 @@ pub fn snapshot_of_pulled(local_branch: String, common_dir: String, pulled: Pull
         State::Closed => (PrState::Closed, None),
     };
     PrSnapshot {
-        common_dir,
-        local_branch,
+        location,
         url: pulled.pull_request.page,
         state,
         head_oid: pulled.head,
@@ -2819,9 +2823,11 @@ pub fn stack_batch_checked(
                 pr: rider_snap.url,
             },
             LandingCheckout {
-                submitted: None,
-                common_dir: leader_common.to_string(),
-                branch: rider_branch.to_string(),
+                location: CheckoutLocation {
+                    folder: rider_dir.clone(),
+                    common_dir: leader_common.clone(),
+                    branch: rider_branch.0,
+                },
                 head: rider_head,
             },
         ));
@@ -2865,9 +2871,11 @@ pub fn stack_batch_checked(
     Ok(BatchStackOutcome::Stacked {
         stack_head: acc,
         leader_checkout: LandingCheckout {
-            submitted: None,
-            common_dir: leader_common.to_string(),
-            branch: leader_branch.to_string(),
+            location: CheckoutLocation {
+                folder: leader_dir.clone(),
+                common_dir: leader_common.clone(),
+                branch: leader_branch.0,
+            },
             head: leader_head,
         },
         included,
@@ -5561,7 +5569,7 @@ mod tests {
                 &pr1,
                 &[
                     (WorktreeId::of(2).unwrap(), Ok(wt2)),
-                    (WorktreeId::of(3).unwrap(), Ok(wt3)),
+                    (WorktreeId::of(3).unwrap(), Ok(wt3.clone())),
                 ],
                 None,
                 || true,
@@ -5579,9 +5587,11 @@ mod tests {
             assert_eq!(
                 leader_checkout,
                 LandingCheckout {
-                    submitted: None,
-                    common_dir: common.to_string(),
-                    branch: "feat-1".to_owned(),
+                    location: CheckoutLocation {
+                        folder: wt1.clone(),
+                        common_dir: common.clone(),
+                        branch: ShortBranch::parse("feat-1").unwrap()
+                    },
                     head: head1_before.clone()
                 }
             );
@@ -5593,9 +5603,11 @@ mod tests {
                         pr: pr3.clone(),
                     },
                     LandingCheckout {
-                        submitted: None,
-                        common_dir: common.to_string(),
-                        branch: "feat-3".to_owned(),
+                        location: CheckoutLocation {
+                            folder: wt3,
+                            common_dir: common.clone(),
+                            branch: ShortBranch::parse("feat-3").unwrap()
+                        },
                         head: rider_head
                     }
                 )]

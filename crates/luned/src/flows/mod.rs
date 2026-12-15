@@ -1343,8 +1343,10 @@ impl Actor {
         }
         if seen == Seen::Gone {
             assert!(
-                self.registry.get(worktree).is_none(),
-                "a flow's worktree outlives the snapshots that keep it"
+                self.registry
+                    .get(worktree)
+                    .is_none_or(FlowRun::recovers_missing_worktree),
+                "only a merged flow finishing Git cleanup can outlive its row"
             );
         }
         seen
@@ -1395,11 +1397,11 @@ impl Actor {
     }
 
     fn check_start(&mut self, worktree: WorktreeId, folder: Rooted) -> Result<(), String> {
-        if self.cleaning.holds(&folder.dir) {
-            return Err("the merged flow is still removing its worktree".to_owned());
-        }
         if self.saw(worktree, folder) == Seen::Gone {
             return Err(unknown_worktree(worktree));
+        }
+        if self.cleaning.holds(worktree, &self.worktree_dir(worktree)?) {
+            return Err("the merged flow is still removing its worktree".to_owned());
         }
         if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
@@ -1556,6 +1558,7 @@ impl Actor {
         effects: Vec<FlowEffect>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
+        self.cleaning.forget_retry(worktree);
         let queued = self
             .registry
             .summary(worktree)
@@ -2561,9 +2564,18 @@ impl Actor {
     fn sweep(&mut self, worker_tx: &SyncSender<WorkerDone>) {
         let now = Instant::now();
         let now_secs = unix_now_secs();
-        self.dirty |= self
-            .cleaning
-            .sweep(&mut self.registry, &self.worktrees, &self.layouts);
+        self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
+        if self
+            .registry
+            .iter()
+            .any(|(_, run)| run.merged_cleanup().is_some())
+        {
+            self.flush_dirty();
+            if !self.dirty && !self.persist_blocked {
+                self.cleaning
+                    .start_due(&self.registry, &self.worktrees, &self.core, &self.layouts);
+            }
+        }
         let due_retries: Vec<WorktreeId> = self
             .github_waits
             .iter()
@@ -4545,6 +4557,21 @@ mod tests {
         folder: tempfile::TempDir,
     }
 
+    fn location(branch: &str) -> lune_domain::flows::CheckoutLocation {
+        lune_domain::flows::CheckoutLocation {
+            folder: Dir::parse(&format!("/repo/{branch}")).unwrap(),
+            common_dir: crate::git::OsDir::parse("/repo/.git").unwrap(),
+            branch: crate::git::ShortBranch::parse(branch).unwrap(),
+        }
+    }
+
+    fn pushed(head: GitOid) -> lune_domain::flows::LandingCheckout {
+        lune_domain::flows::LandingCheckout {
+            location: location("feat"),
+            head,
+        }
+    }
+
     fn wt(id: u64) -> WorktreeId {
         WorktreeId::of(id).unwrap()
     }
@@ -4930,7 +4957,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&"1".repeat(40)).unwrap()),
+                result: Ok(pushed(GitOid::parse(&"1".repeat(40)).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6217,7 +6244,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6269,7 +6296,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6302,7 +6329,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6340,7 +6367,7 @@ mod tests {
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
         let unfinished = crate::checks::unfinished_suites(suites.to_string().as_bytes()).unwrap();
         let pulled = crate::github::with_unfinished_suites(pulled, unfinished);
-        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6373,7 +6400,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6400,7 +6427,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(snapshot.checks, None);
         let seen = worker_done(
             &h,
@@ -6613,8 +6640,7 @@ mod tests {
             GitOid::parse(String::from_utf8(out).unwrap().trim()).unwrap()
         };
         let snapshot_at = |head_oid: GitOid, merge_state: MergeStateStatus| PrSnapshot {
-            local_branch: "feat".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feat"),
             url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
             state: PrState::Open,
             head_oid,
@@ -7402,8 +7428,7 @@ mod tests {
         };
         let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
         let snap = |id: u64, head: GitOid| PrSnapshot {
-            local_branch: "feat".to_owned(),
-            common_dir: "/repo/.git".to_owned(),
+            location: location("feat"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -7419,7 +7444,7 @@ mod tests {
         let _ = h.actor.registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1010,
             },
             1010,
@@ -7437,9 +7462,7 @@ mod tests {
             [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
         ));
         let checkout = |id| lune_domain::flows::LandingCheckout {
-            submitted: None,
-            common_dir: "/repo/.git".to_owned(),
-            branch: format!("feat-{id}"),
+            location: location(&format!("feat-{id}")),
             head: oid('a'),
         };
         let stale_gen = h.actor.current_generation(wt(1));
@@ -7515,7 +7538,7 @@ mod tests {
                 worktree: wt(1),
                 generation: bumped_gen,
                 report: WorkerReport::Operation(FlowEvent::LeasePushFinished {
-                    result: Ok(oid('f')),
+                    result: Ok(pushed(oid('f'))),
                     now_secs: 1040,
                 }),
                 slot: None,

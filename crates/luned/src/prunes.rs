@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::flows::{GitOid, LandingCheckout};
-use lune_domain::projects::{Dir, VIEWS_MAX};
+use lune_domain::projects::{Dir, VIEWS_MAX, WorktreeId};
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
@@ -19,7 +19,7 @@ use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
 use crate::core;
-use crate::git::{self, Common, Git, OsDir};
+use crate::git::{self, Git, OsDir};
 use crate::github::{self, Asker, Based, Pulled};
 use crate::panics::{self, Panicked};
 use crate::process::{self, Unread};
@@ -297,6 +297,14 @@ impl Lunes {
 
 impl Occupied {
     pub fn of(local: &core::Local, lunes: Lunes) -> Result<Occupied, String> {
+        Self::with_closing_row(local, lunes, None)
+    }
+
+    pub(crate) fn with_closing_row(
+        local: &core::Local,
+        lunes: Lunes,
+        closing: Option<WorktreeId>,
+    ) -> Result<Occupied, String> {
         let unread = seats::unread(local.unread, &local.unread_files);
         let unread = unread.map_err(|unplaced| unplaced.to_string())?;
         let held_views = local.held_views.as_ref().map_err(|why| {
@@ -319,7 +327,11 @@ impl Occupied {
                         "luned cannot read {file} of agent {pid}, which runs in no terminal"
                     ));
                 }
-                Some(key) if !held_views.iter().any(|it| it.terminal == Some(*key)) => {
+                Some(key)
+                    if !held_views
+                        .iter()
+                        .any(|it| it.terminal == Some(*key) && Some(it.worktree) != closing) =>
+                {
                     return Err(format!(
                         "luned cannot read {file} of agent {pid}, which runs in a terminal no \
                          layout holds"
@@ -334,6 +346,7 @@ impl Occupied {
         );
         let views: Vec<PathBuf> = held_views
             .iter()
+            .filter(|view| Some(view.worktree) != closing)
             .map(|view| PathBuf::from(view.folder.as_str()))
             .collect();
         let agents: Vec<PathBuf> = local
@@ -559,22 +572,42 @@ fn worktrees(common: &OsDir) -> Result<Vec<Listed>, String> {
     says(git.run(GIT_SAYS), "worktree list").and_then(|said| parse_listed(&said))
 }
 
-fn clean(folder: &Dir) -> Result<bool, String> {
+fn clean(folder: &Dir, include_ignored: bool) -> Result<bool, String> {
     let mut git = Git::at(folder, "status");
     git.args(["--porcelain", "--untracked-files=normal"]);
-    says(git.run(GIT_SAYS), "status").map(|said| said.is_empty())
-}
-
-fn common_of(dir: &Dir) -> Result<OsDir, String> {
-    match git::common(dir) {
-        Common::Of(common) => Ok(common),
-        Common::NoRepository => Err(format!("{dir} is in no repository")),
-        Common::BareUnread(bare) => Err(format!("{dir} is in {}", Common::bare_unread(&bare))),
-        Common::Gone => Err(format!("{dir} is gone")),
-        Common::Unsaid(why) => Err(format!(
-            "git did not say what repository {dir} is in: {why}"
-        )),
+    if include_ignored {
+        git.arg("--ignored=matching");
     }
+    if !says(git.run(GIT_SAYS), "status")?.is_empty() {
+        return Ok(false);
+    }
+    if !include_ignored {
+        return Ok(true);
+    }
+    let mut git = Git::at(folder, "ls-files");
+    git.args(["-v", "-z"]);
+    let tracked = says(git.run(GIT_SAYS), "ls-files")?;
+    for entry in tracked
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let [flag, b' ', name @ ..] = entry else {
+            return Err("git ls-files gave an unreadable index entry".to_owned());
+        };
+        if flag.is_ascii_lowercase() {
+            return Ok(false);
+        }
+        if *flag == b'S' {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = folder.as_path().join(std::ffi::OsStr::from_bytes(name));
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn holds_another(listed: &Listed, all: &[Listed]) -> bool {
@@ -584,13 +617,19 @@ fn holds_another(listed: &Listed, all: &[Listed]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
+enum Removal<'a> {
+    Prune(&'a Occupied),
+    AfterMerge(&'a Occupied),
+}
+
 fn stays(
     listed: &Listed,
     folder: &Dir,
     all: &[Listed],
     common: &OsDir,
     head: &GitOid,
-    occupied: Option<&Occupied>,
+    removal: Removal<'_>,
 ) -> Result<Option<&'static str>, String> {
     assert_eq!(
         listed.path.keepable(),
@@ -614,10 +653,11 @@ fn stays(
         Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH)),
         Err(PathRefusal::Io(why)) => return Err(why),
     };
-    if !clean(folder)? {
+    if !clean(folder, matches!(removal, Removal::AfterMerge(_)))? {
         return Ok(Some(CHANGED));
     }
-    Ok(occupied.and_then(|occupied| occupied.why_in_real(folder.as_path(), Some(&real))))
+    let (Removal::Prune(occupied) | Removal::AfterMerge(occupied)) = removal;
+    Ok(occupied.why_in_real(folder.as_path(), Some(&real)))
 }
 
 fn at_once<T: Sync, S, R: Send>(
@@ -848,7 +888,7 @@ pub(crate) fn plan(
     occupied: impl FnOnce() -> Result<Occupied, String>,
 ) -> Result<Planned, String> {
     let occupied = occupied().map_err(|why| untold(&why))?;
-    let common = common_of(dir)?;
+    let common = git::common_dir(dir)?;
     let repository = git::holder(common.as_str())
         .ok_or_else(|| format!("no directory holds the repository {common}"))?;
     let listed = worktrees(&common)?;
@@ -1020,7 +1060,7 @@ fn sorted_out<'a>(
             all,
             common,
             &pulled.head,
-            Some(occupied),
+            Removal::Prune(occupied),
         ) {
             Ok(why) => why,
             Err(why) => {
@@ -1321,7 +1361,7 @@ fn stands_as_planned<'a>(
         &goes.folder,
         &goes.branch,
         &goes.head,
-        Some(&occupied),
+        Removal::Prune(&occupied),
     )
 }
 
@@ -1330,7 +1370,7 @@ fn verify_listed_worktree<'a>(
     folder: &'a Dir,
     branch: &ShortBranch,
     head: &GitOid,
-    occupied: Option<&Occupied>,
+    removal: Removal<'_>,
 ) -> Result<VerifiedWorktree<'a>, String> {
     let all = worktrees(common)?;
     let listed = all
@@ -1343,7 +1383,7 @@ fn verify_listed_worktree<'a>(
     if listed.branch() != Some(branch) {
         return Err(format!("it is no longer on {branch}"));
     }
-    if let Some(why) = stays(listed, folder, &all, common, head, occupied)? {
+    if let Some(why) = stays(listed, folder, &all, common, head, removal)? {
         return Err(why.to_owned());
     }
     Ok(VerifiedWorktree { folder })
@@ -1365,49 +1405,139 @@ fn worktree_removed(common: &OsDir, target: VerifiedWorktree<'_>) -> Result<(), 
     .map(|_| ())
 }
 
-pub(crate) fn remove_landed(folder: &Dir, checkout: &LandingCheckout) -> Came {
-    let remove = || {
-        let common = OsDir::parse(&checkout.common_dir)?;
-        let branch = ShortBranch::parse(&checkout.branch)?;
-        if git::default_branch_in(&common, GIT_SAYS)?.branch() == branch.as_str() {
-            return Err(DEFAULT.to_owned());
+fn landed_default(checkout: &LandingCheckout) -> Result<bool, String> {
+    let location = &checkout.location;
+    if git::default_branch_in(&location.common_dir, GIT_SAYS)?.branch() == location.branch.as_str()
+    {
+        return Ok(true);
+    }
+    let Some(target) = push_target(&location.common_dir, &location.branch)? else {
+        return Ok(false);
+    };
+    Ok(remote_default(&location.common_dir, &target.remote)?.as_ref() == Some(&location.branch))
+}
+
+fn git_operation(folder: &Path) -> Result<Option<&'static str>, String> {
+    let mut git = Git::at(folder, "rev-parse");
+    git.arg("--absolute-git-dir");
+    let path = git::one_line(says(git.run(GIT_SAYS), "rev-parse --absolute-git-dir")?)
+        .ok_or_else(|| "git gave no worktree git directory".to_owned())?;
+    let admin = OsDir::parse(&path)?;
+    for (marker, operation) in [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase or am"),
+        ("BISECT_START", "bisect"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("sequencer", "sequencer"),
+    ] {
+        let path = admin.as_path().join(marker);
+        if path
+            .try_exists()
+            .map_err(|why| format!("{}: {why}", path.display()))?
+        {
+            return Ok(Some(operation));
         }
-        match fs::symlink_metadata(folder) {
-            Ok(_) => {
-                if common_of(folder)? != common {
-                    return Err("the worktree now belongs to another repository".to_owned());
-                }
-                let verified =
-                    verify_listed_worktree(&common, folder, &branch, &checkout.head, None)?;
-                worktree_removed(&common, verified)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if worktrees(&common)?
+    }
+    Ok(None)
+}
+
+pub(crate) fn remove_landed(checkout: &LandingCheckout, occupied: &Occupied) -> Result<(), String> {
+    let location = &checkout.location;
+    let folder = &location.folder;
+    let common = &location.common_dir;
+    match fs::symlink_metadata(folder) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if common
+                .as_path()
+                .try_exists()
+                .map_err(|why| why.to_string())?
+                && worktrees(common)?
                     .iter()
                     .any(|tree| tree.path.keepable() == Some(folder))
-                {
-                    return Err("git still lists the missing worktree".to_owned());
-                }
-                let mut git = Git::of(&common, "show-ref");
-                git.arg("--exists");
-                let name = format!("refs/heads/{branch}");
-                let ran = git
-                    .named([name])
-                    .run(GIT_SAYS)
-                    .map_err(|error| error.to_string())?;
-                if matches!(ran, Ran::Ended { status, .. } if status.code() == Some(2)) {
-                    return Ok(Came::Gone);
-                }
-                ran.answer()?;
+            {
+                return Err("git still lists the missing worktree".to_owned());
             }
-            Err(error) => return Err(error.to_string()),
+            return Ok(());
         }
-        Ok(match delete_local_tip(&common, &branch, &checkout.head) {
-            Ok(()) => Came::Gone,
-            Err(why) => Came::WentBut(why),
-        })
-    };
-    remove().unwrap_or_else(Came::Stays)
+        Err(error) => return Err(error.to_string()),
+    }
+    if git::common_dir(folder)? != *common {
+        return Err("the worktree now belongs to another repository".to_owned());
+    }
+    if landed_default(checkout)? {
+        return Err(DEFAULT.to_owned());
+    }
+    if let Some(operation) = git_operation(folder.as_path())? {
+        return Err(format!("git {operation} is in progress"));
+    }
+    let verified = verify_listed_worktree(
+        common,
+        folder,
+        &location.branch,
+        &checkout.head,
+        Removal::AfterMerge(occupied),
+    )?;
+    worktree_removed(common, verified)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BranchError {
+    Kept(String),
+    Retry(String),
+}
+
+impl BranchError {
+    fn reason(self) -> String {
+        match self {
+            Self::Kept(why) | Self::Retry(why) => why,
+        }
+    }
+}
+
+pub(crate) fn delete_landed_branch(checkout: &LandingCheckout) -> Result<(), BranchError> {
+    let location = &checkout.location;
+    match fs::symlink_metadata(&location.folder) {
+        Ok(_) => return Err(BranchError::Kept("the worktree folder exists".to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(BranchError::Retry(error.to_string())),
+    }
+    let common = &location.common_dir;
+    if !common
+        .as_path()
+        .try_exists()
+        .map_err(|why| BranchError::Retry(why.to_string()))?
+    {
+        return Err(BranchError::Kept(format!(
+            "the repository {common} has gone"
+        )));
+    }
+    let name = format!("refs/heads/{}", location.branch);
+    let mut git = Git::of(common, "show-ref");
+    git.arg("--exists");
+    let ran = git
+        .named([name])
+        .run(GIT_SAYS)
+        .map_err(|why| BranchError::Retry(why.to_string()))?;
+    if matches!(ran, Ran::Ended { status, .. } if status.code() == Some(2)) {
+        return Ok(());
+    }
+    ran.answer().map_err(BranchError::Retry)?;
+    if landed_default(checkout).map_err(BranchError::Retry)? {
+        return Err(BranchError::Kept(DEFAULT.to_owned()));
+    }
+    let listed = worktrees(common).map_err(BranchError::Retry)?;
+    if listed
+        .iter()
+        .any(|tree| tree.path.keepable() == Some(&location.folder))
+    {
+        return Err(BranchError::Kept(
+            "git still lists the missing worktree".to_owned(),
+        ));
+    }
+    delete_local_tip(common, &location.branch, &checkout.head, &listed)
 }
 
 fn far_branch_deleted(
@@ -1442,15 +1572,37 @@ fn branch_deleted(
         "refusing to delete default branch {}",
         goes.branch
     );
-    delete_local_tip(common, &goes.branch, &goes.head)
+    let listed =
+        worktrees(common).map_err(|why| format!("its branch {} stays: {why}", goes.branch))?;
+    delete_local_tip(common, &goes.branch, &goes.head, &listed).map_err(BranchError::reason)
 }
 
-fn delete_local_tip(common: &OsDir, branch: &ShortBranch, head: &GitOid) -> Result<(), String> {
+fn delete_local_tip(
+    common: &OsDir,
+    branch: &ShortBranch,
+    head: &GitOid,
+    listed: &[Listed],
+) -> Result<(), BranchError> {
     let stays = |why: &str| format!("its branch {branch} stays: {why}");
     let on_it = |listed: &&Listed| listed.branch() == Some(branch);
-    let listed = worktrees(common).map_err(|why| stays(&why))?;
     if let Some(other) = listed.iter().find(on_it) {
-        return Err(stays(&format!("the worktree {} is on it", other.path)));
+        return Err(BranchError::Kept(stays(&format!(
+            "the worktree {} is on it",
+            other.path
+        ))));
+    }
+    for tree in listed
+        .iter()
+        .filter(|tree| matches!(tree.kind, WorktreeKind::Detached { .. }))
+    {
+        let operation =
+            git_operation(tree.path.as_path()).map_err(|why| BranchError::Kept(stays(&why)))?;
+        if let Some(operation) = operation {
+            return Err(BranchError::Kept(stays(&format!(
+                "{} has a {operation} in progress",
+                tree.path
+            ))));
+        }
     }
     let mut git = Git::of(common, "update-ref");
     git.args(["--no-deref", "-d"]);
@@ -1460,11 +1612,14 @@ fn delete_local_tip(common: &OsDir, branch: &ShortBranch, head: &GitOid) -> Resu
         "update-ref -d",
     ) {
         Ok(_) => {}
-        Err(why) if why.contains(MOVED) => return Err(stays("it has moved")),
-        Err(why) => return Err(stays(&why)),
+        Err(why) if why.contains(MOVED) => return Err(BranchError::Kept(stays("it has moved"))),
+        Err(why) => return Err(BranchError::Retry(stays(&why))),
     }
-    unset(common, branch)
-        .map_err(|why| format!("its branch {branch} went, but its settings stay: {why}"))
+    unset(common, branch).map_err(|why| {
+        BranchError::Kept(format!(
+            "its branch {branch} went, but its settings stay: {why}"
+        ))
+    })
 }
 
 fn unset(common: &OsDir, branch: &ShortBranch) -> Result<(), String> {
@@ -1949,6 +2104,7 @@ mod tests {
         use lune_domain::projects::Cwd;
 
         core::HeldView {
+            worktree: WorktreeId::of(1).unwrap(),
             terminal: key.map(|id| TerminalKey::of(&terminal_key(id)).unwrap()),
             folder: Cwd::parse(folder).unwrap(),
         }
@@ -2259,29 +2415,73 @@ mod tests {
             &root,
             &["worktree", "add", "-qb", "feature", folder.as_str()],
         );
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
         let checkout = LandingCheckout {
-            submitted: None,
-            common_dir: common_in(&root).to_string(),
-            branch: "feature".to_owned(),
+            location: lune_domain::flows::CheckoutLocation {
+                folder: folder.clone(),
+                common_dir: common_in(&root),
+                branch: ShortBranch::parse("feature").unwrap(),
+            },
             head: git::head_oid(&folder).unwrap(),
         };
-        fs::write(path.join("new-file"), "uncommitted").unwrap();
+        let admin = root.join(".git/worktrees/feature");
+        let merging = admin.join("MERGE_HEAD");
+        fs::write(&merging, checkout.head.as_str()).unwrap();
+        assert!(clean(&folder, true).unwrap());
         assert_eq!(
-            remove_landed(&folder, &checkout),
-            Came::Stays(CHANGED.to_owned())
+            remove_landed(&checkout, &occupied),
+            Err("git merge is in progress".to_owned())
         );
+        fs::remove_file(merging).unwrap();
+        let busy = Occupied {
+            views: Vec::new(),
+            agents: vec![path.clone()],
+            lunes: Vec::new(),
+        };
+        assert_eq!(remove_landed(&checkout, &busy), Err(AN_AGENT.to_owned()));
+        fs::write(root.join(".git/info/exclude"), "private.local\n").unwrap();
+        fs::write(path.join("private.local"), "local settings").unwrap();
+        assert_eq!(remove_landed(&checkout, &occupied), Err(CHANGED.to_owned()));
+        assert_eq!(
+            fs::read(path.join("private.local")).unwrap(),
+            b"local settings"
+        );
+        fs::remove_file(path.join("private.local")).unwrap();
+        fs::write(path.join("new-file"), "uncommitted").unwrap();
+        assert_eq!(remove_landed(&checkout, &occupied), Err(CHANGED.to_owned()));
         ran(&path, &["add", "new-file"]);
         ran(&path, &["commit", "-qm", "later work"]);
         assert_eq!(
-            remove_landed(&folder, &checkout),
-            Came::Stays(NOT_AT_HEAD.to_owned())
+            remove_landed(&checkout, &occupied),
+            Err(NOT_AT_HEAD.to_owned())
         );
         ran(&path, &["switch", "-qc", "other", checkout.head.as_str()]);
         assert!(
-            matches!(remove_landed(&folder, &checkout), Came::Stays(why) if why.contains("no longer on feature"))
+            matches!(remove_landed(&checkout, &occupied), Err(why) if why.contains("no longer on feature"))
         );
         ran(&root, &["rev-parse", "--verify", "refs/heads/feature"]);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn automatic_cleanup_keeps_files_hidden_from_git_status() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("tracked"), "initial").unwrap();
+        ran(&root, &["add", "tracked"]);
+        ran(&root, &["commit", "-qm", "initial"]);
+        let folder = dir(root.to_str().unwrap());
+        fs::write(root.join("tracked"), "local edit").unwrap();
+        ran(&root, &["update-index", "--assume-unchanged", "tracked"]);
+        assert!(clean(&folder, false).unwrap());
+        assert!(!clean(&folder, true).unwrap());
+        ran(&root, &["update-index", "--no-assume-unchanged", "tracked"]);
+        ran(&root, &["update-index", "--skip-worktree", "tracked"]);
+        assert!(clean(&folder, false).unwrap());
+        assert!(!clean(&folder, true).unwrap());
+        fs::remove_file(root.join("tracked")).unwrap();
+        assert!(clean(&folder, true).unwrap());
     }
 
     #[test]
@@ -2296,16 +2496,45 @@ mod tests {
             &root,
             &["worktree", "add", "-qb", "feature", folder.as_str()],
         );
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
         let checkout = LandingCheckout {
-            submitted: None,
-            common_dir: common_in(&root).to_string(),
-            branch: "feature".to_owned(),
+            location: lune_domain::flows::CheckoutLocation {
+                folder: folder.clone(),
+                common_dir: common_in(&root),
+                branch: ShortBranch::parse("feature").unwrap(),
+            },
             head: git::head_oid(&folder).unwrap(),
         };
+        let away = root.join("away");
+        fs::rename(&path, &away).unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("git still lists the missing worktree".to_owned())
+        );
+        fs::rename(away, &path).unwrap();
         ran(&root, &["worktree", "remove", folder.as_str()]);
-        assert_eq!(remove_landed(&folder, &checkout), Came::Gone);
+        assert_eq!(remove_landed(&checkout, &occupied), Ok(()));
+        ran(&root, &["switch", "feature"]);
+        ran(&root, &["switch", "--detach"]);
+        let bisect = root.join(".git/BISECT_START");
+        fs::write(&bisect, "feature\n").unwrap();
+        assert!(
+            matches!(delete_landed_branch(&checkout), Err(BranchError::Kept(why)) if why.contains("bisect"))
+        );
+        ran(&root, &["rev-parse", "--verify", "feature"]);
+        fs::remove_file(bisect).unwrap();
+        ran(&root, &["switch", "main"]);
+        let lock = root.join(".git/refs/heads/feature.lock");
+        fs::write(&lock, "").unwrap();
+        assert!(matches!(
+            delete_landed_branch(&checkout),
+            Err(BranchError::Retry(_))
+        ));
+        fs::remove_file(lock).unwrap();
+        assert_eq!(delete_landed_branch(&checkout), Ok(()));
+        assert_eq!(delete_landed_branch(&checkout), Ok(()));
         assert!(git::scratch(&root, &["show-ref", "--verify", "refs/heads/feature"]).is_err());
-        assert_eq!(remove_landed(&folder, &checkout), Came::Gone);
+        assert_eq!(remove_landed(&checkout, &occupied), Ok(()));
     }
 
     #[test]
@@ -2710,7 +2939,7 @@ mod tests {
             ],
         );
 
-        let common = common_of(&dir(child_at)).unwrap();
+        let common = git::common_dir(&dir(child_at)).unwrap();
         assert_eq!(common.as_str(), bare.to_str().unwrap());
         assert!(verify_worktree_path_safe(&common, &dir(child_at)).is_ok());
 

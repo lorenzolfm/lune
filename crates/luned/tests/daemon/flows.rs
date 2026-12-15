@@ -715,16 +715,15 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
         let rows = project.worktrees()?;
         (!feat.exists() && rows.iter().all(|row| row.folder != dir)).then_some(())
     });
-    let mut branches = Command::new("git");
-    let listed = luned::local_git(&mut branches)
-        .current_dir(&main)
-        .args(["branch", "--list", "feat"])
-        .output()
-        .unwrap();
-    assert!(
-        said(&listed).is_empty(),
-        "the local feature branch was kept"
-    );
+    eventually("the local feature branch is deleted", || {
+        let mut branches = Command::new("git");
+        let listed = luned::local_git(&mut branches)
+            .current_dir(&main)
+            .args(["branch", "--list", "feat"])
+            .output()
+            .unwrap();
+        said(&listed).is_empty().then_some(())
+    });
     git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
     assert!(
         !logged(&owned.host).contains(&format!("flow {dir}: Flow paused")),

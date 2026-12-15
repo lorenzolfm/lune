@@ -1,148 +1,164 @@
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lune_domain::flows::{FlowRegistry, LandingCheckout, SubmittedMerge};
+use lune_domain::flows::{FlowRegistry, MergedCleanup, SubmittedMerge};
 use lune_domain::projects::{Dir, WorktreeId};
-use lune_protocol::github::State;
 
 use super::{GITHUB_WATCH_INTERVAL, LAND_POLL_INTERVAL, flow_said, worktrees::Worktrees};
-use crate::prunes::{self, Came};
-use crate::{github, layouts};
+use crate::github::{self, MergeConfirmation};
+use crate::prunes::{self, BranchError};
+use crate::{core, layouts, panics};
+
+const CLEANUP_WORKERS_MAX: usize = 4;
 
 #[derive(Default)]
 pub(super) struct Cleanups {
-    jobs: BTreeMap<WorktreeId, Job>,
-}
-
-struct Job {
-    folder: Dir,
-    state: JobState,
-}
-
-enum JobState {
-    Working(JoinHandle<Outcome>),
-    Retry(Retry, Instant),
-}
-
-#[derive(Clone, Copy)]
-enum Retry {
-    ConfirmMerge,
-    CloseRow,
+    workers: BTreeMap<WorktreeId, (MergedCleanup, JoinHandle<Outcome>)>,
+    retries: BTreeMap<WorktreeId, Instant>,
 }
 
 enum Outcome {
     Settled,
-    Retry(Retry, Duration),
+    Confirmed,
+    Removed,
+    BranchSettled,
+    Retry(Duration),
 }
 
 impl Cleanups {
-    pub(super) fn holds(&self, folder: &Dir) -> bool {
-        self.jobs.values().any(|job| {
-            job.folder == *folder && !matches!(job.state, JobState::Retry(Retry::ConfirmMerge, _))
-        })
+    pub(super) fn holds(&self, id: WorktreeId, folder: &Dir) -> bool {
+        self.workers.contains_key(&id)
+            || self.workers.values().any(|(job, _)| job.folder() == folder)
     }
 
-    pub(super) fn sweep(
-        &mut self,
-        registry: &mut FlowRegistry,
-        worktrees: &Worktrees,
-        layouts: &SyncSender<layouts::Command>,
-    ) -> bool {
-        let ready: Vec<_> = self
-            .jobs
-            .extract_if(.., |_, job| match &job.state {
-                JobState::Working(worker) => worker.is_finished(),
-                JobState::Retry(_, due) => *due <= Instant::now(),
-            })
-            .collect();
+    pub(super) fn forget_retry(&mut self, id: WorktreeId) {
+        self.retries.remove(&id);
+    }
+
+    pub(super) fn collect(&mut self, registry: &mut FlowRegistry, worktrees: &Worktrees) -> bool {
+        let now = Instant::now();
         let mut changed = false;
-        for (id, job) in ready {
-            match job.state {
-                JobState::Working(worker) => {
-                    match worker.join().expect("a merged worktree worker finished") {
-                        Outcome::Settled => changed |= registry.settle_merged_checkout(id),
-                        Outcome::Retry(retry, wait) => {
-                            self.jobs.insert(
-                                id,
-                                Job {
-                                    state: JobState::Retry(retry, Instant::now() + wait),
-                                    ..job
-                                },
-                            );
-                        }
-                    }
+        for (id, (_, worker)) in self
+            .workers
+            .extract_if(.., |_, (_, worker)| worker.is_finished())
+        {
+            match worker.join().expect("cleanup worker contains panics") {
+                Outcome::Settled => changed |= registry.settle_merged_checkout(id),
+                Outcome::Confirmed => changed |= registry.merge_confirmed(id),
+                Outcome::Removed => changed |= registry.worktree_removed(id),
+                Outcome::BranchSettled => changed |= registry.branch_settled(id),
+                Outcome::Retry(wait) => {
+                    self.retries.insert(id, now + wait);
                 }
-                JobState::Retry(Retry::CloseRow, _)
-                    if worktrees.folder(id) == Some(&job.folder) =>
-                {
-                    self.start(id, job.folder, None, layouts);
-                }
-                JobState::Retry(_, _) => {}
             }
-        }
-        for (id, run) in registry.iter() {
-            if let Some(checkout) = run.merged_checkout()
-                && let Some(folder) = worktrees.folder(id)
-                && !self.jobs.contains_key(&id)
-                && !self.holds(folder)
+            if worktrees.is_known()
+                && !worktrees.holds(id)
+                && registry
+                    .get(id)
+                    .is_some_and(|run| !run.recovers_missing_worktree())
             {
-                self.start(id, folder.clone(), Some(checkout.clone()), layouts);
+                let (_, effects) = registry.remove(id);
+                assert!(effects.is_empty(), "finished cleanup holds no landing turn");
+                changed = true;
             }
         }
+        self.retries.retain(|id, due| {
+            *due > now
+                && registry
+                    .get(*id)
+                    .is_some_and(|run| run.merged_cleanup().is_some())
+        });
         changed
+    }
+
+    pub(super) fn start_due(
+        &mut self,
+        registry: &FlowRegistry,
+        worktrees: &Worktrees,
+        core: &SyncSender<core::Command>,
+        layouts: &SyncSender<layouts::Command>,
+    ) {
+        for (id, run) in registry.iter() {
+            if self.workers.len() >= CLEANUP_WORKERS_MAX {
+                break;
+            }
+            if let Some(cleanup) = run.merged_cleanup()
+                && (worktrees.holds(id)
+                    || (worktrees.is_known() && run.recovers_missing_worktree()))
+                && !self.retries.contains_key(&id)
+                && !self.holds(id, cleanup.folder())
+                && !self.writing_repository(cleanup)
+            {
+                self.start(id, cleanup, core, layouts);
+            }
+        }
+    }
+
+    fn writing_repository(&self, cleanup: &MergedCleanup) -> bool {
+        fn repository(job: &MergedCleanup) -> Option<&crate::git::OsDir> {
+            match job {
+                MergedCleanup::Remove(checkout) | MergedCleanup::DeleteBranch(checkout) => {
+                    Some(&checkout.location.common_dir)
+                }
+                MergedCleanup::Confirm { .. } | MergedCleanup::CloseRow(_) => None,
+            }
+        }
+        let Some(common) = repository(cleanup) else {
+            return false;
+        };
+        self.workers
+            .values()
+            .any(|(job, _)| repository(job) == Some(common))
     }
 
     fn start(
         &mut self,
         id: WorktreeId,
-        folder: Dir,
-        checkout: Option<LandingCheckout>,
+        cleanup: &MergedCleanup,
+        core: &SyncSender<core::Command>,
         layouts: &SyncSender<layouts::Command>,
     ) {
-        let dir = folder.clone();
+        assert!(self.workers.len() < CLEANUP_WORKERS_MAX);
+        assert!(!self.holds(id, cleanup.folder()));
+        let action = cleanup.clone();
         let layouts = layouts.clone();
+        let core = core.clone();
         let worker = thread::Builder::new()
             .name("merged worktree cleanup".to_owned())
-            .spawn(move || clean(id, &dir, checkout.as_ref(), &layouts));
+            .spawn(move || {
+                panics::contained(|| clean(id, &action, &core, &layouts)).unwrap_or_else(|_| {
+                    flow_said(action.folder().as_str(), "merged worktree cleanup panicked");
+                    Outcome::Settled
+                })
+            });
         match worker {
             Ok(worker) => {
-                self.jobs.insert(
-                    id,
-                    Job {
-                        folder,
-                        state: JobState::Working(worker),
-                    },
-                );
+                self.workers.insert(id, (cleanup.clone(), worker));
             }
-            Err(error) => flow_said(
-                folder.as_str(),
-                &format!("could not start merged worktree cleanup: {error}"),
-            ),
+            Err(error) => {
+                flow_said(
+                    cleanup.folder().as_str(),
+                    &format!("could not start merged worktree cleanup: {error}"),
+                );
+                self.retries.insert(id, Instant::now() + LAND_POLL_INTERVAL);
+            }
         }
     }
 }
 
-fn confirmed(common_dir: &str, submitted: &SubmittedMerge) -> Result<(), Outcome> {
-    let checked = Dir::parse(common_dir)
-        .map_err(github::GitHubError::Failed)
-        .and_then(|repo| github::pull_for_cleanup(&repo, &submitted.pr));
-    match checked {
-        Ok(Some(pull))
-            if pull.pull_request.page.same_repository(&submitted.pr)
-                && pull.pull_request.number() == submitted.pr.number()
-                && pull.head == submitted.head =>
-        {
-            match pull.pull_request.state {
-                State::Merged => Ok(()),
-                State::Open { .. } => Err(Outcome::Retry(Retry::ConfirmMerge, LAND_POLL_INTERVAL)),
-                State::Closed => Err(Outcome::Settled),
-            }
+fn confirm(folder: &Dir, submitted: &SubmittedMerge) -> Outcome {
+    match github::confirm_merge(&submitted.pr, &submitted.head) {
+        Ok(MergeConfirmation::Merged) => Outcome::Confirmed,
+        Ok(MergeConfirmation::NotMerged) => {
+            flow_said(
+                folder.as_str(),
+                "worktree kept: GitHub did not confirm the submitted merge",
+            );
+            Outcome::Settled
         }
-        Ok(_) => Err(Outcome::Settled),
+        Ok(MergeConfirmation::Pending) => Outcome::Retry(LAND_POLL_INTERVAL),
         Err(error) => {
             let wait = error
                 .rate_limited()
@@ -151,73 +167,96 @@ fn confirmed(common_dir: &str, submitted: &SubmittedMerge) -> Result<(), Outcome
                 submitted.pr.url(),
                 &format!("waiting for merge confirmation: {error}"),
             );
-            Err(Outcome::Retry(Retry::ConfirmMerge, wait))
+            Outcome::Retry(wait)
         }
     }
 }
 
 fn clean(
     id: WorktreeId,
-    folder: &Dir,
-    checkout: Option<&LandingCheckout>,
+    cleanup: &MergedCleanup,
+    core: &SyncSender<core::Command>,
     layouts: &SyncSender<layouts::Command>,
 ) -> Outcome {
-    if let Some(checkout) = checkout {
-        if let Some(submitted) = &checkout.submitted
-            && let Err(next) = confirmed(&checkout.common_dir, submitted)
-        {
-            if matches!(next, Outcome::Settled) {
+    let folder = cleanup.folder();
+    match cleanup {
+        MergedCleanup::Confirm { submitted, .. } => confirm(folder, submitted),
+        MergedCleanup::Remove(checkout) => {
+            let ready = layouts::ask(layouts, |answer| {
+                layouts::Command::CanRemoveMergedWorktree {
+                    worktree: id,
+                    folder: folder.clone(),
+                    answer,
+                }
+            });
+            match ready {
+                Some(Ok(layouts::MergedRow::Ready)) => {}
+                Some(Ok(layouts::MergedRow::Gone)) => return Outcome::Removed,
+                Some(Ok(layouts::MergedRow::Keep)) => {
+                    flow_said(
+                        folder.as_str(),
+                        "merged worktree kept: its row changed or a terminal is busy",
+                    );
+                    return Outcome::Settled;
+                }
+                Some(Err(_)) | None => return Outcome::Retry(LAND_POLL_INTERVAL),
+            }
+            let Some(local) = core::ask(core, core::Command::HostLocal) else {
+                return Outcome::Retry(LAND_POLL_INTERVAL);
+            };
+            let occupied = prunes::Lunes::running().and_then(|lunes| {
+                prunes::Occupied::with_closing_row(&local.into_local(), lunes, Some(id))
+            });
+            let occupied = match occupied {
+                Ok(occupied) => occupied,
+                Err(why) => {
+                    flow_said(
+                        folder.as_str(),
+                        &format!("cannot verify merged worktree occupancy: {why}"),
+                    );
+                    return Outcome::Retry(GITHUB_WATCH_INTERVAL);
+                }
+            };
+            match prunes::remove_landed(checkout, &occupied) {
+                Err(why) => {
+                    flow_said(folder.as_str(), &format!("merged worktree kept: {why}"));
+                    Outcome::Settled
+                }
+                Ok(()) => Outcome::Removed,
+            }
+        }
+        MergedCleanup::DeleteBranch(checkout) => match prunes::delete_landed_branch(checkout) {
+            Ok(()) => Outcome::BranchSettled,
+            Err(BranchError::Kept(why)) => {
+                flow_said(folder.as_str(), &why);
+                Outcome::BranchSettled
+            }
+            Err(BranchError::Retry(why)) => {
                 flow_said(
                     folder.as_str(),
-                    "worktree kept: GitHub did not confirm the submitted merge",
+                    &format!("retrying local branch cleanup: {why}"),
                 );
+                Outcome::Retry(LAND_POLL_INTERVAL)
             }
-            return next;
-        }
-        match layouts::ask(layouts, |answer| layouts::Command::WorktreeFolder {
-            worktree: id,
-            answer,
-        }) {
-            Some(Ok(current)) if current.dir == *folder => {}
-            Some(Ok(_) | Err(layouts::Unrooted::Unknown(_))) => return Outcome::Settled,
-            Some(Err(layouts::Unrooted::Unkept(_))) | None => {
-                return Outcome::Retry(Retry::ConfirmMerge, LAND_POLL_INTERVAL);
-            }
-        }
-        match prunes::remove_landed(folder, checkout) {
-            Came::Stays(why) => {
-                flow_said(folder.as_str(), &format!("merged worktree kept: {why}"));
-                return Outcome::Settled;
-            }
-            Came::WentBut(why) => flow_said(folder.as_str(), &why),
-            Came::Gone => {}
-        }
-    }
-    let closed = match fs::symlink_metadata(folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            layouts::ask(layouts, |answer| layouts::Command::CloseMergedWorktree {
+        },
+        MergedCleanup::CloseRow(folder) => {
+            let closed = layouts::ask(layouts, |answer| layouts::Command::CloseMergedWorktree {
                 worktree: id,
                 folder: folder.clone(),
                 answer,
             })
             .ok_or_else(|| "layouts stopped".to_owned())
-            .and_then(|closed| closed.map(drop).map_err(crate::projects::Failed::said))
+            .and_then(|closed| closed.map(drop).map_err(crate::projects::Failed::said));
+            match closed {
+                Ok(()) => Outcome::Settled,
+                Err(why) => {
+                    flow_said(
+                        folder.as_str(),
+                        &format!("closing merged worktree row failed, retrying: {why}"),
+                    );
+                    Outcome::Retry(LAND_POLL_INTERVAL)
+                }
+            }
         }
-        Err(error) => Err(error.to_string()),
-        Ok(_) => {
-            flow_said(
-                folder.as_str(),
-                "keeping sidebar row: the worktree folder was recreated",
-            );
-            return Outcome::Settled;
-        }
-    };
-    if let Err(why) = closed {
-        flow_said(
-            folder.as_str(),
-            &format!("closing merged worktree row failed, retrying: {why}"),
-        );
-        return Outcome::Retry(Retry::CloseRow, LAND_POLL_INTERVAL);
     }
-    Outcome::Settled
 }
