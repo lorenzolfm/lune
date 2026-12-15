@@ -1,11 +1,15 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const SITE_DIR = __dirname;
+const PAGE_URL = new URL("https://lune.lorenzo.sh/index.html");
+const SCRIPT_TIMEOUT_MS = 5000;
+const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title", "noscript"]);
 const VOID_TAGS = new Set([
   "area",
   "base",
@@ -26,33 +30,30 @@ const VOID_TAGS = new Set([
 function parseAttributes(rawAttributes) {
   const attrs = Object.create(null);
   const attrPattern = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let match = attrPattern.exec(rawAttributes);
-  while (match !== null) {
+  for (const match of rawAttributes.matchAll(attrPattern)) {
     const name = match[1].toLowerCase();
     const value = match[2] ?? match[3] ?? match[4] ?? "";
+    assert(!Object.hasOwn(attrs, name), "duplicate HTML attribute: " + name);
     attrs[name] = value;
-    match = attrPattern.exec(rawAttributes);
   }
   return attrs;
 }
 
-function createElement(tagName, attrs, documentState) {
+function createElement(tagName, attrs, documentState, startOffset) {
   const listeners = Object.create(null);
-  let hidden = Object.prototype.hasOwnProperty.call(attrs, "hidden");
   const element = {
     tagName: tagName.toUpperCase(),
-    attrs,
+    startOffset,
     textContent: "",
     isConnected: true,
     get id() {
       return attrs.id ?? "";
     },
     get hidden() {
-      return hidden;
+      return Object.hasOwn(attrs, "hidden");
     },
     set hidden(value) {
-      hidden = Boolean(value);
-      if (hidden) {
+      if (value) {
         attrs.hidden = "";
       } else {
         delete attrs.hidden;
@@ -60,17 +61,14 @@ function createElement(tagName, attrs, documentState) {
     },
     getAttribute(name) {
       const key = String(name).toLowerCase();
-      return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+      return attrs[key] ?? null;
     },
     setAttribute(name, value) {
       const key = String(name).toLowerCase();
       attrs[key] = String(value);
-      if (key === "hidden") {
-        hidden = true;
-      }
     },
     addEventListener(eventType, listener) {
-      if (!Object.prototype.hasOwnProperty.call(listeners, eventType)) {
+      if (!Object.hasOwn(listeners, eventType)) {
         listeners[eventType] = [];
       }
       listeners[eventType].push(listener);
@@ -97,22 +95,40 @@ function parseHtmlDocument(htmlSource) {
     body: null
   };
 
-  const tagPattern = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g;
+  const tagPattern = /<!--[\s\S]*?(?:-->|$)|<(\/?)([a-zA-Z][a-zA-Z0-9-]*)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/g;
+  let templateDepth = 0;
   let lastIndex = 0;
-  let match = tagPattern.exec(htmlSource);
+  let match;
 
-  while (match !== null) {
+  while ((match = tagPattern.exec(htmlSource)) !== null) {
     const textChunk = htmlSource.slice(lastIndex, match.index);
-    if (textChunk.length > 0 && stack.length > 0) {
+    if (textChunk.length > 0 && templateDepth === 0) {
       for (const openElement of stack) {
         openElement.textContent += textChunk;
       }
     }
 
+    lastIndex = tagPattern.lastIndex;
+    if (match[0].startsWith("<!--")) {
+      continue;
+    }
     const isClosing = match[1] === "/";
     const tagName = match[2].toLowerCase();
     const rawAttributes = match[3];
-    const isSelfClosing = rawAttributes.trimEnd().endsWith("/") || VOID_TAGS.has(tagName);
+    if (!isClosing && RAW_TEXT_TAGS.has(tagName)) {
+      const closingTag = new RegExp("</" + tagName + "\\s*>", "ig");
+      closingTag.lastIndex = lastIndex;
+      const closing = closingTag.exec(htmlSource);
+      assert(closing, "missing closing tag for " + tagName);
+      tagPattern.lastIndex = closing.index;
+    }
+    if (tagName === "template" || templateDepth > 0) {
+      if (tagName === "template") {
+        templateDepth += isClosing ? -1 : 1;
+        assert(templateDepth >= 0, "unexpected closing template tag");
+      }
+      continue;
+    }
 
     if (isClosing) {
       for (let index = stack.length - 1; index >= 0; index -= 1) {
@@ -123,7 +139,7 @@ function parseHtmlDocument(htmlSource) {
       }
     } else {
       const attrs = parseAttributes(rawAttributes);
-      const element = createElement(tagName, attrs, documentState);
+      const element = createElement(tagName, attrs, documentState, match.index);
       elements.push(element);
       if (tagName === "body") {
         documentState.body = element;
@@ -136,14 +152,12 @@ function parseHtmlDocument(htmlSource) {
         );
         elementsById.set(element.id, element);
       }
-      if (!isSelfClosing) {
+      if (!VOID_TAGS.has(tagName)) {
         stack.push(element);
       }
     }
-
-    lastIndex = tagPattern.lastIndex;
-    match = tagPattern.exec(htmlSource);
   }
+  assert.equal(templateDepth, 0, "unclosed HTML template");
 
   const document = {
     get body() {
@@ -171,111 +185,98 @@ function parseHtmlDocument(htmlSource) {
   return { document, elements };
 }
 
-function validateDomContract(indexHtml, appJs) {
-  const { document, elements } = parseHtmlDocument(indexHtml);
-  const windowStub = {
-    setTimeout(callback) {
-      return 1;
-    },
-    clearTimeout() {}
-  };
+function validateTabClicks(document) {
+  const tabs = document.querySelectorAll(".mode-tab");
+  assert(tabs.length > 1, "expected interactive mode tabs");
+  const initial = tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
+  assert(initial >= 0, "expected a selected mode tab");
+  for (let offset = 0; offset <= tabs.length; offset += 1) {
+    const active = tabs[(initial + offset) % tabs.length];
+    if (offset > 0) active.dispatchEvent("click");
+    for (const tab of tabs) {
+      const selected = tab === active;
+      const panel = document.getElementById(tab.getAttribute("aria-controls"));
+      assert(panel, "missing panel for " + tab.id);
+      assert.equal(tab.getAttribute("aria-selected"), String(selected), tab.id);
+      assert.equal(tab.getAttribute("tabindex"), selected ? "0" : "-1", tab.id);
+      assert.equal(panel.hidden, !selected, panel.id);
+    }
+  }
+}
+
+function siteFile(root, pathname) {
+  const asset = path.join(root, decodeURIComponent(pathname));
+  assert(fs.statSync(asset, { throwIfNoEntry: false })?.isFile(), "missing site file: " + pathname);
+  const file = fs.realpathSync(asset);
+  assert(file.startsWith(root + path.sep), "asset outside the site: " + pathname);
+  return file;
+}
+
+function validateReferences(root, elements, appFile) {
+  const base = elements.find((element) => element.tagName === "BASE" && element.getAttribute("href") !== null);
+  const baseUrl = base ? new URL(base.getAttribute("href"), PAGE_URL) : PAGE_URL;
+  let appScript;
+  for (const element of elements) {
+    if (element === base) continue;
+    for (const attrName of ["src", "href"]) {
+      const reference = element.getAttribute(attrName);
+      if (reference === null) continue;
+      if (attrName === "src") assert(reference.trim().length > 0, "empty src on " + element.tagName);
+      const url = new URL(reference, baseUrl);
+      if (url.origin !== PAGE_URL.origin) continue;
+      const file = siteFile(root, url.pathname.endsWith("/") ? url.pathname + "index.html" : url.pathname);
+      if (element.tagName === "SCRIPT" && attrName === "src" && file === appFile) {
+        const type = (element.getAttribute("type") || "").trim().toLowerCase();
+        if (["", "text/javascript", "application/javascript", "module"].includes(type) &&
+            element.getAttribute("nomodule") === null) {
+          assert(!appScript, "index.html loads app.js twice");
+          appScript = element;
+        }
+      }
+    }
+  }
+  assert(appScript, "expected an active script loading app.js in index.html");
+  return appScript;
+}
+
+function validateSite(directory) {
+  const root = fs.realpathSync(directory);
+  const html = fs.readFileSync(siteFile(root, PAGE_URL.pathname), "utf8");
+  const { document, elements } = parseHtmlDocument(html);
+  const appFile = siteFile(root, "/app.js");
+  const appScript = validateReferences(root, elements, appFile);
+  const deferred = appScript.getAttribute("defer") !== null ||
+    appScript.getAttribute("type")?.trim().toLowerCase() === "module";
+  const initialDocument = deferred && appScript.getAttribute("async") === null
+    ? document
+    : parseHtmlDocument(html.slice(0, appScript.startOffset)).document;
   const context = vm.createContext({
-    document,
-    window: windowStub,
+    document: initialDocument,
+    window: {},
     navigator: {}
   });
-
-  vm.runInContext(appJs, context, { filename: "site/app.js" });
-
-  const modeTabs = document.querySelectorAll(".mode-tab");
-  for (let index = 0; index < modeTabs.length; index += 1) {
-    modeTabs[index].dispatchEvent("click");
-    const panelId = modeTabs[index].getAttribute("aria-controls");
-    const panel = document.getElementById(panelId);
-    assert.equal(modeTabs[index].getAttribute("aria-selected"), "true");
-    assert.equal(panel.hidden, false);
-  }
-
-  return elements;
-}
-
-function parseDockerfileCopySources(dockerfileSource) {
-  const sources = [];
-  const lines = dockerfileSource.split(/\r?\n/);
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!/^COPY\s+/i.test(line)) {
-      continue;
-    }
-    const tokens = line.split(/\s+/).slice(1);
-    const paths = tokens.filter((token) => !token.startsWith("--"));
-    assert(paths.length >= 2, "invalid COPY instruction in site/Dockerfile: " + line);
-    for (const sourcePath of paths.slice(0, -1)) {
-      sources.push(sourcePath);
-    }
-  }
-
-  assert(sources.length > 0, "site/Dockerfile must contain at least one COPY instruction");
-  return sources;
-}
-
-function validateDockerfileAndAssets(dockerfileSource, htmlElements) {
-  const copySources = parseDockerfileCopySources(dockerfileSource);
-  const copiedFiles = new Set();
-  const copiedDirs = [];
-
-  for (const sourcePath of copySources) {
-    const resolved = path.resolve(SITE_DIR, sourcePath);
-    assert(
-      resolved.startsWith(SITE_DIR + path.sep),
-      "COPY source escapes site directory: " + sourcePath
-    );
-    assert(fs.existsSync(resolved), "missing COPY source in site/Dockerfile: " + sourcePath);
-    const stat = fs.statSync(resolved);
-    if (stat.isDirectory()) {
-      const entries = fs.readdirSync(resolved);
-      assert(entries.length > 0, "COPY directory in site/Dockerfile is empty: " + sourcePath);
-      const normalizedDir = sourcePath.replace(/\/+$/, "") + "/";
-      copiedDirs.push(normalizedDir);
-    } else {
-      assert(stat.isFile(), "COPY source is neither file nor directory: " + sourcePath);
-      copiedFiles.add(sourcePath.replace(/^\.\//, ""));
-    }
-  }
-
-  const externalPattern = /^(?:https?:|\/\/|#|mailto:|data:)/i;
-  for (const element of htmlElements) {
-    for (const attrName of ["src", "href"]) {
-      const rawRef = element.getAttribute(attrName);
-      if (rawRef === null || rawRef.length === 0 || externalPattern.test(rawRef)) {
-        continue;
-      }
-      const cleanRef = rawRef.split(/[?#]/)[0].replace(/^\.\//, "");
-      const resolved = path.resolve(SITE_DIR, cleanRef);
-      assert(
-        resolved.startsWith(SITE_DIR + path.sep),
-        "HTML asset reference escapes site directory: " + rawRef
-      );
-      assert(fs.existsSync(resolved), "missing HTML asset referenced in site/index.html: " + rawRef);
-      const isCopied =
-        copiedFiles.has(cleanRef) ||
-        copiedDirs.some((dirPrefix) => cleanRef.startsWith(dirPrefix));
-      assert(
-        isCopied,
-        "HTML asset is not copied by site/Dockerfile: " + cleanRef
-      );
-    }
-  }
+  vm.runInContext(fs.readFileSync(appFile, "utf8"), context, {
+    filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS
+  });
+  context.validateTabClicks = () => validateTabClicks(initialDocument);
+  vm.runInContext("validateTabClicks()", context, { timeout: SCRIPT_TIMEOUT_MS });
 }
 
 function main() {
-  const indexHtml = fs.readFileSync(path.join(SITE_DIR, "index.html"), "utf8");
-  const appJs = fs.readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
-  const dockerfile = fs.readFileSync(path.join(SITE_DIR, "Dockerfile"), "utf8");
-
-  const htmlElements = validateDomContract(indexHtml, appJs);
-  validateDockerfileAndAssets(dockerfile, htmlElements);
+  if (process.argv.length === 3) {
+    validateSite(process.argv[2]);
+    return;
+  }
+  assert.equal(process.argv.length, 2, "usage: node site/validate.js [document-root]");
+  const imageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lune-site-"));
+  try {
+    execFileSync("docker", [
+      "buildx", "build", "--platform", "linux/arm64", "--output", "type=local,dest=" + imageRoot, __dirname
+    ], { stdio: "inherit" });
+    validateSite(path.join(imageRoot, "usr/share/nginx/html"));
+  } finally {
+    fs.rmSync(imageRoot, { recursive: true, force: true });
+  }
 }
 
 main();
