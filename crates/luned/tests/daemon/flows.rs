@@ -1608,7 +1608,7 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
          printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
          test -n \"$LUNE_FLOW_STEP_STAMP\" || exit 97\n\
          case \"$*\" in\n\
-           *tigerstyle*)\n\
+           *\"Audit the diff for correctness bugs\"*)\n\
              old_stamp=$(cat '{stamp_file}')\n\
              if LUNE_FLOW_STEP_STAMP=\"$old_stamp\" lune flow report \"stale report from stage 1\"; then\n\
                exit 98\n\
@@ -1703,7 +1703,7 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     let recorded = fs::read_to_string(&calls).unwrap();
     let review_calls = recorded
         .lines()
-        .filter(|line| line.contains("tigerstyle"))
+        .filter(|line| line.contains("Audit the diff for correctness bugs"))
         .count();
     assert_eq!(
         review_calls, 1,
