@@ -37,11 +37,21 @@ struct SendButton: View {
     let systemImage: String
     let outbox: Outbox
     var enabled = true
+    var touchTarget = false
     let action: () -> Void
 
     var body: some View {
         if outbox.locked {
-            ProgressView().accessibilityLabel("Sending")
+            if touchTarget {
+                ProgressView().accessibilityLabel("Sending").touchTarget()
+            } else {
+                ProgressView().accessibilityLabel("Sending")
+            }
+        } else if touchTarget {
+            Button(action: action) {
+                Label(title, systemImage: systemImage).touchTarget()
+            }
+            .disabled(!enabled || !outbox.ready)
         } else {
             Button(title, systemImage: systemImage, action: action)
                 .disabled(!enabled || !outbox.ready)

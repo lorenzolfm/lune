@@ -1413,6 +1413,27 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn start_orchestrator(
+            &self,
+            _: Request<api::StartOrchestratorRequest>,
+        ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: Request<api::StopOrchestratorRequest>,
+        ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: Request<api::ListOrchestratorsRequest>,
+        ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,

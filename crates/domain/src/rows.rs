@@ -16,7 +16,7 @@ use crate::mux::TerminalKey;
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
-use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
+use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
@@ -244,11 +244,40 @@ pub enum Found {
     Looking,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorStatus {
+    pub pacing: bool,
+    pub last_pass: Option<SystemTime>,
+}
+
+impl OrchestratorStatus {
+    pub fn of_api(status: &api::OrchestratorStatus) -> Result<OrchestratorStatus, String> {
+        let last_pass = match status.last_pass {
+            None => None,
+            Some(at) => Some(
+                SystemTime::try_from(at)
+                    .map_err(|error| format!("orchestrator last_pass: {error}"))?,
+            ),
+        };
+        Ok(OrchestratorStatus {
+            pacing: status.pacing,
+            last_pass,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorTerminal {
+    pub role: Role,
+    pub status: Option<OrchestratorStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     pub id: ViewId,
     pub cwd: Dir,
     pub found: Found,
+    pub orchestrator: Option<OrchestratorTerminal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -548,7 +577,34 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     let found = found_of(terminal).map_err(|why| format!("terminal {id}: {why}"))?;
     let cwd = Dir::parse(&terminal.folder);
     let cwd = cwd.map_err(|why| format!("terminal {id}'s folder: {why}"))?;
-    Ok(Terminal { id, cwd, found })
+    let role = match terminal.role {
+        None => None,
+        Some(raw) => match Role::of_api(raw).map_err(|why| format!("terminal {id}: {why}"))? {
+            Some(role) => Some(role),
+            None => return Err(format!("terminal {id}: terminal role is unspecified")),
+        },
+    };
+    let status = terminal
+        .orchestrator
+        .as_ref()
+        .map(OrchestratorStatus::of_api)
+        .transpose()
+        .map_err(|why| format!("terminal {id}: {why}"))?;
+    let orchestrator = match (role, status) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(format!(
+                "terminal {id}: orchestrator status sent without terminal role"
+            ));
+        }
+        (Some(role), status) => Some(OrchestratorTerminal { role, status }),
+    };
+    Ok(Terminal {
+        id,
+        cwd,
+        found,
+        orchestrator,
+    })
 }
 
 fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {

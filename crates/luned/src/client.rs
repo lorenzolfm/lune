@@ -1090,6 +1090,39 @@ impl Shared {
         .await
     }
 
+    pub async fn start_orchestrator(
+        &self,
+        answer: Answer,
+        request: api::StartOrchestratorRequest,
+    ) -> Result<api::StartOrchestratorResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.start_orchestrator(request).await
+        })
+        .await
+    }
+
+    pub async fn stop_orchestrator(
+        &self,
+        answer: Answer,
+        request: api::StopOrchestratorRequest,
+    ) -> Result<api::StopOrchestratorResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.stop_orchestrator(request).await
+        })
+        .await
+    }
+
+    pub async fn list_orchestrators(
+        &self,
+        answer: Answer,
+        request: api::ListOrchestratorsRequest,
+    ) -> Result<api::ListOrchestratorsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_orchestrators(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2589,6 +2622,27 @@ mod tests {
             &self,
             _: GrpcRequest<api::UnwatchReviewRequest>,
         ) -> Result<GrpcResponse<api::UnwatchReviewResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn start_orchestrator(
+            &self,
+            _: GrpcRequest<api::StartOrchestratorRequest>,
+        ) -> Result<GrpcResponse<api::StartOrchestratorResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: GrpcRequest<api::StopOrchestratorRequest>,
+        ) -> Result<GrpcResponse<api::StopOrchestratorResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: GrpcRequest<api::ListOrchestratorsRequest>,
+        ) -> Result<GrpcResponse<api::ListOrchestratorsResponse>, Status> {
             Err(unserved())
         }
 

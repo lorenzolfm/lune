@@ -2832,6 +2832,7 @@ pub enum Asked {
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange {
         asking: Held,
         on: Machine,
@@ -9804,6 +9805,7 @@ impl SidebarState {
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
+            Done::TalkInterrupt => Asked::TalkInterrupt,
             Done::Arrange {
                 on,
                 worktree,
@@ -12236,6 +12238,9 @@ fn moved<T: Clone>(items: &[T], taken: Range<usize>, to: usize) -> Vec<T> {
 
 fn transcript(agent: &Agent) -> Transcript {
     let Some(harness) = agents::of(agent) else {
+        if agent.runs_in() == api::Harness::Custom {
+            return Transcript::NotRead("custom agents have no transcript reader");
+        }
         return Transcript::NotRead("it runs in a harness this lune does not know");
     };
     if let Some(why) = harness.topics().unread_why() {
@@ -14482,6 +14487,8 @@ mod tests {
                     held: view.held,
                     name: None,
                     state: None,
+                    role: None,
+                    orchestrator: None,
                 };
                 let id = tab_of(session.id, view.tab).get();
                 let tab = api::ListedTab {
@@ -14537,6 +14544,7 @@ mod tests {
             id: 0,
             forwards: Vec::new(),
             watched_reviews: Vec::new(),
+            github_budget: None,
         }
     }
 
@@ -21195,32 +21203,20 @@ mod tests {
             assert_eq!(asks.as_deref(), prompt, "{keys}");
             assert_eq!(sidebar.notices.newest(), None, "{keys}");
         }
-        let unrun = FlowHarness::of(agents::Harness::Codex).unwrap_err();
-        let (sidebar, asked) = start(agents::Harness::Codex, " s", char('a'));
-        assert_eq!(asked, Asked::Nothing);
-        assert_eq!(
-            sidebar.notices.newest(),
-            Some(format!("ship: {unrun}").as_str())
-        );
-
-        let (mut sidebar, asked) = start(agents::Harness::Codex, " spdo it", enter);
-        assert_eq!(asked, Asked::Nothing);
-        let shown = screen(&mut sidebar, true, 40, 20).join(" ");
-        assert!(shown.contains("Codex"), "{shown}");
-        assert_eq!(
-            sidebar.key(&KeyEvent::from(KeyCode::Tab), moment(160_000)),
-            Asked::Nothing
-        );
-        let Asked::StartFlow {
-            harness,
-            start: FlowStart::Ship { prompt, .. },
-            ..
-        } = sidebar.key(&enter, moment(160_000))
-        else {
-            panic!("Tab inside the ship prompt switches harness and runs");
-        };
-        assert_eq!(harness, FlowHarness::ClaudeCode);
-        assert_eq!(prompt.as_deref(), Some("do it"));
+        for (keys, last, prompt) in [(" s", char('a'), None), (" spdo it", enter, Some("do it"))] {
+            let (sidebar, asked) = start(agents::Harness::Codex, keys, last);
+            let Asked::StartFlow {
+                harness,
+                start: FlowStart::Ship { prompt: asks, .. },
+                ..
+            } = asked
+            else {
+                panic!("{keys} starts a ship on Codex: {asked:?}");
+            };
+            assert_eq!(harness, FlowHarness::Codex, "{keys}");
+            assert_eq!(asks.as_deref(), prompt, "{keys}");
+            assert_eq!(sidebar.notices.newest(), None, "{keys}");
+        }
     }
 
     #[test]

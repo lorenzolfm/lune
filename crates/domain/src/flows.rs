@@ -106,6 +106,7 @@ const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
 
 const TAKEN_OVER_FAILED_ADVICE: &str = "resume once you finish, or retry to start over";
+const TAKEN_OVER_LIMIT_ADVICE: &str = "resume once you finish and GitHub's rate limit resets";
 
 const CONTINUE_REBASE_PROMPT: &str = "Continue resolving the rebase conflicts in this \
     worktree, run local tests and checks to verify, and complete the rebase with \
@@ -179,6 +180,7 @@ const _: () = {
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_RETRY_ADVICE.len() <= ADVICE_BYTES_MAX);
@@ -2415,6 +2417,9 @@ pub enum FlowEvent {
     WorkerFailed {
         why: String,
     },
+    GitHubLimitRead {
+        resets_at_secs: u64,
+    },
     DaemonRestarted,
 }
 
@@ -3248,6 +3253,30 @@ impl OpeningFailure {
     }
 }
 
+const GITHUB_RATE_LIMIT_MARKERS: [&str; 4] = [
+    "api rate limit exceeded",
+    "api rate limit already exceeded",
+    "secondary rate limit",
+    "abuse detection mechanism",
+];
+
+#[must_use]
+pub fn is_github_rate_limit(said: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    GITHUB_RATE_LIMIT_MARKERS
+        .iter()
+        .any(|marker| said.contains(marker))
+}
+
+#[must_use]
+pub fn utc_clock(unix_secs: u64) -> String {
+    const DAY_SECS: u64 = 24 * 60 * 60;
+    let of_day = unix_secs % DAY_SECS;
+    let clock = format!("{:02}:{:02}", of_day / 3600, of_day % 3600 / 60);
+    assert_eq!(clock.len(), "HH:MM".len());
+    clock
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PauseReason {
     UserPaused,
@@ -3272,10 +3301,11 @@ pub enum PauseReason {
     FixChecksAttemptsExhausted,
     PushFailed,
     MergeFailed,
+    GitHubRateLimited,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 22] = [
+    pub const ALL: [PauseReason; 23] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -3298,6 +3328,7 @@ impl PauseReason {
         PauseReason::FixChecksAttemptsExhausted,
         PauseReason::PushFailed,
         PauseReason::MergeFailed,
+        PauseReason::GitHubRateLimited,
     ];
 
     #[must_use]
@@ -3325,6 +3356,7 @@ impl PauseReason {
             PauseReason::FixChecksAttemptsExhausted => "CI fix limit reached",
             PauseReason::PushFailed => "push failed",
             PauseReason::MergeFailed => "merge failed",
+            PauseReason::GitHubRateLimited => "GitHub rate limit",
         }
     }
 
@@ -3395,6 +3427,10 @@ impl PauseReason {
             }
             PauseReason::PushFailed => (Remedy::Resume, "resume to push again"),
             PauseReason::MergeFailed => (Remedy::Resume, "resume to try the merge again"),
+            PauseReason::GitHubRateLimited => (
+                Remedy::Resume,
+                "resume to try now, or it resumes itself once the limit resets",
+            ),
         }
     }
 
@@ -3473,6 +3509,7 @@ impl PauseReason {
             }
             PauseReason::PushFailed => api::FlowPauseReason::PushFailed,
             PauseReason::MergeFailed => api::FlowPauseReason::MergeFailed,
+            PauseReason::GitHubRateLimited => api::FlowPauseReason::GithubRateLimited,
         }
     }
 
@@ -3662,6 +3699,13 @@ pub struct PauseState {
     body: PauseBody,
     notice_dismissed: bool,
     repeated: bool,
+    limit_resets_at_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHubLimit {
+    Unread,
+    Resets { at_secs: u64 },
 }
 
 impl PauseState {
@@ -3680,6 +3724,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3693,6 +3738,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3710,6 +3756,7 @@ impl PauseState {
             },
             notice_dismissed: false,
             repeated: false,
+            limit_resets_at_secs: None,
         }
     }
 
@@ -3780,6 +3827,11 @@ impl PauseState {
             {
                 (Remedy::Resume, TAKEN_OVER_FAILED_ADVICE)
             }
+            PauseBody::Stopped { .. }
+                if self.is_taken_over() && self.reason == PauseReason::GitHubRateLimited =>
+            {
+                (Remedy::Resume, TAKEN_OVER_LIMIT_ADVICE)
+            }
             PauseBody::Stopped { .. } => self.reason.remedy(),
         }
     }
@@ -3813,6 +3865,65 @@ impl PauseState {
     #[must_use]
     pub const fn is_repeated(&self) -> bool {
         self.repeated
+    }
+
+    #[must_use]
+    pub fn github_limit(&self) -> Option<GitHubLimit> {
+        if self.reason != PauseReason::GitHubRateLimited || self.is_taken_over() {
+            return None;
+        }
+        Some(match self.limit_resets_at_secs {
+            None => GitHubLimit::Unread,
+            Some(at_secs) => GitHubLimit::Resets { at_secs },
+        })
+    }
+
+    fn hits_github_limit(&self) -> bool {
+        let PauseBody::Stopped {
+            detail: PauseDetail::Because(text),
+            taken_over_agent: false,
+            ..
+        } = &self.body
+        else {
+            return false;
+        };
+        let bidden = matches!(
+            self.reason,
+            PauseReason::UserPaused
+                | PauseReason::DaemonRestarted
+                | PauseReason::AuthFailed
+                | PauseReason::GitHubRateLimited
+        );
+        !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
+    }
+
+    fn into_github_limit_wait(self) -> PauseState {
+        assert!(
+            self.hits_github_limit(),
+            "only a GitHub rate limit waits for one"
+        );
+        PauseState {
+            reason: PauseReason::GitHubRateLimited,
+            limit_resets_at_secs: None,
+            ..self
+        }
+    }
+
+    fn read_github_limit(&mut self, resets_at_secs: u64) {
+        if self.github_limit() == Some(GitHubLimit::Unread) {
+            self.limit_resets_at_secs = Some(resets_at_secs);
+        }
+    }
+
+    fn said_waiting(&self, text: &str) -> String {
+        assert_eq!(self.reason, PauseReason::GitHubRateLimited);
+        match self.limit_resets_at_secs {
+            None => format!("waiting for GitHub's rate limit: {text}"),
+            Some(at_secs) => format!(
+                "waiting for GitHub's rate limit until {} UTC: {text}",
+                utc_clock(at_secs)
+            ),
+        }
     }
 
     fn dismiss_notice(&mut self) {
@@ -3912,6 +4023,7 @@ impl PauseState {
             body,
             notice_dismissed: self.notice_dismissed,
             repeated: self.repeated,
+            limit_resets_at_secs: self.limit_resets_at_secs,
         }
     }
 
@@ -4198,6 +4310,8 @@ struct PauseStateOnDisk {
     notice_dismissed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     repeated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_resets_at_secs: Option<u64>,
 }
 
 impl TryFrom<PauseStateOnDisk> for PauseState {
@@ -4369,11 +4483,18 @@ impl TryFrom<PauseStateOnDisk> for PauseState {
                 }
             }
         };
+        if said.limit_resets_at_secs.is_some() && said.reason != PauseReason::GitHubRateLimited {
+            return Err(format!(
+                "a pause for {:?} cannot wait for GitHub's rate limit",
+                said.reason
+            ));
+        }
         Ok(PauseState {
             reason: said.reason,
             body,
             notice_dismissed: said.notice_dismissed,
             repeated: said.repeated,
+            limit_resets_at_secs: said.limit_resets_at_secs,
         })
     }
 }
@@ -4410,6 +4531,7 @@ impl From<PauseState> for PauseStateOnDisk {
                 take_over: None,
                 notice_dismissed: paused.notice_dismissed,
                 repeated: paused.repeated,
+                limit_resets_at_secs: paused.limit_resets_at_secs,
             },
             PauseBody::Stopped {
                 detail, resumes, ..
@@ -4472,6 +4594,7 @@ impl From<PauseState> for PauseStateOnDisk {
                     take_over,
                     notice_dismissed: paused.notice_dismissed,
                     repeated: paused.repeated,
+                    limit_resets_at_secs: paused.limit_resets_at_secs,
                 }
             }
         }
@@ -4693,6 +4816,9 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn hue(self) -> Hue {
+        if self.waits_for_github_limit() {
+            return Hue::Mute;
+        }
         match self {
             FlowStatus::Paused {
                 notice_dismissed: true,
@@ -4704,6 +4830,9 @@ impl FlowStatus {
 
     #[must_use]
     pub const fn needs_you(self) -> bool {
+        if self.waits_for_github_limit() {
+            return false;
+        }
         match self {
             FlowStatus::Paused {
                 notice_dismissed: true,
@@ -4711,6 +4840,18 @@ impl FlowStatus {
             } => false,
             _ => self.kind().needs_you(),
         }
+    }
+
+    #[must_use]
+    pub const fn waits_for_github_limit(self) -> bool {
+        matches!(
+            self,
+            FlowStatus::Paused {
+                reason: PauseReason::GitHubRateLimited,
+                taken_over: false,
+                ..
+            }
+        )
     }
 
     #[must_use]
@@ -4978,6 +5119,17 @@ pub struct FlowSummary {
     pub past_steps: Vec<PastStep>,
     pub step_limits: StepLimits,
     pub landing: bool,
+}
+
+impl FlowSummary {
+    #[must_use]
+    pub fn waiting_for_github(mut self, detail: &str) -> FlowSummary {
+        let badge = format!("{} waiting for GitHub", self.step);
+        assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        self.badge = badge;
+        self.detail = Some(clamp_reason(detail));
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5584,6 +5736,36 @@ impl FlowRun {
         self.phase.held_turn().is_some()
     }
 
+    #[must_use]
+    pub fn watched_pull_page(&self) -> Option<(PullPage, bool)> {
+        if !(self.expects_pr_snapshots() || self.waits_on_github()) {
+            return None;
+        }
+        let page = self
+            .phase
+            .turn_ticket()
+            .map(|ticket| ticket.pr.clone())
+            .or_else(|| self.last_pr_url.clone())?;
+        let active = self.expects_pr_snapshots() && !self.awaits_turn();
+        Some((page, active))
+    }
+
+    #[must_use]
+    pub fn is_settling_pr_wait(&self, now_secs: u64) -> bool {
+        match &self.phase {
+            FlowPhase::Landing(LandState::WaitingPr {
+                pushed_at_secs,
+                unknown_streak,
+                ..
+            }) => {
+                self.last_pr_url.is_none()
+                    || unknown_streak.is_some()
+                    || now_secs.saturating_sub(*pushed_at_secs) < 30
+            }
+            _ => false,
+        }
+    }
+
     fn set_waiting_turn(&mut self, next: WaitTurn) {
         let FlowPhase::Landing(LandState::WaitingPr { turn, .. }) = &mut self.phase else {
             unreachable!("only a PR wait updates its waiting turn");
@@ -5838,6 +6020,15 @@ impl FlowRun {
                 assert_eq!(self.merge_race_repolls, 0);
             }
         }
+        if let FlowPhase::Paused(paused) = &self.phase
+            && paused.limit_resets_at_secs.is_some()
+        {
+            assert_eq!(
+                paused.reason,
+                PauseReason::GitHubRateLimited,
+                "only a rate limit wait keeps a reset"
+            );
+        }
         let phase = self.validate_phase();
         assert!(phase.is_ok(), "flow phase invariant broken: {phase:?}");
     }
@@ -5978,6 +6169,14 @@ impl FlowRun {
             return session_id.as_ref();
         }
         self.held_step().and_then(|step| step.session_id)
+    }
+
+    #[must_use]
+    pub fn github_limit(&self) -> Option<GitHubLimit> {
+        match &self.phase {
+            FlowPhase::Paused(paused) => paused.github_limit(),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -6259,6 +6458,11 @@ impl FlowRun {
             FlowEvent::TakeOverOpened(confirmed) => self.on_take_over_opened(confirmed),
             FlowEvent::TakeOverFailed { why } => self.on_take_over_failed(why.as_deref()),
             FlowEvent::WorkerFailed { why } => self.on_worker_failed(&why, &mut effects),
+            FlowEvent::GitHubLimitRead { resets_at_secs } => {
+                if let FlowPhase::Paused(paused) = &mut self.phase {
+                    paused.read_github_limit(resets_at_secs);
+                }
+            }
             FlowEvent::DaemonRestarted => self.on_daemon_restarted(&mut effects),
         }
         self.retire_shown(shown, &mut effects);
@@ -6277,7 +6481,8 @@ impl FlowRun {
             paused.reason,
             PauseReason::UserPaused | PauseReason::DaemonRestarted
         );
-        let heals_itself = paused.reason.watches_github();
+        let heals_itself =
+            paused.reason.watches_github() || paused.reason == PauseReason::GitHubRateLimited;
         let same = paused.reason == resumed.reason && paused.detail() == resumed.detail.as_deref();
         let soon = now_secs.saturating_sub(resumed.at_secs) <= REPEAT_WINDOW_SECS;
         if !(unbidden && !heals_itself && same && soon) {
@@ -6522,7 +6727,13 @@ impl FlowRun {
     }
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
-        let title = format!("Flow paused: {}", paused.reason.label());
+        let (paused, title, urgent) = if paused.hits_github_limit() {
+            let title = "Flow waits for GitHub's rate limit".to_owned();
+            (paused.into_github_limit_wait(), title, false)
+        } else {
+            let title = format!("Flow paused: {}", paused.reason.label());
+            (paused, title, urgent)
+        };
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
         let about = Alerted::Paused(paused.reason);
@@ -6594,6 +6805,9 @@ impl FlowRun {
             None => format!("you took over at {}", self.current_step_and_skill()),
             Some(text) if paused.is_taken_over() => {
                 format!("{}: {text}", self.current_step_and_skill())
+            }
+            Some(text) if paused.reason == PauseReason::GitHubRateLimited => {
+                paused.said_waiting(text)
             }
             Some(text) => text.to_owned(),
         };
@@ -8664,6 +8878,42 @@ impl FlowRegistry {
         TurnAccess::Free
     }
 
+    #[must_use]
+    pub fn awaits_turn_behind_another(&self, worktree: WorktreeId, now_secs: u64) -> bool {
+        let Some(run) = self.flows.get(&worktree) else {
+            return false;
+        };
+        let Some(ticket) = run.phase.in_line_turn() else {
+            return false;
+        };
+        self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Taken
+    }
+
+    #[must_use]
+    pub fn next_in_line_due(&self, now_secs: u64) -> Vec<WorktreeId> {
+        let mut ready = Vec::new();
+        for (&worktree, run) in &self.flows {
+            let Some(ticket) = run.phase.in_line_turn() else {
+                continue;
+            };
+            if self.turn_free_for(worktree, &ticket.pr, now_secs) == TurnAccess::Free {
+                ready.push(worktree);
+            }
+        }
+        ready
+    }
+
+    #[must_use]
+    pub fn watched_pulls(&self) -> Vec<(PullPage, bool)> {
+        let mut watched = Vec::new();
+        for run in self.flows.values() {
+            if let Some(entry) = run.watched_pull_page() {
+                watched.push(entry);
+            }
+        }
+        watched
+    }
+
     fn turn_queue_state(
         &self,
         worktree: WorktreeId,
@@ -10423,9 +10673,14 @@ mod tests {
             offered.sort_by_key(|control| control.to_api() as i32);
             offered.dedup();
             assert_eq!(offered.len(), summary.controls.len(), "no control twice");
+            let stopped = if reason == PauseReason::GitHubRateLimited {
+                "waiting for GitHub's rate limit: it stopped"
+            } else {
+                "it stopped"
+            };
             assert_eq!(
                 summary.detail.as_deref(),
-                Some(format!("it stopped; {advice}").as_str())
+                Some(format!("{stopped}; {advice}").as_str())
             );
             run.control(remedy.control()).unwrap();
         }
@@ -11765,6 +12020,213 @@ mod tests {
             registry.summary(wt(1)).unwrap().controls.first(),
             Some(&FlowControl::Resume)
         );
+    }
+
+    const GRAPHQL_LIMIT: &str =
+        "gh pr merge: GraphQL: API rate limit already exceeded for user ID 1.";
+
+    fn merge_limited(registry: &mut FlowRegistry, worktree: u64, at_secs: u64) -> Vec<FlowEffect> {
+        let effects = polled(
+            registry,
+            worktree,
+            green('a', MergeStateStatus::Clean),
+            at_secs,
+        );
+        assert!(
+            matches!(effects.as_slice(), [FlowEffect::MergePr { .. }]),
+            "{effects:?}"
+        );
+        registry.handle(
+            wt(worktree),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(GRAPHQL_LIMIT.to_owned()),
+                now_secs: at_secs + 1,
+            },
+            at_secs + 1,
+        )
+    }
+
+    #[test]
+    fn github_s_rate_limit_messages_are_told_from_other_failures() {
+        for said in [
+            GRAPHQL_LIMIT,
+            "gh api: API rate limit exceeded for user ID 1. (HTTP 403)",
+            "You have exceeded a secondary rate limit. Please wait a few minutes.",
+            "You have triggered an abuse detection mechanism.",
+        ] {
+            assert!(is_github_rate_limit(said), "{said}");
+        }
+        for said in [
+            "gh pr merge: Pull request is not mergeable",
+            "API Error: 429 {\"type\":\"rate_limit_error\"}",
+            "Claude usage limit reached",
+        ] {
+            assert!(!is_github_rate_limit(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_utc_clock_reads_hours_and_minutes_of_the_day() {
+        assert_eq!(utc_clock(0), "00:00");
+        assert_eq!(utc_clock(86_399), "23:59");
+        assert_eq!(utc_clock(1_797_184_013), "17:46");
+    }
+
+    #[test]
+    fn a_merge_refused_for_github_s_rate_limit_waits_for_the_reset_then_lands_again() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let waits = merge_limited(&mut registry, 1, 1100);
+        let [
+            FlowEffect::Alert {
+                title,
+                urgent: false,
+                about: Alerted::Paused(PauseReason::GitHubRateLimited),
+                ..
+            },
+        ] = waits.as_slice()
+        else {
+            panic!("a rate limit is a wait, not an urgent pause: {waits:?}");
+        };
+        assert_eq!(title, "Flow waits for GitHub's rate limit");
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), Some(GitHubLimit::Unread));
+        let summary = registry.summary(wt(1)).unwrap();
+        assert_eq!(summary.badge, "GitHub rate limit");
+        assert!(!summary.status.needs_you());
+        assert!(summary.status.waits_for_github_limit());
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.starts_with(&format!("waiting for GitHub's rate limit: {GRAPHQL_LIMIT}")),
+            "{detail}"
+        );
+
+        let resets_at_secs = 18 * 3600 + 20 * 60;
+        let read = registry.handle(wt(1), FlowEvent::GitHubLimitRead { resets_at_secs }, 1102);
+        assert_eq!(read, []);
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(
+            run.github_limit(),
+            Some(GitHubLimit::Resets {
+                at_secs: resets_at_secs
+            })
+        );
+        let detail = registry.summary(wt(1)).unwrap().detail.unwrap();
+        assert!(
+            detail.starts_with("waiting for GitHub's rate limit until 18:20 UTC: gh pr merge"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("it resumes itself once the limit resets"),
+            "{detail}"
+        );
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: resets_at_secs + 60,
+            },
+            1103,
+        );
+        assert_eq!(
+            registry.get(wt(1)).unwrap().github_limit(),
+            Some(GitHubLimit::Resets {
+                at_secs: resets_at_secs
+            }),
+            "a read reset holds for the wait it was read for"
+        );
+
+        resumed_to_merge(&mut registry, 1, resets_at_secs);
+        let again = merge_limited(&mut registry, 1, resets_at_secs + 10);
+        assert!(
+            matches!(again.as_slice(), [FlowEffect::Alert { urgent: false, .. }]),
+            "{again:?}"
+        );
+        let run = registry.get(wt(1)).unwrap();
+        let FlowPhase::Paused(paused) = &run.phase else {
+            panic!("the limit holds again: {:?}", run.phase);
+        };
+        assert!(!paused.is_repeated(), "a rate limit wait heals itself");
+        assert_eq!(run.github_limit(), Some(GitHubLimit::Unread));
+    }
+
+    #[test]
+    fn a_taken_over_rate_limit_wait_is_the_user_s_and_waits_for_no_reset() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_limited(&mut registry, 1, 1100);
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: 1200,
+            },
+            1102,
+        );
+        registry
+            .control(wt(1), FlowControl::TakeOver, 1150)
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::TakeOverOpened(TakeOverConfirmed::Agent),
+            1151,
+        );
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), None);
+        let summary = registry.summary(wt(1)).unwrap();
+        assert!(summary.status.needs_you());
+        let detail = summary.detail.unwrap();
+        assert!(
+            detail.contains(&format!("{ADVICE_LEAD}{TAKEN_OVER_LIMIT_ADVICE}")),
+            "a taken-over wait no longer says it resumes itself: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_wait_keeps_its_reset_on_disk_and_no_other_pause_carries_one() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_limited(&mut registry, 1, 1100);
+        registry.handle(
+            wt(1),
+            FlowEvent::GitHubLimitRead {
+                resets_at_secs: 1200,
+            },
+            1102,
+        );
+        let FlowPhase::Paused(paused) = &registry.get(wt(1)).unwrap().phase else {
+            panic!("the flow waits");
+        };
+        let mut kept = serde_json::to_value(paused).unwrap();
+        assert_eq!(kept["limit_resets_at_secs"], 1200);
+        let read: PauseState = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(&read, paused);
+
+        kept["reason"] = serde_json::json!("MergeFailed");
+        let refused = serde_json::from_value::<PauseState>(kept).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("cannot wait for GitHub's rate limit"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_said_by_a_paused_user_or_an_auth_failure_stays_that_pause() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        merge_attempted(&mut registry, 1, 1100);
+        let run = registry.get(wt(1)).unwrap();
+        assert_eq!(run.github_limit(), None, "a scope refusal is no rate limit");
+        for reason in [
+            PauseReason::UserPaused,
+            PauseReason::DaemonRestarted,
+            PauseReason::AuthFailed,
+        ] {
+            let paused = PauseState::bare_restart(reason, GRAPHQL_LIMIT.to_owned());
+            assert!(!paused.hits_github_limit(), "{reason:?}");
+        }
+        let paused = PauseState::bare_restart(PauseReason::RebaseFailed, GRAPHQL_LIMIT.to_owned());
+        assert!(paused.hits_github_limit());
     }
 
     #[test]
@@ -15158,6 +15620,69 @@ mod tests {
                 ]
             ),
             "review-fix flow takeover must use Standard access: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn in_line_flows_skip_polling_behind_holder_and_wake_next_on_turn_release() {
+        let mut registry = FlowRegistry::default();
+        registry.set_slots(FlowSlots::of(FLOWS_MAX, FLOWS_MAX).unwrap());
+        let flow_count = 40_u64;
+        for id in 1..=flow_count {
+            let head_char = char::from(b'a' + (id % 6) as u8);
+            landing_in(&mut registry, id, FlowMode::Unattended, head_char);
+            let mut snapshot = green(head_char, MergeStateStatus::Clean);
+            snapshot.url =
+                PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap();
+            polled(&mut registry, id, snapshot, 1100 + id);
+        }
+
+        assert!(
+            !registry.awaits_turn_behind_another(wt(1), 2000),
+            "holder must not be marked waiting behind another"
+        );
+        for id in 2..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2000),
+                "in-line flow {id} must skip polling while behind holder"
+            );
+        }
+        assert_eq!(registry.next_in_line_due(2000), Vec::new());
+
+        registry.control(wt(1), FlowControl::Abort, 2001).unwrap();
+        assert_eq!(registry.next_in_line_due(2001), vec![wt(2)]);
+        assert!(!registry.awaits_turn_behind_another(wt(2), 2001));
+        for id in 3..=flow_count {
+            assert!(
+                registry.awaits_turn_behind_another(wt(id), 2001),
+                "flow {id} remains behind flow 2"
+            );
+        }
+    }
+
+    #[test]
+    fn waiting_for_github_summary_preserves_running_status_and_step() {
+        let mut registry = FlowRegistry::default();
+        let spec = FlowSpec::default_spec();
+        registry
+            .start(
+                wt(1),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+        let base = registry.summary(wt(1)).unwrap();
+        let waiting = base.waiting_for_github("waiting for GitHub (retry in 45s)");
+        assert_eq!(
+            waiting.badge,
+            format!("{} waiting for GitHub", waiting.step)
+        );
+        assert_eq!(waiting.status, FlowStatus::Running);
+        assert_eq!(
+            waiting.detail.as_deref(),
+            Some("waiting for GitHub (retry in 45s)")
         );
     }
 }

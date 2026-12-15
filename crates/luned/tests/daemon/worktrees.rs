@@ -211,7 +211,7 @@ fn a_branch_starts_in_a_worktree_of_the_clone_wt_made_and_only_there() {
 }
 
 #[test]
-fn a_branch_shipped_on_an_agent_that_runs_no_flow_is_refused_before_its_worktree_is_made() {
+fn a_branch_shipped_on_codex_passes_harness_validation_and_starts_without_flow() {
     let owned = Owned::new();
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
@@ -226,11 +226,8 @@ fn a_branch_shipped_on_an_agent_that_runs_no_flow_is_refused_before_its_worktree
     luned::local_git(&mut shipped);
     shipped.current_dir(&main).args(["start", "feat", "--ship"]);
     let why = refused(&shipped.output().unwrap());
-    assert!(why.starts_with("lune: no flow runs on codex: "), "{why}");
-    assert!(
-        !feat.exists(),
-        "no worktree is made for a flow that starts on nothing"
-    );
+    assert!(why.contains("feat has no open pull request"), "{why}");
+    assert!(!why.contains("no flow runs on codex"), "{why}");
 
     assert_eq!(
         said(&started(&owned.host, &main, "feat", &[])),
@@ -494,12 +491,6 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
             "{args:?}: {why}"
         );
     }
-    let why = refused(&started_args(
-        host,
-        &main,
-        &["start", "feat", "--ship", "--harness", "codex"],
-    ));
-    assert!(why.starts_with("lune: no flow runs on codex: "), "{why}");
     assert!(!feat.exists(), "refused --harness starts make no worktree");
 
     host.gh.issue(11, "https://github.com/o/n/issues/11");
@@ -621,6 +612,56 @@ fn start_refuses_corrupt_agent_file_without_harness_override() {
         !clone.join("issue-13").exists() && !feat.exists(),
         "corrupt agent file refuses before creating any worktree"
     );
+}
+
+#[test]
+fn a_ship_start_github_refuses_for_its_rate_limit_fails_saying_so_and_is_journaled() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main) = (clone.join(".bare"), clone.join("main"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let resets = crate::flows::unix_now() + 600;
+    host.gh.graphql_resets_at(resets);
+    host.gh.limit_every_ask();
+    let clock = lune_domain::flows::utc_clock(resets + luned::github_quota::RESET_SPARE_SECS);
+
+    let link = "https://github.com/o/n/pull/1204";
+    let ran = started_args(
+        host,
+        &main,
+        &["start", link, "--ship", "--harness", "claude"],
+    );
+    let why = refused(&ran);
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).is_empty(),
+        "no folder is printed where no flow started"
+    );
+    assert!(
+        why.starts_with(&format!("lune: no flow started on {link}: ")),
+        "{why}"
+    );
+    assert!(why.contains("API rate limit already exceeded"), "{why}");
+    assert!(
+        why.ends_with(&format!(
+            "GitHub's rate limit stops it until {clock} UTC, so start it again then"
+        )),
+        "{why}"
+    );
+    let events = crate::journal::journal(host.vars(), &["--kind", "flow_not_started"]);
+    let [event] = events.as_slice() else {
+        panic!("one flow_not_started is journaled: {events:?}");
+    };
+    let reason = event["reason"].as_str().unwrap();
+    assert_eq!(format!("lune: {reason}"), why);
 }
 
 #[test]
