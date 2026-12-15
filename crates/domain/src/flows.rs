@@ -1963,6 +1963,7 @@ pub enum StepFailure {
     TimedOut { limit_secs: NonZeroU64 },
     Idle { limit_secs: NonZeroU64 },
     Auth(StepSaid),
+    TrustPrompt(StepSaid),
     Said(StepSaid),
     Reported(StepSaid),
 }
@@ -1971,6 +1972,11 @@ impl StepFailure {
     #[must_use]
     pub fn auth(why: impl AsRef<str>) -> StepFailure {
         StepFailure::Auth(StepSaid::folded(why.as_ref()))
+    }
+
+    #[must_use]
+    pub fn trust_prompt(why: impl AsRef<str>) -> StepFailure {
+        StepFailure::TrustPrompt(StepSaid::folded(why.as_ref()))
     }
 
     #[must_use]
@@ -1993,6 +1999,11 @@ impl StepFailure {
     #[must_use]
     pub const fn is_auth(&self) -> bool {
         matches!(self, StepFailure::Auth(_))
+    }
+
+    #[must_use]
+    pub const fn is_trust_prompt(&self) -> bool {
+        matches!(self, StepFailure::TrustPrompt(_))
     }
 
     #[must_use]
@@ -2031,6 +2042,9 @@ impl StepFailure {
                 )
             }
             StepFailure::Auth(why) => format!("{step} failed to authenticate: {}", why.as_str()),
+            StepFailure::TrustPrompt(why) => {
+                format!("{step} stopped at a trust prompt: {}", why.as_str())
+            }
             StepFailure::Said(why) => format!("{step} failed: {}", why.as_str()),
             StepFailure::Reported(why) => format!("{step} reported: {}", why.as_str()),
         }
@@ -2054,9 +2068,10 @@ impl fmt::Display for StepFailure {
                     spoken_span(*limit_secs)
                 )
             }
-            StepFailure::Auth(why) | StepFailure::Said(why) | StepFailure::Reported(why) => {
-                f.write_str(why.as_str())
-            }
+            StepFailure::Auth(why)
+            | StepFailure::TrustPrompt(why)
+            | StepFailure::Said(why)
+            | StepFailure::Reported(why) => f.write_str(why.as_str()),
         }
     }
 }
@@ -2377,6 +2392,10 @@ pub enum FlowEvent {
         why: String,
     },
     StepAuthFailed {
+        why: StepSaid,
+    },
+    TrustPromptDetected {
+        view: ViewId,
         why: StepSaid,
     },
     SessionCaptured {
@@ -3302,10 +3321,11 @@ pub enum PauseReason {
     PushFailed,
     MergeFailed,
     GitHubRateLimited,
+    TrustPrompt,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 23] = [
+    pub const ALL: [PauseReason; 24] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -3329,6 +3349,7 @@ impl PauseReason {
         PauseReason::PushFailed,
         PauseReason::MergeFailed,
         PauseReason::GitHubRateLimited,
+        PauseReason::TrustPrompt,
     ];
 
     #[must_use]
@@ -3357,6 +3378,7 @@ impl PauseReason {
             PauseReason::PushFailed => "push failed",
             PauseReason::MergeFailed => "merge failed",
             PauseReason::GitHubRateLimited => "GitHub rate limit",
+            PauseReason::TrustPrompt => "trust prompt",
         }
     }
 
@@ -3430,6 +3452,10 @@ impl PauseReason {
             PauseReason::GitHubRateLimited => (
                 Remedy::Resume,
                 "resume to try now, or it resumes itself once the limit resets",
+            ),
+            PauseReason::TrustPrompt => (
+                Remedy::TakeOver,
+                "take over to answer the trust prompt, or retry",
             ),
         }
     }
@@ -3510,6 +3536,7 @@ impl PauseReason {
             PauseReason::PushFailed => api::FlowPauseReason::PushFailed,
             PauseReason::MergeFailed => api::FlowPauseReason::MergeFailed,
             PauseReason::GitHubRateLimited => api::FlowPauseReason::GithubRateLimited,
+            PauseReason::TrustPrompt => api::FlowPauseReason::TrustPrompt,
         }
     }
 
@@ -3520,6 +3547,43 @@ impl PauseReason {
             .into_iter()
             .find(|reason| reason.to_api() == said)
             .ok_or_else(|| format!("flow pause reason {raw} is unspecified"))
+    }
+
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<PauseReason> {
+        PauseReason::ALL
+            .into_iter()
+            .find(|reason| reason.label() == label)
+    }
+
+    #[must_use]
+    pub const fn needs_user_to_clear(self) -> bool {
+        match self {
+            PauseReason::UserPaused
+            | PauseReason::DaemonRestarted
+            | PauseReason::PullRequestUnstable
+            | PauseReason::PullRequestHeadMismatch
+            | PauseReason::PullRequestStateUnknown
+            | PauseReason::ChecksTimedOut
+            | PauseReason::ChecksFetchFailed
+            | PauseReason::GitHubRateLimited => false,
+            PauseReason::StepFailed
+            | PauseReason::AuthFailed
+            | PauseReason::DirtyTree
+            | PauseReason::NoPullRequest
+            | PauseReason::PullRequestClosed
+            | PauseReason::PullRequestDraft
+            | PauseReason::PullRequestBlocked
+            | PauseReason::RebaseFailed
+            | PauseReason::RebasePostConditionFailed
+            | PauseReason::RebaseAttemptsExhausted
+            | PauseReason::ChecksNeverStarted
+            | PauseReason::ChecksUnchangedHead
+            | PauseReason::FixChecksAttemptsExhausted
+            | PauseReason::PushFailed
+            | PauseReason::MergeFailed
+            | PauseReason::TrustPrompt => true,
+        }
     }
 }
 
@@ -3822,7 +3886,9 @@ impl PauseState {
                 if self.is_taken_over()
                     && matches!(
                         self.reason,
-                        PauseReason::StepFailed | PauseReason::AuthFailed
+                        PauseReason::StepFailed
+                            | PauseReason::AuthFailed
+                            | PauseReason::TrustPrompt
                     ) =>
             {
                 (Remedy::Resume, TAKEN_OVER_FAILED_ADVICE)
@@ -3892,6 +3958,7 @@ impl PauseState {
             PauseReason::UserPaused
                 | PauseReason::DaemonRestarted
                 | PauseReason::AuthFailed
+                | PauseReason::TrustPrompt
                 | PauseReason::GitHubRateLimited
         );
         !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
@@ -6164,6 +6231,24 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn active_trust_check_view(&self) -> Option<ViewId> {
+        if self.harness == FlowHarness::Pi {
+            return None;
+        }
+        match &self.phase {
+            FlowPhase::WaitingInteractive {
+                view,
+                session_id: None,
+            } => Some(*view),
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
+                LandState::FixingChecks { step, .. } | LandState::ResolvingRebase { step, .. },
+            ) if step.session_id.is_none() => step.view,
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn resume_session(&self) -> Option<&SessionId> {
         if let FlowPhase::WaitingInteractive { session_id, .. } = &self.phase {
             return session_id.as_ref();
@@ -6421,6 +6506,9 @@ impl FlowRun {
             FlowEvent::ViewOpened { view } => self.on_view_opened(view),
             FlowEvent::ViewOpenFailed { why } => self.on_view_open_failed(&why, &mut effects),
             FlowEvent::StepAuthFailed { why } => self.on_step_auth_failed(&why, &mut effects),
+            FlowEvent::TrustPromptDetected { view, why } => {
+                self.on_trust_prompt_detected(view, &why, &mut effects);
+            }
             FlowEvent::SessionCaptured { view, session_id } => {
                 self.on_session_captured(view, &session_id, &mut effects);
             }
@@ -6860,6 +6948,46 @@ impl FlowRun {
         self.pause_opening_step(OpeningFailure::AuthFailed, why.as_str().to_owned(), effects);
     }
 
+    fn on_trust_prompt_detected(
+        &mut self,
+        view: ViewId,
+        why: &StepSaid,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let reason = PauseReason::TrustPrompt;
+        let detail = why.as_str().to_owned();
+        let paused = match &self.phase {
+            FlowPhase::RunningStage(step) if step.view == Some(view) => step
+                .clone()
+                .paused_restart_discarding_report(reason, detail),
+            FlowPhase::Landing(LandState::FixingChecks { step, .. }) if step.view == Some(view) => {
+                step.clone()
+                    .paused_restart_discarding_report(reason, detail)
+            }
+            FlowPhase::Landing(LandState::ResolvingRebase { onto, step, .. })
+                if step.view == Some(view) =>
+            {
+                step.clone()
+                    .paused_resolve_rebase_discarding_report(reason, detail, onto.clone())
+            }
+            FlowPhase::WaitingInteractive {
+                view: active,
+                session_id,
+            } if *active == view => PauseState::stopped(
+                reason,
+                detail,
+                StoppedResumes::WaitInteractive {
+                    view: PausedViewId::FlowOwned(*active),
+                    view_name: self.current_stage().label.as_str().to_owned(),
+                    session_id: session_id.clone(),
+                },
+            ),
+            _ => return,
+        };
+        self.stop_running_step(effects);
+        self.pause(paused, effects, true);
+    }
+
     fn pause_opening_step(
         &mut self,
         failure: OpeningFailure,
@@ -7064,6 +7192,8 @@ impl FlowRun {
         };
         let reason = if failure.is_some_and(StepFailure::is_auth) {
             PauseReason::AuthFailed
+        } else if failure.is_some_and(StepFailure::is_trust_prompt) {
+            PauseReason::TrustPrompt
         } else {
             PauseReason::StepFailed
         };
@@ -15684,5 +15814,140 @@ mod tests {
             waiting.detail.as_deref(),
             Some("waiting for GitHub (retry in 45s)")
         );
+    }
+
+    #[test]
+    fn trust_prompt_detected_pauses_interactive_and_running_steps_with_clear_reason() {
+        let spec = FlowSpec::default_spec();
+        let (mut interactive, _) = FlowRun::start(
+            wt(1),
+            spec.clone(),
+            FlowMode::Interactive,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        let interactive_view = view(10);
+        interactive.handle(FlowEvent::ViewOpened {
+            view: interactive_view,
+        });
+        assert_eq!(
+            interactive.active_trust_check_view(),
+            Some(interactive_view)
+        );
+
+        let effects = interactive.handle(FlowEvent::TrustPromptDetected {
+            view: interactive_view,
+            why: StepSaid::folded("claude stopped at a folder trust prompt"),
+        });
+        let FlowPhase::Paused(paused) = interactive.phase() else {
+            panic!("expected paused flow, got {:?}", interactive.phase());
+        };
+        assert_eq!(paused.reason(), PauseReason::TrustPrompt);
+        assert_eq!(
+            paused.detail(),
+            Some("claude stopped at a folder trust prompt")
+        );
+        assert_eq!(
+            paused.paused_view(),
+            Some(PausedView::FlowOwned(interactive_view))
+        );
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::Alert {
+                urgent: true,
+                about: Alerted::Paused(PauseReason::TrustPrompt),
+                ..
+            }
+        )));
+
+        let (mut unattended, _) = FlowRun::start(
+            wt(2),
+            spec,
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        let step_view = view(20);
+        unattended.handle(FlowEvent::ViewOpened { view: step_view });
+        assert_eq!(unattended.active_trust_check_view(), Some(step_view));
+
+        let effects = unattended.handle(FlowEvent::TrustPromptDetected {
+            view: step_view,
+            why: StepSaid::folded("agy stopped at a folder trust prompt"),
+        });
+        let FlowPhase::Paused(paused) = unattended.phase() else {
+            panic!("expected paused flow, got {:?}", unattended.phase());
+        };
+        assert_eq!(paused.reason(), PauseReason::TrustPrompt);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::StopStep { view, .. } if *view == step_view
+        )));
+
+        let (mut exited, _) = FlowRun::start(
+            wt(3),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        let exit_view = view(30);
+        exited.handle(FlowEvent::ViewOpened { view: exit_view });
+        exited.handle(FlowEvent::TerminalExited {
+            view: exit_view,
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::trust_prompt(
+                "agy stopped at a folder trust prompt",
+            )),
+        });
+        let FlowPhase::Paused(paused) = exited.phase() else {
+            panic!("expected paused flow, got {:?}", exited.phase());
+        };
+        assert_eq!(paused.reason(), PauseReason::TrustPrompt);
+    }
+
+    #[test]
+    fn active_trust_check_view_stops_after_session_capture_and_skips_pi() {
+        let spec = FlowSpec::default_spec();
+        let (mut claude, _) = FlowRun::start(
+            wt(1),
+            spec.clone(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        let step_view = view(40);
+        claude.handle(FlowEvent::ViewOpened { view: step_view });
+        assert_eq!(claude.active_trust_check_view(), Some(step_view));
+        claude.handle(FlowEvent::SessionCaptured {
+            view: step_view,
+            session_id: "sess-1".to_owned(),
+        });
+        assert_eq!(claude.active_trust_check_view(), None);
+
+        let (mut pi, _) = FlowRun::start(
+            wt(2),
+            spec,
+            FlowMode::Unattended,
+            FlowHarness::Pi,
+            FlowEntry::Implement {
+                prompt: "fix it".to_owned(),
+            },
+        )
+        .unwrap();
+        pi.handle(FlowEvent::ViewOpened { view: view(41) });
+        assert_eq!(pi.active_trust_check_view(), None);
     }
 }

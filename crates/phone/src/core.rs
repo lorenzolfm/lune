@@ -31,7 +31,7 @@ use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Refusals, Unanswered};
 use crate::verbs::{
     Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
-    Rebased, Screen, Step, Waiting,
+    Rebased, Screen, Step, TalkBrief, Waiting,
 };
 use crate::waits::{self, NonZeroDuration, positive};
 
@@ -545,9 +545,34 @@ impl Core {
         Arc::new(Conversation {
             core: self,
             on,
-            cwd,
+            kind: ConversationKind::General { cwd },
             talked,
         })
+    }
+
+    #[must_use]
+    pub fn talk(self: Arc<Self>, on: Option<String>) -> Arc<Conversation> {
+        let talked = Mutex::new(Talked::At(Rest::Fresh));
+        Arc::new(Conversation {
+            core: self,
+            on,
+            kind: ConversationKind::Talk,
+            talked,
+        })
+    }
+
+    pub async fn talk_brief(&self, on: Option<String>) -> Result<TalkBrief, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::TalkBriefRequest { on: self::on(on) };
+        self.on_runtime(async move {
+            let said = rpc
+                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+                    daemon.talk_brief(request).await
+                })
+                .await?;
+            Ok(said.map_or_else(TalkBrief::default, TalkBrief::of))
+        })
+        .await
     }
 
     #[must_use]
@@ -1202,20 +1227,30 @@ fn chance() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConversationKind {
+    General { cwd: Option<String> },
+    Talk,
+}
+
 #[derive(uniffi::Object)]
 pub struct Conversation {
     core: Arc<Core>,
     on: Option<String>,
-    cwd: Option<String>,
+    kind: ConversationKind,
     talked: Mutex<Talked>,
 }
 
 impl Conversation {
     fn asked(self: Arc<Self>, words: String, marked: Marked) -> Result<Arc<Asking>, Unanswered> {
         let (turn, resumed) = held(&self.talked).begin()?;
+        let (cwd, resumed, talk) = match &self.kind {
+            ConversationKind::General { cwd } => (cwd.clone(), resumed, false),
+            ConversationKind::Talk => (None, None, true),
+        };
         let request = api::AskRequest {
             on: on(self.on.clone()),
-            cwd: self.cwd.clone(),
+            cwd,
             words,
             resumed,
             highlighted: String::new(),
@@ -1225,6 +1260,7 @@ impl Conversation {
             marked_pulls: marked.pulls.into_iter().map(|n| n.raw()).collect(),
             review_only: false,
             harness: None,
+            talk,
         };
         let (tell, told) = mpsc::channel(STEPS_HELD);
         let talk = Talk {
@@ -1252,6 +1288,11 @@ impl Conversation {
     }
 
     pub fn tackle(self: Arc<Self>, marked: Marked) -> Result<Arc<Asking>, Unanswered> {
+        if matches!(self.kind, ConversationKind::Talk) {
+            return Err(Unanswered::refused(
+                "tackle is only for a project conversation",
+            ));
+        }
         if marked.is_empty() {
             return Err(Unanswered::refused("nothing is marked to tackle"));
         }
@@ -1261,7 +1302,7 @@ impl Conversation {
 
     #[must_use]
     pub fn resumes(&self) -> bool {
-        held(&self.talked).session().is_some()
+        matches!(self.kind, ConversationKind::Talk) || held(&self.talked).session().is_some()
     }
 }
 

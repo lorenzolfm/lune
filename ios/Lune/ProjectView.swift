@@ -40,7 +40,7 @@ struct ProjectView: View {
                             worktree: worktree,
                             ask: {
                                 asking = AskPlace(
-                                    machine: seat.machine, cwd: worktree.folder,
+                                    machine: seat.machine, target: .folder(worktree.folder),
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),

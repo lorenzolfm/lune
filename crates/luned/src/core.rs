@@ -312,6 +312,11 @@ pub enum Command {
     },
     Dirs(oneshot::Sender<FollowDirs>),
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
+    WorktreeFolders(oneshot::Sender<BTreeSet<Dir>>),
+    TerminalKey {
+        view: ViewId,
+        answer: oneshot::Sender<Option<TerminalKey>>,
+    },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -341,6 +346,15 @@ pub enum Command {
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
     OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
+    TalkView {
+        dir: Dir,
+        answer: oneshot::Sender<Option<crate::talk::TalkViewFact>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -408,6 +422,7 @@ pub struct Local {
     pub projects: api::projects::Held,
     pub held_views: Result<Vec<HeldView>, String>,
     pub watched_reviews: Vec<api::WatchedReview>,
+    pub needs: Vec<api::Need>,
 }
 
 impl Local {
@@ -438,6 +453,7 @@ impl Local {
             forwards,
             watched_reviews: self.watched_reviews.clone(),
             github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: self.needs.clone(),
         }
     }
 
@@ -456,6 +472,7 @@ impl Local {
                 held: Some(self.projects.clone()),
             }),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 }
@@ -897,6 +914,7 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -913,6 +931,7 @@ impl Known {
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
             held_views: Err(initial_projects.to_owned()),
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         };
         let known = Known {
             found: Scan {
@@ -957,6 +976,7 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1156,6 +1176,26 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
                 continue;
             }
+            Command::WorktreeFolders(answer) => {
+                let _ = answer.send(
+                    known
+                        .projects
+                        .iter()
+                        .flat_map(Projects::worktree_folders)
+                        .collect(),
+                );
+                continue;
+            }
+            Command::TerminalKey { view, answer } => {
+                let key = match known.terminals.get(&view) {
+                    Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
+                        Some(*key)
+                    }
+                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                };
+                let _ = answer.send(key);
+                continue;
+            }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
                     .projects
@@ -1239,6 +1279,19 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::OrchestratorStatuses(now) if now == known.orchestrators => continue,
             Command::OrchestratorStatuses(now) => known.orchestrators = now,
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                } else if needs == known.needs {
+                    continue;
+                }
+                known.needs = needs;
+            }
+            Command::TalkView { dir, answer } => {
+                let _ = answer.send(known.talk_view(&dir));
+                continue;
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
@@ -1768,6 +1821,41 @@ impl Known {
         crate::orchestrators::OrchestratorFacts { kept: true, views }
     }
 
+    fn talk_view(&self, dir: &Dir) -> Option<crate::talk::TalkViewFact> {
+        let projects = self.projects.as_ref().ok()?;
+        let project = projects
+            .all()
+            .iter()
+            .find(|project| *project.dir() == *dir)?;
+        let worktree = project.worktrees().next()?;
+        let agents = self.agents();
+        let mut fallback: Option<crate::talk::TalkViewFact> = None;
+        for terminal in worktree.layout().terminals() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(Shown::Listed {
+                    key,
+                    program: Program::Running { .. },
+                    ..
+                })) => *key,
+                _ => continue,
+            };
+            let api_key = api::TerminalKey::from(key);
+            let status = agents
+                .iter()
+                .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+                .map(AgentStatus::of_api);
+            let fact = crate::talk::TalkViewFact { key, status };
+            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+                return Some(fact);
+            }
+            if fallback.is_none() {
+                fallback = Some(fact);
+            }
+        }
+        fallback
+    }
+
     fn claude_telemetry_for(
         &self,
         id: &AgentId,
@@ -1910,6 +1998,7 @@ impl Known {
             projects: self.built_projects(),
             held_views: self.built_held_views(),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
         }
     }
 

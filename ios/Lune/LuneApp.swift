@@ -26,7 +26,7 @@ struct LuneApp: App {
                 Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
                     NavigationStack {
                         AskView(
-                            place: AskPlace(machine: nil, cwd: nil, title: "Ask"), opening: nil
+                            place: AskPlace(machine: nil, target: .talk, title: "Ask"), opening: nil
                         )
                         .id(luned.hosts.first)
                     }

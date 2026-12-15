@@ -86,7 +86,7 @@ const SCRIPT_FILE: &str = "lune-title.sh";
 
 pub(crate) const SETTINGS_FILE: &str = "settings.json";
 
-const LOCK_FILE: &str = ".lune-title.lock";
+pub(crate) const LOCK_FILE: &str = ".lune-title.lock";
 
 const CHAIN_PREFIX: &str = "# lune-chain: ";
 

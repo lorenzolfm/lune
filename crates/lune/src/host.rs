@@ -3142,6 +3142,15 @@ struct Parts {
     now: Moment,
 }
 
+fn is_user_activity(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.kind != KeyEventKind::Release,
+        Input::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+        Input::Paste(_) => true,
+        Input::FocusGained | Input::FocusLost | Input::Resize(..) => false,
+    }
+}
+
 struct Runner {
     luned: Option<RuntimeFolder>,
     events: Events,
@@ -3164,6 +3173,7 @@ struct Runner {
     watch: Option<AbortOnDrop<()>>,
     _watching: Vec<notify::RecommendedWatcher>,
     diff_panel_watch: Option<WorktreeWatch>,
+    last_input_noted: Option<Instant>,
 }
 
 impl Runner {
@@ -3188,6 +3198,7 @@ impl Runner {
             watch,
             _watching: watching,
             diff_panel_watch: None,
+            last_input_noted: None,
         }
     }
 
@@ -3200,6 +3211,9 @@ impl Runner {
 
     fn on_event(&mut self, event: &Event) {
         match event {
+            Event::Input(input) if is_user_activity(input) => {
+                self.note_input();
+            }
             Event::Briefed { number, .. } => {
                 if self.brief.as_ref().is_some_and(|(held, _)| held == number) {
                     self.brief = None;
@@ -3241,6 +3255,28 @@ impl Runner {
             }
             _ => {}
         }
+    }
+
+    fn note_input(&mut self) {
+        const INPUT_NOTE_GAP: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if self
+            .last_input_noted
+            .is_some_and(|prev| now.saturating_duration_since(prev) < INPUT_NOTE_GAP)
+        {
+            return;
+        }
+        let Some(path) = self.luned.as_ref().map(|f| f.as_path().to_path_buf()) else {
+            return;
+        };
+        self.last_input_noted = Some(now);
+        luned::tasks::shared().spawn(async move {
+            if let Ok(Some(folder)) = luned::folder::open(&path)
+                && let Some(daemon) = luned::kept(&folder)
+            {
+                let _ = daemon.note_input(luned::ANSWER).await;
+            }
+        });
     }
 
     fn keep_change(&mut self, change: Job) {
