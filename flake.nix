@@ -10,6 +10,10 @@
       url = "github:ghostty-org/ghostty/108cacb17ed8990840cd14abfce43d8ed8503ca1";
       flake = false;
     };
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
@@ -19,6 +23,7 @@
       rust-overlay,
       crane,
       ghostty,
+      advisory-db,
       ...
     }:
     let
@@ -213,6 +218,7 @@
             ./proto
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
+            ./skills/lune-orchestrator/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -719,6 +725,23 @@
             allowedReferences = [ ];
           };
 
+          advisoryDbDir = "advisory-db-3157b0e258782691";
+
+          advisories = craneLib.cargoDeny {
+            inherit (daemon) version cargoVendorDir;
+            pname = "luned-advisories";
+            src = denySrc;
+            cargoDenyChecks = "advisories --allow index-failure";
+            cargoDenyExtraArgs = "--offline --locked";
+            allowedReferences = [ ];
+            preBuild = ''
+              db="$CARGO_HOME/advisory-dbs/${advisoryDbDir}"
+              mkdir -p "$db/.git"
+              cp -r --no-preserve=mode ${advisory-db}/crates "$db/crates"
+              touch "$db/.git/FETCH_HEAD"
+            '';
+          };
+
           markerCheck =
             name: attrs: command:
             pkgs.runCommand name ({ allowedReferences = [ ]; } // attrs) command;
@@ -1136,10 +1159,26 @@
             )
           );
 
-          checks = cachedChecks // {
+          releaseEval = markerCheck "lune-release-eval" { } (
+            builtins.deepSeq (map (built: built.luned.drvPath) (builtins.attrValues bySystem)) ''touch "$out"''
+          );
+
+          gateChecks = {
+            inherit advisories dev;
+            release-eval = releaseEval;
+          };
+
+          workflowChecks = cachedChecks // {
             cached = cachedCheck;
             inherit lints lints-linux lints-cross;
           };
+
+          gateOverlap = builtins.filter (name: workflowChecks ? ${name}) (builtins.attrNames gateChecks);
+
+          checks =
+            pkgs.lib.throwIfNot (gateOverlap == [ ])
+              "flake.nix: gateChecks overlaps the checks the workflow builds: ${pkgs.lib.concatStringsSep ", " gateOverlap}"
+              (workflowChecks // gateChecks);
 
           dev = import ./nix/dev {
             inherit

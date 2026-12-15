@@ -9,7 +9,7 @@ use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
 use crate::models::{self, Pin};
-use crate::voiced::{self, Mouth, Quiet, VoiceFiles, Voiced};
+use crate::voiced::{self, Echo, Mouth, Quiet, VoiceFiles, Voiced};
 
 macro_rules! of_revision {
     ($file:literal) => {
@@ -67,6 +67,7 @@ pub struct Voice {
     jobs: Sender<Job>,
     held: Arc<AtomicBool>,
     voiced: Voiced,
+    echo: Echo,
 }
 
 struct Job {
@@ -76,8 +77,9 @@ struct Job {
 }
 
 impl Voice {
-    pub fn start(voiced: Voiced, held: Arc<AtomicBool>) -> Voice {
+    pub fn start(voiced: Voiced, held: Arc<AtomicBool>, echo: Echo) -> Voice {
         let (jobs, taken) = mpsc::channel::<Job>();
+        let worker_echo = echo.clone();
         thread::spawn(move || {
             let mut mouth: Option<Mouth> = None;
             for job in taken {
@@ -86,14 +88,19 @@ impl Voice {
                     Some(mouth) => mouth.read(&text, &quiet),
                     None => files().and_then(|files| {
                         mouth
-                            .insert(voiced::mouth(voiced, files))
+                            .insert(voiced::mouth(voiced, files, worker_echo.clone()))
                             .read(&text, &quiet)
                     }),
                 };
                 ended.pay(read);
             }
         });
-        Voice { jobs, held, voiced }
+        Voice {
+            jobs,
+            held,
+            voiced,
+            echo,
+        }
     }
 
     pub fn read(&mut self, number: u64, text: String, events: &Events) -> Reading {
@@ -101,7 +108,7 @@ impl Voice {
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
         if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
             log::say("the voice's thread had ended: another reads");
-            *self = Voice::start(self.voiced, Arc::clone(&self.held));
+            *self = Voice::start(self.voiced, Arc::clone(&self.held), self.echo.clone());
             let sent = self
                 .jobs
                 .send(job)

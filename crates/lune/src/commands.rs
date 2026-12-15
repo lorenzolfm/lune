@@ -31,6 +31,7 @@ use crate::forward_cli;
 use crate::handoff;
 use crate::journal_cli;
 use crate::machines::{self, Added};
+use crate::orchestrate;
 use crate::prune;
 use crate::rebase;
 use crate::resume;
@@ -506,9 +507,12 @@ pub enum Command {
     #[command(
         about = "Say what happened: the flows, pull requests, agents and reviews luned's \
                  journal holds, oldest first, from this machine and every other one reached. \
-                 Exits 5 where no luned runs"
+                 Exits 5 where no luned runs",
+        args_conflicts_with_subcommands = true
     )]
     Journal {
+        #[command(subcommand)]
+        write: Option<journal_cli::Write>,
         #[arg(
             long,
             value_name = "WHEN",
@@ -531,6 +535,83 @@ pub enum Command {
             help = "Only the journal of this machine of the hosts file"
         )]
         on: Option<Destination>,
+    },
+    #[command(
+        about = "Ask the user for what only they can do, once per cause: luned keeps it open, \
+                 journals it as needs_you, reads it aloud once, and shows it in the Dashboard's \
+                 Needs you and the tray until `--done`. Without what, list the open ones on \
+                 this machine and every other one reached. Exits 5 where no luned runs"
+    )]
+    Needs {
+        #[arg(
+            value_name = "WHAT",
+            requires = "action",
+            conflicts_with_all = ["done", "json", "on"],
+            help = "What is needed, in one sentence, for the project of the folder this runs \
+                    in (main elsewhere)"
+        )]
+        what: Option<String>,
+        #[arg(
+            long = "do",
+            value_name = "ACTION",
+            requires = "what",
+            help = "The exact action that unblocks it, as `gh auth refresh -s workflow`"
+        )]
+        action: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "json",
+            help = "Clear the open need of this id, once it is done (with --on, the need of \
+                    that machine)"
+        )]
+        done: Option<u32>,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Only the needs of this machine of the hosts file, or the one --done clears"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
+        about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
+                 lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
+                 default) and sooner when a flow of its project pauses, lands, or fails"
+    )]
+    Orchestrate {
+        #[arg(
+            value_name = "PROJECT",
+            conflicts_with_all = ["main", "list"],
+            help = "Project name (or path) whose orchestrator to start, show, or stop"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "list"],
+            help = "Act on the main orchestrator, kept in its own folder under lune's state directory"
+        )]
+        main: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "main", "stop", "harness"],
+            help = "List orchestrators and each one's last pass"
+        )]
+        list: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["list", "harness"],
+            help = "Stop pacing passes for this orchestrator and leave its view open"
+        )]
+        stop: bool,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["list", "stop"],
+            help = "Agent harness: claude (default), pi, agy, or codex"
+        )]
+        harness: Option<start::StartHarness>,
     },
 }
 
@@ -686,6 +767,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
         Command::Journal {
+            write: Some(journal_cli::Write::Note { text }),
+            ..
+        } => journal_cli::note(text, folder),
+        Command::Journal {
+            write: None,
             since,
             kinds,
             json,
@@ -699,6 +785,43 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
+        Command::Needs {
+            what,
+            action,
+            done,
+            json,
+            on,
+        } => {
+            let asked = match (what, action, done) {
+                (Some(what), Some(action), None) => journal_cli::Needs::Open {
+                    what: what.clone(),
+                    action: action.clone(),
+                },
+                (None, None, Some(id)) => journal_cli::Needs::Done {
+                    id: *id,
+                    on: on.clone(),
+                },
+                (None, None, None) => journal_cli::Needs::List {
+                    json: *json,
+                    on: on.clone(),
+                },
+                _ => unreachable!("clap keeps what, --do and --done apart"),
+            };
+            journal_cli::needs(&asked, folder)
+        }
+        Command::Orchestrate {
+            project,
+            main,
+            list,
+            stop,
+            harness,
+        } => match orchestrate::Action::parse(project.as_deref(), *main, *list, *stop, *harness) {
+            Ok(action) => orchestrate::run(action, folder),
+            Err(why) => {
+                eprintln!("lune: orchestrate: {why}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -954,7 +1077,30 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(None) => {}
         Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
+    let quotas = tokio::task::spawn_blocking(|| {
+        luned::github_quota::read_within(luned::github_quota::READ_SOON)
+    });
+    if let Ok(Ok(quotas)) = quotas.await {
+        for line in quotas_low(&quotas) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+fn quotas_low(quotas: &luned::github_quota::Quotas) -> Vec<String> {
+    [("GraphQL", quotas.graphql), ("REST", quotas.core)]
+        .into_iter()
+        .filter(|(_, quota)| quota.is_low())
+        .map(|(named, quota)| {
+            format!(
+                "GitHub {named} quota low: {} of {} left until {} UTC",
+                quota.remaining,
+                quota.limit,
+                lune_domain::flows::utc_clock(quota.reset)
+            )
+        })
+        .collect()
 }
 
 fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {

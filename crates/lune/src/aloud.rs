@@ -22,7 +22,7 @@ use crate::models::Fetched;
 use crate::sidebar::{ACCENT, NAME, cut};
 use crate::spots::Spots;
 use crate::voice::{self, Reading, Voice};
-use crate::voiced::Voiced;
+use crate::voiced::{Echo, Voiced};
 
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('u'), KeyModifiers::ALT);
 
@@ -592,6 +592,7 @@ pub struct Aloud {
     model: VoiceModel,
     dictating: bool,
     held: Arc<AtomicBool>,
+    echo: Echo,
     events: Events,
 }
 
@@ -607,7 +608,7 @@ struct Fetching {
 }
 
 impl Aloud {
-    pub fn new(voiced: Voiced, events: Events) -> Aloud {
+    pub fn new(voiced: Voiced, echo: Echo, events: Events) -> Aloud {
         Aloud {
             voiced,
             queue: Queue::default(),
@@ -615,6 +616,7 @@ impl Aloud {
             model: VoiceModel::Unfetched,
             dictating: false,
             held: Arc::default(),
+            echo,
             events,
         }
     }
@@ -758,9 +760,10 @@ impl Aloud {
             text,
         } = self.queue.next(Instant::now())?;
         let held = &self.held;
+        let echo = &self.echo;
         let voice = self
             .voice
-            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held)));
+            .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held), echo.clone()));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
         let reading = voice.read(number, spoken, &self.events);
@@ -1067,7 +1070,7 @@ mod tests {
 
     #[cfg(feature = "voice")]
     fn aloud_reading() -> (Aloud, Quiet) {
-        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
         let (reading, quiet) = Reading::new(Arc::clone(&aloud.held));
         let whose = Whose::Selection;
         aloud.queue.now = Some(Now {
@@ -1140,7 +1143,7 @@ mod tests {
     #[cfg(feature = "voice")]
     #[test]
     fn a_button_with_nothing_left_to_do_does_nothing() {
-        let mut aloud = Aloud::new(voiced(), crate::host::events().0);
+        let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
         for button in [Button::Pause, Button::GoOn] {
             aloud.press(button);
             assert!(!aloud.queue.paused);

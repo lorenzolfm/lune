@@ -51,6 +51,7 @@ mod moonlight;
 mod named;
 mod news;
 mod notices;
+mod orchestrate;
 mod peers;
 mod picker;
 mod printed;

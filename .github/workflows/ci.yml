@@ -16,6 +16,7 @@ concurrency:
 jobs:
   code:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       plan: ${{ steps.diff.outputs.plan }}
 
@@ -99,22 +100,7 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs=""
-          if [[ -n $files ]]; then
-            status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
-            case "$status" in
-              0 | 1) ;;
-              *) exit "$status" ;;
-            esac
-            status=0
-            grep -qxF skills/lune/SKILL.md <<<"$files" || status=$?
-            case "$status" in
-              0) non_docs="${non_docs:+$non_docs$'\n'}skills/lune/SKILL.md" ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
-          fi
+          non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else
@@ -153,6 +139,7 @@ jobs:
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -281,6 +268,7 @@ jobs:
             ${{ !github.event.pull_request.head.repo.fork && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
       - &prefetch-inputs
+        id: prefetch-inputs
         name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
         env:
           PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
@@ -309,6 +297,7 @@ jobs:
         id: tailscale
         if: ${{ !github.event.pull_request.head.repo.fork }}
         continue-on-error: true
+        timeout-minutes: 5
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
           oauth-client-id: T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
@@ -333,6 +322,7 @@ jobs:
           >/dev/null
 
       - name: Advisories
+        if: ${{ !cancelled() && steps.prefetch-inputs.outcome == 'success' }}
         run: nix run .#dev.commands.deny -- advisories
 
       - name: Export missing Linux lint caches
@@ -420,6 +410,7 @@ jobs:
       - &attic-push
         name: Push what this job built to the attic cache
         if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
+        timeout-minutes: 30
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -463,6 +454,7 @@ jobs:
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -550,6 +542,7 @@ jobs:
       ${{ !cancelled() && always() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Require Linux and cross lint jobs to pass
@@ -571,6 +564,7 @@ jobs:
       && fromJSON(needs.code.outputs.plan).kind == 'code'
       && fromJSON(needs.code.outputs.plan).breaking != false }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
 
@@ -597,8 +591,13 @@ jobs:
           nix run .#dev.commands.lint -- --breaking
 
   tested:
-    if: ${{ !github.event.pull_request.head.repo.fork }}
+    needs: code
+    if: >-
+      ${{ !cancelled() && needs.code.result == 'success'
+      && fromJSON(needs.code.outputs.plan).kind == 'code'
+      && !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -743,6 +742,7 @@ jobs:
           && '[{"runner":"ubuntu-latest","system":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","system":"aarch64-linux"},{"runner":"macos-latest","system":"aarch64-darwin"}]'
           || needs.tested.outputs.untested) }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write

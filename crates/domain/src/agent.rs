@@ -72,7 +72,7 @@ impl Harness {
             Some(Ok(api::Harness::Pi)) => Ok(Harness::Pi),
             Some(Ok(api::Harness::Antigravity)) => Ok(Harness::Antigravity),
             Some(Ok(api::Harness::Codex)) => Ok(Harness::Codex),
-            Some(Ok(api::Harness::Unspecified) | Err(_)) => {
+            Some(Ok(api::Harness::Unspecified | api::Harness::Custom) | Err(_)) => {
                 Err("a harness this luned does not know".to_owned())
             }
         }
@@ -139,7 +139,7 @@ impl Harness {
             Harness::ClaudeCode => Flows::Runs(FlowHarness::ClaudeCode),
             Harness::Pi => Flows::Runs(FlowHarness::Pi),
             Harness::Antigravity => Flows::Runs(FlowHarness::Antigravity),
-            Harness::Codex => CODEX_FLOWS,
+            Harness::Codex => Flows::Runs(FlowHarness::Codex),
         }
     }
 
@@ -233,13 +233,15 @@ pub enum FlowHarness {
     ClaudeCode,
     Pi,
     Antigravity,
+    Codex,
 }
 
 impl FlowHarness {
-    pub const ALL: [FlowHarness; 3] = [
+    pub const ALL: [FlowHarness; 4] = [
         FlowHarness::ClaudeCode,
         FlowHarness::Pi,
         FlowHarness::Antigravity,
+        FlowHarness::Codex,
     ];
 
     pub fn of(harness: Harness) -> Result<FlowHarness, String> {
@@ -255,6 +257,7 @@ impl FlowHarness {
             FlowHarness::ClaudeCode => Harness::ClaudeCode,
             FlowHarness::Pi => Harness::Pi,
             FlowHarness::Antigravity => Harness::Antigravity,
+            FlowHarness::Codex => Harness::Codex,
         }
     }
 
@@ -699,6 +702,22 @@ const ANTIGRAVITY: Ladder = Ladder {
     screen: None,
 };
 
+const CODEX_TRANSCRIPT: Steps = Steps {
+    permission: Tells::No {
+        why: "Codex's rollout records no pending permission prompt",
+    },
+    reject: Tells::No {
+        why: "Codex's rollout records no rejected permission prompt",
+    },
+    question: Tells::No {
+        why: "Codex's rollout records no pending user question",
+    },
+    exit: Tells::No {
+        why: "Codex leaves its rollout behind when it exits, so the process's end drops the agent",
+    },
+    ..Steps::EVERY
+};
+
 const CODEX: Ladder = Ladder {
     osc_7501: Some(Osc7501 {
         app: "codex",
@@ -708,7 +727,7 @@ const CODEX: Ladder = Ladder {
     feed: None,
     extension: None,
     hook: None,
-    transcript: None,
+    transcript: Some(CODEX_TRANSCRIPT),
     screen: None,
 };
 
@@ -726,10 +745,6 @@ const ANTIGRAVITY_TOPICS: TopicSource = TopicSource::Transcript {
 
 const CODEX_TOPICS: TopicSource = TopicSource::Transcript {
     terminal_title: false,
-};
-
-const CODEX_FLOWS: Flows = Flows::No {
-    why: "a flow runs each step unattended, and lune's step runner drives no Codex turn yet",
 };
 
 const fn every_flow_gap_explained() -> bool {
@@ -905,7 +920,11 @@ mod tests {
         for harness in Harness::ALL {
             assert_eq!(Harness::said(Some(harness.to_api().into())), Ok(harness));
         }
-        for unknown in [api::Harness::Unspecified.into(), 99] {
+        for unknown in [
+            api::Harness::Unspecified.into(),
+            api::Harness::Custom.into(),
+            99,
+        ] {
             assert!(Harness::said(Some(unknown)).is_err(), "{unknown}");
         }
     }
@@ -914,7 +933,7 @@ mod tests {
     fn every_harness_the_api_names_is_in_all() {
         let named: Vec<Harness> = (0..=i32::from(u8::MAX))
             .filter_map(|said| api::Harness::try_from(said).ok())
-            .filter(|said| *said != api::Harness::Unspecified)
+            .filter(|said| !matches!(said, api::Harness::Unspecified | api::Harness::Custom))
             .map(|said| Harness::said(Some(said.into())).unwrap())
             .collect();
         for harness in &named {
@@ -1008,9 +1027,14 @@ mod tests {
         }
         assert_eq!(
             FlowHarness::ALL.map(FlowHarness::harness),
-            [Harness::ClaudeCode, Harness::Pi, Harness::Antigravity]
+            [
+                Harness::ClaudeCode,
+                Harness::Pi,
+                Harness::Antigravity,
+                Harness::Codex,
+            ]
         );
-        assert!(FlowHarness::of(Harness::Codex).is_err());
+        assert_eq!(FlowHarness::of(Harness::Codex), Ok(FlowHarness::Codex));
     }
 
     #[test]

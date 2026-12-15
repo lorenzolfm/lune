@@ -63,7 +63,7 @@ pub fn of(agent: &api::Agent) -> Option<Harness> {
         api::Harness::Pi => Some(Harness::Pi),
         api::Harness::Antigravity => Some(Harness::Antigravity),
         api::Harness::Codex => Some(Harness::Codex),
-        api::Harness::Unspecified => None,
+        api::Harness::Custom | api::Harness::Unspecified => None,
     }
 }
 

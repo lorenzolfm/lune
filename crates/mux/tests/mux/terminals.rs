@@ -761,12 +761,12 @@ fn a_viewer_back_at_the_bottom_sees_what_was_written_while_it_looked_back() {
         typing.press_enter(key).await;
         typing.until_row(key.id, "more3").await;
         reading
-            .until("the program's three rows more", |viewer| {
-                viewer.frame_of(key.id).unwrap().scrolled_back >= 13
-            })
+            .until(
+                "the row Enter echoed and the program's three rows more",
+                |viewer| viewer.frame_of(key.id).unwrap().scrolled_back == 14,
+            )
             .await;
-        let back = reading.frame_of(key.id).unwrap().scrolled_back;
-        scroll(&reading, key, -i32::try_from(back).unwrap()).await;
+        scroll(&reading, key, -14).await;
         reading
             .until("the bottom of the screen", |viewer| {
                 viewer.frame_of(key.id).unwrap().scrolled_back == 0

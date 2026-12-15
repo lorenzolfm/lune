@@ -29,11 +29,26 @@ Entering `nix develop` (or `direnv` via `.envrc`) automatically runs `dev hooks 
   - `dev test`
   - `dev verify`
 
+## Static Site Validation
+
+When modifying files under `site/` or `.github/workflows/site.yml`, run the local site checks. The `validate` job in `.github/workflows/site.yml` also checks the packaged ARM64 site.
+
+```sh
+node --check site/app.js
+node site/validate.js
+docker build site
+```
+
+- `node --check site/app.js` verifies JavaScript syntax in `site/app.js`.
+- `node site/validate.js` uses Docker Buildx to build for `linux/arm64` and checks the exported Nginx document root. Docker verifies the build inputs. The validator checks local asset URLs, runs the app’s startup assertions, and clicks each mode tab.
+- To check a document root you already have, pass its path. For example, `node site/validate.js site` checks the working tree without building an image.
+- `docker build site` validates the static site container image build without pushing.
+
 ## `lune-comments` Guardrails
 
-`dev lint` and CI (`checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
+`dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
 
-- **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
+- **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
 - **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected. Shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
 - **No rule suppressions**: `ast-grep-ignore` directives anywhere in checked files fail the check.
 - **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, and `*.svg` are skipped.

@@ -233,25 +233,34 @@ struct TerminalScreen: View {
                 Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
                     .font(.caption)
                 if let input {
-                    Button("Page up", systemImage: "chevron.up") {
+                    Button {
                         input.scroll(grid.halfPage)
+                    } label: {
+                        Label("Page up", systemImage: "chevron.up")
+                            .labelStyle(.iconOnly)
+                            .touchTarget()
                     }
-                    .labelStyle(.iconOnly)
                     .disabled(grid.atOldest)
-                    Button("Page down", systemImage: "chevron.down") {
+                    Button {
                         input.scroll(-grid.halfPage)
+                    } label: {
+                        Label("Page down", systemImage: "chevron.down")
+                            .labelStyle(.iconOnly)
+                            .touchTarget()
                     }
-                    .labelStyle(.iconOnly)
-                    Button("Now") {
+                    Button {
                         input.scroll(grid.toNow)
+                    } label: {
+                        Text("Now")
+                            .font(.caption.bold())
+                            .touchTarget()
                     }
-                    .font(.caption.bold())
                 }
             }
             .buttonStyle(.borderless)
             .font(.caption)
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, input == nil ? 6 : 0)
             .background(Palette.surface, in: Capsule())
             .padding(.top, 8)
         }
