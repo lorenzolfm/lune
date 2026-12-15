@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use lune_domain::flows::GitOid;
+use lune_domain::flows::{GitOid, LandingCheckout};
 use lune_domain::projects::{Dir, VIEWS_MAX};
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
@@ -590,7 +590,7 @@ fn stays(
     all: &[Listed],
     common: &OsDir,
     head: &GitOid,
-    occupied: &Occupied,
+    occupied: Option<&Occupied>,
 ) -> Result<Option<&'static str>, String> {
     assert_eq!(
         listed.path.keepable(),
@@ -617,7 +617,7 @@ fn stays(
     if !clean(folder)? {
         return Ok(Some(CHANGED));
     }
-    Ok(occupied.why_in_real(folder.as_path(), Some(&real)))
+    Ok(occupied.and_then(|occupied| occupied.why_in_real(folder.as_path(), Some(&real))))
 }
 
 fn at_once<T: Sync, S, R: Send>(
@@ -1014,7 +1014,14 @@ fn sorted_out<'a>(
     let mut going = Vec::new();
     for (on, pulled) in merged {
         let (folder, number) = (on.folder.as_str().to_owned(), pulled.pull_request.number());
-        let why = match stays(on.listed, on.folder, all, common, &pulled.head, occupied) {
+        let why = match stays(
+            on.listed,
+            on.folder,
+            all,
+            common,
+            &pulled.head,
+            Some(occupied),
+        ) {
             Ok(why) => why,
             Err(why) => {
                 plan.unasked.push(Unasked { folder, why });
@@ -1309,23 +1316,37 @@ fn stands_as_planned<'a>(
     occupied: &impl Fn() -> Result<Occupied, String>,
 ) -> Result<VerifiedWorktree<'a>, String> {
     let occupied = occupied().map_err(|why| format!("lune cannot tell its views: {why}"))?;
+    verify_listed_worktree(
+        common,
+        &goes.folder,
+        &goes.branch,
+        &goes.head,
+        Some(&occupied),
+    )
+}
+
+fn verify_listed_worktree<'a>(
+    common: &OsDir,
+    folder: &'a Dir,
+    branch: &ShortBranch,
+    head: &GitOid,
+    occupied: Option<&Occupied>,
+) -> Result<VerifiedWorktree<'a>, String> {
     let all = worktrees(common)?;
     let listed = all
         .iter()
-        .find(|listed| listed.path.keepable() == Some(&goes.folder))
+        .find(|listed| listed.path.keepable() == Some(folder))
         .ok_or_else(|| "git lists no such worktree now".to_owned())?;
     if listed.prunable {
         return Err("git marks it prunable now".to_owned());
     }
-    if listed.branch() != Some(&goes.branch) {
-        return Err(format!("it is no longer on {}", goes.branch));
+    if listed.branch() != Some(branch) {
+        return Err(format!("it is no longer on {branch}"));
     }
-    if let Some(why) = stays(listed, &goes.folder, &all, common, &goes.head, &occupied)? {
+    if let Some(why) = stays(listed, folder, &all, common, head, occupied)? {
         return Err(why.to_owned());
     }
-    Ok(VerifiedWorktree {
-        folder: &goes.folder,
-    })
+    Ok(VerifiedWorktree { folder })
 }
 
 #[expect(
@@ -1342,6 +1363,51 @@ fn worktree_removed(common: &OsDir, target: VerifiedWorktree<'_>) -> Result<(), 
         "worktree remove",
     )
     .map(|_| ())
+}
+
+pub(crate) fn remove_landed(folder: &Dir, checkout: &LandingCheckout) -> Came {
+    let remove = || {
+        let common = OsDir::parse(&checkout.common_dir)?;
+        let branch = ShortBranch::parse(&checkout.branch)?;
+        if git::default_branch_in(&common, GIT_SAYS)?.branch() == branch.as_str() {
+            return Err(DEFAULT.to_owned());
+        }
+        match fs::symlink_metadata(folder) {
+            Ok(_) => {
+                if common_of(folder)? != common {
+                    return Err("the worktree now belongs to another repository".to_owned());
+                }
+                let verified =
+                    verify_listed_worktree(&common, folder, &branch, &checkout.head, None)?;
+                worktree_removed(&common, verified)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if worktrees(&common)?
+                    .iter()
+                    .any(|tree| tree.path.keepable() == Some(folder))
+                {
+                    return Err("git still lists the missing worktree".to_owned());
+                }
+                let mut git = Git::of(&common, "show-ref");
+                git.arg("--exists");
+                let name = format!("refs/heads/{branch}");
+                let ran = git
+                    .named([name])
+                    .run(GIT_SAYS)
+                    .map_err(|error| error.to_string())?;
+                if matches!(ran, Ran::Ended { status, .. } if status.code() == Some(2)) {
+                    return Ok(Came::Gone);
+                }
+                ran.answer()?;
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+        Ok(match delete_local_tip(&common, &branch, &checkout.head) {
+            Ok(()) => Came::Gone,
+            Err(why) => Came::WentBut(why),
+        })
+    };
+    remove().unwrap_or_else(Came::Stays)
 }
 
 fn far_branch_deleted(
@@ -1376,30 +1442,29 @@ fn branch_deleted(
         "refusing to delete default branch {}",
         goes.branch
     );
-    let stays = |why: &str| format!("its branch {} stays: {why}", goes.branch);
-    let on_it = |listed: &&Listed| listed.branch() == Some(&goes.branch);
+    delete_local_tip(common, &goes.branch, &goes.head)
+}
+
+fn delete_local_tip(common: &OsDir, branch: &ShortBranch, head: &GitOid) -> Result<(), String> {
+    let stays = |why: &str| format!("its branch {branch} stays: {why}");
+    let on_it = |listed: &&Listed| listed.branch() == Some(branch);
     let listed = worktrees(common).map_err(|why| stays(&why))?;
     if let Some(other) = listed.iter().find(on_it) {
         return Err(stays(&format!("the worktree {} is on it", other.path)));
     }
     let mut git = Git::of(common, "update-ref");
-    git.arg("-d");
-    let branch = format!("refs/heads/{}", goes.branch);
+    git.args(["--no-deref", "-d"]);
+    let name = format!("refs/heads/{branch}");
     match says(
-        git.named([branch.as_str(), goes.head.as_str()])
-            .run(GIT_SAYS),
+        git.named([name.as_str(), head.as_str()]).run(GIT_SAYS),
         "update-ref -d",
     ) {
         Ok(_) => {}
         Err(why) if why.contains(MOVED) => return Err(stays("it has moved")),
         Err(why) => return Err(stays(&why)),
     }
-    unset(common, &goes.branch).map_err(|why| {
-        format!(
-            "its branch {} went, but its settings stay: {why}",
-            goes.branch
-        )
-    })
+    unset(common, branch)
+        .map_err(|why| format!("its branch {branch} went, but its settings stay: {why}"))
 }
 
 fn unset(common: &OsDir, branch: &ShortBranch) -> Result<(), String> {
@@ -1653,7 +1718,7 @@ pub fn told(on: Option<On>, dir: &Dir, agreed: &BTreeSet<Deleting>) -> PruneRequ
 mod tests {
 
     use lune_domain::agent::Harness;
-    use lune_domain::flows::GitOid;
+    use lune_domain::flows::{GitOid, LandingCheckout};
     use lune_protocol::github::{PullPage, PullRequest};
 
     use crate::github::RepositoryName;
@@ -2180,6 +2245,67 @@ mod tests {
             Ok(())
         );
         assert!(!folder.exists());
+    }
+
+    #[test]
+    fn landed_cleanup_keeps_a_changed_worktree_and_its_branch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        ran(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let path = root.join("feature");
+        let folder = dir(path.to_str().unwrap());
+        ran(
+            &root,
+            &["worktree", "add", "-qb", "feature", folder.as_str()],
+        );
+        let checkout = LandingCheckout {
+            submitted: None,
+            common_dir: common_in(&root).to_string(),
+            branch: "feature".to_owned(),
+            head: git::head_oid(&folder).unwrap(),
+        };
+        fs::write(path.join("new-file"), "uncommitted").unwrap();
+        assert_eq!(
+            remove_landed(&folder, &checkout),
+            Came::Stays(CHANGED.to_owned())
+        );
+        ran(&path, &["add", "new-file"]);
+        ran(&path, &["commit", "-qm", "later work"]);
+        assert_eq!(
+            remove_landed(&folder, &checkout),
+            Came::Stays(NOT_AT_HEAD.to_owned())
+        );
+        ran(&path, &["switch", "-qc", "other", checkout.head.as_str()]);
+        assert!(
+            matches!(remove_landed(&folder, &checkout), Came::Stays(why) if why.contains("no longer on feature"))
+        );
+        ran(&root, &["rev-parse", "--verify", "refs/heads/feature"]);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn landed_cleanup_finishes_after_git_already_removed_the_worktree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        ran(&root, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let path = root.join("w");
+        let folder = dir(path.to_str().unwrap());
+        ran(
+            &root,
+            &["worktree", "add", "-qb", "feature", folder.as_str()],
+        );
+        let checkout = LandingCheckout {
+            submitted: None,
+            common_dir: common_in(&root).to_string(),
+            branch: "feature".to_owned(),
+            head: git::head_oid(&folder).unwrap(),
+        };
+        ran(&root, &["worktree", "remove", folder.as_str()]);
+        assert_eq!(remove_landed(&folder, &checkout), Came::Gone);
+        assert!(git::scratch(&root, &["show-ref", "--verify", "refs/heads/feature"]).is_err());
+        assert_eq!(remove_landed(&folder, &checkout), Came::Gone);
     }
 
     #[test]

@@ -742,6 +742,17 @@ fn find(
     Ok(Some(pulled))
 }
 
+pub(crate) fn pull_for_cleanup(dir: &Dir, page: &PullPage) -> Result<Option<Pulled>, GitHubError> {
+    find(
+        dir,
+        Some(&ViewSelector::Pull(page.number())),
+        Some(&RepositoryName::of_page(page)),
+        "flows::confirm_merge",
+        None,
+        None,
+    )
+}
+
 fn suites_may_pend(pulled: &Pulled) -> bool {
     match pulled.pull_request.state {
         State::Open {

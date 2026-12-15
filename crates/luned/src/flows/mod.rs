@@ -1,3 +1,4 @@
+mod cleanup;
 pub mod config;
 pub mod ops;
 pub mod review_store;
@@ -552,6 +553,7 @@ impl Actor {
             review_watch: None,
             active_review_cycles: BTreeMap::new(),
             pending_watch_notices: Vec::new(),
+            cleaning: cleanup::Cleanups::default(),
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
             generation_cells: BTreeMap::new(),
@@ -725,6 +727,7 @@ struct Actor {
     review_watch: Option<SyncSender<crate::review_watch::Command>>,
     active_review_cycles: BTreeMap<WorktreeId, (GitHubPullPage, lune_domain::flows::GitOid)>,
     pending_watch_notices: Vec<PendingWatchNotice>,
+    cleaning: cleanup::Cleanups,
     worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, NonZeroU64>,
     generation_cells: BTreeMap<WorktreeId, Arc<AtomicU64>>,
@@ -1391,6 +1394,22 @@ impl Actor {
         assert!(self.unclaimed_exits.len() <= UNCLAIMED_EXITS_MAX);
     }
 
+    fn check_start(&mut self, worktree: WorktreeId, folder: Rooted) -> Result<(), String> {
+        if self.cleaning.holds(&folder.dir) {
+            return Err("the merged flow is still removing its worktree".to_owned());
+        }
+        if self.saw(worktree, folder) == Seen::Gone {
+            return Err(unknown_worktree(worktree));
+        }
+        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if self.opens_a_step(worktree) {
+            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
+        }
+        Ok(())
+    }
+
     fn start_flow(
         &mut self,
         worktree: WorktreeId,
@@ -1402,15 +1421,7 @@ impl Actor {
         review_skills: &ShipReviewSkills,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
         let Some(base_spec) = self.config.get(name) else {
             return Err(format!("unknown flow {name:?}"));
@@ -1448,15 +1459,7 @@ impl Actor {
         review_skills: Option<ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         self.store.review_dir_path(review.pr(), review.head_sha())?;
         let policy = self
             .config
@@ -1493,15 +1496,7 @@ impl Actor {
         fix: ReviewFixContext,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         let review_dir = self
             .store
             .review_dir_path(fix.pr(), fix.reviewed_head_sha())?;
@@ -2566,6 +2561,9 @@ impl Actor {
     fn sweep(&mut self, worker_tx: &SyncSender<WorkerDone>) {
         let now = Instant::now();
         let now_secs = unix_now_secs();
+        self.dirty |= self
+            .cleaning
+            .sweep(&mut self.registry, &self.worktrees, &self.layouts);
         let due_retries: Vec<WorktreeId> = self
             .github_waits
             .iter()
@@ -6271,7 +6269,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6342,7 +6340,7 @@ mod tests {
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
         let unfinished = crate::checks::unfinished_suites(suites.to_string().as_bytes()).unwrap();
         let pulled = crate::github::with_unfinished_suites(pulled, unfinished);
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6402,7 +6400,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled("feat".to_owned(), "/repo/.git".to_owned(), pulled);
         assert_eq!(snapshot.checks, None);
         let seen = worker_done(
             &h,
@@ -6615,6 +6613,8 @@ mod tests {
             GitOid::parse(String::from_utf8(out).unwrap().trim()).unwrap()
         };
         let snapshot_at = |head_oid: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            local_branch: "feat".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
             state: PrState::Open,
             head_oid,
@@ -7402,6 +7402,8 @@ mod tests {
         };
         let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
         let snap = |id: u64, head: GitOid| PrSnapshot {
+            local_branch: "feat".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -7434,6 +7436,12 @@ mod tests {
             stack_effects.as_slice(),
             [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
         ));
+        let checkout = |id| lune_domain::flows::LandingCheckout {
+            submitted: None,
+            common_dir: "/repo/.git".to_owned(),
+            branch: format!("feat-{id}"),
+            head: oid('a'),
+        };
         let stale_gen = h.actor.current_generation(wt(1));
         assert!(matches!(
             h.actor.registry.get(wt(1)).unwrap().phase(),
@@ -7461,11 +7469,15 @@ mod tests {
                 generation: stale_gen,
                 report: WorkerReport::Operation(FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
                         stack_head: oid('e'),
-                        included: vec![StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        }],
+                        included: vec![(
+                            StackedMember {
+                                worktree: wt(2),
+                                pr: pr_url(2),
+                            },
+                            checkout(2),
+                        )],
                         excluded: Vec::new(),
                     },
                     now_secs: 1030,
@@ -7520,11 +7532,15 @@ mod tests {
                 generation: stale_gen,
                 report: WorkerReport::Operation(FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
                         stack_head: oid('d'),
-                        included: vec![StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        }],
+                        included: vec![(
+                            StackedMember {
+                                worktree: wt(2),
+                                pr: pr_url(2),
+                            },
+                            checkout(2),
+                        )],
                         excluded: Vec::new(),
                     },
                     now_secs: 1050,

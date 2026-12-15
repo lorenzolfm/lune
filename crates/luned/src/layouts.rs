@@ -212,6 +212,11 @@ pub enum Command {
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    CloseMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: Answering,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -1632,6 +1637,14 @@ impl Layouts {
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CloseMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let changing = self.close_merged_worktree(worktree, &folder);
+                self.changing(changing, answer);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -2823,6 +2836,33 @@ impl Layouts {
         }
         self.forget_closed_project(project);
         self.forget_closed(&terminals);
+    }
+
+    fn close_merged_worktree(
+        &mut self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<Changing, Failed> {
+        let projects = self.kept().map_err(Failed::NotKept)?;
+        let Some((project, shown)) = projects.find(worktree) else {
+            return Ok(Changing::Done(Outcome::Done));
+        };
+        if project.folder(worktree).as_ref() != Some(folder) {
+            return Err(Failed::Stale(format!(
+                "worktree {worktree} moved from {folder}"
+            )));
+        }
+        let seen = shown
+            .layout()
+            .terminals()
+            .map(|terminal| terminal.id().view())
+            .collect();
+        match project.holds() {
+            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Folder(_) => {
+                self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
+            }
+        }
     }
 
     fn close_worktree(

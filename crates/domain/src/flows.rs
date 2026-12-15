@@ -2330,6 +2330,8 @@ pub enum Blocker {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrSnapshot {
+    pub local_branch: String,
+    pub common_dir: String,
     pub url: PullPage,
     pub state: PrState,
     pub head_oid: GitOid,
@@ -2337,6 +2339,17 @@ pub struct PrSnapshot {
     pub mergeable: Mergeable,
     pub merge_state: MergeStateStatus,
     pub checks: Option<Checks>,
+}
+
+impl PrSnapshot {
+    fn checkout(&self) -> LandingCheckout {
+        LandingCheckout {
+            submitted: None,
+            common_dir: self.common_dir.clone(),
+            branch: self.local_branch.clone(),
+            head: self.head_oid.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2380,11 +2393,30 @@ pub enum MergeOutcome {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmittedMerge {
+    #[serde(with = "pull_page")]
+    pub pr: PullPage,
+    #[serde(with = "git_oid")]
+    pub head: GitOid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingCheckout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitted: Option<Box<SubmittedMerge>>,
+    pub common_dir: String,
+    pub branch: String,
+    #[serde(with = "git_oid")]
+    pub head: GitOid,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchStackOutcome {
     Stacked {
         stack_head: GitOid,
-        included: Vec<StackedMember>,
+        leader_checkout: LandingCheckout,
+        included: Vec<(StackedMember, LandingCheckout)>,
         excluded: Vec<WorktreeId>,
     },
     LeaderConflict,
@@ -5569,6 +5601,8 @@ pub struct FlowRun {
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
     batch_pushed_head: Option<GitOid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landing_checkout: Option<LandingCheckout>,
 }
 
 #[derive(Deserialize)]
@@ -5601,6 +5635,8 @@ struct FlowRunOnDisk {
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt")]
     batch_pushed_head: Option<GitOid>,
+    #[serde(default)]
+    landing_checkout: Option<LandingCheckout>,
 }
 
 impl TryFrom<FlowRunOnDisk> for FlowRun {
@@ -5666,6 +5702,7 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             heals: said.heals,
             resumed: said.resumed,
             batch_pushed_head: said.batch_pushed_head,
+            landing_checkout: said.landing_checkout,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -5807,6 +5844,7 @@ impl FlowRun {
             heals: Heals::default(),
             resumed: None,
             batch_pushed_head: None,
+            landing_checkout: None,
         };
         run.assert_invariants();
         run
@@ -6098,6 +6136,14 @@ impl FlowRun {
     #[must_use]
     pub fn holds_turn(&self) -> bool {
         self.phase.held_turn().is_some()
+    }
+
+    #[must_use]
+    pub fn merged_checkout(&self) -> Option<&LandingCheckout> {
+        match self.phase {
+            FlowPhase::Done(FlowDone::Merged) => self.landing_checkout.as_ref(),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -8131,6 +8177,26 @@ impl FlowRun {
         self.enter_stage(self.stage_index, effects);
     }
 
+    fn merged(
+        &mut self,
+        detail: String,
+        submitted: Option<&SubmittedMerge>,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        if let Some(checkout) = &mut self.landing_checkout {
+            checkout.submitted = submitted.cloned().map(Box::new);
+        }
+        self.batch_pushed_head = None;
+        self.phase = FlowPhase::Done(FlowDone::Merged);
+        effects.push(FlowEffect::Alert {
+            worktree: self.worktree,
+            title: "Pull request merged".to_owned(),
+            detail,
+            urgent: false,
+            about: Alerted::Done(FlowDone::Merged),
+        });
+    }
+
     fn on_pr_ended_on_github(
         &mut self,
         snapshot: &PrSnapshot,
@@ -8146,15 +8212,8 @@ impl FlowRun {
         );
         match snapshot.state {
             PrState::Merged => {
-                self.batch_pushed_head = None;
-                self.phase = FlowPhase::Done(FlowDone::Merged);
-                effects.push(FlowEffect::Alert {
-                    worktree: self.worktree,
-                    title: "Pull request merged".to_owned(),
-                    detail: snapshot.url.url().to_owned(),
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
+                self.landing_checkout = Some(snapshot.checkout());
+                self.merged(snapshot.url.url().to_owned(), None, effects);
                 true
             }
             PrState::Closed => {
@@ -8541,6 +8600,7 @@ impl FlowRun {
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
                 if may_take_turn {
+                    self.landing_checkout = Some(snapshot.checkout());
                     if !held_already {
                         self.rebase_attempts = 0;
                     }
@@ -8752,15 +8812,19 @@ impl FlowRun {
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match outcome {
             MergeOutcome::Merged => {
-                self.phase = FlowPhase::Done(FlowDone::Merged);
+                self.landing_checkout = self
+                    .landing_checkout
+                    .take()
+                    .filter(|tip| tip.head == expected_head);
                 let detail = turn.pr.url().to_owned();
-                effects.push(FlowEffect::Alert {
-                    worktree: self.worktree,
-                    title: "Pull request merged".to_owned(),
+                self.merged(
                     detail,
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
+                    Some(&SubmittedMerge {
+                        pr: turn.pr,
+                        head: expected_head,
+                    }),
+                    effects,
+                );
             }
             MergeOutcome::BaseUpdatedRace if self.merge_race_repolls < MERGE_RACE_REPOLL_MAX => {
                 self.merge_race_repolls += 1;
@@ -10357,6 +10421,13 @@ impl FlowRegistry {
         self.flows.get(&worktree)
     }
 
+    pub fn settle_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
+        self.flows.get_mut(&worktree).is_some_and(|run| {
+            matches!(run.phase, FlowPhase::Done(FlowDone::Merged))
+                && run.landing_checkout.take().is_some()
+        })
+    }
+
     #[must_use]
     pub fn remove(&mut self, worktree: WorktreeId) -> (Option<FlowRun>, Vec<FlowEffect>) {
         let removed = self.flows.remove(&worktree);
@@ -10893,6 +10964,7 @@ impl FlowRegistry {
         match outcome {
             BatchStackOutcome::Stacked {
                 stack_head,
+                leader_checkout,
                 included,
                 excluded,
             } => {
@@ -10904,7 +10976,7 @@ impl FlowRegistry {
                 let mut seen_prs = BTreeSet::new();
                 let mut contaminated = false;
                 seen_prs.insert(turn.pr.number());
-                for member in included {
+                for (member, checkout) in included {
                     let is_expected = expected_ids.contains(&member.worktree);
                     let in_batch = self
                         .flows
@@ -10917,7 +10989,7 @@ impl FlowRegistry {
                         && seen_prs.insert(member.pr.number())
                         && valid_included.len() < LAND_BATCH_MAX - 1
                     {
-                        valid_included.push(member);
+                        valid_included.push((member, checkout));
                     } else {
                         contaminated = true;
                     }
@@ -10931,8 +11003,10 @@ impl FlowRegistry {
                     self.restack_batch_riders(worktree, turn, &expected_ids, &mut effects);
                     return effects;
                 }
-                for member in &valid_included {
+                let mut riders = Vec::with_capacity(valid_included.len());
+                for (member, checkout) in valid_included {
                     if let Some(rider) = self.flows.get_mut(&member.worktree) {
+                        rider.landing_checkout = Some(checkout);
                         rider.last_pr_url = Some(member.pr.clone());
                         match &mut rider.phase {
                             FlowPhase::Landing(LandState::InBatch {
@@ -10955,19 +11029,21 @@ impl FlowRegistry {
                         }
                         rider.assert_invariants();
                     }
+                    riders.push(member);
                 }
                 for rider_wt in expected_ids {
                     if !seen_worktrees.contains(&rider_wt) {
                         self.release_rider(rider_wt, worktree);
                     }
                 }
-                assert!(valid_included.len() < LAND_BATCH_MAX);
+                assert!(riders.len() < LAND_BATCH_MAX);
                 let leader = self
                     .flows
                     .get_mut(&worktree)
                     .expect("batch leader exists after stacking");
                 leader.batch_pushed_head = Some(stack_head.clone());
-                if valid_included.is_empty() {
+                leader.landing_checkout = Some(leader_checkout);
+                if riders.is_empty() {
                     Self::fallback_leader_to_solo(leader, turn, &mut effects);
                     leader.assert_invariants();
                     return effects;
@@ -10979,7 +11055,7 @@ impl FlowRegistry {
                     settle_skipped: false,
                     unknown_streak: None,
                     turn,
-                    riders: valid_included,
+                    riders,
                 });
                 leader.assert_invariants();
                 effects.push(FlowEffect::PollPr { worktree });
@@ -11012,41 +11088,29 @@ impl FlowRegistry {
         leader_wt: WorktreeId,
         leader_pr: &PullPage,
         riders: &[StackedMember],
+        submitted_head: Option<GitOid>,
         effects: &mut Vec<FlowEffect>,
     ) {
-        {
-            let leader = self
-                .flows
-                .get_mut(&leader_wt)
-                .expect("batch leader exists on merge");
-            leader.last_pr_url = Some(leader_pr.clone());
-            leader.batch_pushed_head = None;
-            leader.phase = FlowPhase::Done(FlowDone::Merged);
-            leader.assert_invariants();
-            effects.push(FlowEffect::Alert {
-                worktree: leader_wt,
-                title: "Pull request merged".to_owned(),
-                detail: leader_pr.url().to_owned(),
-                urgent: false,
-                about: Alerted::Done(FlowDone::Merged),
-            });
-        }
+        let submitted = submitted_head.map(|head| SubmittedMerge {
+            pr: leader_pr.clone(),
+            head,
+        });
+        let leader = self
+            .flows
+            .get_mut(&leader_wt)
+            .expect("batch leader exists on merge");
+        leader.last_pr_url = Some(leader_pr.clone());
+        leader.merged(leader_pr.url().to_owned(), submitted.as_ref(), effects);
+        leader.assert_invariants();
         for member in riders {
             if let Some(rider) = self.flows.get_mut(&member.worktree) {
-                rider.batch_pushed_head = None;
-                rider.phase = FlowPhase::Done(FlowDone::Merged);
+                let detail = clamp_reason(&format!(
+                    "{} (landed in batch via {})",
+                    member.pr.url(),
+                    leader_pr.number()
+                ));
+                rider.merged(detail, submitted.as_ref(), effects);
                 rider.assert_invariants();
-                effects.push(FlowEffect::Alert {
-                    worktree: member.worktree,
-                    title: "Pull request merged".to_owned(),
-                    detail: clamp_reason(&format!(
-                        "{} (landed in batch via {})",
-                        member.pr.url(),
-                        leader_pr.number()
-                    )),
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
             }
         }
     }
@@ -11086,9 +11150,21 @@ impl FlowRegistry {
         let rider_ids: Vec<WorktreeId> = riders.iter().map(|m| m.worktree).collect();
         let waited_secs = now_secs.saturating_sub(pushed_at_secs);
 
+        if !turn.pr.same_repository(&snapshot.url) || turn.pr.number() != snapshot.url.number() {
+            self.release_batch_riders(worktree, &rider_ids);
+            let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+            leader.last_pr_url = Some(snapshot.url);
+            leader.pause_land_wait(
+                PauseReason::PullRequestHeadMismatch,
+                "the batch leader's pull request changed while waiting on CI".to_owned(),
+                &mut effects,
+            );
+            leader.assert_invariants();
+            return effects;
+        }
         if snapshot.state == PrState::Merged {
             if snapshot.head_oid == expected_head {
-                self.complete_batch_merged(worktree, &snapshot.url, &riders, &mut effects);
+                self.complete_batch_merged(worktree, &snapshot.url, &riders, None, &mut effects);
             } else {
                 self.release_batch_riders(worktree, &rider_ids);
                 let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
@@ -11116,18 +11192,6 @@ impl FlowRegistry {
             leader.pause_land_wait(
                 PauseReason::PullRequestDraft,
                 "the pull request is still a draft".to_owned(),
-                &mut effects,
-            );
-            leader.assert_invariants();
-            return effects;
-        }
-        if !turn.pr.same_repository(&snapshot.url) || turn.pr.number() != snapshot.url.number() {
-            self.release_batch_riders(worktree, &rider_ids);
-            let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
-            leader.last_pr_url = Some(snapshot.url);
-            leader.pause_land_wait(
-                PauseReason::PullRequestHeadMismatch,
-                "the batch leader's pull request changed while waiting on CI".to_owned(),
                 &mut effects,
             );
             leader.assert_invariants();
@@ -11356,7 +11420,13 @@ impl FlowRegistry {
         let rider_ids: Vec<WorktreeId> = riders.as_slice().iter().map(|m| m.worktree).collect();
         match outcome {
             MergeOutcome::Merged => {
-                self.complete_batch_merged(worktree, &turn.pr, riders.as_slice(), &mut effects);
+                self.complete_batch_merged(
+                    worktree,
+                    &turn.pr,
+                    riders.as_slice(),
+                    Some(expected_head),
+                    &mut effects,
+                );
             }
             MergeOutcome::BaseUpdatedRace => match riders {
                 BatchMergeRiders::Intact(riders) => {
@@ -11901,6 +11971,25 @@ mod tests {
         ViewId::of(id).unwrap()
     }
 
+    fn stacked(id: u64, pr: PullPage) -> (StackedMember, LandingCheckout) {
+        (
+            StackedMember {
+                worktree: wt(id),
+                pr,
+            },
+            checkout(id),
+        )
+    }
+
+    fn checkout(id: u64) -> LandingCheckout {
+        LandingCheckout {
+            submitted: None,
+            common_dir: "/repo/.git".to_owned(),
+            branch: format!("feature-{id}"),
+            head: oid(char::from(b'a' + (id % 6) as u8)),
+        }
+    }
+
     fn oid(digit: char) -> GitOid {
         GitOid::parse(&digit.to_string().repeat(40)).unwrap()
     }
@@ -11923,6 +12012,8 @@ mod tests {
         passed: u32,
     ) -> PrSnapshot {
         PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: page(),
             state,
             head_oid: oid(head),
@@ -17711,6 +17802,8 @@ mod tests {
         });
         rebase_run.handle(FlowEvent::PrSnapshot {
             snapshot: PrSnapshot {
+                local_branch: "feature".to_owned(),
+                common_dir: "/repo/.git".to_owned(),
                 url: page(),
                 state: PrState::Open,
                 head_oid: oid('a'),
@@ -18213,6 +18306,8 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18286,13 +18381,11 @@ mod tests {
                 wt(leader_id),
                 FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(leader_id),
                         stack_head: stack_head.clone(),
                         included: rider_ids
                             .into_iter()
-                            .map(|id| StackedMember {
-                                worktree: wt(id),
-                                pr: pr_url(id),
-                            })
+                            .map(|id| stacked(id, pr_url(id)))
                             .collect(),
                         excluded: Vec::new(),
                     },
@@ -18309,8 +18402,14 @@ mod tests {
             ci_cycles += 1;
 
             let saved = serde_json::to_value(&registry).unwrap();
-            let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
+            let mut reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
             assert_eq!(reloaded, registry);
+            let mut other_pr = snap(99, stack_head.clone(), MergeStateStatus::Clean);
+            other_pr.state = PrState::Merged;
+            polled(&mut reloaded, leader_id, other_pr, t_base + 90);
+            for id in [leader_id].into_iter().chain(rider_ids) {
+                assert!(reloaded.get(wt(id)).unwrap().merged_checkout().is_none());
+            }
             assert_eq!(
                 registry
                     .summary(wt(rider_ids[0]))
@@ -18351,8 +18450,17 @@ mod tests {
             );
             assert_eq!(done_effects.len(), 4, "all 4 flows alert merged");
             assert!(!registry.get(wt(leader_id)).unwrap().is_active());
-            for id in rider_ids {
-                assert!(!registry.get(wt(id)).unwrap().is_active());
+            for id in [leader_id].into_iter().chain(rider_ids) {
+                assert_eq!(
+                    registry.get(wt(id)).unwrap().merged_checkout(),
+                    Some(&LandingCheckout {
+                        submitted: Some(Box::new(SubmittedMerge {
+                            pr: pr_url(leader_id),
+                            head: stack_head.clone()
+                        })),
+                        ..checkout(id)
+                    })
+                );
             }
         }
 
@@ -18368,6 +18476,8 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus, failed: u32| PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18415,13 +18525,11 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: stack_4.clone(),
                     included: [2, 3, 4]
                         .into_iter()
-                        .map(|id| StackedMember {
-                            worktree: wt(id),
-                            pr: pr_url(id),
-                        })
+                        .map(|id| stacked(id, pr_url(id)))
                         .collect(),
                     excluded: Vec::new(),
                 },
@@ -18461,11 +18569,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: stack_2.clone(),
-                    included: vec![StackedMember {
-                        worktree: wt(2),
-                        pr: pr_url(2),
-                    }],
+                    included: vec![stacked(2, pr_url(2))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1320,
@@ -18659,6 +18765,8 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18717,11 +18825,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![StackedMember {
-                        worktree: wt(3),
-                        pr: pr_url(3),
-                    }],
+                    included: vec![stacked(3, pr_url(3))],
                     excluded: vec![wt(2)],
                 },
                 now_secs: 1220,
@@ -18756,6 +18862,8 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -18802,17 +18910,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: upper_pr2.clone(),
-                        },
-                        StackedMember {
-                            worktree: wt(3),
-                            pr: pr_url(3),
-                        },
-                    ],
+                    included: vec![stacked(2, upper_pr2.clone()), stacked(3, pr_url(3))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1220,
@@ -18853,17 +18953,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        },
-                        StackedMember {
-                            worktree: wt(3),
-                            pr: pr_url(3),
-                        },
-                    ],
+                    included: vec![stacked(2, pr_url(2)), stacked(3, pr_url(3))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1220,
@@ -18907,6 +18999,7 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('d'),
                     included: Vec::new(),
                     excluded: vec![wt(3)],
@@ -18986,6 +19079,8 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/{repo}/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            local_branch: "feature".to_owned(),
+            common_dir: "/repo/.git".to_owned(),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -19091,16 +19186,11 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
                     included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url("widget", 2),
-                        },
-                        StackedMember {
-                            worktree: wt(77),
-                            pr: pr_url("widget", 77),
-                        },
+                        stacked(2, pr_url("widget", 2)),
+                        stacked(77, pr_url("widget", 77)),
                     ],
                     excluded: vec![wt(3)],
                 },
@@ -19208,11 +19298,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![StackedMember {
-                        worktree: wt(2),
-                        pr: pr_url("widget", 2),
-                    }],
+                    included: vec![stacked(2, pr_url("widget", 2))],
                     excluded: Vec::new(),
                 },
                 now_secs: 3040,

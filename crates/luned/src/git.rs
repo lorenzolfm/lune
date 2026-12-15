@@ -1631,8 +1631,22 @@ impl fmt::Display for DefaultBranch {
 }
 
 pub fn default_branch(dir: &Dir, limit: Duration) -> Result<DefaultBranch, String> {
+    read_default_branch(Git::at(dir, "for-each-ref"), limit)
+}
+
+pub(crate) fn default_branch_in(common: &OsDir, limit: Duration) -> Result<DefaultBranch, String> {
+    read_default_branch(Git::of(common, "for-each-ref"), limit)
+}
+
+fn read_default_branch(mut git: Git, limit: Duration) -> Result<DefaultBranch, String> {
     let named = defaults();
-    let listed = says_within(dir, "for-each-ref", &[LISTING], &named, limit)?;
+    git.arg(LISTING);
+    let listed = git
+        .named(&named)
+        .run(limit)
+        .map_err(|why| format!("git for-each-ref: {why}"))?
+        .answer()?;
+    let listed = String::from_utf8_lossy(&listed);
     let listed = refs(&listed);
     let remotes = DEFAULT_REMOTES.join(", ");
     let Some(Found { target, .. }) = first_default(&named, &listed) else {
