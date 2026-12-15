@@ -100,7 +100,6 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          # Lune embeds its own skill instructions in the Rust binaries.
           non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
