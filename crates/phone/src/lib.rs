@@ -36,6 +36,6 @@ pub use crate::unanswered::{Refusals, Unanswered};
 pub use crate::verbs::{
     Answer, Asks, Came, Filed, Goes, Issue, IssueNumber, IssueRepository, Issues, Kept, Landed,
     Listed, Marked, Mergeability, Order, Outcome, Plan, Pruned, Pull, PullNumber, Pushed, Rebase,
-    Rebased, Screen, Step, Unasked, Waiting,
+    Rebased, Screen, Step, TalkBrief, Unasked, Waiting,
 };
 pub use crate::waits::NonZeroDuration;

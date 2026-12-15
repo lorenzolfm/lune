@@ -14,7 +14,7 @@ pub const TOOLLESS: &str = "You have no tools here: read no file and run nothing
 
 const BARE_FOLDER: &str = "bare";
 
-pub const CODEX_BARE: [&str; 17] = [
+pub const CODEX_BARE: [&str; 23] = [
     "--sandbox",
     "read-only",
     "--skip-git-repo-check",
@@ -25,6 +25,10 @@ pub const CODEX_BARE: [&str; 17] = [
     "--disable",
     "shell_tool",
     "--disable",
+    "unified_exec",
+    "--disable",
+    "apply_patch_freeform",
+    "--disable",
     "hooks",
     "--disable",
     "plugins",
@@ -32,6 +36,8 @@ pub const CODEX_BARE: [&str; 17] = [
     "apps",
     "--config",
     "web_search=\"disabled\"",
+    "--config",
+    "mcp_servers={}",
 ];
 
 pub const CODEX_TOLD_ON_STDIN: &str = "-";
@@ -419,6 +425,10 @@ mod tests {
                 "--disable",
                 "shell_tool",
                 "--disable",
+                "unified_exec",
+                "--disable",
+                "apply_patch_freeform",
+                "--disable",
                 "hooks",
                 "--disable",
                 "plugins",
@@ -426,10 +436,13 @@ mod tests {
                 "apps",
                 "--config",
                 "web_search=\"disabled\"",
+                "--config",
+                "mcp_servers={}",
                 "-",
             ],
-            "Codex has no flag that takes its tools away, so it is told nothing of the user's \
-             config, and what runs commands, searches the web or calls out is turned off"
+            "Codex has no flag that takes its tools away, so user config and rules are ignored \
+             while auth still uses CODEX_HOME, and what runs commands, searches the web or calls \
+             out is turned off"
         );
         let heard = Command::new("cat").stdin(stdin).output().unwrap();
         assert_eq!(

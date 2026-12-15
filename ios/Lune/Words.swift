@@ -93,7 +93,13 @@ extension Mergeability {
 
 extension LuneView {
     var title: String {
-        name ?? topic ?? command ?? "shell"
+        if let orchestrator {
+            switch orchestrator.role {
+            case .main: return "Main orchestrator"
+            case .project: return "Orchestrator"
+            }
+        }
+        return name ?? topic ?? command ?? "shell"
     }
 
     var key: TerminalKey? {

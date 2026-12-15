@@ -19,6 +19,7 @@ pub enum Mic {
     Closed,
     Turn,
     Controls,
+    Over,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,15 +110,26 @@ impl Loop {
         true
     }
 
-    pub fn mic(&self) -> Mic {
+    pub fn mic(&self, interrupts: bool) -> Mic {
         match self.stage {
             Some(Stage::Listening) => Mic::Turn,
+            Some(Stage::Speaking) if interrupts => Mic::Over,
             Some(Stage::Speaking) => Mic::Controls,
             Some(
                 Stage::Sending | Stage::Asked { .. } | Stage::Working | Stage::Settling { .. },
             )
             | None => Mic::Closed,
         }
+    }
+
+    #[must_use]
+    pub fn cut_in(&mut self) -> bool {
+        if self.stage != Some(Stage::Speaking) {
+            return false;
+        }
+        self.stage = Some(Stage::Listening);
+        assert_eq!(self.stage, Some(Stage::Listening));
+        true
     }
 
     pub fn mark(&self) -> Option<Mark> {
@@ -184,7 +196,10 @@ impl Loop {
             None => {}
         }
         let said = said.trim();
-        if mic == Mic::Controls || said.is_empty() || self.stage != Some(Stage::Listening) {
+        if matches!(mic, Mic::Controls | Mic::Over)
+            || said.is_empty()
+            || self.stage != Some(Stage::Listening)
+        {
             return Heard::Nothing;
         }
         self.stage = Some(Stage::Sending);
@@ -232,14 +247,14 @@ mod tests {
         let at = Instant::now();
         let mut talk = listening();
         assert_eq!(
-            (talk.mic(), talk.mark()),
+            (talk.mic(false), talk.mark()),
             (Mic::Turn, Some(Mark::Listening))
         );
 
         let heard = talk.heard(" What needs me today? ", Mic::Turn);
         assert_eq!(heard, Heard::Send("What needs me today?".to_owned()));
         assert_eq!(
-            (talk.mic(), talk.mark()),
+            (talk.mic(false), talk.mark()),
             (Mic::Closed, Some(Mark::Thinking))
         );
         assert!(
@@ -254,14 +269,14 @@ mod tests {
             "Talk has yet to begin"
         );
         assert!(talk.seen(false, Talking::Working, at));
-        assert_eq!((talk.mic(), talk.due()), (Mic::Closed, None));
+        assert_eq!((talk.mic(false), talk.due()), (Mic::Closed, None));
         assert!(talk.seen(false, Talking::Ended, at));
         assert_eq!(talk.mark(), Some(Mark::Thinking));
         assert_eq!(talk.due(), Some(at + SETTLE));
 
         assert!(talk.seen(true, Talking::Ended, at));
         assert_eq!(
-            (talk.mic(), talk.mark()),
+            (talk.mic(false), talk.mark()),
             (Mic::Controls, Some(Mark::Speaking))
         );
         assert_eq!(
@@ -271,13 +286,39 @@ mod tests {
         );
         assert!(talk.seen(false, Talking::Ended, at));
         assert_eq!(
-            (talk.mic(), talk.mark()),
+            (talk.mic(false), talk.mark()),
             (Mic::Turn, Some(Mark::Listening))
         );
         assert_eq!(
             talk.heard("And the next one?", Mic::Turn),
             Heard::Send("And the next one?".to_owned()),
             "the next question needs no key"
+        );
+    }
+
+    #[test]
+    fn speaking_over_a_reading_cuts_in_and_sends_the_next_turn() {
+        let at = Instant::now();
+        let mut talk = listening();
+        assert!(!talk.cut_in(), "cannot cut in while not speaking");
+        assert!(talk.seen(true, Talking::Ended, at));
+        assert_eq!(
+            (talk.mic(true), talk.mic(false), talk.mark()),
+            (Mic::Over, Mic::Controls, Some(Mark::Speaking))
+        );
+        assert_eq!(
+            talk.heard("Two PRs need you.", Mic::Over),
+            Heard::Nothing,
+            "words heard before cut-in are not sent"
+        );
+        assert!(talk.cut_in());
+        assert_eq!(
+            (talk.mic(true), talk.mark()),
+            (Mic::Turn, Some(Mark::Listening))
+        );
+        assert_eq!(
+            talk.heard("Wait, merge 1201 first.", Mic::Turn),
+            Heard::Send("Wait, merge 1201 first.".to_owned())
         );
     }
 
@@ -291,7 +332,7 @@ mod tests {
         assert!(talk.seen(false, Talking::Ended, at));
         assert!(!talk.seen(false, Talking::Ended, at + SETTLE / 2));
         assert!(talk.seen(false, Talking::Ended, at + SETTLE));
-        assert_eq!(talk.mic(), Mic::Turn);
+        assert_eq!(talk.mic(false), Mic::Turn);
     }
 
     #[test]
@@ -302,20 +343,20 @@ mod tests {
         unstarted.sent(true, at);
         assert!(!unstarted.seen(false, Talking::Unsure, at + UNSTARTED / 2));
         assert!(unstarted.seen(false, Talking::Unsure, at + UNSTARTED));
-        assert_eq!(unstarted.mic(), Mic::Turn);
+        assert_eq!(unstarted.mic(false), Mic::Turn);
 
         let mut gone = listening();
         let _ = gone.heard("Brief me.", Mic::Turn);
         gone.sent(true, at);
         assert!(gone.seen(false, Talking::Working, at));
         assert!(gone.seen(false, Talking::Gone, at));
-        assert_eq!(gone.mic(), Mic::Turn);
+        assert_eq!(gone.mic(false), Mic::Turn);
 
         let mut unsent = listening();
         let _ = unsent.heard("Brief me.", Mic::Turn);
         unsent.sent(false, at);
         assert_eq!(
-            unsent.mic(),
+            unsent.mic(false),
             Mic::Turn,
             "what was not sent is not waited on"
         );
@@ -326,7 +367,7 @@ mod tests {
         let mut talk = listening();
         for said in ["", "  ", "\n"] {
             assert_eq!(talk.heard(said, Mic::Turn), Heard::Nothing);
-            assert_eq!(talk.mic(), Mic::Turn);
+            assert_eq!(talk.mic(false), Mic::Turn);
         }
     }
 
@@ -341,7 +382,7 @@ mod tests {
             let mut talk = listening();
             assert_eq!(talk.heard(said, Mic::Turn), Heard::Off, "{said}");
             assert!(!talk.on());
-            assert_eq!(talk.mic(), Mic::Closed);
+            assert_eq!(talk.mic(false), Mic::Closed);
         }
         let mut talk = listening();
         assert!(talk.seen(true, Talking::Ended, Instant::now()));
@@ -353,7 +394,7 @@ mod tests {
         let mut talk = listening();
         assert_eq!(talk.heard("Stop", Mic::Turn), Heard::Hush);
         assert_eq!(
-            talk.mic(),
+            talk.mic(false),
             Mic::Turn,
             "a hush with nothing read sends nothing"
         );
@@ -374,7 +415,7 @@ mod tests {
         assert!(!talk.turn(true));
         assert!(talk.turn(false));
         assert_eq!(
-            (talk.mic(), talk.mark(), talk.due()),
+            (talk.mic(false), talk.mark(), talk.due()),
             (Mic::Closed, None, None)
         );
         assert_eq!(talk.heard("What is next?", Mic::Turn), Heard::Nothing);

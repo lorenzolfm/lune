@@ -62,18 +62,21 @@ use crate::api::{
     KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
     ListContentsResponse, ListFlowsRequest, ListFlowsResponse, ListForwardsRequest,
     ListForwardsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse,
-    ListListeningPortsRequest, ListListeningPortsResponse, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-    ListSkillsResponse, ListWorkRequest, ListWorkResponse, MakeWorktreeRequest,
-    MakeWorktreeResponse, OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse,
-    PostPullAckRequest, PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse,
-    PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse,
-    RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse,
-    ReportFlowStepRequest, ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest,
-    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartReviewFixFlowRequest,
-    StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient,
-    TunnelFromServer, UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest,
-    UpdateMuxResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
+    ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
+    ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
+    ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NoteInputRequest,
+    OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest,
+    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
+    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
+    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
+    ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
+    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
+    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
+    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
+    WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -98,10 +101,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, devices, eza, fetches, flows,
-    git, github, journal, keeps, log, machine, owns, pi, ports, printed, program, projects,
-    release, remote, repositories, review_watch, skills, state, tailnet, terminate, topics, watch,
-    work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
+    fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
+    ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
+    tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -306,10 +309,15 @@ pub async fn serve(
         pi: pi::folder(),
         codex: codex::folder(),
     };
+    let custom_registry = Arc::new(custom_agents::load());
+    for warning in &custom_registry.warnings {
+        log::say(&format!("config.toml: {warning}"));
+    }
     let watchers = Arc::new(Watchers::default());
     let owns = Arc::new(AtomicBool::new(false));
     let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
+    custom_agents::follow(core.clone(), Arc::clone(&custom_registry), SWEEP)?;
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
@@ -317,20 +325,24 @@ pub async fn serve(
         bound.clone(),
         end,
     )));
+    let talk = talk::TalkHandle::start(core.clone(), projects_kept, Arc::clone(&ask_sessions))?;
     owns::follow(
         core.clone(),
         layouts.clone(),
+        talk.clone(),
         (wake_owns, owns_woken),
         owns,
+        Arc::clone(&custom_registry),
         SWEEP,
     )?;
     let git_refresher = git::follow(core.clone(), wake_git, git_woken, GIT_STATUS_SWEEP)?;
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let flows = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
+    let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
     flows
         .send(flows::Command::AttachReviewWatch(review_watch.clone()))
         .map_err(|_| io::Error::other("flows stopped before attaching review watch"))?;
@@ -340,6 +352,7 @@ pub async fn serve(
         PULL_REQUEST_RESTS,
         wake_fetches,
         Some(watch_wake),
+        Some(flows_wake),
     )?;
     core.send(Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("core stopped before attaching flows"))?;
@@ -369,6 +382,7 @@ pub async fn serve(
         started,
         SWEEP,
     )?;
+    publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
     log::say(&format!("listening on {}", claim.socket.display()));
     if let Some(why) = unkept {
@@ -385,6 +399,8 @@ pub async fn serve(
         layouts,
         flows,
         review_watch,
+        orchestrators,
+        talk,
         listings,
         git_refresher,
         ask_sessions,
@@ -781,6 +797,8 @@ struct Host {
     layouts: SyncSender<layouts::Command>,
     flows: SyncSender<flows::Command>,
     review_watch: SyncSender<review_watch::Command>,
+    orchestrators: SyncSender<orchestrators::Command>,
+    talk: talk::TalkHandle,
     listings: Arc<work::Listings>,
     git_refresher: git::Refresher,
     ask_sessions: Arc<SessionModes>,
@@ -1262,8 +1280,12 @@ impl Daemon for Host {
                 .check_resume(session, mode)
                 .map_err(PreconditionFailed::new)?;
         }
+        self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
-        let steps = talked(sessions, mode, move |wanted, hear| asked.talk(wanted, hear));
+        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
+        let steps = talked(sessions, mode, move |wanted, hear| {
+            asked.talk_with_gate(wanted, turn_gate.as_ref(), hear)
+        });
         Ok(Response::new(self.counted(steps)))
     }
 
@@ -1285,6 +1307,7 @@ impl Daemon for Host {
         }
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
+        self.trust_ask(asked.trust_target()).await;
         let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
@@ -1384,6 +1407,23 @@ impl Daemon for Host {
             };
             let pruned = prunes::deleted_as_agreed(&dir, &agreed, occupied)
                 .map_err(PreconditionFailed::new)?;
+            if let prunes::Pruned::Went(outcomes) = &pruned {
+                let dropped: Vec<Dir> = outcomes
+                    .iter()
+                    .filter(|outcome| {
+                        matches!(outcome.came, prunes::Came::Gone | prunes::Came::WentBut(_))
+                    })
+                    .filter_map(|outcome| Dir::parse(&outcome.folder).ok())
+                    .collect();
+                if !dropped.is_empty()
+                    && let Err(error) =
+                        crate::trust::TrustStore::system().untrust_worktrees(&dropped)
+                {
+                    log::say(&format!(
+                        "prune: removing trust for pruned worktrees: {error}"
+                    ));
+                }
+            }
             Ok::<_, PreconditionFailed>(PruneResponse::from(&pruned))
         });
         Ok(Response::new(self.counted(answer)))
@@ -1731,6 +1771,219 @@ impl Daemon for Host {
         })
         .await??;
         Ok(Response::new(UnwatchReviewResponse { removed }))
+    }
+
+    async fn start_orchestrator(
+        &self,
+        request: Request<StartOrchestratorRequest>,
+    ) -> Result<Response<StartOrchestratorResponse>, Status> {
+        let StartOrchestratorRequest {
+            on,
+            target,
+            harness,
+        } = request.into_inner();
+        let parsed_target =
+            orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
+        let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .start_orchestrator(StartOrchestratorRequest {
+                    on: None,
+                    target,
+                    harness,
+                })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<StartOrchestratorResponse, DaemonError> {
+            let reply =
+                orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Start {
+                    target: parsed_target,
+                    harness: parsed_harness,
+                    answer,
+                })
+                .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        request: Request<StopOrchestratorRequest>,
+    ) -> Result<Response<StopOrchestratorResponse>, Status> {
+        let StopOrchestratorRequest { on, target } = request.into_inner();
+        let parsed_target =
+            orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .stop_orchestrator(StopOrchestratorRequest { on: None, target })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<StopOrchestratorResponse, DaemonError> {
+            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Stop {
+                target: parsed_target,
+                answer,
+            })
+            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn list_orchestrators(
+        &self,
+        request: Request<ListOrchestratorsRequest>,
+    ) -> Result<Response<ListOrchestratorsResponse>, Status> {
+        let ListOrchestratorsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .list_orchestrators(ListOrchestratorsRequest { on: None })
+                .await;
+        }
+        let orchestrators = self.orchestrators.clone();
+        let response = blocking(move || -> Result<ListOrchestratorsResponse, DaemonError> {
+            let reply = orchestrators::ask(&orchestrators, |answer| orchestrators::Command::List {
+                answer,
+            })
+            .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
+            reply.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(response))
+    }
+
+    async fn note_journal(
+        &self,
+        request: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        let api::NoteJournalRequest { folder, text } = request.into_inner();
+        let project = project_of(&folder)?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(InvalidRequest::new("the note is blank").into());
+        }
+        if text.len() > journal::TEXT_MAX {
+            return Err(InvalidRequest::new(format!(
+                "the note is {} bytes, over the {} a journal line keeps: write two",
+                text.len(),
+                journal::TEXT_MAX
+            ))
+            .into());
+        }
+        journal::note(
+            journal::Noted::of(journal::Kind::OrchestratorNote)
+                .project(&project)
+                .detail(text),
+        );
+        Ok(Response::new(api::NoteJournalResponse { project }))
+    }
+
+    async fn need_you(
+        &self,
+        request: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        let api::NeedYouRequest {
+            folder,
+            what,
+            action,
+        } = request.into_inner();
+        let project = project_of(&folder)?;
+        let asked = needs::Asked::of(&project, &what, &action).map_err(InvalidRequest::new)?;
+        let core = self.core.clone();
+        let opened = blocking(move || {
+            let at = SystemTime::now();
+            needs::open(&asked, at, |opened, open| {
+                let said = match opened {
+                    needs::Opened::New(need) => {
+                        journal::note(need.noted(journal::Kind::NeedsYou));
+                        let utterance = api::Utterance { text: need.said() };
+                        let said = ToSay::parse(api::say::Does::InTurn(utterance));
+                        Some(said.expect("a need's line is never blank or too long to say"))
+                    }
+                    needs::Opened::Already(_) => None,
+                };
+                let needs = open.iter().map(needs::Need::to_api).collect();
+                let _ = core.send(Command::Needs { needs, said, at });
+            })
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::NeedYouResponse {
+            need: Some(opened.need().to_api()),
+            opened: matches!(opened, needs::Opened::New(_)),
+        }))
+    }
+
+    async fn need_done(
+        &self,
+        request: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        let api::NeedDoneRequest { id, on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .need_done(api::NeedDoneRequest { id, on: None })
+                .await;
+        }
+        let core = self.core.clone();
+        let done = blocking(move || {
+            needs::done(id, |need, open| {
+                journal::note(need.noted(journal::Kind::NeedsYouDone));
+                let needs = open.iter().map(needs::Need::to_api).collect();
+                let at = SystemTime::now();
+                let _ = core.send(Command::Needs {
+                    needs,
+                    said: None,
+                    at,
+                });
+            })
+        })
+        .await?
+        .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::NeedDoneResponse {
+            need: Some(done.to_api()),
+        }))
+    }
+
+    async fn list_needs(
+        &self,
+        request: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        let api::ListNeedsRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.list_needs(api::ListNeedsRequest { on: None }).await;
+        }
+        let open = blocking(needs::open_ones)
+            .await?
+            .map_err(PreconditionFailed::new)?;
+        Ok(Response::new(api::ListNeedsResponse {
+            needs: open.iter().map(needs::Need::to_api).collect(),
+        }))
+    }
+
+    async fn talk_brief(
+        &self,
+        request: Request<TalkBriefRequest>,
+    ) -> Result<Response<TalkBriefResponse>, Status> {
+        let TalkBriefRequest { on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon.talk_brief(TalkBriefRequest { on: None }).await;
+        }
+        let snapshot = self.talk.brief().await;
+        Ok(Response::new(TalkBriefResponse {
+            session: snapshot.session,
+            briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
+            brief: snapshot.brief,
+            preparing: snapshot.preparing,
+        }))
+    }
+
+    async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
+        self.talk.user_input(SystemTime::now());
+        Ok(Response::new(()))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -2295,7 +2548,12 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
-            Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
+            Err(_) => {
+                return Err(InvalidRequest::new("harness: unknown harness").into());
+            }
         };
         let parsed_entry = match &entry {
             Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
@@ -2374,6 +2632,9 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
@@ -2458,6 +2719,9 @@ impl Daemon for Host {
             Ok(api::Harness::Pi) => Harness::Pi,
             Ok(api::Harness::Antigravity) => Harness::Antigravity,
             Ok(api::Harness::Codex) => Harness::Codex,
+            Ok(api::Harness::Custom) => {
+                return Err(PreconditionFailed::new("custom agents do not run flows").into());
+            }
             Err(_) => return Err(InvalidRequest::new("harness: unknown harness").into()),
         };
         let pr = lune_protocol::github::GitHubPullPage::parse(&pr_url)
@@ -2905,6 +3169,22 @@ pub(super) struct FramesPolicy {
     pub(super) copies: Copies,
 }
 
+fn is_human_frame_input(said: &FromViewer) -> bool {
+    use crate::mux::own::api::{Typed as Said, from_viewer, typed};
+    let Some(from_viewer::Event::Typed(Said { event, .. })) = &said.event else {
+        return false;
+    };
+    matches!(
+        event,
+        Some(
+            typed::Event::Key(_)
+                | typed::Event::Paste(_)
+                | typed::Event::Mouse(_)
+                | typed::Event::Scroll(_)
+        )
+    )
+}
+
 fn ended_by(
     answer: impl Stream<Item = Result<ToViewer, Status>> + Send + 'static,
     mut refused: oneshot::Receiver<DaemonError>,
@@ -3208,6 +3488,33 @@ where
     ReceiverStream::new(steps)
 }
 
+fn project_of(folder: &str) -> Result<String, InvalidRequest> {
+    let folder = Path::new(folder);
+    if !folder.is_absolute() {
+        return Err(InvalidRequest::new("the folder is not an absolute path"));
+    }
+    let main = orchestrators::config::main_folder_found();
+    if main.is_some_and(|main| folder.starts_with(main)) {
+        return Ok(needs::MAIN.to_owned());
+    }
+    Ok(journal::project_of(folder).unwrap_or_else(|| needs::MAIN.to_owned()))
+}
+
+fn publish_needs(core: &SyncSender<Command>) {
+    match needs::open_ones() {
+        Ok(open) => {
+            let needs = open.iter().map(needs::Need::to_api).collect();
+            let at = SystemTime::now();
+            let _ = core.send(Command::Needs {
+                needs,
+                said: None,
+                at,
+            });
+        }
+        Err(why) => log::say(&format!("open needs are not shown: {why}")),
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, InternalError> {
@@ -3379,12 +3686,27 @@ impl Host {
         }
         let (refuse, refused) = oneshot::channel::<DaemonError>();
         let mut refuse = Some(refuse);
+        let note_talk_input = matches!(copies, Copies::Forward).then(|| self.talk.clone());
+        let mut last_noted_input: Option<Instant> = None;
         let said = heard.map_while(move |word| {
             let refusal: DaemonError = match word {
                 Ok(FramesRequest {
                     event: Some(Event::Said(said)),
                 }) => match served(&said) {
-                    Ok(()) => return Some(said),
+                    Ok(()) => {
+                        if let Some(talk) = &note_talk_input
+                            && is_human_frame_input(&said)
+                        {
+                            let now = Instant::now();
+                            if last_noted_input.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= Duration::from_secs(30)
+                            }) {
+                                last_noted_input = Some(now);
+                                talk.user_input(SystemTime::now());
+                            }
+                        }
+                        return Some(said);
+                    }
                     Err(unserved) => unserved.into(),
                 },
                 Ok(FramesRequest {
@@ -3449,41 +3771,58 @@ impl Host {
             return Runs::Unread(format!("terminal {id} runs no agent luned knows"));
         };
         match agent.runs_in() {
-            api::Harness::ClaudeCode => {}
+            api::Harness::ClaudeCode => {
+                let projects = self
+                    .folders
+                    .claude
+                    .as_ref()
+                    .map(|folder| folder.join("projects"));
+                let session = agent.session_id.as_deref().and_then(SessionId::parse);
+                let Some((projects, session)) = projects.zip(session) else {
+                    return Runs::Claude { transcript: None };
+                };
+                let found =
+                    task::spawn_blocking(move || transcripts::find(&projects, &session)).await;
+                let transcript = found.unwrap_or_else(|error| {
+                    log::say(&format!(
+                        "terminal {id}: no transcript is looked for: {error}"
+                    ));
+                    None
+                });
+                Runs::Claude { transcript }
+            }
+            api::Harness::Codex => {
+                let codex = self.folders.codex.clone();
+                let session = agent.session_id.as_deref().and_then(SessionId::parse);
+                let Some((codex, session)) = codex.zip(session) else {
+                    return Runs::Codex { transcript: None };
+                };
+                let found =
+                    task::spawn_blocking(move || transcripts::find_codex(&codex, &session)).await;
+                let transcript = found.unwrap_or_else(|error| {
+                    log::say(&format!("terminal {id}: no rollout is looked for: {error}"));
+                    None
+                });
+                Runs::Codex { transcript }
+            }
             api::Harness::Pi => {
                 let why = format!("terminal {id} runs Pi, whose menus luned does not read");
-                return Runs::Unread(why);
+                Runs::Unread(why)
             }
             api::Harness::Antigravity => {
                 let why =
                     format!("terminal {id} runs Antigravity, whose menus luned does not read");
-                return Runs::Unread(why);
+                Runs::Unread(why)
             }
-            api::Harness::Codex => {
-                let why = format!("terminal {id} runs Codex, whose menus luned does not read");
-                return Runs::Unread(why);
+            api::Harness::Custom => {
+                let name = agent.custom_harness_name().unwrap_or("a custom agent");
+                let why = format!("terminal {id} runs {name}, whose menus luned does not read");
+                Runs::Unread(why)
             }
             api::Harness::Unspecified => {
-                return Runs::Unread(format!("terminal {id} runs a harness luned does not know"));
+                Runs::Unread(format!("terminal {id} runs a harness luned does not know"))
             }
         }
-        let projects = self
-            .folders
-            .claude
-            .as_ref()
-            .map(|folder| folder.join("projects"));
-        let session = agent.session_id.as_deref().and_then(SessionId::parse);
-        let Some((projects, session)) = projects.zip(session) else {
-            return Runs::Claude { transcript: None };
-        };
-        let found = task::spawn_blocking(move || transcripts::find(&projects, &session)).await;
-        let transcript = found.unwrap_or_else(|error| {
-            log::say(&format!(
-                "terminal {id}: no transcript is looked for: {error}"
-            ));
-            None
-        });
-        Runs::Claude { transcript }
     }
 
     async fn bridged(&self, on: Option<api::On>) -> Result<Option<client::Daemon>, BridgeError> {
@@ -3551,6 +3890,83 @@ impl Host {
     ) -> Result<T, CoreError> {
         let answered = self.send_question(question)?;
         answered.await.map_err(|_| CoreError::Stopped)
+    }
+
+    async fn trust_ask(&self, target: Option<crate::asks::AskTrustTarget>) {
+        let Some(target) = target else {
+            return;
+        };
+        let worktrees = match &target {
+            crate::asks::AskTrustTarget::WorktreeCwd { .. } => {
+                let Ok(worktrees) = self.ask(Command::WorktreeFolders).await else {
+                    return;
+                };
+                Some(worktrees)
+            }
+            crate::asks::AskTrustTarget::BareFolder { .. }
+            | crate::asks::AskTrustTarget::TalkFolder => None,
+        };
+        let joined = tokio::task::spawn_blocking(move || {
+            let trust = crate::trust::TrustStore::system();
+            match target {
+                crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
+                    let Ok(canonical) = fs::canonicalize(&cwd) else {
+                        return;
+                    };
+                    let Some(cwd_str) = canonical.to_str() else {
+                        return;
+                    };
+                    let Ok(cwd_dir) = Dir::parse(cwd_str) else {
+                        return;
+                    };
+                    let Some(root) = worktrees
+                        .into_iter()
+                        .flatten()
+                        .find(|wt| wt.below(&cwd_dir).is_some())
+                    else {
+                        return;
+                    };
+                    let Some(trust_target) =
+                        crate::trust::TrustTarget::in_worktree(cwd_dir.clone(), root)
+                    else {
+                        return;
+                    };
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
+                    }
+                }
+                crate::asks::AskTrustTarget::BareFolder { harness } => {
+                    let Ok(bare) = crate::headless::bare_folder() else {
+                        return;
+                    };
+                    let Some(bare_str) = bare.to_str() else {
+                        return;
+                    };
+                    let Ok(bare_dir) = Dir::parse(bare_str) else {
+                        return;
+                    };
+                    let trust_target = crate::trust::TrustTarget::standalone(bare_dir.clone());
+                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                        log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
+                    }
+                }
+                crate::asks::AskTrustTarget::TalkFolder => {
+                    let Ok(talk_dir) = talk::dir() else {
+                        return;
+                    };
+                    let trust_target = crate::trust::TrustTarget::standalone(talk_dir.clone());
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::ClaudeCode, &trust_target)
+                    {
+                        log::say(&format!("ask: trusting {}: {error}", talk_dir.as_str()));
+                    }
+                }
+            }
+        })
+        .await;
+        if let Err(error) = joined {
+            log::say(&format!("ask: trust task failed: {error}"));
+        }
     }
 
     async fn host_all(&self) -> Result<AllSnapshot, CoreError> {
@@ -3813,6 +4229,7 @@ mod tests {
             let (layouts, _laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -3830,6 +4247,8 @@ mod tests {
                 layouts,
                 flows,
                 review_watch,
+                orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(SessionModes::in_memory()),
@@ -4178,6 +4597,7 @@ mod tests {
         let (layouts, _layouts_rx) = mpsc::sync_channel(1);
         let (flows, _flows_rx) = mpsc::sync_channel(1);
         let (review_watch, _review_watch_rx) = mpsc::sync_channel(1);
+        let (orchestrators, _orchestrators_rx) = mpsc::sync_channel(1);
         let bridges = Arc::default();
         let forwards = Arc::new(crate::forwards::Forwards::new(
             Arc::clone(&bridges),
@@ -4194,6 +4614,8 @@ mod tests {
             layouts,
             flows,
             review_watch,
+            orchestrators,
+            talk: crate::talk::TalkHandle::disconnected(),
             listings: Arc::default(),
             git_refresher: crate::git::Refresher::disconnected(),
             ask_sessions: Arc::new(SessionModes::in_memory()),

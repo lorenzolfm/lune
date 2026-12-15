@@ -232,11 +232,12 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 6] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 7] = [
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
     (Label::char(Section::Dashboard.key()), "Dashboard"),
+    (Label::char(Section::Orchestrators.key()), "Orchestrators"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
 ];
@@ -1880,6 +1881,7 @@ impl Chain {
             | Offer::Talk(_)
             | Offer::TalkSpeaks
             | Offer::TalkHandsFree
+            | Offer::TalkInterrupt
             | Offer::Arrange(..)
             | Offer::ForgetMachine(_)
             | Offer::OpenWorktree(_)
@@ -2244,6 +2246,7 @@ enum Offer<'t> {
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange(WorktreeId, Option<ViewKey>, Arranged),
     NewWorktree(&'t ProjectRow),
     NewWorktreeIn,
@@ -2947,10 +2950,12 @@ impl Context {
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
             Action::ReviewsSection => Offer::Section(Showing::Reviews),
+            Action::OrchestratorsSection => Offer::Section(Showing::Orchestrators),
             Action::TalkOpen => Offer::Talk(talk::Asked::Open),
             Action::TalkNew => Offer::Talk(talk::Asked::Fresh),
             Action::TalkSpeaks => Offer::TalkSpeaks,
             Action::TalkHandsFree => Offer::TalkHandsFree,
+            Action::TalkInterrupt => Offer::TalkInterrupt,
             Action::Quit => Offer::Quit,
             Action::Dismiss => Offer::Log(LogCommand::Dismiss),
             Action::LogOpen => Offer::Log(LogCommand::Open),
@@ -3575,6 +3580,7 @@ pub enum Done {
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
+    TalkInterrupt,
     Arrange {
         on: Machine,
         worktree: WorktreeId,
@@ -4111,6 +4117,7 @@ impl InteractiveMenu {
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),
+            Offer::TalkInterrupt => InteractiveDid::Closed(Done::TalkInterrupt),
             Offer::DiffPanel(worktree) => InteractiveDid::Closed(Done::DiffPanel {
                 on: context.machine().clone(),
                 worktree,
@@ -5920,11 +5927,22 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
-pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
-    const ITEMS: [(char, &str, &str, &str); 3] = [
-        (SIDEBAR_MENU, "Space", " commands", " cmd"),
-        (Command::Search.key(), "/", " search", " find"),
-        (ALL_KEYS, "?", " keys", " keys"),
+pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<KeyEvent>) {
+    let navigate = match showing {
+        Showing::Work => (
+            KeyCode::Char(Command::Search.key()),
+            "/",
+            " search",
+            " find",
+        ),
+        Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
+            (KeyCode::Tab, "Tab", " next", " next")
+        }
+    };
+    let items = [
+        (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
+        navigate,
+        (KeyCode::Char(ALL_KEYS), "?", " keys", " keys"),
     ];
     const {
         assert!(SIDEBAR_MENU == ' ');
@@ -5937,17 +5955,17 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let candidates: [(&str, [Option<&str>; 3]); 3] = [
         (
             " · ",
-            [Some(ITEMS[0].2), Some(ITEMS[1].2), Some(ITEMS[2].2)],
+            [Some(items[0].2), Some(items[1].2), Some(items[2].2)],
         ),
         (
             " · ",
-            [Some(ITEMS[0].3), Some(ITEMS[1].3), Some(ITEMS[2].3)],
+            [Some(items[0].3), Some(items[1].3), Some(items[2].3)],
         ),
         (" · ", [None, None, None]),
     ];
     let measure = |(separator, labels): &(&str, [Option<&str>; 3])| -> usize {
         let mut total = 0;
-        for (at, ((_, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+        for (at, ((_, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
             if at > 0 {
                 total += separator.width();
             }
@@ -5965,7 +5983,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
     let mut spans = vec![Span::raw(" ")];
     let mut spots = Spots::default();
     let mut column = 1usize;
-    for (at, ((key, key_text, ..), label)) in ITEMS.iter().zip(labels).enumerate() {
+    for (at, ((key, key_text, ..), label)) in items.iter().zip(labels).enumerate() {
         if at > 0 {
             spans.push(Span::styled(separator, dim));
             column += separator.width();
@@ -5978,7 +5996,7 @@ pub fn sidebar_hint(width: usize) -> (Line<'static>, Spots<KeyEvent>) {
             spans.push(Span::styled(label, dim));
         }
         if column <= width {
-            spots.add(0, start..column, KeyEvent::from(KeyCode::Char(*key)));
+            spots.add(0, start..column, KeyEvent::from(*key));
         }
     }
     if measure(&(separator, labels)) <= room {
@@ -7227,16 +7245,27 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
+        let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
+        let hint = hint.to_string();
+        let tab = hint.find("Tab next").unwrap();
+        let column = hint[..tab].width().try_into().unwrap();
         assert_eq!(
-            sidebar_hint(35).0.to_string(),
+            spots.at(ratatui::layout::Position::new(column, 0)),
+            Some(&KeyEvent::from(KeyCode::Tab))
+        );
+        assert_eq!(
+            sidebar_hint(35, Showing::Work).0.to_string(),
             " Space commands · / search · ? keys"
         );
         assert_eq!(
-            sidebar_hint(31).0.to_string(),
+            sidebar_hint(31, Showing::Work).0.to_string(),
             " Space cmd · / find · ? keys"
         );
-        assert_eq!(sidebar_hint(16).0.to_string(), " Space · / · ?");
-        let (_, narrow_spots) = sidebar_hint(4);
+        assert_eq!(
+            sidebar_hint(16, Showing::Work).0.to_string(),
+            " Space · / · ?"
+        );
+        let (_, narrow_spots) = sidebar_hint(4, Showing::Work);
         assert!(
             narrow_spots
                 .at(ratatui::layout::Position::new(4, 0))
@@ -7303,6 +7332,7 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
@@ -9793,13 +9823,9 @@ mod tests {
             "a worktree open behind another view ships through luned: {wants:?}"
         );
 
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         for flow_key in ['s', 'r'] {
-            assert_eq!(
-                closed(shipping(Harness::Codex).key(&char(flow_key))),
-                Done::Wrong(format!("menu: {}: {unrun}", link())),
-                "nothing is pulled for a flow that cannot start on Codex ({flow_key})"
-            );
+            let (menu, _) = pulls(shipping(Harness::Codex).key(&char(flow_key)));
+            assert!(menu.pulling(), "Codex pulls and starts flow ({flow_key})");
         }
         let (menu, _) = pulls(shipping(Harness::Codex).key(&char('w')));
         assert!(menu.pulling(), "w asks no flow of Codex");
@@ -10073,15 +10099,25 @@ mod tests {
         );
         let on_codex = Picked::ByYou(Harness::Codex);
         let (menu, _) = stays(open_menu(worktree_on(Machine::Local), Some('s'), on_codex));
-        let unrun = FlowHarness::of(Harness::Codex).unwrap_err();
         assert_eq!(
             closed(menu.key(&char('a'))),
-            Done::Wrong(format!("ship: {unrun}")),
-            "a ship is asked of no agent that runs none"
+            Done::StartFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                harness: FlowHarness::Codex,
+                start: FlowStart::Ship {
+                    mode: FlowMode::Unattended,
+                    prompt: None,
+                    skills: ShipReviewSkills::Default,
+                },
+                go: None,
+            },
+            "Codex starts a ship flow directly from the menu"
         );
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -10251,9 +10287,8 @@ mod tests {
     }
 
     #[test]
-    fn review_from_link_rejects_codex_inline_and_recovers_on_tab_while_r_t_stays_lone_skill() {
+    fn review_from_link_runs_on_codex_and_r_t_stays_lone_skill() {
         let enter = KeyEvent::from(KeyCode::Enter);
-        let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
             view_row(),
             Some('r'),
@@ -10261,23 +10296,12 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Review => From link with Codex rejects inline and keeps the prompt open"
-        );
-        let (menu, wants) = stays(menu.key(&tab));
-        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Work(link()),
-                pulls: Pulls::review(FlowHarness::ClaudeCode, None),
+                pulls: Pulls::review(FlowHarness::Codex, None),
             }
         );
 
@@ -10307,7 +10331,7 @@ mod tests {
     }
 
     #[test]
-    fn ship_from_link_rejects_unsupported_harness_inline_and_recovers_on_tab() {
+    fn ship_from_link_runs_on_codex_and_tab_switches_harness() {
         let enter = KeyEvent::from(KeyCode::Enter);
         let tab = KeyEvent::from(KeyCode::Tab);
         let (menu, _) = stays(open_menu(
@@ -10317,25 +10341,24 @@ mod tests {
         ));
         let (mut menu, _) = stays(menu.key(&char('l')));
         menu.paste("https://github.com/cashubtc/cdk/pull/2736");
-        let (menu, _) = stays(menu.key(&enter));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Wrong(why) if !why.is_empty())
-            ),
-            "Ship => From link with Codex rejects inline and keeps the prompt open"
+        assert_eq!(
+            closed(menu.key(&enter)),
+            Done::Pull {
+                on: Machine::Local,
+                target: PullTarget::Work(link()),
+                pulls: Pulls::ship(FlowHarness::Codex, ShipReviewSkills::Default),
+            }
         );
+
+        let (menu, _) = stays(open_menu(
+            view_row(),
+            Some('s'),
+            Picked::ByYou(Harness::Codex),
+        ));
+        let (mut menu, _) = stays(menu.key(&char('l')));
+        menu.paste("https://github.com/cashubtc/cdk/pull/2736");
         let (menu, wants) = stays(menu.key(&tab));
         assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
-        assert!(
-            matches!(
-                &menu.stage,
-                InteractiveStage::Typing { prompt, .. }
-                    if matches!(prompt.says(), Says::Hint(_))
-            ),
-            "Tab clears the stale Codex error inline"
-        );
         assert_eq!(
             closed(menu.key(&enter)),
             Done::Pull {

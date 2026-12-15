@@ -2,14 +2,14 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::telemetry::{AgentUsage, TelemetryText, UsageWindow, UsedPermille};
 use luned::hardware::Use;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 
 use crate::hardware;
@@ -17,8 +17,8 @@ use crate::machines::Machine;
 use crate::moonlight;
 
 use super::model::{
-    AgentLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach, ReviewLine,
-    Spot,
+    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach,
+    ReviewLine, Spot,
 };
 use super::plots::{
     Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
@@ -238,6 +238,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Pi),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1203"),
                 step: step(2, 3),
@@ -249,6 +250,7 @@ fn mock_fixture() -> Board {
                 jump: view_jump(Machine::Local, 12, 13),
             },
             FlowLine {
+                harness: Some(Harness::ClaudeCode),
                 name: "ship".to_owned(),
                 place: place("docs", "typo"),
                 step: step(1, 3),
@@ -311,6 +313,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let mac_work = MachineWork {
@@ -351,6 +354,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Codex),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1201"),
                 step: step(2, 3),
@@ -366,6 +370,7 @@ fn mock_fixture() -> Board {
                 jump: wt_jump(mac.clone(), 44),
             },
             FlowLine {
+                harness: Some(Harness::Antigravity),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1195"),
                 step: step(3, 3),
@@ -408,6 +413,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let homelab_work = MachineWork {
@@ -420,6 +426,7 @@ fn mock_fixture() -> Board {
         flows: Vec::new(),
         pulls: Vec::new(),
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let nixos_samples: Vec<Use> = (0..30)
@@ -469,6 +476,7 @@ fn mock_fixture() -> Board {
                 },
             ),
         ],
+        github_budget: None,
         wall: now,
     }
 }
@@ -483,7 +491,9 @@ fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLin
             flows,
             pulls,
             reviews: Vec::new(),
+            asks: Vec::new(),
         }],
+        github_budget: None,
     };
     Board::new(work, &hardware::Poll::default(), wall())
 }
@@ -533,6 +543,19 @@ fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
         text.find(needle)
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
     };
+    for (place, harness) in [
+        ("lune/issue-1203", Harness::Pi),
+        ("docs/typo", Harness::ClaudeCode),
+        ("lune/issue-1195", Harness::Antigravity),
+        ("lune/issue-1201", Harness::Codex),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(place) && line.contains(crate::icons::harness(harness))),
+            "{place}: {text}"
+        );
+    }
     let needs_at = pos("Needs you 3");
     let flows_at = pos("Flows 3 running");
     let pulls_at = pos("Pull requests 5");
@@ -1052,6 +1075,7 @@ fn sparkline_draws_two_samples_per_cell_and_3m_downsamples_to_15_cells() {
 #[test]
 fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     let flow = |notice_dismissed| FlowLine {
+        harness: Some(Harness::Codex),
         name: "ship".to_owned(),
         place: place("lune", "issue-1"),
         step: step(2, 3),
@@ -1103,6 +1127,47 @@ fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
         text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
         "{text}"
     );
+}
+
+#[test]
+fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
+    let mut fixture = mock_fixture();
+    let before = {
+        let mut pane = DashboardPane::default();
+        pane.show(fixture.clone());
+        screen(&mut pane, 160, 40).join("\n")
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: "need 3".to_owned(),
+        project: "elo".to_owned(),
+        what: "gh's token lacks the workflow scope".to_owned(),
+        action: "gh auth refresh -s workflow".to_owned(),
+        since: Some(wall() - Duration::from_secs(600)),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    let text = screen(&mut pane, 160, 40).join("\n");
+    let row = text
+        .lines()
+        .find(|line| line.contains("asked"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for said in [
+        "elo",
+        "need 3",
+        "gh's token lacks the workflow scope",
+        "do: gh auth refresh -s workflow",
+    ] {
+        assert!(row.contains(said), "{said}: {row}");
+    }
+    let count = |text: &str| {
+        let at = text.find("Needs you ").unwrap();
+        let digits: String = text[at + "Needs you ".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<usize>().unwrap()
+    };
+    assert_eq!(count(&text), count(&before) + 1);
 }
 
 #[test]
@@ -1358,4 +1423,214 @@ fn long_machine_hostname_tightens_spacing_so_all_gauges_fit() {
     assert!(text.contains("mem 61%"), "{text}");
     assert!(text.contains("disk 30%"), "{text}");
     assert!(!text.contains('…'), "{text}");
+}
+
+#[test]
+fn dashboard_renders_github_budget_in_usage_section() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let now = wall();
+    board.github_budget = Some(super::model::GitHubBudgetView {
+        graphql: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4250,
+            resets_at: now + Duration::from_mins(40),
+        }),
+        rest: Some(super::model::GitHubQuotaView {
+            limit: 5000,
+            remaining: 4960,
+            resets_at: now + Duration::from_mins(55),
+        }),
+        backoff_until: Some(now + Duration::from_secs(45)),
+        rate_limit_hits: 3,
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(board);
+    let text = screen(&mut pane, 120, 40).join("\n");
+    assert!(text.contains("GitHub"), "{text}");
+    assert!(text.contains("waiting for GitHub"), "{text}");
+    assert!(text.contains("4250/5000"), "{text}");
+    assert!(text.contains("4960/5000"), "{text}");
+}
+
+fn wheel(pane: &mut DashboardPane, kind: MouseEventKind, column: u16, row: u16) {
+    let mouse = MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    pane.mouse(mouse, Position::new(column, row));
+}
+
+fn working_agents(count: usize) -> Vec<AgentLine> {
+    (0..count)
+        .map(|idx| {
+            let id = u64::try_from(idx + 10).unwrap();
+            simple_agent(
+                &format!("worker-{idx:02}"),
+                State::Working,
+                id,
+                Cost::Unreported,
+            )
+        })
+        .collect()
+}
+
+fn unfold_agents(pane: &mut DashboardPane, width: u16, height: u16) {
+    let _ = screen(pane, width, height);
+    while pane.focused_section() != Section::Agents {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    }
+    for _ in 0..40 {
+        if screen(pane, width, height)
+            .iter()
+            .any(|line| line.contains("▸") && line.contains("more"))
+        {
+            break;
+        }
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('j'))),
+            DashboardAction::Redraw
+        );
+    }
+    assert_eq!(pane.key(&press(KeyCode::Enter)), DashboardAction::Redraw);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g'))),
+        DashboardAction::Redraw
+    );
+    while pane.focused_section() != Section::Agents {
+        assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    }
+}
+
+#[test]
+fn wheel_over_a_wide_section_scrolls_only_that_section_and_leaves_the_cursor() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 120, 40);
+    let before = screen(&mut pane, 120, 40);
+    let agents_top = before
+        .iter()
+        .position(|line| line.starts_with("┌ Agents 30"))
+        .unwrap();
+    let agents_left = |line: &str| line.chars().take(70).collect::<String>();
+    let beside_agents = |line: &str| line.chars().skip(70).collect::<String>();
+    assert!(
+        before[agents_top + 1].contains("▸ ● worker-00"),
+        "{before:#?}"
+    );
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    let after = screen(&mut pane, 120, 40);
+    assert!(
+        agents_left(&after[agents_top + 1]).contains("  ● worker-03"),
+        "a notch scrolls three rows:\n{}",
+        after.join("\n")
+    );
+    assert!(
+        after.iter().all(|line| !line.contains('▸')),
+        "the cursor stays on worker-00, out of view:\n{}",
+        after.join("\n")
+    );
+    for (y, (was, is)) in before.iter().zip(&after).enumerate() {
+        if (agents_top..agents_top + 29).contains(&y) {
+            assert_eq!(beside_agents(was), beside_agents(is), "row {y}");
+        } else {
+            assert_eq!(was, is, "only Agents scrolls, row {y}");
+        }
+    }
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    assert_eq!(
+        screen(&mut pane, 120, 40),
+        after,
+        "the box ends at worker-29"
+    );
+    for (column, row) in [(100, 12), (10, 0), (10, 39)] {
+        wheel(&mut pane, MouseEventKind::ScrollDown, column, row);
+        assert_eq!(
+            screen(&mut pane, 120, 40),
+            after,
+            "a wheel at {column},{row} is over no scrollable section"
+        );
+    }
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 2, 10)),
+        "Enter opens worker-00, where the cursor stayed"
+    );
+    wheel(&mut pane, MouseEventKind::ScrollUp, 10, 12);
+    assert_eq!(screen(&mut pane, 120, 40), before);
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 10, 12);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    let moved = screen(&mut pane, 120, 40);
+    assert!(
+        moved[agents_top + 1].contains("▸ ● worker-01"),
+        "a key brings the view back to the cursor:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn wheel_over_the_narrow_layout_scrolls_the_whole_board() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 80, 24);
+    let before = screen(&mut pane, 80, 24);
+
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 0);
+    let after = screen(&mut pane, 80, 24);
+    assert_eq!(after[0], before[0]);
+    assert_eq!(after[23], before[23]);
+    assert_eq!(
+        after[1..20],
+        before[4..23],
+        "a notch moves every section up three rows:\n{}",
+        after.join("\n")
+    );
+
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    assert_eq!(screen(&mut pane, 80, 24), before);
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    wheel(&mut pane, MouseEventKind::ScrollUp, 40, 12);
+    let top = screen(&mut pane, 80, 24);
+    assert!(top[1].contains("Needs you"), "{}", top.join("\n"));
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('j'))),
+        DashboardAction::Redraw
+    );
+    let moved = screen(&mut pane, 80, 24);
+    assert!(
+        moved.iter().any(|line| line.contains("▸ ● worker-01")),
+        "a key brings the board back to the cursor:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn a_key_that_cannot_move_the_cursor_still_brings_a_wheeled_board_back() {
+    let mut pane = DashboardPane::default();
+    pane.show(board_single(working_agents(30), Vec::new(), Vec::new()));
+    unfold_agents(&mut pane, 80, 24);
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('g'))),
+        DashboardAction::Redraw
+    );
+    let top = screen(&mut pane, 80, 24);
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 12);
+    assert_ne!(screen(&mut pane, 80, 24), top);
+
+    assert_eq!(
+        pane.key(&press(KeyCode::Char('k'))),
+        DashboardAction::Redraw,
+        "k cannot move above the first row, yet it brings the held board back"
+    );
+    assert_eq!(screen(&mut pane, 80, 24), top);
+    assert_eq!(pane.key(&press(KeyCode::Char('k'))), DashboardAction::None);
 }

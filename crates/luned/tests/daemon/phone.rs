@@ -1413,6 +1413,69 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn start_orchestrator(
+            &self,
+            _: Request<api::StartOrchestratorRequest>,
+        ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: Request<api::StopOrchestratorRequest>,
+        ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: Request<api::ListOrchestratorsRequest>,
+        ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn note_journal(
+            &self,
+            _: Request<api::NoteJournalRequest>,
+        ) -> Result<Response<api::NoteJournalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn need_you(
+            &self,
+            _: Request<api::NeedYouRequest>,
+        ) -> Result<Response<api::NeedYouResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn need_done(
+            &self,
+            _: Request<api::NeedDoneRequest>,
+        ) -> Result<Response<api::NeedDoneResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_needs(
+            &self,
+            _: Request<api::ListNeedsRequest>,
+        ) -> Result<Response<api::ListNeedsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn talk_brief(
+            &self,
+            _: Request<api::TalkBriefRequest>,
+        ) -> Result<Response<api::TalkBriefResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn note_input(
+            &self,
+            _: Request<api::NoteInputRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,
