@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       plan: ${{ steps.diff.outputs.plan }}
-      finished-at: ${{ steps.diff.outputs.finished-at }}
 
     steps:
       - name: actions/checkout v7
@@ -131,7 +130,6 @@ jobs:
             fi
             plan="$(jq -cn --argjson breaking "$breaking" --argjson dev "$dev" --argjson ios "$ios" '{kind: "code", breaking: $breaking, dev: $dev, ios: $ios}')"
           fi
-          echo "finished-at=$(date +%s)" >> "$GITHUB_OUTPUT"
           echo "$files"
           printf 'plan=%s\n' "$plan" | tee -a "$GITHUB_OUTPUT"
 
@@ -144,6 +142,7 @@ jobs:
     timeout-minutes: &lint-timeout 90
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *lint-timeout
@@ -151,6 +150,22 @@ jobs:
       ATTIC_SCOPE: lint-linux
 
     steps:
+      - &cache-deadline
+        name: Get this job's deadline for optional cache writes
+        id: cache-deadline
+        if: &main-push github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          CHECK_RUN_ID: ${{ job.check_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          started_at="$(curl --fail --silent --show-error --max-time 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs/$CHECK_RUN_ID" |
+            jq -er '.started_at | fromdateiso8601 | select(. > 0 and . <= now)')"
+          echo "epoch=$((started_at + 60 * JOB_TIMEOUT_MINUTES))" >> "$GITHUB_OUTPUT"
+
       - &checkout-head
         name: actions/checkout v7, at the head to test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -375,33 +390,28 @@ jobs:
       - &cache-write-window
         name: Check time remaining for GitHub cache writes
         id: cache-write-window
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: *main-push
         continue-on-error: true
         env:
-          CODE_FINISHED_AT: ${{ needs.code.outputs.finished-at }}
+          DEADLINE: ${{ steps.cache-deadline.outputs.epoch }}
           EXPORT_MINUTES: &export-minutes 3
           SAVE_MINUTES: &save-minutes 1
           MAX_SAVES: 4
         run: |
           cleanup_minutes=2
-          deadline=$((CODE_FINISHED_AT + 60 * JOB_TIMEOUT_MINUTES))
           budget=$((60 * (EXPORT_MINUTES + MAX_SAVES * SAVE_MINUTES + cleanup_minutes)))
-          if (( $(date +%s) + budget < deadline )); then
+          now="$(date +%s)"
+          if (( now + budget < DEADLINE )); then
             echo "open=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Skipping optional cache writes near the job deadline"
+            echo "Skipping optional cache writes without enough verified time"
           fi
 
       - name: Export missing Linux lint caches
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: >-
-          ${{ steps.cache-write-window.outputs.open == 'true'
-          && (steps.cache-inputs.outputs.cache-hit != 'true'
-          || steps.cache-toolchain.outputs.cache-hit != 'true'
-          || steps.cache-checks.outputs.cache-hit != 'true'
-          || steps.cache-lint-linux.outputs.cache-hit != 'true') }}
+        if: &cache-window-open steps.cache-write-window.outputs.open == 'true'
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
@@ -477,6 +487,7 @@ jobs:
     timeout-minutes: *lint-timeout
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *lint-timeout
@@ -484,6 +495,8 @@ jobs:
       ATTIC_SCOPE: lint-cross
 
     steps:
+      - *cache-deadline
+
       - *checkout-head
 
       - *restore-inputs-cache
@@ -515,10 +528,7 @@ jobs:
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: >-
-          ${{ steps.cache-write-window.outputs.open == 'true'
-          && (steps.cache-inputs.outputs.cache-hit != 'true'
-          || steps.cache-lint-cross.outputs.cache-hit != 'true') }}
+        if: *cache-window-open
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_LINT_CROSS: ${{ steps.cache-lint-cross.outputs.cache-hit }}
@@ -615,6 +625,7 @@ jobs:
     timeout-minutes: &tested-timeout 15
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *tested-timeout
@@ -623,6 +634,8 @@ jobs:
       untested: ${{ steps.tested.outputs.untested }}
 
     steps:
+      - *cache-deadline
+
       - *checkout-head
 
       - *restore-inputs-cache
@@ -739,10 +752,13 @@ jobs:
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: ${{ steps.cache-write-window.outputs.open == 'true' && steps.cache-inputs.outputs.cache-hit != 'true' }}
+        if: *cache-window-open
+        env:
+          HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
         run: |
-          set -euo pipefail
-          nix run .#dev.commands.ci-cache-export -- --group inputs
+          if [[ $HIT_INPUTS != true ]]; then
+            nix run .#dev.commands.ci-cache-export -- --group inputs
+          fi
 
       - *save-inputs-cache
 
@@ -765,6 +781,7 @@ jobs:
     timeout-minutes: &daemon-timeout 60
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
@@ -772,6 +789,8 @@ jobs:
       ATTIC_SCOPE: daemon
 
     steps:
+      - *cache-deadline
+
       - *checkout-head
 
       - *restore-inputs-cache
@@ -840,11 +859,7 @@ jobs:
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: >-
-          ${{ steps.cache-write-window.outputs.open == 'true'
-          && (steps.cache-inputs.outputs.cache-hit != 'true'
-          || steps.cache-toolchain.outputs.cache-hit != 'true'
-          || steps.cache-checks.outputs.cache-hit != 'true') }}
+        if: *cache-window-open
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
@@ -913,6 +928,7 @@ jobs:
     timeout-minutes: *daemon-timeout
     permissions:
       contents: read
+      checks: read
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
@@ -920,6 +936,8 @@ jobs:
       ATTIC_SCOPE: release
 
     steps:
+      - *cache-deadline
+
       - *checkout-head
 
       - *restore-inputs-cache
@@ -941,7 +959,7 @@ jobs:
 
       - name: actions/cache/restore v6.1.0, probe main daemon checks cache
         id: daemon-cache-check
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: *main-push
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/nix-cache-checks
@@ -969,12 +987,7 @@ jobs:
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: >-
-          ${{ steps.cache-write-window.outputs.open == 'true'
-          && (steps.cache-inputs.outputs.cache-hit != 'true'
-          || steps.cache-toolchain.outputs.cache-hit != 'true'
-          || steps.cache-release.outputs.cache-hit != 'true'
-          || (steps.tailscale.outcome == 'success' && steps.daemon-cache-check.outputs.cache-hit != 'true')) }}
+        if: *cache-window-open
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_TOOLCHAIN: ${{ steps.cache-toolchain.outputs.cache-hit }}
@@ -1041,11 +1054,16 @@ jobs:
       && fromJSON(needs.code.outputs.plan).ios != false }}
     runs-on: xcode-27
     timeout-minutes: &ios-timeout 40
+    permissions:
+      contents: read
+      checks: read
     env:
       JOB_TIMEOUT_MINUTES: *ios-timeout
       USE_ATTIC: "false"
 
     steps:
+      - *cache-deadline
+
       - *checkout-head
 
       - *restore-inputs-cache
@@ -1110,10 +1128,7 @@ jobs:
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
-        if: >-
-          ${{ steps.cache-write-window.outputs.open == 'true'
-          && (steps.cache-inputs.outputs.cache-hit != 'true'
-          || steps.cache-ios-nix.outputs.cache-hit != 'true') }}
+        if: *cache-window-open
         env:
           HIT_INPUTS: ${{ steps.cache-inputs.outputs.cache-hit }}
           HIT_IOS: ${{ steps.cache-ios-nix.outputs.cache-hit }}

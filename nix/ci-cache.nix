@@ -344,29 +344,41 @@ let
         null
       end;
 
+    def guard_is($condition):
+      . == $condition or . == "''${{ \($condition) }}";
+
     def cache_write_errors:
-      .jobs | to_entries[] | .key as $job | .value.steps
+      "steps.cache-write-window.outputs.open == 'true'" as $open
+      | .jobs | to_entries[] | .key as $job | .value as $config | ($config.steps // [])
       | (map(select(.id == "cache-write-window")) | first) as $window
+      | map(select((.uses // "") | startswith("actions/cache/restore@"))) as $restores
       | map(select(((.uses // "") | test("^actions/cache(@|/save@)")) or ((.run // "") | contains("ci-cache-export")))) as $writes
       | select($writes | length > 0)
       | if $window.if != "github.event_name == 'push' && github.ref == 'refs/heads/main'" then
           "\($job): only pushes to main may open the cache write window"
         else
           ($writes | map(select(.uses)) | length) as $saves
-          | (if $saves > ($window.env.MAX_SAVES | tonumber) then "\($job): cache saves exceed the reserved time" else empty end),
+          | (if $config.env.JOB_TIMEOUT_MINUTES != $config."timeout-minutes" then
+               "\($job): cache deadline must use the job timeout"
+             elif $saves > ($window.env.MAX_SAVES | tonumber) or ($writes | length) - $saves > 1 then
+               "\($job): cache writes exceed the reserved time"
+             else empty end),
             ($writes[]
              | (if .uses then $window.env.SAVE_MINUTES else $window.env.EXPORT_MINUTES end | tonumber) as $limit
-             | (.if // "" | ltrimstr("''${{ ")) as $guard
              | if (.uses // "") | startswith("actions/cache@") then
                  "\($job) / \(.name): split cache restore and save so PRs only restore"
-               elif ."continue-on-error" != true or (."timeout-minutes" // 0) <= 0 or ."timeout-minutes" > $limit then
+               elif ."continue-on-error" != true or (."timeout-minutes" | type) != "number"
+                    or ."timeout-minutes" <= 0 or ."timeout-minutes" > $limit then
                  "\($job) / \(.name): cache writes must be bounded and tolerate failure"
-               elif ($guard | startswith("steps.cache-write-window.outputs.open == 'true'"))
-                    or (.uses and ($guard | startswith("steps.export-caches.outputs.save_"))) then
-                 empty
-               else
-                 "\($job) / \(.name): cache write must require an open window or an exported group"
-               end)
+               elif .run then
+                 select(.if | guard_is($open) | not)
+                 | "\($job) / \(.name): cache export must require an open window"
+               elif (.with.key | startswith("nix-") | not) then
+                 . as $save
+                 | select(any($restores[]; .with.key == $save.with.key and .with.path == $save.with.path and
+                     (.id as $id | $save.if | guard_is($open + " && steps.\($id).outputs.cache-hit != 'true'"))) | not)
+                 | "\($job) / \(.name): cache save must require an open window and its restore miss"
+               else empty end)
         end;
 
     . as $root
@@ -392,6 +404,7 @@ let
             key: ($step.with.key // ""),
             path: ($step.with.path // ""),
             if_expr: ($step.if // ""),
+            restore_keys: ($step.with."restore-keys" // null),
             matrix_systems: job_systems($job)
           }
       ] as $cache_steps
@@ -416,7 +429,7 @@ let
         $cache_steps
         | map(
             . as $s
-            | (try ($s.key | capture(key_re; "")) catch null) as $m
+            | (($s.key | capture(key_re)) // null) as $m
             | $s + { parsed: $m }
           )
       ) as $parsed_steps
@@ -468,7 +481,10 @@ let
                   end
                 )
                 + (
-                  if $s.action == "save" and (($s.if_expr | contains("steps.export-caches.outputs." + output_key($g) + " == 'true'")) | not) then
+                  if any(($s.restore_keys // "" | split("\n")[] | trim | select(length > 0));
+                         startswith($s.key | rtrimstr($s.parsed.expr)) | not) then
+                    ["${ciPath}: \($s.job) / \($s.step_name): restore prefix must match the cache group, version and system"]
+                  elif $s.action == "save" and ($s.if_expr | guard_is("steps.export-caches.outputs." + output_key($g) + " == 'true'") | not) then
                     ["${ciPath}: \($s.job) / \($s.step_name): save step if must guard on steps.export-caches.outputs.\(output_key($g)) == 'true'"]
                   else
                     []
@@ -700,12 +716,28 @@ let
           ''
             ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
             ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
-            audit="$(jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} --argjson atticScopes ${lib.escapeShellArg atticScopesJson} -f ${workflowAuditJq} <<<"$ci_json")"
+            audit_workflow() {
+              jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} --argjson atticScopes ${lib.escapeShellArg atticScopesJson} -f ${workflowAuditJq}
+            }
+            audit="$(audit_workflow <<<"$ci_json")"
             error_count="$(jq -r '.errors | length' <<<"$audit")"
             if (( error_count > 0 )); then
               jq -r '.errors[]' <<<"$audit" >&2
               exit 1
             fi
+
+            invalid_writes="$(jq '
+              (.jobs.ios.steps[] | select(.id == "export-caches").if) += " || true"
+              | (.jobs.ios.steps[] | select(.with.path == "target") | select(.uses | startswith("actions/cache/save")).if) += " || true"
+              | (.jobs.tested.steps[] | select(.uses // "" | startswith("actions/cache/save")).if) |= sub(" == "; " != ")
+              | (.jobs.daemon.steps[] | select(.id == "cache-checks").with."restore-keys") = "nix-checks-v1-"
+            ' <<<"$ci_json" | audit_workflow)"
+            jq -e '
+              any(.errors[]; endswith("cache export must require an open window")) and
+              any(.errors[]; endswith("cache save must require an open window and its restore miss")) and
+              any(.errors[]; contains("save step if must guard on steps.export-caches.outputs.save_inputs")) and
+              any(.errors[]; endswith("restore prefix must match the cache group, version and system"))
+            ' <<<"$invalid_writes" >/dev/null
 
             mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
             if (( ''${#hash_patterns[@]} == 0 )); then
