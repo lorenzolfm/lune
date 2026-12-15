@@ -16,6 +16,7 @@ use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
 use crate::moonlight::MoonlightHue;
+use crate::unanswered::Explained;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -200,7 +201,7 @@ pub enum Reached {
     Reaching,
     Reached,
     Unreached {
-        why: String,
+        why: Explained,
         since: Option<SystemTime>,
     },
 }
@@ -555,7 +556,7 @@ impl Telling {
                     let since = unreached
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
-                    let why = unreached.why.clone();
+                    let why = Explained::plain(unreached.why.clone());
                     let seat = seat(None, &[], &[], &[], unreached.projects.as_ref());
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
@@ -1572,7 +1573,7 @@ mod tests {
             telling: Some(Arc::new(Telling::of(luned, host))),
         };
         let lost = Reached::Unreached {
-            why: "luned is out of reach".to_owned(),
+            why: Explained::plain("luned is out of reach"),
             since: None,
         };
         let direct = gathered(
@@ -2067,7 +2068,7 @@ mod tests {
             .map(|it| (it.name.as_str(), &it.reached))
             .collect();
         let unreached = Reached::Unreached {
-            why: "ssh ended".to_owned(),
+            why: Explained::plain("ssh ended"),
             since: None,
         };
         assert_eq!(

@@ -1,3 +1,4 @@
+mod cleanup;
 pub mod config;
 pub mod ops;
 pub mod review_store;
@@ -83,6 +84,10 @@ const EARLIER_STEP_OPENING_REFUSAL: &str =
 
 const _: () = assert!(COMMANDS_MAX > 0);
 const _: () = assert!(WORKERS_MAX >= FLOWS_MAX);
+const _: () = assert!(
+    crate::agy_auth::AuthEnvVar::ALL.len() + 2 <= lune_protocol::MUX_ENV_VARS_MAX,
+    "a step can pass its stamp and subject alongside all harness auth variables"
+);
 const _: () = assert!(WORKER_QUEUE_MAX >= WORKERS_MAX);
 const _: () = assert!(WORKER_DRAIN_MAX > 0);
 const _: () = assert!(EFFECTS_DISPATCH_MAX > 0);
@@ -552,6 +557,7 @@ impl Actor {
             review_watch: None,
             active_review_cycles: BTreeMap::new(),
             pending_watch_notices: Vec::new(),
+            cleaning: cleanup::Cleanups::default(),
             worktrees: Worktrees::default(),
             generations: BTreeMap::new(),
             generation_cells: BTreeMap::new(),
@@ -725,6 +731,7 @@ struct Actor {
     review_watch: Option<SyncSender<crate::review_watch::Command>>,
     active_review_cycles: BTreeMap<WorktreeId, (GitHubPullPage, lune_domain::flows::GitOid)>,
     pending_watch_notices: Vec<PendingWatchNotice>,
+    cleaning: cleanup::Cleanups,
     worktrees: Worktrees,
     generations: BTreeMap<WorktreeId, NonZeroU64>,
     generation_cells: BTreeMap<WorktreeId, Arc<AtomicU64>>,
@@ -1340,8 +1347,10 @@ impl Actor {
         }
         if seen == Seen::Gone {
             assert!(
-                self.registry.get(worktree).is_none(),
-                "a flow's worktree outlives the snapshots that keep it"
+                self.registry
+                    .get(worktree)
+                    .is_none_or(FlowRun::recovers_missing_worktree),
+                "only a merged flow finishing Git cleanup can outlive its row"
             );
         }
         seen
@@ -1391,6 +1400,22 @@ impl Actor {
         assert!(self.unclaimed_exits.len() <= UNCLAIMED_EXITS_MAX);
     }
 
+    fn check_start(&mut self, worktree: WorktreeId, folder: Rooted) -> Result<(), String> {
+        if self.saw(worktree, folder) == Seen::Gone {
+            return Err(unknown_worktree(worktree));
+        }
+        if self.cleaning.holds(worktree, &self.worktree_dir(worktree)?) {
+            return Err("the merged flow is still removing its worktree".to_owned());
+        }
+        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
+            return Err("worktree already has an active flow".to_owned());
+        }
+        if self.opens_a_step(worktree) {
+            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
+        }
+        Ok(())
+    }
+
     fn start_flow(
         &mut self,
         worktree: WorktreeId,
@@ -1402,15 +1427,7 @@ impl Actor {
         review_skills: &ShipReviewSkills,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
         let Some(base_spec) = self.config.get(name) else {
             return Err(format!("unknown flow {name:?}"));
@@ -1448,15 +1465,7 @@ impl Actor {
         review_skills: Option<ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         self.store.review_dir_path(review.pr(), review.head_sha())?;
         let policy = self
             .config
@@ -1493,15 +1502,7 @@ impl Actor {
         fix: ReviewFixContext,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
-        if self.saw(worktree, folder) == Seen::Gone {
-            return Err(unknown_worktree(worktree));
-        }
-        if self.registry.get(worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if self.opens_a_step(worktree) {
-            return Err(EARLIER_STEP_OPENING_REFUSAL.to_owned());
-        }
+        self.check_start(worktree, folder)?;
         let review_dir = self
             .store
             .review_dir_path(fix.pr(), fix.reviewed_head_sha())?;
@@ -1561,6 +1562,7 @@ impl Actor {
         effects: Vec<FlowEffect>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
+        self.cleaning.forget_retry(worktree);
         let queued = self
             .registry
             .summary(worktree)
@@ -2566,6 +2568,18 @@ impl Actor {
     fn sweep(&mut self, worker_tx: &SyncSender<WorkerDone>) {
         let now = Instant::now();
         let now_secs = unix_now_secs();
+        self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
+        if self
+            .registry
+            .iter()
+            .any(|(_, run)| run.merged_cleanup().is_some())
+        {
+            self.flush_dirty();
+            if !self.dirty && !self.persist_blocked {
+                self.cleaning
+                    .start_due(&self.registry, &self.worktrees, &self.core, &self.layouts);
+            }
+        }
         let due_retries: Vec<WorktreeId> = self
             .github_waits
             .iter()
@@ -4207,6 +4221,13 @@ impl Actor {
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
+        let pr = self.registry.get(worktree).and_then(|run| {
+            run.last_pr_url()
+                .map(PullPage::number)
+                .or_else(|| run.review().map(|r| r.pr().number()))
+                .or_else(|| run.review_fix().map(|r| r.pr().number()))
+        });
+        let dir = self.worktrees.folder(worktree).cloned();
         let layouts = self.layouts.clone();
         self.spawn_tracked_worker(
             worktree,
@@ -4236,6 +4257,17 @@ impl Actor {
                     FlowHarness::ClaudeCode | FlowHarness::Pi | FlowHarness::Codex => MuxEnv::new(),
                 };
                 if let Some(step_stamp) = step_stamp {
+                    let subject = pr.map(|p| format!("PR #{}", p.get())).or_else(|| {
+                        let dir = dir.as_ref()?;
+                        let branch = crate::git::branch(dir).ok()??;
+                        Some(github::stored_issue(dir, &branch).ok()??.label())
+                    });
+                    if let Some(subject) = subject {
+                        let var = MuxEnvVar::parse(lune_domain::flows::STEP_SUBJECT_ENV, subject)
+                            .expect("a validated issue label or PR number fits in an env var");
+                        env.try_push(var)
+                            .expect("a step subject fits beside the harness auth");
+                    }
                     let var = MuxEnvVar::parse(STEP_STAMP_ENV, step_stamp.as_str())
                         .expect("step stamp env var is valid");
                     if let Err(error) = env.try_push(var) {
@@ -4409,7 +4441,7 @@ impl Actor {
 fn pr_poll_report(dir: &Dir, polled: Result<ops::PrPoll, github::GitHubError>) -> WorkerReport {
     match polled {
         Ok(ops::PrPoll::Found(snapshot)) => WorkerReport::PrPoll(Some(FlowEvent::PrSnapshot {
-            snapshot,
+            snapshot: *snapshot,
             now_secs: unix_now_secs(),
         })),
         Ok(ops::PrPoll::NoPullRequest) => WorkerReport::PrPoll(Some(FlowEvent::PrMissing)),
@@ -4545,6 +4577,21 @@ mod tests {
         opened: Receiver<String>,
         opened_argv: Receiver<Argv>,
         folder: tempfile::TempDir,
+    }
+
+    fn location(branch: &str) -> lune_domain::flows::CheckoutLocation {
+        lune_domain::flows::CheckoutLocation {
+            folder: Dir::parse(&format!("/repo/{branch}")).unwrap(),
+            common_dir: crate::git::OsDir::parse("/repo/.git").unwrap(),
+            branch: crate::git::ShortBranch::parse(branch).unwrap(),
+        }
+    }
+
+    fn pushed(head: GitOid) -> lune_domain::flows::LandingCheckout {
+        lune_domain::flows::LandingCheckout {
+            location: location("feat"),
+            head,
+        }
     }
 
     fn wt(id: u64) -> WorktreeId {
@@ -4932,7 +4979,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&"1".repeat(40)).unwrap()),
+                result: Ok(pushed(GitOid::parse(&"1".repeat(40)).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6219,7 +6266,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6271,7 +6318,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6304,7 +6351,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6342,7 +6389,7 @@ mod tests {
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
         let unfinished = crate::checks::unfinished_suites(suites.to_string().as_bytes()).unwrap();
         let pulled = crate::github::with_unfinished_suites(pulled, unfinished);
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(
             snapshot.checks,
             Some(lune_protocol::github::Checks {
@@ -6375,7 +6422,7 @@ mod tests {
         let pushed = worker_done(
             &h,
             FlowEvent::PushFinished {
-                result: Ok(GitOid::parse(&head).unwrap()),
+                result: Ok(pushed(GitOid::parse(&head).unwrap())),
                 now_secs: 10,
             },
         );
@@ -6402,7 +6449,7 @@ mod tests {
             ]
         });
         let pulled = crate::github::parse(viewed.to_string().as_bytes()).unwrap();
-        let snapshot = ops::snapshot_of_pulled(pulled);
+        let snapshot = ops::snapshot_of_pulled(location("feat"), pulled);
         assert_eq!(snapshot.checks, None);
         let seen = worker_done(
             &h,
@@ -6615,6 +6662,7 @@ mod tests {
             GitOid::parse(String::from_utf8(out).unwrap().trim()).unwrap()
         };
         let snapshot_at = |head_oid: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            location: location("feat"),
             url: PullPage::parse("https://github.com/lorenzolfm/lune/pull/90").unwrap(),
             state: PrState::Open,
             head_oid,
@@ -6979,6 +7027,7 @@ mod tests {
             fix_checks_prompt.as_str(),
             continue_helper_prompt.as_str(),
         ] {
+            assert!(prompt.contains(ops::REPORT_BLOCKER_CLAUSE), "{prompt}");
             let notice = limits_notice(prompt);
             assert!(notice.contains("1h15m"), "{notice}");
             assert!(notice.contains("no output for 9m"), "{notice}");
@@ -6999,111 +7048,51 @@ mod tests {
     }
 
     #[test]
-    fn every_unattended_step_prompt_names_lune_flow_report() {
+    fn unattended_step_prompts_distinguish_blockers_from_platform_checks() {
         let scratch = tempfile::tempdir().unwrap();
         let dir = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
-        let review_dir = scratch.path().join("review");
-        let pr =
-            lune_protocol::github::GitHubPullPage::parse("https://github.com/acme/widget/pull/42")
-                .unwrap();
-        let head = lune_domain::flows::GitOid::parse(&"a".repeat(40)).unwrap();
-        let review = ReviewContext::new(pr, head);
         let limits = StepLimits::of(
             lune_domain::flows::StepTimeout::of(45 * 60).unwrap(),
             lune_domain::flows::StepIdle::of(7 * 60).unwrap(),
         );
         let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
 
-        let implement_prompt = StepPrompt::ShipStage {
-            dir: dir.clone(),
-            stage: AgentStage::Implement {
-                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
-                    .unwrap(),
-            },
-            pr_url: None,
+        let implement = AgentStage::Implement {
+            prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned()).unwrap(),
+        };
+        for harness in FlowHarness::ALL {
+            let steps = [
+                StepPrompt::ShipStage {
+                    dir: dir.clone(),
+                    stage: implement.clone(),
+                    pr_url: None,
+                },
+                StepPrompt::ShipStage {
+                    dir: dir.clone(),
+                    stage: AgentStage::ReviewSkill(ReviewSkills::single(
+                        SkillName::parse("tigerstyle").unwrap(),
+                    )),
+                    pr_url: None,
+                },
+                StepPrompt::Helper("resolve rebase conflicts".to_owned()),
+                StepPrompt::Helper("fix failing checks".to_owned()),
+                StepPrompt::Continue("continue work".to_owned()),
+            ];
+            for step in steps {
+                let prompt = step.text(harness, limits, || started).unwrap();
+                for instruction in [
+                    "lune flow report",
+                    "prevents you from completing this step's work",
+                    "runs in CI",
+                    "mention it in your final message",
+                ] {
+                    assert!(prompt.as_str().contains(instruction), "{}", prompt.as_str());
+                }
+            }
         }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            implement_prompt.as_str().contains("lune flow report"),
-            "{}",
-            implement_prompt.as_str()
-        );
 
-        let review_prompt = StepPrompt::ShipStage {
-            dir: dir.clone(),
-            stage: AgentStage::ReviewSkill(ReviewSkills::single(
-                SkillName::parse("tigerstyle").unwrap(),
-            )),
-            pr_url: None,
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            review_prompt.as_str().contains("lune flow report"),
-            "{}",
-            review_prompt.as_str()
-        );
-
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let audits = vec![(illegal.clone(), AuditOutcome::Pending)];
-        let audit_prompt = StepPrompt::ReviewStage {
-            dir: dir.clone(),
-            review: Box::new((review.clone(), review_dir.clone())),
-            stage: ReviewStage::Audit(illegal),
-            audits: audits.clone(),
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            audit_prompt.as_str().contains("lune flow report"),
-            "{}",
-            audit_prompt.as_str()
-        );
-
-        let triage_prompt = StepPrompt::ReviewStage {
-            dir: dir.clone(),
-            review: Box::new((review, review_dir)),
-            stage: ReviewStage::Triage,
-            audits,
-        }
-        .text(FlowHarness::ClaudeCode, limits, || started)
-        .unwrap();
-        assert!(
-            triage_prompt.as_str().contains("lune flow report"),
-            "{}",
-            triage_prompt.as_str()
-        );
-
-        let helper_prompt = StepPrompt::Helper("fix failing checks".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
-            .unwrap();
-        assert!(
-            helper_prompt.as_str().contains("lune flow report"),
-            "{}",
-            helper_prompt.as_str()
-        );
-
-        let continue_prompt = StepPrompt::Continue("continue work".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
-            .unwrap();
-        assert!(
-            continue_prompt.as_str().contains("lune flow report"),
-            "{}",
-            continue_prompt.as_str()
-        );
-
-        let interactive = ops::interactive_stage_argv(
-            &dir,
-            FlowHarness::ClaudeCode,
-            &AgentStage::Implement {
-                prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned())
-                    .unwrap(),
-            },
-            None,
-        )
-        .unwrap();
+        let interactive =
+            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
         assert!(
             !interactive
                 .words()
@@ -7402,6 +7391,7 @@ mod tests {
         };
         let oid = |ch: char| GitOid::parse(&ch.to_string().repeat(40)).unwrap();
         let snap = |id: u64, head: GitOid| PrSnapshot {
+            location: location("feat"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -7417,7 +7407,7 @@ mod tests {
         let _ = h.actor.registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1010,
             },
             1010,
@@ -7434,6 +7424,10 @@ mod tests {
             stack_effects.as_slice(),
             [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
         ));
+        let checkout = |id| lune_domain::flows::LandingCheckout {
+            location: location(&format!("feat-{id}")),
+            head: oid('a'),
+        };
         let stale_gen = h.actor.current_generation(wt(1));
         assert!(matches!(
             h.actor.registry.get(wt(1)).unwrap().phase(),
@@ -7461,11 +7455,15 @@ mod tests {
                 generation: stale_gen,
                 report: WorkerReport::Operation(FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
                         stack_head: oid('e'),
-                        included: vec![StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        }],
+                        included: vec![(
+                            StackedMember {
+                                worktree: wt(2),
+                                pr: pr_url(2),
+                            },
+                            checkout(2),
+                        )],
                         excluded: Vec::new(),
                     },
                     now_secs: 1030,
@@ -7503,7 +7501,7 @@ mod tests {
                 worktree: wt(1),
                 generation: bumped_gen,
                 report: WorkerReport::Operation(FlowEvent::LeasePushFinished {
-                    result: Ok(oid('f')),
+                    result: Ok(pushed(oid('f'))),
                     now_secs: 1040,
                 }),
                 slot: None,
@@ -7520,11 +7518,15 @@ mod tests {
                 generation: stale_gen,
                 report: WorkerReport::Operation(FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(1),
                         stack_head: oid('d'),
-                        included: vec![StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        }],
+                        included: vec![(
+                            StackedMember {
+                                worktree: wt(2),
+                                pr: pr_url(2),
+                            },
+                            checkout(2),
+                        )],
                         excluded: Vec::new(),
                     },
                     now_secs: 1050,

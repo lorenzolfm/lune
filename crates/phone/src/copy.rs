@@ -60,7 +60,7 @@ pub fn copy_text(key: CopyKey) -> FormattedCopy {
 #[must_use]
 pub fn unanswered_message(error: Unanswered) -> String {
     match error {
-        Unanswered::Refused { why } | Unanswered::InDoubt { why } => why,
+        Unanswered::Refused { why } | Unanswered::InDoubt { why } => why.summary,
     }
 }
 

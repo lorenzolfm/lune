@@ -406,6 +406,7 @@ impl ForwardsSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldView {
+    pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
 }
@@ -2061,7 +2062,11 @@ impl Known {
                             (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
-                    held.push(HeldView { terminal, folder });
+                    held.push(HeldView {
+                        worktree: worktree.id(),
+                        terminal,
+                        folder,
+                    });
                 }
             }
         }

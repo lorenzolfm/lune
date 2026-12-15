@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use lune_protocol::said::Said;
 use lune_protocol::turn::Turn;
 use lune_protocol::watch::{HostVersion, VersionedHost, WatchedAfter};
 use tokio::net::UnixStream;
@@ -28,7 +27,7 @@ use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
 use crate::model::{FlowControl, Telling, TerminalKey};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
-use crate::unanswered::{Refusals, Unanswered};
+use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{
     Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
     Rebased, Screen, Step, TalkBrief, Waiting,
@@ -52,7 +51,7 @@ pub const TACKLE: &str = "Tackle these";
 #[uniffi::export(foreign)]
 pub trait Observer: Send + Sync {
     fn changed(&self, telling: Arc<Telling>);
-    fn lost(&self, why: String);
+    fn lost(&self, why: Explained);
 }
 
 struct Workers(Option<Runtime>);
@@ -340,25 +339,68 @@ pub fn tailnet_name(named: &str) -> Result<String, Unanswered> {
 
 fn tailnet_uri(named: &str) -> Result<(String, Uri), Unanswered> {
     let host = named.trim();
-    let unnamed = || Unanswered::refused(format!("{host:?} names no machine"));
-    let odd = |char: char| char.is_whitespace() || "/@?#".contains(char);
-    if host.is_empty() || host.contains(odd) {
-        return Err(unnamed());
+    if host.is_empty() {
+        return Err(Unanswered::refused("Enter a machine name or IP address."));
     }
+    if host.contains("://") {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a URL scheme like http://.",
+        ));
+    }
+    if host.contains(char::is_whitespace) {
+        return Err(Unanswered::refused("Machine names cannot contain spaces."));
+    }
+    if host.contains('@') {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a username.",
+        ));
+    }
+    if host.contains(['/', '?', '#']) {
+        return Err(Unanswered::refused(
+            "Enter only the machine name or IP address, without a path or query.",
+        ));
+    }
+    let port_hint = || {
+        Unanswered::refused(format!(
+            "Enter only the machine name or IP address without a port — Lune adds port {} automatically.",
+            lune_protocol::TAILNET_PORT
+        ))
+    };
+    let bracket_hint = || {
+        Unanswered::refused(
+            "Use brackets only around a valid IPv6 address, such as [fd7a:115c:a1e0::1].",
+        )
+    };
     let address = |text: &str| text.parse::<Ipv6Addr>().is_ok();
     let authority = match host.strip_prefix('[') {
-        Some(rest) => match rest.strip_suffix(']') {
-            Some(inner) if address(inner) => host.to_owned(),
-            Some(_) | None => return Err(unnamed()),
+        Some(rest) => match rest.split_once(']') {
+            Some((inner, "")) if address(inner) => host.to_owned(),
+            Some((inner, suffix)) if address(inner) && suffix.starts_with(':') => {
+                return Err(port_hint());
+            }
+            _ => return Err(bracket_hint()),
         },
+        None if host.contains(['[', ']']) => return Err(bracket_hint()),
         None if !host.contains(':') => host.to_owned(),
         None if address(host) => format!("[{host}]"),
-        None => return Err(unnamed()),
+        None => {
+            if let Some((name, port)) = host.split_once(':')
+                && !name.is_empty()
+                && port.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(port_hint());
+            }
+            return Err(Unanswered::refused(
+                "Enter a valid machine name or IPv6 address.",
+            ));
+        }
     };
     let uri = format!("http://{authority}:{}", lune_protocol::TAILNET_PORT);
-    let uri = uri
-        .parse::<Uri>()
-        .map_err(|error| Unanswered::refused(format!("{host:?}: {error}")))?;
+    let uri = uri.parse::<Uri>().map_err(|error| {
+        Unanswered::refused(format!(
+            "Enter a valid machine name or IP address without invalid characters ({error})."
+        ))
+    })?;
     Ok((host.to_owned(), uri))
 }
 
@@ -371,24 +413,19 @@ fn tailnet(named: &str) -> Result<Endpoint, Unanswered> {
         .keep_alive_while_idle(false))
 }
 
-fn watch_failed(unanswered: &Unanswered) -> Said {
-    Said::new(unanswered.why().to_owned()).expect("unanswered reasons from unary are non-empty")
-}
-
-fn unreadable(_why: &str) -> Said {
-    Said::new(
+fn unreadable(_why: &str) -> Explained {
+    Explained::plain(
         lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
             lune_protocol::copy::ServiceState::UnexpectedResponse,
         ))
         .render(),
     )
-    .expect("loss literal is non-empty")
 }
 
 enum WatchCall<T> {
     Answered(T),
     Unimplemented,
-    Failed(Said),
+    Failed(Explained),
 }
 
 async fn watch_at<T>(
@@ -399,10 +436,8 @@ async fn watch_at<T>(
     match timeout_at(deadline, asked).await {
         Ok(Ok(answer)) => WatchCall::Answered(answer.into_inner()),
         Ok(Err(status)) if status.code() == Code::Unimplemented => WatchCall::Unimplemented,
-        Ok(Err(status)) => {
-            WatchCall::Failed(watch_failed(&Unanswered::of(&status, Refusals::Others)))
-        }
-        Err(_) => WatchCall::Failed(watch_failed(&Unanswered::late(within.get()))),
+        Ok(Err(status)) => WatchCall::Failed(Explained::of(&status)),
+        Err(_) => WatchCall::Failed(Explained::watch_timeout(within.get())),
     }
 }
 
@@ -411,7 +446,7 @@ async fn watch_legacy_at(
     within: NonZeroDuration,
     daemon: &mut Daemon,
     after: Option<HostVersion>,
-) -> Result<VersionedHost, Said> {
+) -> Result<VersionedHost, Explained> {
     let asked = api::WatchRequest {
         after: after.map(HostVersion::to_api),
         kept: None,
@@ -419,8 +454,8 @@ async fn watch_legacy_at(
     };
     let host = match timeout_at(deadline, daemon.watch(asked)).await {
         Ok(Ok(answer)) => answer.into_inner(),
-        Ok(Err(status)) => return Err(watch_failed(&Unanswered::of(&status, Refusals::Others))),
-        Err(_) => return Err(watch_failed(&Unanswered::late(within.get()))),
+        Ok(Err(status)) => return Err(Explained::of(&status)),
+        Err(_) => return Err(Explained::watch_timeout(within.get())),
     };
     VersionedHost::of_api(Box::new(host)).map_err(unreadable)
 }
@@ -492,10 +527,12 @@ impl Core {
             Ok(done) => done,
             Err(ended) if ended.is_panic() => panic::resume_unwind(ended.into_panic()),
             Err(_) => Err(Unanswered::InDoubt {
-                why: lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
-                    lune_protocol::copy::ServiceState::ConnectionLost,
-                ))
-                .render(),
+                why: Explained::plain(
+                    lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                        lune_protocol::copy::ServiceState::ConnectionLost,
+                    ))
+                    .render(),
+                ),
             }),
         }
     }
@@ -997,7 +1034,7 @@ enum PollOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 struct BackedOff {
-    why: Said,
+    why: Explained,
     failed: NonZeroU32,
     tell: bool,
 }
@@ -1007,8 +1044,8 @@ impl BackedOff {
         self.failed
     }
 
-    fn tell(&self) -> Option<&str> {
-        self.tell.then(|| self.why.as_str())
+    fn tell(&self) -> Option<&Explained> {
+        self.tell.then_some(&self.why)
     }
 
     fn wake(self) -> Watch {
@@ -1032,11 +1069,11 @@ enum Watch {
         shown: Arc<Telling>,
     },
     Lost {
-        why: Said,
+        why: Explained,
         failed: NonZeroU32,
     },
     Woken {
-        why: Said,
+        why: Explained,
     },
 }
 
@@ -1076,7 +1113,8 @@ impl Watch {
         }
     }
 
-    fn lost(self, why: Said) -> BackedOff {
+    fn lost(self, why: Explained) -> BackedOff {
+        assert!(!why.summary.is_empty(), "a watch reports why it was lost");
         let (tell, failed) = match self {
             Watch::Lost {
                 why: missed,
@@ -1094,7 +1132,7 @@ async fn poll_watch(
     deadline: Instant,
     patience: NonZeroDuration,
     poll: Poll,
-) -> Result<PollOutcome, Said> {
+) -> Result<PollOutcome, Explained> {
     match poll {
         Poll::Immediate => {
             let asked = api::WatchChangesRequest {
@@ -1213,7 +1251,7 @@ async fn watched(
         }
         let backed_off = watch.lost(why);
         if let Some(why) = backed_off.tell() {
-            observer.lost(why.to_owned());
+            observer.lost(why.clone());
         }
         let wait = backoff(backed_off.failed(), chance());
         let woke = tokio::select! {
@@ -1406,10 +1444,12 @@ impl Asking {
             return Ok(());
         }
         if listening.over {
-            let why = lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
-                lune_protocol::copy::ServiceState::ConnectionLost,
-            ))
-            .render();
+            let why = Explained::plain(
+                lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                    lune_protocol::copy::ServiceState::ConnectionLost,
+                ))
+                .render(),
+            );
             return Err(Unanswered::InDoubt { why });
         }
         let failed = match listening.told.recv().await {
@@ -1419,10 +1459,12 @@ impl Asking {
             }
             Some(Told::Failed(unanswered)) => unanswered,
             None => {
-                let why = lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
-                    lune_protocol::copy::ServiceState::ConnectionLost,
-                ))
-                .render();
+                let why = Explained::plain(
+                    lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
+                        lune_protocol::copy::ServiceState::ConnectionLost,
+                    ))
+                    .render(),
+                );
                 Unanswered::InDoubt { why }
             }
             Some(Told::Session(_) | Told::Step(_) | Told::Ended) => {
@@ -1455,11 +1497,12 @@ impl Asking {
                 Some(Told::Ended) => Ok(None),
                 Some(Told::Failed(unanswered)) => Err(unanswered),
                 None => {
-                    let why =
+                    let why = Explained::plain(
                         lune_protocol::copy::format(lune_protocol::copy::CatalogEntry::Service(
                             lune_protocol::copy::ServiceState::ConnectionLost,
                         ))
-                        .render();
+                        .render(),
+                    );
                     Err(Unanswered::InDoubt { why })
                 }
             };
@@ -1493,32 +1536,43 @@ mod tests {
             uri("[fd7a:115c:a1e0::1]").unwrap(),
             "http://[fd7a:115c:a1e0::1]:7473/"
         );
-        let odd = [
-            "",
-            "me@desktop",
-            "desktop/x",
-            "two words",
-            "desktop:7473",
-            "[desktop]",
-            "[fd7a::1",
-            "fd7a::1]",
-            "[fd7a::1]:7473",
-        ];
-        for odd in odd {
-            assert!(
-                matches!(tailnet(odd), Err(Unanswered::Refused { .. })),
-                "{odd:?}"
-            );
-            assert!(
-                matches!(tailnet_name(odd), Err(Unanswered::Refused { .. })),
-                "a name the core cannot reach is no name: {odd:?}"
-            );
+        for (invalid, hint) in [
+            ("", "Enter a machine name"),
+            ("http://desktop", "URL scheme"),
+            ("https://desktop:7473", "URL scheme"),
+            ("me@desktop", "username"),
+            ("desktop/x", "path or query"),
+            ("two words", "spaces"),
+            ("desktop:50051", "without a port"),
+            ("desktop:7473", "without a port"),
+            ("[desktop]", "brackets"),
+            ("[desktop]:7473", "brackets"),
+            ("desktop[", "brackets"),
+            ("[fd7a::1", "brackets"),
+            ("fd7a::1]", "brackets"),
+            ("[fd7a::1]:7473", "without a port"),
+        ] {
+            let refusal = tailnet_name(invalid).unwrap_err();
+            assert!(matches!(refusal, Unanswered::Refused { .. }), "{invalid:?}");
+            assert!(refusal.why().contains(hint), "{invalid:?}: {refusal}");
+            assert_eq!(tailnet(invalid).unwrap_err(), refusal);
         }
         assert_eq!(
             tailnet_name(" desktop\n"),
             Ok("desktop".to_owned()),
             "the name the core reaches"
         );
+    }
+
+    #[tokio::test]
+    async fn a_watch_deadline_explains_the_timeout_and_keeps_the_wait_duration() {
+        let within = positive::ANSWER_WAIT;
+        let pending = std::future::pending::<Result<Response<()>, Status>>();
+        let WatchCall::Failed(why) = watch_at(Instant::now(), within, pending).await else {
+            panic!("a watch with no answer must reach its deadline")
+        };
+        assert!(why.summary.contains("timed out"));
+        assert_eq!(why.detail.as_deref(), Some("luned did not answer in 10s"));
     }
 
     fn idle(session: &str, read: Option<u64>) -> Talked {
@@ -1609,10 +1663,6 @@ mod tests {
         );
     }
 
-    fn said(why: &str) -> Said {
-        Said::new(why.to_owned()).unwrap()
-    }
-
     #[test]
     fn a_woken_watch_starts_its_backoff_over_without_repeating_the_same_loss() {
         let version = |seq| HostVersion::new(NonZeroU32::new(1).unwrap(), seq);
@@ -1646,25 +1696,34 @@ mod tests {
             }
         );
 
-        let first = watch.lost(said("down"));
-        assert_eq!((first.tell(), first.failed().get()), (Some("down"), 1));
+        let first = watch.lost(Explained::plain("down"));
+        assert_eq!(
+            (first.tell(), first.failed().get()),
+            (Some(&Explained::plain("down")), 1)
+        );
         let watch = first.retry();
         assert_eq!(watch.poll(), Poll::Immediate);
-        let second = watch.lost(said("down"));
+        let second = watch.lost(Explained::plain("down"));
         assert_eq!((second.tell(), second.failed().get()), (None, 2));
-        let third = second.retry().lost(said("gone"));
-        assert_eq!((third.tell(), third.failed().get()), (Some("gone"), 3));
+        let third = second.retry().lost(Explained::plain("gone"));
+        assert_eq!(
+            (third.tell(), third.failed().get()),
+            (Some(&Explained::plain("gone")), 3)
+        );
 
         let watch = third.wake();
         assert_eq!(watch.poll(), Poll::Immediate);
-        let reset = watch.lost(said("gone"));
+        let reset = watch.lost(Explained::plain("gone"));
         assert_eq!(
             (reset.tell(), reset.failed().get()),
             (None, 1),
             "same loss is not repeated, backoff starts over"
         );
-        let other = reset.wake().lost(said("other"));
-        assert_eq!((other.tell(), other.failed().get()), (Some("other"), 1));
+        let other = reset.wake().lost(Explained::plain("other"));
+        assert_eq!(
+            (other.tell(), other.failed().get()),
+            (Some(&Explained::plain("other")), 1)
+        );
         let (watch, shown) = other
             .wake()
             .heard(version(3), WatchMode::Changes, telling());

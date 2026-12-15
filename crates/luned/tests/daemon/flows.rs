@@ -70,6 +70,14 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     cloned_as_wt(&scratch, &up, &clone);
     let (main, feat) = (clone.join("main"), clone.join("feat"));
     said(&lune(&owned.host, &main, &["start", "feat"]));
+    git(
+        &feat,
+        &[
+            "config",
+            "branch.feat.lune-issue",
+            "https://github.com/acme/widget/issues/42",
+        ],
+    );
     fake_claude(owned.host.bin());
     let dir = feat.display().to_string();
 
@@ -111,7 +119,10 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(log.contains(&output.display().to_string()), "{log}");
     let printed = fs::read_to_string(output).unwrap();
     assert!(printed.contains(SAID), "{printed}");
-    assert!(printed.contains("═══ implement (claude) ═══"), "{printed}");
+    assert!(
+        printed.contains("Claude Code · implement · #42"),
+        "{printed}"
+    );
     assert!(!printed.contains('\x1b'), "{printed:?}");
 
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
@@ -619,7 +630,7 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     owned.spawn_mux(|_| {});
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (_up, clone, main) = github_clone(&scratch);
+    let (up, clone, main) = github_clone(&scratch);
     said(&lune(&owned.host, &main, &["start", "feat"]));
     let feat = clone.join("feat");
     fs::write(feat.join("feat.txt"), "feat\n").unwrap();
@@ -645,6 +656,10 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
         })
     };
     owned.host.gh.open("feat", &pull("OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("OPEN"));
     owned.host.gh.limit_merges();
 
     said(&lune(
@@ -674,12 +689,53 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     eventually("the flow merges again once the wait is out", || {
         (owned.host.gh.merges() == 2).then_some(())
     });
+    eventually(
+        "cleanup checks the submitted merge by pull request number",
+        || {
+            owned
+                .host
+                .gh
+                .asked()
+                .iter()
+                .any(|ask| ask == "github.com/owner/repo 1")
+                .then_some(())
+        },
+    );
+    assert!(feat.exists());
+    git(&main, &["rev-parse", "--verify", "refs/heads/feat"]);
+    owned.stop_daemon();
     owned.host.gh.open("feat", &pull("MERGED"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("MERGED"));
+    owned.start_daemon();
     let vars = owned.host.vars();
     eventually("the merge is seen and the flow lands", || {
         let events = journal(vars, &["--kind", "flow_landed"]);
         (!events.is_empty()).then_some(())
     });
+    eventually("the landed worktree leaves Git and the sidebar", || {
+        let projects = owned.host.host().projects?.held?;
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return None;
+        };
+        let [project] = kept.projects.as_slice() else {
+            return None;
+        };
+        let rows = project.worktrees()?;
+        (!feat.exists() && rows.iter().all(|row| row.folder != dir)).then_some(())
+    });
+    eventually("the local feature branch is deleted", || {
+        let mut branches = Command::new("git");
+        let listed = luned::local_git(&mut branches)
+            .current_dir(&main)
+            .args(["branch", "--list", "feat"])
+            .output()
+            .unwrap();
+        said(&listed).is_empty().then_some(())
+    });
+    git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
     assert!(
         !logged(&owned.host).contains(&format!("flow {dir}: Flow paused")),
         "a rate limit never paused the flow"

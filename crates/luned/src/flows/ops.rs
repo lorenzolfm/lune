@@ -11,12 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, AuditOutcome, BatchStackOutcome, FetchedChecks, FixChecksGateFailure, FixedChecks,
-    FlowEntry, GitOid, LAND_BATCH_MAX, MergeMethod, MergeOutcome, MergeStateStatus, Nudge,
-    PROMPT_BYTES_MAX, PrSnapshot, PrState, RebaseOutcome, RemoteHeadOutcome, ReviewContext,
-    ReviewFixContext, ReviewStage, STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName,
-    StackedMember, StageGateFailure, StepLimits, StepPromptText, StepStamp, StepTimeout,
-    UnattendedStage,
+    AgentStage, AuditOutcome, BatchStackOutcome, CheckoutLocation, FetchedChecks,
+    FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX, LandingCheckout,
+    MergeMethod, MergeOutcome, MergeStateStatus, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState,
+    RebaseOutcome, RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage,
+    STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StackedMember, StageGateFailure,
+    StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir, WorktreeId};
@@ -44,9 +44,10 @@ const MERGE_LIMIT: Duration = Duration::from_mins(2);
 const BATCH_FETCH_LIMIT: Duration = Duration::from_mins(3);
 const BATCH_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 
-pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
-    (such as an expired `gh` login, a missing tool, or an unreachable service), run \
-    `lune flow report \"<why>\"` and stop.";
+pub const REPORT_BLOCKER_CLAUSE: &str = "Run `lune flow report \"<why>\"` and stop only if a \
+    blocker you cannot fix prevents you from completing this step's work. If a check needs \
+    another platform and runs in CI (for example, an iOS build needs macOS and Xcode), \
+    mention it in your final message once the step's work is complete.";
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -1878,7 +1879,6 @@ pub fn review_fix_prompt(
          - Use `\"status\": \"not-fixed\"` with a short single-line `reason` if a finding was already fixed, invalid, or intentionally skipped.\n\
          - Leave the working tree clean before finishing.\n",
     );
-    let _ = writeln!(prompt, "{REPORT_BLOCKER_CLAUSE}");
     if prompt.len() > STEP_PROMPT_BYTES_MAX {
         return Err(format!(
             "review fix prompt ({} bytes) exceeds limit of {STEP_PROMPT_BYTES_MAX} bytes",
@@ -2016,27 +2016,36 @@ fn push_or_reconcile(
 }
 
 pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
-    push_if_ahead_replacing(dir, None)
+    push_if_ahead_replacing(dir, None).map(|checkout| checkout.head)
 }
 
 pub fn push_if_ahead_replacing(
     dir: &Dir,
     replacing_head: Option<&GitOid>,
-) -> Result<GitOid, String> {
+) -> Result<LandingCheckout, String> {
+    let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
     let result = git::push_if_ahead_replacing(dir, branch.as_branch(), replacing_head);
-    push_or_reconcile(dir, branch.as_branch(), result)
+    Ok(LandingCheckout {
+        head: push_or_reconcile(dir, branch.as_branch(), result)?,
+        location: CheckoutLocation {
+            folder: dir.clone(),
+            common_dir: common,
+            branch: branch.0,
+        },
+    })
 }
 
 pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<GitOid, String> {
-    push_force_with_lease_replacing(dir, expected_head, None)
+    push_force_with_lease_replacing(dir, expected_head, None).map(|checkout| checkout.head)
 }
 
 pub fn push_force_with_lease_replacing(
     dir: &Dir,
     expected_head: &GitOid,
     replacing_head: Option<&GitOid>,
-) -> Result<GitOid, String> {
+) -> Result<LandingCheckout, String> {
+    let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
     let result = git::push_force_with_lease_replacing(
         dir,
@@ -2044,7 +2053,14 @@ pub fn push_force_with_lease_replacing(
         expected_head,
         replacing_head,
     );
-    push_or_reconcile(dir, branch.as_branch(), result)
+    Ok(LandingCheckout {
+        head: push_or_reconcile(dir, branch.as_branch(), result)?,
+        location: CheckoutLocation {
+            folder: dir.clone(),
+            common_dir: common,
+            branch: branch.0,
+        },
+    })
 }
 
 pub fn reconcile_remote_head(
@@ -2196,7 +2212,9 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
         }
         let looked_at = Instant::now();
         let seen = match pulled_checked(dir, &mut asker, "flows::fixed_on_github", None) {
-            Ok(PulledBranch::Found(p)) => fix_seen(Some((&p.pull_request.state, &p.head)), head),
+            Ok(PulledBranch::Found { pulled: p, .. }) => {
+                fix_seen(Some((&p.pull_request.state, &p.head)), head)
+            }
             Ok(PulledBranch::NoPullRequest) => fix_seen(None, head),
             Ok(PulledBranch::Detached) => {
                 FixSeen::Ended("the worktree is on no branch now".to_owned())
@@ -2237,7 +2255,7 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrPoll {
-    Found(PrSnapshot),
+    Found(Box<PrSnapshot>),
     NoPullRequest,
     Detached,
     Moved,
@@ -2245,11 +2263,16 @@ pub enum PrPoll {
 }
 
 enum PulledBranch {
-    Found(Box<Pulled>),
+    Found {
+        location: CheckoutLocation,
+        pulled: Box<Pulled>,
+    },
     NoPullRequest,
     Detached,
     Moved,
-    UnreadableSelector { branch: Said },
+    UnreadableSelector {
+        branch: Said,
+    },
 }
 
 pub fn poll_pr(dir: &Dir) -> Result<PrPoll, String> {
@@ -2263,7 +2286,9 @@ pub fn poll_pr_checked(
 ) -> Result<PrPoll, GitHubError> {
     Ok(
         match pulled_checked(dir, &mut github::Asker::default(), caller, cache_max_age)? {
-            PulledBranch::Found(pulled) => PrPoll::Found(snapshot_of_pulled(*pulled)),
+            PulledBranch::Found { location, pulled } => {
+                PrPoll::Found(Box::new(snapshot_of_pulled(location, *pulled)))
+            }
             PulledBranch::NoPullRequest => PrPoll::NoPullRequest,
             PulledBranch::Detached => PrPoll::Detached,
             PulledBranch::Moved => PrPoll::Moved,
@@ -2281,18 +2306,18 @@ fn pulled_checked(
     let Some(branch) = git::branch_or_rebasing(dir).map_err(GitHubError::Failed)? else {
         return Ok(PulledBranch::Detached);
     };
-    let repository = match git::common(dir) {
-        Common::Of(common) => common,
-        Common::NoRepository => {
-            return Err(GitHubError::Failed(format!("{dir} is in no repository")));
-        }
-        Common::Gone => return Err(GitHubError::Failed(format!("{dir} is gone"))),
-        Common::BareUnread(bare) => return Err(GitHubError::Failed(Common::bare_unread(&bare))),
-        Common::Unsaid(why) => return Err(GitHubError::Failed(why)),
-    };
+    let repository = git::common_dir(dir).map_err(GitHubError::Failed)?;
     Ok(
         match asker.pull_of_worktree_checked(dir, &repository, &branch, caller, cache_max_age)? {
-            PullLookup::Found(found) => PulledBranch::Found(found),
+            PullLookup::Found(found) => PulledBranch::Found {
+                location: CheckoutLocation {
+                    folder: dir.clone(),
+                    common_dir: repository,
+                    branch: ShortBranch::parse(branch.name().as_str())
+                        .map_err(GitHubError::Failed)?,
+                },
+                pulled: found,
+            },
             PullLookup::None => PulledBranch::NoPullRequest,
             PullLookup::Moved => PulledBranch::Moved,
             PullLookup::UnreadableSelector => PulledBranch::UnreadableSelector {
@@ -2303,7 +2328,7 @@ fn pulled_checked(
 }
 
 #[must_use]
-pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
+pub fn snapshot_of_pulled(location: CheckoutLocation, pulled: Pulled) -> PrSnapshot {
     let (state, checks) = match pulled.pull_request.state {
         State::Open {
             draft: false,
@@ -2319,6 +2344,7 @@ pub fn snapshot_of_pulled(pulled: Pulled) -> PrSnapshot {
         State::Closed => (PrState::Closed, None),
     };
     PrSnapshot {
+        location,
         url: pulled.pull_request.page,
         state,
         head_oid: pulled.head,
@@ -2791,10 +2817,20 @@ pub fn stack_batch_checked(
         };
         acc = next_commit;
         seen_prs.insert(rider_snap.url.number());
-        included.push(StackedMember {
-            worktree: *rider_wt,
-            pr: rider_snap.url,
-        });
+        included.push((
+            StackedMember {
+                worktree: *rider_wt,
+                pr: rider_snap.url,
+            },
+            LandingCheckout {
+                location: CheckoutLocation {
+                    folder: rider_dir.clone(),
+                    common_dir: leader_common.clone(),
+                    branch: rider_branch.0,
+                },
+                head: rider_head,
+            },
+        ));
     }
 
     assert_eq!(
@@ -2834,6 +2870,14 @@ pub fn stack_batch_checked(
     }
     Ok(BatchStackOutcome::Stacked {
         stack_head: acc,
+        leader_checkout: LandingCheckout {
+            location: CheckoutLocation {
+                folder: leader_dir.clone(),
+                common_dir: leader_common.clone(),
+                branch: leader_branch.0,
+            },
+            head: leader_head,
+        },
         included,
         excluded,
     })
@@ -4832,9 +4876,14 @@ mod tests {
             continue_implement.as_str(),
             continue_review.as_str(),
         ] {
-            let lower = prompt.to_ascii_lowercase();
-            assert!(!lower.contains("local checks"), "{prompt}");
-            assert!(!lower.contains("verify everything"), "{prompt}");
+            let rendered = with_report_instruction(prompt).unwrap();
+            let lower = rendered.as_str().to_ascii_lowercase();
+            assert!(!lower.contains("local checks"), "{lower}");
+            assert!(!lower.contains("verify everything"), "{lower}");
+            assert!(
+                !lower.contains("run the checks this machine supports"),
+                "{lower}"
+            );
         }
 
         for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
@@ -5377,7 +5426,18 @@ mod tests {
         review_store::save_review_dir(&review_dir, &report, Some("Own PR")).unwrap();
         let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
         let fix = ReviewFixContext::new(pr, reviewed, vec![f1]).unwrap();
-        let prompt = review_fix_prompt(&worktree, &review_dir, &fix).unwrap();
+        let prompt = crate::flows::StepPrompt::ReviewFixStage {
+            dir: worktree,
+            fix: Box::new((fix, review_dir)),
+        }
+        .text(
+            FlowHarness::ClaudeCode,
+            lune_domain::flows::FlowPolicy::default_policy().step_limits(),
+            || UNIX_EPOCH,
+        )
+        .unwrap();
+        let prompt = prompt.as_str();
+        assert_eq!(prompt.matches(REPORT_BLOCKER_CLAUSE).count(), 1, "{prompt}");
         assert!(prompt.contains("f1"), "{prompt}");
         assert!(prompt.contains("use checked_shl"), "{prompt}");
         assert!(!prompt.contains("ignore me"), "{prompt}");
@@ -5456,6 +5516,9 @@ mod tests {
             let origin = Path::new(parts[5]);
             let log_path = Path::new(parts[6]);
 
+            let Common::Of(common) = git::common(&wt1) else {
+                panic!("batch shares one repository")
+            };
             let pr1 = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
             let pr3 = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
             let pr5 = PullPage::parse("https://github.com/owner/repo/pull/5").unwrap();
@@ -5516,12 +5579,13 @@ mod tests {
                 "blocked or unintegrated-remote riders must never join a batch"
             );
 
+            let rider_head = git::head_oid(&wt3).unwrap();
             let outcome = stack_batch_checked(
                 &wt1,
                 &pr1,
                 &[
                     (WorktreeId::of(2).unwrap(), Ok(wt2)),
-                    (WorktreeId::of(3).unwrap(), Ok(wt3)),
+                    (WorktreeId::of(3).unwrap(), Ok(wt3.clone())),
                 ],
                 None,
                 || true,
@@ -5529,6 +5593,7 @@ mod tests {
             .unwrap();
             let BatchStackOutcome::Stacked {
                 stack_head,
+                leader_checkout,
                 included,
                 excluded,
             } = outcome
@@ -5536,11 +5601,32 @@ mod tests {
                 panic!("expected Stacked outcome: {outcome:?}");
             };
             assert_eq!(
+                leader_checkout,
+                LandingCheckout {
+                    location: CheckoutLocation {
+                        folder: wt1.clone(),
+                        common_dir: common.clone(),
+                        branch: ShortBranch::parse("feat-1").unwrap()
+                    },
+                    head: head1_before.clone()
+                }
+            );
+            assert_eq!(
                 included,
-                vec![StackedMember {
-                    worktree: WorktreeId::of(3).unwrap(),
-                    pr: pr3.clone(),
-                }]
+                vec![(
+                    StackedMember {
+                        worktree: WorktreeId::of(3).unwrap(),
+                        pr: pr3.clone(),
+                    },
+                    LandingCheckout {
+                        location: CheckoutLocation {
+                            folder: wt3,
+                            common_dir: common.clone(),
+                            branch: ShortBranch::parse("feat-3").unwrap()
+                        },
+                        head: rider_head
+                    }
+                )]
             );
             assert_eq!(excluded, vec![WorktreeId::of(2).unwrap()]);
             assert_eq!(
@@ -5577,6 +5663,7 @@ mod tests {
             assert!(files.contains("one.txt"), "{files}");
             assert!(files.contains("three.txt"), "{files}");
 
+            let included: Vec<_> = included.into_iter().map(|(member, _)| member).collect();
             let merged =
                 merge_batch_checked(&wt1, &pr1, MergeMethod::Squash, &stack_head, &included)
                     .unwrap();
