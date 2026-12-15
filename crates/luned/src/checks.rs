@@ -600,31 +600,80 @@ struct SuiteApp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum SuiteStatus {
+pub(crate) enum SuiteStatus {
+    #[serde(alias = "COMPLETED")]
     Completed,
     #[serde(other)]
     Unfinished,
 }
 
-impl SuiteSaid {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Suite {
+    status: Option<SuiteStatus>,
+    latest_check_runs_count: u32,
+    app_id: Option<u64>,
+    app_slug: Option<String>,
+}
+
+impl Suite {
     fn ran(&self) -> bool {
         self.latest_check_runs_count > 0
     }
 
     fn of_actions(&self) -> bool {
-        let slug = self.app.as_ref().and_then(|app| app.slug.as_deref());
-        slug == Some(ACTIONS)
+        self.app_slug.as_deref() == Some(ACTIONS)
     }
 
     fn app_id(&self) -> Option<u64> {
-        self.app.as_ref().map(|app| app.id)
+        self.app_id
     }
 }
 
-pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
-    let said: SuitesSaid = serde_json::from_slice(said).map_err(|error| error.to_string())?;
-    let suites = said.check_suites;
-    let named = usize::try_from(said.total_count).unwrap_or(usize::MAX);
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GraphQlCheckSuites {
+    total_count: u32,
+    #[serde(default)]
+    page_info: GraphQlSuitePageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GraphQlSuiteNode>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlSuitePageInfo {
+    #[serde(default)]
+    has_next_page: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlSuiteNode {
+    #[serde(default)]
+    status: Option<SuiteStatus>,
+    #[serde(default)]
+    app: Option<GraphQlSuiteApp>,
+    #[serde(default)]
+    check_runs: Option<GraphQlCheckRunsCount>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlSuiteApp {
+    #[serde(default)]
+    database_id: Option<u64>,
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphQlCheckRunsCount {
+    total_count: u32,
+}
+
+fn count_unfinished_suites(total_count: u32, suites: &[Suite]) -> Result<u32, String> {
+    let named = usize::try_from(total_count).unwrap_or(usize::MAX);
     if named.max(suites.len()) > SUITES_MAX {
         return Err(format!(
             "it named {} check suites, above the {SUITES_MAX} limit",
@@ -634,10 +683,10 @@ pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     let apps_that_ran: Vec<u64> = suites
         .iter()
         .filter(|suite| suite.ran())
-        .filter_map(SuiteSaid::app_id)
+        .filter_map(Suite::app_id)
         .collect();
     assert!(apps_that_ran.len() <= suites.len());
-    let will_run = |suite: &&SuiteSaid| {
+    let will_run = |suite: &&Suite| {
         suite.ran()
             || suite.of_actions()
             || suite.app_id().is_some_and(|id| apps_that_ran.contains(&id))
@@ -651,13 +700,53 @@ pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
     Ok(u32::try_from(unfinished).expect("the suites counted are bounded"))
 }
 
+pub(crate) fn unfinished_suites(said: &[u8]) -> Result<u32, String> {
+    let said: SuitesSaid = serde_json::from_slice(said).map_err(|error| error.to_string())?;
+    let suites: Vec<Suite> = said
+        .check_suites
+        .into_iter()
+        .map(|suite| Suite {
+            status: suite.status,
+            latest_check_runs_count: suite.latest_check_runs_count,
+            app_id: suite.app.as_ref().map(|app| app.id),
+            app_slug: suite.app.and_then(|app| app.slug),
+        })
+        .collect();
+    count_unfinished_suites(said.total_count, &suites)
+}
+
+pub(crate) fn unfinished_graphql_suites(suites: &GraphQlCheckSuites) -> Option<u32> {
+    if suites.page_info.has_next_page || suites.nodes.len() > SUITES_MAX {
+        return None;
+    }
+    let mut items = Vec::with_capacity(suites.nodes.len());
+    for node in &suites.nodes {
+        let node = node.as_ref()?;
+        items.push(Suite {
+            status: node.status,
+            latest_check_runs_count: node.check_runs.as_ref().map_or(0, |runs| runs.total_count),
+            app_id: node.app.as_ref().and_then(|app| app.database_id),
+            app_slug: node.app.as_ref().and_then(|app| app.slug.clone()),
+        });
+    }
+    count_unfinished_suites(suites.total_count, &items).ok()
+}
+
 pub(crate) fn asked_suites_checked(page: &PullPage, head: &GitOid) -> Result<u32, GitHubError> {
+    asked_suites_checked_with(github::client(), page, head)
+}
+
+pub(crate) fn asked_suites_checked_with(
+    client: &github::GitHubClient,
+    page: &PullPage,
+    head: &GitOid,
+) -> Result<u32, GitHubError> {
     let path = format!(
         "repos/{}/commits/{head}/check-suites?per_page={SUITES_MAX}",
         page.repository()
     );
     let asked = format!("gh api --hostname {} {path}", page.host());
-    let said = github::client().rest_get(page.host(), &path, "checks::asked_suites", ASKED)?;
+    let said = client.rest_get(page.host(), &path, "checks::asked_suites", ASKED)?;
     unfinished_suites(&said)
         .map_err(|why| GitHubError::Failed(format!("{asked} said what does not read: {why}")))
 }
@@ -2126,5 +2215,125 @@ mod tests {
         );
         assert!(unfinished_suites(b"{}").is_err());
         assert!(unfinished_suites(b"not json").is_err());
+    }
+
+    #[test]
+    fn graphql_check_suites_matches_rest_unfinished_suites() {
+        type SuiteCase<'a> = (Option<&'a str>, Option<u64>, Option<&'a str>, u32);
+        let rest_suite = |slug: Option<&str>, id: Option<u64>, status: Option<&str>, runs: u32| {
+            let app = id.map(|id| serde_json::json!({ "id": id, "slug": slug }));
+            serde_json::json!({
+                "status": status,
+                "latest_check_runs_count": runs,
+                "app": app,
+            })
+        };
+        let gql_suite = |slug: Option<&str>, id: Option<u64>, status: Option<&str>, runs: u32| {
+            let app = if id.is_some() || slug.is_some() {
+                Some(serde_json::json!({ "databaseId": id, "slug": slug }))
+            } else {
+                None
+            };
+            serde_json::json!({
+                "status": status.map(str::to_ascii_uppercase),
+                "app": app,
+                "checkRuns": { "totalCount": runs },
+            })
+        };
+        let check_pair = |cases: &[SuiteCase<'_>], expected: Option<u32>| {
+            let rest_items: Vec<serde_json::Value> = cases
+                .iter()
+                .map(|&(slug, id, status, runs)| rest_suite(slug, id, status, runs))
+                .collect();
+            let gql_items: Vec<serde_json::Value> = cases
+                .iter()
+                .map(|&(slug, id, status, runs)| gql_suite(slug, id, status, runs))
+                .collect();
+            let rest_payload = serde_json::json!({
+                "total_count": rest_items.len(),
+                "check_suites": rest_items,
+            });
+            let gql_payload = serde_json::json!({
+                "totalCount": gql_items.len(),
+                "pageInfo": { "hasNextPage": false },
+                "nodes": gql_items,
+            });
+            let gql: GraphQlCheckSuites = serde_json::from_value(gql_payload).unwrap();
+            let rest_result = unfinished_suites(rest_payload.to_string().as_bytes()).ok();
+            let gql_result = unfinished_graphql_suites(&gql);
+            assert_eq!(rest_result, expected);
+            assert_eq!(gql_result, rest_result);
+        };
+
+        check_pair(
+            &[
+                (Some(ACTIONS), Some(15368), Some("completed"), 1),
+                (Some(ACTIONS), Some(15368), Some("queued"), 0),
+            ],
+            Some(1),
+        );
+        check_pair(
+            &[(Some(ACTIONS), Some(15368), Some("in_progress"), 9)],
+            Some(1),
+        );
+        check_pair(
+            &[
+                (Some(ACTIONS), Some(15368), Some("completed"), 1),
+                (Some(ACTIONS), Some(15368), Some("completed"), 11),
+            ],
+            Some(0),
+        );
+        check_pair(&[], Some(0));
+        check_pair(
+            &[
+                (Some(ACTIONS), Some(15368), Some("completed"), 11),
+                (Some("renovate"), Some(2740), Some("queued"), 0),
+                (Some("codspeed"), Some(34_563), Some("queued"), 0),
+            ],
+            Some(0),
+        );
+        check_pair(
+            &[
+                (Some("codspeed"), Some(34_563), Some("completed"), 2),
+                (Some("codspeed"), Some(34_563), Some("queued"), 0),
+                (Some("renovate"), Some(2740), Some("queued"), 0),
+            ],
+            Some(1),
+        );
+        check_pair(&[(None, None, Some("queued"), 0)], Some(0));
+        check_pair(&[(Some("ci-app"), Some(7), Some("waiting"), 3)], Some(1));
+        check_pair(&[(Some("ci-app"), Some(7), None, 2)], Some(1));
+        check_pair(
+            &[(Some(ACTIONS), Some(15368), Some("queued"), 0); SUITES_MAX],
+            Some(100),
+        );
+        check_pair(
+            &[(Some(ACTIONS), Some(15368), Some("queued"), 0); SUITES_MAX + 1],
+            None,
+        );
+
+        let paged_gql: GraphQlCheckSuites = serde_json::from_value(serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": true },
+            "nodes": [gql_suite(Some(ACTIONS), Some(15368), Some("completed"), 1)],
+        }))
+        .unwrap();
+        assert_eq!(unfinished_graphql_suites(&paged_gql), None);
+
+        let over_total_gql: GraphQlCheckSuites = serde_json::from_value(serde_json::json!({
+            "totalCount": SUITES_MAX + 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": vec![gql_suite(Some(ACTIONS), Some(15368), Some("completed"), 1); SUITES_MAX],
+        }))
+        .unwrap();
+        assert_eq!(unfinished_graphql_suites(&over_total_gql), None);
+
+        let null_node_gql: GraphQlCheckSuites = serde_json::from_value(serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [null],
+        }))
+        .unwrap();
+        assert_eq!(unfinished_graphql_suites(&null_node_gql), None);
     }
 }

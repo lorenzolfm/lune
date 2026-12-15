@@ -120,6 +120,15 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                                     } \
                                 } \
                             } \
+                            checkSuites(first: 100) { \
+                                totalCount \
+                                pageInfo { hasNextPage } \
+                                nodes { \
+                                    status \
+                                    app { databaseId slug } \
+                                    checkRuns(filterBy: { checkType: LATEST }) { totalCount } \
+                                } \
+                            } \
                         } \
                     } \
                 } \
@@ -417,8 +426,17 @@ pub struct CachedPagePull {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchPull {
+    pub pulled: Pulled,
+    pub suites_checked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
-    Fetched { pulls: Vec<Pulled>, has_more: bool },
+    Fetched {
+        pulls: Vec<BatchPull>,
+        has_more: bool,
+    },
     Unsupported,
 }
 
@@ -1362,8 +1380,8 @@ impl GitHubClient {
         {
             let mut cache = locked(&self.pulls);
             cache.evict_open_and_missing_for_repo(&repo_key);
-            for pulled in &parsed.pulls {
-                cache.insert_pulled(pulled, false, now);
+            for item in &parsed.pulls {
+                cache.insert_pulled(&item.pulled, item.suites_checked, now);
             }
             cache.mark_batch_fresh(repo_key, now);
         }
@@ -1894,6 +1912,8 @@ struct BatchCommitNode {
 #[serde(rename_all = "camelCase")]
 struct BatchCommit {
     status_check_rollup: Option<BatchRollup>,
+    #[serde(default)]
+    check_suites: Option<checks::GraphQlCheckSuites>,
 }
 
 #[derive(Deserialize)]
@@ -1911,7 +1931,7 @@ struct BatchContextConnection {
 }
 
 struct ParsedBatch {
-    pulls: Vec<Pulled>,
+    pulls: Vec<BatchPull>,
     has_more: bool,
     quota: Option<QuotaInfo>,
 }
@@ -1966,13 +1986,18 @@ fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
     })
 }
 
-fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
-    let contexts = node
+fn convert_batch_node(node: BatchPullNode) -> Result<Option<BatchPull>, String> {
+    let commit = node
         .commits
         .and_then(|c| c.nodes.into_iter().flatten().next())
-        .and_then(|cn| cn.commit)
-        .and_then(|c| c.status_check_rollup)
-        .and_then(|r| r.contexts);
+        .and_then(|cn| cn.commit);
+    let (contexts, check_suites) = match commit {
+        Some(commit) => (
+            commit.status_check_rollup.and_then(|r| r.contexts),
+            commit.check_suites,
+        ),
+        None => (None, None),
+    };
     if contexts
         .as_ref()
         .is_some_and(|ctx| ctx.page_info.has_next_page)
@@ -1980,8 +2005,19 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
         return Ok(None);
     }
     let rollup_value = contexts.map(|ctx| normalize_graphql_contexts(ctx.nodes));
-    let rollup = checks::rolled_up(rollup_value);
+    let mut rollup = checks::rolled_up(rollup_value);
     let statuses_pending = rollup.is_none_or(|r| r.statuses_pending);
+    let mut suites_checked = false;
+    if matches!(node.state, BatchPrState::Open)
+        && let Some(rolled) = &mut rollup
+        && rolled.checks.pending == 0
+        && let Some(unfinished) = check_suites
+            .as_ref()
+            .and_then(checks::unfinished_graphql_suites)
+    {
+        rolled.checks.pending = unfinished;
+        suites_checked = true;
+    }
     let state = match node.state {
         BatchPrState::Open => State::Open {
             draft: node.is_draft,
@@ -2007,24 +2043,27 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
         .unwrap_or_default();
     let closing_refs: Vec<&str> = closing_urls.iter().map(String::as_str).collect();
     let closes = Closes::read(&closing_refs);
-    Ok(Some(Pulled {
-        pull_request: PullRequest {
-            page,
-            state,
-            stale: false,
+    Ok(Some(BatchPull {
+        pulled: Pulled {
+            pull_request: PullRequest {
+                page,
+                state,
+                stale: false,
+            },
+            base_name: node.base_ref_name,
+            head_name: node.head_ref_name,
+            head: node.head_ref_oid,
+            author: node
+                .author
+                .map(|a| a.login)
+                .filter(|login| !login.is_empty()),
+            head_repository,
+            mergeable,
+            merge_state,
+            closes,
+            statuses_pending,
         },
-        base_name: node.base_ref_name,
-        head_name: node.head_ref_name,
-        head: node.head_ref_oid,
-        author: node
-            .author
-            .map(|a| a.login)
-            .filter(|login| !login.is_empty()),
-        head_repository,
-        mergeable,
-        merge_state,
-        closes,
-        statuses_pending,
+        suites_checked,
     }))
 }
 
@@ -2908,5 +2947,208 @@ mod tests {
                 .is_none(),
             "stale Missing branch entry must be evicted on batch refresh"
         );
+    }
+
+    #[test]
+    fn batch_open_pulls_sets_suites_checked_from_inline_check_suites() {
+        let make_node = |n: u32,
+                         branch: &str,
+                         rollup: serde_json::Value,
+                         check_suites: Option<serde_json::Value>| {
+            let mut commit = serde_json::json!({
+                "statusCheckRollup": rollup,
+            });
+            if let Some(suites) = check_suites {
+                commit
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("checkSuites".to_owned(), suites);
+            }
+            serde_json::json!({
+                "number": n,
+                "state": "OPEN",
+                "isDraft": false,
+                "url": format!("https://github.com/acme/widget/pull/{n}"),
+                "baseRefName": "main",
+                "headRefName": branch,
+                "headRefOid": format!("{n:040x}"),
+                "author": { "login": "lorenzo" },
+                "headRepository": { "name": "widget" },
+                "headRepositoryOwner": { "login": "acme" },
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "closingIssuesReferences": { "nodes": [] },
+                "commits": { "nodes": [{ "commit": commit }] }
+            })
+        };
+        let passed_rollup = serde_json::json!({
+            "contexts": {
+                "pageInfo": { "hasNextPage": false },
+                "nodes": [{
+                    "__typename": "CheckRun",
+                    "name": "test",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/acme/widget/actions/runs/1/job/1",
+                    "startedAt": "2026-12-14T08:00:00Z",
+                    "completedAt": "2026-12-14T08:01:00Z",
+                    "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } }
+                }]
+            }
+        });
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [
+                            make_node(
+                                1,
+                                "complete-settled",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                2,
+                                "queued-no-runs",
+                                serde_json::Value::Null,
+                                Some(serde_json::json!({
+                                    "totalCount": 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "QUEUED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 0 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                3,
+                                "paged-suites",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": 2,
+                                    "pageInfo": { "hasNextPage": true },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                4,
+                                "over-limit-suites",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": crate::checks::SUITES_MAX + 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                5,
+                                "null-suites",
+                                passed_rollup,
+                                Some(serde_json::Value::Null),
+                            ),
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![Box::new(move |req| {
+            let RestRequest::GraphQl { query, .. } = req else {
+                panic!("expected GraphQL request");
+            };
+            assert!(query.contains("checkSuites(first: 100)"));
+            assert!(query.contains("checkRuns(filterBy: { checkType: LATEST }) { totalCount }"));
+            Ok(ok_response(&payload, ResponseHeaders::default()))
+        })]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let BatchOutcome::Fetched { pulls, has_more } = client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert!(!has_more);
+        assert_eq!(pulls.len(), 5);
+
+        assert!(pulls[0].suites_checked);
+        assert_eq!(
+            pulls[0].pulled.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 0,
+                    failed: 0,
+                    passed: 1,
+                }),
+                mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
+            }
+        );
+
+        assert!(pulls[1].suites_checked);
+        assert_eq!(
+            pulls[1].pulled.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 1,
+                    failed: 0,
+                    passed: 0,
+                }),
+                mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
+            }
+        );
+
+        for (idx, branch) in [
+            (2, "paged-suites"),
+            (3, "over-limit-suites"),
+            (4, "null-suites"),
+        ] {
+            assert!(!pulls[idx].suites_checked, "{branch} must require fallback");
+            let CachedPull::Found { suites_checked, .. } = client
+                .cached_pull_by_branch(&repo, branch, Duration::from_secs(15))
+                .expect("PR must remain cached")
+            else {
+                panic!("expected cached Found");
+            };
+            assert!(
+                !suites_checked,
+                "{branch} cache entry must have suites_checked = false"
+            );
+        }
+
+        for branch in ["complete-settled", "queued-no-runs"] {
+            let CachedPull::Found { suites_checked, .. } = client
+                .cached_pull_by_branch(&repo, branch, Duration::from_secs(15))
+                .expect("PR must be cached")
+            else {
+                panic!("expected cached Found");
+            };
+            assert!(
+                suites_checked,
+                "{branch} cache entry must have suites_checked = true"
+            );
+        }
     }
 }
