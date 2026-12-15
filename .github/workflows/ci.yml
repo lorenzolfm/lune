@@ -268,6 +268,7 @@ jobs:
             ${{ !github.event.pull_request.head.repo.fork && 'extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=' || '' }}
 
       - &prefetch-inputs
+        id: prefetch-inputs
         name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
         env:
           PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
@@ -310,12 +311,10 @@ jobs:
         run: nix build --no-link .#dev
 
       - name: Formatting, lints, bans, licenses, sources, Linux clippy, and the TLA+ models
-        id: lints-linux
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: nix build -L --keep-going --out-link checks-linux .#checks.x86_64-linux.lints-linux
 
       - name: Evaluate release derivations
-        id: release-eval
         if: ${{ !cancelled() && (success() || steps.dev.outcome == 'failure') }}
         run: >-
           nix eval --json .#packages
@@ -323,11 +322,7 @@ jobs:
           >/dev/null
 
       - name: Advisories
-        if: >-
-          ${{ !cancelled() && (success()
-          || steps.dev.outcome == 'failure'
-          || steps.lints-linux.outcome == 'failure'
-          || steps.release-eval.outcome == 'failure') }}
+        if: ${{ !cancelled() && steps.prefetch-inputs.outcome == 'success' }}
         run: nix run .#dev.commands.deny -- advisories
 
       - name: Export missing Linux lint caches

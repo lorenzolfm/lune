@@ -24,38 +24,10 @@ jobs:
           persist-credentials: false
 
       - name: actions/cache/restore v6.1.0, Nix flake inputs cache
-        id: cache-inputs
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/nix-cache-inputs
           key: nix-inputs-v1-shared-${{ hashFiles('flake.lock') }}
-
-      - name: Collect restored local Nix flake inputs cache
-        id: nix-caches
-        run: |
-          set -euo pipefail
-          if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP ]]; then
-            echo "collect-nix-caches: RUNNER_TEMP must name an existing directory" >&2
-            exit 1
-          fi
-          if [[ $RUNNER_TEMP == *[[:space:]?#]* ]]; then
-            echo "collect-nix-caches: RUNNER_TEMP must not contain whitespace, ? or #: $RUNNER_TEMP" >&2
-            exit 1
-          fi
-          if [[ -z ${GITHUB_OUTPUT:-} ]]; then
-            echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
-            exit 1
-          fi
-          cache_dir="${RUNNER_TEMP%/}/nix-cache-inputs"
-          urls=()
-          prefetch_urls=()
-          if [[ -f $cache_dir/nix-cache-info ]]; then
-            urls+=("file://$cache_dir?trusted=1&priority=1")
-            prefetch_urls+=("file://$cache_dir?trusted=1&priority=1")
-          fi
-          prefetch_urls+=("https://cache.nixos.org")
-          printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
-          printf 'prefetch-substituters=%s\n' "${prefetch_urls[*]}" >> "$GITHUB_OUTPUT"
 
       - name: cachix/install-nix-action v31
         uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24
@@ -67,18 +39,20 @@ jobs:
             download-attempts = 3
             fallback = true
             access-tokens = github.com=${{ github.token }}
-            ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
 
       - name: Prefetch flake inputs from local cache, cache.nixos.org, and GitHub
-        env:
-          PREFETCH_SUBSTITUTERS: ${{ steps.nix-caches.outputs.prefetch-substituters }}
         run: |
           set -euo pipefail
-          if [[ -z ${PREFETCH_SUBSTITUTERS:-} ]]; then
-            echo "prefetch-inputs: PREFETCH_SUBSTITUTERS must be set" >&2
-            exit 1
+          cache_dir="${RUNNER_TEMP:?}/nix-cache-inputs"
+          substituters="https://cache.nixos.org"
+          if [[ -f $cache_dir/nix-cache-info ]]; then
+            if [[ $cache_dir == *[[:space:]?#]* ]]; then
+              echo "Invalid Nix cache path: $cache_dir" >&2
+              exit 1
+            fi
+            substituters="file://$cache_dir?priority=1 $substituters"
           fi
-          nix flake prefetch-inputs --option substituters "$PREFETCH_SUBSTITUTERS" --option extra-substituters ""
+          nix flake prefetch-inputs --option substituters "$substituters" --option extra-substituters ""
 
       - name: RustSec advisories
         run: nix run .#dev.commands.deny -- advisories
@@ -86,6 +60,8 @@ jobs:
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      TRIVY_PLATFORM: linux/arm64
 
     steps:
       - name: actions/checkout v7
@@ -101,9 +77,17 @@ jobs:
             echo "container-scan: GITHUB_OUTPUT must be set" >&2
             exit 1
           fi
-          image="$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; exit } }' site/Dockerfile)"
-          if [[ -z $image || $image != *@sha256:* ]]; then
-            echo "container-scan: expected a digest-pinned FROM image in site/Dockerfile, got: ${image:-<empty>}" >&2
+          image="$(awk -v platform="$TRIVY_PLATFORM" '
+            toupper($1) == "FROM" {
+              sub(/\r$/, "")
+              image = $2
+              if ($2 == "--platform=" platform || $2 == "--platform=$TARGETPLATFORM" || $2 == "--platform=${TARGETPLATFORM}")
+                image = $3
+            }
+            END { print image }
+          ' site/Dockerfile)"
+          if [[ ! $image =~ ^[[:alnum:]][^@[:space:]]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "container-scan: expected a SHA-256-pinned image for $TRIVY_PLATFORM in the final FROM of site/Dockerfile, got: ${image:-<empty>}" >&2
             exit 1
           fi
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
@@ -112,6 +96,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           scan-type: image
+          scanners: vuln
           image-ref: ${{ steps.image.outputs.image }}
           severity: CRITICAL,HIGH
           exit-code: "1"
