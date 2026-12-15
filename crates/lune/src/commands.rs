@@ -561,8 +561,9 @@ pub enum Command {
         #[arg(
             long,
             value_name = "ID",
-            conflicts_with_all = ["json", "on"],
-            help = "Clear the open need of this id, once it is done"
+            conflicts_with = "json",
+            help = "Clear the open need of this id, once it is done (with --on, the need of \
+                    that machine)"
         )]
         done: Option<u32>,
         #[arg(long, help = "One JSON object a line, for a program to read")]
@@ -570,7 +571,7 @@ pub enum Command {
         #[arg(
             long,
             value_name = "MACHINE",
-            help = "Only the needs of this machine of the hosts file"
+            help = "Only the needs of this machine of the hosts file, or the one --done clears"
         )]
         on: Option<Destination>,
     },
@@ -796,7 +797,10 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                     what: what.clone(),
                     action: action.clone(),
                 },
-                (None, None, Some(id)) => journal_cli::Needs::Done(*id),
+                (None, None, Some(id)) => journal_cli::Needs::Done {
+                    id: *id,
+                    on: on.clone(),
+                },
                 (None, None, None) => journal_cli::Needs::List {
                     json: *json,
                     on: on.clone(),

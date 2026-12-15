@@ -2387,6 +2387,7 @@ message NeedYouResponse {
 
 message NeedDoneRequest {
   uint32 id = 1;
+  On on = 2;
 }
 
 message NeedDoneResponse {

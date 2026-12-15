@@ -96,7 +96,7 @@ pub enum Write {
 
 pub enum Needs {
     Open { what: String, action: String },
-    Done(u32),
+    Done { id: u32, on: Option<Destination> },
     List { json: bool, on: Option<Destination> },
 }
 
@@ -182,8 +182,13 @@ pub fn needs(asked: &Needs, folder: &Path) -> ExitCode {
                 Err(code) => code,
             }
         }
-        Needs::Done(id) => {
-            let request = NeedDoneRequest { id: *id };
+        Needs::Done { id, on } => {
+            let request = NeedDoneRequest {
+                id: *id,
+                on: on.as_ref().map(|destination| On {
+                    destination: destination.as_str().to_owned(),
+                }),
+            };
             let done = reached(folder, async |daemon: Shared| {
                 let answer = daemon.need_done(luned::ANSWER, request).await;
                 answer.map_err(|error| causes(&error))
@@ -191,7 +196,11 @@ pub fn needs(asked: &Needs, folder: &Path) -> ExitCode {
             match done {
                 Ok(answer) => {
                     let need = answer.need.unwrap_or_default();
-                    println!("need {} ({}) is done: {}", need.id, need.project, need.what);
+                    let on = on.as_ref().map_or("here", Destination::as_str);
+                    println!(
+                        "need {} ({}) on {on} is done: {}",
+                        need.id, need.project, need.what
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(code) => code,

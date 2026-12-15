@@ -64,8 +64,9 @@ did not heal.
   tray and Talk's brief until it is done. Asking again in a later pass with
   the same words says nothing, so ask every pass the cause holds if you like,
   but keep the words the same. Once it is done (the flow resumes, the journal
-  shows it fixed), clear it: `lune needs --done <id>`. Then go on with other
-  work: never wait for the user.
+  shows it fixed), clear it: `lune needs --done <id>`, with `--on <machine>`
+  for a need `lune needs` lists on another machine (ids are per machine). Then
+  go on with other work: never wait for the user.
 
 ## 3. Start
 

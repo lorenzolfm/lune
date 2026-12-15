@@ -26,6 +26,7 @@ const BYTES_MAX: usize = 1024 * 1024;
 
 const _: () = assert!(OPEN_MAX > 0);
 const _: () = assert!(OPEN_MAX * (3 * TEXT_MAX + 256) * 2 < BYTES_MAX);
+const _: () = assert!(2 * TEXT_MAX + 32 < crate::sayings::BYTES_MAX);
 
 static HELD: Mutex<()> = Mutex::new(());
 
@@ -68,7 +69,9 @@ impl Need {
 
     #[must_use]
     pub fn said(&self) -> String {
-        format!("{} needs you: {}", self.project, self.what)
+        let said = format!("{} needs you: {}", self.project, self.what);
+        assert!(said.len() <= 2 * TEXT_MAX + 32);
+        said
     }
 
     fn cause(&self) -> (String, String) {
@@ -158,6 +161,19 @@ impl Kept {
             let again = self.open[..index].iter().any(|other| other.id == need.id);
             if again {
                 return Err(format!("{at}: need {} is kept twice", need.id));
+            }
+            let asked = Asked::of(&need.project, &need.what, &need.action)
+                .map_err(|why| format!("{at}: need {}: {why}", need.id))?;
+            let kept = Asked {
+                project: need.project.clone(),
+                what: need.what.clone(),
+                action: need.action.clone(),
+            };
+            if asked != kept {
+                return Err(format!(
+                    "{at}: need {} holds text lune never keeps",
+                    need.id
+                ));
             }
         }
         Ok(self)
@@ -382,6 +398,14 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), broken);
         fs::write(&path, "{\"version\":2,\"last\":0,\"open\":[]}").unwrap();
         assert!(read(&path).unwrap_err().contains("version 2"));
+        let blank = "{\"version\":1,\"last\":1,\"open\":[{\"id\":1,\"project\":\"p\",\
+                     \"what\":\" \",\"action\":\"a\",\"since_millis\":0}]}";
+        fs::write(&path, blank).unwrap();
+        assert!(read(&path).unwrap_err().contains("blank"));
+        let tabbed = "{\"version\":1,\"last\":1,\"open\":[{\"id\":1,\"project\":\"p\",\
+                      \"what\":\"a\\tlogin\",\"action\":\"a\",\"since_millis\":0}]}";
+        fs::write(&path, tabbed).unwrap();
+        assert!(read(&path).unwrap_err().contains("never keeps"));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read(&path).unwrap_err().contains("other users"));
     }

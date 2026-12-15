@@ -183,7 +183,8 @@ lune update [--mux]
   you: <what>" aloud once. The same words for the same project again, on any
   later pass, find it open and say nothing. lune shows the open ones in the
   Dashboard's Needs you and the tray until `lune needs --done <id>` clears
-  one (`needs_you_done`). `lune needs` alone lists the open ones, with ids, on
+  one (`needs_you_done`; ids are per machine, so `--on <machine>` clears one
+  that machine keeps). `lune needs` alone lists the open ones, with ids, on
   this machine and every other one reached (`--on` reads one, `--json` prints
   one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.

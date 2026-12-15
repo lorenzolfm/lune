@@ -110,7 +110,7 @@ fn a_need_is_said_once_per_cause_shown_until_done_and_journaled() {
     assert_eq!(lines[0]["action"], action);
 
     let done = said(&lune(vars, elsewhere, &["needs", "--done", "1"]));
-    assert!(done.contains("need 1 (main) is done"), "{done}");
+    assert!(done.contains("need 1 (main) on here is done"), "{done}");
     let gone = lune(vars, elsewhere, &["needs", "--done", "1"]);
     assert!(!gone.status.success());
     assert!(
@@ -119,6 +119,14 @@ fn a_need_is_said_once_per_cause_shown_until_done_and_journaled() {
     );
     let ids: Vec<u32> = host.host().needs.iter().map(|need| need.id).collect();
     assert_eq!(ids, [2]);
+    let elsewhere_done = lune(
+        vars,
+        elsewhere,
+        &["needs", "--done", "2", "--on", "nowhere"],
+    );
+    assert!(!elsewhere_done.status.success(), "{elsewhere_done:?}");
+    let ids: Vec<u32> = host.host().needs.iter().map(|need| need.id).collect();
+    assert_eq!(ids, [2], "an id on another machine never clears this one's");
 
     let events = journal(vars, &["--kind", "needs_you", "--kind", "needs_you_done"]);
     let opened = of_kind(&events, "needs_you");

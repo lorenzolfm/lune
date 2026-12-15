@@ -1874,7 +1874,8 @@ impl Daemon for Host {
                     needs::Opened::New(need) => {
                         journal::note(need.noted(journal::Kind::NeedsYou));
                         let utterance = api::Utterance { text: need.said() };
-                        ToSay::parse(api::say::Does::InTurn(utterance)).ok()
+                        let said = ToSay::parse(api::say::Does::InTurn(utterance));
+                        Some(said.expect("a need's line is never blank or too long to say"))
                     }
                     needs::Opened::Already(_) => None,
                 };
@@ -1894,7 +1895,12 @@ impl Daemon for Host {
         &self,
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
-        let api::NeedDoneRequest { id } = request.into_inner();
+        let api::NeedDoneRequest { id, on } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .need_done(api::NeedDoneRequest { id, on: None })
+                .await;
+        }
         let core = self.core.clone();
         let done = blocking(move || {
             needs::done(id, |need, open| {
@@ -3421,6 +3427,10 @@ fn project_of(folder: &str) -> Result<String, InvalidRequest> {
     let folder = Path::new(folder);
     if !folder.is_absolute() {
         return Err(InvalidRequest::new("the folder is not an absolute path"));
+    }
+    let main = orchestrators::config::main_folder_found();
+    if main.is_some_and(|main| folder.starts_with(main)) {
+        return Ok(needs::MAIN.to_owned());
     }
     Ok(journal::project_of(folder).unwrap_or_else(|| needs::MAIN.to_owned()))
 }

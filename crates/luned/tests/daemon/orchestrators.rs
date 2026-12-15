@@ -141,11 +141,18 @@ fn lune_orchestrate_opens_one_view_on_main_worktree_shows_same_view_and_survives
 
     register_fake_claudes(&home, 1);
 
-    eventually("fake claude receives common.md and lune.md brief", || {
-        let prompts = fs::read_to_string(home.join("prompts.log")).ok()?;
-        (prompts.contains("COMMON_RULE_MARKER") && prompts.contains("LUNE_BRIEF_MARKER"))
+    let skill = main_state_dir(&home).join(".claude/skills/lune-orchestrator/SKILL.md");
+    let skill_read = format!("(read {})", skill.display());
+    eventually(
+        "fake claude receives common.md and lune.md brief, told where the skill is",
+        || {
+            let prompts = fs::read_to_string(home.join("prompts.log")).ok()?;
+            (prompts.contains("COMMON_RULE_MARKER")
+                && prompts.contains("LUNE_BRIEF_MARKER")
+                && prompts.contains(&skill_read))
             .then_some(())
-    });
+        },
+    );
 
     let main_started = lune_ok(&owned.host, &["orchestrate", "--main"]);
     assert!(
@@ -164,6 +171,19 @@ fn lune_orchestrate_opens_one_view_on_main_worktree_shows_same_view_and_survives
         fs::read_to_string(skill).unwrap(),
         luned::orchestrators::config::SKILL,
         "the main orchestrator's folder holds the skill its brief names"
+    );
+    let mut note = owned.host.vars().command(&LUNE);
+    luned::local_git(&mut note);
+    note.current_dir(main_state_dir(&home)).args([
+        "journal",
+        "note",
+        "the main pass: nothing to do",
+    ]);
+    let noted = answered(&mut note);
+    assert!(
+        String::from_utf8_lossy(&noted.stdout).contains("noted for main"),
+        "a note from the main orchestrator's folder is main's, though the folder is a project: \
+         {noted:?}"
     );
     let main_view_id = main_orch.2.id;
 
