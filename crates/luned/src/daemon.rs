@@ -17,7 +17,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
+    AskedFolder, CloneTarget, Dir, Holders, Name, Opens, OwnedFolder, ProjectName, ViewId,
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
@@ -54,9 +54,10 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
     CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
-    DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse,
-    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse,
-    InfoResponse, InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    DraftIssueRequest, DraftIssueResponse, DumpTerminalRequest, DumpTerminalResponse,
+    FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest, FramesRequest,
+    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
+    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
     InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
     JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
     KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
@@ -66,17 +67,18 @@ use crate::api::{
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
     ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest,
-    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
+    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
-    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    ReportFlowStepResponse, SayRequest, SendInputRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1984,6 +1986,156 @@ impl Daemon for Host {
     async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
         self.talk.user_input(SystemTime::now());
         Ok(Response::new(()))
+    }
+
+    async fn open_terminal(
+        &self,
+        request: Request<OpenTerminalRequest>,
+    ) -> Result<Response<OpenTerminalResponse>, Status> {
+        let OpenTerminalRequest {
+            on,
+            worktree,
+            placement,
+            beside_view,
+            opens,
+            name,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .open_terminal(OpenTerminalRequest {
+                    on: None,
+                    worktree,
+                    placement,
+                    beside_view,
+                    opens,
+                    name,
+                })
+                .await;
+        }
+        let worktree = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let placement = match api::open_terminal_request::Placement::try_from(placement) {
+            Ok(api::open_terminal_request::Placement::Tab) => layouts::TerminalPlacement::Tab,
+            Ok(api::open_terminal_request::Placement::SplitRight) => {
+                layouts::TerminalPlacement::SplitRight
+            }
+            Ok(api::open_terminal_request::Placement::SplitDown) => {
+                layouts::TerminalPlacement::SplitDown
+            }
+            Ok(api::open_terminal_request::Placement::Unspecified) | Err(_) => {
+                return Err(InvalidRequest::new(
+                    "placement: must be TAB, SPLIT_RIGHT, or SPLIT_DOWN",
+                )
+                .into());
+            }
+        };
+        let beside_view = beside_view
+            .map(|view| layouts::id("beside_view", view).map(ViewId::new))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        let opens = match opens {
+            None => Opens::Shell,
+            some @ Some(_) => {
+                Opens::of_api(some).map_err(|why| InvalidRequest::new(format!("opens: {why}")))?
+            }
+        };
+        let name = name
+            .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
+            .transpose()?;
+        let layouts = self.layouts.clone();
+        let opened = blocking(move || -> Result<_, DaemonError> {
+            let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
+                worktree,
+                placement,
+                beside_view,
+                opens,
+                name,
+                answer,
+            })?;
+            opened.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(OpenTerminalResponse {
+            view: opened.view.get(),
+            terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn focus_view(&self, request: Request<FocusViewRequest>) -> Result<Response<()>, Status> {
+        let FocusViewRequest { on, view } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon.focus_view(FocusViewRequest { on: None, view }).await;
+        }
+        let view = layouts::id("view", view)
+            .map(ViewId::new)
+            .map_err(InvalidRequest::new)?;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<_, DaemonError> {
+            let focused = ask_layouts(&layouts, |answer| layouts::Command::FocusView {
+                view,
+                answer,
+            })?;
+            focused.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(()))
+    }
+
+    async fn send_input(&self, request: Request<SendInputRequest>) -> Result<Response<()>, Status> {
+        let SendInputRequest {
+            on,
+            terminal,
+            pressed,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .send_input(SendInputRequest {
+                    on: None,
+                    terminal,
+                    pressed,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let events = answers::validate_send_input(pressed).map_err(InvalidRequest::new)?;
+        blocking(move || answers::send_input(key, &events)).await??;
+        Ok(Response::new(()))
+    }
+
+    async fn dump_terminal(
+        &self,
+        request: Request<DumpTerminalRequest>,
+    ) -> Result<Response<DumpTerminalResponse>, Status> {
+        let DumpTerminalRequest {
+            on,
+            terminal,
+            dumped,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .dump_terminal(DumpTerminalRequest {
+                    on: None,
+                    terminal,
+                    dumped,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let dumped = match crate::mux::own::api::Dumped::try_from(dumped) {
+            Ok(crate::mux::own::api::Dumped::Screen) => crate::mux::own::api::Dumped::Screen,
+            Ok(crate::mux::own::api::Dumped::Text) => crate::mux::own::api::Dumped::Text,
+            Ok(crate::mux::own::api::Dumped::Unspecified) | Err(_) => {
+                return Err(
+                    InvalidRequest::new("dumped: must be DUMPED_SCREEN or DUMPED_TEXT").into(),
+                );
+            }
+        };
+        let response = blocking(move || answers::dump_terminal(key, dumped)).await??;
+        Ok(Response::new(DumpTerminalResponse {
+            text: response.text,
+            size: response.size,
+        }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;

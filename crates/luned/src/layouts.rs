@@ -256,6 +256,14 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    OpenTerminal {
+        worktree: WorktreeId,
+        placement: TerminalPlacement,
+        beside_view: Option<ViewId>,
+        opens: Opens,
+        name: Option<Name>,
+        answer: oneshot::Sender<Result<OpenedTerminal, String>>,
+    },
     MuxLooked {
         answer: oneshot::Sender<bool>,
     },
@@ -274,6 +282,19 @@ pub enum MergedRow {
     Ready,
     Gone,
     Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalPlacement {
+    Tab,
+    SplitRight,
+    SplitDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenedTerminal {
+    pub view: ViewId,
+    pub key: TerminalKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1206,6 +1227,9 @@ enum Opener {
         opened: crate::orchestrators::OpenedOrchestrator,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    Terminal {
+        answer: oneshot::Sender<Result<OpenedTerminal, String>>,
+    },
     Change(ChangeOpens, Answering),
 }
 
@@ -1805,6 +1829,22 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::OpenTerminal {
+                worktree,
+                placement,
+                beside_view,
+                opens,
+                name,
+                answer,
+            } => match self.open_terminal(worktree, placement, beside_view, &opens, name) {
+                Ok(opening) => {
+                    let opener = Opener::Terminal { answer };
+                    self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                }
+            },
             Command::Rooted { root, listed } => {
                 let rooted = Change::Rooted {
                     root: root.clone(),
@@ -2105,6 +2145,7 @@ impl Layouts {
     ) {
         let Opening { terminal, inner } = opening;
         let view = terminal.view();
+        let terminal_key = key.as_ref().copied().ok();
         let made = self.heard_made(terminal, inner, key, at, None);
         if made.is_err() {
             self.unopened(terminal);
@@ -2120,6 +2161,14 @@ impl Layouts {
             }
             Opener::Orchestrator { opened, answer } => {
                 let _ = answer.send(made.map(|()| opened));
+            }
+            Opener::Terminal { answer } => {
+                let result = made.and_then(|()| {
+                    terminal_key
+                        .map(|key| OpenedTerminal { view, key })
+                        .ok_or_else(|| "luned opened a terminal with no key".to_owned())
+                });
+                let _ = answer.send(result);
             }
             Opener::Change(ChangeOpens::Found(worktree), answer) => {
                 let said = match made {
@@ -3497,6 +3546,67 @@ impl Layouts {
             env,
         };
         self.spawned_runs(terminal, &cwd, runs, inner)
+    }
+
+    fn open_terminal(
+        &mut self,
+        worktree: WorktreeId,
+        target_placement: TerminalPlacement,
+        beside_view: Option<ViewId>,
+        opens: &Opens,
+        name: Option<Name>,
+    ) -> Result<Pending<MakeCall, Opening>, String> {
+        let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
+        let projects = self.kept()?;
+        let (project, found) = projects
+            .find(worktree)
+            .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+        let shown = self
+            .clients
+            .values()
+            .filter(|it| it.showing_worktree(worktree));
+        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let focus = match beside_view {
+            Some(view) if found.layout().holds(view) => Some(view),
+            Some(view) => return Err(format!("worktree {worktree} holds no view {view}")),
+            None => arrival(found),
+        };
+        let beside = match target_placement {
+            TerminalPlacement::Tab => BesideLaid::Tab,
+            TerminalPlacement::SplitRight => BesideLaid::Towards(Towards::Right),
+            TerminalPlacement::SplitDown => BesideLaid::Towards(Towards::Down),
+        };
+        let view = terminal.view();
+        let (placed, inner) = placement(found.layout(), focus, beside, view, size)?;
+        let home = project
+            .folder(worktree)
+            .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
+        let listed_cwd = focus
+            .and_then(|focus| projects.holding_terminal(focus))
+            .and_then(|(_, focused)| self.known.get(&focused.id()))
+            .and_then(|known| self.listed.get(&known.key))
+            .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
+            .filter(|cwd| home.below(cwd).is_some());
+        let folder = listed_cwd.unwrap_or(home);
+        let cwd = folder.clone();
+        let made = Terminal::new(terminal, folder, opens.runs());
+        self.changed(Change::Open {
+            worktree,
+            view: View::Terminal(made),
+            placed,
+            size,
+        })?;
+        if let Some(parsed_name) = name
+            && let Err(why) = self.changed(Change::RenameTerminal {
+                terminal: view,
+                to: Some(parsed_name),
+            })
+        {
+            self.troubles
+                .say(format!("terminal view {view} could not be renamed: {why}"));
+        }
+        self.focus_on(None, view);
+        self.spawned(terminal, &cwd, opens, inner)
     }
 
     fn is_orchestrator_live(&self, terminal: TerminalViewId) -> bool {

@@ -38,6 +38,7 @@ use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
 use crate::start;
+use crate::term_cli;
 use crate::terminate;
 
 #[derive(Subcommand)]
@@ -611,6 +612,15 @@ pub enum Command {
         )]
         harness: Option<start::StartHarness>,
     },
+    #[command(
+        about = "List, open, split, close, rename, focus, send keys to, or read any terminal \
+                 managed by luned, locally or on a remote machine with `--on`. Exits 5 where no \
+                 luned runs"
+    )]
+    Term {
+        #[command(subcommand)]
+        action: term_cli::Action,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -764,6 +774,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Term { action } => term_cli::run(action, folder),
         Command::Journal {
             write: Some(journal_cli::Write::Note { text }),
             ..

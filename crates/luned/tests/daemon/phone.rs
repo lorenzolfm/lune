@@ -1258,6 +1258,34 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        async fn open_terminal(
+            &self,
+            _: Request<api::OpenTerminalRequest>,
+        ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn focus_view(
+            &self,
+            _: Request<api::FocusViewRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn send_input(
+            &self,
+            _: Request<api::SendInputRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn dump_terminal(
+            &self,
+            _: Request<api::DumpTerminalRequest>,
+        ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn change_projects(
             &self,
             _: Request<ChangeProjectsRequest>,

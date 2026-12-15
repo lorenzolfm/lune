@@ -376,6 +376,28 @@ impl Daemon for OverTailnet {
         Err(unserved("NoteInput").into())
     }
 
+    async fn open_terminal(
+        &self,
+        _: Request<api::OpenTerminalRequest>,
+    ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+        Err(unserved("OpenTerminal").into())
+    }
+
+    async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("FocusView").into())
+    }
+
+    async fn send_input(&self, _: Request<api::SendInputRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("SendInput").into())
+    }
+
+    async fn dump_terminal(
+        &self,
+        _: Request<api::DumpTerminalRequest>,
+    ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+        Err(unserved("DumpTerminal").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -1526,6 +1548,30 @@ mod tests {
                 &self,
                 _: Request<api::NoteInputRequest>,
             ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn open_terminal(
+                &self,
+                _: Request<api::OpenTerminalRequest>,
+            ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn focus_view(
+                &self,
+                _: Request<api::FocusViewRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn send_input(
+                &self,
+                _: Request<api::SendInputRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn dump_terminal(
+                &self,
+                _: Request<api::DumpTerminalRequest>,
+            ) -> Result<Response<api::DumpTerminalResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(
