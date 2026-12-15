@@ -67,7 +67,7 @@ struct AgentView: View {
                 }
                 .disabled(answering || outbox.locked)
             } else if unread == nil {
-                ProgressView()
+                LabeledProgressView("Loading agent screen")
             }
         }
         .navigationTitle(agent?.name ?? "Agent")
@@ -83,7 +83,8 @@ struct AgentView: View {
             {
                 Button("Ask here", systemImage: "bubble.left") {
                     asking = AskPlace(
-                        machine: agent.machine, cwd: worktree.folder, title: worktree.name)
+                        machine: agent.machine, target: .folder(worktree.folder),
+                        title: worktree.name)
                 }
             }
         }
@@ -109,10 +110,11 @@ struct AgentView: View {
                         Spacer()
                         if index == chosen {
                             Image(systemName: "arrowtriangle.left.fill")
-                                .accessibilityLabel("Chosen on the screen")
+                                .accessibilityHidden(true)
                         }
                     }
                 }
+                .accessibilitySelected(index == chosen)
             }
         case .words:
             TextField("Your words", text: $outbox.typed, axis: .vertical)

@@ -212,6 +212,16 @@ pub enum Command {
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    CanRemoveMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: oneshot::Sender<Result<MergedRow, String>>,
+    },
+    CloseMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: Answering,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -232,6 +242,13 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MergedRow {
+    Ready,
+    Gone,
+    Keep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,7 +655,16 @@ pub fn start(
         log::say(&format!("sleep records: {why}"));
     }
     let mut homes = Homes::start(FOLDER_LOOK)?;
+    let trust = if store.projects().is_some() {
+        crate::trust::TrustStore::system()
+    } else {
+        crate::trust::TrustStore::disabled()
+    };
     if let Some(projects) = store.projects() {
+        let known_worktrees: Vec<Dir> = projects.worktree_folders().collect();
+        if let Err(error) = trust.backfill_once(&known_worktrees) {
+            log::say(&format!("trust backfill: {error}"));
+        }
         let live: BTreeSet<ViewId> = projects
             .terminals()
             .map(|(_, terminal)| terminal.id().view())
@@ -707,6 +733,7 @@ pub fn start(
         flows: None,
         pending_flow_exits: BTreeMap::new(),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        trust,
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
@@ -742,6 +769,7 @@ struct Layouts {
     flows: Option<SyncSender<crate::flows::Command>>,
     pending_flow_exits: BTreeMap<ViewId, lune_domain::flows::TerminalExit>,
     closed_views: VecDeque<ClosedView>,
+    trust: crate::trust::TrustStore,
 }
 
 #[derive(Clone, Debug)]
@@ -1621,6 +1649,21 @@ impl Layouts {
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CanRemoveMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let _ = answer.send(self.can_remove_merged_worktree(worktree, &folder));
+            }
+            Command::CloseMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let changing = self.close_merged_worktree(worktree, &folder);
+                self.changing(changing, answer);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -2349,6 +2392,8 @@ impl Layouts {
             _ => None,
         };
         let Some(opens) = change.opens() else {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             let made = self.store.change(change)?;
             if let Some(project) = forgot {
                 self.forget_closed_project(project);
@@ -2356,6 +2401,7 @@ impl Layouts {
             if let Some(worktree) = reordered {
                 self.wake_shown_in(worktree);
             }
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::of_made(made)));
         };
         let found_agent = match &change {
@@ -2540,6 +2586,72 @@ impl Layouts {
         })
     }
 
+    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) {
+        let (program, args) = match runs {
+            RunsOwned::Shell(_) => return,
+            RunsOwned::Command { program, args, .. } => (program.as_str(), args.as_slice()),
+            RunsOwned::ResumeInShell { argv, .. } => (argv.program(), argv.args()),
+        };
+        let Some(harness) = crate::trust::TrustHarness::from_argv(program, args) else {
+            return;
+        };
+        let Some(target) = self.trust_target_for(terminal, cwd) else {
+            return;
+        };
+        if let Err(error) = self.trust.trust_folder(harness, &target) {
+            self.troubles
+                .say(format!("trust for {program} in {}: {error}", cwd.as_str()));
+        }
+    }
+
+    fn trust_target_for(
+        &self,
+        terminal: TerminalViewId,
+        cwd: &Dir,
+    ) -> Option<crate::trust::TrustTarget> {
+        let projects = self.store.projects()?;
+        let (worktree, _) = projects.holding_terminal(terminal.view())?;
+        let (project, _) = projects.find(worktree.id())?;
+        let root = project.folder(worktree.id())?;
+        crate::trust::TrustTarget::in_worktree(cwd.clone(), root)
+    }
+
+    fn worktree_folders(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.worktree_folders().collect())
+    }
+
+    fn clone_roots(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.clones().map(|(root, _)| root).collect())
+    }
+
+    fn untrust_dropped(&mut self, before_worktrees: &BTreeSet<Dir>, before_clones: &BTreeSet<Dir>) {
+        if before_worktrees.is_empty() && before_clones.is_empty() {
+            return;
+        }
+        let after_clones = self.clone_roots();
+        let dropped_clones: Vec<Dir> = before_clones.difference(&after_clones).cloned().collect();
+        let after_worktrees = self.worktree_folders();
+        let mut dropped: Vec<Dir> = dropped_clones.clone();
+        for worktree in before_worktrees.difference(&after_worktrees) {
+            if !dropped_clones
+                .iter()
+                .any(|clone| clone.below(worktree).is_some())
+            {
+                dropped.push(worktree.clone());
+            }
+        }
+        if !dropped.is_empty()
+            && let Err(error) = self.trust.untrust_worktrees(&dropped)
+        {
+            self.troubles
+                .say(format!("removing trust for dropped worktrees: {error}"));
+        }
+    }
+
     fn make(
         &mut self,
         terminal: TerminalViewId,
@@ -2555,6 +2667,10 @@ impl Layouts {
             !self.awaiting.makes(terminal),
             "terminal {terminal} is made once at a time"
         );
+        if !self.calls.room() {
+            return None;
+        }
+        self.trust_runs(terminal, &cwd, &runs);
         self.calls.make(terminal, cwd, runs, size)
     }
 
@@ -2629,10 +2745,13 @@ impl Layouts {
     ) -> Result<Changing, Failed> {
         let closing = self.seen_project(project, seen_worktrees, seen)?;
         if closing.terminals.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Project(project))? {
                 self.unwritten(&why);
             }
             self.left_project(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2697,6 +2816,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Project(project));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2707,6 +2828,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_project(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -2735,6 +2857,67 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
+    fn can_remove_merged_worktree(
+        &self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<MergedRow, String> {
+        let Some((project, shown)) = self.kept()?.find(worktree) else {
+            return Ok(MergedRow::Gone);
+        };
+        if project.folder(worktree).as_ref() != Some(folder) {
+            return Ok(MergedRow::Keep);
+        }
+        for terminal in shown.layout().terminals() {
+            if !self.looked {
+                return Err("waiting for the terminal listing".to_owned());
+            }
+            let listed = self
+                .known
+                .get(&terminal.id())
+                .and_then(|known| self.listed.get(&known.key));
+            if !idle_for_cleanup(listed, terminal.runs(), &self.shell) {
+                return Ok(MergedRow::Keep);
+            }
+        }
+        Ok(MergedRow::Ready)
+    }
+
+    fn close_merged_worktree(
+        &mut self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<Changing, Failed> {
+        if self
+            .can_remove_merged_worktree(worktree, folder)
+            .map_err(Failed::NotKept)?
+            != MergedRow::Ready
+        {
+            return Ok(Changing::Done(Outcome::Done));
+        }
+        match std::fs::symlink_metadata(folder) {
+            Ok(_) => return Ok(Changing::Done(Outcome::Done)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failed::Refused(format!("cannot inspect {folder}: {error}"))),
+        }
+        let (project, shown) = self
+            .kept()
+            .map_err(Failed::NotKept)?
+            .find(worktree)
+            .expect("the matched row is still held");
+        let seen = shown
+            .layout()
+            .terminals()
+            .map(|terminal| terminal.id().view())
+            .collect();
+        match project.holds() {
+            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Folder(_) => {
+                self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
+            }
+        }
+    }
+
     fn close_worktree(
         &mut self,
         worktree: WorktreeId,
@@ -2757,10 +2940,13 @@ impl Layouts {
             snapshots,
         };
         if closing.terminals.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Worktree(worktree))? {
                 self.unwritten(&why);
             }
             self.left_worktree(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
         let call = self.shut(&closing.terminals)?;
@@ -2810,6 +2996,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Worktree(worktree));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2820,6 +3008,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_worktree(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -3621,9 +3810,12 @@ impl Layouts {
     }
 
     fn followed(&mut self, change: Change) -> Result<(), String> {
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
             self.unwritten(&why);
         }
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -7765,6 +7957,20 @@ fn laid(
     }
 }
 
+fn idle_for_cleanup(listed: Option<&server::Terminal>, saved: &Runs, shell: &Shell) -> bool {
+    let Some(listed) = listed else {
+        return matches!(saved, Runs::Shell);
+    };
+    match &listed.is {
+        Is::Ended { .. } => true,
+        Is::Running { viewers, .. } => {
+            *viewers == 0
+                && !runs_in_front(&listed.is)
+                && matches!(runs_of(listed, saved, shell), Runs::Shell)
+        }
+    }
+}
+
 fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
     let Is::Running {
         root, front, doing, ..
@@ -7912,6 +8118,17 @@ mod tests {
         fs::write(&path, "").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let shell = Shell::of(path.into_os_string()).unwrap();
+        let idle = |listed: &server::Terminal| idle_for_cleanup(Some(listed), &Runs::Shell, &shell);
+        let mut prompt = running(Some((10, &["-xonsh"])), Some(Doing::Ready));
+        assert!(idle(&prompt));
+        let Is::Running { viewers, .. } = &mut prompt.is else {
+            unreachable!()
+        };
+        *viewers = 1;
+        assert!(!idle(&prompt));
+        assert!(!idle(&running(Some((10, &["nvim"])), None)));
+        assert!(!idle(&running(Some((20, &["bash"])), None)));
+        assert!(!idle(&running(None, Some(going(None)))));
         let before = command("htop");
         let of = |listed: &server::Terminal| runs_of(listed, &before, &shell);
         let claude = running(Some((20, &["claude"])), Some(going(Some("claude"))));
@@ -8855,6 +9072,7 @@ mod tests {
             flows: None,
             pending_flow_exits: BTreeMap::new(),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+            trust: crate::trust::TrustStore::disabled(),
         }
     }
 

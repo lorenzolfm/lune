@@ -61,7 +61,7 @@ struct WorkView: View {
                     .foregroundStyle(Palette.mute)
             case nil:
                 if failed == nil {
-                    ProgressView()
+                    LabeledProgressView("Loading issues and pull requests")
                 }
             }
         }
@@ -78,7 +78,8 @@ struct WorkView: View {
         }
         .navigationDestination(item: $tackling) { marked in
             AskView(
-                place: AskPlace(machine: machine, cwd: project.dir, title: project.tag.name),
+                place: AskPlace(
+                    machine: machine, target: .folder(project.dir), title: project.tag.name),
                 opening: .tackle(marked: marked, asked: marked.asked))
         }
         .refreshable { await load() }
@@ -157,16 +158,13 @@ private struct Marking<Number: WorkItemNumber>: View {
     @Binding var marked: Set<Number>
 
     var body: some View {
+        let isMarked = marked.contains(number)
         Button {
-            if marked.contains(number) {
-                marked.remove(number)
-            } else {
-                marked.insert(number)
-            }
+            marked.formSymmetricDifference([number])
         } label: {
             HStack {
-                Image(systemName: marked.contains(number) ? "checkmark.circle.fill" : "circle")
-                    .accessibilityLabel(marked.contains(number) ? "Marked" : "Not marked")
+                Image(systemName: isMarked ? "checkmark.circle.fill" : "circle")
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading) {
                     Text("\(number.label()) \(title)")
                     if !detail.isEmpty {
@@ -175,6 +173,7 @@ private struct Marking<Number: WorkItemNumber>: View {
                 }
             }
         }
+        .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
     }
 }

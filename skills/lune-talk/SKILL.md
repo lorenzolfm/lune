@@ -57,6 +57,9 @@ Run these freely. Run the independent ones in parallel.
   reason), resume, retry, take over, report, abort, open a pull request, merge
   or finish.
 - Flows now: `lune flow list`. One flow: `lune flow status --dir <worktree>`.
+- What the orchestrators asked the user for and is still open: `lune needs`
+  (each with its project, what is wrong and the exact action), and what they
+  did: the `orchestrator_note` events of the journal.
 - Agents now: `lune agents`.
 - Pull requests: `gh pr list`, `gh pr view <link>`, `gh pr checks <link>`, and
   `gh search prs --author @me --merged-at '>=<since>'` for what merged.
@@ -79,7 +82,8 @@ the brief before you answer.
    it does in plain words, and the link. Collapse more than six in one
    repository into the top three and "N more". GitHub's search lags: take the
    union of the journal (or the log) and `gh`, without repeats.
-2. **Needs you**: ranked by what unblocks the most work. For each, the project
+2. **Needs you**: every open need `lune needs` lists, then what else you find,
+   ranked by what unblocks the most work. For each, the project
    and issue, what is wrong in one sentence, and the exact action, e.g. "gh's
    token lacks the `workflow` scope: run `gh auth refresh -s workflow`, then
    say resume". A flow that pauses again with the same detail after a resume

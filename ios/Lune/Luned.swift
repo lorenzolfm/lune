@@ -11,11 +11,11 @@ enum Heard {
     case nothing
     case told(Telling)
     case stale(Telling)
-    case lost(Telling?, why: String, since: Date?)
+    case lost(Telling?, why: Explained, since: Date?)
 }
 
 enum Wire {
-    case refused(why: String)
+    case refused(why: Explained)
     case watching(core: Core, heard: Heard)
 }
 
@@ -146,6 +146,112 @@ final class Luned {
         gather()
     }
 
+    private func projects(on machine: String) -> [Project] {
+        guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
+        else { return [] }
+        return projects
+    }
+
+    private func route(toOptional machine: String?) throws -> (core: Core, far: String?) {
+        guard let machine = machine ?? hosts.first else {
+            throw Unanswered.Refused(why: Explained("no machine is named"))
+        }
+        return try route(to: machine)
+    }
+
+    private func route(to machine: String) throws -> (core: Core, far: String?) {
+        guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
+            throw Unanswered.Refused(
+                why: Explained("the phone no longer shows \(machine)"))
+        }
+        guard let reach = reaches.first(where: { $0.host == route.via }) else {
+            throw Unanswered.Refused(
+                why: Explained("the phone no longer watches \(route.via)"))
+        }
+        switch reach.wire {
+        case .refused(let why): throw Unanswered.Refused(why: why)
+        case .watching(let core, _): return (core, route.on)
+        }
+    }
+
+    private func reaching(_ host: String) -> Reach {
+        made += 1
+        do {
+            return Reach(
+                id: made, host: host, wire: .watching(core: try Core(host: host), heard: .nothing))
+        } catch {
+            return Reach(id: made, host: host, wire: .refused(why: Explained(error)))
+        }
+    }
+
+    private func start(_ reach: Reach) {
+        guard case .watching(let core, _) = reach.wire else { return }
+        core.watch(observer: Watcher(luned: self, reach: reach.id, watch: watches))
+    }
+
+    private func keep() {
+        UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
+        UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
+        UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
+        UserDefaults.standard.set(visits.listed().map(kept(visit:)), forKey: Luned.visitsKey)
+    }
+
+    private func gather() {
+        model =
+            reaches.isEmpty
+            ? nil
+            : gathered(
+                watched: reaches.map { $0.watched(known: ids[$0.host]) }, visits: visits)
+    }
+
+    private func regather() {
+        guard !regathers else { return }
+        regathers = true
+        Task { @MainActor in
+            precondition(regathers)
+            regathers = false
+            gather()
+        }
+    }
+
+    fileprivate func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
+        hear(reach, in: watch) { host, _ in
+            if let id = telling.id(), ids[host] != id {
+                ids[host] = id
+                keep()
+            }
+            return .told(telling)
+        }
+    }
+
+    fileprivate func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
+        hear(reach, in: watch) { host, heard in
+            switch heard {
+            case .nothing:
+                return .lost(nil, why: why, since: lastReached[host])
+            case .stale(let telling):
+                return .lost(telling, why: why, since: lastReached[host])
+            case .told(let telling):
+                lastReached[host] = .now
+                keep()
+                return .lost(telling, why: why, since: .now)
+            case .lost(let telling, _, let since):
+                return .lost(telling, why: why, since: since)
+            }
+        }
+    }
+
+    private func hear(_ reach: UInt64, in watch: UInt64, _ hearing: (String, Heard) -> Heard) {
+        precondition(watch <= watches)
+        guard watch == watches, let index = reaches.firstIndex(where: { $0.id == reach }),
+            case .watching(let core, let heard) = reaches[index].wire
+        else { return }
+        reaches[index].wire = .watching(core: core, heard: hearing(reaches[index].host, heard))
+        regather()
+    }
+}
+
+extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
         model?.inbox.first { $0.terminal == terminal && $0.seated }
     }
@@ -159,11 +265,18 @@ final class Luned {
     }
 
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {
-        guard let machine = machine ?? hosts.first else {
-            throw Unanswered.Refused(why: "no machine is named")
-        }
-        let (core, far) = try route(to: machine)
+        let (core, far) = try route(toOptional: machine)
         return core.converse(on: far, cwd: cwd)
+    }
+
+    func talk(on machine: String?) throws -> Conversation {
+        let (core, far) = try route(toOptional: machine)
+        return core.talk(on: far)
+    }
+
+    func talkBrief(on machine: String?) async throws -> TalkBrief {
+        let (core, far) = try route(toOptional: machine)
+        return try await core.talkBrief(on: far)
     }
 
     func work(on machine: String, project: UInt64) async throws -> Listed {
@@ -232,101 +345,6 @@ final class Luned {
         let (core, far) = try route(to: terminal.machine())
         return core.holdSize(on: far, terminal: terminal, size: size)
     }
-
-    private func projects(on machine: String) -> [Project] {
-        guard case .kept(let projects)? = model?.machines.first(where: { $0.name == machine })?.held
-        else { return [] }
-        return projects
-    }
-
-    private func route(to machine: String) throws -> (core: Core, far: String?) {
-        guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
-            throw Unanswered.Refused(why: "the phone no longer shows \(machine)")
-        }
-        guard let reach = reaches.first(where: { $0.host == route.via }) else {
-            throw Unanswered.Refused(why: "the phone no longer watches \(route.via)")
-        }
-        switch reach.wire {
-        case .refused(let why): throw Unanswered.Refused(why: why)
-        case .watching(let core, _): return (core, route.on)
-        }
-    }
-
-    private func reaching(_ host: String) -> Reach {
-        made += 1
-        do {
-            return Reach(
-                id: made, host: host, wire: .watching(core: try Core(host: host), heard: .nothing))
-        } catch {
-            return Reach(id: made, host: host, wire: .refused(why: reason(error)))
-        }
-    }
-
-    private func start(_ reach: Reach) {
-        guard case .watching(let core, _) = reach.wire else { return }
-        core.watch(observer: Watcher(luned: self, reach: reach.id, watch: watches))
-    }
-
-    private func keep() {
-        UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
-        UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
-        UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
-        UserDefaults.standard.set(visits.listed().map(kept(visit:)), forKey: Luned.visitsKey)
-    }
-
-    private func gather() {
-        model =
-            reaches.isEmpty
-            ? nil
-            : gathered(
-                watched: reaches.map { $0.watched(known: ids[$0.host]) }, visits: visits)
-    }
-
-    private func regather() {
-        guard !regathers else { return }
-        regathers = true
-        Task { @MainActor in
-            precondition(regathers)
-            regathers = false
-            gather()
-        }
-    }
-
-    fileprivate func changed(_ telling: Telling, of reach: UInt64, in watch: UInt64) {
-        hear(reach, in: watch) { host, _ in
-            if let id = telling.id(), ids[host] != id {
-                ids[host] = id
-                keep()
-            }
-            return .told(telling)
-        }
-    }
-
-    fileprivate func lost(_ why: String, of reach: UInt64, in watch: UInt64) {
-        hear(reach, in: watch) { host, heard in
-            switch heard {
-            case .nothing:
-                return .lost(nil, why: why, since: lastReached[host])
-            case .stale(let telling):
-                return .lost(telling, why: why, since: lastReached[host])
-            case .told(let telling):
-                lastReached[host] = .now
-                keep()
-                return .lost(telling, why: why, since: .now)
-            case .lost(let telling, _, let since):
-                return .lost(telling, why: why, since: since)
-            }
-        }
-    }
-
-    private func hear(_ reach: UInt64, in watch: UInt64, _ hearing: (String, Heard) -> Heard) {
-        precondition(watch <= watches)
-        guard watch == watches, let index = reaches.firstIndex(where: { $0.id == reach }),
-            case .watching(let core, let heard) = reaches[index].wire
-        else { return }
-        reaches[index].wire = .watching(core: core, heard: hearing(reaches[index].host, heard))
-        regather()
-    }
 }
 
 extension Heard {
@@ -350,15 +368,6 @@ private func visit(kept: Any) -> Visit? {
     return Visit(machine: machine, terminal: terminal, at: seen)
 }
 
-func reason(_ error: Error) -> String {
-    switch error {
-    case Unanswered.Refused(let why), Unanswered.InDoubt(let why):
-        why
-    default:
-        error.localizedDescription
-    }
-}
-
 nonisolated private final class Watcher: Observer {
     private let luned: Luned
     private let reach: UInt64
@@ -374,7 +383,7 @@ nonisolated private final class Watcher: Observer {
         Task { @MainActor in luned.changed(telling, of: reach, in: watch) }
     }
 
-    func lost(why: String) {
+    func lost(why: Explained) {
         Task { @MainActor in luned.lost(why, of: reach, in: watch) }
     }
 }

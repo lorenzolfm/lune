@@ -54,6 +54,8 @@ lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
+lune journal note "<text>"
+lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
@@ -135,7 +137,10 @@ lune update [--mux]
   timeout with a captured session, `resume` continues the same session while
   `retry` starts the stage over. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
-  records why the step is blocked so the flow pauses with that reason when the step ends.
+  records a blocker the agent cannot fix and pauses the flow when the step ends.
+  In the final message, mention any check deferred to CI because it needs another platform.
+  If the rebase helper reports a blocker, finish the rebase and use `resume` to verify
+  and push it. A paused land stage cannot be skipped.
   Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
@@ -163,13 +168,28 @@ lune update [--mux]
   paused (with why), resumed, retried, taken over, aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
-  issues filed, and a `lune start --ship` that started no flow (with why).
+  issues filed, a `lune start --ship` that started no flow (with why),
+  orchestrators' notes, and needs opened and done.
   `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
   `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
-  `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
+  `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
+  `orchestrator_note`, `needs_you` or `needs_you_done`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
+  `lune journal note "<text>"` writes an `orchestrator_note` for the project of
+  the folder it runs in (`main` in any other folder): what a pass started,
+  resumed, filed, landed and is blocked on, in at most 1024 bytes.
+- `needs` asks the user for what only they can do: `lune needs "<what>" --do
+  "<exact action>"` opens a need for the project of the folder it runs in
+  (`main` elsewhere), journals it as `needs_you`, and reads "<project> needs
+  you: <what>" aloud once. The same words for the same project again, on any
+  later pass, find it open and say nothing. lune shows the open ones in the
+  Dashboard's Needs you and the tray until `lune needs --done <id>` clears
+  one (`needs_you_done`; ids are per machine, so `--on <machine>` clears one
+  that machine keeps). `lune needs` alone lists the open ones, with ids, on
+  this machine and every other one reached (`--on` reads one, `--json` prints
+  one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
   Code session, whether it speaks its answers, whether it is hands-free (**Talk**
@@ -191,7 +211,8 @@ lune update [--mux]
   in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
   in its own state folder (`--harness` picks the harness; Claude Code by default). Its
   brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
-  `main.md`, and luned paces passes on `orchestrators.pass_secs` in `config.toml`
+  `main.md`, and tells it to follow the `lune-orchestrator` skill. luned paces
+  passes on `orchestrators.pass_secs` in `config.toml`
   (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
   orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
   leaves the view open.

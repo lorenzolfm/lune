@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"session"}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"cat README.md","description":"Print the README"},"caller":{"type":"direct"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"tool_use_id":"call_1","type":"tool_result","content":"# Sunrise\nThe morning build opens at 08:00 UTC.","is_error":false}]},"tool_use_result":{"stdout":"# Sunrise\nThe morning build opens at 08:00 UTC.","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false}}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"call_2","name":"Bash","input":{"command":"cat schedule.txt","description":"Check for a separate schedule file"},"caller":{"type":"direct"}}]}}
+{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","content":"Exit code 1\ncat: schedule.txt: No such file or directory","is_error":true,"tool_use_id":"call_2"}]},"tool_use_result":"Error: Exit code 1\ncat: schedule.txt: No such file or directory"}
+{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"- **Build time:** the morning build opens at 08:00 UTC.\n- **Schedule:** `schedule.txt` does not exist (`No such file or directory`)."}]}}
+{"type":"result","subtype":"success","result":"- **Build time:** the morning build opens at 08:00 UTC.\n- **Schedule:** `schedule.txt` does not exist (`No such file or directory`).","is_error":false}
