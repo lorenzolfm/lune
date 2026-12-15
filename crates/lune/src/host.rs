@@ -11608,6 +11608,14 @@ impl App {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
             Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
+            Picked::FilterProject { on, project } => {
+                self.give(
+                    SplitSide::Sidebar(self.pane.side().sidebar_browsing()),
+                    None,
+                    wall,
+                );
+                self.sidebar.filter_project(on, project, wall);
+            }
             Picked::Go { on, place } => match self.go(&on, &place, wall) {
                 Navigated::Shown => {
                     self.give(self.pane.side().session(ViewMode::Insert), None, wall);
@@ -18536,6 +18544,45 @@ mod tests {
                 })),
             }),
             ..Host::default()
+        }
+    }
+
+    #[test]
+    fn projects_picker_changes_the_sidebar_filter_and_p_clears_it() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        for (choose, hidden) in [("mux", "lune"), ("lune", "mux")] {
+            let (code, modifiers) = crate::actions::PROJECTS;
+            assert!(app.key(&KeyEvent::new(code, modifiers), now));
+            for c in choose.chars() {
+                assert!(app.key(&KeyEvent::from(KeyCode::Char(c)), now));
+            }
+            assert!(app.key(
+                &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                now
+            ));
+            assert!(app.over.is_none());
+            assert!(app.pane.is_sidebar());
+            let shown = sidebar_text(&mut app, now);
+            assert!(shown.contains(&format!("Filter · {choose}")), "{shown}");
+            assert!(
+                shown.contains(&format!("{} {choose}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+            assert!(
+                !shown.contains(&format!("{} {hidden}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+        }
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('p')), now));
+        let shown = sidebar_text(&mut app, now);
+        assert!(!shown.contains("Filter ·"), "{shown}");
+        for name in ["lune", "mux"] {
+            assert!(
+                shown.contains(&format!("{} {name}", crate::icons::PROJECT)),
+                "{shown}"
+            );
         }
     }
 

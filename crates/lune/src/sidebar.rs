@@ -4157,6 +4157,8 @@ pub struct SidebarState {
     due: Option<SystemTime>,
     anomalies: Troubles,
     showing: Showing,
+    project_filter: Option<(Machine, ProjectId)>,
+    all_reviews: Vec<ReviewEntry>,
     flows: Sheet<FlowEntry>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
@@ -4901,6 +4903,10 @@ impl Sidebar {
         self.edit(|state| state.light_place(on, place, wall));
     }
 
+    pub fn filter_project(&mut self, on: Machine, project: ProjectId, wall: SystemTime) {
+        self.edit(|state| state.set_project_filter(Some((on, project)), wall));
+    }
+
     pub fn light_making(&mut self, menu: MenuId) {
         self.edit(|state| state.light_making(menu));
     }
@@ -5445,6 +5451,8 @@ impl SidebarState {
             due: None,
             anomalies: Troubles::default(),
             showing: Showing::Work,
+            project_filter: None,
+            all_reviews: Vec::new(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
@@ -5517,6 +5525,14 @@ impl SidebarState {
             self.folds.listed(machine, &live);
         }
         self.host = Some(host);
+        if let Some((on, project)) = &self.project_filter {
+            let machine = self.shelves.iter().find(|shelf| shelf.machine == *on);
+            if machine.is_none_or(|shelf| shelf.kept().is_some() && shelf.known(*project).is_none())
+            {
+                self.project_filter = None;
+            }
+            self.refresh_reviews();
+        }
         self.away = None;
         self.reran();
         self.rebuild(wall);
@@ -6976,6 +6992,9 @@ impl SidebarState {
             let named = machine.destination().map(ToString::to_string);
             let agents = seen.seated();
             for known in seen.projects {
+                if !self.includes_project(&machine, known.project.id()) {
+                    continue;
+                }
                 if orchestrators.len() < OrchestratorEntry::LIMIT
                     && let Some(entry) = self.orchestrator_entry(&machine, known, &agents)
                 {
@@ -7052,8 +7071,81 @@ impl SidebarState {
         None
     }
 
+    fn includes_project(&self, on: &Machine, project: ProjectId) -> bool {
+        self.project_filter
+            .as_ref()
+            .is_none_or(|(machine, id)| machine == on && *id == project)
+    }
+
+    fn set_project_filter(&mut self, filter: Option<(Machine, ProjectId)>, wall: SystemTime) {
+        self.project_filter = filter;
+        self.refresh_reviews();
+        self.rebuild(wall);
+    }
+
+    fn toggle_project_filter(&mut self, wall: SystemTime) -> Asked {
+        let project = if self.project_filter.is_some() {
+            None
+        } else {
+            let selected = match self.showing {
+                Showing::Work => self
+                    .lit_spot()
+                    .and_then(|spot| Some((spot.machine(), spot.place()?.listed().project()))),
+                Showing::Flows => self
+                    .flows
+                    .lit()
+                    .map(|entry| (entry.on.clone(), entry.at.project.id())),
+                Showing::Orchestrators => self
+                    .orchestrators
+                    .lit()
+                    .map(|entry| (entry.on.clone(), entry.worktree.project.id())),
+                Showing::Reviews => None,
+            };
+            let Some(selected) = selected else {
+                return Asked::Shortcut(Shortcut::Projects);
+            };
+            Some(selected)
+        };
+        self.set_project_filter(project, wall);
+        Asked::Nothing
+    }
+
     fn listed_reviews(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
-        self.reviews.set(sections::sorted_reviews(saved));
+        self.all_reviews = sections::sorted_reviews(saved);
+        self.refresh_reviews();
+    }
+
+    fn refresh_reviews(&mut self) {
+        let Some((on, project)) = &self.project_filter else {
+            self.reviews.set(self.all_reviews.clone());
+            return;
+        };
+        let mut pages = Vec::new();
+        if let Some(seen) = self.seen(on)
+            && let Some(known) = seen.projects.iter().find(|it| it.project.id() == *project)
+        {
+            let pulls = pull_requests(seen.pull_requests);
+            let watched: Vec<_> = seen
+                .watched_reviews
+                .iter()
+                .filter_map(|raw| WatchedReviewRow::of_api(raw).ok())
+                .collect();
+            for worktree in known.worktrees() {
+                let pull = pulls.get(worktree.folder.as_str());
+                if let Some(page) = pull.and_then(|pr| GitHubPullPage::of(pr.page.clone()).ok()) {
+                    pages.push(page);
+                } else if let Some(review) = find_watched_review(&watched, pull, &worktree.folder) {
+                    pages.push(review.pr.clone());
+                }
+            }
+        }
+        self.reviews.set(
+            self.all_reviews
+                .iter()
+                .filter(|entry| pages.contains(&entry.saved.pr))
+                .cloned()
+                .collect(),
+        );
     }
 
     fn showing(&self) -> Showing {
@@ -7307,6 +7399,7 @@ impl SidebarState {
         let mut finished: HashMap<(Machine, Key), SystemTime> = HashMap::new();
         let mut view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>> =
             HashMap::new();
+        let all_projects = self.project_filter.is_none();
         let mut counts = Counts::default();
         let mut rows = Vec::new();
         let mut best: Option<(Spot, Fit)> = None;
@@ -7362,7 +7455,7 @@ impl SidebarState {
                 }
             }
             if projects.is_empty() {
-                if finder.is_none() {
+                if finder.is_none() && all_projects {
                     rows.push(Row::Machine {
                         machine,
                         name,
@@ -7372,7 +7465,8 @@ impl SidebarState {
                 }
                 continue;
             }
-            let machine_folded = finder.is_none() && self.folds.contains(Fold::Machine(&machine));
+            let machine_folded =
+                all_projects && finder.is_none() && self.folds.contains(Fold::Machine(&machine));
             let mut machine_rows = Vec::new();
             let mut machine_titles: HashMap<WorktreeId, BTreeMap<ViewId, String>> = HashMap::new();
             let (mut machine_tally, mut machine_here) = (Tally::default(), false);
@@ -7391,13 +7485,10 @@ impl SidebarState {
                 })
                 .unwrap_or_default();
             let mut main_orchestrator: Option<Row> = None;
-            counts.projects += projects
-                .iter()
-                .filter(|known| !known.is_main_orchestrator_only())
-                .count();
             for known in projects {
                 let listed = known.listed();
                 let project = known.project.id();
+                let visible = self.includes_project(&machine, project);
                 let folded = self.folds.contains(Fold::Project(&machine, project));
                 let colour = colour_of(project);
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
@@ -7409,7 +7500,6 @@ impl SidebarState {
                     let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
                     let mut titles = BTreeMap::new();
                     for terminal in worktree.found() {
-                        counts.views += 1;
                         let key = listed.key(terminal.id);
                         let here = here_key.as_ref().is_some_and(|(at_machine, at_key)| {
                             *at_machine == machine && *at_key == key
@@ -7512,7 +7602,6 @@ impl SidebarState {
                         }
                     }
                     for sleeping in worktree.sleeping() {
-                        counts.views += 1;
                         let replaced = titles.insert(sleeping.id, sleeping.label());
                         assert!(
                             replaced.is_none(),
@@ -7541,16 +7630,21 @@ impl SidebarState {
                             }
                         }
                     }
-                    counts.views += worktree
-                        .views
-                        .iter()
-                        .filter(|view| matches!(view, KnownView::NonTerminal { .. }))
-                        .count();
+                    let titled_views = titles.len();
                     let replaced = machine_titles.insert(worktree.place.worktree, titles);
                     assert!(
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
+                    if !visible {
+                        continue;
+                    }
+                    counts.views += titled_views
+                        + worktree
+                            .views
+                            .iter()
+                            .filter(|view| matches!(view, KnownView::NonTerminal { .. }))
+                            .count();
                     if main_only {
                         assert!(
                             by_view.is_empty(),
@@ -7572,6 +7666,10 @@ impl SidebarState {
                     counts.shell += tally.shell;
                     worktrees.push((worktree, by_view, tally, watch_badge));
                 }
+                if !visible {
+                    continue;
+                }
+                counts.projects += usize::from(!main_only);
                 let pinned_tally = |pinned: Option<&PinnedOrchestrator<'_>>| match pinned {
                     Some(PinnedOrchestrator::Live { shows, .. }) => {
                         Tally::of(std::slice::from_ref(shows), None, false)
@@ -7947,23 +8045,25 @@ impl SidebarState {
             if finder.is_some() && machine_rows.is_empty() {
                 continue;
             }
-            let heads = Heads::Projects {
-                folded: machine_folded.then_some(machine_tally.loudest),
-                here: machine_here,
-                badge: Badge::of(machine_tally, machine_folded),
-            };
-            rows.push(Row::Machine {
-                machine,
-                name,
-                away,
-                heads,
-            });
+            if all_projects {
+                let heads = Heads::Projects {
+                    folded: machine_folded.then_some(machine_tally.loudest),
+                    here: machine_here,
+                    badge: Badge::of(machine_tally, machine_folded),
+                };
+                rows.push(Row::Machine {
+                    machine,
+                    name,
+                    away,
+                    heads,
+                });
+            }
             rows.append(&mut machine_rows);
         }
         self.anomalies.done();
-        if finder.is_none() {
+        if finder.is_none() && all_projects {
             assert!(!rows.is_empty(), "this machine always has a row");
-        } else if best.is_none() && typos == Typos::None {
+        } else if finder.is_some() && best.is_none() && typos == Typos::None {
             return Rebuilt::Unfound;
         }
         let seek = self.modes.take_search_seek();
@@ -8378,6 +8478,9 @@ impl SidebarState {
         if !self.modes.is_idle() {
             return;
         }
+        if !self.includes_project(on, place.listed().project()) {
+            return;
+        }
         let spot = Spot::on(on, place.clone());
         let at = if let Some(at) = self.row_of(&spot) {
             at
@@ -8612,6 +8715,9 @@ impl SidebarState {
         }
         let machine = spot.machine();
         if folding == Folding::Machine {
+            if self.project_filter.is_some() {
+                return;
+            }
             let (_, _, heads) = self.machine_row(&machine);
             if heads == Heads::Nothing {
                 return;
@@ -8815,8 +8921,12 @@ impl SidebarState {
                 Some(Top::Last) => self.end(true),
                 Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
                 Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
-                Some(Top::Chord(SidebarChord::Close | SidebarChord::Yank) | Top::Insert)
-                    if key.is_repeat() => {}
+                Some(
+                    Top::Chord(SidebarChord::Close | SidebarChord::Yank)
+                    | Top::Insert
+                    | Top::FilterProject,
+                ) if key.is_repeat() => {}
+                Some(Top::FilterProject) => return self.toggle_project_filter(wall),
                 Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
                 Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
@@ -8890,6 +9000,7 @@ impl SidebarState {
             KeyCode::Enter if key.is_repeat() => Asked::Nothing,
             KeyCode::Enter => self.enter_section(),
             KeyCode::Char(c) => match Top::of(c) {
+                Some(Top::FilterProject) => return None,
                 Some(
                     Top::Chord(SidebarChord::Close)
                     | Top::Command(
@@ -10051,7 +10162,8 @@ impl SidebarState {
     }
 
     fn place_making(&mut self) {
-        let searching = matches!(self.modes.mode(), Mode::Search(_));
+        let show_makings =
+            self.project_filter.is_none() && !matches!(self.modes.mode(), Mode::Search(_));
         self.rows.retain(|row| !matches!(row, Row::Making { .. }));
         let unmade = match &self.making_here {
             Some(MakingHere::Unmade(menu, unmade)) => {
@@ -10083,7 +10195,7 @@ impl SidebarState {
         makings.sort_by_key(|(menu, ..)| *menu);
         let made = makings.len();
         assert!(made <= MAKINGS_MAX + 1, "a bounded number are made at once");
-        if !searching {
+        if show_makings {
             for (_, on, row) in makings {
                 if self.rows.len() >= ROWS_MAX {
                     break;
@@ -10123,7 +10235,7 @@ impl SidebarState {
             .filter(|row| matches!(row, Row::Making { .. }));
         let rowed = rowed.count();
         assert!(rowed <= made, "a making has one row at most");
-        if !searching && self.rows.len() < ROWS_MAX {
+        if show_makings && self.rows.len() < ROWS_MAX {
             assert_eq!(rowed, made, "each making has its row");
         }
         if let Some(Spot::Making(_, menu)) = &self.here_row {
@@ -12220,7 +12332,10 @@ impl SidebarState {
                 Style::new().add_modifier(Modifier::DIM),
             ));
         } else if self.rows.is_empty() && self.showing == Showing::Work {
-            assert!(self.typed(), "only a search hides this machine's row");
+            assert!(
+                self.typed() || self.project_filter.is_some(),
+                "a filter or search can hide every row"
+            );
             lines.push(Line::styled(
                 " no match",
                 Style::new().add_modifier(Modifier::DIM),
@@ -12420,6 +12535,18 @@ impl SidebarState {
         spinner_frame: SpinnerFrame,
     ) -> (Notes, Spots<aloud::Button>) {
         let mut notes = Notes::default();
+        if let Some((on, project)) = &self.project_filter {
+            let name = shelf(&self.shelves, on)
+                .iter()
+                .find(|known| known.project.id() == *project)
+                .map_or("unavailable", |known| known.listed().name().as_str());
+            let label = match on {
+                Machine::Local => name.to_owned(),
+                Machine::Remote(destination) => format!("{name} on {destination}"),
+            };
+            let line = cut(&format!(" Filter · {label} · p clears"), width);
+            notes.push_line(Line::styled(line, Style::new().fg(ACCENT)));
+        }
         for repository in self.filing.values().take(FILING_MAX) {
             let filing = format!("Filing an issue in {repository}…");
             notes.wait(&filing, width, Style::new().fg(NAME), spinner_frame);
@@ -29411,6 +29538,113 @@ mod tests {
 
     fn pressed(sidebar: &mut Sidebar, code: KeyCode) -> Asked {
         sidebar.key(&KeyEvent::from(code), moment(160_000))
+    }
+
+    #[test]
+    fn project_filter_scopes_rows_counts_search_and_sections() {
+        let mut host = orchestrator_host();
+        for (project, folder, number) in [(20, "/w/lune/feat", 7), (30, "/w/garimpo/main", 8)] {
+            flow_in(
+                host.projects.as_mut(),
+                project,
+                0,
+                api::FlowBadgeKind::ConfirmMerge,
+                "2/3 merge",
+            );
+            checked_out(
+                &mut host.git_statuses,
+                &mut host.pull_requests,
+                folder,
+                "main",
+                Some((
+                    open_pull_state(false),
+                    &format!("https://github.com/o/r/pull/{number}"),
+                )),
+            );
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let place = tab_view_of("lune", 20, 1, 12);
+        sidebar.light(Spot::Local(place.clone()));
+        type_in(&mut sidebar, "p");
+        let project = ProjectId::of(20).unwrap();
+        assert_eq!(lit_place(&sidebar), Some(place));
+        assert_eq!(sidebar.counts.projects, 1);
+        assert_eq!(sidebar.counts.views, 4);
+        assert!(
+            sidebar
+                .rows
+                .iter()
+                .all(|row| row.spot().place().unwrap().listed().project() == project)
+        );
+        assert!(
+            sidebar
+                .view_titles(&Machine::Local, tab_of(30, 0))
+                .is_some()
+        );
+        type_in(&mut sidebar, "/garimpo");
+        assert!(sidebar.rows.is_empty());
+        assert!(drawn_whole(&mut sidebar, 48, 24).contains("no match"));
+        pressed(&mut sidebar, KeyCode::Esc);
+        sidebar.reviews_listed(vec![
+            saved_review(7, lune_domain::reviews::ReviewStage::Findings),
+            saved_review(8, lune_domain::reviews::ReviewStage::Findings),
+        ]);
+        type_in(&mut sidebar, "2");
+        assert_eq!(sidebar.flows.entries().len(), 1);
+        assert_eq!(sidebar.flows.lit().unwrap().at.project.id(), project);
+        assert_eq!(sidebar.section_counts().flows, 1);
+        type_in(&mut sidebar, "3");
+        assert_eq!(sidebar.reviews.entries().len(), 1);
+        assert_eq!(
+            sidebar.reviews.lit().unwrap().saved.pr.number(),
+            github::PullNumber::of(7).unwrap()
+        );
+        type_in(&mut sidebar, "5");
+        assert_eq!(sidebar.orchestrators.entries().len(), 1);
+        assert_eq!(
+            sidebar.orchestrators.lit().unwrap().worktree.project.id(),
+            project
+        );
+        kept_of(&mut host)
+            .projects
+            .retain(|p| p.id != project.get());
+        sidebar.hear(host);
+        assert!(sidebar.project_filter.is_none());
+        assert_eq!(sidebar.reviews.entries().len(), 2);
+        assert_eq!(sidebar.orchestrators.entries().len(), 2);
+    }
+
+    #[test]
+    fn project_filter_keeps_equal_ids_and_names_on_different_machines_apart() {
+        let same = |program| session("same", 10, vec![view(1, 0, "/w/main", program)]);
+        let mut heard = host(vec![same("fish")], Vec::new());
+        heard
+            .remotes
+            .push(remote("nixos", up(vec![same("htop")], Vec::new())));
+        let mut sidebar = fresh();
+        sidebar.hear(heard.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Remote(nixos(), view_of("same", 10, 1)));
+        type_in(&mut sidebar, "p");
+        let on = Machine::Remote(nixos());
+        assert_eq!(sidebar.counts.projects, 1);
+        assert!(sidebar.rows.iter().all(|row| row.spot().is_on(&on)));
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("same on nixos"), "{shown}");
+        let Some(Reached::Host(far)) = &mut heard.remotes[0].reached else {
+            panic!("nixos is connected");
+        };
+        far.projects = Some(projects_of(vec![session(
+            "renamed",
+            10,
+            vec![view(1, 0, "/w/main", "htop")],
+        )]));
+        sidebar.hear(heard);
+        assert!(drawn_whole(&mut sidebar, 48, 24).contains("renamed on nixos"));
+        type_in(&mut sidebar, "p");
+        assert_eq!(sidebar.counts.projects, 2);
     }
 
     #[test]
