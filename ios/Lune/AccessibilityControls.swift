@@ -18,6 +18,7 @@ struct PromptedTextField: View {
 
     var body: some View {
         TextField(label, text: $text, prompt: prompt.map { Text($0) }, axis: axis)
+            .accessibilityLabel(label)
     }
 }
 
