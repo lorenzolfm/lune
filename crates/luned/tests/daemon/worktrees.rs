@@ -615,6 +615,56 @@ fn start_refuses_corrupt_agent_file_without_harness_override() {
 }
 
 #[test]
+fn a_ship_start_github_refuses_for_its_rate_limit_fails_saying_so_and_is_journaled() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main) = (clone.join(".bare"), clone.join("main"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let resets = crate::flows::unix_now() + 600;
+    host.gh.graphql_resets_at(resets);
+    host.gh.limit_every_ask();
+    let clock = lune_domain::flows::utc_clock(resets + luned::github_quota::RESET_SPARE_SECS);
+
+    let link = "https://github.com/o/n/pull/1204";
+    let ran = started_args(
+        host,
+        &main,
+        &["start", link, "--ship", "--harness", "claude"],
+    );
+    let why = refused(&ran);
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).is_empty(),
+        "no folder is printed where no flow started"
+    );
+    assert!(
+        why.starts_with(&format!("lune: no flow started on {link}: ")),
+        "{why}"
+    );
+    assert!(why.contains("API rate limit already exceeded"), "{why}");
+    assert!(
+        why.ends_with(&format!(
+            "GitHub's rate limit stops it until {clock} UTC, so start it again then"
+        )),
+        "{why}"
+    );
+    let events = crate::journal::journal(host.vars(), &["--kind", "flow_not_started"]);
+    let [event] = events.as_slice() else {
+        panic!("one flow_not_started is journaled: {events:?}");
+    };
+    let reason = event["reason"].as_str().unwrap();
+    assert_eq!(format!("lune: {reason}"), why);
+}
+
+#[test]
 fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it() {
     let owned = Owned::new();
     let host = &owned.host;

@@ -37,6 +37,7 @@ pub mod links;
 pub mod log;
 mod machine;
 pub mod mux;
+pub mod needs;
 pub mod orchestrators;
 mod osc_7501;
 mod owns;
@@ -91,6 +92,7 @@ pub use daemon::{
 };
 pub use folder::Refusal;
 pub use git::{REPOSITORY_VARS as GIT_REPOSITORY_VARS, ReviewWorktreeSnapshot, local as local_git};
+pub use github::quota as github_quota;
 pub use headless::{AnswerWith, NonEmpty, OneAnswer, one_answer};
 pub use keeps::KEPT;
 pub use layouts::RESTORE_PAUSE;

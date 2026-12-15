@@ -1821,6 +1821,7 @@ mod tests {
             )),
             held_views: Arc::new(Ok(Vec::new())),
             watched_reviews: Arc::new(Vec::new()),
+            needs: Arc::new(Vec::new()),
         }
     }
 

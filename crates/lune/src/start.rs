@@ -9,6 +9,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowMode;
 use lune_domain::projects::{Access, Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
+use luned::journal::{self, Kind, Noted};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
@@ -462,7 +463,47 @@ enum Left {
 }
 
 pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
-    finish_started(started(what, how, path), path)
+    let started = started(what, how, path);
+    let started = match (how, started) {
+        (Mode::Ship(_), Err(why)) => {
+            let why = format!("no flow started on {what}: {}", limit_hint(why));
+            note_not_started(None, &why);
+            Err(why)
+        }
+        (_, started) => started,
+    };
+    finish_started(started, path)
+}
+
+fn limit_hint(why: String) -> String {
+    if !lune_domain::flows::is_github_rate_limit(&why) {
+        return why;
+    }
+    let Ok(quotas) = luned::github_quota::read_within(luned::github_quota::READ_SOON) else {
+        return format!("{why}; GitHub's rate limit stops it, so start it again once that resets");
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock reads after 1970")
+        .as_secs();
+    let resets_at_secs = luned::github_quota::resets_at(&why, Some(quotas), now_secs);
+    let resets = lune_domain::flows::utc_clock(resets_at_secs);
+    format!("{why}; GitHub's rate limit stops it until {resets} UTC, so start it again then")
+}
+
+fn note_not_started(folder: Option<&Path>, why: &str) {
+    let mut noted = Noted::of(Kind::FlowNotStarted).reason(why);
+    if let Some(folder) = folder {
+        noted = noted.worktree(&folder.display().to_string());
+    }
+    if let Err(unkept) = journal::note_by_lune(noted) {
+        eprintln!("lune: the journal keeps no word that no flow started: {unkept}");
+    }
+}
+
+fn no_flow(folder: &Path, why: String) -> Left {
+    note_not_started(Some(folder), &why);
+    Left::Unfinished(why)
 }
 
 pub fn review(
@@ -602,13 +643,19 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
                             there
                         };
                         let left = ship.map_or(Left::Done, |opts| {
-                            start_ship_flow(path, worktree, opts, None, &folder.display())
+                            start_ship_flow(path, worktree, opts, None, &folder)
                         });
                         Started::Worktree {
                             worktree,
                             folder,
                             left,
                         }
+                    }
+                    Landing::Unopened(_) if ship.is_some() => {
+                        return Err(format!(
+                            "{} is a clone with no worktree: start a branch in it",
+                            folder.display()
+                        ));
                     }
                     Landing::Unopened(_) => Started::Project { folder },
                 },
@@ -622,7 +669,7 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
             let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
-                start_ship_flow(path, worktree, opts, None, &branch.as_str())
+                start_ship_flow(path, worktree, opts, None, &folder)
             });
             Ok(Started::Worktree {
                 worktree,
@@ -643,8 +690,9 @@ fn start_ship_flow(
     worktree: WorktreeId,
     options: &ShipOptions,
     prompt: Option<String>,
-    label: &dyn std::fmt::Display,
+    folder: &Path,
 ) -> Left {
+    let label = folder.display();
     match flow::start_on(
         path,
         worktree,
@@ -654,8 +702,15 @@ fn start_ship_flow(
         prompt,
         &options.skills,
     ) {
-        Ok(_) => Left::Done,
-        Err(why) => Left::Unfinished(format!("no flow started on {label}: {why}")),
+        Ok(Some(_)) => Left::Done,
+        Ok(None) => no_flow(
+            folder,
+            format!("no flow started on {label}: luned started none and said so"),
+        ),
+        Err(why) => no_flow(
+            folder,
+            format!("no flow started on {label}: {}", limit_hint(why)),
+        ),
     }
 }
 
@@ -716,13 +771,13 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
     let left = match &resolved {
         ResolvedLink::Ship { link, options } => {
             if let Some(off) = off {
-                Left::Noted(format!(
-                    "{} is {off}, so no flow starts there",
-                    folder.display()
-                ))
+                no_flow(
+                    &folder,
+                    format!("{} is {off}, so no flow starts there", folder.display()),
+                )
             } else {
                 let prompt = link.is_issue().then(|| format!("{TACKLE} {}", link.url()));
-                start_ship_flow(path, worktree, options, prompt, &tab)
+                start_ship_flow(path, worktree, options, prompt, &folder)
             }
         }
         ResolvedLink::Review {

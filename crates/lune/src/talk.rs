@@ -78,6 +78,8 @@ const SETTINGS: &str = r#"{
       "Bash(lune talk)",
       "Bash(lune talk --briefed)",
       "Bash(lune journal:*)",
+      "Bash(lune needs)",
+      "Bash(lune needs --json)",
       "Bash(lune flow list:*)",
       "Bash(lune flow status:*)",
       "Bash(lune agents:*)",

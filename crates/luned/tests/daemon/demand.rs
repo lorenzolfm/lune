@@ -1110,6 +1110,34 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in lists no orchestrators"))
     }
 
+    async fn note_journal(
+        &self,
+        _: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn need_you(
+        &self,
+        _: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn need_done(
+        &self,
+        _: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn list_needs(
+        &self,
+        _: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

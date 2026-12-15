@@ -341,6 +341,11 @@ pub enum Command {
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
     OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -408,6 +413,7 @@ pub struct Local {
     pub projects: Arc<api::projects::Held>,
     pub held_views: Arc<Result<Vec<HeldView>, String>>,
     pub watched_reviews: Arc<Vec<api::WatchedReview>>,
+    pub needs: Arc<Vec<api::Need>>,
 }
 
 impl Local {
@@ -438,6 +444,7 @@ impl Local {
             forwards,
             watched_reviews: (*self.watched_reviews).clone(),
             github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: (*self.needs).clone(),
         }
     }
 
@@ -456,6 +463,7 @@ impl Local {
                 held: Some((*self.projects).clone()),
             }),
             watched_reviews: (*self.watched_reviews).clone(),
+            needs: (*self.needs).clone(),
         }
     }
 }
@@ -897,6 +905,7 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -913,6 +922,7 @@ impl Known {
             projects: Arc::new(api::projects::Held::Unkept(initial_projects.to_owned())),
             held_views: Arc::new(Err(initial_projects.to_owned())),
             watched_reviews: Arc::new(Vec::new()),
+            needs: Arc::new(Vec::new()),
         };
         let known = Known {
             found: Scan {
@@ -957,6 +967,7 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1267,6 +1278,19 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::OrchestratorStatuses(now) => {
                 known.orchestrators = now;
                 known.update_projects();
+            }
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                    known.needs = needs;
+                    known.update_needs(Some(SystemTime::now()));
+                } else if needs == known.needs {
+                    known.retry_flows_if_owed();
+                } else {
+                    known.needs = needs;
+                    known.update_needs(None);
+                }
             }
             Command::WorktreeForPull {
                 pr,
@@ -1964,6 +1988,7 @@ impl Known {
             projects: Arc::new(self.built_projects()),
             held_views: Arc::new(self.built_held_views()),
             watched_reviews: Arc::new(self.watched_reviews.clone()),
+            needs: Arc::new(self.needs.clone()),
         }
     }
 
@@ -2499,6 +2524,27 @@ impl Known {
         }
         let mut next = (*self.local).clone();
         next.watched_reviews = Arc::new(self.watched_reviews.clone());
+        self.publish_local(next);
+    }
+
+    fn update_needs(&mut self, sayings_at: Option<SystemTime>) {
+        self.retry_flows_if_owed();
+        let fresh_sayings = sayings_at.and_then(|now| {
+            self.sayings.prune(now);
+            let fresh = self.sayings.fresh(now);
+            (fresh != *self.local.sayings).then_some(fresh)
+        });
+        let needs_changed = self.needs != *self.local.needs;
+        if !needs_changed && fresh_sayings.is_none() {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        if needs_changed {
+            next.needs = Arc::new(self.needs.clone());
+        }
+        if let Some(fresh) = fresh_sayings {
+            next.sayings = Arc::new(fresh);
+        }
         self.publish_local(next);
     }
 
