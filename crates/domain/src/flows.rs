@@ -381,9 +381,66 @@ impl From<ImplementPrompt> for StepPromptText {
     }
 }
 
+pub const BUILTIN_CORRECTNESS_REVIEW: &str = "correctness-review";
+
+pub const BUILTIN_STATE_INVARIANTS_REVIEW: &str = "state-invariants-review";
+
+const BUILTIN_CORRECTNESS_REVIEW_MD: &str =
+    include_str!("../../../skills/correctness-review/SKILL.md");
+
+const BUILTIN_STATE_INVARIANTS_REVIEW_MD: &str =
+    include_str!("../../../skills/state-invariants-review/SKILL.md");
+
+const fn has_nul_byte(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    !BUILTIN_CORRECTNESS_REVIEW_MD.is_empty(),
+    "built-in correctness review prompt is non-empty"
+);
+const _: () = assert!(
+    !BUILTIN_STATE_INVARIANTS_REVIEW_MD.is_empty(),
+    "built-in state invariants review prompt is non-empty"
+);
+const _: () = assert!(!has_nul_byte(BUILTIN_CORRECTNESS_REVIEW_MD.as_bytes()));
+const _: () = assert!(!has_nul_byte(BUILTIN_STATE_INVARIANTS_REVIEW_MD.as_bytes()));
+const _: () = assert!(
+    BUILTIN_CORRECTNESS_REVIEW_MD.len() + BUILTIN_STATE_INVARIANTS_REVIEW_MD.len()
+        < STEP_PROMPT_BYTES_MAX
+);
+
+fn strip_skill_frontmatter(raw: &'static str) -> &'static str {
+    let body = raw
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map_or(raw, |(_, after)| after);
+    body.trim()
+}
+
+#[must_use]
+pub fn builtin_review_prompt(skill: &str) -> Option<&'static str> {
+    match skill {
+        BUILTIN_CORRECTNESS_REVIEW => Some(strip_skill_frontmatter(BUILTIN_CORRECTNESS_REVIEW_MD)),
+        BUILTIN_STATE_INVARIANTS_REVIEW => {
+            Some(strip_skill_frontmatter(BUILTIN_STATE_INVARIANTS_REVIEW_MD))
+        }
+        _ => None,
+    }
+}
+
 #[must_use]
 pub fn default_skill_label(skill: &str) -> &str {
     match skill {
+        BUILTIN_CORRECTNESS_REVIEW => "correctness",
+        BUILTIN_STATE_INVARIANTS_REVIEW => "state-invariants",
         "make-illegal-states-unrepresentable" => "illegal-states",
         "thermo-nuclear-review" => "thermo-nuclear",
         other => other,
@@ -394,8 +451,8 @@ pub fn default_skill_label(skill: &str) -> &str {
 pub fn default_review_skills() -> ReviewSkills {
     let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
     ReviewSkills::parse(
-        skill("make-illegal-states-unrepresentable"),
-        vec![skill("thermo-nuclear-review")],
+        skill(BUILTIN_CORRECTNESS_REVIEW),
+        vec![skill(BUILTIN_STATE_INVARIANTS_REVIEW)],
     )
     .expect("built-in default review skills are unique and bounded")
 }
@@ -929,15 +986,6 @@ impl FlowPolicy {
 impl FlowSpec {
     #[must_use]
     pub fn default_spec() -> FlowSpec {
-        let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
-        let review_skills = ReviewSkills::parse(
-            skill("thermo-nuclear-review"),
-            vec![
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
-            ],
-        )
-        .expect("built-in default review skills are unique and bounded");
         FlowSpec {
             name: FLOW_NAME_DEFAULT.to_owned(),
             stages: vec![
@@ -947,7 +995,7 @@ impl FlowSpec {
                 },
                 StageSpec {
                     label: "review".to_owned(),
-                    kind: StageKind::ReviewSkill(review_skills),
+                    kind: StageKind::ReviewSkill(default_review_skills()),
                 },
                 StageSpec {
                     label: "land".to_owned(),
@@ -13266,7 +13314,7 @@ mod tests {
                 .as_ref()
                 .map(ReviewSkills::comma_separated)
                 .as_deref(),
-            Some("thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable")
+            Some("correctness-review, state-invariants-review")
         );
         assert!(matches!(
             effects.as_slice(),
@@ -19047,9 +19095,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr.clone(), head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
 
         let (mut run, effects) = FlowRun::start_review(
             wt(1),
@@ -19072,9 +19121,9 @@ mod tests {
                     ..
                 },
                 ..
-            }] if view_name == "illegal-states" && *artifact == illegal
+            }] if view_name == "correctness" && *artifact == correctness
         ));
-        assert_eq!(run.summary().badge, "1/3 illegal-states");
+        assert_eq!(run.summary().badge, "1/3 correctness");
 
         run.handle(FlowEvent::ViewOpened { view: view(10) });
         let check1 = run.handle(FlowEvent::TerminalExited {
@@ -19087,7 +19136,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(illegal.clone()),
+                stage: ReviewStage::Audit(correctness.clone()),
             }]
         );
 
@@ -19105,12 +19154,12 @@ mod tests {
                 },
                 replaces: Some(replaced),
                 ..
-            }] if view_name == "thermo-nuclear"
-                && *artifact == thermo
+            }] if view_name == "state-invariants"
+                && *artifact == invariants
                 && *replaced == view(10)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Pending)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Pending)]
         ));
-        assert_eq!(run.summary().badge, "2/3 thermo-nuclear");
+        assert_eq!(run.summary().badge, "2/3 state-invariants");
 
         run.handle(FlowEvent::ViewOpened { view: view(11) });
         let check2 = run.handle(FlowEvent::TerminalExited {
@@ -19123,7 +19172,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(thermo.clone()),
+                stage: ReviewStage::Audit(invariants.clone()),
             }]
         );
 
@@ -19143,7 +19192,7 @@ mod tests {
                 ..
             }] if view_name == "triage"
                 && *replaced == view(11)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Produced)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Produced)]
         ));
         assert_eq!(run.summary().badge, "3/3 triage");
 
@@ -19212,9 +19261,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr, head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
         let (mut run, _) = FlowRun::start_review(
             wt(1),
             FlowPolicy::default_policy(),
@@ -19233,7 +19283,7 @@ mod tests {
                 review,
                 artifact,
                 ..
-            } if *review == ctx && *artifact == illegal
+            } if *review == ctx && *artifact == correctness
         )));
         assert!(skipped.iter().any(|effect| matches!(
             effect,
@@ -19244,8 +19294,8 @@ mod tests {
                     ..
                 },
                 ..
-            } if *artifact == thermo
-                && audits == &[(illegal.clone(), AuditOutcome::Skipped), (thermo.clone(), AuditOutcome::Pending)]
+            } if *artifact == invariants
+                && audits == &[(correctness.clone(), AuditOutcome::Skipped), (invariants.clone(), AuditOutcome::Pending)]
         )));
     }
 
@@ -19353,10 +19403,24 @@ mod tests {
         assert_eq!(
             default.default_review_skills(),
             vec![
-                skill("thermo-nuclear-review"),
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
+                skill(BUILTIN_CORRECTNESS_REVIEW),
+                skill(BUILTIN_STATE_INVARIANTS_REVIEW),
             ]
+        );
+        for name in [BUILTIN_CORRECTNESS_REVIEW, BUILTIN_STATE_INVARIANTS_REVIEW] {
+            let prompt = builtin_review_prompt(name).expect("built-in review prompt exists");
+            assert_ne!(prompt, "");
+            assert!(!prompt.starts_with("---"));
+            assert!(!prompt.starts_with('-'));
+        }
+        assert!(builtin_review_prompt("custom-review").is_none());
+        assert_eq!(
+            default_skill_label(BUILTIN_CORRECTNESS_REVIEW),
+            "correctness"
+        );
+        assert_eq!(
+            default_skill_label(BUILTIN_STATE_INVARIANTS_REVIEW),
+            "state-invariants"
         );
 
         let unchanged = default
@@ -19792,12 +19856,9 @@ mod tests {
             panic!("expected combined review stage: {:?}", stages[1].kind);
         };
         assert_eq!(skills, &summary_skills);
-        assert_eq!(skills.primary().as_str(), "thermo-nuclear-review");
+        assert_eq!(skills.primary().as_str(), BUILTIN_CORRECTNESS_REVIEW);
         let extras: Vec<&str> = skills.extra().iter().map(SkillName::as_str).collect();
-        assert_eq!(
-            extras,
-            ["tigerstyle", "make-illegal-states-unrepresentable"]
-        );
+        assert_eq!(extras, [BUILTIN_STATE_INVARIANTS_REVIEW]);
         assert_eq!(stages[2].label.as_str(), "land");
     }
 
@@ -19890,7 +19951,7 @@ mod tests {
         dup_disk["stages"][0]["kind"]["Agent"]["ReviewSkill"]["extra_skills"]
             .as_array_mut()
             .unwrap()
-            .push(serde_json::json!("tigerstyle"));
+            .push(serde_json::json!(BUILTIN_STATE_INVARIANTS_REVIEW));
         assert!(
             serde_json::from_value::<FlowRun>(dup_disk).is_err(),
             "duplicate extra skill on disk fails deserialization"

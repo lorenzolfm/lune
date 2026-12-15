@@ -12509,18 +12509,15 @@ mod tests {
             agent: agents::Harness::ClaudeCode,
             ask: *ask,
             skills: Ok(vec![
-                skill("make-illegal-states-unrepresentable", "Illegal states"),
-                skill("thermo-nuclear-review", "Deep review"),
+                skill("correctness-review", "Correctness review"),
+                skill("state-invariants-review", "State invariants review"),
                 skill("tigerstyle", "TigerStyle"),
             ]),
             default_ship_skills: Ok(None),
         });
         let shown = said(&picker);
-        assert!(
-            shown.contains("[x] /make-illegal-states-unrepresentable"),
-            "{shown}"
-        );
-        assert!(shown.contains("[x] /thermo-nuclear-review"), "{shown}");
+        assert!(shown.contains("[x] /correctness-review"), "{shown}");
+        assert!(shown.contains("[x] /state-invariants-review"), "{shown}");
         assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
         assert!(shown.contains("2 selected"), "{shown}");
 

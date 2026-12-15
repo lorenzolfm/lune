@@ -25,9 +25,9 @@ use lune_domain::flows::{
     FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
-    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
+    SessionId, ShipReviewSkills, SkillName, StackedMember, StepFailure, StepLimits,
+    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
+    TerminalExit, UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -990,6 +990,7 @@ enum StepWork {
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
+        voice_skill: Option<SkillName>,
     },
     FreshReviewFixStage {
         dir: Dir,
@@ -1015,6 +1016,7 @@ enum StepPrompt {
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
+        voice_skill: Option<SkillName>,
     },
     ReviewFixStage {
         dir: Dir,
@@ -1041,6 +1043,7 @@ impl StepPrompt {
                 review,
                 stage,
                 audits,
+                voice_skill,
             } => {
                 let (context, review_dir) = *review;
                 ops::prepare_fresh_review_stage(&review_dir, &stage, &context)?;
@@ -1058,6 +1061,7 @@ impl StepPrompt {
                     &review_dir,
                     &stage,
                     &audits,
+                    voice_skill.as_ref(),
                 )?)?;
                 (prompt, ops::StepLimitsRun::Fresh)
             }
@@ -1674,7 +1678,9 @@ impl Actor {
             .config
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
-        let skills = review_skills.unwrap_or_else(default_review_skills);
+        let skills = review_skills
+            .or_else(|| self.config.review.skills.clone())
+            .unwrap_or_else(default_review_skills);
         let stage_labels: Vec<String> = review_stages_for(&skills, review.has_new_commits())
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
@@ -3296,6 +3302,7 @@ impl Actor {
                                 review: Box::new((review, review_dir)),
                                 stage: review_stage,
                                 audits,
+                                voice_skill: self.config.review.voice_skill.clone(),
                             },
                             Err(why) => {
                                 self.close_step_view(replaces);
@@ -4585,12 +4592,14 @@ impl Actor {
                 review,
                 stage,
                 audits,
+                voice_skill,
             } => (
                 StepPrompt::ReviewStage {
                     dir,
                     review,
                     stage,
                     audits,
+                    voice_skill,
                 },
                 OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
@@ -8062,6 +8071,7 @@ mod tests {
             review: Box::new((review_context.clone(), review_dir.clone())),
             stage: ReviewStage::Audit(illegal),
             audits: audits.clone(),
+            voice_skill: None,
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();
@@ -8070,6 +8080,7 @@ mod tests {
             review: Box::new((review_context, review_dir)),
             stage: ReviewStage::Triage,
             audits,
+            voice_skill: None,
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();

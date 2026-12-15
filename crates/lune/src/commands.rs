@@ -169,14 +169,16 @@ pub enum Command {
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
-                 run /make-illegal-states-unrepresentable and /thermo-nuclear-review unattended, \
-                 then triage their findings and draft comments in /my-voice under lune's state \
-                 directory (nothing is edited, committed, pushed, or posted to GitHub; run in a \
-                 terminal of lune's, it takes the lune on that terminal to the worktree). With \
-                 `--ack`, read its current head commit from GitHub, warn if this worktree is on \
-                 another commit, and post a COMMENT review whose last line is `ACK <sha>` or \
-                 `utACK <sha>` once confirmed. With `--post`, ask first and post the review's \
-                 unposted `comment` findings as one GitHub COMMENT review"
+                 run the built-in review prompts (`correctness-review` and \
+                 `state-invariants-review`, or `[review].skills` from config.toml / `--skills`) \
+                 unattended, then triage their findings (using `[review].voice_skill` when \
+                 configured) under lune's state directory (nothing is edited, committed, pushed, \
+                 or posted to GitHub; run in a terminal of lune's, it takes the lune on that \
+                 terminal to the worktree). With `--ack`, read its current head commit from \
+                 GitHub, warn if this worktree is on another commit, and post a COMMENT review \
+                 whose last line is `ACK <sha>` or `utACK <sha>` once confirmed. With `--post`, \
+                 ask first and post the review's unposted `comment` findings as one GitHub \
+                 COMMENT review"
     )]
     Review {
         #[arg(
@@ -211,7 +213,8 @@ pub enum Command {
             value_name = "SKILLS",
             conflicts_with_all = ["ack", "post"],
             help = "Comma-separated review skills to audit before triage (defaults to \
-                    make-illegal-states-unrepresentable,thermo-nuclear-review)"
+                    `[review].skills` from config.toml, or built-in \
+                    correctness-review,state-invariants-review)"
         )]
         skills: Option<String>,
     },

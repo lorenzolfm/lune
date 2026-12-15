@@ -25,15 +25,24 @@ const CONFIG_WARNINGS_MAX: usize = 64;
 
 const RUNNING_FLOWS_KEYS: [&str; 2] = ["machine_max", "project_max"];
 
+const REVIEW_KEYS: [&str; 2] = ["skills", "voice_skill"];
+
 const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewConfig {
+    pub skills: Option<ReviewSkills>,
+    pub voice_skill: Option<SkillName>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub specs: BTreeMap<String, FlowSpec>,
     pub slots: FlowSlots,
+    pub review: ReviewConfig,
     pub warnings: Vec<String>,
 }
 
@@ -44,6 +53,7 @@ impl Default for LoadedFlows {
         LoadedFlows {
             specs,
             slots: FlowSlots::UNLIMITED,
+            review: ReviewConfig::default(),
             warnings: Vec::new(),
         }
     }
@@ -113,6 +123,12 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             Err(why) => push_warning(&mut loaded.warnings, format!("[running_flows] {why}")),
         }
     }
+    if let Some(review) = table.get("review") {
+        match parse_review_config(review) {
+            Ok(config) => loaded.review = config,
+            Err(why) => push_warning(&mut loaded.warnings, format!("[review] {why}")),
+        }
+    }
     let Some(flows) = table.get("flows") else {
         return loaded;
     };
@@ -179,6 +195,49 @@ fn parse_slots(value: &Value) -> Result<FlowSlots, String> {
     let machine = read("machine_max")?;
     let project = read("project_max")?;
     FlowSlots::of(machine, project)
+}
+
+fn parse_review_config(value: &Value) -> Result<ReviewConfig, String> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| "must be a table".to_owned())?;
+    if let Some(unknown) = table
+        .keys()
+        .find(|key| !REVIEW_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!(
+            "has {unknown:?}, which is neither skills nor voice_skill"
+        ));
+    }
+    let skills = match table.get("skills") {
+        None => None,
+        Some(raw) => {
+            let items = raw
+                .as_array()
+                .ok_or_else(|| "skills must be an array of strings".to_owned())?;
+            let mut names = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| "skills must be an array of strings".to_owned())?;
+                names.push(text.to_owned());
+            }
+            Some(parse_stage_skills(&names)?)
+        }
+    };
+    let voice_skill = match table.get("voice_skill") {
+        None => None,
+        Some(raw) => {
+            let text = raw
+                .as_str()
+                .ok_or_else(|| "voice_skill must be a string".to_owned())?;
+            Some(parse_config_skill(text)?)
+        }
+    };
+    Ok(ReviewConfig {
+        skills,
+        voice_skill,
+    })
 }
 
 fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
@@ -639,5 +698,54 @@ stages = [{ skills = ["thermo-nuclear-review", "bad`skill"] }, "land"]
             );
         }
         assert_eq!(loaded.warnings.len(), 9, "{:?}", loaded.warnings);
+    }
+
+    #[test]
+    fn review_table_overrides_skills_and_voice_skill_or_warns_and_keeps_defaults() {
+        let skill = |raw: &str| SkillName::parse(raw).unwrap();
+        let loaded = parse_flows_toml(
+            r#"
+[review]
+skills = ["/custom-audit", "security-check"]
+voice_skill = "/my-voice"
+"#,
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(
+            loaded.review.skills,
+            Some(
+                ReviewSkills::parse(skill("custom-audit"), vec![skill("security-check")]).unwrap()
+            )
+        );
+        assert_eq!(loaded.review.voice_skill, Some(skill("my-voice")));
+
+        let voice_only = parse_flows_toml("[review]\nvoice_skill = \"team-voice\"\n");
+        assert!(voice_only.warnings.is_empty(), "{:?}", voice_only.warnings);
+        assert_eq!(voice_only.review.skills, None);
+        assert_eq!(voice_only.review.voice_skill, Some(skill("team-voice")));
+
+        let empty = parse_flows_toml("");
+        assert_eq!(empty.review, ReviewConfig::default());
+
+        for broken in [
+            "review = 4\n",
+            "[review]\nunknown = true\n",
+            "[review]\nskills = []\n",
+            "[review]\nskills = \"custom\"\n",
+            "[review]\nskills = [\"a\", 2]\n",
+            "[review]\nskills = [\"dup\", \"/dup\"]\n",
+            "[review]\nvoice_skill = 42\n",
+            "[review]\nvoice_skill = \"\"\n",
+            "[review]\nvoice_skill = \"bad voice\"\n",
+        ] {
+            let loaded = parse_flows_toml(broken);
+            assert_eq!(loaded.warnings.len(), 1, "{broken}: {:?}", loaded.warnings);
+            assert!(
+                loaded.warnings[0].starts_with("[review] "),
+                "{broken}: {:?}",
+                loaded.warnings
+            );
+            assert_eq!(loaded.review, ReviewConfig::default(), "{broken}");
+        }
     }
 }
