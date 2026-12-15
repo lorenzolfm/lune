@@ -220,12 +220,46 @@ impl Item {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
     Reaching,
-    Reached { items: Vec<Item> },
+    Reached { items: Vec<Item>, asks: Vec<String> },
     Lost { why: String, items: Vec<Item> },
 }
 
 fn waiting_in(items: &[Item]) -> usize {
     items.iter().map(Item::waiting).sum()
+}
+
+fn waiting_on(items: &[Item], asks: &[String]) -> usize {
+    waiting_in(items) + asks.len()
+}
+
+#[must_use]
+pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
+    let far = host
+        .remotes
+        .iter()
+        .filter_map(|remote| match &remote.reached {
+            Some(luned::api::remote::Reached::Host(far)) => Some(far.needs.as_slice()),
+            _ => None,
+        });
+    std::iter::once(host.needs.as_slice())
+        .chain(far)
+        .flatten()
+        .map(|need| {
+            let said = format!(
+                "{} needs you: {} — do: {}",
+                need.project, need.what, need.action
+            );
+            said.chars()
+                .map(|character| {
+                    if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl Shown {
@@ -239,8 +273,8 @@ impl Shown {
         match self {
             Shown::Reaching => Badge::Quiet,
             Shown::Lost { .. } => Badge::Lost,
-            Shown::Reached { items } => {
-                NonZeroUsize::new(waiting_in(items)).map_or(Badge::Quiet, Badge::Waiting)
+            Shown::Reached { items, asks } => {
+                NonZeroUsize::new(waiting_on(items, asks)).map_or(Badge::Quiet, Badge::Waiting)
             }
         }
     }
@@ -272,7 +306,11 @@ impl Shown {
                 }
                 items.as_slice()
             }
-            Shown::Reached { items } => {
+            Shown::Reached { items, asks } => {
+                entries.extend(asks.iter().cloned().map(Entry::Line));
+                if !asks.is_empty() {
+                    entries.push(Entry::Gap);
+                }
                 if items.is_empty() {
                     entries.push(Entry::Line("No worktree is open".to_owned()));
                 }
@@ -481,6 +519,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             Moment::now(),
         );
         let mut link = Link::Reaching;
+        let mut asks: Vec<String> = Vec::new();
         let mut told: Option<Shown> = None;
         loop {
             let now = Moment::now();
@@ -490,6 +529,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
                 .min(AGES);
             match heard.recv_timeout(wait) {
                 Ok(Event::Daemon(Ok(host))) => {
+                    asks = asks_of(&host);
                     sidebar.heard(host, SystemTime::now());
                     link = Link::Reached;
                 }
@@ -512,6 +552,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
                 Link::Reaching => Shown::Reaching,
                 Link::Reached => Shown::Reached {
                     items: sidebar.tray(SystemTime::now()),
+                    asks: asks.clone(),
                 },
                 Link::Lost(why) => Shown::Lost {
                     why: why.clone(),
@@ -1351,7 +1392,7 @@ mod linux {
     use luned::log;
 
     use super::pixmap;
-    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_in};
+    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_on};
     use crate::desktop;
 
     const TERMINAL: &str = "ghostty";
@@ -1601,7 +1642,7 @@ mod linux {
         match shown {
             Shown::Reaching => "lune — reaching luned".to_owned(),
             Shown::Lost { why, .. } => format!("lune — {why}"),
-            Shown::Reached { items } => match NonZeroUsize::new(waiting_in(items)) {
+            Shown::Reached { items, asks } => match NonZeroUsize::new(waiting_on(items, asks)) {
                 Some(count) => format!("lune — {count} waiting"),
                 None => "lune — nothing waiting".to_owned(),
             },
@@ -1712,7 +1753,10 @@ mod linux {
             assert_eq!(tray.title(), "lune — reaching luned");
             let quiet_icons = tray.icon_pixmap();
 
-            tray.update_shown(Shown::Reached { items: Vec::new() });
+            tray.update_shown(Shown::Reached {
+                items: Vec::new(),
+                asks: Vec::new(),
+            });
             assert_eq!(tray.icon_name(), "");
             assert_eq!(tray.status(), Status::Active);
             assert_eq!(tray.title(), "lune — nothing waiting");
@@ -1732,6 +1776,7 @@ mod linux {
             })];
             tray.update_shown(Shown::Reached {
                 items: items.clone(),
+                asks: Vec::new(),
             });
             assert_eq!(tray.status(), Status::NeedsAttention);
             assert_eq!(tray.title(), "lune — 2 waiting");
@@ -1752,7 +1797,10 @@ mod linux {
             luned::tasks::shared().block_on(async {
                 let signal = Signal::new();
                 signal.put(Shown::Reaching);
-                signal.put(Shown::Reached { items: Vec::new() });
+                signal.put(Shown::Reached {
+                    items: Vec::new(),
+                    asks: Vec::new(),
+                });
                 assert!(matches!(
                     signal.next().await,
                     Action::Show(Shown::Reached { .. })
@@ -1763,7 +1811,10 @@ mod linux {
                     PathBuf::from("/tmp"),
                     signal.quit_handle(),
                 );
-                signal.put(Shown::Reached { items: Vec::new() });
+                signal.put(Shown::Reached {
+                    items: Vec::new(),
+                    asks: Vec::new(),
+                });
                 tray.pick(Pick::Quit);
                 tray.pick(Pick::Quit);
                 signal.put(Shown::Lost {
@@ -1796,6 +1847,7 @@ mod linux {
                         age: Some("2m".to_owned()),
                     }],
                 })],
+                asks: Vec::new(),
             };
             let items = menu_items(&shown.entries());
             assert_eq!(items.len(), 3);
@@ -1896,6 +1948,7 @@ mod tests {
                     vec![view(5, "●", "fix the tray")],
                 )),
             ],
+            asks: Vec::new(),
         };
         assert_eq!(
             titles(&shown.entries()),
@@ -1940,6 +1993,7 @@ mod tests {
                 Item::Worktree(worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)])),
                 Item::Worktree(worktree(3, "lune/main", false, vec![fish(5)])),
             ],
+            asks: Vec::new(),
         };
         let said = keys(&shown.entries());
         assert_eq!(said, keys(&shown.entries()));
@@ -1982,6 +2036,7 @@ mod tests {
             Item::Worktree(worktree(3, "lune/main", false, vec![view(12, "$", "fish")]));
         let shown = Shown::Reached {
             items: vec![main, lune_orch, lune_main],
+            asks: Vec::new(),
         };
         assert_eq!(
             titles(&shown.entries()),
@@ -2011,7 +2066,10 @@ mod tests {
         assert!(!shown.badge().needs_attention());
         assert_eq!(titles(&shown.entries())[0], "Reaching luned…");
 
-        let shown = Shown::Reached { items: Vec::new() };
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks: Vec::new(),
+        };
         assert_eq!(
             titles(&shown.entries()),
             ["No worktree is open", "─", "Quit the tray"]
@@ -2027,6 +2085,7 @@ mod tests {
         waits(3, 2);
         let shown = Shown::Reached {
             items: items.clone(),
+            asks: Vec::new(),
         };
         assert_eq!(shown.title().as_deref(), Some("3"));
         assert_eq!(
@@ -2034,6 +2093,19 @@ mod tests {
             Badge::Waiting(NonZeroUsize::new(3).expect("nonzero"))
         );
         assert!(shown.badge().needs_attention());
+
+        let asked = "elo needs you: a login — do: gh auth login".to_owned();
+        let shown = Shown::Reached {
+            items: items.clone(),
+            asks: vec![asked.clone()],
+        };
+        assert_eq!(shown.title().as_deref(), Some("4"), "an open need counts");
+        assert_eq!(titles(&shown.entries())[..2], [asked.as_str(), "─"]);
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks: vec![asked],
+        };
+        assert_eq!(shown.title().as_deref(), Some("1"));
 
         let shown = Shown::Lost {
             why: "no socket".to_owned(),

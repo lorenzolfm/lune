@@ -104,6 +104,7 @@ pub struct Spot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
+    pub harness: Option<Harness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
@@ -154,6 +155,29 @@ pub struct ReviewLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskLine {
+    pub id: String,
+    pub project: String,
+    pub what: String,
+    pub action: String,
+    pub since: Option<SystemTime>,
+}
+
+impl AskLine {
+    fn of(need: &api::Need) -> AskLine {
+        AskLine {
+            id: format!("need {}", need.id),
+            project: sanitize_inline(&need.project),
+            what: sanitize_inline(&need.what),
+            action: sanitize_inline(&need.action),
+            since: need
+                .since
+                .and_then(|since| SystemTime::try_from(since).ok()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
     Here,
     Reached,
@@ -170,6 +194,7 @@ pub struct MachineWork {
     pub flows: Vec<FlowLine>,
     pub pulls: Vec<PullLine>,
     pub reviews: Vec<ReviewLine>,
+    pub asks: Vec<AskLine>,
 }
 
 impl MachineWork {
@@ -254,6 +279,7 @@ struct Held<'a> {
     agents: &'a [api::Agent],
     pulls: &'a [api::PullRequest],
     watched: &'a [api::WatchedReview],
+    needs: &'a [api::Need],
 }
 
 impl Work {
@@ -285,6 +311,7 @@ impl Work {
                 agents: &host.agents,
                 pulls: &host.pull_requests,
                 watched: &host.watched_reviews,
+                needs: &host.needs,
             },
             projected,
         )];
@@ -302,6 +329,7 @@ impl Work {
                 agents: &[],
                 pulls: &[],
                 watched: &[],
+                needs: &[],
             };
             let work = match &remote.reached {
                 Some(api::remote::Reached::Here(())) => continue,
@@ -310,6 +338,7 @@ impl Work {
                         agents: &far.agents,
                         pulls: &far.pull_requests,
                         watched: &far.watched_reviews,
+                        needs: &far.needs,
                     };
                     machine_work(&on, name, Reach::Reached, &held, projected)
                 }
@@ -418,6 +447,7 @@ fn machine_work(
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
         })
         .collect();
+    let asks = held.needs.iter().map(AskLine::of).collect();
     MachineWork {
         on: on.clone(),
         name,
@@ -426,6 +456,7 @@ fn machine_work(
         flows,
         pulls,
         reviews,
+        asks,
     }
 }
 
@@ -558,6 +589,7 @@ fn flow_line(
         },
     };
     FlowLine {
+        harness: flow.harness,
         name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,
@@ -723,9 +755,10 @@ pub(super) struct UsageView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NeedsKind {
+    Asked,
     AgentError,
     Pull,
-    Flow,
+    Flow(Option<Harness>),
     AgentBlocked,
     Review,
 }
@@ -736,8 +769,9 @@ impl NeedsKind {
         match self {
             NeedsKind::AgentError | NeedsKind::AgentBlocked => "agent",
             NeedsKind::Pull => "PR",
-            NeedsKind::Flow => "flow",
+            NeedsKind::Flow(_) => "flow",
             NeedsKind::Review => "review",
+            NeedsKind::Asked => "asked",
         }
     }
 
@@ -749,8 +783,8 @@ impl NeedsKind {
     #[must_use]
     const fn sort_rank(self) -> u8 {
         match self {
-            NeedsKind::AgentError | NeedsKind::Pull => 0,
-            NeedsKind::Flow => 1,
+            NeedsKind::Asked | NeedsKind::AgentError | NeedsKind::Pull => 0,
+            NeedsKind::Flow(_) => 1,
             NeedsKind::AgentBlocked => 2,
             NeedsKind::Review => 3,
         }
@@ -968,7 +1002,7 @@ impl<'a> BoardView<'a> {
                         };
                         let wide_reason = detail.unwrap_or(short);
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!(
@@ -990,7 +1024,7 @@ impl<'a> BoardView<'a> {
                             None => format!("waiting at {} {}", flow.step, flow.stage),
                         };
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: wide,
@@ -1003,7 +1037,7 @@ impl<'a> BoardView<'a> {
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
@@ -1081,6 +1115,19 @@ impl<'a> BoardView<'a> {
                     since: None,
                     machine: machine_name,
                     jump: review.spot.as_ref().map(|spot| spot.jump.clone()),
+                });
+            }
+
+            for ask in &machine.asks {
+                needs.push(NeedsItem {
+                    kind: NeedsKind::Asked,
+                    name: ask.project.as_str(),
+                    place: ask.id.clone(),
+                    why_wide: format!("{} — do: {}", ask.what, ask.action),
+                    why_narrow: ask.what.clone(),
+                    since: ask.since,
+                    machine: machine_name,
+                    jump: None,
                 });
             }
         }

@@ -350,6 +350,7 @@ impl FlowControl {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Flow {
+    pub harness: Option<Harness>,
     pub flow_name: String,
     pub badge: String,
     pub state: FlowState,
@@ -1035,6 +1036,9 @@ fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         Ok(api::FlowMode::Interactive)
     );
     Ok(Flow {
+        harness: lune_domain::agent::Harness::said(Some(said.harness))
+            .ok()
+            .map(Into::into),
         flow_name: flow_name.as_str().to_owned(),
         badge: said.badge.clone(),
         state,
@@ -2141,7 +2145,10 @@ mod tests {
     #[test]
     fn a_worktree_flow_maps_badge_controls_and_pause_detail_onto_the_phone_model() {
         let mut wt = worktree_with(5, "fix", 9);
-        wt.flow = Some(paused(5));
+        wt.flow = Some(api::FlowSummary {
+            harness: api::Harness::Antigravity.into(),
+            ..paused(5)
+        });
         let host = api::Host {
             projects: Some(kept(vec![clone_of(vec![wt])])),
             ..api::Host::default()
@@ -2153,6 +2160,8 @@ mod tests {
         let WorktreeFlow::Active { flow } = &projects[0].holds.worktrees()[0].flow else {
             panic!("the worktree has an active flow");
         };
+        assert_eq!(flow.harness, Some(Harness::Antigravity));
+        assert_eq!(model.flows[0].flow.harness, flow.harness);
         assert_eq!(flow.flow_name, "default");
         assert_eq!(flow.badge, "paused");
         assert_eq!(

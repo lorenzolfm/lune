@@ -94,7 +94,10 @@ use crate::pull::{
     Asking, Found, Link, Others, PageLink, Progress, Wanted, Work, WorkFrom, Worked,
 };
 use crate::review::ReviewCommand;
-use crate::sections::{self, FlowEntry, ReviewEntry, Section, Sheet, Showing};
+use crate::sections::{
+    self, Entry, FlowEntry, OrchestratorEntry, OrchestratorView, ReviewEntry, Section, Sheet,
+    Showing,
+};
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
 use crate::statusbar;
@@ -165,6 +168,7 @@ const BEING_MADE: &str = " · being made";
 
 const NOT_MADE: &str = " · not made";
 const NO_PROJECTS: &str = "no projects";
+const NO_ORCHESTRATORS: &str = "Run lune orchestrate --main";
 const NO_FLOWS: &str = "no flow runs";
 const NO_REVIEWS: &str = "no reviews yet";
 const COMPUTER: &str = "\u{f108}";
@@ -814,7 +818,11 @@ pub enum LiveMark {
 
 impl LiveMark {
     fn of(agent: &Agent) -> Self {
-        match AgentStatus::of_api(agent) {
+        Self::of_status(&AgentStatus::of_api(agent))
+    }
+
+    pub fn of_status(status: &AgentStatus) -> Self {
+        match status {
             AgentStatus::Blocked { .. } => LiveMark::Waiting,
             AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Done { .. } => LiveMark::Idle,
             AgentStatus::Working => LiveMark::Busy,
@@ -2026,6 +2034,11 @@ impl KnownView {
 }
 
 impl KnownWorktree {
+    fn flow_harness(&self, view: ViewId) -> Option<agents::Harness> {
+        let (active, harness) = self.flow.as_ref()?.active_agent()?;
+        (active == view).then_some(harness)
+    }
+
     fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
         self.views
             .iter()
@@ -2213,7 +2226,7 @@ struct SleepingTerminal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rest {
+pub enum Rest {
     Asleep,
     Waking,
 }
@@ -3851,6 +3864,7 @@ pub struct ExpandedView {
 
 #[derive(Debug, PartialEq, Eq)]
 struct SectionShown {
+    sinces: Vec<(usize, SystemTime)>,
     showing: Showing,
     counts: sections::Counts,
     top: usize,
@@ -4144,6 +4158,7 @@ pub struct SidebarState {
     anomalies: Troubles,
     showing: Showing,
     flows: Sheet<FlowEntry>,
+    orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
 }
 
@@ -5431,6 +5446,7 @@ impl SidebarState {
             anomalies: Troubles::default(),
             showing: Showing::Work,
             flows: Sheet::default(),
+            orchestrators: Sheet::default(),
             reviews: Sheet::default(),
         };
         state.place_rows(framed_rows(framed));
@@ -6450,10 +6466,16 @@ impl SidebarState {
     }
 
     fn lit_machine(&self) -> Option<Machine> {
+        if self.showing == Showing::Orchestrators {
+            return self.orchestrators.lit().map(|entry| entry.on.clone());
+        }
         self.lit_spot().map(Spot::machine)
     }
 
     fn on_header(&self) -> Option<Machine> {
+        if self.showing != Showing::Work {
+            return None;
+        }
         match self.lit_spot()? {
             Spot::Machine(machine) => Some(machine.clone()),
             Spot::Local(_) | Spot::Remote(..) | Spot::Making(..) => None,
@@ -6909,15 +6931,17 @@ impl SidebarState {
 
     fn section_shown(&self, width: usize) -> SectionShown {
         let sheet = self.sheet_laid(width, SystemTime::UNIX_EPOCH);
-        let (top, lit, lines) = match sheet {
+        let (top, lit, lines, sinces) = match sheet {
             Some((laid, top, lit)) => (
                 top,
                 lit,
                 laid.lines.iter().map(ToString::to_string).collect(),
+                laid.sinces,
             ),
-            None => (0, None, Vec::new()),
+            None => (0, None, Vec::new(), Vec::new()),
         };
         SectionShown {
+            sinces,
             showing: self.showing,
             counts: self.section_counts(),
             top,
@@ -6940,15 +6964,23 @@ impl SidebarState {
     fn reflow(&mut self, wall: SystemTime) {
         let Some(host) = self.host.as_ref() else {
             self.flows.set(Vec::new());
+            self.orchestrators.set(Vec::new());
             return;
         };
         let mut flows = Vec::new();
+        let mut orchestrators = Vec::new();
         for (machine, seen) in machines(host, &self.shelves).each() {
             let Ok(seen) = seen else {
                 continue;
             };
             let named = machine.destination().map(ToString::to_string);
+            let agents = seen.seated();
             for known in seen.projects {
+                if orchestrators.len() < OrchestratorEntry::LIMIT
+                    && let Some(entry) = self.orchestrator_entry(&machine, known, &agents)
+                {
+                    orchestrators.push(entry);
+                }
                 for worktree in known.worktrees() {
                     let Some(flow) = worktree.flow.as_deref() else {
                         continue;
@@ -6958,6 +6990,7 @@ impl SidebarState {
                         .and_then(|view| worktree.place_of_view(view))
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     flows.push(FlowEntry {
+                        harness: flow.harness,
                         on: machine.clone(),
                         machine: named.clone(),
                         at: worktree.place.clone(),
@@ -6975,6 +7008,48 @@ impl SidebarState {
             }
         }
         self.flows.set(sections::sorted_flows(flows, wall));
+        orchestrators.sort_by_key(|entry| entry.orchestrator.role != Role::MainOrchestrator);
+        self.orchestrators.set(orchestrators);
+    }
+
+    fn orchestrator_entry(
+        &self,
+        on: &Machine,
+        project: &Known,
+        agents: &HashMap<TerminalKey, &Agent>,
+    ) -> Option<OrchestratorEntry> {
+        for worktree in project.worktrees() {
+            for terminal in worktree.views.iter().filter_map(KnownView::terminal) {
+                let Some(orch) = terminal.orchestrator() else {
+                    continue;
+                };
+                let view = terminal.id();
+                let terminal = match terminal {
+                    KnownTerminal::Found(found) => OrchestratorView::Found {
+                        key: ViewKey::of(found.key),
+                        status: agents
+                            .get(&found.key)
+                            .map_or(AgentStatus::Unreported, |agent| AgentStatus::of_api(agent)),
+                        dotted: self.view_is_dotted(on, project.listed().key(view)),
+                    },
+                    KnownTerminal::Sleeping(sleeping) => OrchestratorView::Sleeping(sleeping.rest),
+                    KnownTerminal::Unfound { .. } => OrchestratorView::Unfound,
+                };
+                return Some(OrchestratorEntry {
+                    on: on.clone(),
+                    worktree: worktree.place.clone(),
+                    view,
+                    terminal,
+                    orchestrator: orch,
+                    flows: project
+                        .worktrees()
+                        .iter()
+                        .filter(|wt| wt.flow.as_ref().is_some_and(|flow| !flow.is_finished()))
+                        .count(),
+                });
+            }
+        }
+        None
     }
 
     fn listed_reviews(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
@@ -6988,6 +7063,12 @@ impl SidebarState {
     fn section_counts(&self) -> sections::Counts {
         sections::Counts {
             work: self.counts.waiting,
+            orchestrators: self
+                .orchestrators
+                .entries()
+                .iter()
+                .filter(|entry| entry.mark() == LiveMark::Waiting)
+                .count(),
             flows: self.flows.entries().iter().filter(|it| it.waits()).count(),
             reviews: self
                 .reviews
@@ -7037,6 +7118,7 @@ impl SidebarState {
             Showing::Work => self.step(by),
             Showing::Flows => self.flows.step(by),
             Showing::Reviews => self.reviews.step(by),
+            Showing::Orchestrators => self.orchestrators.step(by),
         }
     }
 
@@ -7045,6 +7127,7 @@ impl SidebarState {
             Showing::Work => self.end(last),
             Showing::Flows => self.flows.end(last),
             Showing::Reviews => self.reviews.end(last),
+            Showing::Orchestrators => self.orchestrators.end(last),
         }
     }
 
@@ -7058,6 +7141,21 @@ impl SidebarState {
                 },
                 None => Asked::Nothing,
             },
+            Showing::Orchestrators => match self.orchestrators.lit() {
+                Some(entry) => match entry.place() {
+                    Some(place) => Asked::Go {
+                        on: entry.on.clone(),
+                        place,
+                    },
+                    None => Asked::FocusTile {
+                        on: entry.on.clone(),
+                        worktree: entry.worktree.worktree,
+                        view: entry.view,
+                        mode: flash::LandMode::Insert,
+                    },
+                },
+                None => Asked::Nothing,
+            },
             Showing::Reviews => match self.reviews.lit() {
                 Some(review) => Asked::OpenReview(Box::new(review.saved.clone())),
                 None => Asked::Nothing,
@@ -7068,6 +7166,10 @@ impl SidebarState {
     fn section_context(&self) -> Option<Context> {
         match self.showing {
             Showing::Work | Showing::Reviews => None,
+            Showing::Orchestrators => {
+                let entry = self.orchestrators.lit()?;
+                self.context_at(&entry.on, entry.place()?, Origin::Sidebar)
+            }
             Showing::Flows => {
                 let flow = self.flows.lit()?;
                 self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
@@ -7076,6 +7178,9 @@ impl SidebarState {
     }
 
     fn reveal_section(&mut self) {
+        if self.showing == Showing::Work {
+            return;
+        }
         let Some((width, room)) = self.sheet_room() else {
             return;
         };
@@ -7084,6 +7189,7 @@ impl SidebarState {
             Showing::Work => {}
             Showing::Flows => self.flows.reveal(width, room, held),
             Showing::Reviews => self.reviews.reveal(width, room, held),
+            Showing::Orchestrators => self.orchestrators.reveal(width, room, held),
         }
     }
 
@@ -7099,6 +7205,11 @@ impl SidebarState {
                 self.flows.laid(width, wall, NO_FLOWS),
                 self.flows.top(),
                 self.flows.lit_index(),
+            )),
+            Showing::Orchestrators => Some((
+                self.orchestrators.laid(width, wall, NO_ORCHESTRATORS),
+                self.orchestrators.top(),
+                self.orchestrators.lit_index(),
             )),
             Showing::Reviews => Some((
                 self.reviews.laid(width, wall, NO_REVIEWS),
@@ -7124,6 +7235,7 @@ impl SidebarState {
                     Showing::Work => {}
                     Showing::Flows => self.flows.scroll(by, width, room, held),
                     Showing::Reviews => self.reviews.scroll(by, width, room, held),
+                    Showing::Orchestrators => self.orchestrators.scroll(by, width, room, held),
                 }
                 Asked::Nothing
             }
@@ -7135,31 +7247,32 @@ impl SidebarState {
                 else {
                     return Asked::Take;
                 };
-                let picked = match self.showing {
-                    Showing::Work => None,
+                match self.showing {
+                    Showing::Work => Asked::Take,
                     Showing::Flows => {
-                        let line = self.flows.top() + shown;
                         self.flows
-                            .entry_at(line, width)
-                            .inspect(|at| self.flows.light(*at))
+                            .pick(shown, width)
+                            .map_or(Asked::Take, |flow| Asked::Show {
+                                on: flow.on.clone(),
+                                place: flow.go.clone(),
+                            })
                     }
-                    Showing::Reviews => {
-                        let line = self.reviews.top() + shown;
-                        self.reviews
-                            .entry_at(line, width)
-                            .inspect(|at| self.reviews.light(*at))
-                    }
-                };
-                match (picked, self.showing) {
-                    (Some(_), Showing::Flows) => match self.flows.lit() {
-                        Some(flow) => Asked::Show {
-                            on: flow.on.clone(),
-                            place: flow.go.clone(),
-                        },
-                        None => Asked::Take,
-                    },
-                    (Some(_), Showing::Work | Showing::Reviews) => self.enter_section(),
-                    (None, _) => Asked::Take,
+                    Showing::Reviews => self
+                        .reviews
+                        .pick(shown, width)
+                        .map_or(Asked::Take, |review| {
+                            Asked::OpenReview(Box::new(review.saved.clone()))
+                        }),
+                    Showing::Orchestrators => self
+                        .orchestrators
+                        .pick(shown, width)
+                        .and_then(|entry| {
+                            Some(Asked::Show {
+                                on: entry.on.clone(),
+                                place: entry.place()?,
+                            })
+                        })
+                        .unwrap_or(Asked::Take),
                 }
             }
             MouseEventKind::Down(_) => Asked::Take,
@@ -7660,7 +7773,10 @@ impl SidebarState {
                                     let place =
                                         ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
                                     let here = on && here_view.as_ref() == Some(&place);
-                                    let icon = program.and_then(icons::of);
+                                    let icon = worktree
+                                        .flow_harness(terminal.id)
+                                        .map(icons::harness)
+                                        .or_else(|| program.and_then(icons::of));
                                     let found = found.map(|fit| {
                                         (Spot::on(&machine, Place::View(place.clone())), fit)
                                     });
@@ -7706,7 +7822,11 @@ impl SidebarState {
                                         machine: machine.clone(),
                                         place,
                                         rest: sleeping.rest,
-                                        icon: icons::harness(sleeping.harness),
+                                        icon: icons::harness(
+                                            worktree
+                                                .flow_harness(sleeping.id)
+                                                .unwrap_or(sleeping.harness),
+                                        ),
                                         label,
                                         since: sleeping.since,
                                         hits: hits.unwrap_or_default(),
@@ -8126,6 +8246,10 @@ impl SidebarState {
     }
 
     fn lit_worktree_target(&self) -> Option<(Machine, WorktreeId)> {
+        if self.showing == Showing::Orchestrators {
+            let entry = self.orchestrators.lit()?;
+            return Some((entry.on.clone(), entry.worktree.worktree));
+        }
         let spot = self.lit_spot()?;
         self.row_of(spot)?;
         let (machine, place) = match spot {
@@ -8361,16 +8485,30 @@ impl SidebarState {
     }
 
     fn light_needs_you(&mut self) {
-        let mut stops_needing_you: Vec<usize> = (0..self.rows.len())
-            .filter(|at| self.rows[*at].needs_you())
-            .filter_map(|at| self.light_needs_you_stop(at))
-            .collect();
+        let (mut stops_needing_you, lit) = if self.showing == Showing::Orchestrators {
+            (
+                self.orchestrators
+                    .entries()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, entry)| (entry.mark() == LiveMark::Waiting).then_some(at))
+                    .collect::<Vec<_>>(),
+                self.orchestrators.lit_index(),
+            )
+        } else {
+            (
+                (0..self.rows.len())
+                    .filter(|at| self.rows[*at].needs_you())
+                    .filter_map(|at| self.light_needs_you_stop(at))
+                    .collect(),
+                self.lit_index(),
+            )
+        };
         stops_needing_you.dedup();
         assert!(
             stops_needing_you.is_sorted_by(|above, below| above < below),
             "the stops that need you are distinct and in row order"
         );
-        let lit = self.lit_index();
         let to = match lit {
             Some(lit) if stops_needing_you.contains(&lit) => {
                 let below = stops_needing_you.iter().find(|at| **at > lit);
@@ -8383,6 +8521,9 @@ impl SidebarState {
             None => stops_needing_you.first().copied(),
         };
         match to {
+            Some(to) if Some(to) != lit && self.showing == Showing::Orchestrators => {
+                self.orchestrators.light(to);
+            }
             Some(to) if Some(to) != lit => {
                 assert!(self.stops(to), "the highlight moves to a stop");
                 self.light(self.rows[to].spot());
@@ -8749,6 +8890,15 @@ impl SidebarState {
             KeyCode::Enter if key.is_repeat() => Asked::Nothing,
             KeyCode::Enter => self.enter_section(),
             KeyCode::Char(c) => match Top::of(c) {
+                Some(
+                    Top::Chord(SidebarChord::Close)
+                    | Top::Command(
+                        Command::Unread
+                        | Command::NeedsYou
+                        | Command::DiffPanel
+                        | Command::OpenFindings,
+                    ),
+                ) if self.showing == Showing::Orchestrators => return None,
                 Some(Top::Move(by)) => {
                     self.section_step(by);
                     Asked::Nothing
@@ -8859,7 +9009,7 @@ impl SidebarState {
     fn yank_lit(&mut self) -> Asked {
         let link = match self.showing {
             Showing::Work => self.row_context().link(),
-            Showing::Flows => match self.section_context() {
+            Showing::Flows | Showing::Orchestrators => match self.section_context() {
                 Some(context) => context.link(),
                 None => Err(menu::NO_LINK.to_owned()),
             },
@@ -9253,6 +9403,12 @@ impl SidebarState {
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
+        if self.showing == Showing::Orchestrators {
+            let entry = self.orchestrators.lit()?;
+            let spot = Spot::on(&entry.on, entry.place()?);
+            let context = self.section_context()?;
+            return Some((Closable::of(spot, context.focus())?, context));
+        }
         let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
             return None;
         };
@@ -9303,6 +9459,12 @@ impl SidebarState {
     fn row_context(&self) -> Context {
         if let Some(context) = self.section_context() {
             return context;
+        }
+        if self.showing == Showing::Orchestrators {
+            return Context::of_machine(
+                self.lit_machine().unwrap_or(Machine::Local),
+                Origin::Sidebar,
+            );
         }
         let context = self.lit_spot().cloned().and_then(|spot| {
             self.row_of(&spot)?;
@@ -10888,6 +11050,19 @@ impl SidebarState {
     }
 
     fn toggle_unread(&mut self, now: SystemTime) {
+        if self.showing == Showing::Orchestrators {
+            if let Some(entry) = self.orchestrators.lit()
+                && matches!(entry.terminal, OrchestratorView::Found { .. })
+            {
+                self.toggle_unread_view(
+                    &entry.on.clone(),
+                    entry.worktree.project.id(),
+                    entry.view,
+                    now,
+                );
+            }
+            return;
+        }
         let Some(spot) = self.lit_spot() else {
             return;
         };
@@ -11718,7 +11893,6 @@ impl SidebarState {
         if let Some(area) = self.viewport.expanded_area() {
             self.relayout_at(area);
         }
-        self.reveal_section();
     }
 
     fn relayout_at(&mut self, area: Rect) {
@@ -11782,6 +11956,7 @@ impl SidebarState {
             "relayout clears any stale sweep"
         );
         self.viewport = Viewport::Expanded { laid, moving };
+        self.reveal_section();
         self.refresh_flash();
     }
 
@@ -12318,7 +12493,7 @@ impl SidebarState {
             }
             Bottom::Hint => {
                 if room >= 1 {
-                    let (line, spots) = menu::sidebar_hint(width);
+                    let (line, spots) = menu::sidebar_hint(width, self.showing);
                     let added = notes.extend_bottom(vec![line], None, width);
                     SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
                 } else {
@@ -12775,7 +12950,9 @@ fn build_view_status(
             title.clone(),
         )),
         FocusedView::Sleeping { id, harness } => {
-            let sleeping = worktree?.sleeping().find(|term| term.id == *id);
+            let worktree = worktree?;
+            let icon = icons::harness(worktree.flow_harness(*id).unwrap_or(*harness));
+            let sleeping = worktree.sleeping().find(|term| term.id == *id);
             let label =
                 sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
             let since = sleeping.map(|term| term.since);
@@ -12784,20 +12961,22 @@ fn build_view_status(
                     mark: LiveMark::Sleeping,
                     since,
                 }),
-                icon: Some(icons::harness(*harness)),
+                icon: Some(icon),
                 label,
                 harness: Some(*harness),
                 telemetry: None,
             })
         }
         FocusedView::Terminal { id, key } => {
-            let terminal = worktree?
+            let worktree = worktree?;
+            let terminal = worktree
                 .found()
                 .find(|term| key.is_some_and(|key| term.key == key) || term.id == *id)?;
+            let flow_harness = worktree.flow_harness(terminal.id);
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
-                let harness = agents::of(agent);
-                let icon = icons::agent(agent.runs_in()).and_then(icons::of);
+                let agent_harness = agents::of(agent);
+                let icon = flow_harness.or(agent_harness).map(icons::harness);
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
@@ -12807,7 +12986,7 @@ fn build_view_status(
                     }),
                     icon,
                     label: view_label,
-                    harness,
+                    harness: agent_harness,
                     telemetry,
                 });
             }
@@ -12827,16 +13006,18 @@ fn build_view_status(
             };
             let ran = ran.filter(|cmd| !cmd.trim().is_empty());
             let view_label = ran.unwrap_or_else(|| label(None, terminal));
-            let icon = terminal
-                .command
-                .as_deref()
-                .and_then(icons::program)
-                .and_then(icons::of);
+            let icon = flow_harness.map(icons::harness).or_else(|| {
+                terminal
+                    .command
+                    .as_deref()
+                    .and_then(icons::program)
+                    .and_then(icons::of)
+            });
             Some(statusbar::ViewInfo {
                 marked,
                 icon,
                 label: view_label,
-                harness: None,
+                harness: flow_harness,
                 telemetry: None,
             })
         }
@@ -12950,16 +13131,20 @@ fn agent_marked(news: &News, agent: &Agent, key: Key, here: bool) -> (Marked, Op
 }
 
 fn status_word(agent: &Agent) -> String {
-    match AgentStatus::of_api(agent) {
-        AgentStatus::Blocked { .. } => "waiting".to_owned(),
-        AgentStatus::Idle => "idle".to_owned(),
-        AgentStatus::Stopped => "stopped".to_owned(),
-        AgentStatus::Done { .. } => "done".to_owned(),
-        AgentStatus::Working => "busy".to_owned(),
-        AgentStatus::Error { .. } => "error".to_owned(),
-        AgentStatus::Shell => "shell".to_owned(),
-        AgentStatus::Other(word) => word.into(),
-        AgentStatus::Unreported => "unreported".to_owned(),
+    status_label(&AgentStatus::of_api(agent)).to_owned()
+}
+
+pub fn status_label(status: &AgentStatus) -> &str {
+    match status {
+        AgentStatus::Blocked { .. } => "waiting",
+        AgentStatus::Idle => "idle",
+        AgentStatus::Stopped => "stopped",
+        AgentStatus::Done { .. } => "done",
+        AgentStatus::Working => "busy",
+        AgentStatus::Error { .. } => "error",
+        AgentStatus::Shell => "shell",
+        AgentStatus::Other(word) => word.as_str(),
+        AgentStatus::Unreported => "unreported",
     }
 }
 
@@ -14309,7 +14494,10 @@ fn flow_line(
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
-    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icons::FLOW, style);
+    let (icon, tint) = flow.harness.map_or((icons::FLOW, style), |harness| {
+        (icons::harness(harness), Style::new().fg(moonlight::TEXT))
+    });
+    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icon, tint);
     spans.push(Span::styled(badge, style));
     Line::from(spans)
 }
@@ -15024,6 +15212,7 @@ mod tests {
             forwards: Vec::new(),
             watched_reviews: Vec::new(),
             github_budget: None,
+            needs: Vec::new(),
         }
     }
 
@@ -15876,7 +16065,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 11),
             [
                 " ☾ lune  2 projects         ●1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
                 " \u{f07c} older                    ●1",
@@ -17547,7 +17736,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 15),
             [
                 " ☾ lune  1 project  ●1  •3  ⠋1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC                    ●1",
                 "",
                 " \u{f07c} s                        ●1",
@@ -17633,7 +17822,7 @@ mod tests {
             lines(&mut sidebar, moment(160_000)),
             [
                 " ☾ lune  1 project          •2",
-                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC",
                 "",
                 " \u{f07c} s",
@@ -17676,7 +17865,7 @@ mod tests {
             lines(&mut sidebar, moment(162_000))[..8],
             [
                 " ☾ lune  1 project          •1",
-                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4}",
+                " \u{f07c} Work \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC",
                 "",
                 " \u{f07c} s",
@@ -20808,7 +20997,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 200);
+        let every = screen(&mut sidebar, true, 56, 220);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -20853,6 +21042,7 @@ mod tests {
             " Space  Commands",
             " ?      All keys",
             " 2          Flows",
+            " 5          Orchestrators",
             " Shift Tab  Section before",
             " t s  Terminal: Split",
             " t t  Terminal: Tab",
@@ -21701,6 +21891,7 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
@@ -21845,6 +22036,7 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
@@ -24399,6 +24591,7 @@ mod tests {
             projects: Some(projects_of(sessions)),
             id: 0,
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
         })
     }
 
@@ -24450,7 +24643,7 @@ mod tests {
             screen(&mut sidebar, false, 32, 17),
             [
                 " ☾ lune  2 projects         ●1",
-                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4}",
+                " \u{f07c} Work 1 \u{f0e8} \u{f06e} \u{f0e4} \u{f14e}",
                 " ▾ \u{f108} MAC",
                 "",
                 " \u{f07c} main",
@@ -29060,7 +29253,12 @@ mod tests {
         else {
             panic!("kept projects");
         };
-        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+        let project_row = kept
+            .projects
+            .iter_mut()
+            .find(|row| row.id == project)
+            .unwrap();
+        let Some(api::project::Holds::Clone(clone)) = &mut project_row.holds else {
             panic!("a clone");
         };
         let flowing = tab_of(project, tab).get();
@@ -29101,6 +29299,98 @@ mod tests {
         sidebar
     }
 
+    #[test]
+    fn each_flow_shows_its_agent_in_both_sections_and_only_on_its_step_view() {
+        use FlowStatus::{Merged, Queued, Running};
+        use agents::Harness::{Antigravity, ClaudeCode, Codex, Pi};
+        let cases = [
+            (
+                ClaudeCode,
+                "search-index",
+                Running,
+                1,
+                "implement",
+                "1/4 implement",
+            ),
+            (Pi, "offline-cache", Running, 2, "review", "2/4 review"),
+            (Antigravity, "quick-open", Queued, 1, "implement", "queued"),
+            (Codex, "dark-mode", Merged, 4, "land", "merged"),
+        ];
+        let mut views: Vec<View> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, status, _, stage, _))| {
+                let tab = u32::try_from(i).unwrap();
+                let command = if *status == Running {
+                    format!("lune step {stage}")
+                } else {
+                    "fish".to_owned()
+                };
+                View {
+                    tab_name: (*name).to_owned(),
+                    ..view(tab + 1, tab, &format!("/w/{name}"), &command)
+                }
+            })
+            .collect();
+        views.push(view(5, 0, "/w/search-index", "fish"));
+        let mut host = host(vec![own_session("lune", 1, views)], Vec::new());
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("kept projects")
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone")
+        };
+        for (worktree, (harness, _, status, step, stage, badge)) in
+            clone.worktrees.iter_mut().zip(cases)
+        {
+            worktree.flow = Some(api::FlowSummary {
+                worktree: worktree.id,
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: harness.to_api().into(),
+                step_number: step,
+                step_total: 4,
+                stage_label: stage.to_owned(),
+                badge: badge.to_owned(),
+                badge_kind: status.kind().to_api().into(),
+                status: Some(status.to_api_status()),
+                active_view: (status == Running).then_some(worktree.terminals[0].id),
+                since_secs: Some(100),
+                ..api::FlowSummary::default()
+            });
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        let work = drawn_whole(&mut sidebar, 46, 24);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        let flows = drawn_whole(&mut sidebar, 46, 24);
+        for (harness, name, status, _, stage, badge) in cases {
+            let icon = icons::harness(harness);
+            assert!(work.contains(&format!("{icon} {badge}")), "{work}");
+            assert_eq!(
+                work.matches(icon).count(),
+                1 + usize::from(status == Running),
+                "{work}"
+            );
+            if status == Running {
+                assert!(
+                    work.contains(&format!("{icon} lune step {stage}")),
+                    "{work}"
+                );
+            }
+            let entry = flows
+                .lines()
+                .skip_while(|line| !line.contains(name))
+                .nth(1)
+                .unwrap();
+            assert!(entry.contains(icon) && entry.contains(badge), "{entry}");
+        }
+    }
+
     fn saved_review(
         number: u64,
         stage: lune_domain::reviews::ReviewStage,
@@ -29128,7 +29418,7 @@ mod tests {
         let mut sidebar = flowing();
         let shown = drawn_whole(&mut sidebar, 60, 24);
         let strip = shown.lines().nth(1).expect("a strip under the title");
-        for name in ["Work", "Flows 1", "Reviews", "Dashboard"] {
+        for name in ["Work", "Flows 1", "Reviews", "Dashboard", "Orchestrators"] {
             assert!(strip.contains(name), "{shown}");
         }
         let shown = drawn_whole(&mut sidebar, COLUMNS, 24);
@@ -29471,6 +29761,7 @@ mod tests {
     fn shown_flow(status: FlowStatus) -> FlowRow {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -29888,7 +30179,14 @@ mod tests {
                     (glyph.to_owned(), Some(colour)),
                     "{status:?}"
                 );
-                assert_eq!(cell_of(flow, 5).0, icons::FLOW, "{status:?}");
+                assert_eq!(
+                    cell_of(flow, 5),
+                    (
+                        icons::harness(agents::Harness::ClaudeCode).to_owned(),
+                        Some(moonlight::TEXT)
+                    ),
+                    "{status:?}"
+                );
                 assert_eq!(cell_of(flow, LABEL).0, "r", "{status:?}");
             }
             let spins = row_lines(&row, 48, SpinnerFrame::F3, SystemTime::UNIX_EPOCH, None);
@@ -30074,6 +30372,319 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn orchestrators_section_lists_each_view_and_acts_on_the_selected_agent() {
+        let mut sidebar = fresh();
+        let mut host = orchestrator_host();
+        flow_in(
+            host.projects.as_mut(),
+            20,
+            0,
+            api::FlowBadgeKind::Running,
+            "2/3 review",
+        );
+        flow_in(
+            host.projects.as_mut(),
+            20,
+            1,
+            api::FlowBadgeKind::Merged,
+            "merged",
+        );
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('5')),
+            Asked::Section(Showing::Orchestrators)
+        );
+        let rows = screen(&mut sidebar, true, COLUMNS, 24);
+        assert!(rows[1].contains("Orchestrators 1"), "{rows:#?}");
+        let listed: Vec<_> = rows[HEADER..]
+            .iter()
+            .filter(|line| line.contains(icons::ORCHESTRATOR))
+            .map(|line| line.trim())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                format!("{} Main · Orchestrator", icons::ORCHESTRATOR),
+                format!("{} lune", icons::ORCHESTRATOR),
+                format!("{} garimpo •", icons::ORCHESTRATOR)
+            ]
+        );
+        let text = rows.join("\n");
+        for detail in [
+            "waits on you · 0 flows",
+            "working · 1 flow",
+            "idle · 0 flows",
+            "last pass 2m",
+            "last pass 1m",
+            "last pass 30s",
+        ] {
+            assert!(text.contains(detail), "{text}");
+        }
+        let wide = screen(&mut sidebar, true, 100, 20);
+        assert!(wide[HEADER].contains(
+            "Main · Orchestrator · waits on you · 0 flows · last pass 1970-01-01 00:00:40 UTC"
+        ));
+        assert!(wide[HEADER + 1].contains("lune · working · 1 flow"));
+        assert!(wide[HEADER + 2].contains("garimpo • · idle · 0 flows"));
+        let main = go_here(tab_view_of("Orchestrator", 40, 0, 31));
+        let lune = go_here(tab_view_of("lune", 20, 1, 13));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), main);
+        pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), lune);
+        assert!(
+            matches!(sidebar.row_context().focus(), Focus::View { worktree, .. } if worktree.place.worktree == tab_of(20, 1))
+        );
+        pressed(&mut sidebar, KeyCode::Char('u'));
+        assert!(
+            screen(&mut sidebar, true, COLUMNS, 24)
+                .iter()
+                .any(|row| row.contains("lune •"))
+        );
+        pressed(&mut sidebar, KeyCode::Tab);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::BackTab),
+            Asked::Section(Showing::Orchestrators)
+        );
+        sidebar.hear(host);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('i')), lune);
+        pressed(&mut sidebar, KeyCode::Char('n'));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), main);
+    }
+
+    #[test]
+    fn remote_orchestrators_keep_their_machine_and_selection_across_refreshes() {
+        let mut sidebar = fresh();
+        let mut host = orchestrator_host();
+        let there = remote::Host {
+            projects: host.projects.clone(),
+            agents: host.agents.clone(),
+            ..remote::Host::default()
+        };
+        host.remotes.push(remote("nixos", Reached::Host(there)));
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Machine(Machine::Remote(nixos())));
+        assert!(sidebar.on_header().is_some());
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        assert!(sidebar.on_header().is_none());
+        pressed(&mut sidebar, KeyCode::Down);
+        let there = Machine::Remote("nixos".parse().unwrap());
+        let main = Asked::Go {
+            on: there.clone(),
+            place: tab_view_of("Orchestrator", 40, 0, 31),
+        };
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), main);
+        host.projects = Some(projects_of(Vec::new()));
+        sidebar.hear(host);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), main);
+        assert_eq!(sidebar.row_context().machine(), &there);
+        let shown = drawn_whole(&mut sidebar, 64, 20);
+        assert!(shown.contains("Main · Orchestrator · nixos"), "{shown}");
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_orchestrators_age_targets_that_view() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        let area = Rect::new(0, 0, 17, 50);
+        let now = moment(70_000);
+        let (lines, _) = seen_at(&mut sidebar, true, area.width, area.height, now);
+        let row = lines.iter().position(|line| line.ends_with("30s")).unwrap();
+        let down = mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            4,
+            row.try_into().unwrap(),
+        );
+        assert_eq!(
+            sidebar.mouse_rows(down, area, now.system),
+            show_here(tab_view_of("Orchestrator", 40, 0, 31)),
+        );
+    }
+
+    #[test]
+    fn resizing_the_orchestrator_list_reveals_the_cursor_and_times_only_relative_ages() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        pressed(&mut sidebar, KeyCode::End);
+        sidebar.place_rows(Rect::new(0, 0, 100, 20));
+        let wide = sidebar
+            .orchestrators
+            .laid(98, test_wall(), NO_ORCHESTRATORS);
+        assert!(wide.sinces.is_empty(), "absolute timestamps never tick");
+        assert_eq!(sidebar.orchestrators.top(), 0);
+
+        sidebar.place_rows(Rect::new(0, 0, 32, 7));
+        let (width, room) = sidebar.sheet_room().unwrap();
+        let narrow = sidebar
+            .orchestrators
+            .laid(width, test_wall(), NO_ORCHESTRATORS);
+        for &(line, _) in &narrow.sinces {
+            assert!(narrow.lines[line].to_string().contains("last pass"));
+        }
+        let selected = &narrow.entries[sidebar.orchestrators.lit_index().unwrap()];
+        assert!(selected.start >= sidebar.orchestrators.top());
+        assert!(selected.end <= sidebar.orchestrators.top() + room);
+    }
+
+    #[test]
+    fn orchestrator_rows_preserve_agent_status_labels() {
+        let mut sidebar = fresh();
+        let mut host = orchestrator_host();
+        for (agent, status) in host.agents.iter_mut().zip([
+            Reported::KnownStatus(Status::Stopped.into()),
+            Reported::KnownStatus(Status::Done.into()),
+            Reported::OtherStatus("indexing".to_owned()),
+        ]) {
+            agent.status = Some(status);
+        }
+        sidebar.hear(host);
+        sidebar.show_section(Showing::Orchestrators, test_wall());
+        let rows = screen(&mut sidebar, true, 100, 12);
+        for (row, status) in rows[HEADER..].iter().zip(["stopped", "done", "indexing"]) {
+            assert!(row.contains(&format!(" · {status} · ")), "{row}");
+        }
+    }
+
+    #[test]
+    fn orchestrator_actions_follow_the_terminal_through_sleep_wake_and_loss() {
+        let mut sidebar = fresh();
+        let mut host = host(
+            vec![own_session("p", 1, vec![view(2, 0, "/w/p", "claude")])],
+            Vec::new(),
+        );
+        let Some(api::projects::Held::Kept(kept)) = host.projects.as_mut().unwrap().held.as_mut()
+        else {
+            panic!("kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("clone project");
+        };
+        clone.worktrees[0].terminals[0].role = Some(Role::ProjectOrchestrator.to_api().into());
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        pressed(&mut sidebar, KeyCode::Char('u'));
+        assert!(drawn_whole(&mut sidebar, 80, 12).contains("p •"));
+        assert!(drawn_whole(&mut sidebar, 80, 12).contains("last pass unknown"));
+        for (snapshot, mark) in [
+            (asleep(host.clone(), 1, 2), LiveMark::Sleeping),
+            (waking(host.clone(), 1, 2), LiveMark::Busy),
+        ] {
+            sidebar.hear(snapshot);
+            let entry = sidebar.orchestrators.lit().unwrap();
+            assert_eq!(entry.mark(), mark);
+            assert!(!drawn_whole(&mut sidebar, 80, 12).contains("p •"));
+            let asked = pressed(&mut sidebar, KeyCode::Enter);
+            assert!(
+                matches!(asked, Asked::Go { place: Place::Sleeping(place), .. } if place.view == view_id_in(1, 2))
+            );
+        }
+        sidebar.hear(lost(host, 1, 2));
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Enter),
+            Asked::FocusTile {
+                on: Machine::Local,
+                worktree: tab_of(1, 0),
+                view: view_id_in(1, 2),
+                mode: flash::LandMode::Insert,
+            }
+        );
+        assert!(sidebar.lit_closable().is_none());
+    }
+
+    #[test]
+    fn the_first_orchestrator_keeps_selection_when_a_main_appears_above_it() {
+        let mut sidebar = fresh();
+        let host = orchestrator_host();
+        let mut initial = host.clone();
+        let Some(api::projects::Held::Kept(kept)) = initial
+            .projects
+            .as_mut()
+            .and_then(|projects| projects.held.as_mut())
+        else {
+            panic!("kept projects");
+        };
+        kept.projects.retain(|project| project.id != 40);
+        sidebar.hear(initial);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        pressed(&mut sidebar, KeyCode::Char('5'));
+        let lune = go_here(tab_view_of("lune", 20, 1, 13));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), lune);
+        sidebar.hear(host);
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), lune);
+    }
+
+    #[test]
+    fn orchestrators_include_every_project_on_every_supported_machine() {
+        let projects = (1..=projects::PROJECTS_MAX)
+            .map(|at| {
+                let id = u64::try_from(at).unwrap();
+                let name = format!("p{at}");
+                let dir = format!("/w/{name}");
+                let mut terminal =
+                    orchestrator_terminal(id, 1, &dir, Role::ProjectOrchestrator, None);
+                terminal.id = view_id_in(id, 1).get();
+                api::Project {
+                    id,
+                    name: name.clone(),
+                    holds: Some(api::project::Holds::Folder(clone_worktree(
+                        id,
+                        0,
+                        &name,
+                        &dir,
+                        vec![terminal],
+                    ))),
+                    dir,
+                    ..api::Project::default()
+                }
+            })
+            .collect();
+        let projects = Some(api::Projects {
+            held: Some(api::projects::Held::Kept(api::projects::Kept {
+                projects,
+                version: None,
+            })),
+        });
+        let remotes = (1..=luned::HOSTS_MAX)
+            .map(|at| {
+                remote(
+                    &format!("host-{at}"),
+                    Reached::Host(remote::Host {
+                        projects: projects.clone(),
+                        ..remote::Host::default()
+                    }),
+                )
+            })
+            .collect();
+        let mut sidebar = fresh();
+        sidebar.hear(Host {
+            projects,
+            remotes,
+            ..Host::default()
+        });
+        assert_eq!(
+            sidebar.orchestrators.entries().len(),
+            projects::PROJECTS_MAX * (1 + luned::HOSTS_MAX)
+        );
+    }
+
+    #[test]
+    fn empty_orchestrators_section_shows_the_start_command() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        type_in(&mut sidebar, " lo");
+        assert_eq!(sidebar.showing(), Showing::Orchestrators);
+        let shown = drawn_whole(&mut sidebar, COLUMNS, 24);
+        assert!(shown.contains("lune orchestrate"), "{shown}");
+        assert_eq!(pressed(&mut sidebar, KeyCode::Enter), Asked::Nothing);
+        assert!(matches!(sidebar.row_context().focus(), Focus::Machine));
     }
 
     #[test]

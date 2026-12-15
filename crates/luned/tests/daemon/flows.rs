@@ -517,8 +517,9 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     };
 
     said(&lune(&owned.host, &first, &start));
-    ready(&first);
+    assert!(ready(&first).contains("harness: claude\n"));
     let queued = said(&lune(&owned.host, &second, &start));
+    assert!(queued.contains("harness: claude\n"), "{queued}");
     assert!(queued.contains("status: queued\n"), "{queued}");
     assert!(
         queued.contains("detail: #1 in the queue: this machine runs 1 flow, at its limit of 1\n"),
@@ -528,7 +529,7 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
     assert!(
         listed.contains(&format!(
-            "{}  land (interactive)  queued\n",
+            "{}  land (interactive)  claude  queued\n",
             second.display()
         )),
         "{listed}"

@@ -97,6 +97,7 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                 commits(last: 1) { \
                     nodes { \
                         commit { \
+                            oid \
                             statusCheckRollup { \
                                 contexts(first: 100) { \
                                     pageInfo { hasNextPage } \
@@ -118,6 +119,15 @@ const BATCH_OPEN_PULLS_QUERY: &str = "query($owner: String!, $name: String!, $fi
                                             createdAt \
                                         } \
                                     } \
+                                } \
+                            } \
+                            checkSuites(first: 100) { \
+                                totalCount \
+                                pageInfo { hasNextPage } \
+                                nodes { \
+                                    status \
+                                    app { databaseId slug } \
+                                    checkRuns(filterBy: { checkType: LATEST }) { totalCount } \
                                 } \
                             } \
                         } \
@@ -418,7 +428,10 @@ pub struct CachedPagePull {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchOutcome {
-    Fetched { pulls: Vec<Pulled>, has_more: bool },
+    Fetched {
+        pulls: Vec<CachedPagePull>,
+        has_more: bool,
+    },
     Unsupported,
 }
 
@@ -1260,27 +1273,24 @@ impl GitHubClient {
         Ok(response.body)
     }
 
-    pub fn graphql(
+    fn fetch_batch(
         &self,
-        host: &str,
-        query: &str,
-        fields: Vec<(&str, GraphQlField)>,
-        cost: u32,
+        repo: &RepositoryName,
         caller: &str,
         limit: Duration,
-    ) -> Result<Vec<u8>, GitHubError> {
+    ) -> Result<RawResponse, GitHubError> {
         let _permit = self
-            .acquire(
-                Resource::GraphQl,
-                cost,
-                caller,
-                self.config.acquire_wait_max,
-            )
+            .acquire(Resource::GraphQl, 5, caller, self.config.acquire_wait_max)
             .map_err(GitHubError::RateLimited)?;
+        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
         let req = RestRequest::GraphQl {
-            host,
-            query,
-            fields,
+            host: repo.host(),
+            query: BATCH_OPEN_PULLS_QUERY,
+            fields: vec![
+                ("owner", GraphQlField::String(repo.owner().to_owned())),
+                ("name", GraphQlField::String(repo.name().to_owned())),
+                ("first", GraphQlField::Int(first)),
+            ],
         };
         let response = self
             .transport
@@ -1295,14 +1305,14 @@ impl GitHubClient {
                 why,
             )));
         }
-        if !response.success {
-            let why = response_error_line(&response);
+        if !response.success && response.status != Some(200) {
             return Err(GitHubError::Failed(format!(
-                "gh api --hostname {host} graphql: {why}"
+                "gh api --hostname {} graphql: {}",
+                repo.host(),
+                response_error_line(&response)
             )));
         }
-        self.record_success(Resource::GraphQl, &response.headers);
-        Ok(response.body)
+        Ok(response)
     }
 
     pub fn batch_open_pulls(
@@ -1319,21 +1329,8 @@ impl GitHubClient {
             return Ok(BatchOutcome::Unsupported);
         }
         let repo_key = repo_name_key(repo);
-        let first = u32::try_from(BATCH_PULLS_MAX).expect("batch pull bound fits u32");
-        let fields = vec![
-            ("owner", GraphQlField::String(repo.owner().to_owned())),
-            ("name", GraphQlField::String(repo.name().to_owned())),
-            ("first", GraphQlField::Int(first)),
-        ];
-        let raw = match self.graphql(
-            repo.host(),
-            BATCH_OPEN_PULLS_QUERY,
-            fields,
-            5,
-            caller,
-            limit,
-        ) {
-            Ok(raw) => raw,
+        let response = match self.fetch_batch(repo, caller, limit) {
+            Ok(response) => response,
             Err(GitHubError::RateLimited(hit)) => return Err(GitHubError::RateLimited(hit)),
             Err(GitHubError::Failed(why)) => {
                 if looks_unsupported_graphql(&why) {
@@ -1343,18 +1340,8 @@ impl GitHubClient {
                 return Err(GitHubError::Failed(why));
             }
         };
-        let parsed = match parse_batch_open_pulls(&raw) {
-            Ok(parsed) => parsed,
-            Err(BatchParseError::RateLimited(why)) => {
-                return Err(GitHubError::RateLimited(self.record_rate_limit(
-                    Resource::GraphQl,
-                    caller,
-                    &ResponseHeaders::default(),
-                    why,
-                )));
-            }
-            Err(BatchParseError::Failed(why)) => return Err(GitHubError::Failed(why)),
-        };
+        let parsed = parse_batch_open_pulls(&response).map_err(GitHubError::Failed)?;
+        self.record_success(Resource::GraphQl, &response.headers);
         if let Some(quota) = parsed.quota {
             locked(&self.budget).graphql_quota = Some(quota);
         }
@@ -1362,8 +1349,8 @@ impl GitHubClient {
         {
             let mut cache = locked(&self.pulls);
             cache.evict_open_and_missing_for_repo(&repo_key);
-            for pulled in &parsed.pulls {
-                cache.insert_pulled(pulled, false, now);
+            for item in &parsed.pulls {
+                cache.insert_pulled(&item.pulled, item.suites_checked, now);
             }
             cache.mark_batch_fresh(repo_key, now);
         }
@@ -1426,6 +1413,37 @@ impl GitHubClient {
 
     pub fn cache_pulled(&self, pulled: &Pulled) {
         locked(&self.pulls).insert_pulled(pulled, true, Instant::now());
+    }
+
+    pub(super) fn cache_unfinished_suites(
+        &self,
+        original: &Pulled,
+        unfinished: u32,
+        requested_at: Instant,
+    ) {
+        let mut cache = locked(&self.pulls);
+        let update = |pulled: &mut Pulled, checked: &mut bool, fetched_at: Instant| {
+            if !*checked && fetched_at <= requested_at && pulled == original {
+                super::set_unfinished_suites(pulled, unfinished);
+                *checked = true;
+            }
+        };
+        let page = &original.pull_request.page;
+        if let Some(entry) = cache
+            .by_number
+            .get_mut(&(page_repo_key(page), page.number()))
+        {
+            update(
+                &mut entry.pulled,
+                &mut entry.suites_checked,
+                entry.fetched_at,
+            );
+        }
+        for entry in cache.by_branch.values_mut() {
+            if let Some(pulled) = &mut entry.pulled {
+                update(pulled, &mut entry.suites_checked, entry.fetched_at);
+            }
+        }
     }
 
     pub fn invalidate_pull(&self, page: &PullPage) {
@@ -1773,6 +1791,7 @@ struct GraphQlErrorEnvelope {
 
 #[derive(Deserialize)]
 struct GraphQlErrorItem {
+    path: Option<serde_json::Value>,
     #[serde(rename = "type", default)]
     kind: Option<String>,
     #[serde(default)]
@@ -1893,7 +1912,10 @@ struct BatchCommitNode {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BatchCommit {
+    oid: Option<String>,
     status_check_rollup: Option<BatchRollup>,
+    #[serde(default)]
+    check_suites: Option<checks::GraphQlCheckSuites>,
 }
 
 #[derive(Deserialize)]
@@ -1911,34 +1933,57 @@ struct BatchContextConnection {
 }
 
 struct ParsedBatch {
-    pulls: Vec<Pulled>,
+    pulls: Vec<CachedPagePull>,
     has_more: bool,
     quota: Option<QuotaInfo>,
 }
 
-enum BatchParseError {
-    RateLimited(String),
-    Failed(String),
+fn suite_error_pull(path: &serde_json::Value) -> Option<usize> {
+    let [
+        repo,
+        pulls,
+        nodes,
+        pull_index,
+        commits,
+        commit_nodes,
+        commit_index,
+        commit,
+        suites,
+        ..,
+    ] = path.as_array()?.as_slice()
+    else {
+        return None;
+    };
+    if repo == "repository"
+        && pulls == "pullRequests"
+        && nodes == "nodes"
+        && commits == "commits"
+        && commit_nodes == "nodes"
+        && commit_index.as_u64() == Some(0)
+        && commit == "commit"
+        && suites == "checkSuites"
+    {
+        usize::try_from(pull_index.as_u64()?).ok()
+    } else {
+        None
+    }
 }
 
-fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
-    let envelope: BatchEnvelope = serde_json::from_slice(raw)
-        .map_err(|error| BatchParseError::Failed(format!("invalid batch GraphQL JSON: {error}")))?;
-    if !envelope.errors.is_empty() {
-        for err in &envelope.errors {
-            let kind = err.kind.as_deref().unwrap_or("");
-            if kind.eq_ignore_ascii_case("RATE_LIMIT")
-                || kind.eq_ignore_ascii_case("RATE_LIMITED")
-                || is_rate_limit_message(&err.message)
-            {
-                return Err(BatchParseError::RateLimited(err.message.clone()));
-            }
+fn parse_batch_open_pulls(response: &RawResponse) -> Result<ParsedBatch, String> {
+    let envelope: BatchEnvelope = serde_json::from_slice(&response.body).map_err(|error| {
+        if response.success {
+            format!("invalid batch GraphQL JSON: {error}")
+        } else {
+            response_error_line(response)
         }
-        return Err(BatchParseError::Failed(envelope.errors[0].message.clone()));
+    })?;
+    if !response.success && envelope.errors.is_empty() {
+        return Err(response_error_line(response));
     }
     let Some(data) = envelope.data else {
-        return Err(BatchParseError::Failed(
-            "batch GraphQL response omitted data".to_owned(),
+        return Err(envelope.errors.into_iter().next().map_or_else(
+            || "batch GraphQL response omitted data".to_owned(),
+            |err| err.message,
         ));
     };
     let quota = data.rate_limit.and_then(|rl| {
@@ -1946,42 +1991,90 @@ fn parse_batch_open_pulls(raw: &[u8]) -> Result<ParsedBatch, BatchParseError> {
         let reset_secs = reset.duration_since(UNIX_EPOCH).ok()?.as_secs();
         QuotaInfo::try_new(rl.limit, rl.remaining, reset_secs)
     });
-    let Some(conn) = data.repository.and_then(|repo| repo.pull_requests) else {
-        return Err(BatchParseError::Failed(
-            "batch GraphQL response omitted repository pullRequests".to_owned(),
+    let Some(mut conn) = data.repository.and_then(|repo| repo.pull_requests) else {
+        return Err(envelope.errors.into_iter().next().map_or_else(
+            || "batch GraphQL response omitted repository pullRequests".to_owned(),
+            |err| err.message,
         ));
     };
-    let has_more = conn.page_info.has_next_page;
-    let nodes = conn.nodes;
-    let mut pulls = Vec::with_capacity(nodes.len());
-    for node in nodes.into_iter().flatten() {
-        if let Ok(Some(pulled)) = convert_batch_node(node) {
-            pulls.push(pulled);
-        }
+    for error in envelope.errors {
+        let commit = error
+            .path
+            .as_ref()
+            .and_then(suite_error_pull)
+            .and_then(|index| conn.nodes.get_mut(index)?.as_mut())
+            .and_then(|pull| {
+                pull.commits
+                    .as_mut()?
+                    .nodes
+                    .first_mut()?
+                    .as_mut()?
+                    .commit
+                    .as_mut()
+            });
+        let Some(commit) = commit else {
+            return Err(error.message);
+        };
+        commit.check_suites = None;
     }
+    let returned = conn.nodes.len();
+    if returned > BATCH_PULLS_MAX {
+        return Err(format!(
+            "batch returned {returned} pull requests, above the {BATCH_PULLS_MAX} limit"
+        ));
+    }
+    let pulls: Vec<_> = conn
+        .nodes
+        .into_iter()
+        .flatten()
+        .filter_map(convert_batch_node)
+        .collect();
     Ok(ParsedBatch {
+        has_more: conn.page_info.has_next_page || pulls.len() < returned,
         pulls,
-        has_more,
         quota,
     })
 }
 
-fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
-    let contexts = node
+fn convert_batch_node(node: BatchPullNode) -> Option<CachedPagePull> {
+    let commit = node
         .commits
         .and_then(|c| c.nodes.into_iter().flatten().next())
-        .and_then(|cn| cn.commit)
-        .and_then(|c| c.status_check_rollup)
-        .and_then(|r| r.contexts);
+        .and_then(|cn| cn.commit);
+    let (contexts, check_suites) = match commit {
+        Some(commit) => {
+            if commit
+                .oid
+                .as_deref()
+                .is_some_and(|oid| oid != node.head_ref_oid.as_str())
+            {
+                return None;
+            }
+            (
+                commit.status_check_rollup.and_then(|r| r.contexts),
+                commit.oid.and(commit.check_suites),
+            )
+        }
+        None => (None, None),
+    };
     if contexts
         .as_ref()
         .is_some_and(|ctx| ctx.page_info.has_next_page)
     {
-        return Ok(None);
+        return None;
     }
     let rollup_value = contexts.map(|ctx| normalize_graphql_contexts(ctx.nodes));
-    let rollup = checks::rolled_up(rollup_value);
+    let mut rollup = checks::rolled_up(rollup_value);
     let statuses_pending = rollup.is_none_or(|r| r.statuses_pending);
+    let mut suites_checked = false;
+    if matches!(node.state, BatchPrState::Open)
+        && let Some(rolled) = &mut rollup
+        && rolled.checks.pending == 0
+        && let Some(unfinished) = check_suites.and_then(checks::unfinished_graphql_suites)
+    {
+        rolled.checks.pending = unfinished;
+        suites_checked = true;
+    }
     let state = match node.state {
         BatchPrState::Open => State::Open {
             draft: node.is_draft,
@@ -1991,7 +2084,7 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
         BatchPrState::Merged => State::Merged,
         BatchPrState::Closed => State::Closed,
     };
-    let page = PullPage::parse(&node.url)?;
+    let page = PullPage::parse(&node.url).ok()?;
     let host = page.host();
     let owner = node.head_repository_owner.map(|o| o.login);
     let name = node.head_repository.map(|r| r.name);
@@ -2007,25 +2100,28 @@ fn convert_batch_node(node: BatchPullNode) -> Result<Option<Pulled>, String> {
         .unwrap_or_default();
     let closing_refs: Vec<&str> = closing_urls.iter().map(String::as_str).collect();
     let closes = Closes::read(&closing_refs);
-    Ok(Some(Pulled {
-        pull_request: PullRequest {
-            page,
-            state,
-            stale: false,
+    Some(CachedPagePull {
+        pulled: Pulled {
+            pull_request: PullRequest {
+                page,
+                state,
+                stale: false,
+            },
+            base_name: node.base_ref_name,
+            head_name: node.head_ref_name,
+            head: node.head_ref_oid,
+            author: node
+                .author
+                .map(|a| a.login)
+                .filter(|login| !login.is_empty()),
+            head_repository,
+            mergeable,
+            merge_state,
+            closes,
+            statuses_pending,
         },
-        base_name: node.base_ref_name,
-        head_name: node.head_ref_name,
-        head: node.head_ref_oid,
-        author: node
-            .author
-            .map(|a| a.login)
-            .filter(|login| !login.is_empty()),
-        head_repository,
-        mergeable,
-        merge_state,
-        closes,
-        statuses_pending,
-    }))
+        suites_checked,
+    })
 }
 
 fn normalize_graphql_contexts(nodes: Vec<serde_json::Value>) -> serde_json::Value {
@@ -2331,14 +2427,8 @@ mod tests {
             },
             gql_transport.clone(),
         );
-        let gql_err = gql_client.graphql(
-            "github.com",
-            "query { viewer { login } }",
-            Vec::new(),
-            1,
-            "flows::merge_pr",
-            Duration::from_secs(5),
-        );
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+        let gql_err = gql_client.batch_open_pulls(&repo, "flows::merge_pr", Duration::from_secs(5));
         let Err(GitHubError::RateLimited(gql_hit)) = gql_err else {
             panic!("expected GraphQL RateLimited, got {gql_err:?}");
         };
@@ -2908,5 +2998,303 @@ mod tests {
                 .is_none(),
             "stale Missing branch entry must be evicted on batch refresh"
         );
+    }
+
+    #[test]
+    fn batch_open_pulls_sets_suites_checked_from_inline_check_suites() {
+        let make_node = |n: u32,
+                         branch: &str,
+                         rollup: serde_json::Value,
+                         check_suites: Option<serde_json::Value>| {
+            let mut commit = serde_json::json!({
+                "oid": format!("{n:040x}"),
+                "statusCheckRollup": rollup,
+            });
+            if let Some(suites) = check_suites {
+                commit
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("checkSuites".to_owned(), suites);
+            }
+            serde_json::json!({
+                "number": n,
+                "state": "OPEN",
+                "isDraft": false,
+                "url": format!("https://github.com/acme/widget/pull/{n}"),
+                "baseRefName": "main",
+                "headRefName": branch,
+                "headRefOid": format!("{n:040x}"),
+                "author": { "login": "lorenzo" },
+                "headRepository": { "name": "widget" },
+                "headRepositoryOwner": { "login": "acme" },
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": "APPROVED",
+                "closingIssuesReferences": { "nodes": [] },
+                "commits": { "nodes": [{ "commit": commit }] }
+            })
+        };
+        let passed_rollup = serde_json::json!({
+            "contexts": {
+                "pageInfo": { "hasNextPage": false },
+                "nodes": [{
+                    "__typename": "CheckRun",
+                    "name": "test",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/acme/widget/actions/runs/1/job/1",
+                    "startedAt": "2026-12-14T08:00:00Z",
+                    "completedAt": "2026-12-14T08:01:00Z",
+                    "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } }
+                }]
+            }
+        });
+        let mut moved_head = make_node(
+            6,
+            "moved-head",
+            passed_rollup.clone(),
+            Some(
+                serde_json::json!({"totalCount": 0, "pageInfo": {"hasNextPage": false}, "nodes": []}),
+            ),
+        );
+        moved_head["headRefOid"] = format!("{:040x}", 7).into();
+        let denied = make_node(
+            7,
+            "denied-suite",
+            passed_rollup.clone(),
+            Some(serde_json::json!({
+                "totalCount": 1, "pageInfo": {"hasNextPage": false},
+                "nodes": [{"status": "COMPLETED", "app": null, "checkRuns": {"totalCount": 1}}]
+            })),
+        );
+        let payload = serde_json::json!({
+            "errors": [{
+                "type": "FORBIDDEN",
+                "message": "Resource not accessible by integration",
+                "path": ["repository", "pullRequests", "nodes", 6, "commits", "nodes", 0, "commit", "checkSuites", "nodes", 0, "app"]
+            }],
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [
+                            make_node(
+                                1,
+                                "complete-settled",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                2,
+                                "queued-no-runs",
+                                serde_json::Value::Null,
+                                Some(serde_json::json!({
+                                    "totalCount": 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "QUEUED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 0 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                3,
+                                "paged-suites",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": 2,
+                                    "pageInfo": { "hasNextPage": true },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                4,
+                                "over-limit-suites",
+                                passed_rollup.clone(),
+                                Some(serde_json::json!({
+                                    "totalCount": crate::checks::SUITES_MAX + 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                })),
+                            ),
+                            make_node(
+                                5,
+                                "null-suites",
+                                passed_rollup,
+                                Some(serde_json::Value::Null),
+                            ),
+                            moved_head,
+                            denied,
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let transport = ScriptedTransport::new(vec![Box::new(move |req| {
+            let RestRequest::GraphQl { query, .. } = req else {
+                panic!("expected GraphQL request");
+            };
+            assert!(query.contains("commit { oid "));
+            assert!(query.contains("checkSuites(first: 100)"));
+            assert!(query.contains("checkRuns(filterBy: { checkType: LATEST }) { totalCount }"));
+            let mut response = ok_response(&payload, ResponseHeaders::default());
+            response.success = false;
+            Ok(response)
+        })]);
+        let client = GitHubClient::new(BudgetConfig::default(), transport);
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let before_batch = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap();
+        let BatchOutcome::Fetched { pulls, has_more } = client
+            .batch_open_pulls(&repo, "test", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert!(
+            has_more,
+            "an omitted PR prevents concluding another branch has no PR"
+        );
+        assert_eq!(pulls.len(), 6);
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, "moved-head", Duration::from_secs(15))
+                .is_none()
+        );
+
+        assert!(pulls[0].suites_checked);
+        assert_eq!(
+            pulls[0].pulled.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 0,
+                    failed: 0,
+                    passed: 1,
+                }),
+                mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
+            }
+        );
+
+        assert!(pulls[1].suites_checked);
+        assert_eq!(
+            pulls[1].pulled.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 1,
+                    failed: 0,
+                    passed: 0,
+                }),
+                mergeability: Some(lune_protocol::github::Mergeability::Mergeable),
+            }
+        );
+
+        client.cache_unfinished_suites(&pulls[2].pulled, 1, before_batch);
+        assert_eq!(
+            client
+                .cached_pull_by_page(&pulls[2].pulled.pull_request.page, Duration::from_secs(15))
+                .unwrap(),
+            pulls[2],
+            "a REST request started before this batch cannot enrich its snapshot",
+        );
+        for (idx, branch) in [
+            (2, "paged-suites"),
+            (3, "over-limit-suites"),
+            (4, "null-suites"),
+            (5, "denied-suite"),
+        ] {
+            assert!(!pulls[idx].suites_checked, "{branch} must require fallback");
+            let CachedPull::Found { suites_checked, .. } = client
+                .cached_pull_by_branch(&repo, branch, Duration::from_secs(15))
+                .expect("PR must remain cached")
+            else {
+                panic!("expected cached Found");
+            };
+            assert!(
+                !suites_checked,
+                "{branch} cache entry must have suites_checked = false"
+            );
+        }
+
+        for branch in ["complete-settled", "queued-no-runs"] {
+            let CachedPull::Found { suites_checked, .. } = client
+                .cached_pull_by_branch(&repo, branch, Duration::from_secs(15))
+                .expect("PR must be cached")
+            else {
+                panic!("expected cached Found");
+            };
+            assert!(
+                suites_checked,
+                "{branch} cache entry must have suites_checked = true"
+            );
+        }
+    }
+    #[test]
+    fn batch_errors_outside_check_suites_do_not_populate_the_cache() {
+        use serde_json::json;
+
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+        for path in [
+            json!(["repository", "pullRequests"]),
+            json!([
+                "repository",
+                "pullRequests",
+                "nodes",
+                0,
+                "commits",
+                "nodes",
+                0,
+                "commit",
+                "statusCheckRollup"
+            ]),
+            json!([
+                "repository",
+                "pullRequests",
+                "nodes",
+                17,
+                "commits",
+                "nodes",
+                0,
+                "commit",
+                "checkSuites"
+            ]),
+        ] {
+            let payload = json!({
+                "errors": [{"message":"permission denied", "path":path}],
+                "data": {"repository": {"pullRequests": {"nodes":[]}}}
+            })
+            .to_string();
+            let transport = ScriptedTransport::new(vec![Box::new(move |_| {
+                Ok(ok_response(&payload, ResponseHeaders::default()))
+            })]);
+            let client = GitHubClient::new(BudgetConfig::default(), transport);
+            assert!(
+                matches!(client.batch_open_pulls(&repo, "test", Duration::from_secs(5)),
+                Err(GitHubError::Failed(why)) if why.contains("permission denied"))
+            );
+            assert!(!client.batch_is_fresh(&repo, Duration::from_secs(15)));
+        }
     }
 }

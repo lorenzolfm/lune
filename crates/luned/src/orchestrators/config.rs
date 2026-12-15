@@ -28,6 +28,10 @@ pub const MAIN_STATE_FOLDER: &str = "Orchestrator";
 
 pub const PASS_PROMPT: &str = "run one pass";
 
+pub const SKILL: &str = include_str!("../../../../skills/lune-orchestrator/SKILL.md");
+
+const SKILL_NAME: &str = "lune-orchestrator";
+
 const CONFIG_BYTES_MAX: usize = 1024 * 1024;
 
 const CONFIG_KEYS_MAX: usize = 64;
@@ -178,7 +182,36 @@ pub fn main_folder() -> Result<Dir, String> {
     let utf8 = real
         .to_str()
         .ok_or_else(|| format!("main orchestrator folder {} is not UTF-8", real.display()))?;
+    write_skills(&real)
+        .map_err(|error| format!("main orchestrator folder {}: {error}", real.display()))?;
     Dir::parse(utf8)
+}
+
+#[must_use]
+pub fn main_folder_found() -> Option<PathBuf> {
+    let folder = state::path(MAIN_STATE_FOLDER).ok()?;
+    fs::canonicalize(folder).ok()
+}
+
+fn skill_path(folder: &Path) -> PathBuf {
+    folder
+        .join(".claude")
+        .join("skills")
+        .join(SKILL_NAME)
+        .join("SKILL.md")
+}
+
+fn write_skills(folder: &Path) -> std::io::Result<()> {
+    let skills = folder.join(".claude").join("skills");
+    for (name, text) in [(SKILL_NAME, SKILL), ("lune", crate::asks::SKILL)] {
+        let path = skills.join(name).join("SKILL.md");
+        if fs::read_to_string(&path).is_ok_and(|there| there == text) {
+            continue;
+        }
+        fs::create_dir_all(skills.join(name))?;
+        fs::write(&path, text)?;
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -267,13 +300,22 @@ fn push_warning(warnings: &mut Vec<String>, message: String) {
 }
 
 pub fn brief_for(target: &BriefTarget) -> Result<String, String> {
+    let skill = main_folder().map(|main| skill_path(main.as_path()))?;
+    assert!(skill.is_absolute());
     let Some(dir) = orchestrators_dir() else {
-        return Ok(default_brief(target));
+        return Ok(default_brief(target, &skill));
     };
-    brief_in(&dir, target)
+    brief_in(&dir, target, &skill)
 }
 
-pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
+fn skilled(skill: &Path) -> String {
+    format!(
+        "the {SKILL_NAME} skill (read {}), and run one pass.",
+        skill.display()
+    )
+}
+
+pub fn brief_in(dir: &Path, target: &BriefTarget, skill: &Path) -> Result<String, String> {
     let target_file = match target {
         BriefTarget::Main => MAIN_FILE.to_owned(),
         BriefTarget::Project(name) => {
@@ -300,15 +342,16 @@ pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
             parts.push(trimmed);
         }
     }
+    let skilled = skilled(skill);
     let closing = if parts.is_empty() {
-        default_brief(target)
+        default_brief(target, skill)
     } else {
         match target {
             BriefTarget::Main => {
-                "You are the main orchestrator. Follow the rules above and run one pass.".to_owned()
+                format!("You are the main orchestrator. Follow the rules above and {skilled}")
             }
             BriefTarget::Project(name) => {
-                format!("You are the {name} orchestrator. Follow the rules above and run one pass.")
+                format!("You are the {name} orchestrator. Follow the rules above and {skilled}")
             }
         }
     };
@@ -325,10 +368,13 @@ pub fn brief_in(dir: &Path, target: &BriefTarget) -> Result<String, String> {
     Ok(combined)
 }
 
-fn default_brief(target: &BriefTarget) -> String {
+fn default_brief(target: &BriefTarget, skill: &Path) -> String {
+    let skilled = skilled(skill);
     match target {
-        BriefTarget::Main => "You are the main orchestrator. Run one pass.".to_owned(),
-        BriefTarget::Project(name) => format!("You are the {name} orchestrator. Run one pass."),
+        BriefTarget::Main => format!("You are the main orchestrator. Follow {skilled}"),
+        BriefTarget::Project(name) => {
+            format!("You are the {name} orchestrator. Follow {skilled}")
+        }
     }
 }
 
@@ -392,6 +438,10 @@ mod tests {
 
     use super::*;
 
+    fn skilled_at() -> PathBuf {
+        skill_path(Path::new("/s/Orchestrator"))
+    }
+
     #[test]
     fn defaults_to_600_seconds() {
         let parsed = parse_toml("");
@@ -428,12 +478,21 @@ mod tests {
         fs::write(dir.path().join("lune.md"), "Lune priorities.").unwrap();
         fs::write(dir.path().join("main.md"), "Main priorities.").unwrap();
 
-        let lune = brief_in(dir.path(), &BriefTarget::Project("lune".to_owned())).unwrap();
+        let lune = brief_in(
+            dir.path(),
+            &BriefTarget::Project("lune".to_owned()),
+            &skilled_at(),
+        )
+        .unwrap();
         assert!(lune.contains("Shared rules."));
         assert!(lune.contains("Lune priorities."));
         assert!(lune.contains("You are the lune orchestrator."));
+        assert!(lune.ends_with(
+            "Follow the rules above and the lune-orchestrator skill \
+             (read /s/Orchestrator/.claude/skills/lune-orchestrator/SKILL.md), and run one pass."
+        ));
 
-        let main = brief_in(dir.path(), &BriefTarget::Main).unwrap();
+        let main = brief_in(dir.path(), &BriefTarget::Main, &skilled_at()).unwrap();
         assert!(main.contains("Shared rules."));
         assert!(main.contains("Main priorities."));
         assert!(main.contains("You are the main orchestrator."));
@@ -442,8 +501,17 @@ mod tests {
     #[test]
     fn missing_brief_files_fall_back_to_default_brief() {
         let dir = tempfile::tempdir().unwrap();
-        let brief = brief_in(dir.path(), &BriefTarget::Project("lune".to_owned())).unwrap();
-        assert_eq!(brief, "You are the lune orchestrator. Run one pass.");
+        let brief = brief_in(
+            dir.path(),
+            &BriefTarget::Project("lune".to_owned()),
+            &skilled_at(),
+        )
+        .unwrap();
+        assert_eq!(
+            brief,
+            "You are the lune orchestrator. Follow the lune-orchestrator skill \
+             (read /s/Orchestrator/.claude/skills/lune-orchestrator/SKILL.md), and run one pass."
+        );
     }
 
     #[test]
@@ -451,7 +519,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for bad in ["", ".", "..", "../secret", "a/b", "a\\b"] {
             assert!(
-                brief_in(dir.path(), &BriefTarget::Project(bad.to_owned())).is_err(),
+                brief_in(
+                    dir.path(),
+                    &BriefTarget::Project(bad.to_owned()),
+                    &skilled_at()
+                )
+                .is_err(),
                 "{bad:?}"
             );
         }
@@ -463,7 +536,12 @@ mod tests {
         let brief = dir.path().join("lune.md");
         fs::write(&brief, "Injected prompt.").unwrap();
         fs::set_permissions(&brief, fs::Permissions::from_mode(0o664)).unwrap();
-        let err = brief_in(dir.path(), &BriefTarget::Project("lune".to_owned())).unwrap_err();
+        let err = brief_in(
+            dir.path(),
+            &BriefTarget::Project("lune".to_owned()),
+            &skilled_at(),
+        )
+        .unwrap_err();
         assert!(err.contains("writable by group or others"), "{err}");
 
         let cfg_path = dir.path().join("config.toml");
