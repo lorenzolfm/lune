@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::flows::FlowStatus;
-use lune_domain::projects::{Role, ViewId, WorktreeId};
+use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
+use lune_domain::rows::OrchestratorTerminal;
+use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,7 +19,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::icons;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::{self, LiveMark, Place, SpinnerFrame, WorktreePlace};
+use crate::sidebar::{
+    self, LiveMark, Place, Rest, SleepingPlace, SpinnerFrame, ViewKey, ViewPlace, WorktreePlace,
+};
 use crate::state;
 use crate::sweep::cells;
 
@@ -396,6 +401,8 @@ fn laid_strip(tabs: &[Tab], gap: usize, showing: Showing, focused: bool) -> Stri
 }
 
 pub trait Entry {
+    const LIMIT: usize = ENTRIES_MAX;
+
     type Key: Clone + PartialEq + fmt::Debug;
     type Group: Copy + PartialEq + fmt::Debug;
 
@@ -407,7 +414,7 @@ pub trait Entry {
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>>;
 
-    fn since(&self) -> Option<SystemTime>;
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)>;
 }
 
 pub struct Laid {
@@ -434,10 +441,7 @@ impl<E: Entry> Default for Sheet<E> {
 
 impl<E: Entry> Sheet<E> {
     pub fn set(&mut self, entries: Vec<E>) {
-        assert!(
-            entries.len() <= ENTRIES_MAX,
-            "a sheet lists a bounded count"
-        );
+        assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();
         self.entries = entries;
         self.at = match &self.at {
@@ -526,10 +530,9 @@ impl<E: Entry> Sheet<E> {
             let start = lines.len();
             lines.extend(entry.lines(width, wall));
             assert!(lines.len() > start, "an entry takes a line at least");
-            if let Some(since) = entry.since() {
-                sinces.push((start, since));
-            }
-            entries.push(start..lines.len());
+            let span = start..lines.len();
+            sinces.extend(entry.age_at(span.clone()));
+            entries.push(span);
         }
         assert_eq!(entries.len(), self.entries.len());
         Laid {
@@ -556,6 +559,9 @@ impl<E: Entry> Sheet<E> {
         let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
         let lines = laid.lines.len();
         if held && let Some(at) = self.lit_index() {
+            if self.at.is_none() {
+                self.light(at);
+            }
             let revealed = self.revealed(&laid, at);
             if revealed.start < self.top {
                 self.top = revealed.start;
@@ -598,9 +604,10 @@ impl<E: Entry> Sheet<E> {
         laid.entries.iter().position(|span| span.contains(&line))
     }
 
-    pub fn pick(&mut self, shown: usize, width: usize) -> Option<usize> {
-        self.entry_at(self.top + shown, width)
-            .inspect(|at| self.light(*at))
+    pub fn pick(&mut self, shown: usize, width: usize) -> Option<&E> {
+        let at = self.entry_at(self.top + shown, width)?;
+        self.light(at);
+        Some(&self.entries[at])
     }
 
     fn assert_invariants(&self) {
@@ -749,19 +756,52 @@ fn named_lines(
         .collect()
 }
 
+pub enum OrchestratorView {
+    Found {
+        key: ViewKey,
+        status: AgentStatus,
+        dotted: bool,
+    },
+    Sleeping(Rest),
+    Unfound,
+}
+
 pub struct OrchestratorEntry {
     pub on: Machine,
     pub worktree: WorktreePlace,
     pub view: ViewId,
-    pub place: Option<Place>,
-    pub role: Role,
-    pub mark: LiveMark,
-    pub unread: bool,
-    pub last_pass: Option<SystemTime>,
+    pub terminal: OrchestratorView,
+    pub orchestrator: OrchestratorTerminal,
     pub flows: usize,
 }
 
+impl OrchestratorEntry {
+    pub fn place(&self) -> Option<Place> {
+        match self.terminal {
+            OrchestratorView::Found { key, .. } => {
+                Some(Place::View(ViewPlace::of(&self.worktree, key)))
+            }
+            OrchestratorView::Sleeping(_) => Some(Place::Sleeping(SleepingPlace {
+                worktree: self.worktree.clone(),
+                view: self.view,
+            })),
+            OrchestratorView::Unfound => None,
+        }
+    }
+
+    pub fn mark(&self) -> LiveMark {
+        match &self.terminal {
+            OrchestratorView::Found { status, .. } => LiveMark::of_status(status),
+            OrchestratorView::Sleeping(Rest::Asleep) => LiveMark::Sleeping,
+            OrchestratorView::Sleeping(Rest::Waking) => LiveMark::Busy,
+            OrchestratorView::Unfound => LiveMark::Unreported,
+        }
+    }
+}
+
 impl Entry for OrchestratorEntry {
+    const LIMIT: usize = (1 + luned::HOSTS_MAX) * PROJECTS_MAX;
+
     type Key = (Machine, ViewId);
     type Group = ();
 
@@ -777,7 +817,7 @@ impl Entry for OrchestratorEntry {
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
         let project = self.worktree.project.listed().name();
-        let mut name = match self.role {
+        let mut name = match self.orchestrator.role {
             Role::MainOrchestrator => format!("Main · {project}"),
             Role::ProjectOrchestrator => project.to_string(),
         };
@@ -785,42 +825,45 @@ impl Entry for OrchestratorEntry {
             name.push_str(DOT);
             name.push_str(host.as_str());
         }
-        if self.unread {
+        if matches!(self.terminal, OrchestratorView::Found { dotted: true, .. }) {
             name.push_str(" •");
         }
-        let (_, style) = self.mark.glyph(SpinnerFrame::REST);
-        let status = match self.mark {
-            LiveMark::Busy => "working".to_owned(),
-            LiveMark::Idle => "idle".to_owned(),
-            LiveMark::Waiting => "waits on you".to_owned(),
-            LiveMark::Sleeping => "sleeping".to_owned(),
-            LiveMark::Error => "error".to_owned(),
-            LiveMark::Shell => "shell".to_owned(),
-            LiveMark::Other(c) => c.to_string(),
-            LiveMark::Unreported => "unreported".to_owned(),
+        let mark = self.mark();
+        let (_, style) = mark.glyph(SpinnerFrame::REST);
+        let status = match &self.terminal {
+            OrchestratorView::Found { status, .. } => match status {
+                AgentStatus::Working => "working".to_owned(),
+                AgentStatus::Blocked { .. } => "waits on you".to_owned(),
+                AgentStatus::Other(word) => Title::from_raw_bytes(word.as_bytes())
+                    .map_or_else(|| "unreported".to_owned(), String::from),
+                status => sidebar::status_label(status).to_owned(),
+            },
+            OrchestratorView::Sleeping(Rest::Asleep) => "sleeping".to_owned(),
+            OrchestratorView::Sleeping(Rest::Waking) => "waking".to_owned(),
+            OrchestratorView::Unfound => "unreported".to_owned(),
         };
         let icon = Span::styled(format!("{} ", icons::ORCHESTRATOR), style);
         let mut lines = named_lines(&icon, &name, Style::new().fg(moonlight::TEXT), width);
         let mute = Style::new().fg(moonlight::MUTE);
-        let pass = self.last_pass.map_or_else(
-            || "no pass yet".to_owned(),
-            |at| format!("last pass {}", sidebar::age(at, wall)),
-        );
+        let last_pass = self.orchestrator.status.and_then(|status| status.last_pass);
+        let missing = if self.orchestrator.status.is_some() {
+            "no pass yet"
+        } else {
+            "last pass unknown"
+        };
         let flows = match self.flows {
             1 => "1 flow".to_owned(),
             n => format!("{n} flows"),
         };
         if let [title] = lines.as_slice() {
-            let timestamp = self.last_pass.map_or_else(
-                || pass.clone(),
+            let timestamp = last_pass.map_or_else(
+                || missing.to_owned(),
                 |at| {
-                    let since_epoch = at
-                        .duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default();
-                    format!(
-                        "last pass {}",
-                        luned::log::utc_clock_secs(since_epoch.as_secs())
-                    )
+                    let utc = match at.duration_since(SystemTime::UNIX_EPOCH) {
+                        Ok(since) => luned::log::utc_clock_secs(since.as_secs()),
+                        Err(_) => prost_types::Timestamp::from(at).to_string(),
+                    };
+                    format!("last pass {utc}")
                 },
             );
             let mut row = title.clone();
@@ -842,17 +885,32 @@ impl Entry for OrchestratorEntry {
             DETAIL_INDENT,
             width,
         ));
-        lines.extend(pieced(
-            vec![Piece::kept(pass, mute)],
-            "",
-            DETAIL_INDENT,
-            width,
-        ));
+        if let Some(at) = last_pass {
+            let age = sidebar::age(at, wall);
+            let indent = DETAIL_INDENT.min(width.saturating_sub(age.len()));
+            let room = width - indent;
+            let label = ["last pass ", "pass "]
+                .into_iter()
+                .find(|label| label.len() + age.len() <= room)
+                .unwrap_or("");
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(format!("{label}{}", sidebar::cut(&age, room)), mute),
+            ]));
+        } else {
+            lines.extend(pieced(
+                vec![Piece::kept(missing.to_owned(), mute)],
+                "",
+                DETAIL_INDENT,
+                width,
+            ));
+        }
         lines
     }
 
-    fn since(&self) -> Option<SystemTime> {
-        self.last_pass
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        let since = self.orchestrator.status?.last_pass?;
+        (lines.len() > 1).then(|| (lines.end - 1, since))
     }
 }
 
@@ -962,8 +1020,8 @@ impl Entry for FlowEntry {
         lines
     }
 
-    fn since(&self) -> Option<SystemTime> {
-        self.since
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        Some((lines.start, self.since?))
     }
 }
 
@@ -1055,8 +1113,8 @@ impl Entry for ReviewEntry {
         lines
     }
 
-    fn since(&self) -> Option<SystemTime> {
-        Some(self.saved.modified)
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        Some((lines.start, self.saved.modified))
     }
 }
 
