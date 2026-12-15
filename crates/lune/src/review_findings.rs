@@ -2,6 +2,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use lune_diff::viewer::{CommentId, LOCAL_COMMENT_BODY_BYTES_MAX};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
@@ -226,14 +227,27 @@ pub enum DraftTarget {
     Finding(FindingId),
     Reply(FindingId),
     DraftAck(DraftAckKind),
+    LocalComment { id: Option<CommentId> },
 }
 
 impl DraftTarget {
     #[must_use]
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match self {
-            DraftTarget::Finding(id) | DraftTarget::Reply(id) => id.as_str(),
-            DraftTarget::DraftAck(kind) => kind.tag(),
+            DraftTarget::Finding(id) | DraftTarget::Reply(id) => id.as_str().to_owned(),
+            DraftTarget::DraftAck(kind) => kind.tag().to_owned(),
+            DraftTarget::LocalComment { id: Some(id) } => id.to_string(),
+            DraftTarget::LocalComment { id: None } => "note".to_owned(),
+        }
+    }
+
+    #[must_use]
+    const fn max_bytes(&self) -> usize {
+        match self {
+            DraftTarget::Finding(_) | DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => {
+                FINDING_BODY_BYTES_MAX
+            }
+            DraftTarget::LocalComment { .. } => LOCAL_COMMENT_BODY_BYTES_MAX,
         }
     }
 }
@@ -311,7 +325,54 @@ impl DraftEditor {
     pub fn finding_id(&self) -> Option<&FindingId> {
         match &self.target {
             DraftTarget::Finding(id) => Some(id),
-            DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => None,
+            DraftTarget::Reply(_) | DraftTarget::DraftAck(_) | DraftTarget::LocalComment { .. } => {
+                None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn new_local_comment(location: String, summary: String) -> DraftEditor {
+        DraftEditor {
+            target: DraftTarget::LocalComment { id: None },
+            location,
+            summary,
+            purpose: DraftPurpose::Edit {
+                requires_non_empty: true,
+            },
+            text: String::new(),
+            cursor: 0,
+            scroll: 0,
+            error: None,
+        }
+    }
+
+    #[must_use]
+    pub fn edit_local_comment(
+        id: CommentId,
+        location: String,
+        summary: String,
+        body: &str,
+    ) -> DraftEditor {
+        let (text, _) = sanitize_draft_input(
+            body,
+            LOCAL_COMMENT_BODY_BYTES_MAX,
+            LOCAL_COMMENT_BODY_BYTES_MAX,
+        );
+        let cursor = text.len();
+        assert!(text.len() <= LOCAL_COMMENT_BODY_BYTES_MAX);
+        assert!(text.is_char_boundary(cursor));
+        DraftEditor {
+            target: DraftTarget::LocalComment { id: Some(id) },
+            location,
+            summary,
+            purpose: DraftPurpose::Edit {
+                requires_non_empty: true,
+            },
+            text,
+            cursor,
+            scroll: 0,
+            error: None,
         }
     }
 
@@ -390,7 +451,8 @@ impl DraftEditor {
 
     pub fn paste(&mut self, pasted: &str) -> bool {
         let before = self.text.len();
-        let remaining_budget = FINDING_BODY_BYTES_MAX.saturating_sub(self.text.len());
+        let max_bytes = self.target.max_bytes();
+        let remaining_budget = max_bytes.saturating_sub(self.text.len());
         let (insert, truncated) =
             sanitize_draft_input(pasted, remaining_budget, PASTE_SCAN_BYTES_MAX);
         if !insert.is_empty() {
@@ -400,11 +462,9 @@ impl DraftEditor {
             self.error = None;
         }
         if truncated {
-            self.error = Some(format!(
-                "paste truncated at {FINDING_BODY_BYTES_MAX} byte limit"
-            ));
+            self.error = Some(format!("paste truncated at {max_bytes} byte limit"));
         }
-        assert!(self.text.len() <= FINDING_BODY_BYTES_MAX);
+        assert!(self.text.len() <= max_bytes);
         assert!(self.text.is_char_boundary(self.cursor));
         self.text.len() != before
     }
@@ -505,12 +565,19 @@ impl DraftEditor {
     }
 
     fn try_save(&mut self) -> EditorOutcome {
+        let max_bytes = self.target.max_bytes();
         if self.purpose.requires_non_empty() && self.text.trim().is_empty() {
-            self.error = Some("comment finding requires a non-empty draft".to_owned());
+            let message = match self.target {
+                DraftTarget::LocalComment { .. } => "comment text cannot be empty",
+                DraftTarget::Finding(_) | DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => {
+                    "comment finding requires a non-empty draft"
+                }
+            };
+            self.error = Some(message.to_owned());
             return EditorOutcome::Continue;
         }
-        if self.text.len() > FINDING_BODY_BYTES_MAX {
-            self.error = Some(format!("draft exceeds {FINDING_BODY_BYTES_MAX} bytes"));
+        if self.text.len() > max_bytes {
+            self.error = Some(format!("draft exceeds {max_bytes} bytes"));
             return EditorOutcome::Continue;
         }
         if self.text.as_bytes().contains(&0) {
@@ -521,8 +588,9 @@ impl DraftEditor {
     }
 
     fn insert_char(&mut self, ch: char) {
-        if self.text.len().saturating_add(ch.len_utf8()) > FINDING_BODY_BYTES_MAX {
-            self.error = Some(format!("draft reached {FINDING_BODY_BYTES_MAX} byte limit"));
+        let max_bytes = self.target.max_bytes();
+        if self.text.len().saturating_add(ch.len_utf8()) > max_bytes {
+            self.error = Some(format!("draft reached {max_bytes} byte limit"));
             return;
         }
         assert!(self.text.is_char_boundary(self.cursor));
@@ -598,9 +666,11 @@ impl DraftEditor {
             return;
         }
         let dim = Style::new().fg(moonlight::MUTE);
-        let title = match self.purpose {
-            DraftPurpose::Edit { .. } => "Edit note / draft",
-            DraftPurpose::PickWithDraft => "Draft comment to pick",
+        let title = match (&self.target, self.purpose) {
+            (DraftTarget::LocalComment { id: None }, _) => "Add inline comment",
+            (DraftTarget::LocalComment { id: Some(_) }, _) => "Edit inline comment",
+            (_, DraftPurpose::Edit { .. }) => "Edit note / draft",
+            (_, DraftPurpose::PickWithDraft) => "Draft comment to pick",
         };
         let label = self.target.label();
         let right = format!("{label} · {}", self.location);
@@ -1462,6 +1532,9 @@ impl FindingsPane {
                         }
                         (DraftTarget::DraftAck(kind), _) => {
                             ReviewMutationOp::EditDraftAck { kind, note: draft }
+                        }
+                        (DraftTarget::LocalComment { .. }, _) => {
+                            return FindingsAction::Redraw;
                         }
                     };
                     return FindingsAction::Mutate(Box::new(ReviewMutation {

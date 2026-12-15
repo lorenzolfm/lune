@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
-use std::fmt;
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::fmt::{self, Write as _};
+use std::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -27,6 +27,12 @@ pub const EXCERPT_LINES_MAX: usize = 200;
 
 pub const EXCERPT_BYTES_MAX: usize = 16 * 1024;
 
+pub const LOCAL_COMMENTS_MAX: usize = 64;
+
+pub const LOCAL_COMMENT_BODY_BYTES_MAX: usize = 4 * 1024;
+
+pub const COMMENT_BATCH_BYTES_MAX: usize = 64 * 1024;
+
 const EXCERPT_TRUNCATED_MARKER: &str = "... [truncated]";
 
 const EXCERPT_NEWLINE_BYTES: usize = 1;
@@ -40,6 +46,9 @@ const _: () = assert!(SEARCH_MATCHES_MAX > 0);
 const _: () = assert!(SEARCH_HISTORY_MATCHES_MAX >= SEARCH_MATCHES_MAX);
 const _: () = assert!(EXCERPT_LINES_MAX > 0);
 const _: () = assert!(EXCERPT_BYTES_MAX >= EXCERPT_TRUNCATED_MARKER.len() + 64);
+const _: () = assert!(LOCAL_COMMENTS_MAX > 0);
+const _: () = assert!(LOCAL_COMMENT_BODY_BYTES_MAX > 0);
+const _: () = assert!(COMMENT_BATCH_BYTES_MAX >= LOCAL_COMMENT_BODY_BYTES_MAX);
 const _: () = assert!(
     EXCERPT_CONTENT_BYTES_MAX + EXCERPT_NEWLINE_BYTES + EXCERPT_TRUNCATED_MARKER.len()
         == EXCERPT_BYTES_MAX
@@ -406,6 +415,303 @@ impl SearchHistory {
         self.match_count -= matches.len();
         assert!(!self.prefixes.is_empty() || self.match_count == 0);
         Some(matches)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommentSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommentId(NonZeroU64);
+
+impl CommentId {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for CommentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "C{}", self.0.get())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentError {
+    EmptyBody,
+    BodyTooLarge { bytes: usize },
+    BodyContainsNul,
+    BufferFull,
+    NotFound,
+    EmptyBatch,
+    BatchTooLarge { bytes: usize, max: usize },
+}
+
+impl fmt::Display for CommentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CommentError::EmptyBody => f.write_str("comment text cannot be empty"),
+            CommentError::BodyTooLarge { bytes } => write!(
+                f,
+                "comment text is {bytes} bytes, over {LOCAL_COMMENT_BODY_BYTES_MAX}"
+            ),
+            CommentError::BodyContainsNul => f.write_str("comment text must not contain NUL bytes"),
+            CommentError::BufferFull => {
+                write!(
+                    f,
+                    "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit"
+                )
+            }
+            CommentError::NotFound => f.write_str("comment not found"),
+            CommentError::EmptyBatch => f.write_str("no pending comments to send"),
+            CommentError::BatchTooLarge { bytes, max } => {
+                write!(f, "comment batch is {bytes} bytes, over {max} byte limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommentError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentAnchor {
+    path: FilePath,
+    lines: LineRange,
+    side: CommentSide,
+    snippet: ExcerptText,
+}
+
+impl CommentAnchor {
+    #[must_use]
+    pub fn new(
+        path: FilePath,
+        lines: LineRange,
+        side: CommentSide,
+        snippet: ExcerptText,
+    ) -> CommentAnchor {
+        CommentAnchor {
+            path,
+            lines,
+            side,
+            snippet,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &FilePath {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn lines(&self) -> LineRange {
+        self.lines
+    }
+
+    #[must_use]
+    pub const fn side(&self) -> CommentSide {
+        self.side
+    }
+
+    #[must_use]
+    pub fn snippet(&self) -> &ExcerptText {
+        &self.snippet
+    }
+
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        let base = if self.lines.start() == self.lines.end() {
+            format!("{}:{}", self.path, self.lines.start())
+        } else {
+            format!("{}:{}-{}", self.path, self.lines.start(), self.lines.end())
+        };
+        match self.side {
+            CommentSide::Right => base,
+            CommentSide::Left => format!("{base} [old]"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineComment {
+    id: CommentId,
+    anchor: CommentAnchor,
+    body: String,
+}
+
+impl InlineComment {
+    #[must_use]
+    pub const fn id(&self) -> CommentId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn anchor(&self) -> &CommentAnchor {
+        &self.anchor
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentBatch {
+    pub ids: Vec<CommentId>,
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentBuffer {
+    next_id: u64,
+    revision: u64,
+    comments: Vec<InlineComment>,
+}
+
+fn validate_comment_body(body: &str) -> Result<String, CommentError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(CommentError::EmptyBody);
+    }
+    if trimmed.len() > LOCAL_COMMENT_BODY_BYTES_MAX {
+        return Err(CommentError::BodyTooLarge {
+            bytes: trimmed.len(),
+        });
+    }
+    if trimmed.as_bytes().contains(&0) {
+        return Err(CommentError::BodyContainsNul);
+    }
+    Ok(trimmed.to_owned())
+}
+
+impl CommentBuffer {
+    #[must_use]
+    pub fn new() -> CommentBuffer {
+        CommentBuffer::default()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.comments.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.comments.len()
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn comments(&self) -> &[InlineComment] {
+        &self.comments
+    }
+
+    #[must_use]
+    pub fn get(&self, id: CommentId) -> Option<&InlineComment> {
+        self.comments.iter().find(|comment| comment.id == id)
+    }
+
+    pub fn add(&mut self, anchor: CommentAnchor, body: &str) -> Result<CommentId, CommentError> {
+        if self.comments.len() >= LOCAL_COMMENTS_MAX {
+            return Err(CommentError::BufferFull);
+        }
+        let body = validate_comment_body(body)?;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("comment ids do not wrap");
+        let id = CommentId(NonZeroU64::new(self.next_id).expect("incremented id is non-zero"));
+        self.comments.push(InlineComment { id, anchor, body });
+        self.revision = self.revision.wrapping_add(1);
+        assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
+        Ok(id)
+    }
+
+    pub fn edit(&mut self, id: CommentId, body: &str) -> Result<(), CommentError> {
+        let body = validate_comment_body(body)?;
+        let Some(entry) = self.comments.iter_mut().find(|comment| comment.id == id) else {
+            return Err(CommentError::NotFound);
+        };
+        entry.body = body;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: CommentId) -> bool {
+        let before = self.comments.len();
+        self.comments.retain(|comment| comment.id != id);
+        let removed = self.comments.len() != before;
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn remove_ids(&mut self, ids: &[CommentId]) -> usize {
+        let before = self.comments.len();
+        self.comments.retain(|comment| !ids.contains(&comment.id));
+        let removed = before - self.comments.len();
+        if removed > 0 {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn clear(&mut self) {
+        if !self.comments.is_empty() {
+            self.comments.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn format_batch(&self, max_bytes: usize) -> Result<CommentBatch, CommentError> {
+        if self.comments.is_empty() {
+            return Err(CommentError::EmptyBatch);
+        }
+        assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
+        let mut prompt = String::new();
+        let count = self.comments.len();
+        let word = if count == 1 { "comment" } else { "comments" };
+        writeln!(
+            prompt,
+            "Please address the following {count} review {word} on the current diff:"
+        )
+        .expect("writing to String is infallible");
+
+        let mut ids = Vec::with_capacity(count);
+        for (index, comment) in self.comments.iter().enumerate() {
+            ids.push(comment.id);
+            writeln!(
+                prompt,
+                "\n{}. `{}`",
+                index + 1,
+                comment.anchor.location_label()
+            )
+            .expect("writing to String is infallible");
+            writeln!(
+                prompt,
+                "```diff\n{}\n```",
+                comment.anchor.snippet().as_str()
+            )
+            .expect("writing to String is infallible");
+            writeln!(prompt, "{}", comment.body).expect("writing to String is infallible");
+            if prompt.len() > max_bytes {
+                return Err(CommentError::BatchTooLarge {
+                    bytes: prompt.len(),
+                    max: max_bytes,
+                });
+            }
+        }
+        assert!(prompt.len() <= max_bytes);
+        Ok(CommentBatch { ids, prompt })
     }
 }
 
@@ -1010,7 +1316,46 @@ impl Viewer {
     }
 
     #[must_use]
+    pub fn selected_comment_anchor(&self) -> Option<CommentAnchor> {
+        let extracted = self.extract_selection()?;
+        let (lines, side) = match (extracted.new_lines, extracted.old_lines) {
+            (Some(lines), _) => (lines, CommentSide::Right),
+            (None, Some(lines)) => (lines, CommentSide::Left),
+            (None, None) => return None,
+        };
+        let snippet = extracted.selected.finish()?;
+        Some(CommentAnchor::new(extracted.path, lines, side, snippet))
+    }
+
+    #[must_use]
     pub fn selected_excerpt(&self) -> Option<SelectionExcerpt> {
+        let extracted = self.extract_selection()?;
+        let file = &self.patch.files[extracted.file_index];
+        if let Some(lines) = extracted.new_lines.or(extracted.old_lines) {
+            assert!(
+                !extracted.touched_hunks.is_empty(),
+                "code line selection touches at least one hunk"
+            );
+            let selected_snippet = extracted.selected.finish()?;
+            let enclosing =
+                format_hunks_excerpt(file.hunks(), extracted.touched_hunks.iter().copied())?;
+            Some(SelectionExcerpt::selected(
+                extracted.path,
+                lines,
+                selected_snippet,
+                Some(enclosing),
+            ))
+        } else if !extracted.touched_hunks.is_empty() {
+            let expanded =
+                format_hunks_excerpt(file.hunks(), extracted.touched_hunks.iter().copied())?;
+            Some(SelectionExcerpt::expanded(extracted.path, expanded))
+        } else {
+            let expanded = format_file_excerpt(file)?;
+            Some(SelectionExcerpt::expanded(extracted.path, expanded))
+        }
+    }
+
+    fn extract_selection(&self) -> Option<ExtractedSelection> {
         enum CodeLine {
             Old(u32),
             New(u32),
@@ -1203,26 +1548,14 @@ impl Viewer {
             }
         }
 
-        if let Some(lines) = new_lines.or(old_lines) {
-            assert!(
-                !touched_hunks.is_empty(),
-                "code line selection touches at least one hunk"
-            );
-            let selected_snippet = selected.finish()?;
-            let enclosing = format_hunks_excerpt(file.hunks(), touched_hunks.iter().copied())?;
-            Some(SelectionExcerpt::selected(
-                path,
-                lines,
-                selected_snippet,
-                Some(enclosing),
-            ))
-        } else if !touched_hunks.is_empty() {
-            let expanded = format_hunks_excerpt(file.hunks(), touched_hunks.iter().copied())?;
-            Some(SelectionExcerpt::expanded(path, expanded))
-        } else {
-            let expanded = format_file_excerpt(file)?;
-            Some(SelectionExcerpt::expanded(path, expanded))
-        }
+        Some(ExtractedSelection {
+            file_index,
+            path,
+            new_lines,
+            old_lines,
+            selected,
+            touched_hunks,
+        })
     }
 
     pub fn start_search(&mut self) {
@@ -1535,6 +1868,15 @@ impl Viewer {
         self.cursor = span.start_row;
         self.scroll = span.start_row;
     }
+}
+
+struct ExtractedSelection {
+    file_index: usize,
+    path: FilePath,
+    new_lines: Option<LineRange>,
+    old_lines: Option<LineRange>,
+    selected: ExcerptBuffer,
+    touched_hunks: BTreeSet<usize>,
 }
 
 struct ExcerptBuffer {
@@ -2649,5 +2991,126 @@ diff --git a/src/search.rs b/src/search.rs
         }
         assert_eq!(viewer.active_search_query(), None);
         assert_eq!(viewer.search_history.match_count, 0);
+    }
+
+    #[test]
+    fn comment_anchor_and_buffer_lifecycle() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,4 @@
+ fn keep() {
+-    old_call();
++    new_call();
++    extra_call();
+ }
+";
+        let mut viewer = Viewer::new(
+            Patch::parse(diff.as_bytes()),
+            "main".to_owned(),
+            "feat".to_owned(),
+        );
+        viewer.sync_layout(60);
+        viewer.click_diff_row(0, 20);
+        assert!(viewer.selected_comment_anchor().is_none());
+
+        viewer.click_diff_row(3, 20);
+        let deleted = viewer
+            .selected_comment_anchor()
+            .expect("deleted line anchors on left side");
+        assert_eq!(deleted.path().as_str(), "src/lib.rs");
+        assert_eq!(deleted.lines(), LineRange::single(11));
+        assert_eq!(deleted.side(), CommentSide::Left);
+        assert_eq!(deleted.location_label(), "src/lib.rs:11 [old]");
+
+        viewer.click_diff_row(4, 20);
+        viewer.toggle_select();
+        viewer.move_down(1, 20);
+        let added_range = viewer
+            .selected_comment_anchor()
+            .expect("added range anchors on right side");
+        assert_eq!(added_range.lines(), LineRange::new(11, 12).expect("valid"));
+        assert_eq!(added_range.side(), CommentSide::Right);
+        assert_eq!(added_range.location_label(), "src/lib.rs:11-12");
+        assert!(added_range.snippet().as_str().contains("+    new_call();"));
+        assert!(
+            added_range
+                .snippet()
+                .as_str()
+                .contains("+    extra_call();")
+        );
+
+        let mut buffer = CommentBuffer::new();
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.add(deleted.clone(), "   "),
+            Err(CommentError::EmptyBody)
+        );
+        let first = buffer
+            .add(deleted, "why remove old_call?")
+            .expect("first comment added");
+        let second = buffer
+            .add(added_range, "guard extra_call on error")
+            .expect("second comment added");
+        assert_eq!(buffer.len(), 2);
+
+        buffer
+            .edit(second, "handle error from extra_call")
+            .expect("second comment edited");
+        assert_eq!(
+            buffer.get(second).expect("exists").body(),
+            "handle error from extra_call"
+        );
+
+        let batch = buffer
+            .format_batch(COMMENT_BATCH_BYTES_MAX)
+            .expect("batch formats within limit");
+        assert_eq!(batch.ids, vec![first, second]);
+        assert!(batch.prompt.contains("2 review comments"));
+        assert!(batch.prompt.contains("`src/lib.rs:11 [old]`"));
+        assert!(batch.prompt.contains("`src/lib.rs:11-12`"));
+        assert!(batch.prompt.contains("handle error from extra_call"));
+
+        let too_small = buffer.format_batch(32);
+        assert!(matches!(too_small, Err(CommentError::BatchTooLarge { .. })));
+
+        assert_eq!(buffer.remove_ids(&[first]), 1);
+        assert_eq!(buffer.len(), 1);
+        assert!(buffer.delete(second));
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.format_batch(COMMENT_BATCH_BYTES_MAX),
+            Err(CommentError::EmptyBatch)
+        );
+    }
+
+    #[test]
+    fn comment_buffer_enforces_capacity_and_body_bounds() {
+        let anchor = CommentAnchor::new(
+            FilePath::parse("src/main.rs").expect("valid path"),
+            LineRange::single(1),
+            CommentSide::Right,
+            ExcerptText::new("+fn main() {}".to_owned()).expect("valid excerpt"),
+        );
+        let mut buffer = CommentBuffer::new();
+        let oversized = "x".repeat(LOCAL_COMMENT_BODY_BYTES_MAX + 1);
+        assert!(matches!(
+            buffer.add(anchor.clone(), &oversized),
+            Err(CommentError::BodyTooLarge { .. })
+        ));
+        assert_eq!(
+            buffer.add(anchor.clone(), "bad\0text"),
+            Err(CommentError::BodyContainsNul)
+        );
+        for index in 0..LOCAL_COMMENTS_MAX {
+            let _ = buffer
+                .add(anchor.clone(), &format!("note {index}"))
+                .expect("within capacity");
+        }
+        assert_eq!(
+            buffer.add(anchor, "overflow"),
+            Err(CommentError::BufferFull)
+        );
     }
 }

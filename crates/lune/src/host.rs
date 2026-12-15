@@ -25,6 +25,7 @@ use crossterm::event::{
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
+use lune_diff::viewer::{CommentBatch, CommentBuffer, CommentId};
 use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
@@ -54,7 +55,8 @@ use luned::{Destination, Direction, Growth};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
 use crate::ack::{self, Ack, AckId};
@@ -117,7 +119,7 @@ use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
     RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
-    Sitting, SpinnerFrame, ViewKey,
+    Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -403,6 +405,13 @@ pub enum Event {
         spoken: Spoken,
     },
     TalkSent(Result<(), String>),
+    DiffCommentsSent {
+        on: Machine,
+        worktree: WorktreeId,
+        label: String,
+        ids: Vec<CommentId>,
+        result: Result<(), String>,
+    },
     Nameable {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
@@ -1221,6 +1230,7 @@ mod pane {
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
+                        | Over::CommentTargets(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1241,6 +1251,7 @@ mod pane {
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
+                        | Over::CommentTargets(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1264,10 +1275,175 @@ enum Over {
     Ack(Ack),
     ReviewPost(ReviewPost),
     PastReviews(PastReviewsPicker),
+    CommentTargets(CommentTargetPicker),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Update(update::Modal),
     Dictation(Dictation, Where),
+}
+
+const WORKTREE_COMMENTS_MAX: usize = 64;
+
+#[derive(Debug)]
+struct CommentTargetPicker {
+    on: Machine,
+    worktree: WorktreeId,
+    targets: Vec<WorktreeAgent>,
+    batch: CommentBatch,
+    cursor: usize,
+    scroll: usize,
+}
+
+enum CommentTargetOutcome {
+    Continue,
+    Cancel,
+    Selected {
+        on: Machine,
+        worktree: WorktreeId,
+        target: WorktreeAgent,
+        batch: CommentBatch,
+    },
+}
+
+impl CommentTargetPicker {
+    fn new(
+        on: Machine,
+        worktree: WorktreeId,
+        targets: Vec<WorktreeAgent>,
+        batch: CommentBatch,
+    ) -> Self {
+        Self {
+            on,
+            worktree,
+            targets,
+            batch,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    fn key(&mut self, key: &KeyEvent) -> CommentTargetOutcome {
+        if key.kind == KeyEventKind::Release {
+            return CommentTargetOutcome::Continue;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let len = self.targets.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if bare => CommentTargetOutcome::Cancel,
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                if self.cursor + 1 < len {
+                    self.cursor += 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                self.cursor = self.cursor.saturating_sub(1);
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                self.cursor = 0;
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('G') if shift || bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::End if bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Enter if bare => {
+                let Some(target) = self.targets.get(self.cursor).cloned() else {
+                    return CommentTargetOutcome::Cancel;
+                };
+                CommentTargetOutcome::Selected {
+                    on: self.on.clone(),
+                    worktree: self.worktree,
+                    target,
+                    batch: self.batch.clone(),
+                }
+            }
+            _ => CommentTargetOutcome::Continue,
+        }
+    }
+
+    fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        let Some(box_room) = brief::BoxRoom::of(area) else {
+            return;
+        };
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 5 {
+            return;
+        }
+        let footer = [
+            Line::default(),
+            menu::keys_line(
+                inner,
+                &[(menu::Hint::Enter, "Send"), (menu::Hint::Esc, "Cancel")],
+            ),
+        ];
+        let body_room = room.saturating_sub(footer.len()).max(1);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.targets.is_empty() {
+            lines.push(Line::styled(
+                " No running agents in this worktree.",
+                Style::new().fg(moonlight::MUTE),
+            ));
+        } else {
+            self.cursor = self.cursor.min(self.targets.len() - 1);
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+            } else if self.cursor >= self.scroll + body_room {
+                self.scroll = self.cursor + 1 - body_room;
+            }
+            let max_scroll = self.targets.len().saturating_sub(body_room);
+            self.scroll = self.scroll.min(max_scroll);
+            for (idx, target) in self
+                .targets
+                .iter()
+                .enumerate()
+                .skip(self.scroll)
+                .take(body_room)
+            {
+                let active = idx == self.cursor;
+                let bg = if active {
+                    moonlight::LIFTED
+                } else {
+                    Color::Reset
+                };
+                let marker = if active { " ▸ " } else { "   " };
+                let label_style = Style::new()
+                    .fg(if active {
+                        moonlight::CYAN
+                    } else {
+                        moonlight::BLUE
+                    })
+                    .bg(bg)
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    });
+                let status_text = format!("  {}", target.status);
+                lines.push(Line::from(vec![
+                    Span::styled(marker, Style::new().fg(moonlight::CYAN).bg(bg)),
+                    Span::styled(target.label.clone(), label_style),
+                    Span::styled(status_text, Style::new().fg(moonlight::MUTE).bg(bg)),
+                ]));
+            }
+        }
+        lines.extend(footer);
+        let count = self.batch.ids.len();
+        let noun = if count == 1 { "comment" } else { "comments" };
+        let right = format!("{count} {noun}");
+        let _ = box_room.draw(buffer, "Send comments to agent", &right, &lines);
+    }
 }
 
 struct Fetch {
@@ -2508,6 +2684,13 @@ enum Effect {
         key: TerminalKey,
         said: String,
     },
+    SendDiffComments {
+        on: Machine,
+        worktree: WorktreeId,
+        key: TerminalKey,
+        label: String,
+        batch: CommentBatch,
+    },
 }
 
 const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
@@ -2834,6 +3017,7 @@ pub struct App {
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
+    worktree_comments: HashMap<(Machine, WorktreeId), CommentBuffer>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
     last_moment: Moment,
@@ -4159,6 +4343,37 @@ impl Runner {
                     app.apply_at(Event::TalkSent(Err(why)), now);
                 }
             }
+            Effect::SendDiffComments {
+                on,
+                worktree,
+                key,
+                label,
+                batch,
+            } => {
+                let sent = self.luned().map(Path::to_path_buf).and_then(|folder| {
+                    diff_comments_send(
+                        folder,
+                        on.clone(),
+                        worktree,
+                        key,
+                        label.clone(),
+                        batch.clone(),
+                        &self.events,
+                    )
+                });
+                if let Err(why) = sent {
+                    app.apply_at(
+                        Event::DiffCommentsSent {
+                            on,
+                            worktree,
+                            label,
+                            ids: batch.ids,
+                            result: Err(why),
+                        },
+                        now,
+                    );
+                }
+            }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(read) = alerts::read(due, luned, &self.events) {
@@ -5032,6 +5247,7 @@ impl App {
             review_sync: ReviewSyncState::new(),
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
+            worktree_comments: HashMap::new(),
             quit_asked: false,
             unheard_goes: None,
             last_moment: now,
@@ -5452,6 +5668,10 @@ impl App {
             Effect::TalkSend { .. } => {
                 self.hands_free.talk.sent(false, now.steady);
                 let why = format!("talk: what you said was not sent: {why}");
+                self.notice_at(Level::Error, why, now);
+            }
+            Effect::SendDiffComments { label, .. } => {
+                let why = format!("could not send comments to {label}: {why}");
                 self.notice_at(Level::Error, why, now);
             }
             Effect::Ssh(_)
@@ -6083,7 +6303,13 @@ impl App {
                     .pane
                     .with_viewed_mut(|right| {
                         if *right.machine() == on && right.worktree() == worktree {
-                            right.diff_loaded(worktree, &loaded, revision)
+                            let mut changed = right.diff_loaded(worktree, &loaded, revision);
+                            if let Some(comments) =
+                                self.worktree_comments.get(&(on.clone(), worktree))
+                            {
+                                changed |= right.set_review_comments(comments);
+                            }
+                            changed
                         } else {
                             false
                         }
@@ -6899,6 +7125,47 @@ impl App {
                 }
                 true
             }
+            Event::DiffCommentsSent {
+                on,
+                worktree,
+                label,
+                ids,
+                result,
+            } => {
+                match result {
+                    Ok(()) => {
+                        let count = ids.len();
+                        let noun = if count == 1 { "comment" } else { "comments" };
+                        let key = (on.clone(), worktree);
+                        if let Some(buffer) = self.worktree_comments.get_mut(&key) {
+                            let _ = buffer.remove_ids(&ids);
+                            if buffer.is_empty() {
+                                self.worktree_comments.remove(&key);
+                            }
+                        }
+                        if let Some(open) = &mut self.diff_panel
+                            && open.source.matches(&on)
+                            && open.worktree == worktree
+                        {
+                            let _ = open.panel.remove_sent_comments(&ids);
+                        }
+                        let _ = self.pane.with_viewed_mut(|right| {
+                            if *right.machine() == on && right.worktree() == worktree {
+                                let _ = right.remove_sent_review_comments(&ids);
+                            }
+                        });
+                        self.notice_at(Level::Info, format!("sent {count} {noun} to {label}"), now);
+                    }
+                    Err(why) => {
+                        self.notice_at(
+                            Level::Error,
+                            format!("could not send comments to {label}: {why}"),
+                            now,
+                        );
+                    }
+                }
+                true
+            }
             Event::Spoken { number, spoken } => {
                 if let Some(Over::Dictation(dictation, _)) = &mut self.over
                     && dictation.number() == number
@@ -7083,6 +7350,7 @@ impl App {
                 | Over::Ack(_)
                 | Over::ReviewPost(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -7690,6 +7958,7 @@ impl App {
                     Over::Brief(_)
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
+                    | Over::CommentTargets(_)
                     | Over::Forwards(_)
                     | Over::Update(_)
                     | Over::Dictation(..),
@@ -7741,9 +8010,17 @@ impl App {
                                 .unwrap_or(false);
                             pasted | left
                         }
-                        OpenHolder::Terminal(_) | OpenHolder::Log(_) | OpenHolder::DiffPanel(_) => {
-                            left
+                        OpenHolder::DiffPanel(_) => {
+                            let pasted = self
+                                .diff_panel
+                                .as_mut()
+                                .is_some_and(|open| open.panel.paste(&text));
+                            if pasted {
+                                self.sync_comments_from_diff_panel();
+                            }
+                            pasted | left
                         }
+                        OpenHolder::Terminal(_) | OpenHolder::Log(_) => left,
                     }
                 }
             },
@@ -7867,6 +8144,30 @@ impl App {
                         PastReviewsOutcome::Open(saved) => {
                             self.give(self.pane.side(), None, now.system);
                             self.open_saved_review(&saved, None, now.system);
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::CommentTargets(picker)) => {
+                    match picker.key(key) {
+                        CommentTargetOutcome::Continue => {}
+                        CommentTargetOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        CommentTargetOutcome::Selected {
+                            on,
+                            worktree,
+                            target,
+                            batch,
+                        } => {
+                            self.give(self.pane.side(), None, now.system);
+                            self.queue_effect(Effect::SendDiffComments {
+                                on,
+                                worktree,
+                                key: target.key,
+                                label: target.label,
+                                batch,
+                            });
                         }
                     }
                     return true;
@@ -8073,19 +8374,32 @@ impl App {
                 true
             }
             OpenHolder::DiffPanel(_) => {
-                if chord == LEADER {
+                let capturing = self
+                    .diff_panel
+                    .as_ref()
+                    .is_some_and(|open| open.panel.is_capturing_keys());
+                if !capturing && chord == LEADER {
                     self.open_floating_menu();
                     return true;
                 }
-                let action = self
-                    .diff_panel
-                    .as_mut()
-                    .expect("the diff panel holds the keys")
-                    .panel
-                    .key(key);
+                let (on, worktree, action) = {
+                    let open = self
+                        .diff_panel
+                        .as_mut()
+                        .expect("the diff panel holds the keys");
+                    let action = open.panel.key(key);
+                    (open.source.machine(), open.worktree, action)
+                };
+                self.sync_comments_from_diff_panel();
                 match action {
                     DiffPanelAction::None => {}
                     DiffPanelAction::Close => self.close_diff_panel(now.system),
+                    DiffPanelAction::Notice(message) => {
+                        self.sidebar.notify(Level::Warn, message);
+                    }
+                    DiffPanelAction::SendComments(batch) => {
+                        self.send_diff_comments(on, worktree, batch, now.system);
+                    }
                 }
                 true
             }
@@ -8505,6 +8819,7 @@ impl App {
             return true;
         }
         let mut dirty = home_dirty | self.heeded(heeded, now);
+        self.sync_comments_from_review();
         dirty |= self.handle_review_action(action, now);
         dirty
     }
@@ -8528,6 +8843,19 @@ impl App {
             }
             ReviewAction::Notice(message) => {
                 self.sidebar.notify(Level::Error, message);
+                true
+            }
+            ReviewAction::SendComments(batch) => {
+                if let Some(right) = self.viewed() {
+                    let on = right.machine().clone();
+                    let worktree = right.worktree();
+                    self.send_diff_comments(on, worktree, batch, now);
+                } else {
+                    self.sidebar.notify(
+                        Level::Warn,
+                        "no active worktree to send comments from".to_owned(),
+                    );
+                }
                 true
             }
             ReviewAction::MutateFindings(mutation) => {
@@ -9360,6 +9688,7 @@ impl App {
             Some(
                 Over::Ack(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -10474,7 +10803,10 @@ impl App {
                 PanelSource::Remote(destination)
             }
         };
-        let panel = DiffPanel::loading(label);
+        let mut panel = DiffPanel::loading(label);
+        if let Some(comments) = self.worktree_comments.get(&(source.machine(), worktree)) {
+            panel.set_comments(comments.clone());
+        }
         self.diff_panel = Some(OpenDiffPanel {
             source,
             worktree,
@@ -10517,6 +10849,112 @@ impl App {
             self.diff_panel.is_none(),
             "close_diff_panel leaves no panel open"
         );
+    }
+
+    fn store_worktree_comments(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        comments: &CommentBuffer,
+    ) {
+        let key = (on, worktree);
+        if comments.is_empty() {
+            self.worktree_comments.remove(&key);
+            return;
+        }
+        if !self.worktree_comments.contains_key(&key)
+            && self.worktree_comments.len() >= WORKTREE_COMMENTS_MAX
+            && let Some(evict) = self
+                .worktree_comments
+                .keys()
+                .find(|existing| *existing != &key)
+                .cloned()
+        {
+            self.worktree_comments.remove(&evict);
+        }
+        self.worktree_comments.insert(key, comments.clone());
+    }
+
+    fn sync_comments_from_diff_panel(&mut self) {
+        let Some((on, worktree, comments)) = self.diff_panel.as_ref().map(|open| {
+            (
+                open.source.machine(),
+                open.worktree,
+                open.panel.comments().clone(),
+            )
+        }) else {
+            return;
+        };
+        self.store_worktree_comments(on.clone(), worktree, &comments);
+        let _ = self.pane.with_viewed_mut(|right| {
+            if *right.machine() == on && right.worktree() == worktree {
+                let _ = right.set_review_comments(&comments);
+            }
+        });
+    }
+
+    fn sync_comments_from_review(&mut self) {
+        let Some((on, worktree, comments)) = self.viewed().and_then(|right| {
+            right
+                .review_comments()
+                .map(|comments| (right.machine().clone(), right.worktree(), comments.clone()))
+        }) else {
+            return;
+        };
+        let unchanged = self
+            .worktree_comments
+            .get(&(on.clone(), worktree))
+            .is_some_and(|existing| existing.revision() == comments.revision());
+        if unchanged
+            || (comments.is_empty()
+                && !self.worktree_comments.contains_key(&(on.clone(), worktree)))
+        {
+            return;
+        }
+        self.store_worktree_comments(on.clone(), worktree, &comments);
+        if let Some(open) = &mut self.diff_panel
+            && open.source.matches(&on)
+            && open.worktree == worktree
+            && open.panel.comments().revision() != comments.revision()
+        {
+            open.panel.set_comments(comments);
+        }
+    }
+
+    fn send_diff_comments(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        batch: CommentBatch,
+        now: SystemTime,
+    ) {
+        let targets = self.sidebar.worktree_agents(&on, worktree);
+        match targets.len() {
+            0 => {
+                self.sidebar.notify(
+                    Level::Warn,
+                    "no running agent in this worktree — start an agent to send comments"
+                        .to_owned(),
+                );
+            }
+            1 => {
+                let target = targets
+                    .into_iter()
+                    .next()
+                    .expect("single target guaranteed by len == 1");
+                self.queue_effect(Effect::SendDiffComments {
+                    on,
+                    worktree,
+                    key: target.key,
+                    label: target.label,
+                    batch,
+                });
+            }
+            _ => {
+                let picker = CommentTargetPicker::new(on, worktree, targets, batch);
+                self.give(self.pane.side(), Some(Over::CommentTargets(picker)), now);
+            }
+        }
     }
 
     #[must_use]
@@ -13325,6 +13763,7 @@ impl App {
             Some(
                 Over::Brief(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
                 | Over::Dictation(..),
@@ -13849,6 +14288,10 @@ impl App {
                 picker.draw(buffer, right);
                 Drawn::Nothing
             }
+            Some(Over::CommentTargets(picker)) => {
+                picker.draw(buffer, right);
+                Drawn::Nothing
+            }
             Some(Over::Picker(picker)) => {
                 let (drawn, picker_cadence) = picker.draw(buffer, right, now.system);
                 cadence.merge(picker_cadence);
@@ -14098,6 +14541,38 @@ fn talk_send(
                 .and_then(|mut luned| luned.typed(key, &said)),
         );
     });
+    Ok(())
+}
+
+fn diff_comments_send(
+    folder: PathBuf,
+    on: Machine,
+    worktree: WorktreeId,
+    key: TerminalKey,
+    label: String,
+    batch: CommentBatch,
+    events: &Events,
+) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+    let on_for_job = on.clone();
+    let ids = batch.ids;
+    let prompt = batch.prompt;
+    slot.run_due(
+        events,
+        move |result| Event::DiffCommentsSent {
+            on,
+            worktree,
+            label,
+            ids,
+            result,
+        },
+        move |due| {
+            due.pay(
+                Luned::at(&folder, &on_for_job, reach::ANSWER)
+                    .and_then(|mut luned| luned.typed(key, &prompt)),
+            );
+        },
+    );
     Ok(())
 }
 
@@ -28901,5 +29376,252 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         app.handle_at(Event::Daemon(Ok(zero_number)), now);
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    fn host_with_worktree_agents(agent_count: u32) -> Host {
+        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        let made_at = Some(prost_types::Timestamp::default());
+        let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
+            .map(|id| api::Terminal {
+                id: u64::from(id),
+                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                folder: "/w/lune".to_owned(),
+                command: Some(format!("agent-{id}")),
+                ..api::Terminal::default()
+            })
+            .collect();
+        let worktree = api::Worktree {
+            id: 100,
+            name: "main".to_owned(),
+            folder: "/w/lune".to_owned(),
+            seen: Some(api::worktree::Seen::Unread(())),
+            terminals,
+            tabs: Vec::new(),
+            ..api::Worktree::default()
+        };
+        let project = api::Project {
+            id: 1,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![worktree],
+                listing: None,
+            })),
+        };
+        let kept = projects::Kept {
+            projects: vec![project],
+            version: None,
+        };
+        let agents = (1..=agent_count)
+            .map(|id| api::Agent {
+                pid: id,
+                harness: Some(Harness::ClaudeCode.into()),
+                cwd: "/w/lune".to_owned(),
+                status: Some(Reported::KnownStatus(Status::Busy.into())),
+                status_since: None,
+                terminal: Some(api::TerminalKey { id, made_at }),
+                topic: Some(format!("task-{id}")),
+                ..api::Agent::default()
+            })
+            .collect();
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(kept)),
+            }),
+            agents,
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn diff_comments_dispatch_handles_zero_one_and_multiple_agents() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(0))), now);
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let revision = app.diff_panel_revision.unwrap();
+        let raw = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn a() {}\n\
++fn b() {}\n";
+        let read = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("feat".to_owned()).unwrap(),
+            raw.to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        app.handle_at(
+            Event::Input(Input::Paste("Add doc check here".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+        assert_eq!(
+            app.worktree_comments
+                .get(&(Machine::Local, worktree))
+                .map(CommentBuffer::len),
+            Some(1)
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. })),
+            "zero running agents must not queue dispatch"
+        );
+        assert_eq!(
+            app.diff_panel.as_ref().unwrap().panel.comments().len(),
+            1,
+            "comments must be retained when no agent is running"
+        );
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        let sent_one = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SendDiffComments {
+                    key, label, batch, ..
+                } => Some((key, label, batch)),
+                _ => None,
+            });
+        let (key, label, batch) = sent_one.expect("single agent auto-targets dispatch");
+        assert_eq!(key.id.get(), 1);
+        assert!(batch.prompt.contains("Add doc check here"));
+
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label: label.clone(),
+                ids: batch.ids.clone(),
+                result: Err("daemon busy".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(
+            app.diff_panel.as_ref().unwrap().panel.comments().len(),
+            1,
+            "dispatch error must retain comments"
+        );
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(2))), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::CommentTargets(_))),
+            "multiple running agents must open target picker"
+        );
+        let picker_screen = painted_text(&painted_buffer(&mut app, 120, 30, now)).join("\n");
+        assert!(
+            picker_screen.contains("Send comments to agent"),
+            "target picker title should render:\n{picker_screen}"
+        );
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::CommentTargets(_))));
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.over.is_none());
+        let sent_two = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SendDiffComments {
+                    key, label, batch, ..
+                } => Some((key, label, batch)),
+                _ => None,
+            });
+        let (second_key, second_label, second_batch) =
+            sent_two.expect("confirming second target must queue dispatch");
+        assert_eq!(second_key.id.get(), 2);
+
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label: second_label,
+                ids: second_batch.ids,
+                result: Ok(()),
+            },
+            now,
+        );
+        assert!(
+            app.diff_panel.as_ref().unwrap().panel.comments().is_empty(),
+            "confirmed delivery must clear comments from diff panel"
+        );
+        assert!(
+            !app.worktree_comments
+                .contains_key(&(Machine::Local, worktree)),
+            "confirmed delivery must clear worktree comment buffer"
+        );
     }
 }

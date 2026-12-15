@@ -383,6 +383,13 @@ impl SleepingPlace {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeAgent {
+    pub key: TerminalKey,
+    pub label: String,
+    pub status: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorktreePlace {
     pub project: ProjectRow,
@@ -4990,6 +4997,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        self.state().worktree_agents(on, worktree)
+    }
+
+    #[must_use]
     pub fn status_bar(
         &self,
         target: &RightTarget,
@@ -6639,6 +6651,31 @@ impl SidebarState {
         let key = place.view.key();
         let seen = self.seen(self.on())?;
         seen.seated().contains_key(&key).then_some(on)
+    }
+
+    #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        let Some(seen) = self.seen(on) else {
+            return Vec::new();
+        };
+        let seated = seen.seated();
+        let mut agents = Vec::new();
+        for known in seen.projects.iter().rev() {
+            for (wt, view) in known.placed_terminals() {
+                if wt.worktree != worktree {
+                    continue;
+                }
+                let Some(agent) = seated.get(&view.key) else {
+                    continue;
+                };
+                agents.push(WorktreeAgent {
+                    key: view.key,
+                    label: label(Some(agent), view),
+                    status: status_word(agent),
+                });
+            }
+        }
+        agents
     }
 
     fn runs(&self, machine: &Machine, seen: &Seen<'_>, here: Option<&Here>) -> Runs {

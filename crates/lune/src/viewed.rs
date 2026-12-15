@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use lune_diff::viewer::{CommentBuffer, CommentId};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -2733,6 +2734,34 @@ impl Viewed {
         let mut dirty = false;
         for pane in self.layout.reviews.values_mut() {
             dirty |= pane.jump_to_finding_id(id);
+        }
+        dirty
+    }
+
+    #[must_use]
+    pub fn review_comments(&self) -> Option<&CommentBuffer> {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.reviews.get(&view))
+            .or_else(|| self.layout.reviews.values().next())
+            .map(ReviewPane::local_comments)
+    }
+
+    pub fn set_review_comments(&mut self, comments: &CommentBuffer) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            if pane.local_comments().revision() != comments.revision() {
+                pane.set_local_comments(comments.clone());
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    pub fn remove_sent_review_comments(&mut self, ids: &[CommentId]) -> bool {
+        let mut dirty = false;
+        for pane in self.layout.reviews.values_mut() {
+            dirty |= pane.remove_sent_comments(ids);
         }
         dirty
     }
