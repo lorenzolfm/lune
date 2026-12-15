@@ -407,7 +407,7 @@ jobs:
             echo "Skipping optional cache writes without enough verified time"
           fi
 
-      - name: Export missing Linux lint caches
+      - name: Export locally available Linux lint caches
         id: export-caches
         timeout-minutes: *export-minutes
         continue-on-error: true
