@@ -530,6 +530,7 @@ mod tests {
 
     #[test]
     fn verbose_flag_parses_with_subcommands_and_project_name() {
+        lune_protocol::stamp!();
         let info = Cli::try_parse_from(["lune", "--verbose", "info"]).unwrap();
         assert!(info.verbose);
         assert!(info.name.is_none());
