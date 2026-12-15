@@ -7332,6 +7332,7 @@ mod tests {
         let mut flowing = worktree_row_data();
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
@@ -10116,6 +10117,7 @@ mod tests {
 
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),

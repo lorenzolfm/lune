@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::agent::Harness;
 use lune_domain::flows::FlowStatus;
 use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
@@ -510,7 +511,7 @@ impl<E: Entry> Sheet<E> {
             lines.extend(pieced(
                 vec![Piece::kept(empty.to_owned(), style)],
                 "",
-                NAME_INDENT,
+                Line::raw(" ".repeat(NAME_INDENT)),
                 width,
             ));
         }
@@ -627,7 +628,7 @@ fn heading(name: &str, count: usize, width: usize) -> Vec<Line<'static>> {
         Piece::kept(name.to_owned(), style),
         Piece::shed(counted, Style::new().fg(moonlight::MUTE)),
     ];
-    pieced(pieces, "", NAME_INDENT, width)
+    pieced(pieces, "", Line::raw(" ".repeat(NAME_INDENT)), width)
 }
 
 #[derive(Clone)]
@@ -658,12 +659,13 @@ impl Piece {
 fn pieced(
     mut pieces: Vec<Piece>,
     between: &str,
-    indent: usize,
+    indent: Line<'static>,
     width: usize,
 ) -> Vec<Line<'static>> {
+    let lead = indent.width();
     let total = |pieces: &[Piece]| -> usize {
         let texts: usize = pieces.iter().map(|piece| cells(&piece.text)).sum();
-        indent + texts + cells(between) * pieces.len().saturating_sub(1)
+        lead + texts + cells(between) * pieces.len().saturating_sub(1)
     };
     while total(&pieces) > width {
         let Some(shed) = pieces.iter().rposition(|piece| !piece.kept) else {
@@ -672,7 +674,7 @@ fn pieced(
         pieces.remove(shed);
     }
     if total(&pieces) <= width {
-        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        let mut spans = indent.spans;
         for (at, piece) in pieces.into_iter().enumerate() {
             if at > 0 && !between.is_empty() {
                 spans.push(Span::styled(
@@ -686,11 +688,14 @@ fn pieced(
     }
     let mut lines = Vec::new();
     for piece in pieces {
-        for part in wrapped(&piece.text, width.saturating_sub(indent)) {
-            lines.push(Line::from(vec![
-                Span::raw(" ".repeat(indent)),
-                Span::styled(part, piece.style),
-            ]));
+        for part in wrapped(&piece.text, width.saturating_sub(lead)) {
+            let mut line = if lines.is_empty() {
+                indent.clone()
+            } else {
+                Line::raw(" ".repeat(lead))
+            };
+            line.push_span(Span::styled(part, piece.style));
+            lines.push(line);
         }
     }
     lines
@@ -882,7 +887,7 @@ impl Entry for OrchestratorEntry {
         lines.extend(pieced(
             vec![Piece::kept(status, style), Piece::kept(flows, mute)],
             DOT,
-            DETAIL_INDENT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
             width,
         ));
         if let Some(at) = last_pass {
@@ -901,7 +906,7 @@ impl Entry for OrchestratorEntry {
             lines.extend(pieced(
                 vec![Piece::kept(missing.to_owned(), mute)],
                 "",
-                DETAIL_INDENT,
+                Line::raw(" ".repeat(DETAIL_INDENT)),
                 width,
             ));
         }
@@ -925,6 +930,7 @@ pub enum FlowGroup {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
+    pub harness: Option<Harness>,
     pub on: Machine,
     pub machine: Option<String>,
     pub at: WorktreePlace,
@@ -1016,7 +1022,15 @@ impl Entry for FlowEntry {
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
         }
-        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        let indent = match self.harness {
+            Some(harness) => Line::from(vec![
+                Span::raw(" "),
+                Span::styled(icons::harness(harness), name),
+                Span::raw(" "),
+            ]),
+            None => Line::raw(" ".repeat(DETAIL_INDENT)),
+        };
+        lines.extend(pieced(pieces, DOT, indent, width));
         lines
     }
 
@@ -1109,7 +1123,12 @@ impl Entry for ReviewEntry {
         if self.saved.mode == ReviewMode::OwnPr {
             pieces.push(Piece::shed("own PR".to_owned(), mute));
         }
-        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        lines.extend(pieced(
+            pieces,
+            DOT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
+            width,
+        ));
         lines
     }
 
@@ -1156,6 +1175,7 @@ mod tests {
             worktree: WorktreeId::of(worktree).unwrap(),
         };
         FlowEntry {
+            harness: Some(Harness::Pi),
             on: Machine::Local,
             machine: None,
             go: Place::Worktree(at.clone()),
