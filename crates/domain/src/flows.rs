@@ -2384,6 +2384,19 @@ pub enum LateView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteHeadOutcome {
+    MatchesLocal,
+    Adopted {
+        new_head: GitOid,
+    },
+    Diverged {
+        local_head: GitOid,
+        remote_head: GitOid,
+    },
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowEvent {
     ViewOpened {
         view: ViewId,
@@ -2413,7 +2426,11 @@ pub enum FlowEvent {
         now_secs: u64,
     },
     LeasePushFinished {
-        result: Result<(), String>,
+        result: Result<GitOid, String>,
+        now_secs: u64,
+    },
+    RemoteHeadReconciled {
+        outcome: RemoteHeadOutcome,
         now_secs: u64,
     },
     PrSnapshot {
@@ -2536,6 +2553,11 @@ pub enum FlowEffect {
         worktree: WorktreeId,
         expected_head: GitOid,
     },
+    ReconcileRemoteHead {
+        worktree: WorktreeId,
+        expected_head: GitOid,
+        base_name: String,
+    },
     PollPr {
         worktree: WorktreeId,
     },
@@ -2597,6 +2619,7 @@ impl FlowEffect {
             | FlowEffect::ClearReviewArtifact { worktree, .. }
             | FlowEffect::PushIfAhead { worktree }
             | FlowEffect::PushForceWithLease { worktree, .. }
+            | FlowEffect::ReconcileRemoteHead { worktree, .. }
             | FlowEffect::PollPr { worktree }
             | FlowEffect::RunRebase { worktree }
             | FlowEffect::CheckRebasePostConditions { worktree, .. }
@@ -3011,6 +3034,19 @@ pub enum LandState {
     WaitingPr {
         #[serde(with = "git_oid")]
         expected_head: GitOid,
+        pushed_at_secs: u64,
+        settle_skipped: bool,
+        #[serde(default)]
+        unknown_streak: Option<UnknownStreak>,
+        #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
+        checked_remote_head: Option<GitOid>,
+        turn: WaitTurn,
+    },
+    ReconcilingRemoteHead {
+        #[serde(with = "git_oid")]
+        expected_head: GitOid,
+        #[serde(with = "git_oid")]
+        observed_head: GitOid,
         pushed_at_secs: u64,
         settle_skipped: bool,
         #[serde(default)]
@@ -4718,6 +4754,10 @@ impl FlowPhase {
                     turn: WaitTurn::Held(turn),
                     ..
                 }
+                | LandState::ReconcilingRemoteHead {
+                    turn: WaitTurn::Held(turn),
+                    ..
+                }
                 | LandState::Rebasing { turn }
                 | LandState::ResolvingRebase { turn, .. }
                 | LandState::CheckingRebase { turn, .. }
@@ -4725,6 +4765,7 @@ impl FlowPhase {
                 | LandState::Merging { turn, .. } => Some(turn),
                 LandState::Pushing { .. }
                 | LandState::WaitingPr { .. }
+                | LandState::ReconcilingRemoteHead { .. }
                 | LandState::WaitingTurn { .. }
                 | LandState::FetchingChecks { .. }
                 | LandState::FixingChecks { .. }
@@ -4764,7 +4805,8 @@ impl FlowPhase {
                     PushTurn::Unasked => None,
                     PushTurn::Placed(ticket) | PushTurn::Held(ticket) => Some(ticket),
                 },
-                LandState::WaitingPr { turn, .. } => turn.ticket(),
+                LandState::WaitingPr { turn, .. }
+                | LandState::ReconcilingRemoteHead { turn, .. } => turn.ticket(),
                 LandState::WaitingTurn { turn, .. }
                 | LandState::Rebasing { turn }
                 | LandState::ResolvingRebase { turn, .. }
@@ -5948,6 +5990,24 @@ impl FlowRun {
             LandState::Pushing { .. } | LandState::WaitingPr { .. } | LandState::Merging { .. } => {
                 Ok(())
             }
+            LandState::ReconcilingRemoteHead {
+                expected_head,
+                observed_head,
+                turn,
+                ..
+            } => {
+                if expected_head == observed_head {
+                    return Err(
+                        "remote head reconciliation requires a differing observed head".to_owned(),
+                    );
+                }
+                if turn.awaits() {
+                    return Err(
+                        "remote head reconciliation does not wait in line for a turn".to_owned(),
+                    );
+                }
+                Ok(())
+            }
             LandState::WaitingTurn { resumes, .. } => match resumes {
                 RebaseResume::ResolveRebase { onto, .. } => {
                     validate_onto(onto)?;
@@ -6328,6 +6388,7 @@ impl FlowRun {
             | FlowPhase::StoppingForTakeOver { .. }
             | FlowPhase::Landing(
                 LandState::Pushing { .. }
+                | LandState::ReconcilingRemoteHead { .. }
                 | LandState::Rebasing { .. }
                 | LandState::CheckingRebase { .. }
                 | LandState::PushingRebase { .. }
@@ -6450,7 +6511,9 @@ impl FlowRun {
                     LandState::Merging { .. } => "merging",
                     LandState::WaitingTurn { .. } => "in line",
                     LandState::WaitingPr { turn, .. } if turn.awaits() => "in line",
-                    LandState::Pushing { .. } | LandState::WaitingPr { .. } => "CI",
+                    LandState::Pushing { .. }
+                    | LandState::WaitingPr { .. }
+                    | LandState::ReconcilingRemoteHead { .. } => "CI",
                 };
                 let detail = match land {
                     LandState::ResolvingRebase { step: running, .. }
@@ -6527,6 +6590,9 @@ impl FlowRun {
             }
             FlowEvent::LeasePushFinished { result, now_secs } => {
                 self.on_lease_push_finished(result, now_secs, &mut effects);
+            }
+            FlowEvent::RemoteHeadReconciled { outcome, now_secs } => {
+                self.on_remote_head_reconciled(outcome, now_secs, &mut effects);
             }
             FlowEvent::PrSnapshot { snapshot, now_secs } => {
                 self.on_pr_snapshot(snapshot, now_secs, turn_access, &mut effects);
@@ -7089,7 +7155,7 @@ impl FlowRun {
                         expected_head: expected_head.clone(),
                     },
                 ),
-                LandState::WaitingPr { .. } => {
+                LandState::WaitingPr { .. } | LandState::ReconcilingRemoteHead { .. } => {
                     PauseState::bare_restart(PauseReason::StepFailed, why)
                 }
                 LandState::WaitingTurn { resumes, .. } => {
@@ -7416,6 +7482,7 @@ impl FlowRun {
             pushed_at_secs: now_secs,
             settle_skipped: false,
             unknown_streak: None,
+            checked_remote_head: None,
             turn,
         });
         effects.push(FlowEffect::PollPr {
@@ -7444,7 +7511,7 @@ impl FlowRun {
 
     fn on_lease_push_finished(
         &mut self,
-        result: Result<(), String>,
+        result: Result<GitOid, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -7457,11 +7524,92 @@ impl FlowRun {
         };
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match result {
-            Ok(()) => self.wait_for_pr(expected_head, now_secs, WaitTurn::Held(turn), effects),
+            Ok(head) => self.wait_for_pr(head, now_secs, WaitTurn::Held(turn), effects),
             Err(why) => {
                 let resumes = StoppedResumes::PushRebase { expected_head };
                 let paused = PauseState::stopped(PauseReason::PushFailed, why, resumes);
                 self.pause(paused, effects, true);
+            }
+        }
+    }
+
+    fn on_remote_head_reconciled(
+        &mut self,
+        outcome: RemoteHeadOutcome,
+        now_secs: u64,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        let FlowPhase::Landing(LandState::ReconcilingRemoteHead {
+            expected_head,
+            observed_head,
+            pushed_at_secs,
+            settle_skipped,
+            unknown_streak,
+            turn,
+        }) = &self.phase
+        else {
+            return;
+        };
+        let (expected_head, observed_head, pushed_at_secs, settle_skipped, unknown_streak, turn) = (
+            expected_head.clone(),
+            observed_head.clone(),
+            *pushed_at_secs,
+            *settle_skipped,
+            *unknown_streak,
+            turn.clone(),
+        );
+        match outcome {
+            RemoteHeadOutcome::MatchesLocal => {
+                let waited_secs = now_secs.saturating_sub(pushed_at_secs);
+                if waited_secs >= PR_INDEX_SECS_MAX {
+                    let detail = format!(
+                        "GitHub still shows head {observed_head} after {waited_secs}s, not the local {expected_head}"
+                    );
+                    self.pause(
+                        PauseState::bare_restart(PauseReason::PullRequestHeadMismatch, detail),
+                        effects,
+                        true,
+                    );
+                    return;
+                }
+                self.phase = FlowPhase::Landing(LandState::WaitingPr {
+                    expected_head,
+                    pushed_at_secs,
+                    settle_skipped,
+                    unknown_streak,
+                    checked_remote_head: Some(observed_head),
+                    turn,
+                });
+            }
+            RemoteHeadOutcome::Adopted { new_head } => {
+                assert_ne!(
+                    new_head, expected_head,
+                    "adopting a remote head moves past the local head"
+                );
+                self.merge_race_repolls = 0;
+                self.wait_for_pr(new_head, now_secs, turn, effects);
+            }
+            RemoteHeadOutcome::Diverged {
+                local_head,
+                remote_head,
+            } => {
+                let detail =
+                    format!("remote head {remote_head} differs from local head {local_head}");
+                self.pause(
+                    PauseState::bare_restart(PauseReason::PullRequestHeadMismatch, detail),
+                    effects,
+                    true,
+                );
+            }
+            RemoteHeadOutcome::Failed(why) => {
+                let detail = format!(
+                    "remote head {observed_head} differs from local head {expected_head}: {why}"
+                );
+                self.pause(
+                    PauseState::bare_restart(PauseReason::PullRequestHeadMismatch, detail),
+                    effects,
+                    true,
+                );
             }
         }
     }
@@ -7626,6 +7774,7 @@ impl FlowRun {
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
                     unknown_streak: None,
+                    checked_remote_head: None,
                     turn: WaitTurn::Held(TurnTicket {
                         pr: snapshot.url,
                         since_secs: turn.since_secs,
@@ -7649,6 +7798,7 @@ impl FlowRun {
                         pushed_at_secs: now_secs,
                         settle_skipped: true,
                         unknown_streak: None,
+                        checked_remote_head: None,
                         turn: WaitTurn::Held(ticket),
                     });
                 }
@@ -7658,6 +7808,7 @@ impl FlowRun {
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
                     unknown_streak: None,
+                    checked_remote_head: None,
                     turn: WaitTurn::InLine(TurnTicket {
                         pr: snapshot.url,
                         since_secs: now_secs,
@@ -7695,6 +7846,7 @@ impl FlowRun {
             pushed_at_secs,
             settle_skipped,
             unknown_streak,
+            checked_remote_head,
             turn,
         }) = &self.phase
         else {
@@ -7702,11 +7854,19 @@ impl FlowRun {
                 "expects_pr_snapshots is true only for ConfirmingMerge, WaitingTurn and WaitingPr"
             );
         };
-        let (expected_head, pushed_at_secs, settle_skipped, unknown_streak_stored, turn) = (
+        let (
+            expected_head,
+            pushed_at_secs,
+            settle_skipped,
+            unknown_streak_stored,
+            checked_remote_head,
+            turn,
+        ) = (
             expected_head.clone(),
             *pushed_at_secs,
             *settle_skipped,
             *unknown_streak,
+            checked_remote_head.clone(),
             turn.clone(),
         );
         let turn = match turn {
@@ -7751,17 +7911,42 @@ impl FlowRun {
         }
 
         if snapshot.head_oid != expected_head {
-            if let WaitTurn::InLine(ticket) = turn {
-                self.set_waiting_turn(WaitTurn::Placed(ticket));
+            let waiting_turn = match turn {
+                WaitTurn::InLine(ticket) => WaitTurn::Placed(ticket),
+                other => other,
+            };
+            if checked_remote_head.as_ref() == Some(&snapshot.head_oid) {
+                self.set_waiting_turn(waiting_turn);
+                if waited_secs >= PR_INDEX_SECS_MAX {
+                    let detail = format!(
+                        "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
+                        snapshot.head_oid
+                    );
+                    self.pause_land_wait(PauseReason::PullRequestHeadMismatch, detail, effects);
+                }
+                return;
             }
-            if waited_secs >= PR_INDEX_SECS_MAX {
-                let detail = format!(
-                    "GitHub still shows head {} after {waited_secs}s, not the local {expected_head}",
-                    snapshot.head_oid
-                );
-                self.pause_land_wait(PauseReason::PullRequestHeadMismatch, detail, effects);
-            }
+            self.phase = FlowPhase::Landing(LandState::ReconcilingRemoteHead {
+                expected_head: expected_head.clone(),
+                observed_head: snapshot.head_oid,
+                pushed_at_secs,
+                settle_skipped,
+                unknown_streak: unknown_streak_stored,
+                turn: waiting_turn,
+            });
+            effects.push(FlowEffect::ReconcileRemoteHead {
+                worktree: self.worktree,
+                expected_head,
+                base_name: snapshot.base_name,
+            });
             return;
+        }
+        if let FlowPhase::Landing(LandState::WaitingPr {
+            checked_remote_head,
+            ..
+        }) = &mut self.phase
+        {
+            *checked_remote_head = None;
         }
 
         if snapshot.mergeable == Mergeable::Unknown
@@ -8116,6 +8301,7 @@ impl FlowRun {
                     pushed_at_secs: now_secs,
                     settle_skipped: true,
                     unknown_streak: None,
+                    checked_remote_head: None,
                     turn: WaitTurn::Held(turn),
                 });
                 effects.push(FlowEffect::PollPr {
@@ -8775,6 +8961,7 @@ impl FlowRun {
                 }
                 LandState::Pushing { .. }
                 | LandState::WaitingPr { .. }
+                | LandState::ReconcilingRemoteHead { .. }
                 | LandState::FetchingChecks { .. }
                 | LandState::Merging { .. } => PauseState::bare_restart(reason, land_detail),
             },
@@ -10579,6 +10766,17 @@ mod tests {
                 ),
                 now_secs: 105,
             }),
+            vec![FlowEffect::ReconcileRemoteHead {
+                worktree: wt(5),
+                expected_head: oid('1'),
+                base_name: "main".to_owned(),
+            }]
+        );
+        assert_eq!(
+            run.handle(FlowEvent::RemoteHeadReconciled {
+                outcome: RemoteHeadOutcome::MatchesLocal,
+                now_secs: 105,
+            }),
             Vec::new()
         );
 
@@ -10681,7 +10879,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(()),
+            result: Ok(oid('2')),
             now_secs: 200,
         });
 
@@ -10904,7 +11102,7 @@ mod tests {
             new_head: oid('2'),
         }));
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(()),
+            result: Ok(oid('2')),
             now_secs: 50,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -11461,7 +11659,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::LeasePushFinished {
-                result: Ok(()),
+                result: Ok(new_head_oid.clone()),
                 now_secs: 2000,
             },
             0,
@@ -12989,10 +13187,17 @@ mod tests {
         assert_eq!(polled(&mut registry, 3, green('c', behind), 1120), vec![]);
         registry.control(wt(1), FlowControl::Abort, 1150).unwrap();
 
-        assert_eq!(polled(&mut registry, 2, green('f', behind), 1200), vec![]);
+        assert_eq!(
+            polled(&mut registry, 2, green('f', behind), 1200),
+            vec![FlowEffect::ReconcileRemoteHead {
+                worktree: wt(2),
+                expected_head: oid('b'),
+                base_name: "main".to_owned(),
+            }]
+        );
         assert!(matches!(
             registry.get(wt(2)).unwrap().phase,
-            FlowPhase::Landing(LandState::WaitingPr {
+            FlowPhase::Landing(LandState::ReconcilingRemoteHead {
                 turn: WaitTurn::Placed(TurnTicket {
                     since_secs: 1110,
                     ..
@@ -13004,6 +13209,27 @@ mod tests {
             polled(&mut registry, 3, green('c', behind), 1210),
             rebases(3)
         );
+        assert_eq!(
+            registry.handle(
+                wt(2),
+                FlowEvent::RemoteHeadReconciled {
+                    outcome: RemoteHeadOutcome::MatchesLocal,
+                    now_secs: 1210,
+                },
+                1210,
+            ),
+            vec![]
+        );
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase,
+            FlowPhase::Landing(LandState::WaitingPr {
+                turn: WaitTurn::Placed(TurnTicket {
+                    since_secs: 1110,
+                    ..
+                }),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -13630,6 +13856,111 @@ mod tests {
     }
 
     #[test]
+    fn reconciling_remote_head_adopts_new_head_or_pauses_with_both_heads_on_divergence() {
+        let mut run = land_only(FlowMode::Unattended);
+        run.handle(FlowEvent::PushFinished {
+            result: Ok(oid('a')),
+            now_secs: 1000,
+        });
+
+        let mut adopting = run.clone();
+        let effects = adopting.handle(FlowEvent::PrSnapshot {
+            snapshot: pr(
+                'b',
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Clean,
+                1,
+                0,
+                0,
+            ),
+            now_secs: 1010,
+        });
+        assert_eq!(
+            effects,
+            vec![FlowEffect::ReconcileRemoteHead {
+                worktree: wt(9),
+                expected_head: oid('a'),
+                base_name: "main".to_owned(),
+            }]
+        );
+        let effects = adopting.handle(FlowEvent::RemoteHeadReconciled {
+            outcome: RemoteHeadOutcome::Adopted { new_head: oid('b') },
+            now_secs: 1015,
+        });
+        assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(9) }]);
+        assert!(matches!(
+            adopting.phase,
+            FlowPhase::Landing(LandState::WaitingPr {
+                ref expected_head,
+                pushed_at_secs: 1015,
+                settle_skipped: false,
+                checked_remote_head: None,
+                ..
+            }) if *expected_head == oid('b')
+        ));
+
+        let mut diverged = run.clone();
+        diverged.handle(FlowEvent::PrSnapshot {
+            snapshot: pr(
+                'd',
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Clean,
+                0,
+                0,
+                1,
+            ),
+            now_secs: 1010,
+        });
+        diverged.handle(FlowEvent::RemoteHeadReconciled {
+            outcome: RemoteHeadOutcome::Diverged {
+                local_head: oid('a'),
+                remote_head: oid('d'),
+            },
+            now_secs: 1015,
+        });
+        let summary = diverged.summary();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::PullRequestHeadMismatch)
+        );
+        let detail = summary.detail.unwrap();
+        assert!(detail.contains(oid('a').as_str()), "{detail}");
+        assert!(detail.contains(oid('d').as_str()), "{detail}");
+
+        let mut rebasing = run;
+        rebasing.handle(FlowEvent::PrSnapshot {
+            snapshot: pr(
+                'a',
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Behind,
+                0,
+                0,
+                1,
+            ),
+            now_secs: 1100,
+        });
+        rebasing.handle(FlowEvent::RebaseFinished(RebaseOutcome::Clean {
+            new_head: oid('c'),
+        }));
+        let effects = rebasing.handle(FlowEvent::LeasePushFinished {
+            result: Ok(oid('e')),
+            now_secs: 1120,
+        });
+        assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(9) }]);
+        assert!(matches!(
+            rebasing.phase,
+            FlowPhase::Landing(LandState::WaitingPr {
+                ref expected_head,
+                pushed_at_secs: 1120,
+                ..
+            }) if *expected_head == oid('e')
+        ));
+    }
+
+    #[test]
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
@@ -13646,6 +13977,18 @@ mod tests {
         let theirs = open('9', Mergeable::Mergeable, MergeStateStatus::Clean, 0);
         let effects = behind.handle(FlowEvent::PrSnapshot {
             snapshot: theirs.clone(),
+            now_secs: early,
+        });
+        assert_eq!(
+            effects,
+            vec![FlowEffect::ReconcileRemoteHead {
+                worktree: wt(9),
+                expected_head: oid('c'),
+                base_name: "main".to_owned(),
+            }]
+        );
+        let effects = behind.handle(FlowEvent::RemoteHeadReconciled {
+            outcome: RemoteHeadOutcome::MatchesLocal,
             now_secs: early,
         });
         assert_eq!(effects, Vec::new());
