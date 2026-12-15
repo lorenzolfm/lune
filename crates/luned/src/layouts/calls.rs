@@ -45,6 +45,7 @@ enum Call {
         terminal: TerminalViewId,
         cwd: Dir,
         runs: RunsOwned,
+        codex_worktree: Option<Dir>,
         size: Size,
     },
     Close(Shut),
@@ -69,19 +70,6 @@ pub enum RunsOwned {
 }
 
 impl RunsOwned {
-    pub(super) fn prepend_arg(&mut self, arg: String) -> Result<(), String> {
-        match self {
-            RunsOwned::Command { args, .. } => args.insert(0, arg),
-            RunsOwned::ResumeInShell { argv, .. } => {
-                let mut words = argv.words().to_vec();
-                words.insert(1, arg);
-                *argv = ResumeArgv::parse(words)?;
-            }
-            RunsOwned::Shell(_) => return Err("a shell has no command arguments".to_owned()),
-        }
-        Ok(())
-    }
-
     fn runs(&self) -> Runs<'_> {
         match self {
             RunsOwned::Shell(shell) => Runs::Shell(shell),
@@ -182,12 +170,14 @@ impl Calls {
         terminal: TerminalViewId,
         cwd: Dir,
         runs: RunsOwned,
+        codex_worktree: Option<Dir>,
         size: Size,
     ) -> Option<MakeCall> {
         let call = Call::Make {
             terminal,
             cwd,
             runs,
+            codex_worktree,
             size,
         };
         self.call(call).map(MakeCall)
@@ -275,9 +265,16 @@ fn answer(id: CallId, call: Call) -> Answer {
             terminal,
             cwd,
             runs,
+            codex_worktree,
             size,
         } => {
-            let key = Terminals.made(&cwd, runs.runs(), tag(terminal.view()), size);
+            let key = Terminals::made_in_worktree(
+                &cwd,
+                runs.runs(),
+                codex_worktree.as_ref(),
+                tag(terminal.view()),
+                size,
+            );
             Answer::Made {
                 call: MakeCall(id),
                 terminal,

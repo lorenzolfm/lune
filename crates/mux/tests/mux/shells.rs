@@ -34,6 +34,7 @@ async fn shown(mux: &mut MuxClient<Channel>, opens: api::Opens) -> (Viewer, api:
 fn bash(script: &str) -> api::Opens {
     let argv = ["bash", "-c", script].map(str::to_owned).to_vec();
     api::Opens {
+        codex_worktree: None,
         cwd: "/".to_owned(),
         launch: Some(api::opens::Launch::Direct(api::opens::Direct {
             program: Some(api::Program { argv }),

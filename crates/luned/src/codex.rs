@@ -8,8 +8,9 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::agent::codex::{Invocation, invocation};
 use lune_domain::agent::{Declared, Harness, Rung};
-use lune_domain::projects::{Cwd, Dir};
+use lune_domain::projects::Cwd;
 use lune_protocol::program_resume::ProcessArgv;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentTelemetry;
@@ -96,119 +97,8 @@ fn thread_in(locks: &Path, files: &[PathBuf]) -> Option<SessionId> {
     SessionId::parse(held.min()?)
 }
 
-const CODEX_VALUE_FLAGS: [&str; 21] = [
-    "-c",
-    "--config",
-    "--enable",
-    "--disable",
-    "--remote",
-    "--remote-auth-token-env",
-    "--env",
-    "-i",
-    "--image",
-    "-m",
-    "--model",
-    "--local-provider",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-    "-C",
-    "--cd",
-    "--add-dir",
-    "-a",
-    "--ask-for-approval",
-];
-
-const CODEX_NON_INTERACTIVE_SUBCOMMANDS: [&str; 23] = [
-    "exec",
-    "e",
-    "review",
-    "app-server",
-    "exec-server",
-    "remote-control",
-    "mcp",
-    "plugin",
-    "login",
-    "logout",
-    "completion",
-    "update",
-    "doctor",
-    "sandbox",
-    "debug",
-    "queue",
-    "archive",
-    "delete",
-    "unarchive",
-    "migrate-rollouts",
-    "migrate-nfs-db",
-    "features",
-    "help",
-];
-
-const TRUST_ARG_PREFIX: &str = "-c=projects={";
-const TRUST_ARG_SUFFIX: &str = r#"={trust_level="trusted"}}"#;
-
-pub(crate) fn worktree_trust_arg(
-    target: &crate::trust::TrustTarget,
-    args: &[String],
-) -> Option<String> {
-    let root = target.worktree_root()?;
-    if is_non_interactive_codex(args) {
-        return None;
-    }
-    let mut directory = target.folder().as_path().to_owned();
-    let mut words = args.iter().map(String::as_str);
-    while let Some(word) = words.next() {
-        let flag = word.split_once('=').map_or(word, |(name, _)| name);
-        match flag {
-            "--" => break,
-            "--cloud" | "--env" | "--remote" | "--worktree" => return None,
-            "-C" | "--cd" => {
-                let value = word
-                    .split_once('=')
-                    .map(|(_, value)| value)
-                    .or_else(|| words.next())?;
-                directory = target.folder().as_path().join(value);
-            }
-            _ if word.starts_with("-C") => directory = target.folder().as_path().join(&word[2..]),
-            _ if CODEX_VALUE_FLAGS.contains(&word) => {
-                words.next()?;
-            }
-            _ => {}
-        }
-    }
-    let cwd = crate::projects::found(directory.to_str()?).ok()?;
-    root.below(&cwd)?;
-    let key = serde_json::to_string(cwd.as_str()).expect("a path string serializes");
-    Some(format!("{TRUST_ARG_PREFIX}{key}{TRUST_ARG_SUFFIX}"))
-}
-
-pub(crate) fn is_worktree_trust_arg(arg: &str) -> bool {
-    arg.strip_prefix(TRUST_ARG_PREFIX)
-        .and_then(|value| value.strip_suffix(TRUST_ARG_SUFFIX))
-        .and_then(|key| serde_json::from_str::<String>(key).ok())
-        .is_some_and(|path| Dir::parse(&path).is_ok())
-}
-
 fn is_non_interactive_codex(args: &[String]) -> bool {
-    let mut index = 0;
-    while index < args.len() {
-        let word = args[index].as_str();
-        if word == "--" {
-            return false;
-        }
-        if CODEX_VALUE_FLAGS.contains(&word) {
-            index = index.saturating_add(2);
-            continue;
-        }
-        if word.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return CODEX_NON_INTERACTIVE_SUBCOMMANDS.contains(&word);
-    }
-    false
+    matches!(invocation(args), Invocation::Tool)
 }
 
 fn resumed_in(argv: &[String]) -> Option<SessionId> {
@@ -663,7 +553,7 @@ mod tests {
     use std::fs;
 
     use lune_domain::agent::OscReads;
-    use lune_domain::projects::{Cwd, Dir};
+    use lune_domain::projects::Cwd;
     use lune_protocol::said::Said;
 
     use super::*;
@@ -1016,51 +906,6 @@ mod tests {
         );
         drop(child.stdin.take());
         child.wait().unwrap();
-    }
-
-    #[test]
-    fn launch_trust_is_one_toml_key_for_the_local_worktree_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let checkout = root.join("checkout");
-        let subdir = checkout.join(r#"lib.v2 = "code" \ files"#);
-        fs::create_dir_all(&subdir).unwrap();
-        std::os::unix::fs::symlink(&root, checkout.join("outside")).unwrap();
-        let dir = Dir::parse(checkout.to_str().unwrap()).unwrap();
-        let target = crate::trust::TrustTarget::worktree(dir.clone());
-        let trust = |args: &[&str]| {
-            let args = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-            worktree_trust_arg(&target, &args)
-        };
-
-        let sub = subdir.file_name().unwrap().to_str().unwrap();
-        for (args, expected) in [
-            (vec!["--", "--remote"], &checkout),
-            (vec!["resume", OLDER, "--cd", sub], &subdir),
-        ] {
-            let arg = trust(&args).unwrap();
-            assert!(is_worktree_trust_arg(&arg));
-            let table: toml::Table = arg.strip_prefix("-c=").unwrap().parse().unwrap();
-            let projects = table["projects"].as_table().unwrap();
-            assert_eq!(projects.len(), 1);
-            assert_eq!(
-                projects[expected.to_str().unwrap()]["trust_level"].as_str(),
-                Some("trusted")
-            );
-        }
-        for args in [
-            &["exec", "--json"][..],
-            &["--remote=unix:///tmp/remote"],
-            &["--worktree"],
-            &["-C", ".."],
-            &["--cd=outside"],
-        ] {
-            assert_eq!(trust(args), None, "{args:?}");
-        }
-        assert_eq!(
-            worktree_trust_arg(&crate::trust::TrustTarget::standalone(dir), &[]),
-            None
-        );
     }
 
     #[test]

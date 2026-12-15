@@ -119,7 +119,7 @@ pub fn evaluate(
                 reason: RuleUntrustedReason::LaunchUnreadable,
             };
         };
-        let Some(args) = launch_args(launch_argv, rule.program()) else {
+        let Some(args) = launch_args(launch_argv, rule.program(), flags_spec) else {
             return TrustVerdict::UntrustedRule {
                 rule: rule_name,
                 reason: RuleUntrustedReason::ProgramDiffers,
@@ -176,7 +176,7 @@ pub fn extract_kept_args(
     program: &RuleProgram,
     flags_spec: &BTreeMap<String, FlagRule>,
 ) -> Result<Vec<String>, FlagError> {
-    let Some(args) = launch_args(launch_argv, program) else {
+    let Some(args) = launch_args(launch_argv, program, flags_spec) else {
         return Ok(Vec::new());
     };
     let kept = parse_launch_flags(args, flags_spec)?;
@@ -341,11 +341,18 @@ fn matches_script_target(script: &str, target: &str) -> bool {
     false
 }
 
-fn launch_args<'a>(words: &'a [String], target: &RuleProgram) -> Option<&'a [String]> {
+fn launch_args<'a>(
+    words: &'a [String],
+    target: &RuleProgram,
+    flags_spec: &BTreeMap<String, FlagRule>,
+) -> Option<&'a [String]> {
     let args = words.get(program_args_start(words, target)?..)?;
     if Path::new(target.as_str()).ends_with("codex")
+        && flags_spec
+            .get("-c")
+            .is_some_and(|rule| rule.values == FlagValues::One)
         && let Some((first, rest)) = args.split_first()
-        && crate::codex::is_worktree_trust_arg(first)
+        && lune_domain::agent::codex::is_worktree_trust_arg(first)
     {
         return Some(rest);
     }
@@ -932,6 +939,26 @@ mod tests {
                 "rule={rule_name} launch={launch:?}"
             );
         }
+    }
+
+    #[test]
+    fn codex_trust_override_never_supplies_permission_to_use_an_unlisted_flag() {
+        let state = parse_config_toml("", None, None);
+        let rule = &state.loaded().unwrap().rules["codex"];
+        let mut flags = rule.flags.clone().unwrap();
+        let launch = vec![
+            "codex".to_owned(),
+            r#"-c=projects={"/work"={trust_level="trusted"}}"#.to_owned(),
+        ];
+        assert_eq!(
+            extract_kept_args(&launch, rule.program(), &flags),
+            Ok(vec![])
+        );
+        flags.remove("-c");
+        assert_eq!(
+            extract_kept_args(&launch, rule.program(), &flags),
+            Err(FlagError::NotListed)
+        );
     }
 
     #[test]

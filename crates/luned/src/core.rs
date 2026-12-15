@@ -3060,11 +3060,13 @@ mod tests {
                 Harness::Codex,
                 ActiveStatus::Blocked {
                     reason: BlockedReason::Permission,
-                    message: lune_protocol::program_status::Message::parse(
-                        "message",
-                        "Codex is waiting for folder trust"
-                    )
-                    .ok(),
+                    message: Some(
+                        lune_protocol::program_status::Message::parse(
+                            "message",
+                            "Codex is waiting for folder trust"
+                        )
+                        .unwrap()
+                    ),
                 },
                 vec![]
             )),

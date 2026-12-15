@@ -134,6 +134,11 @@ in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
 clone with a folder per worktree, as lune expects of a project with several
 worktrees.
 
+When Lune opens or resumes interactive Codex in a managed worktree, it can
+supply folder trust for that launch. Lune defers to folder trust decisions in
+the local user, selected profile, and system configuration files. When Lune
+supplies trust, Codex 0.177.3 uses its embedded server for the session.
+
 ## Run
 
 ```sh

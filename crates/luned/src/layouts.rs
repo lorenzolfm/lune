@@ -2586,28 +2586,25 @@ impl Layouts {
         })
     }
 
-    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &mut RunsOwned) {
+    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) -> Option<Dir> {
         let (program, args) = match runs {
-            RunsOwned::Shell(_) => return,
+            RunsOwned::Shell(_) => return None,
             RunsOwned::Command { program, args, .. } => (program.as_str(), args.as_slice()),
             RunsOwned::ResumeInShell { argv, .. } => (argv.program(), argv.args()),
         };
-        let Some(target) = self.trust_target_for(terminal, cwd) else {
-            return;
-        };
         if Path::new(program).ends_with("codex") {
-            if let Some(arg) = crate::codex::worktree_trust_arg(&target, args)
-                && let Err(why) = runs.prepend_arg(arg)
-            {
-                self.troubles
-                    .say(format!("codex may ask to trust {cwd}: {why}"));
-            }
-        } else if let Some(harness) = crate::trust::TrustHarness::from_argv(program, args)
-            && let Err(error) = self.trust.trust_folder(harness, &target)
-        {
+            return self
+                .trust_target_for(terminal, cwd)?
+                .worktree_root()
+                .cloned();
+        }
+        let harness = crate::trust::TrustHarness::from_argv(program, args)?;
+        let target = self.trust_target_for(terminal, cwd)?;
+        if let Err(error) = self.trust.trust_folder(harness, &target) {
             self.troubles
                 .say(format!("trust for {program} in {}: {error}", cwd.as_str()));
         }
+        None
     }
 
     fn trust_target_for(
@@ -2662,7 +2659,7 @@ impl Layouts {
         &mut self,
         terminal: TerminalViewId,
         cwd: Dir,
-        mut runs: RunsOwned,
+        runs: RunsOwned,
         size: Size,
     ) -> Option<MakeCall> {
         assert!(
@@ -2676,8 +2673,8 @@ impl Layouts {
         if !self.calls.room() {
             return None;
         }
-        self.trust_runs(terminal, &cwd, &mut runs);
-        self.calls.make(terminal, cwd, runs, size)
+        let codex_worktree = self.trust_runs(terminal, &cwd, &runs);
+        self.calls.make(terminal, cwd, runs, codex_worktree, size)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {

@@ -77,6 +77,8 @@ async fn start_server_with_env(
     let runtime = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(LUNE_MUX);
     cmd.arg(runtime.path().join("lune"))
+        .env_remove("CODEX_EXEC_SERVER_URL")
+        .env_remove("CODEX_EXEC_SERVER_NOISE_REGISTRY_URL")
         .env_remove("LUNE_MUX_TERMINAL")
         .env_remove("LUNE_MUX_TERMINAL_MADE")
         .stdin(Stdio::null())
@@ -117,6 +119,53 @@ async fn start_server_with_env(
     let client =
         MuxClient::new(channel).max_decoding_message_size(lune_protocol::RPC_MESSAGE_BYTES_MAX);
     (child, runtime, client)
+}
+
+#[test]
+fn resumed_codex_uses_the_executor_selected_by_the_shell() {
+    run(async {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().canonicalize().unwrap();
+        let out = work.join("resumed");
+        let codex = work.join("codex");
+        make_executable(
+            &codex,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/resumed.tmp\" && mv \"$HOME/resumed.tmp\" \"$HOME/resumed\"\n",
+        );
+        fs::write(
+            work.join(".bashrc"),
+            "export CODEX_EXEC_SERVER_URL=ws://unused\n",
+        )
+        .unwrap();
+        let (_child, _runtime, mut mux) = start_server_with_env(&[
+            ("HOME", work.to_str().unwrap().to_owned()),
+            ("CODEX_HOME", work.to_str().unwrap().to_owned()),
+        ])
+        .await;
+        let folder = work.to_str().unwrap();
+        let opens = api::Opens {
+            cwd: folder.to_owned(),
+            codex_worktree: Some(folder.to_owned()),
+            launch: Some(api::opens::Launch::ResumeInShell(
+                api::opens::ResumeInShell {
+                    shell: find_on_path("bash").unwrap().to_str().unwrap().to_owned(),
+                    argv: Some(api::Program {
+                        argv: vec![
+                            codex.to_str().unwrap().to_owned(),
+                            "resume".to_owned(),
+                            "--last".to_owned(),
+                        ],
+                    }),
+                },
+            )),
+        };
+        new_terminal(&mut mux, opens, b"remote", size(80, 24)).await;
+        let args = eventually_async("the resumed Codex command starts", async || {
+            fs::read_to_string(&out).ok()
+        })
+        .await;
+        assert_eq!(args, "resume\n--last\n");
+    });
 }
 
 #[test]
@@ -398,6 +447,7 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
                 "--flag=val".to_owned(),
             ];
             let opens = api::Opens {
+                codex_worktree: None,
                 cwd: scratch.path().to_str().unwrap().to_owned(),
                 launch: Some(api::opens::Launch::ResumeInShell(
                     api::opens::ResumeInShell {
@@ -487,6 +537,7 @@ fn shell_hosted_resume_runs_hostile_argv_verbatim_bypasses_builtins_and_returns_
         }
 
         let eval_opens = api::Opens {
+            codex_worktree: None,
             cwd: scratch.path().to_str().unwrap().to_owned(),
             launch: Some(api::opens::Launch::ResumeInShell(
                 api::opens::ResumeInShell {
@@ -572,6 +623,7 @@ fn bash_resume_runs_before_prompt_command_emits_osc_133_prompt() {
         .await;
         let mut watch = mux.watch(api::WatchRequest {}).await.unwrap().into_inner();
         let opens = api::Opens {
+            codex_worktree: None,
             cwd: scratch.path().to_str().unwrap().to_owned(),
             launch: Some(api::opens::Launch::ResumeInShell(
                 api::opens::ResumeInShell {

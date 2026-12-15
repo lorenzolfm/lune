@@ -81,6 +81,8 @@ impl<'a> Vars<'a> {
             "CLAUDE_CONFIG_DIR",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
+            "CODEX_EXEC_SERVER_URL",
+            "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
             "DBUS_SESSION_BUS_ADDRESS",
             "SSH_CONNECTION",
             "SSH_TTY",
