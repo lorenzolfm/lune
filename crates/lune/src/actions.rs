@@ -288,7 +288,7 @@ pub enum Shortcut {
     Projects,
     Agents,
     ReadAloud,
-    StopAloud,
+    ControlAloud(aloud::Control),
     Collapse,
     Swap,
     Grow,
@@ -420,7 +420,11 @@ actions! {
     YankIssue,
     FixChecks,
     ReadAloud,
+    PauseAloud,
     StopAloud,
+    ReadFaster,
+    ReadSlower,
+    NormalSpeed,
     ShowTabs,
     ShowPanes,
     Collapse,
@@ -431,6 +435,7 @@ actions! {
     WorkSection,
     FlowsSection,
     ReviewsSection,
+    OrchestratorsSection,
     TalkOpen,
     TalkNew,
     TalkSpeaks,
@@ -1013,7 +1018,15 @@ impl Action {
                 aloud::KEY,
                 ChordScope::Unlocked,
                 "Read aloud",
-                &["speak", "pause", "tts"],
+                &["speak", "selection", "tts"],
+            ),
+            Action::PauseAloud => sub_chord(
+                Domain::Voice,
+                'p',
+                aloud::TOGGLE,
+                ChordScope::Normal,
+                "Pause or resume reading",
+                &["play", "continue", "aloud", "tts"],
             ),
             Action::StopAloud => sub_chord(
                 Domain::Voice,
@@ -1022,6 +1035,24 @@ impl Action {
                 ChordScope::Normal,
                 "Stop reading",
                 &["speak", "silence", "tts"],
+            ),
+            Action::ReadFaster => sub(
+                Domain::Voice,
+                'f',
+                "Read faster",
+                &["speed", "aloud", "tts"],
+            ),
+            Action::ReadSlower => sub(
+                Domain::Voice,
+                'l',
+                "Read slower",
+                &["speed", "aloud", "tts"],
+            ),
+            Action::NormalSpeed => sub(
+                Domain::Voice,
+                'n',
+                "Normal reading speed",
+                &["reset", "aloud", "tts"],
             ),
             Action::ShowTabs => sub(
                 Domain::Layout,
@@ -1076,6 +1107,12 @@ impl Action {
                 &[
                     "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
                 ],
+            ),
+            Action::OrchestratorsSection => sub(
+                Domain::Layout,
+                'o',
+                "Orchestrators section",
+                &["sidebar", "tab", "main", "projects", "agents"],
             ),
             Action::TalkOpen => sub(
                 Domain::Talk,
@@ -1309,13 +1346,18 @@ impl Action {
 
     #[must_use]
     pub const fn shortcut(self) -> Option<Shortcut> {
+        use aloud::{Change, Control};
         match self {
             Action::ReviveTerminal => Some(Shortcut::Revive),
             Action::Worktrees => Some(Shortcut::Worktrees),
             Action::Projects => Some(Shortcut::Projects),
             Action::Agents => Some(Shortcut::Agents),
             Action::ReadAloud => Some(Shortcut::ReadAloud),
-            Action::StopAloud => Some(Shortcut::StopAloud),
+            Action::PauseAloud => Some(Shortcut::ControlAloud(Control::Toggle)),
+            Action::StopAloud => Some(Shortcut::ControlAloud(Control::Stop)),
+            Action::ReadFaster => Some(Shortcut::ControlAloud(Control::Speed(Change::Faster))),
+            Action::ReadSlower => Some(Shortcut::ControlAloud(Control::Speed(Change::Slower))),
+            Action::NormalSpeed => Some(Shortcut::ControlAloud(Control::Speed(Change::Normal))),
             Action::Collapse => Some(Shortcut::Collapse),
             Action::Swap => Some(Shortcut::Swap),
             Action::Grow => Some(Shortcut::Grow),

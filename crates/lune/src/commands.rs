@@ -162,8 +162,7 @@ pub enum Command {
         #[arg(
             long,
             value_enum,
-            help = "Agent harness for `--ship` or an issue: claude, pi, agy, or codex (flows do \
-                    not run on codex). Applies to this run only"
+            help = "Choose the harness for this ship flow or issue agent. Applies to this run only"
         )]
         harness: Option<start::StartHarness>,
         #[arg(
@@ -210,8 +209,8 @@ pub enum Command {
             long,
             value_enum,
             conflicts_with_all = ["ack", "post"],
-            help = "Agent harness: claude, pi, or agy (defaults to the harness picked last in \
-                    lune's menu; codex is not supported). Applies to this run only"
+            help = "Choose the harness for this review. Defaults to the harness picked last in \
+                    lune's menu"
         )]
         harness: Option<crate::step::StepHarness>,
         #[arg(
@@ -315,11 +314,7 @@ pub enum Command {
             help = "Run `lune flow start` in interactive mode instead of unattended"
         )]
         interactive: bool,
-        #[arg(
-            long,
-            value_enum,
-            help = "Agent harness for `lune flow start`: claude, pi, or agy"
-        )]
+        #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
         harness: Option<crate::step::StepHarness>,
         #[arg(
             long,
@@ -514,9 +509,12 @@ pub enum Command {
     #[command(
         about = "Say what happened: the flows, pull requests, agents and reviews luned's \
                  journal holds, oldest first, from this machine and every other one reached. \
-                 Exits 5 where no luned runs"
+                 Exits 5 where no luned runs",
+        args_conflicts_with_subcommands = true
     )]
     Journal {
+        #[command(subcommand)]
+        write: Option<journal_cli::Write>,
         #[arg(
             long,
             value_name = "WHEN",
@@ -537,6 +535,45 @@ pub enum Command {
             long,
             value_name = "MACHINE",
             help = "Only the journal of this machine of the hosts file"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
+        about = "Ask the user for what only they can do, once per cause: luned keeps it open, \
+                 journals it as needs_you, reads it aloud once, and shows it in the Dashboard's \
+                 Needs you and the tray until `--done`. Without what, list the open ones on \
+                 this machine and every other one reached. Exits 5 where no luned runs"
+    )]
+    Needs {
+        #[arg(
+            value_name = "WHAT",
+            requires = "action",
+            conflicts_with_all = ["done", "json", "on"],
+            help = "What is needed, in one sentence, for the project of the folder this runs \
+                    in (main elsewhere)"
+        )]
+        what: Option<String>,
+        #[arg(
+            long = "do",
+            value_name = "ACTION",
+            requires = "what",
+            help = "The exact action that unblocks it, as `gh auth refresh -s workflow`"
+        )]
+        action: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "json",
+            help = "Clear the open need of this id, once it is done (with --on, the need of \
+                    that machine)"
+        )]
+        done: Option<u32>,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Only the needs of this machine of the hosts file, or the one --done clears"
         )]
         on: Option<Destination>,
     },
@@ -733,6 +770,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
         Command::Journal {
+            write: Some(journal_cli::Write::Note { text }),
+            ..
+        } => journal_cli::note(text, folder),
+        Command::Journal {
+            write: None,
             since,
             kinds,
             json,
@@ -746,6 +788,30 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
+        Command::Needs {
+            what,
+            action,
+            done,
+            json,
+            on,
+        } => {
+            let asked = match (what, action, done) {
+                (Some(what), Some(action), None) => journal_cli::Needs::Open {
+                    what: what.clone(),
+                    action: action.clone(),
+                },
+                (None, None, Some(id)) => journal_cli::Needs::Done {
+                    id: *id,
+                    on: on.clone(),
+                },
+                (None, None, None) => journal_cli::Needs::List {
+                    json: *json,
+                    on: on.clone(),
+                },
+                _ => unreachable!("clap keeps what, --do and --done apart"),
+            };
+            journal_cli::needs(&asked, folder)
+        }
         Command::Orchestrate {
             project,
             main,

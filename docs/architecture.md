@@ -93,7 +93,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `<tailnet address>:7473` | luned | `lune.v1.Daemon`, narrowed (`luned/src/daemon/over_tailnet.rs`) | the phone |
 | `mux.sock` | lune-mux | `lune.mux.v1.Mux` (`proto/lune/mux/v1/mux.proto`) | luned; lune, for the frames of a terminal on this machine |
 | `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine, and `lune tray`, to say where to go (`lune/src/peers.rs`) |
-| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to read aloud and hold playback while dictating (`lune/src/peers.rs`) |
+| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to request readings, control playback and hold it while dictating (`lune/src/peers.rs`) |
 
 ## The crates
 
@@ -116,7 +116,7 @@ reads about the `lune` commands.
 skill, into the Talk folder under its state directory (`talk.rs`), for the
 Claude Code session of the Talk view to load. The folder's settings give that
 session a Stop hook, `lune talk --answered`, which hands the first part of
-each finished answer (about 55 seconds aloud, then "the rest is on screen") to
+each finished answer (about 55 seconds at 1×, then "the rest is on screen") to
 luned as a saying (as `lune say` does) while the folder holds `speaks`; the
 lune that holds the voice reads it. A UserPromptSubmit hook, `lune talk
 --asked`, adds a line to every turn while the folder holds `speaks`, telling
@@ -127,6 +127,20 @@ what it heard into Talk's terminal through luned's Answer, keeps the mic closed
 while Talk's agent works, listens for "stop" or (when `interrupt` is on, by
 default on macOS with echo cancellation) your voice cutting over the reading to
 stop it and take the next turn, and listens again once the reading ends.
+A manual pause drops the hands-free listener immediately, so events from
+that listener cannot interrupt a resumed reading. Playback keeps the queued
+samples until both the pause and any dictation have ended. On macOS the
+speaker releases its share of VoiceProcessingIO during the hold so the
+shared audio unit can shut down when the listener closes.
+
+The window holding `voice.lock` keeps the reading speed as a percentage in
+`reading-speed` under the state directory. It replaces the file atomically
+and tells the requesting window if the change could only be applied for
+this session. The file and socket readers accept the same six percentages,
+75 through 200 in steps of 25. The voice worker checks the speed every
+20 ms of synthesized audio. Sonic adjusts the duration before the speaker
+converts to the device sample rate, so the interruption detector measures
+the sound that actually plays.
 
 ## Inside luned
 
@@ -221,6 +235,37 @@ luned (`UpdateMux`): luned starts the next lune-mux from the one installed, and
 the terminals it restores resume their agents. luned itself is restarted by the
 lune that asks, from the installed `luned`.
 
+When a restart of luned or lune-mux interrupts running work, luned brings it
+back on its own:
+
+- **Flows** (`luned/src/flows/mod.rs`, `domain/src/flows.rs`): on startup or
+  when lune-mux drops active step views, luned marks interrupted steps with
+  `PauseReason::DaemonRestarted` while keeping each captured agent session so
+  resuming continues that session where the harness supports it. Flows paused
+  by the user or for any other reason stay paused. Once worktrees are known and
+  lune-mux answers, luned closes any orphaned step view still running on a
+  surviving lune-mux and resumes interrupted flows a few at a time (at most 2
+  every 2s) through the same `Resume` path as `lune flow resume` (journaling
+  `flow_resumed`), so a concurrent manual Resume can never start the same step
+  twice. If restarts interrupt the same step more than 3 times in a row, luned
+  stops auto-resuming it and pauses with `PauseReason::DaemonRestartAttemptsExhausted`.
+- **Interactive agents** (`luned/src/layouts.rs`, `luned/src/answers.rs`,
+  `luned/src/resume/store.rs`): `layouts` records in `resume/records.json`
+  whether each resumable foreground agent is working (refreshed on sweeps and
+  synchronously right before `UpdateMux` stops lune-mux). Agents that were idle
+  or waiting on the user's answer or permission are not marked. After a
+  replacement lune-mux restores a terminal that was working, once the resumed
+  agent is running in the foreground and ready at its prompt, luned sends one
+  short message noting that lune restarted, background commands may have
+  stopped, and the agent should continue. It never sends into a plain shell, a
+  choice/permission prompt, or a terminal where the user has already started
+  typing (`last_input_at`).
+- **Summary** (`luned/src/restart.rs`, `luned/src/core.rs`, `lune/src/host.rs`):
+  once both flow and agent recovery settle, `core` formats one line with how
+  many flows and agents resumed and names each one that did not with its reason,
+  journals it as `restart_resumed`, and carries it on `Host.restart_notice` for
+  `lune` to show as a notice.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs
@@ -305,7 +350,7 @@ model:
 | Folder | Holds |
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
-| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
+| `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), `needs.json` (the needs `lune needs` opened and has yet to see done), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
 | `~/lune` | clones lune made, always listed beside what zoxide knows |
 
 The `projects` file (`domain/src/projects/kept.rs`) retains only the active

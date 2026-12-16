@@ -38,6 +38,7 @@ use crate::mux::own::server::{self, Is};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
+use crate::restart::{RestartTracker, SideOutcome};
 use crate::sayings::{Sayings, ToSay};
 use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
 use crate::titles::{self, Titled};
@@ -177,9 +178,20 @@ impl MuxTerminal {
             .partition(|child| harness.dialogs().holds(child.id.as_str()));
         let asked = dialogs
             .iter()
+            .find(|dialog| matches!(dialog.status.phase, ProgramPhase::Blocked { .. }));
+        let told = asked
             .map(|dialog| &dialog.status)
-            .find(|dialog| matches!(dialog.phase, ProgramPhase::Blocked { .. }));
-        let told = asked.or(statuses.root.as_ref())?;
+            .or(statuses.root.as_ref())?;
+        let mut status = osc_7501::phase(&told.phase);
+        if asked.is_some_and(|dialog| dialog.id.as_str() == "startup/trust")
+            && app.as_str() == Harness::Codex.program()
+            && let ActiveStatus::Blocked { message, .. } = &mut status
+            && message.is_none()
+        {
+            *message = lune_protocol::program_status::Message::from_raw_bytes(
+                b"Codex is waiting for folder trust",
+            );
+        }
         let subagents: Vec<Subagent> = others.into_iter().map(osc_7501::subagent).collect();
         assert!(subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
         let shell_idle = matches!(
@@ -192,7 +204,7 @@ impl MuxTerminal {
             front: front.clone(),
             shell_idle,
             harness,
-            status: osc_7501::phase(&told.phase),
+            status,
             at: told.at,
             subagents,
         })
@@ -312,6 +324,11 @@ pub enum Command {
     },
     Dirs(oneshot::Sender<FollowDirs>),
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
+    WorktreeFolders(oneshot::Sender<BTreeSet<Dir>>),
+    TerminalKey {
+        view: ViewId,
+        answer: oneshot::Sender<Option<TerminalKey>>,
+    },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -341,6 +358,19 @@ pub enum Command {
     Forwards(ForwardsSnapshot),
     OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
     OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
+    TalkView {
+        dir: Dir,
+        answer: oneshot::Sender<Option<crate::talk::TalkViewFact>>,
+    },
+    RestartFlowsPending,
+    RestartFlowsDone(SideOutcome),
+    RestartAgentsPending,
+    RestartAgentsDone(SideOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -392,6 +422,7 @@ impl ForwardsSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldView {
+    pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
 }
@@ -408,6 +439,8 @@ pub struct Local {
     pub projects: api::projects::Held,
     pub held_views: Result<Vec<HeldView>, String>,
     pub watched_reviews: Vec<api::WatchedReview>,
+    pub needs: Vec<api::Need>,
+    pub restart_notice: Option<api::RestartNotice>,
 }
 
 impl Local {
@@ -438,6 +471,8 @@ impl Local {
             forwards,
             watched_reviews: self.watched_reviews.clone(),
             github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: self.needs.clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 
@@ -456,6 +491,8 @@ impl Local {
                 held: Some(self.projects.clone()),
             }),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 }
@@ -888,6 +925,7 @@ struct Known {
     versions: Versions,
     waiters: Waiters,
     sayings: Sayings,
+    restart_tracker: RestartTracker,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     flows_owed: bool,
@@ -897,6 +935,7 @@ struct Known {
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
+    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -913,6 +952,8 @@ impl Known {
             projects: api::projects::Held::Unkept(initial_projects.to_owned()),
             held_views: Err(initial_projects.to_owned()),
             watched_reviews: Vec::new(),
+            needs: Vec::new(),
+            restart_notice: None,
         };
         let known = Known {
             found: Scan {
@@ -948,6 +989,7 @@ impl Known {
             versions: Versions::new(),
             waiters: Waiters::new(),
             sayings: Sayings::default(),
+            restart_tracker: RestartTracker::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
             flows_owed: false,
@@ -957,6 +999,7 @@ impl Known {
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
+            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1156,6 +1199,26 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
                 continue;
             }
+            Command::WorktreeFolders(answer) => {
+                let _ = answer.send(
+                    known
+                        .projects
+                        .iter()
+                        .flat_map(Projects::worktree_folders)
+                        .collect(),
+                );
+                continue;
+            }
+            Command::TerminalKey { view, answer } => {
+                let key = match known.terminals.get(&view) {
+                    Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
+                        Some(*key)
+                    }
+                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                };
+                let _ = answer.send(key);
+                continue;
+            }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
                     .projects
@@ -1239,6 +1302,49 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::OrchestratorStatuses(now) if now == known.orchestrators => continue,
             Command::OrchestratorStatuses(now) => known.orchestrators = now,
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                } else if needs == known.needs {
+                    continue;
+                }
+                known.needs = needs;
+            }
+            Command::TalkView { dir, answer } => {
+                let _ = answer.send(known.talk_view(&dir));
+                continue;
+            }
+            Command::RestartFlowsPending => {
+                known.restart_tracker.flows_pending(SystemTime::now());
+                continue;
+            }
+            Command::RestartFlowsDone(outcome) => {
+                let Some(notice) = known.restart_tracker.flows_done(outcome, SystemTime::now())
+                else {
+                    continue;
+                };
+                journal::say(
+                    &notice.text,
+                    Noted::of(Kind::RestartResumed).detail(&notice.text),
+                );
+            }
+            Command::RestartAgentsPending => {
+                known.restart_tracker.agents_pending(SystemTime::now());
+                continue;
+            }
+            Command::RestartAgentsDone(outcome) => {
+                let Some(notice) = known
+                    .restart_tracker
+                    .agents_done(outcome, SystemTime::now())
+                else {
+                    continue;
+                };
+                journal::say(
+                    &notice.text,
+                    Noted::of(Kind::RestartResumed).detail(&notice.text),
+                );
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
@@ -1768,6 +1874,41 @@ impl Known {
         crate::orchestrators::OrchestratorFacts { kept: true, views }
     }
 
+    fn talk_view(&self, dir: &Dir) -> Option<crate::talk::TalkViewFact> {
+        let projects = self.projects.as_ref().ok()?;
+        let project = projects
+            .all()
+            .iter()
+            .find(|project| *project.dir() == *dir)?;
+        let worktree = project.worktrees().next()?;
+        let agents = self.agents();
+        let mut fallback: Option<crate::talk::TalkViewFact> = None;
+        for terminal in worktree.layout().terminals() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(Shown::Listed {
+                    key,
+                    program: Program::Running { .. },
+                    ..
+                })) => *key,
+                _ => continue,
+            };
+            let api_key = api::TerminalKey::from(key);
+            let status = agents
+                .iter()
+                .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+                .map(AgentStatus::of_api);
+            let fact = crate::talk::TalkViewFact { key, status };
+            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+                return Some(fact);
+            }
+            if fallback.is_none() {
+                fallback = Some(fact);
+            }
+        }
+        fallback
+    }
+
     fn claude_telemetry_for(
         &self,
         id: &AgentId,
@@ -1910,6 +2051,8 @@ impl Known {
             projects: self.built_projects(),
             held_views: self.built_held_views(),
             watched_reviews: self.watched_reviews.clone(),
+            needs: self.needs.clone(),
+            restart_notice: self.restart_tracker.fresh(now),
         }
     }
 
@@ -1972,7 +2115,11 @@ impl Known {
                             (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
-                    held.push(HeldView { terminal, folder });
+                    held.push(HeldView {
+                        worktree: worktree.id(),
+                        terminal,
+                        folder,
+                    });
                 }
             }
         }
@@ -2262,6 +2409,12 @@ impl Known {
         self.notify_flows();
         let now = SystemTime::now();
         self.sayings.prune(now);
+        if let Some(notice) = self.restart_tracker.tick(now) {
+            journal::say(
+                &notice.text,
+                Noted::of(Kind::RestartResumed).detail(&notice.text),
+            );
+        }
         let local = self.built_local(now);
         if local == *self.local {
             return;
@@ -2348,17 +2501,26 @@ impl Known {
     }
 
     fn refresh_sayings_at(&mut self, now: SystemTime) {
-        if self.sayings.is_empty() {
+        if self.sayings.is_empty() && self.restart_tracker.is_idle() {
             assert_eq!(self.local.sayings, []);
+            assert_eq!(self.local.restart_notice, None);
             return;
         }
         self.sayings.prune(now);
         let fresh = self.sayings.fresh(now);
-        if fresh == self.local.sayings {
+        if let Some(notice) = self.restart_tracker.tick(now) {
+            journal::say(
+                &notice.text,
+                Noted::of(Kind::RestartResumed).detail(&notice.text),
+            );
+        }
+        let fresh_restart = self.restart_tracker.fresh(now);
+        if fresh == self.local.sayings && fresh_restart == self.local.restart_notice {
             return;
         }
         let mut next = (*self.local).clone();
         next.sayings = fresh;
+        next.restart_notice = fresh_restart;
         self.publish_local(next);
     }
 
@@ -2951,7 +3113,20 @@ mod tests {
 
         assert_eq!(
             told(trust),
-            Some((Harness::Codex, blocked(BlockedReason::Permission), vec![])),
+            Some((
+                Harness::Codex,
+                ActiveStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: Some(
+                        lune_protocol::program_status::Message::parse(
+                            "message",
+                            "Codex is waiting for folder trust"
+                        )
+                        .unwrap()
+                    ),
+                },
+                vec![]
+            )),
             "Codex asks for trust before it reports a root record"
         );
         assert_eq!(told(&format!("{trust}{answered}")), None);

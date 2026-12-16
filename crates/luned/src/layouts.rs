@@ -5,6 +5,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process;
 use std::slice;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -41,12 +43,13 @@ use crate::core::{self, Command as Core, Located, Shown, SleepFacts};
 use crate::mux::own::server::{self, Is, TerminalsListed};
 use crate::program::{self, Ran as Looked};
 use crate::projects::{self, Changed, Failed, Outcome, Store};
+use crate::restart::{RestartFailure, SideOutcome};
 use crate::resume::config::{self as resume_config, ConfigState};
 use crate::resume::store::{
     OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
 };
 use crate::resume::synthesize::{
-    LiveTerminal, SynthesizedResume, Synthesizer, is_agent_in_foreground,
+    LiveTerminal, SynthesizedResume, Synthesizer, agent_owns_foreground, is_agent_in_foreground,
     primary_agent_in_terminal, terminal_agents,
 };
 use crate::resume::{self, trust};
@@ -97,6 +100,14 @@ const TYPING_WAIT: Duration = Duration::from_secs(3);
 
 const TYPING_WAIT_MAX: Duration = Duration::from_secs(30);
 
+const CONTINUE_POLL: Duration = Duration::from_millis(200);
+
+const CONTINUE_WAIT_MAX: Duration = Duration::from_secs(30);
+
+const CONTINUE_SHELL_GRACE: Duration = Duration::from_secs(3);
+
+const CONTINUE_WORKERS_MAX: usize = 8;
+
 const FOLDER_LOOK: LookTimeout = LookTimeout::of(Duration::from_secs(1));
 
 const UNSHOWN_SIZE: Size = Size {
@@ -118,6 +129,9 @@ const _: () = assert!(RESTORES_PER_PASS > 0);
 const _: () = assert!(RESTORES_PER_PASS <= VIEWS_MAX);
 const _: () = assert!(RESTORE_SETTLE.as_nanos() > RESTORE_PAUSE.as_nanos());
 const _: () = assert!(TYPING_WAIT.as_nanos() < TYPING_WAIT_MAX.as_nanos());
+const _: () = assert!(CONTINUE_POLL.as_millis() > 0);
+const _: () = assert!(CONTINUE_SHELL_GRACE.as_secs() < CONTINUE_WAIT_MAX.as_secs());
+const _: () = assert!(CONTINUE_WORKERS_MAX > 0);
 
 pub type Out = answers::Sender<Result<api::ShowResponse, ShowEnded>>;
 
@@ -212,6 +226,16 @@ pub enum Command {
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    CanRemoveMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: oneshot::Sender<Result<MergedRow, String>>,
+    },
+    CloseMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: Answering,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -232,6 +256,24 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    MuxLooked {
+        answer: oneshot::Sender<bool>,
+    },
+    SnapshotBeforeMuxRestart {
+        answer: oneshot::Sender<()>,
+    },
+    ContinueFinished {
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        outcome: Result<(), crate::answers::ContinueSkip>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MergedRow {
+    Ready,
+    Gone,
+    Keep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -638,7 +680,16 @@ pub fn start(
         log::say(&format!("sleep records: {why}"));
     }
     let mut homes = Homes::start(FOLDER_LOOK)?;
+    let trust = if store.projects().is_some() {
+        crate::trust::TrustStore::system()
+    } else {
+        crate::trust::TrustStore::disabled()
+    };
     if let Some(projects) = store.projects() {
+        let known_worktrees: Vec<Dir> = projects.worktree_folders().collect();
+        if let Err(error) = trust.backfill_once(&known_worktrees) {
+            log::say(&format!("trust backfill: {error}"));
+        }
         let live: BTreeSet<ViewId> = projects
             .terminals()
             .map(|(_, terminal)| terminal.id().view())
@@ -678,9 +729,18 @@ pub fn start(
         }
         homes.seed(projects);
     }
+    let agent_restart_wave = if resume_store.has_working_pending() {
+        if core.send(Core::RestartAgentsPending).is_err() {
+            log::say("layouts could not tell core that agent restart recovery started");
+        }
+        Some(AgentRestartWave::default())
+    } else {
+        None
+    };
     let layouts = Layouts {
         store,
         core,
+        self_tx: send.clone(),
         follower,
         calls,
         awaiting: Awaiting::default(),
@@ -705,8 +765,13 @@ pub fn start(
         sleep_store,
         idle_tracker: IdleTracker::default(),
         flows: None,
+        pending_mux_lost: BTreeSet::new(),
         pending_flow_exits: BTreeMap::new(),
+        pending_continues: BTreeMap::new(),
+        agent_restart_wave,
+        continue_workers: Arc::new(AtomicUsize::new(0)),
         closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+        trust,
     };
     let thread = thread::Builder::new().name("layouts".to_owned());
     thread.spawn(move || run(layouts, &commands, sweep))?;
@@ -716,6 +781,7 @@ pub fn start(
 struct Layouts {
     store: Store,
     core: SyncSender<Core>,
+    self_tx: SyncSender<Command>,
     follower: SyncSender<()>,
     calls: Calls,
     awaiting: Awaiting,
@@ -740,8 +806,79 @@ struct Layouts {
     sleep_store: SleepStore,
     idle_tracker: IdleTracker,
     flows: Option<SyncSender<crate::flows::Command>>,
+    pending_mux_lost: BTreeSet<ViewId>,
     pending_flow_exits: BTreeMap<ViewId, lune_domain::flows::TerminalExit>,
+    pending_continues: BTreeMap<TerminalViewId, PendingContinue>,
+    agent_restart_wave: Option<AgentRestartWave>,
+    continue_workers: Arc<AtomicUsize>,
     closed_views: VecDeque<ClosedView>,
+    trust: crate::trust::TrustStore,
+}
+
+#[derive(Default)]
+struct AgentRestartWave {
+    resumed: usize,
+    failed: Vec<RestartFailure>,
+}
+
+struct ContinueSpec {
+    label: String,
+    program: String,
+    harness: Option<Harness>,
+}
+
+enum ContinuePlan {
+    Deliver(ContinueSpec),
+    Skipped { label: String, reason: String },
+}
+
+struct PendingContinue {
+    key: TerminalKey,
+    label: String,
+    program: String,
+    harness: Option<Harness>,
+    started_at: Instant,
+    deadline: Instant,
+    saw_agent: bool,
+    sending: bool,
+}
+
+struct ContinueWorkerGuard {
+    workers: Arc<AtomicUsize>,
+    tx: SyncSender<Command>,
+    terminal: TerminalViewId,
+    key: TerminalKey,
+    finished: bool,
+}
+
+impl ContinueWorkerGuard {
+    fn finish(mut self, outcome: Result<(), crate::answers::ContinueSkip>) {
+        self.finished = true;
+        let prev = self.workers.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0, "continue worker counter never underflows");
+        let _ = self.tx.send(Command::ContinueFinished {
+            terminal: self.terminal,
+            key: self.key,
+            outcome,
+        });
+    }
+}
+
+impl Drop for ContinueWorkerGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let prev = self.workers.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0, "continue worker counter never underflows");
+        let _ = self.tx.send(Command::ContinueFinished {
+            terminal: self.terminal,
+            key: self.key,
+            outcome: Err(crate::answers::ContinueSkip::Failed(
+                "continue worker ended unexpectedly".to_owned(),
+            )),
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1089,6 +1226,7 @@ struct Restoring {
     inner: Size,
     restore: Option<Restore>,
     care: Aftercare,
+    continue_plan: Option<ContinuePlan>,
 }
 
 enum Restore {
@@ -1424,6 +1562,8 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
         let restoring = !layouts.restore_round.is_empty() && layouts.restore_room();
         let wait = if restoring {
             Duration::ZERO
+        } else if !layouts.pending_continues.is_empty() {
+            sweep.saturating_sub(swept.elapsed()).min(CONTINUE_POLL)
         } else {
             sweep.saturating_sub(swept.elapsed())
         };
@@ -1447,6 +1587,7 @@ fn run(mut layouts: Layouts, commands: &Receiver<Command>, sweep: Duration) {
         layouts.unrun();
         layouts.restore();
         layouts.type_due();
+        layouts.continue_due();
         layouts.settle();
         layouts.flush_flow_exits();
         layouts.tell_core();
@@ -1621,6 +1762,21 @@ impl Layouts {
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CanRemoveMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let _ = answer.send(self.can_remove_merged_worktree(worktree, &folder));
+            }
+            Command::CloseMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let changing = self.close_merged_worktree(worktree, &folder);
+                self.changing(changing, answer);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -1677,10 +1833,36 @@ impl Layouts {
                     "lune-mux went after a round already begun"
                 );
                 let gone = |known: &Known| !known.made_since(since);
+                let lost_views: BTreeSet<ViewId> = self
+                    .known
+                    .iter()
+                    .filter(|(_, known)| gone(known))
+                    .map(|(terminal, _)| terminal.view())
+                    .collect();
                 self.crashed(gone);
                 self.looked = true;
                 self.retain_known(|_, known| !gone(known));
                 self.listed.clear();
+                self.on_mux_lost_terminals(&lost_views);
+            }
+            Command::MuxLooked { answer } => {
+                let _ = answer.send(self.looked);
+            }
+            Command::SnapshotBeforeMuxRestart { answer } => {
+                match core::ask(&self.core, Core::AllAgents) {
+                    Some(agents) => self.read_runs_with_agents(&agents),
+                    None => log::say(
+                        "core did not answer agents before mux restart; keeping saved resume state",
+                    ),
+                }
+                let _ = answer.send(());
+            }
+            Command::ContinueFinished {
+                terminal,
+                key,
+                outcome,
+            } => {
+                self.finish_continue(terminal, key, outcome);
             }
         }
     }
@@ -2003,7 +2185,9 @@ impl Layouts {
             inner,
             restore,
             care,
+            continue_plan,
         } = restoring;
+        let restored_key = key.as_ref().ok().copied();
         let remade = Remade {
             at,
             restored: restore.map(|it| it.restored_at(at)),
@@ -2013,8 +2197,41 @@ impl Layouts {
             self.cared(terminal, care);
         }
         match (remaker, made) {
-            (Remaker::Round, Ok(())) => {}
+            (Remaker::Round, Ok(())) => match continue_plan {
+                Some(ContinuePlan::Deliver(spec)) => {
+                    if let Some(key) = restored_key {
+                        self.ensure_agent_restart_wave();
+                        self.pending_continues.insert(
+                            terminal,
+                            PendingContinue {
+                                key,
+                                label: spec.label,
+                                program: spec.program,
+                                harness: spec.harness,
+                                started_at: at,
+                                deadline: at + CONTINUE_WAIT_MAX,
+                                saw_agent: false,
+                                sending: false,
+                            },
+                        );
+                        assert!(self.pending_continues.len() <= VIEWS_MAX);
+                    }
+                }
+                Some(ContinuePlan::Skipped { label, reason }) => {
+                    self.record_agent_restart_failure(label, reason);
+                }
+                None => {}
+            },
             (Remaker::Round, Err(why)) => {
+                match continue_plan {
+                    Some(ContinuePlan::Deliver(spec)) => {
+                        self.record_agent_restart_failure(spec.label, why.clone());
+                    }
+                    Some(ContinuePlan::Skipped { label, reason }) => {
+                        self.record_agent_restart_failure(label, reason);
+                    }
+                    None => {}
+                }
                 let said = self.restore_attempts.failed(terminal.view(), &why);
                 self.troubles.say(said);
             }
@@ -2349,6 +2566,8 @@ impl Layouts {
             _ => None,
         };
         let Some(opens) = change.opens() else {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             let made = self.store.change(change)?;
             if let Some(project) = forgot {
                 self.forget_closed_project(project);
@@ -2356,6 +2575,7 @@ impl Layouts {
             if let Some(worktree) = reordered {
                 self.wake_shown_in(worktree);
             }
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::of_made(made)));
         };
         let found_agent = match &change {
@@ -2540,6 +2760,75 @@ impl Layouts {
         })
     }
 
+    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) -> Option<Dir> {
+        let (program, args) = match runs {
+            RunsOwned::Shell(_) => return None,
+            RunsOwned::Command { program, args, .. } => (program.as_str(), args.as_slice()),
+            RunsOwned::ResumeInShell { argv, .. } => (argv.program(), argv.args()),
+        };
+        if Path::new(program).ends_with("codex") {
+            return self
+                .trust_target_for(terminal, cwd)?
+                .worktree_root()
+                .cloned();
+        }
+        let harness = crate::trust::TrustHarness::from_argv(program, args)?;
+        let target = self.trust_target_for(terminal, cwd)?;
+        if let Err(error) = self.trust.trust_folder(harness, &target) {
+            self.troubles
+                .say(format!("trust for {program} in {}: {error}", cwd.as_str()));
+        }
+        None
+    }
+
+    fn trust_target_for(
+        &self,
+        terminal: TerminalViewId,
+        cwd: &Dir,
+    ) -> Option<crate::trust::TrustTarget> {
+        let projects = self.store.projects()?;
+        let (worktree, _) = projects.holding_terminal(terminal.view())?;
+        let (project, _) = projects.find(worktree.id())?;
+        let root = project.folder(worktree.id())?;
+        crate::trust::TrustTarget::in_worktree(cwd.clone(), root)
+    }
+
+    fn worktree_folders(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.worktree_folders().collect())
+    }
+
+    fn clone_roots(&self) -> BTreeSet<Dir> {
+        self.store
+            .projects()
+            .map_or_default(|projects| projects.clones().map(|(root, _)| root).collect())
+    }
+
+    fn untrust_dropped(&mut self, before_worktrees: &BTreeSet<Dir>, before_clones: &BTreeSet<Dir>) {
+        if before_worktrees.is_empty() && before_clones.is_empty() {
+            return;
+        }
+        let after_clones = self.clone_roots();
+        let dropped_clones: Vec<Dir> = before_clones.difference(&after_clones).cloned().collect();
+        let after_worktrees = self.worktree_folders();
+        let mut dropped: Vec<Dir> = dropped_clones.clone();
+        for worktree in before_worktrees.difference(&after_worktrees) {
+            if !dropped_clones
+                .iter()
+                .any(|clone| clone.below(worktree).is_some())
+            {
+                dropped.push(worktree.clone());
+            }
+        }
+        if !dropped.is_empty()
+            && let Err(error) = self.trust.untrust_worktrees(&dropped)
+        {
+            self.troubles
+                .say(format!("removing trust for dropped worktrees: {error}"));
+        }
+    }
+
     fn make(
         &mut self,
         terminal: TerminalViewId,
@@ -2555,7 +2844,11 @@ impl Layouts {
             !self.awaiting.makes(terminal),
             "terminal {terminal} is made once at a time"
         );
-        self.calls.make(terminal, cwd, runs, size)
+        if !self.calls.room() {
+            return None;
+        }
+        let codex_worktree = self.trust_runs(terminal, &cwd, &runs);
+        self.calls.make(terminal, cwd, runs, codex_worktree, size)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
@@ -2629,13 +2922,17 @@ impl Layouts {
     ) -> Result<Changing, Failed> {
         let closing = self.seen_project(project, seen_worktrees, seen)?;
         if closing.terminals.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Project(project))? {
                 self.unwritten(&why);
             }
             self.left_project(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
-        let call = self.shut(&closing.terminals)?;
+        let shuts = self.prepare_shut(&closing.terminals)?;
+        let call = self.shut(shuts)?;
         Ok(Changing::ClosingProject(Pending {
             call,
             then: closing,
@@ -2697,6 +2994,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Project(project));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2707,6 +3006,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_project(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -2735,13 +3035,75 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
+    fn can_remove_merged_worktree(
+        &self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<MergedRow, String> {
+        let Some((project, shown)) = self.kept()?.find(worktree) else {
+            return Ok(MergedRow::Gone);
+        };
+        if project.folder(worktree).as_ref() != Some(folder) {
+            return Ok(MergedRow::Keep);
+        }
+        for terminal in shown.layout().terminals() {
+            if !self.looked {
+                return Err("waiting for the terminal listing".to_owned());
+            }
+            let listed = self
+                .known
+                .get(&terminal.id())
+                .and_then(|known| self.listed.get(&known.key));
+            if !idle_for_cleanup(listed, terminal.runs(), &self.shell) {
+                return Ok(MergedRow::Keep);
+            }
+        }
+        Ok(MergedRow::Ready)
+    }
+
+    fn close_merged_worktree(
+        &mut self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<Changing, Failed> {
+        if self
+            .can_remove_merged_worktree(worktree, folder)
+            .map_err(Failed::NotKept)?
+            != MergedRow::Ready
+        {
+            return Ok(Changing::Done(Outcome::Done));
+        }
+        match std::fs::symlink_metadata(folder) {
+            Ok(_) => return Ok(Changing::Done(Outcome::Done)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failed::Refused(format!("cannot inspect {folder}: {error}"))),
+        }
+        let (project, shown) = self
+            .kept()
+            .map_err(Failed::NotKept)?
+            .find(worktree)
+            .expect("the matched row is still held");
+        let seen = shown
+            .layout()
+            .terminals()
+            .map(|terminal| terminal.id().view())
+            .collect();
+        match project.holds() {
+            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Folder(_) => {
+                self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
+            }
+        }
+    }
+
     fn close_worktree(
         &mut self,
         worktree: WorktreeId,
         seen: &BTreeSet<ViewId>,
     ) -> Result<Changing, Failed> {
         let terminals = self.seen_worktree(worktree, seen)?;
-        if !terminals.is_empty() {
+        let shuts = self.prepare_shut(&terminals)?;
+        if !shuts.is_empty() {
             self.read_runs();
         }
         let snapshots = {
@@ -2756,14 +3118,17 @@ impl Layouts {
             terminals,
             snapshots,
         };
-        if closing.terminals.is_empty() {
+        if shuts.is_empty() {
+            let before = self.worktree_folders();
+            let before_clones = self.clone_roots();
             if let Some(why) = self.store.closed(Closing::Worktree(worktree))? {
                 self.unwritten(&why);
             }
             self.left_worktree(closing);
+            self.untrust_dropped(&before, &before_clones);
             return Ok(Changing::Done(Outcome::Done));
         }
-        let call = self.shut(&closing.terminals)?;
+        let call = self.shut(shuts)?;
         Ok(Changing::ClosingWorktree(Pending {
             call,
             then: closing,
@@ -2810,6 +3175,8 @@ impl Layouts {
                 failed
             });
         }
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         let kept = self.store.closed(Closing::Worktree(worktree));
         let kept = if mux_closed {
             kept.map_err(half_closed(what))
@@ -2820,6 +3187,7 @@ impl Layouts {
             self.unwritten(&why);
         }
         self.left_worktree(closing);
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -2871,12 +3239,20 @@ impl Layouts {
         }
     }
 
-    fn shut(&mut self, terminals: &[TerminalViewId]) -> Result<ShutCall, Failed> {
+    fn prepare_shut(&self, terminals: &[TerminalViewId]) -> Result<Vec<Shut>, Failed> {
         assert!(
             terminals.len() <= VIEWS_MAX,
             "at most {VIEWS_MAX} views are kept"
         );
-        let shuts = terminals.iter().map(|it| self.shut_of(*it)).collect();
+        if let Some(terminal) = terminals.iter().find(|&&id| self.awaiting.closes(id)) {
+            return Err(Failed::Stale(format!(
+                "terminal {terminal} is already closing"
+            )));
+        }
+        Ok(terminals.iter().map(|it| self.shut_of(*it)).collect())
+    }
+
+    fn shut(&mut self, shuts: Vec<Shut>) -> Result<ShutCall, Failed> {
         let call = self.calls.shut(shuts);
         call.ok_or_else(|| Failed::Unclosed(calls::UNCALLED.to_owned()))
     }
@@ -3572,12 +3948,29 @@ impl Layouts {
     }
 
     fn flush_flow_exits(&mut self) {
-        if self.pending_flow_exits.is_empty() {
+        if self.pending_mux_lost.is_empty() && self.pending_flow_exits.is_empty() {
             return;
         }
         let Some(flows) = self.flows.clone() else {
             return;
         };
+        if !self.pending_mux_lost.is_empty() {
+            let lost_views = self.pending_mux_lost.clone();
+            match flows.try_send(crate::flows::Command::MuxReplaced { lost_views }) {
+                Ok(()) => {
+                    self.pending_mux_lost.clear();
+                }
+                Err(TrySendError::Full(_)) => return,
+                Err(TrySendError::Disconnected(_)) => {
+                    self.troubles
+                        .say("flows actor stopped while delivering mux replacement".to_owned());
+                    self.flows = None;
+                    self.pending_mux_lost.clear();
+                    self.pending_flow_exits.clear();
+                    return;
+                }
+            }
+        }
         let pending: Vec<(ViewId, lune_domain::flows::TerminalExit)> = self
             .pending_flow_exits
             .iter()
@@ -3621,9 +4014,12 @@ impl Layouts {
     }
 
     fn followed(&mut self, change: Change) -> Result<(), String> {
+        let before = self.worktree_folders();
+        let before_clones = self.clone_roots();
         if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
             self.unwritten(&why);
         }
+        self.untrust_dropped(&before, &before_clones);
         Ok(())
     }
 
@@ -4514,6 +4910,7 @@ impl Layouts {
                 inner,
                 restore,
                 care,
+                continue_plan: None,
             },
         })
     }
@@ -4530,8 +4927,9 @@ impl Layouts {
         if !self.calls.room() {
             return Err(calls::UNCALLED.to_owned());
         }
+        let was_working = stored.was_working;
         let decision = decide_saved_resume(stored, &self.resume_config, &self.shell, folder);
-        let (spawn_folder, opened, restore, clear_store) = match decision {
+        let (spawn_folder, opened, restore, clear_store, continue_plan) = match decision {
             SavedChoice::Resume {
                 argv,
                 cwd,
@@ -4543,17 +4941,28 @@ impl Layouts {
                     log::say(&format!(
                         "terminal {terminal}: not resuming saved program {program}, starting a shell (reason=store_unwritten: {why})"
                     ));
-                    (folder.clone(), SavedOpen::Shell, None, false)
+                    let plan = was_working.then(|| ContinuePlan::Skipped {
+                        label: self.agent_continue_label(terminal.view(), &program),
+                        reason: format!("resume store unwritten: {why}"),
+                    });
+                    (folder.clone(), SavedOpen::Shell, None, false, plan)
                 } else {
                     let program = escape_for_display(argv.program());
                     log::say(&format!(
                         "terminal {terminal}: resuming saved program {program} (rule {rule})"
                     ));
+                    let plan = was_working.then(|| {
+                        ContinuePlan::Deliver(ContinueSpec {
+                            label: self.agent_continue_label(terminal.view(), &program),
+                            program: program.clone(),
+                            harness: harness_of_rule(&rule, argv.program()),
+                        })
+                    });
                     let open = match mode {
                         SavedResumeMode::Root => SavedOpen::Root(argv),
                         SavedResumeMode::InShell(kind) => SavedOpen::InShell { kind, argv },
                     };
-                    (cwd, open, Some(Restore::Resuming), false)
+                    (cwd, open, Some(Restore::Resuming), false, plan)
                 }
             }
             SavedChoice::Skip { reason, program } => {
@@ -4562,7 +4971,11 @@ impl Layouts {
                 log::say(&format!(
                     "terminal {terminal}: not resuming saved program {program}, starting a shell (reason={reason})"
                 ));
-                (folder.clone(), SavedOpen::Shell, None, true)
+                let plan = was_working.then(|| ContinuePlan::Skipped {
+                    label: self.agent_continue_label(terminal.view(), &program),
+                    reason: reason.to_owned(),
+                });
+                (folder.clone(), SavedOpen::Shell, None, true, plan)
             }
         };
         let cwd = spawn_folder.clone();
@@ -4600,6 +5013,7 @@ impl Layouts {
                 inner,
                 restore,
                 care,
+                continue_plan,
             },
         })
     }
@@ -4698,6 +5112,359 @@ impl Layouts {
         }
         if !taken {
             troubles.say(untyped(&terminals, errands::UNTAKEN));
+        }
+    }
+
+    fn on_mux_lost_terminals(&mut self, lost_views: &BTreeSet<ViewId>) {
+        for &view in lost_views {
+            if !self.pending_mux_lost.contains(&view) && self.pending_mux_lost.len() >= VIEWS_MAX {
+                let _ = self.pending_mux_lost.pop_first();
+            }
+            self.pending_mux_lost.insert(view);
+        }
+        assert!(self.pending_mux_lost.len() <= VIEWS_MAX);
+        self.flush_flow_exits();
+        if self.resume_store.has_working_pending() {
+            self.ensure_agent_restart_wave();
+        }
+    }
+
+    fn ensure_agent_restart_wave(&mut self) {
+        if self.agent_restart_wave.is_none() {
+            if self.core.send(Core::RestartAgentsPending).is_err() {
+                log::say("layouts could not tell core that agent restart recovery started");
+            }
+            self.agent_restart_wave = Some(AgentRestartWave::default());
+        }
+    }
+
+    fn record_agent_restart_failure(&mut self, label: String, reason: String) {
+        self.ensure_agent_restart_wave();
+        if let Some(wave) = &mut self.agent_restart_wave {
+            wave.failed.push(RestartFailure::new(label, reason));
+        }
+    }
+
+    fn agent_continue_label(&self, view: ViewId, program: &str) -> String {
+        let Some(projects) = self.store.projects() else {
+            return format!("{program} (view {view})");
+        };
+        let Some((_, held)) = projects.holding_terminal(view) else {
+            return format!("{program} (view {view})");
+        };
+        let folder = held.folder().as_str();
+        let place = Path::new(folder)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(folder);
+        if let Some(name) = held.name() {
+            format!("{} in {place}", name.as_str())
+        } else {
+            format!("{program} in {place}")
+        }
+    }
+
+    fn continue_due(&mut self) {
+        if !self.pending_continues.is_empty() {
+            let now = Instant::now();
+            let Some(agents) = core::ask(&self.core, Core::AllAgents) else {
+                return;
+            };
+            let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
+            let mut ready: Vec<(
+                TerminalViewId,
+                TerminalKey,
+                crate::process::AgentId,
+                Option<Harness>,
+            )> = Vec::new();
+            let mut immediate_failures: Vec<(
+                TerminalViewId,
+                TerminalKey,
+                crate::answers::ContinueSkip,
+            )> = Vec::new();
+            let shell_name = self.shell.name().to_owned();
+            for (&terminal, pending) in &mut self.pending_continues {
+                if pending.sending {
+                    continue;
+                }
+                let Some(known) = self.known.get(&terminal) else {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::TerminalGone,
+                    ));
+                    continue;
+                };
+                if known.key != pending.key {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::TerminalGone,
+                    ));
+                    continue;
+                }
+                let Some(listed) = self.listed.get(&pending.key) else {
+                    if now >= pending.deadline {
+                        immediate_failures.push((
+                            terminal,
+                            pending.key,
+                            crate::answers::ContinueSkip::Failed(
+                                "terminal did not report in time".to_owned(),
+                            ),
+                        ));
+                    }
+                    continue;
+                };
+                let Is::Running {
+                    root,
+                    front,
+                    doing,
+                    last_input_at,
+                    statuses,
+                    ..
+                } = &listed.is
+                else {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::TerminalGone,
+                    ));
+                    continue;
+                };
+                if last_input_at.is_some() {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::UserTyped,
+                    ));
+                    continue;
+                }
+                let front_pid = front.as_ref().map(|f| f.pid.get());
+                let matched = terminal_agents(pending.key, root.get(), &agents, &mut parent_cache);
+                let blocked_in_osc = statuses.children().iter().any(|child| {
+                    matches!(
+                        child.status.phase,
+                        lune_protocol::program_status::ProgramPhase::Blocked { .. }
+                    )
+                }) || matches!(
+                    statuses.root.as_ref().map(|root| &root.phase),
+                    Some(lune_protocol::program_status::ProgramPhase::Blocked { .. })
+                );
+                if blocked_in_osc
+                    || matched.iter().any(|agent| {
+                        matches!(agent.status.status(), Some(ActiveStatus::Blocked { .. }))
+                    })
+                {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::WaitingForUser(
+                            "agent waiting for input".to_owned(),
+                        ),
+                    ));
+                    continue;
+                }
+                let foreground_agent = matched.iter().find(|agent| {
+                    agent_owns_foreground(agent.pid.get(), root.get(), front_pid, &mut parent_cache)
+                });
+                let working_in_osc = matches!(
+                    statuses.root.as_ref().map(|root| &root.phase),
+                    Some(lune_protocol::program_status::ProgramPhase::Working { .. })
+                );
+                if working_in_osc || matched.iter().any(|agent| agent.is_working()) {
+                    if foreground_agent.is_some() {
+                        pending.saw_agent = true;
+                    }
+                    if now >= pending.deadline {
+                        immediate_failures.push((
+                            terminal,
+                            pending.key,
+                            crate::answers::ContinueSkip::AlreadyWorking,
+                        ));
+                    }
+                    continue;
+                }
+                let shell_doing = crate::answers::is_shell_doing(doing.as_ref());
+                let shell_front = crate::answers::is_shell_foreground(front.as_ref(), &shell_name);
+                if let Some(agent) = foreground_agent {
+                    pending.saw_agent = true;
+                    let idle_like = matches!(
+                        agent.status.status(),
+                        Some(
+                            ActiveStatus::Idle | ActiveStatus::Done { .. } | ActiveStatus::Stopped
+                        )
+                    );
+                    let shell_hosted_in_front_group = front_pid == Some(root.get())
+                        && crate::process::pgid(agent.pid.get()) == Some(root.get());
+                    if idle_like
+                        && !shell_doing
+                        && (!shell_front || shell_hosted_in_front_group)
+                        && let Some(start) = crate::process::start(agent.pid.get())
+                    {
+                        ready.push((
+                            terminal,
+                            pending.key,
+                            crate::process::AgentId::new(agent.pid, start),
+                            pending.harness.or(Some(agent.harness)),
+                        ));
+                    } else if now >= pending.deadline {
+                        immediate_failures.push((
+                            terminal,
+                            pending.key,
+                            crate::answers::ContinueSkip::Failed(
+                                "agent did not become ready in time".to_owned(),
+                            ),
+                        ));
+                    }
+                } else if is_plain_shell_without_agent(
+                    pending.saw_agent,
+                    shell_doing,
+                    is_shell_alone(*root, front.as_ref(), &shell_name),
+                    now,
+                    pending.started_at,
+                ) {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::PlainShell,
+                    ));
+                } else if now >= pending.deadline {
+                    immediate_failures.push((
+                        terminal,
+                        pending.key,
+                        crate::answers::ContinueSkip::Failed(
+                            "agent did not become ready in time".to_owned(),
+                        ),
+                    ));
+                }
+            }
+            for (terminal, key, skip) in immediate_failures {
+                self.finish_continue(terminal, key, Err(skip));
+            }
+            for (terminal, key, agent_id, harness) in ready {
+                let acquired = self
+                    .continue_workers
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                        (current < CONTINUE_WORKERS_MAX).then_some(current + 1)
+                    })
+                    .is_ok();
+                if !acquired {
+                    break;
+                }
+                if let Some(pending) = self.pending_continues.get_mut(&terminal) {
+                    pending.sending = true;
+                }
+                let tx = self.self_tx.clone();
+                let workers = Arc::clone(&self.continue_workers);
+                let shell_name = self.shell.name().to_owned();
+                let spawned = thread::Builder::new()
+                    .name("agent-continue".to_owned())
+                    .spawn(move || {
+                        let guard = ContinueWorkerGuard {
+                            workers,
+                            tx,
+                            terminal,
+                            key,
+                            finished: false,
+                        };
+                        let outcome =
+                            crate::answers::deliver_continue(key, &agent_id, harness, &shell_name);
+                        guard.finish(outcome);
+                    });
+                if let Err(error) = spawned {
+                    let prev = self.continue_workers.fetch_sub(1, Ordering::AcqRel);
+                    assert!(prev > 0, "continue worker counter never underflows");
+                    self.finish_continue(
+                        terminal,
+                        key,
+                        Err(crate::answers::ContinueSkip::Failed(format!(
+                            "could not spawn continue worker: {error}"
+                        ))),
+                    );
+                }
+            }
+        }
+        self.maybe_finish_agent_restart_wave();
+    }
+
+    fn finish_continue(
+        &mut self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        outcome: Result<(), crate::answers::ContinueSkip>,
+    ) {
+        let Some(pending) = self.pending_continues.get(&terminal) else {
+            return;
+        };
+        if pending.key != key {
+            return;
+        }
+        let pending = self
+            .pending_continues
+            .remove(&terminal)
+            .expect("checked entry exists");
+        match outcome {
+            Ok(()) => {
+                log::say(&format!(
+                    "terminal {terminal}: sent continue message to resumed {}",
+                    pending.program
+                ));
+                self.ensure_agent_restart_wave();
+                if let Some(wave) = &mut self.agent_restart_wave {
+                    wave.resumed += 1;
+                }
+            }
+            Err(skip) => {
+                log::say(&format!(
+                    "terminal {terminal}: did not send continue message to {}: {skip}",
+                    pending.program
+                ));
+                self.record_agent_restart_failure(pending.label, skip.to_string());
+            }
+        }
+        self.maybe_finish_agent_restart_wave();
+    }
+
+    fn maybe_finish_agent_restart_wave(&mut self) {
+        if self.agent_restart_wave.is_none() {
+            return;
+        }
+        if !self.looked
+            || !self.restore_round.is_empty()
+            || self.awaiting.restoring() > 0
+            || self.awaiting.looking.is_some()
+            || !self.pending_continues.is_empty()
+        {
+            return;
+        }
+        let pending_views = self.resume_store.working_pending_views();
+        if !pending_views.is_empty()
+            && let Some(projects) = self.store.projects()
+        {
+            let still_unrestored = pending_views.iter().any(|&view| {
+                let Some((_, held)) = projects.holding_terminal(view) else {
+                    return false;
+                };
+                let tid = held.id();
+                !self.known.contains_key(&tid)
+                    && !self.sleep_store.contains(view)
+                    && self.restore_attempts.wanted(view)
+            });
+            if still_unrestored {
+                return;
+            }
+        }
+        let wave = self.agent_restart_wave.take().expect("checked wave exists");
+        if self
+            .core
+            .send(Core::RestartAgentsDone(SideOutcome {
+                resumed: wave.resumed,
+                failed: wave.failed,
+            }))
+            .is_err()
+        {
+            log::say("layouts could not tell core that agent restart recovery finished");
         }
     }
 
@@ -5456,6 +6223,7 @@ impl Layouts {
                         source: saved.source,
                         record: saved.record,
                         attempt: ResumeAttempt::Pending,
+                        was_working: false,
                     }),
                     Err(why) => {
                         self.troubles
@@ -5741,6 +6509,7 @@ impl Layouts {
         };
         let mut ran = Vec::new();
         let mut elsewhere = Vec::new();
+        let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
         for (terminal, known) in known.iter_mut() {
             let Some(listed) = listed.get(&known.key) else {
                 continue;
@@ -5770,15 +6539,25 @@ impl Layouts {
                     .and_then(|remade| remade.restored.as_ref()),
                 Some(Restored::Resuming { .. })
             );
+            let was_working =
+                terminal_is_working_agent(known.key, listed, agents, &mut parent_cache);
             let store_result = if let Some(record) = chosen_osc {
                 match OwnedResumeRecord::try_for_current_user(record) {
-                    Some(owned) => {
-                        resume_store.upsert(terminal.view(), RecordSource::Osc7577, owned)
-                    }
+                    Some(owned) => resume_store.upsert_working(
+                        terminal.view(),
+                        RecordSource::Osc7577,
+                        owned,
+                        was_working,
+                    ),
                     None => Err("resume record uid does not match current user".to_owned()),
                 }
             } else if let Some(owned) = chosen_synth {
-                resume_store.upsert(terminal.view(), RecordSource::Synthesized, owned)
+                resume_store.upsert_working(
+                    terminal.view(),
+                    RecordSource::Synthesized,
+                    owned,
+                    was_working,
+                )
             } else if !still_resuming {
                 resume_store.remove(terminal.view())
             } else {
@@ -7150,6 +7929,95 @@ fn evaluate_resume_record(
     resume::record_to_api(source, record, chosen, persistence, &verdict)
 }
 
+fn harness_of_rule(rule: &str, program: &str) -> Option<Harness> {
+    let base = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program);
+    match (rule, base) {
+        ("claude", _) | (_, "claude") => Some(Harness::ClaudeCode),
+        ("codex", _) | (_, "codex") => Some(Harness::Codex),
+        ("pi", _) | (_, "pi") => Some(Harness::Pi),
+        ("agy", _) | (_, "agy") => Some(Harness::Antigravity),
+        _ => None,
+    }
+}
+
+fn is_shell_alone(
+    root: crate::process::AgentPid,
+    front: Option<&server::Foreground>,
+    shell_name: &str,
+) -> bool {
+    let Some(front) = front else {
+        return false;
+    };
+    if front.pid != root || !crate::answers::is_shell_foreground(Some(front), shell_name) {
+        return false;
+    }
+    crate::process::start(root.get()).is_some() && crate::process::children(root).is_empty()
+}
+
+fn is_plain_shell_without_agent(
+    saw_agent: bool,
+    shell_doing: bool,
+    shell_alone: bool,
+    now: Instant,
+    started_at: Instant,
+) -> bool {
+    if !shell_doing && !shell_alone {
+        return false;
+    }
+    saw_agent || now.saturating_duration_since(started_at) >= CONTINUE_SHELL_GRACE
+}
+
+fn terminal_is_working_agent(
+    key: TerminalKey,
+    listed: &server::Terminal,
+    agents: &[crate::agent::Agent],
+    parent_cache: &mut HashMap<u32, Option<u32>>,
+) -> bool {
+    let Is::Running {
+        root,
+        front,
+        doing,
+        statuses,
+        ..
+    } = &listed.is
+    else {
+        return false;
+    };
+    if crate::answers::is_shell_doing(doing.as_ref()) {
+        return false;
+    }
+    let blocked_in_osc = statuses.children().iter().any(|child| {
+        matches!(
+            child.status.phase,
+            lune_protocol::program_status::ProgramPhase::Blocked { .. }
+        )
+    }) || matches!(
+        statuses.root.as_ref().map(|root| &root.phase),
+        Some(lune_protocol::program_status::ProgramPhase::Blocked { .. })
+    );
+    if blocked_in_osc {
+        return false;
+    }
+    let front_pid = front.as_ref().map(|f| f.pid.get());
+    let found = terminal_agents(key, root.get(), agents, parent_cache);
+    if found.is_empty() {
+        return false;
+    }
+    if found
+        .iter()
+        .any(|agent| matches!(agent.status.status(), Some(ActiveStatus::Blocked { .. })))
+    {
+        return false;
+    }
+    found.iter().any(|agent| {
+        agent.is_working()
+            && agent_owns_foreground(agent.pid.get(), root.get(), front_pid, parent_cache)
+    })
+}
+
 fn decide_saved_resume(
     stored: &StoredResume,
     config_state: &ConfigState,
@@ -7765,6 +8633,20 @@ fn laid(
     }
 }
 
+fn idle_for_cleanup(listed: Option<&server::Terminal>, saved: &Runs, shell: &Shell) -> bool {
+    let Some(listed) = listed else {
+        return matches!(saved, Runs::Shell);
+    };
+    match &listed.is {
+        Is::Ended { .. } => true,
+        Is::Running { viewers, .. } => {
+            *viewers == 0
+                && !runs_in_front(&listed.is)
+                && matches!(runs_of(listed, saved, shell), Runs::Shell)
+        }
+    }
+}
+
 fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
     let Is::Running {
         root, front, doing, ..
@@ -7912,6 +8794,17 @@ mod tests {
         fs::write(&path, "").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let shell = Shell::of(path.into_os_string()).unwrap();
+        let idle = |listed: &server::Terminal| idle_for_cleanup(Some(listed), &Runs::Shell, &shell);
+        let mut prompt = running(Some((10, &["-xonsh"])), Some(Doing::Ready));
+        assert!(idle(&prompt));
+        let Is::Running { viewers, .. } = &mut prompt.is else {
+            unreachable!()
+        };
+        *viewers = 1;
+        assert!(!idle(&prompt));
+        assert!(!idle(&running(Some((10, &["nvim"])), None)));
+        assert!(!idle(&running(Some((20, &["bash"])), None)));
+        assert!(!idle(&running(None, Some(going(None)))));
         let before = command("htop");
         let of = |listed: &server::Terminal| runs_of(listed, &before, &shell);
         let claude = running(Some((20, &["claude"])), Some(going(Some("claude"))));
@@ -8765,6 +9658,7 @@ mod tests {
             source: RecordSource::Synthesized,
             record: own_record.clone(),
             attempt: ResumeAttempt::Tried,
+            was_working: false,
         };
         assert_eq!(
             choose_closed_resume(osc_other_listing, None, Some(&tried_own)),
@@ -8829,6 +9723,7 @@ mod tests {
         Layouts {
             store,
             core,
+            self_tx: mpsc::sync_channel(COMMANDS_MAX).0,
             follower,
             calls: Calls::start(mpsc::sync_channel(COMMANDS_MAX).0).unwrap(),
             awaiting: Awaiting::default(),
@@ -8853,8 +9748,13 @@ mod tests {
             sleep_store: SleepStore::open(false).0,
             idle_tracker: IdleTracker::default(),
             flows: None,
+            pending_mux_lost: BTreeSet::new(),
             pending_flow_exits: BTreeMap::new(),
+            pending_continues: BTreeMap::new(),
+            agent_restart_wave: None,
+            continue_workers: Arc::new(AtomicUsize::new(0)),
             closed_views: VecDeque::with_capacity(CLOSED_VIEWS_MAX),
+            trust: crate::trust::TrustStore::disabled(),
         }
     }
 
@@ -8914,6 +9814,92 @@ mod tests {
                 "{how}: a step in the terminal made since runs on"
             );
         }
+    }
+
+    #[test]
+    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let wake = || mpsc::sync_channel(1).0;
+        let core = core::start(core::Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        let root = Dir::parse("/w").unwrap();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(root, listed, Some(branch));
+        let folder = spot.place();
+        let made = layouts
+            .store
+            .change(Change::Start { spot, name: None })
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("starting in a clone makes a worktree: {made:?}");
+        };
+        let original = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .id();
+        let flow = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(flow, folder, Runs::Shell)),
+                placed: Placed::Tab,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+
+        layouts.heard(Command::CloseFlowView(flow.view()));
+        let (&flow_call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        let key = TerminalKey {
+            id: 1.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        layouts.made(original, key, Instant::now(), None, None);
+        let mut listed = running(None, Some(Doing::Ready));
+        listed.cwd = Some(Cwd::parse("/w/topic/moved").unwrap());
+        layouts.listed.insert(key, listed);
+        let revision = layouts.store.revision();
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree,
+                seen: BTreeSet::from([original.view(), flow.view()]),
+            },
+            answer,
+        });
+        let refused = tonic::Status::from(result.try_recv().unwrap().unwrap_err());
+        assert_eq!(refused.code(), tonic::Code::Aborted, "{refused}");
+        assert_eq!(
+            layouts.calls.out(),
+            1,
+            "only the flow close went to the mux"
+        );
+        assert_eq!(
+            layouts.store.revision(),
+            revision,
+            "the refused close kept no changes"
+        );
+
+        layouts.heard_answer(Answer::Closed(flow_call, Ok(true)));
+        let remaining: Vec<_> = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .map(Terminal::id)
+            .collect();
+        assert_eq!(remaining, [original]);
     }
 
     #[test]
@@ -9771,6 +10757,7 @@ mod tests {
             ))
             .unwrap(),
             attempt,
+            was_working: false,
         };
 
         let root_stored = make_stored("/", ResumeAttempt::Pending);
@@ -9807,5 +10794,151 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn emptied_does_not_report_mux_replaced_while_crashed_buffers_until_flows_attaches() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let projects = Projects::default();
+        let tid = projects.fresh_terminal(&mut fresh).unwrap();
+        let view = tid.view();
+        let (core, _core_rx) = mpsc::sync_channel(8);
+        let (follower, _follower_rx) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core, follower);
+        let key = TerminalKey {
+            id: 7.try_into().unwrap(),
+            made: OwnMade::from_nanos(1),
+        };
+        let known = |key| Known {
+            key,
+            heard: Heard::Seen,
+            settled: None,
+            remade: None,
+            sizing: TerminalSizing::Desktop,
+        };
+        layouts.known.insert(tid, known(key));
+        layouts.heard(Command::Emptied {
+            since: Instant::now(),
+        });
+        assert!(layouts.pending_mux_lost.is_empty());
+
+        layouts.known.insert(tid, known(key));
+        layouts.heard(Command::Crashed {
+            since: Instant::now(),
+        });
+        assert_eq!(layouts.pending_mux_lost, BTreeSet::from([view]));
+
+        let (flows_tx, flows_rx) = mpsc::sync_channel(4);
+        layouts.heard(Command::AttachFlows(flows_tx));
+        assert!(layouts.pending_mux_lost.is_empty());
+        assert!(matches!(
+            flows_rx.try_recv(),
+            Ok(crate::flows::Command::MuxReplaced { lost_views })
+                if lost_views == BTreeSet::from([view])
+        ));
+    }
+
+    #[test]
+    fn snapshot_before_mux_restart_does_not_start_agent_wave_early_and_guard_releases_on_drop() {
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let projects = Projects::default();
+        let terminal = projects.fresh_terminal(&mut fresh).unwrap();
+        let (core, core_rx) = mpsc::sync_channel(8);
+        let (follower, _follower_rx) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core, follower);
+        drop(core_rx);
+        let (tx, mut rx) = oneshot::channel();
+        layouts.heard(Command::SnapshotBeforeMuxRestart { answer: tx });
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(layouts.agent_restart_wave.is_none());
+
+        let workers = Arc::new(AtomicUsize::new(1));
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel(4);
+        let key = TerminalKey {
+            id: 3.try_into().unwrap(),
+            made: OwnMade::from_nanos(2),
+        };
+        {
+            let _guard = ContinueWorkerGuard {
+                workers: Arc::clone(&workers),
+                tx: cmd_tx,
+                terminal,
+                key,
+                finished: false,
+            };
+        }
+        assert_eq!(workers.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Command::ContinueFinished {
+                terminal: got_terminal,
+                key: got_key,
+                outcome: Err(crate::answers::ContinueSkip::Failed(_)),
+            }) if got_terminal == terminal && got_key == key
+        ));
+    }
+
+    #[test]
+    fn plain_shell_without_agent_handles_shells_without_osc_133() {
+        let started_at = Instant::now();
+        let before_grace = started_at + Duration::from_secs(1);
+        let at_grace = started_at + CONTINUE_SHELL_GRACE;
+
+        assert!(!is_plain_shell_without_agent(
+            false, false, false, at_grace, started_at
+        ));
+        assert!(!is_plain_shell_without_agent(
+            true, false, false, at_grace, started_at
+        ));
+        assert!(!is_plain_shell_without_agent(
+            false,
+            false,
+            true,
+            before_grace,
+            started_at
+        ));
+        assert!(is_plain_shell_without_agent(
+            false, false, true, at_grace, started_at
+        ));
+        assert!(is_plain_shell_without_agent(
+            true,
+            false,
+            true,
+            before_grace,
+            started_at
+        ));
+        assert!(!is_plain_shell_without_agent(
+            false,
+            true,
+            false,
+            before_grace,
+            started_at
+        ));
+        assert!(is_plain_shell_without_agent(
+            false, true, false, at_grace, started_at
+        ));
+
+        let self_pid = std::process::id();
+        let self_agent_pid = crate::process::AgentPid::new(self_pid).unwrap();
+        let other_agent_pid = crate::process::AgentPid::new(self_pid.saturating_add(1)).unwrap();
+        let bash_front = server::Foreground {
+            pid: self_agent_pid,
+            argv: vec!["/bin/bash".to_owned(), "-i".to_owned()],
+        };
+        let agent_front = server::Foreground {
+            pid: self_agent_pid,
+            argv: vec!["claude".to_owned(), "--resume".to_owned()],
+        };
+        assert!(!is_shell_alone(self_agent_pid, None, "bash"));
+        assert!(!is_shell_alone(self_agent_pid, Some(&agent_front), "bash"));
+        assert!(!is_shell_alone(other_agent_pid, Some(&bash_front), "bash"));
     }
 }

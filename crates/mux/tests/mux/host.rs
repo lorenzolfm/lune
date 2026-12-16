@@ -138,6 +138,7 @@ impl Drop for Server {
 
 pub fn shell() -> api::Opens {
     api::Opens {
+        codex_worktree: None,
         cwd: "/".to_owned(),
         launch: Some(api::opens::Launch::Direct(api::opens::Direct {
             program: Some(api::Program {
@@ -152,6 +153,7 @@ pub fn shell() -> api::Opens {
 pub fn script(script: &str, ends: api::Ends) -> api::Opens {
     let argv = ["/bin/sh", "-c", script].map(str::to_owned).to_vec();
     api::Opens {
+        codex_worktree: None,
         cwd: "/".to_owned(),
         launch: Some(api::opens::Launch::Direct(api::opens::Direct {
             program: Some(api::Program { argv }),

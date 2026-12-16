@@ -17,8 +17,8 @@ use crate::machines::Machine;
 use crate::moonlight;
 
 use super::model::{
-    AgentLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach, ReviewLine,
-    Spot,
+    AgentLine, AskLine, Checks, Cost, FlowLine, Gauges, MachineWork, Place, PullLine, Reach,
+    ReviewLine, Spot,
 };
 use super::plots::{
     Pace, meter_colour, pace_of, parse_window_duration, quota_colour, quota_meter, spark, spark_3m,
@@ -238,6 +238,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Pi),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1203"),
                 step: step(2, 3),
@@ -249,6 +250,7 @@ fn mock_fixture() -> Board {
                 jump: view_jump(Machine::Local, 12, 13),
             },
             FlowLine {
+                harness: Some(Harness::ClaudeCode),
                 name: "ship".to_owned(),
                 place: place("docs", "typo"),
                 step: step(1, 3),
@@ -311,6 +313,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let mac_work = MachineWork {
@@ -351,6 +354,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Codex),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1201"),
                 step: step(2, 3),
@@ -366,6 +370,7 @@ fn mock_fixture() -> Board {
                 jump: wt_jump(mac.clone(), 44),
             },
             FlowLine {
+                harness: Some(Harness::Antigravity),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1195"),
                 step: step(3, 3),
@@ -408,6 +413,7 @@ fn mock_fixture() -> Board {
             },
         ],
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let homelab_work = MachineWork {
@@ -420,6 +426,7 @@ fn mock_fixture() -> Board {
         flows: Vec::new(),
         pulls: Vec::new(),
         reviews: Vec::new(),
+        asks: Vec::new(),
     };
 
     let nixos_samples: Vec<Use> = (0..30)
@@ -484,6 +491,7 @@ fn board_single(agents: Vec<AgentLine>, flows: Vec<FlowLine>, pulls: Vec<PullLin
             flows,
             pulls,
             reviews: Vec::new(),
+            asks: Vec::new(),
         }],
         github_budget: None,
     };
@@ -535,6 +543,19 @@ fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
         text.find(needle)
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
     };
+    for (place, harness) in [
+        ("lune/issue-1203", Harness::Pi),
+        ("docs/typo", Harness::ClaudeCode),
+        ("lune/issue-1195", Harness::Antigravity),
+        ("lune/issue-1201", Harness::Codex),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(place) && line.contains(crate::icons::harness(harness))),
+            "{place}: {text}"
+        );
+    }
     let needs_at = pos("Needs you 3");
     let flows_at = pos("Flows 3 running");
     let pulls_at = pos("Pull requests 5");
@@ -1054,6 +1075,7 @@ fn sparkline_draws_two_samples_per_cell_and_3m_downsamples_to_15_cells() {
 #[test]
 fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     let flow = |notice_dismissed| FlowLine {
+        harness: Some(Harness::Codex),
         name: "ship".to_owned(),
         place: place("lune", "issue-1"),
         step: step(2, 3),
@@ -1105,6 +1127,47 @@ fn board_jumps_lists_each_item_once_and_includes_reviews_in_needs_you() {
         text.contains("review") && text.contains("#1220") && text.contains("findings to act on"),
         "{text}"
     );
+}
+
+#[test]
+fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
+    let mut fixture = mock_fixture();
+    let before = {
+        let mut pane = DashboardPane::default();
+        pane.show(fixture.clone());
+        screen(&mut pane, 160, 40).join("\n")
+    };
+    fixture.machines[0].0.asks.push(AskLine {
+        id: "need 3".to_owned(),
+        project: "elo".to_owned(),
+        what: "gh's token lacks the workflow scope".to_owned(),
+        action: "gh auth refresh -s workflow".to_owned(),
+        since: Some(wall() - Duration::from_secs(600)),
+    });
+    let mut pane = DashboardPane::default();
+    pane.show(fixture);
+    let text = screen(&mut pane, 160, 40).join("\n");
+    let row = text
+        .lines()
+        .find(|line| line.contains("asked"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for said in [
+        "elo",
+        "need 3",
+        "gh's token lacks the workflow scope",
+        "do: gh auth refresh -s workflow",
+    ] {
+        assert!(row.contains(said), "{said}: {row}");
+    }
+    let count = |text: &str| {
+        let at = text.find("Needs you ").unwrap();
+        let digits: String = text[at + "Needs you ".len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<usize>().unwrap()
+    };
+    assert_eq!(count(&text), count(&before) + 1);
 }
 
 #[test]

@@ -9,6 +9,7 @@ description = "lune's voice: what the microphone hears made into words by a spee
 
 [dependencies]
 cpal = "0.18.2"
+libsonic = "0.1.1"
 ptts = { version = "=0.6.0", features = ["hf"] }
 transcribe-cpp = "=0.4.1"
 xn = "=0.2.13"

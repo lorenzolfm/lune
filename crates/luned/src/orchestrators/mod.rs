@@ -123,7 +123,7 @@ pub enum Command {
     List {
         answer: oneshot::Sender<Result<api::ListOrchestratorsResponse, String>>,
     },
-    JournalEvent(Noted),
+    JournalEvent(Box<Noted>),
     PassDelivered {
         view: ViewId,
         kind: PassKind,
@@ -148,11 +148,11 @@ pub fn start(
 ) -> io::Result<SyncSender<Command>> {
     let (tx, rx) = mpsc::sync_channel(CHANNEL_CAP);
     let journal_tx = tx.clone();
-    journal::subscribe(move |noted| {
+    journal::subscribe(journal::SubscriberId::Orchestrators, move |noted| {
         if !pacer::is_early_wake_event(noted.kind) {
             return;
         }
-        match journal_tx.try_send(Command::JournalEvent(noted.clone())) {
+        match journal_tx.try_send(Command::JournalEvent(Box::new(noted.clone()))) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(_)) => {
                 log::say("orchestrators: journal channel full; dropped early-wake event");

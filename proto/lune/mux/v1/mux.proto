@@ -72,6 +72,8 @@ message Opens {
     ResumeInShell resume_in_shell = 6;
   }
 
+  optional string codex_worktree = 7;
+
   message Direct {
     Program program = 1;
     Ends ends = 2;
