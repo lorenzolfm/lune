@@ -5,6 +5,7 @@ use std::thread;
 
 use luned::log;
 
+use crate::aloud::Speed;
 use crate::brief::Asking;
 use crate::due::Due;
 use crate::host::{Event, Events};
@@ -73,6 +74,7 @@ pub struct Voice {
 struct Job {
     text: String,
     quiet: Quiet,
+    speed: Speed,
     ended: Due<()>,
 }
 
@@ -83,13 +85,18 @@ impl Voice {
         thread::spawn(move || {
             let mut mouth: Option<Mouth> = None;
             for job in taken {
-                let Job { text, quiet, ended } = job;
+                let Job {
+                    text,
+                    quiet,
+                    speed,
+                    ended,
+                } = job;
                 let read = match &mut mouth {
-                    Some(mouth) => mouth.read(&text, &quiet),
+                    Some(mouth) => mouth.read(&text, &quiet, || speed.factor()),
                     None => files().and_then(|files| {
                         mouth
                             .insert(voiced::mouth(voiced, files, worker_echo.clone()))
-                            .read(&text, &quiet)
+                            .read(&text, &quiet, || speed.factor())
                     }),
                 };
                 ended.pay(read);
@@ -103,10 +110,15 @@ impl Voice {
         }
     }
 
-    pub fn read(&mut self, number: u64, text: String, events: &Events) -> Reading {
+    pub fn read(&mut self, number: u64, text: String, speed: Speed, events: &Events) -> Reading {
         let (reading, quiet) = Reading::new(Arc::clone(&self.held));
         let ended = Due::new(events, move |ended| Event::Voiced { number, ended });
-        if let Err(SendError(job)) = self.jobs.send(Job { text, quiet, ended }) {
+        if let Err(SendError(job)) = self.jobs.send(Job {
+            text,
+            quiet,
+            speed,
+            ended,
+        }) {
             log::say("the voice's thread had ended: another reads");
             *self = Voice::start(self.voiced, Arc::clone(&self.held), self.echo.clone());
             let sent = self

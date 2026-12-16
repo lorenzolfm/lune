@@ -44,9 +44,10 @@ const MERGE_LIMIT: Duration = Duration::from_mins(2);
 const BATCH_FETCH_LIMIT: Duration = Duration::from_mins(3);
 const BATCH_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 
-pub const REPORT_BLOCKER_CLAUSE: &str = "If you can't finish for a reason you can't fix \
-    (such as an expired `gh` login, a missing tool, or an unreachable service), run \
-    `lune flow report \"<why>\"` and stop.";
+pub const REPORT_BLOCKER_CLAUSE: &str = "Run `lune flow report \"<why>\"` and stop only if a \
+    blocker you cannot fix prevents you from completing this step's work. If a check needs \
+    another platform and runs in CI (for example, an iOS build needs macOS and Xcode), \
+    mention it in your final message once the step's work is complete.";
 
 pub const REVIEW_START_GH_LIMIT: Duration = Duration::from_secs(4);
 
@@ -197,7 +198,7 @@ const CONTINUE_TRIAGE_PR_PROMPT: &str = "Continue from where you left off: finis
     saved for the user to read before anything reaches the PR, so leave repository files \
     untouched and do not commit, push, or post to GitHub.";
 
-const TRANSIENT_MARKERS: [&str; 20] = [
+const TRANSIENT_MARKERS: [&str; 11] = [
     "http 500",
     "http 502",
     "http 503",
@@ -207,15 +208,6 @@ const TRANSIENT_MARKERS: [&str; 20] = [
     "gateway timeout",
     "rate limit",
     "something went wrong while executing your query",
-    "could not resolve host",
-    "connection reset",
-    "connection timed out",
-    "operation timed out",
-    "tls handshake timeout",
-    "i/o timeout",
-    "unexpected eof",
-    "the remote end hung up unexpectedly",
-    "early eof",
     " but expected ",
     ".lock': file exists",
 ];
@@ -1878,7 +1870,6 @@ pub fn review_fix_prompt(
          - Use `\"status\": \"not-fixed\"` with a short single-line `reason` if a finding was already fixed, invalid, or intentionally skipped.\n\
          - Leave the working tree clean before finishing.\n",
     );
-    let _ = writeln!(prompt, "{REPORT_BLOCKER_CLAUSE}");
     if prompt.len() > STEP_PROMPT_BYTES_MAX {
         return Err(format!(
             "review fix prompt ({} bytes) exceeds limit of {STEP_PROMPT_BYTES_MAX} bytes",
@@ -2016,16 +2007,18 @@ fn push_or_reconcile(
 }
 
 pub fn push_if_ahead(dir: &Dir) -> Result<GitOid, String> {
-    push_if_ahead_replacing(dir, None).map(|checkout| checkout.head)
+    push_if_ahead_replacing(dir, None, false).map(|checkout| checkout.head)
 }
 
 pub fn push_if_ahead_replacing(
     dir: &Dir,
     replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<LandingCheckout, String> {
     let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
-    let result = git::push_if_ahead_replacing(dir, branch.as_branch(), replacing_head);
+    let result =
+        git::push_if_ahead_replacing(dir, branch.as_branch(), replacing_head, check_arrived);
     Ok(LandingCheckout {
         head: push_or_reconcile(dir, branch.as_branch(), result)?,
         location: CheckoutLocation {
@@ -2037,13 +2030,14 @@ pub fn push_if_ahead_replacing(
 }
 
 pub fn push_force_with_lease(dir: &Dir, expected_head: &GitOid) -> Result<GitOid, String> {
-    push_force_with_lease_replacing(dir, expected_head, None).map(|checkout| checkout.head)
+    push_force_with_lease_replacing(dir, expected_head, None, false).map(|checkout| checkout.head)
 }
 
 pub fn push_force_with_lease_replacing(
     dir: &Dir,
     expected_head: &GitOid,
     replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<LandingCheckout, String> {
     let common = git::common_dir(dir)?;
     let branch = refuse_default_branch(dir)?;
@@ -2052,6 +2046,7 @@ pub fn push_force_with_lease_replacing(
         branch.as_branch(),
         expected_head,
         replacing_head,
+        check_arrived,
     );
     Ok(LandingCheckout {
         head: push_or_reconcile(dir, branch.as_branch(), result)?,
@@ -2157,10 +2152,19 @@ pub fn check_fix_checks_post_conditions_checked(
     if head != *previous_head {
         return Ok(Ok(FixedChecks::Committed { new_head: head }));
     }
-    if fixed_on_github_checked(dir, previous_head)? {
-        return Ok(Ok(FixedChecks::OnGitHub));
+    match fixed_on_github_checked(dir, previous_head)? {
+        GitHubFixCheck::Fixed => return Ok(Ok(FixedChecks::OnGitHub)),
+        GitHubFixCheck::NotFixed => {}
+        GitHubFixCheck::Failed(why) => return Ok(Err(FixChecksGateFailure::Failed(why))),
     }
     Ok(Err(FixChecksGateFailure::HeadUnchanged))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GitHubFixCheck {
+    Fixed,
+    NotFixed,
+    Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2197,7 +2201,7 @@ fn fix_seen(pulled: Option<(&State, &GitOid)>, head: &GitOid) -> FixSeen {
     }
 }
 
-fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHit> {
+fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<GitHubFixCheck, RateLimitHit> {
     let until = Instant::now() + FIXED_ON_GITHUB_WAIT;
     let mut asker = github::Asker::default();
     let mut slowest = github::LIMIT;
@@ -2206,7 +2210,7 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
         assert!(failures < FIXED_ON_GITHUB_FAILURES_MAX);
         if look > 0 {
             if Instant::now() + FIXED_ON_GITHUB_PAUSE + slowest > until {
-                return Ok(false);
+                return Ok(GitHubFixCheck::NotFixed);
             }
             thread::sleep(FIXED_ON_GITHUB_PAUSE);
         }
@@ -2227,17 +2231,22 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
                 branch.as_str()
             )),
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
-            Err(GitHubError::Failed(why)) => FixSeen::Unread(why),
+            Err(GitHubError::Failed(why)) => {
+                if lune_domain::flows::is_network_failure(&why) {
+                    return Ok(GitHubFixCheck::Failed(why));
+                }
+                FixSeen::Unread(why)
+            }
         };
         slowest = slowest.max(looked_at.elapsed());
         match seen {
-            FixSeen::Fixed => return Ok(true),
+            FixSeen::Fixed => return Ok(GitHubFixCheck::Fixed),
             FixSeen::Failing => {}
             FixSeen::Ended(why) => {
                 log::say(&format!(
                     "flows {dir}: no CI fix made on GitHub is awaited any more: {why}"
                 ));
-                return Ok(false);
+                return Ok(GitHubFixCheck::NotFixed);
             }
             FixSeen::Unread(why) => {
                 failures += 1;
@@ -2245,12 +2254,12 @@ fn fixed_on_github_checked(dir: &Dir, head: &GitOid) -> Result<bool, RateLimitHi
                     "flows {dir}: no telling whether a CI fix made on GitHub took: {why}"
                 ));
                 if failures == FIXED_ON_GITHUB_FAILURES_MAX {
-                    return Ok(false);
+                    return Ok(GitHubFixCheck::NotFixed);
                 }
             }
         }
     }
-    Ok(false)
+    Ok(GitHubFixCheck::NotFixed)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2542,7 +2551,7 @@ pub fn merge_pr(
     merge_method: MergeMethod,
     expected_head: &GitOid,
 ) -> MergeOutcome {
-    match merge_pr_checked(dir, page, merge_method, expected_head) {
+    match merge_pr_checked(dir, page, merge_method, expected_head, false) {
         Ok(outcome) => outcome,
         Err(hit) => MergeOutcome::Failed(hit.to_string()),
     }
@@ -2553,7 +2562,22 @@ pub fn merge_pr_checked(
     page: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
+    check_arrived: bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
+    if check_arrived {
+        match github::confirm_merge(page, expected_head) {
+            Ok(github::MergeConfirmation::Merged) => {
+                github::client().invalidate_pull(page);
+                if let Some(repo) = github::local_repository(dir) {
+                    github::client().invalidate_repo(&repo);
+                }
+                return Ok(MergeOutcome::Merged);
+            }
+            Ok(github::MergeConfirmation::Pending | github::MergeConfirmation::NotMerged) => {}
+            Err(GitHubError::RateLimited(hit)) => return Err(hit),
+            Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
+        }
+    }
     let mut gh = Command::new("gh");
     let args = [
         "pr",
@@ -2883,18 +2907,71 @@ pub fn stack_batch_checked(
     })
 }
 
+fn close_batch_riders(dir: &Dir, leader_pr: &PullPage, riders: &[StackedMember]) {
+    assert!(!riders.is_empty(), "a batch merge has at least one rider");
+    assert!(
+        riders.len() < LAND_BATCH_MAX,
+        "a batch merge stays within LAND_BATCH_MAX"
+    );
+    github::client().invalidate_pull(leader_pr);
+    for member in riders {
+        github::client().invalidate_pull(&member.pr);
+    }
+    if let Some(repo) = github::local_repository(dir) {
+        github::client().invalidate_repo(&repo);
+    }
+    let comment = format!(
+        "Landed in batch via #{} ({}).",
+        leader_pr.number().get(),
+        leader_pr.url()
+    );
+    for member in riders {
+        let mut close = Command::new("gh");
+        git::local(
+            close
+                .args(["pr", "close", member.pr.url(), "--comment", &comment])
+                .current_dir(dir),
+        );
+        if let Err(error) = github::client().run_gh(
+            Resource::GraphQl,
+            "flows::close_batch_rider",
+            &mut close,
+            "gh pr close",
+            BATCH_CLOSE_LIMIT,
+        ) {
+            log::say(&format!(
+                "flows {dir}: batch landed via {}, but closing {} failed: {error}",
+                leader_pr.url(),
+                member.pr.url()
+            ));
+        }
+    }
+}
+
 pub fn merge_batch_checked(
     dir: &Dir,
     leader_pr: &PullPage,
     merge_method: MergeMethod,
     expected_head: &GitOid,
     riders: &[StackedMember],
+    check_arrived: bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
     assert!(!riders.is_empty(), "a batch merge has at least one rider");
     assert!(
         riders.len() < LAND_BATCH_MAX,
         "a batch merge stays within LAND_BATCH_MAX"
     );
+    if check_arrived {
+        match github::confirm_merge(leader_pr, expected_head) {
+            Ok(github::MergeConfirmation::Merged) => {
+                close_batch_riders(dir, leader_pr, riders);
+                return Ok(MergeOutcome::Merged);
+            }
+            Ok(github::MergeConfirmation::Pending | github::MergeConfirmation::NotMerged) => {}
+            Err(GitHubError::RateLimited(hit)) => return Err(hit),
+            Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
+        }
+    }
     let mut gh = Command::new("gh");
     let mut args = vec![
         "pr".to_owned(),
@@ -2920,39 +2997,7 @@ pub fn merge_batch_checked(
         MERGE_LIMIT,
     ) {
         Ok(_) => {
-            github::client().invalidate_pull(leader_pr);
-            for member in riders {
-                github::client().invalidate_pull(&member.pr);
-            }
-            if let Some(repo) = github::local_repository(dir) {
-                github::client().invalidate_repo(&repo);
-            }
-            let comment = format!(
-                "Landed in batch via #{} ({}).",
-                leader_pr.number().get(),
-                leader_pr.url()
-            );
-            for member in riders {
-                let mut close = Command::new("gh");
-                git::local(
-                    close
-                        .args(["pr", "close", member.pr.url(), "--comment", &comment])
-                        .current_dir(dir),
-                );
-                if let Err(error) = github::client().run_gh(
-                    Resource::GraphQl,
-                    "flows::close_batch_rider",
-                    &mut close,
-                    "gh pr close",
-                    BATCH_CLOSE_LIMIT,
-                ) {
-                    log::say(&format!(
-                        "flows {dir}: batch landed via {}, but closing {} failed: {error}",
-                        leader_pr.url(),
-                        member.pr.url()
-                    ));
-                }
-            }
+            close_batch_riders(dir, leader_pr, riders);
             Ok(MergeOutcome::Merged)
         }
         Err(GitHubError::RateLimited(hit)) => Err(hit),
@@ -2968,7 +3013,9 @@ pub fn merge_batch_checked(
 
 #[must_use]
 pub fn is_transient(error: &str) -> bool {
-    if lune_domain::flows::is_github_rate_limit(error) {
+    if lune_domain::flows::is_github_rate_limit(error)
+        || lune_domain::flows::is_network_failure(error)
+    {
         return false;
     }
     let lower = error.to_ascii_lowercase();
@@ -3482,9 +3529,7 @@ mod tests {
             "gh: Bad Gateway (HTTP 502)",
             "HTTP 503: Service Unavailable (https://api.github.com/graphql)",
             "HTTP 429: rate limit, try again later",
-            "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
             "error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b",
-            "fatal: the remote end hung up unexpectedly",
         ] {
             assert!(is_transient(said), "{said}");
         }
@@ -3496,6 +3541,9 @@ mod tests {
             "no failing checks were found when fetching logs",
             "GraphQL: API rate limit exceeded for user ID 1.",
             "You have exceeded a secondary rate limit. Please wait a few minutes.",
+            "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
+            "fatal: the remote end hung up unexpectedly",
+            "Permission denied (publickey); connection reset by peer",
         ] {
             assert!(!is_transient(said), "{said}");
         }
@@ -4876,9 +4924,14 @@ mod tests {
             continue_implement.as_str(),
             continue_review.as_str(),
         ] {
-            let lower = prompt.to_ascii_lowercase();
-            assert!(!lower.contains("local checks"), "{prompt}");
-            assert!(!lower.contains("verify everything"), "{prompt}");
+            let rendered = with_report_instruction(prompt).unwrap();
+            let lower = rendered.as_str().to_ascii_lowercase();
+            assert!(!lower.contains("local checks"), "{lower}");
+            assert!(!lower.contains("verify everything"), "{lower}");
+            assert!(
+                !lower.contains("run the checks this machine supports"),
+                "{lower}"
+            );
         }
 
         for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
@@ -5421,7 +5474,18 @@ mod tests {
         review_store::save_review_dir(&review_dir, &report, Some("Own PR")).unwrap();
         let f1 = lune_domain::reviews::FindingId::parse("f1").unwrap();
         let fix = ReviewFixContext::new(pr, reviewed, vec![f1]).unwrap();
-        let prompt = review_fix_prompt(&worktree, &review_dir, &fix).unwrap();
+        let prompt = crate::flows::StepPrompt::ReviewFixStage {
+            dir: worktree,
+            fix: Box::new((fix, review_dir)),
+        }
+        .text(
+            FlowHarness::ClaudeCode,
+            lune_domain::flows::FlowPolicy::default_policy().step_limits(),
+            || UNIX_EPOCH,
+        )
+        .unwrap();
+        let prompt = prompt.as_str();
+        assert_eq!(prompt.matches(REPORT_BLOCKER_CLAUSE).count(), 1, "{prompt}");
         assert!(prompt.contains("f1"), "{prompt}");
         assert!(prompt.contains("use checked_shl"), "{prompt}");
         assert!(!prompt.contains("ignore me"), "{prompt}");
@@ -5648,9 +5712,15 @@ mod tests {
             assert!(files.contains("three.txt"), "{files}");
 
             let included: Vec<_> = included.into_iter().map(|(member, _)| member).collect();
-            let merged =
-                merge_batch_checked(&wt1, &pr1, MergeMethod::Squash, &stack_head, &included)
-                    .unwrap();
+            let merged = merge_batch_checked(
+                &wt1,
+                &pr1,
+                MergeMethod::Squash,
+                &stack_head,
+                &included,
+                false,
+            )
+            .unwrap();
             assert_eq!(merged, MergeOutcome::Merged);
 
             let log = std::fs::read_to_string(log_path).unwrap();
@@ -5855,6 +5925,123 @@ mod tests {
                     log_path.display(),
                 ),
             )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retried_batch_merge_requires_matching_head_oid_before_treating_pr_as_merged() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const INNER: &str = "LUNE_TEST_RETRIED_BATCH_MERGE_INNER";
+
+        if let Ok(packed) = env::var(INNER) {
+            let mut lines = packed.lines();
+            let dir = Dir::parse(lines.next().unwrap()).unwrap();
+            let log_path = lines.next().unwrap();
+            let leader_pr = PullPage::parse("https://github.com/owner/repo/pull/1").unwrap();
+            let rider_pr = PullPage::parse("https://github.com/owner/repo/pull/3").unwrap();
+            let riders = vec![StackedMember {
+                worktree: WorktreeId::of(3).unwrap(),
+                pr: rider_pr,
+            }];
+            let arrived_head = GitOid::parse(&"a".repeat(40)).unwrap();
+            let other_head = GitOid::parse(&"b".repeat(40)).unwrap();
+
+            let wrong_head = merge_batch_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &other_head,
+                &riders,
+                true,
+            )
+            .unwrap();
+            assert!(
+                matches!(wrong_head, MergeOutcome::Failed(_)),
+                "mismatched merged head must not close riders: {wrong_head:?}"
+            );
+            let log_after_wrong = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                !log_after_wrong.contains("close "),
+                "mismatched merged head must never close rider PRs:\n{log_after_wrong}"
+            );
+            assert!(
+                log_after_wrong.contains("merge --squash"),
+                "mismatched merged head must fall through to gh pr merge:\n{log_after_wrong}"
+            );
+
+            std::fs::write(log_path, "").unwrap();
+            let right_head = merge_batch_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &arrived_head,
+                &riders,
+                true,
+            )
+            .unwrap();
+            assert_eq!(right_head, MergeOutcome::Merged);
+            let log_after_right = std::fs::read_to_string(log_path).unwrap();
+            assert!(
+                !log_after_right.contains("merge "),
+                "matching merged head must skip gh pr merge:\n{log_after_right}"
+            );
+            assert!(
+                log_after_right.contains(
+                    "close https://github.com/owner/repo/pull/3 --comment Landed in batch via #1"
+                ),
+                "matching merged head must close rider PRs:\n{log_after_right}"
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let log_path = root.join("gh.log");
+        std::fs::write(&log_path, "").unwrap();
+        let arrived = "a".repeat(40);
+        let gh_script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             if [ \"$1 $2 $3\" = 'pr view --json' ]; then\n\
+                 printf '%s\\n' '{{\"state\":\"MERGED\",\"url\":\"https://github.com/owner/repo/pull/1\",\"headRefOid\":\"{arrived}\"}}'\n\
+                 exit 0\n\
+             fi\n\
+             if [ \"$1 $2\" = 'pr close' ]; then\n\
+                 exit 0\n\
+             fi\n\
+             if [ \"$1 $2\" = 'pr merge' ]; then\n\
+                 printf 'Head branch was modified\\n' >&2\n\
+                 exit 1\n\
+             fi\n\
+             printf 'unexpected gh args: %s\\n' \"$*\" >&2\n\
+             exit 2\n",
+            log = log_path.display(),
+            arrived = arrived,
+        );
+        let gh = bin.join("gh");
+        std::fs::write(&gh, gh_script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let current_path = env::var_os("PATH").unwrap_or_default();
+        let path =
+            env::join_paths(std::iter::once(bin).chain(env::split_paths(&current_path))).unwrap();
+        let name = "flows::ops::tests::retried_batch_merge_requires_matching_head_oid_before_treating_pr_as_merged";
+        let ran = Command::new(env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PATH", path)
+            .env(INNER, format!("{}\n{}", root.display(), log_path.display()))
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&ran.stdout);

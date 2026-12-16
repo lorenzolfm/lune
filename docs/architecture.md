@@ -93,7 +93,7 @@ Each socket speaks gRPC (tonic, over HTTP/2), with the messages in `proto/`:
 | `<tailnet address>:7473` | luned | `lune.v1.Daemon`, narrowed (`luned/src/daemon/over_tailnet.rs`) | the phone |
 | `mux.sock` | lune-mux | `lune.mux.v1.Mux` (`proto/lune/mux/v1/mux.proto`) | luned; lune, for the frames of a terminal on this machine |
 | `alerts.sock` | the lune holding `alerts.lock` | none: lines of text | the other lunes open on this machine, and `lune tray`, to say where to go (`lune/src/peers.rs`) |
-| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to read aloud and hold playback while dictating (`lune/src/peers.rs`) |
+| `voice.sock` | the voiced lune holding `voice.lock` | none: lines of text | the other voiced lunes open on this machine, to request readings, control playback and hold it while dictating (`lune/src/peers.rs`) |
 
 ## The crates
 
@@ -116,7 +116,7 @@ reads about the `lune` commands.
 skill, into the Talk folder under its state directory (`talk.rs`), for the
 Claude Code session of the Talk view to load. The folder's settings give that
 session a Stop hook, `lune talk --answered`, which hands the first part of
-each finished answer (about 55 seconds aloud, then "the rest is on screen") to
+each finished answer (about 55 seconds at 1×, then "the rest is on screen") to
 luned as a saying (as `lune say` does) while the folder holds `speaks`; the
 lune that holds the voice reads it. A UserPromptSubmit hook, `lune talk
 --asked`, adds a line to every turn while the folder holds `speaks`, telling
@@ -127,6 +127,20 @@ what it heard into Talk's terminal through luned's Answer, keeps the mic closed
 while Talk's agent works, listens for "stop" or (when `interrupt` is on, by
 default on macOS with echo cancellation) your voice cutting over the reading to
 stop it and take the next turn, and listens again once the reading ends.
+A manual pause drops the hands-free listener immediately, so events from
+that listener cannot interrupt a resumed reading. Playback keeps the queued
+samples until both the pause and any dictation have ended. On macOS the
+speaker releases its share of VoiceProcessingIO during the hold so the
+shared audio unit can shut down when the listener closes.
+
+The window holding `voice.lock` keeps the reading speed as a percentage in
+`reading-speed` under the state directory. It replaces the file atomically
+and tells the requesting window if the change could only be applied for
+this session. The file and socket readers accept the same six percentages,
+75 through 200 in steps of 25. The voice worker checks the speed every
+20 ms of synthesized audio. Sonic adjusts the duration before the speaker
+converts to the device sample rate, so the interruption detector measures
+the sound that actually plays.
 
 ## Inside luned
 
