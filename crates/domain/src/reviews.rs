@@ -5055,24 +5055,12 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_standard_test_vectors() {
-        let empty = digest_to_hex(&Sha256::new().finalize());
-        assert_eq!(
-            std::str::from_utf8(&empty).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let mut abc = Sha256::new();
-        abc.update(b"abc");
-        let abc_hex = digest_to_hex(&abc.finalize());
-        assert_eq!(
-            std::str::from_utf8(&abc_hex).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn digest_changes_when_postable_comment_body_changes() {
+    fn postable_digest_preserves_comment_framing_and_tracks_body_edits() {
         let a = ReviewReport::parse(&valid_json()).unwrap();
+        assert_eq!(
+            a.postable_digest().as_str(),
+            "7b3e98181e04bb7ed23a4018656c60a8712134c8c20988a9cfe31ac85a850ac2"
+        );
         let edited = valid_json().replace("saturating_mul", "checked_mul");
         let b = ReviewReport::parse(&edited).unwrap();
         assert_ne!(a.postable_digest(), b.postable_digest());
@@ -5230,6 +5218,10 @@ mod tests {
         );
 
         let before_digest = report.postable_digest();
+        assert_eq!(
+            before_digest.as_str(),
+            "5338d67248c00fafa1a0ef3506f5e6ab28b7f9463f212a88c54940155f998260"
+        );
         let r1 = FindingId::parse("r1").unwrap();
         let r2 = FindingId::parse("r2").unwrap();
         let r3 = FindingId::parse("r3").unwrap();

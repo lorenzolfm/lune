@@ -16,12 +16,17 @@ pub fn digest_to_hex(digest: &[u8; 32]) -> [u8; 64] {
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
-    buffer_len: usize,
-    total_len: u64,
+    total_bytes: u64,
+}
+
+impl std::fmt::Debug for Sha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sha256").finish_non_exhaustive()
+    }
 }
 
 impl Default for Sha256 {
@@ -54,57 +59,58 @@ impl Sha256 {
         Self {
             state: Self::INIT,
             buffer: [0; 64],
-            buffer_len: 0,
-            total_len: 0,
+            total_bytes: 0,
         }
     }
 
+    fn buffered_bytes(&self) -> usize {
+        (self.total_bytes % 64) as usize
+    }
+
     pub fn update(&mut self, mut input: &[u8]) {
-        self.total_len = self
-            .total_len
-            .checked_add(u64::try_from(input.len()).expect("slice len fits u64"))
-            .expect("sha256 message length fits u64");
-        if self.buffer_len > 0 {
-            let take = (64 - self.buffer_len).min(input.len());
-            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
-            self.buffer_len += take;
-            input = &input[take..];
-            if self.buffer_len == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffer_len = 0;
+        let buffered = self.buffered_bytes();
+        let added = u64::try_from(input.len()).expect("slice length fits u64");
+        assert!(
+            added <= u64::MAX / 8 - self.total_bytes,
+            "sha256 bit length exceeds u64"
+        );
+        self.total_bytes += added;
+
+        if buffered > 0 {
+            let take = (64 - buffered).min(input.len());
+            self.buffer[buffered..buffered + take].copy_from_slice(&input[..take]);
+            if buffered + take < 64 {
+                assert_eq!(self.buffered_bytes(), buffered + take);
+                return;
             }
-        }
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
+            let block = self.buffer;
             self.compress(&block);
-            input = &input[64..];
+            input = &input[take..];
         }
-        if !input.is_empty() {
-            self.buffer[..input.len()].copy_from_slice(input);
-            self.buffer_len = input.len();
+
+        let (blocks, tail) = input.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
-        assert!(self.buffer_len < 64);
+        assert_eq!(tail.len(), self.buffered_bytes());
+        self.buffer[..tail.len()].copy_from_slice(tail);
     }
 
     #[must_use]
     pub fn finalize(mut self) -> [u8; 32] {
-        assert!(self.buffer_len < 64);
+        let buffered = self.buffered_bytes();
         let bit_len = self
-            .total_len
+            .total_bytes
             .checked_mul(8)
             .expect("sha256 bit length fits u64");
-        self.buffer[self.buffer_len] = 0x80;
-        self.buffer_len += 1;
-        if self.buffer_len > 56 {
-            self.buffer[self.buffer_len..].fill(0);
+        self.buffer[buffered] = 0x80;
+        self.buffer[buffered + 1..].fill(0);
+        if buffered >= 56 {
             let block = self.buffer;
             self.compress(&block);
-            self.buffer_len = 0;
+            self.buffer = [0; 64];
         }
-        self.buffer[self.buffer_len..56].fill(0);
-        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        self.buffer[56..].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buffer;
         self.compress(&block);
         let mut digest = [0u8; 32];
@@ -178,6 +184,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn debug_omits_buffered_input_and_internal_state() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"private input");
+        assert_eq!(format!("{hasher:?}"), "Sha256 { .. }");
+    }
+
+    #[test]
+    #[should_panic(expected = "sha256 bit length exceeds u64")]
+    fn update_rejects_the_first_byte_beyond_the_bit_length_limit() {
+        let mut hasher = Sha256 {
+            total_bytes: u64::MAX / 8,
+            ..Sha256::new()
+        };
+        hasher.update(&[0]);
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors() {
         let empty = digest_to_hex(&sha256(b""));
         assert_eq!(
@@ -202,6 +225,10 @@ mod tests {
     fn streaming_multi_chunk_update_matches_single_shot() {
         let message: Vec<u8> = (0u8..=200).collect();
         let expected = sha256(&message);
+        assert_eq!(
+            &digest_to_hex(&expected),
+            b"747db6ff08731ff7908224c50f71f51fef1283e65341e2dbcdc664f0f41bf8c5"
+        );
 
         for chunk_size in [1usize, 3, 7, 16, 55, 56, 63, 64, 65, 128] {
             let mut hasher = Sha256::new();
