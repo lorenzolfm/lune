@@ -3204,27 +3204,16 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
         "user-paused flow must stay paused after luned restart"
     );
-    assert!(
-        calls_for("imp")
-            .iter()
-            .any(|line| line.contains("--resume sess-imp")),
-        "imp must keep its session across restart: {:?}",
-        calls_for("imp")
-    );
-    assert!(
-        calls_for("rev")
-            .iter()
-            .any(|line| line.contains("--resume sess-rev")),
-        "rev must keep its session across restart: {:?}",
-        calls_for("rev")
-    );
-    assert!(
-        calls_for("fix")
-            .iter()
-            .any(|line| line.contains("--resume sess-fix")),
-        "fix-checks must keep its session across restart: {:?}",
-        calls_for("fix")
-    );
+    eventually_showing("each resumed step reuses its session", || {
+        for wt in ["imp", "rev", "fix"] {
+            let calls = calls_for(wt);
+            let resume = format!("--resume sess-{wt}");
+            if !calls.iter().any(|line| line.contains(&resume)) {
+                return Err(format!("expected {resume} in {calls:?}"));
+            }
+        }
+        Ok(())
+    });
     let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
     assert!(
         resumed_events.len() >= 4,
