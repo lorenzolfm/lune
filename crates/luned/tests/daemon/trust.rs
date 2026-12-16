@@ -39,7 +39,7 @@ fn logged(host: &Host) -> String {
 }
 
 #[test]
-fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings() {
+fn ship_flow_trusts_agy_and_claude_before_launch_without_auto_approving_mcp() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
@@ -390,7 +390,7 @@ fn unattended_and_interactive_flows_pause_with_clear_reason_on_trust_prompt() {
 }
 
 #[test]
-fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
+fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders_or_claude_reviews() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
@@ -414,7 +414,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         .build()
         .unwrap();
     let folder = folder_in(host.runtime.path()).expect("luned runtime folder exists");
-    let ask_in = |cwd: PathBuf| {
+    let ask_in = |cwd: PathBuf, review_only: bool| {
         let folder = folder.clone();
         runtime.block_on(async move {
             let mut client = luned::connect(&folder, PATIENT).await.unwrap();
@@ -429,7 +429,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
                     before: None,
                     marked_issues: Vec::new(),
                     marked_pulls: Vec::new(),
-                    review_only: false,
+                    review_only,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
                 })
@@ -440,7 +440,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         });
     };
 
-    ask_in(arbitrary.clone());
+    ask_in(arbitrary.clone(), false);
     let claude_config = host.home.path().join(".claude.json");
     assert!(
         !claude_config.exists()
@@ -450,7 +450,16 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         "arbitrary folder must never be trusted"
     );
 
-    ask_in(main.clone());
+    ask_in(main.clone(), true);
+    assert!(
+        !claude_config.exists()
+            || !read_json(&claude_config)["projects"]
+                .as_object()
+                .is_some_and(|p| p.contains_key(main.to_str().unwrap())),
+        "claude review ask must never pre-trust its worktree"
+    );
+
+    ask_in(main.clone(), false);
     let after = read_json(&claude_config);
     assert_eq!(
         after["projects"][main.to_str().unwrap()]["hasTrustDialogAccepted"],

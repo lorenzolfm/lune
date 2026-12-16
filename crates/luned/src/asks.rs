@@ -24,7 +24,6 @@ use crate::program::{self, Wanted};
 use crate::state;
 use crate::talk::{self, HeadlessSession};
 use crate::transcripts::{SESSION_ID_BYTES_MAX, SessionId};
-use crate::trust::TrustHarness;
 use crate::work::{self, Item};
 use crate::{git, log};
 
@@ -1307,8 +1306,8 @@ impl Asked {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AskTrustTarget {
-    WorktreeCwd { harness: TrustHarness, cwd: PathBuf },
-    BareFolder { harness: TrustHarness },
+    ClaudeWorktreeCwd(PathBuf),
+    AgyBareFolder,
     TalkFolder,
 }
 
@@ -1316,23 +1315,31 @@ impl Asked {
     #[must_use]
     pub(crate) fn trust_target(&self) -> Option<AskTrustTarget> {
         match &self.kind {
-            AskKind::General { harness, .. } => {
-                let trust = TrustHarness::of_harness(harness.harness())?;
-                let cwd = self.cwd.clone()?;
-                Some(AskTrustTarget::WorktreeCwd {
-                    harness: trust,
-                    cwd,
-                })
-            }
+            AskKind::General {
+                harness: CommandHarness::ClaudeCode,
+                ..
+            } => self.cwd.clone().map(AskTrustTarget::ClaudeWorktreeCwd),
             AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
-            AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => {
-                match TrustHarness::of_harness(*harness)? {
-                    TrustHarness::Antigravity => Some(AskTrustTarget::BareFolder {
-                        harness: TrustHarness::Antigravity,
-                    }),
-                    TrustHarness::ClaudeCode => None,
-                }
+            AskKind::Review {
+                harness: Harness::Antigravity,
+                ..
             }
+            | AskKind::LegacyReview {
+                harness: Harness::Antigravity,
+                ..
+            } => Some(AskTrustTarget::AgyBareFolder),
+            AskKind::General {
+                harness: CommandHarness::Pi,
+                ..
+            }
+            | AskKind::Review {
+                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
+                ..
+            }
+            | AskKind::LegacyReview {
+                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
+                ..
+            } => None,
         }
     }
 
@@ -4174,10 +4181,9 @@ console.log(JSON.stringify({ entries, results }));
         .unwrap();
         assert_eq!(
             claude_general.trust_target(),
-            Some(AskTrustTarget::WorktreeCwd {
-                harness: TrustHarness::ClaudeCode,
-                cwd: PathBuf::from("/tmp/repo/wt"),
-            })
+            Some(AskTrustTarget::ClaudeWorktreeCwd(PathBuf::from(
+                "/tmp/repo/wt"
+            )))
         );
 
         let (_, claude_review_no_cwd) = Asked::of(AskRequest {
@@ -4214,9 +4220,7 @@ console.log(JSON.stringify({ entries, results }));
         .unwrap();
         assert_eq!(
             agy_review.trust_target(),
-            Some(AskTrustTarget::BareFolder {
-                harness: TrustHarness::Antigravity,
-            })
+            Some(AskTrustTarget::AgyBareFolder)
         );
     }
 

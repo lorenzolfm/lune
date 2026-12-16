@@ -32,6 +32,8 @@ const WRITE_RETRIES_MAX: usize = 4;
 
 const WORKTREES_BATCH_MAX: usize = PROJECTS_MAX * WORKTREES_MAX;
 
+const STEP_ARGS_MAX: usize = 256;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static AGY_MUTEX: Mutex<()> = Mutex::new(());
 static CLAUDE_MUTEX: Mutex<()> = Mutex::new(());
@@ -39,6 +41,7 @@ static CLAUDE_MUTEX: Mutex<()> = Mutex::new(());
 const _: () = assert!(CLAUDE_CONFIG_BYTES_MAX >= agy::SETTINGS_BYTES_MAX);
 const _: () = assert!(WRITE_RETRIES_MAX > 0);
 const _: () = assert!(WORKTREES_BATCH_MAX > 0);
+const _: () = assert!(STEP_ARGS_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrustHarness {
@@ -144,7 +147,31 @@ impl TrustTarget {
     }
 }
 
+fn is_step_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--stage"
+            | "--run-dir"
+            | "--stamp"
+            | "--prompt"
+            | "--prompt-file"
+            | "--pi-session"
+            | "--resume"
+            | "--session-out"
+            | "--failure-out"
+            | "--report-file"
+            | "--stop-file"
+            | "--output-file"
+            | "--text-out"
+            | "--timeout-secs"
+            | "--idle-secs"
+    )
+}
+
 fn step_harness_from_args(args: &[String]) -> Option<TrustHarness> {
+    if args.len() > STEP_ARGS_MAX {
+        return None;
+    }
     let mut index = 0;
     let mut harness = None;
     while index < args.len() {
@@ -155,23 +182,27 @@ fn step_harness_from_args(args: &[String]) -> Option<TrustHarness> {
         if arg == "--review-only" {
             return None;
         }
-        if let Some(value) = arg.strip_prefix("--harness=") {
-            harness = match value {
-                "agy" => Some(TrustHarness::Antigravity),
-                "claude" => Some(TrustHarness::ClaudeCode),
-                _ => None,
-            };
-        } else if arg == "--harness"
-            && let Some(value) = args.get(index + 1).map(String::as_str)
-        {
-            harness = match value {
-                "agy" => Some(TrustHarness::Antigravity),
-                "claude" => Some(TrustHarness::ClaudeCode),
-                _ => None,
-            };
-            index += 1;
-        }
-        index += 1;
+        let next_index = if let Some(value) = arg.strip_prefix("--harness=") {
+            harness = TrustHarness::from_marker_name(value);
+            index + 1
+        } else if arg == "--harness" {
+            let value = args
+                .get(index + 1)
+                .map(String::as_str)
+                .filter(|next| !next.starts_with('-'))?;
+            harness = TrustHarness::from_marker_name(value);
+            index + 2
+        } else if is_step_value_flag(arg) {
+            args.get(index + 1)
+                .map(String::as_str)
+                .filter(|next| !next.starts_with('-'))?;
+            index + 2
+        } else {
+            index + 1
+        };
+        assert!(next_index > index);
+        assert!(next_index <= args.len());
+        index = next_index;
     }
     harness
 }
@@ -506,10 +537,11 @@ fn trust_claude_many(
         ensure_private_dir(&paths.dir)?;
     }
 
-    let key_sets: Vec<Vec<Dir>> = targets
+    let keys: BTreeSet<Dir> = targets
         .iter()
-        .map(|target| claude_project_keys(target.folder(), target.worktree_root()))
+        .flat_map(|target| claude_project_keys(target.folder(), target.worktree_root()))
         .collect();
+    assert!(keys.len() <= targets.len() * 2);
 
     let _guard = CLAUDE_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
     let _lock = FileLock::acquire(&paths.lock)?;
@@ -532,29 +564,25 @@ fn trust_claude_many(
         };
 
         let mut changed = false;
-        for keys in &key_sets {
-            for key in keys {
-                let key_str = key.as_str();
-                let entry = match projects.get_mut(key_str) {
-                    Some(Value::Object(entry)) => entry,
-                    Some(_) => {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            format!("{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"),
-                        ));
-                    }
-                    None => {
-                        projects.insert(key_str.to_owned(), Value::Object(Map::new()));
-                        let Some(Value::Object(entry)) = projects.get_mut(key_str) else {
-                            unreachable!("project entry was just inserted as an object");
-                        };
+        for key in &keys {
+            let key_str = key.as_str();
+            match projects.get_mut(key_str) {
+                Some(Value::Object(entry)) => {
+                    if entry.get("hasTrustDialogAccepted") != Some(&Value::Bool(true)) {
+                        entry.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
                         changed = true;
-                        entry
                     }
-                };
-
-                if entry.get("hasTrustDialogAccepted") != Some(&Value::Bool(true)) {
+                }
+                Some(_) => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"),
+                    ));
+                }
+                None => {
+                    let mut entry = Map::new();
                     entry.insert("hasTrustDialogAccepted".to_owned(), Value::Bool(true));
+                    projects.insert(key_str.to_owned(), Value::Object(entry));
                     changed = true;
                 }
             }
@@ -1295,6 +1323,38 @@ mod tests {
             ),
             Some(TrustHarness::ClaudeCode)
         );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&[
+                    "_step",
+                    "--harness",
+                    "claude",
+                    "--stage",
+                    "--",
+                    "--review-only"
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--harness", "claude", "--harness"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--harness", "--review-only"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--prompt=--review-only", "--harness=claude"])
+            ),
+            Some(TrustHarness::ClaudeCode)
+        );
+        let mut oversized = vec!["_step".to_owned(), "--harness=claude".to_owned()];
+        oversized.resize(STEP_ARGS_MAX + 2, "--capture-text".to_owned());
+        assert_eq!(TrustHarness::from_argv("lune", &oversized), None);
         assert_eq!(TrustHarness::from_argv("fish", &s(&[])), None);
     }
 

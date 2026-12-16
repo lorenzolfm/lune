@@ -1325,14 +1325,23 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
         let harness_check = match harness {
             "claude" => format!(
                 "disallowed=''\n\
+                 setting_sources=''\n\
+                 strict_mcp=0\n\
                  prev=''\n\
                  for arg in \"$@\"; do\n\
                    if [ \"$prev\" = '--disallowedTools' ]; then\n\
                      disallowed=\"$arg\"\n\
+                   elif [ \"$prev\" = '--setting-sources' ]; then\n\
+                     setting_sources=\"$arg\"\n\
+                   fi\n\
+                   if [ \"$arg\" = '--strict-mcp-config' ]; then\n\
+                     strict_mcp=1\n\
                    fi\n\
                    prev=\"$arg\"\n\
                  done\n\
                  [ -n \"$disallowed\" ] || {{ echo 'missing --disallowedTools' >&2; exit 2; }}\n\
+                 [ \"$strict_mcp\" = '1' ] || {{ echo 'missing --strict-mcp-config' >&2; exit 2; }}\n\
+                 [ \"$setting_sources\" = 'user' ] || {{ echo \"unexpected --setting-sources: $setting_sources\" >&2; exit 2; }}\n\
                  node -e '\n\
                    const rules = new Set(process.argv[1].split(\",\"));\n\
                    const worktree = process.argv[2].replace(/^\\/+/, \"\");\n\
