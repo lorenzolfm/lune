@@ -20,6 +20,7 @@ use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolde
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
+    pub harness: Option<Harness>,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
@@ -109,6 +110,7 @@ impl FlowRow {
             ),
         };
         let row = FlowRow {
+            harness: Harness::said(Some(said.harness)).ok(),
             flow_name,
             mode,
             step,
@@ -126,6 +128,11 @@ impl FlowRow {
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
+    }
+
+    #[must_use]
+    pub fn active_agent(&self) -> Option<(ViewId, Harness)> {
+        Some((self.active_view?, self.harness?))
     }
 
     #[must_use]
@@ -1317,6 +1324,19 @@ mod tests {
         );
         assert!(!row.status.is_taken_over());
         assert_eq!(row.active_view, ViewId::of(21));
+
+        for harness in Harness::ALL {
+            let summary = api::FlowSummary {
+                harness: harness.to_api().into(),
+                ..valid()
+            };
+            assert_eq!(FlowRow::of_api(&summary).unwrap().harness, Some(harness));
+        }
+        let unknown = api::FlowSummary {
+            harness: 99,
+            ..valid()
+        };
+        assert_eq!(FlowRow::of_api(&unknown).unwrap().harness, None);
 
         let mut bad_mode = valid();
         bad_mode.mode = api::FlowMode::Unspecified.into();

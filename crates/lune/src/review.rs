@@ -17,8 +17,8 @@ use lune_diff::ribbon::{
 };
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
-    ActiveLayout, LINE_NUMBER_COLS, SPLIT_HARD_MIN_WIDTH, SearchMatches, SelectionExcerpt, Viewer,
-    ViewerFocus, find_case_insensitive_range,
+    ActiveLayout, LINE_NUMBER_COLS, SPLIT_HARD_MIN_WIDTH, SearchMatcher, SearchMatches,
+    SelectionExcerpt, Viewer, ViewerFocus,
 };
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
@@ -2574,7 +2574,8 @@ fn draw_with_comment_boxes(
         "visible display rows fit viewport height"
     );
     let selection = viewer.selection_range();
-    let search_query = viewer.active_search_query();
+    let matcher = viewer.active_search_matcher();
+    let search = matcher.as_ref();
     let diff_layout = match viewer.active_layout() {
         ActiveLayout::Unified => CommentDiffLayout::Unified,
         ActiveLayout::Split if area.width < SPLIT_HARD_MIN_WIDTH => {
@@ -2610,7 +2611,7 @@ fn draw_with_comment_boxes(
                             row_index,
                             is_cursor,
                             is_selected,
-                            search_query,
+                            search,
                             Some(ribbons.row(row_index)),
                         );
                     }
@@ -2626,7 +2627,7 @@ fn draw_with_comment_boxes(
                         row_index,
                         is_cursor,
                         is_selected,
-                        search_query,
+                        search,
                     ),
                 }
             }
@@ -2661,7 +2662,7 @@ fn draw_split_single_row(
     row_index: usize,
     is_cursor: bool,
     is_selected: bool,
-    search_query: Option<&str>,
+    search: Option<&SearchMatcher>,
     ribbon_cells: Option<&[RibbonCell]>,
 ) {
     let Some(row) = viewer.split().rows.get(row_index) else {
@@ -2703,7 +2704,7 @@ fn draw_split_single_row(
                     viewer,
                     is_cursor,
                     is_selected,
-                    search_query,
+                    search,
                 );
             }
             if let Some(right) = pair.right() {
@@ -2715,7 +2716,7 @@ fn draw_split_single_row(
                     viewer,
                     is_cursor,
                     is_selected,
-                    search_query,
+                    search,
                 );
             }
             if let Some(cells) = ribbon_cells {
@@ -2747,7 +2748,7 @@ fn draw_unified_single_row(
     row_index: usize,
     is_cursor: bool,
     is_selected: bool,
-    search_query: Option<&str>,
+    search: Option<&SearchMatcher>,
 ) {
     let Some(row) = viewer.unified().rows.get(row_index) else {
         return;
@@ -2878,7 +2879,7 @@ fn draw_unified_single_row(
         emphasis,
         base_bg,
         emphasis_bg,
-        search_query,
+        search,
     );
 }
 
@@ -3054,7 +3055,8 @@ fn draw_split(
     let columns = SplitColumns::of(area);
     let visible_rows = usize::from(area.height);
     let selection = viewer.selection_range();
-    let search_query = viewer.active_search_query();
+    let matcher = viewer.active_search_matcher();
+    let search = matcher.as_ref();
     let fallback_cells = if kitty.is_some() {
         None
     } else {
@@ -3091,7 +3093,7 @@ fn draw_split(
             row_index,
             is_cursor,
             is_selected,
-            search_query,
+            search,
             ribbon_cells,
         );
     }
@@ -3188,7 +3190,7 @@ fn draw_left_row(
     viewer: &Viewer,
     is_cursor: bool,
     is_selected: bool,
-    search_query: Option<&str>,
+    search: Option<&SearchMatcher>,
 ) {
     match row {
         LeftRow::Deleted { line, at } => {
@@ -3211,7 +3213,7 @@ fn draw_left_row(
                 &entry.emphasis,
                 base_bg,
                 Some(DEL_EMPH_BG),
-                search_query,
+                search,
             );
         }
         LeftRow::Context { line, at } => {
@@ -3234,7 +3236,7 @@ fn draw_left_row(
                 &[],
                 base_bg,
                 None,
-                search_query,
+                search,
             );
         }
         LeftRow::HunkHeader { text, .. } => {
@@ -3268,7 +3270,7 @@ fn draw_right_row(
     viewer: &Viewer,
     is_cursor: bool,
     is_selected: bool,
-    search_query: Option<&str>,
+    search: Option<&SearchMatcher>,
 ) {
     match row {
         RightRow::Added { line, at } => {
@@ -3291,7 +3293,7 @@ fn draw_right_row(
                 &entry.emphasis,
                 base_bg,
                 Some(ADD_EMPH_BG),
-                search_query,
+                search,
             );
         }
         RightRow::Context { line, at } => {
@@ -3314,7 +3316,7 @@ fn draw_right_row(
                 &[],
                 base_bg,
                 None,
-                search_query,
+                search,
             );
         }
         RightRow::HunkHeader { text, .. } => {
@@ -3343,7 +3345,8 @@ fn draw_right_row(
 fn draw_unified(buffer: &mut Buffer, area: Rect, viewer: &Viewer, focused: bool) {
     let visible_rows = usize::from(area.height);
     let selection = viewer.selection_range();
-    let search_query = viewer.active_search_query();
+    let matcher = viewer.active_search_matcher();
+    let search = matcher.as_ref();
 
     for offset in 0..visible_rows {
         let row_index = viewer.scroll() + offset;
@@ -3364,7 +3367,7 @@ fn draw_unified(buffer: &mut Buffer, area: Rect, viewer: &Viewer, focused: bool)
             row_index,
             is_cursor,
             is_selected,
-            search_query,
+            search,
         );
     }
 }
@@ -3429,12 +3432,12 @@ fn draw_styled_code(
     emphasis: &[ByteSpan],
     base_bg: Color,
     emphasis_bg: Option<Color>,
-    search_query: Option<&str>,
+    search: Option<&SearchMatcher>,
 ) {
     if rect.is_empty() || text.is_empty() {
         return;
     }
-    let search_range = search_query.and_then(|needle| find_case_insensitive_range(text, needle));
+    let search_range = search.and_then(|matcher| matcher.find_in(text));
     let max_cols = usize::from(rect.width);
     let mut column = 0usize;
     let mut syntax_index = 0usize;
@@ -3614,6 +3617,31 @@ diff --git a/src/lib.rs b/src/lib.rs
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn search_highlights_both_sides_while_editing_and_after_commit() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        for width in [160, 60] {
+            let area = Rect::new(0, 0, width, 12);
+            pane.draw(&mut Buffer::empty(area), area, true, None);
+            for ch in "/LET".chars() {
+                pane.key(&KeyEvent::from(KeyCode::Char(ch)));
+            }
+            for key in [KeyCode::Enter, KeyCode::Esc] {
+                let mut buffer = Buffer::empty(area);
+                pane.draw(&mut buffer, area, true, None);
+                let highlighted: String = buffer
+                    .content()
+                    .iter()
+                    .filter(|cell| cell.bg == SEARCH_BG)
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect();
+                assert_eq!(highlighted, "letlet");
+                pane.key(&KeyEvent::from(key));
+            }
+        }
     }
 
     #[test]

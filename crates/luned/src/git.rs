@@ -150,63 +150,7 @@ fn read_by_luned(git: &mut Command) -> &mut Command {
     git.env("GIT_OPTIONAL_LOCKS", "0").env("LC_ALL", "C")
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OsDir(String);
-
-impl OsDir {
-    pub fn parse(text: &str) -> Result<OsDir, String> {
-        if text.len() > PATH_BYTES_MAX {
-            return Err(format!("a path is longer than {PATH_BYTES_MAX} bytes"));
-        }
-        if text.contains('\0') {
-            return Err(format!("{text:?} has a NUL"));
-        }
-        if !text.starts_with('/') {
-            return Err(format!("{text:?} is no absolute path"));
-        }
-        Ok(OsDir(text.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn as_path(&self) -> &Path {
-        Path::new(&self.0)
-    }
-}
-
-impl fmt::Display for OsDir {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<&Dir> for OsDir {
-    fn from(dir: &Dir) -> Self {
-        OsDir(dir.as_str().to_owned())
-    }
-}
-
-impl From<Dir> for OsDir {
-    fn from(dir: Dir) -> Self {
-        OsDir(String::from(dir))
-    }
-}
-
-impl AsRef<Path> for OsDir {
-    fn as_ref(&self) -> &Path {
-        self.as_path()
-    }
-}
-
-impl AsRef<OsStr> for OsDir {
-    fn as_ref(&self) -> &OsStr {
-        OsStr::new(&self.0)
-    }
-}
+pub use lune_domain::git::{OsDir, ShortBranch};
 
 pub struct Git {
     command: Command,
@@ -279,6 +223,24 @@ impl Git {
         };
         self.words
             .push(format!("--force-with-lease=refs/heads/{branch}:{expect}").into());
+        self
+    }
+
+    fn merge_base_oid(&mut self, oid: &GitOid) -> &mut Git {
+        self.words.push(format!("--merge-base={oid}").into());
+        self
+    }
+
+    fn commit_tree_args(&mut self, tree: &GitOid, parent: &GitOid, message: &str) -> &mut Git {
+        assert!(
+            !message.contains('\0'),
+            "commit message contains no NUL bytes"
+        );
+        self.words.push("-p".into());
+        self.words.push(parent.as_str().into());
+        self.words.push("-m".into());
+        self.words.push(message.into());
+        self.words.push(tree.as_str().into());
         self
     }
 
@@ -864,6 +826,18 @@ pub fn common(dir: &Dir) -> Common {
     common_within(dir, LIMIT)
 }
 
+pub(crate) fn common_dir(dir: &Dir) -> Result<OsDir, String> {
+    match common(dir) {
+        Common::Of(common) => Ok(common),
+        Common::NoRepository => Err(format!("{dir} is in no repository")),
+        Common::BareUnread(bare) => Err(format!("{dir} is in {}", Common::bare_unread(&bare))),
+        Common::Gone => Err(format!("{dir} is gone")),
+        Common::Unsaid(why) => Err(format!(
+            "git did not say what repository {dir} is in: {why}"
+        )),
+    }
+}
+
 #[must_use]
 pub fn common_within(dir: &Dir, limit: Duration) -> Common {
     let mut git = Git::at(dir, "rev-parse");
@@ -924,46 +898,6 @@ impl Symbolic<'_> {
             Symbolic::Head => "refs/heads/".to_owned(),
             Symbolic::RemoteHead(remote) => format!("refs/remotes/{remote}/"),
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ShortBranch(Said);
-
-impl ShortBranch {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let Some(said) = Said::new(raw.to_owned()) else {
-            return Err("branch name is empty".to_owned());
-        };
-        if said
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == ':')
-        {
-            return Err(format!("{raw:?} is no branch name"));
-        }
-        Ok(Self(said))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
-    #[must_use]
-    pub fn as_said(&self) -> &Said {
-        &self.0
-    }
-}
-
-impl fmt::Display for ShortBranch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl From<ShortBranch> for String {
-    fn from(branch: ShortBranch) -> Self {
-        String::from(branch.0)
     }
 }
 
@@ -1623,8 +1557,22 @@ impl fmt::Display for DefaultBranch {
 }
 
 pub fn default_branch(dir: &Dir, limit: Duration) -> Result<DefaultBranch, String> {
+    read_default_branch(Git::at(dir, "for-each-ref"), limit)
+}
+
+pub(crate) fn default_branch_in(common: &OsDir, limit: Duration) -> Result<DefaultBranch, String> {
+    read_default_branch(Git::of(common, "for-each-ref"), limit)
+}
+
+fn read_default_branch(mut git: Git, limit: Duration) -> Result<DefaultBranch, String> {
     let named = defaults();
-    let listed = says_within(dir, "for-each-ref", &[LISTING], &named, limit)?;
+    git.arg(LISTING);
+    let listed = git
+        .named(&named)
+        .run(limit)
+        .map_err(|why| format!("git for-each-ref: {why}"))?
+        .answer()?;
+    let listed = String::from_utf8_lossy(&listed);
     let listed = refs(&listed);
     let remotes = DEFAULT_REMOTES.join(", ");
     let Some(Found { target, .. }) = first_default(&named, &listed) else {
@@ -2183,7 +2131,7 @@ pub fn rebase_in_progress(dir: &Dir) -> Result<bool, String> {
     Ok(false)
 }
 
-fn commit_oid(dir: &Dir, rev: &str) -> Result<Option<GitOid>, String> {
+pub(crate) fn commit_oid(dir: &Dir, rev: &str) -> Result<Option<GitOid>, String> {
     assert!(!rev.is_empty(), "revision to resolve is non-empty");
     assert!(!rev.contains('\0'), "revision to resolve has no NUL");
     let commit = format!("{rev}^{{commit}}");
@@ -2545,6 +2493,18 @@ fn remote_head_seen_by_branch(
     Ok(String::from_utf8_lossy(&said).trim().is_empty())
 }
 
+pub fn tip_seen_by_branch(
+    dir: &Dir,
+    branch: &ShortBranch,
+    head: &GitOid,
+    remote_head: &GitOid,
+) -> Result<bool, String> {
+    if head == remote_head {
+        return Ok(true);
+    }
+    remote_head_seen_by_branch(dir, branch, head, remote_head)
+}
+
 fn classify_remote_tip<'a>(
     dir: &Dir,
     branch: &ShortBranch,
@@ -2605,6 +2565,19 @@ fn is_stale_push_rejection(reason: &str) -> bool {
         || reason.contains("(non-fast-forward)")
 }
 
+fn is_could_not_read_remote(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .contains("could not read from remote repository")
+}
+
+fn is_remote_cause_line(line: &str) -> bool {
+    !line.starts_with("To ") && !line.starts_with("remote:") && !line.starts_with("Warning:")
+}
+
+pub(crate) fn remote_failure(stderr: &[u8], status: ExitStatus) -> String {
+    push_failure(stderr, status)
+}
+
 fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
     assert!(
         !status.success(),
@@ -2617,6 +2590,7 @@ fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
     );
     let text = String::from_utf8_lossy(stderr);
     let mut first = None;
+    let mut cause = None;
     let mut rejected = None;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if first.is_none() {
@@ -2626,15 +2600,98 @@ fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
             rejected = Some(line);
             break;
         }
+        if is_remote_cause_line(line) {
+            cause = Some(line);
+        }
     }
-    let reason = rejected
-        .or(first)
-        .map_or_else(|| status.to_string(), str::to_owned);
+    let reason = match (rejected, cause) {
+        (Some(fatal), Some(cause)) if is_could_not_read_remote(fatal) => {
+            format!("{cause}; {fatal}")
+        }
+        _ => rejected
+            .or(first)
+            .map_or_else(|| status.to_string(), str::to_owned),
+    };
     assert!(
         !reason.is_empty(),
         "push_failure always explains why git push failed"
     );
     reason
+}
+
+fn remote_branch_head(
+    dir: &Dir,
+    remote: &RemoteName,
+    branch: &ShortBranch,
+) -> Result<Option<GitOid>, String> {
+    let remote_ref = format!("refs/heads/{branch}");
+    assert!(
+        remote_ref.starts_with("refs/heads/"),
+        "ls-remote queries a branch ref"
+    );
+    let mut git = Git::at(dir, "ls-remote");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .arg("--heads");
+    let ran = git
+        .named([remote.as_str(), remote_ref.as_str()])
+        .run_alone(PUSH_LIMIT)
+        .map_err(|error| format!("git ls-remote in {dir} could not be run: {error}"))?;
+    let stdout = match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => stdout,
+        Ran::Ended { status, stderr, .. } => {
+            return Err(format!(
+                "git ls-remote in {dir}: {}",
+                push_failure(&stderr, status)
+            ));
+        }
+        Ran::Stuck => {
+            return Err(format!("git ls-remote in {dir}: it did not answer in time"));
+        }
+    };
+    let stdout_bytes = u64::try_from(stdout.len()).expect("stdout byte length fits u64");
+    assert!(
+        stdout_bytes <= program::SAID_MAX,
+        "git ls-remote stdout never exceeds SAID_MAX"
+    );
+    let text = String::from_utf8_lossy(&stdout);
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(oid), Some(refname)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if refname.trim() == remote_ref {
+            let parsed = GitOid::parse(oid.trim())
+                .map_err(|why| format!("git ls-remote in {dir} returned invalid oid: {why}"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn update_tracking_ref(
+    dir: &Dir,
+    tracking: &TargetTracking,
+    target: &GitOid,
+) -> Result<(), String> {
+    let TargetTracking::Mapped { tracking_ref, .. } = tracking else {
+        return Ok(());
+    };
+    assert!(
+        tracking_ref.starts_with("refs/remotes/"),
+        "tracking ref update stays under refs/remotes/"
+    );
+    let mut git = Git::at(dir, "update-ref");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args(["-m", "luned: record arrived remote head"]);
+    let ran = git
+        .named([tracking_ref.as_str(), target.as_str()])
+        .run_alone(LIMIT)
+        .map_err(|error| format!("git update-ref in {dir} could not be run: {error}"))?;
+    ran.answer()
+        .map(|_| ())
+        .map_err(|why| format!("git update-ref {tracking_ref} {target} in {dir}: {why}"))
 }
 
 fn push_answer(ran: Ran) -> Result<(), String> {
@@ -2711,7 +2768,17 @@ fn branch_commit_oid(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> 
     commit_oid(dir, &local)?.ok_or_else(|| format!("branch {branch} in {dir} has no commit"))
 }
 
+#[cfg(test)]
 pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushRejection> {
+    push_if_ahead_replacing(dir, branch, None, false)
+}
+
+pub fn push_if_ahead_replacing(
+    dir: &Dir,
+    branch: &ShortBranch,
+    replacing_head: Option<&GitOid>,
+    check_arrived: bool,
+) -> Result<GitOid, PushRejection> {
     if !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
             "working tree is not clean; commit or discard changes before pushing".to_owned(),
@@ -2740,12 +2807,13 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushReje
                 }
                 return Ok(head);
             }
-            if is_ancestor(dir, head.as_str(), remote_head.as_str())
+            if replacing_head == Some(remote_head) {
+                PushMode::ForceWithLease(Lease::At(remote_head))
+            } else if is_ancestor(dir, head.as_str(), remote_head.as_str())
                 .map_err(PushRejection::Other)?
             {
                 return Ok(head);
-            }
-            if is_ancestor(dir, remote_head.as_str(), head.as_str())
+            } else if is_ancestor(dir, remote_head.as_str(), head.as_str())
                 .map_err(PushRejection::Other)?
             {
                 PushMode::FastForward
@@ -2773,6 +2841,18 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushReje
             }
         }
     };
+    if check_arrived
+        && remote_branch_head(dir, &target.remote, &target.branch)
+            .map_err(PushRejection::Other)?
+            .as_ref()
+            == Some(&head)
+    {
+        update_tracking_ref(dir, &tracking.target, &head).map_err(PushRejection::Other)?;
+        if tracking.upstream == UpstreamConfig::None {
+            track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
+        }
+        return Ok(head);
+    }
     push_branch(dir, &target, &head, mode)?;
     if tracking.upstream == UpstreamConfig::None {
         track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
@@ -2780,10 +2860,21 @@ pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushReje
     Ok(head)
 }
 
+#[cfg(test)]
 pub fn push_force_with_lease(
     dir: &Dir,
     branch: &ShortBranch,
     expected_head: &GitOid,
+) -> Result<GitOid, PushRejection> {
+    push_force_with_lease_replacing(dir, branch, expected_head, None, false)
+}
+
+pub fn push_force_with_lease_replacing(
+    dir: &Dir,
+    branch: &ShortBranch,
+    expected_head: &GitOid,
+    replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<GitOid, PushRejection> {
     if !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
@@ -2797,6 +2888,49 @@ pub fn push_force_with_lease(
             "HEAD moved to {head} after the rebase was checked at {expected_head}; not pushing"
         )));
     }
+    push_oid_force_with_lease_checked(
+        dir,
+        branch,
+        &head,
+        expected_head,
+        replacing_head,
+        check_arrived,
+    )?;
+    Ok(expected_head.clone())
+}
+
+pub fn push_oid_force_with_lease(
+    dir: &Dir,
+    branch: &ShortBranch,
+    expected_local_head: &GitOid,
+    target_oid: &GitOid,
+    replacing_head: Option<&GitOid>,
+) -> Result<(), String> {
+    if !is_clean(dir)? {
+        return Err(
+            "working tree is not clean; commit or discard changes before pushing".to_owned(),
+        );
+    }
+    verify_checked_out_branch(dir, branch)?;
+    let local_head = branch_commit_oid(dir, branch)?;
+    if local_head != *expected_local_head {
+        return Err(format!(
+            "HEAD moved to {local_head} after the batch was stacked at {expected_local_head}; \
+             not pushing"
+        ));
+    }
+    push_oid_force_with_lease_checked(dir, branch, &local_head, target_oid, replacing_head, false)
+        .map_err(|err| err.to_string())
+}
+
+fn push_oid_force_with_lease_checked(
+    dir: &Dir,
+    branch: &ShortBranch,
+    local_head: &GitOid,
+    target_oid: &GitOid,
+    replacing_head: Option<&GitOid>,
+    check_arrived: bool,
+) -> Result<(), PushRejection> {
     let remote = push_remote(dir, branch).map_err(PushRejection::Other)?;
     let target = PushTarget {
         remote,
@@ -2812,29 +2946,47 @@ pub fn push_force_with_lease(
             )));
         }
         TargetTracking::Mapped { remote_head, .. } => {
-            match classify_remote_tip(dir, &target.branch, &head, remote_head.as_ref())
-                .map_err(PushRejection::Other)?
+            if let Some(expected) = remote_head.as_ref()
+                && replacing_head == Some(expected)
             {
-                RemoteTip::Absent => Lease::Absent,
-                RemoteTip::SeenOnBranch(expected) => Lease::At(expected),
-                RemoteTip::UnseenByBranch(unseen) => {
-                    return Err(PushRejection::Stale {
-                        local_head: head,
-                        why: format!(
-                            "remote tracking ref for {} on {} is at {unseen}, which was never \
-                             integrated into {}; integrate remote changes before pushing",
-                            target.branch, target.remote, target.branch
-                        ),
-                    });
+                Lease::At(expected)
+            } else {
+                match classify_remote_tip(dir, &target.branch, local_head, remote_head.as_ref())
+                    .map_err(PushRejection::Other)?
+                {
+                    RemoteTip::Absent => Lease::Absent,
+                    RemoteTip::SeenOnBranch(expected) => Lease::At(expected),
+                    RemoteTip::UnseenByBranch(unseen) => {
+                        return Err(PushRejection::Stale {
+                            local_head: local_head.clone(),
+                            why: format!(
+                                "remote tracking ref for {} on {} is at {unseen}, which was never \
+                                 integrated into {}; integrate remote changes before pushing",
+                                target.branch, target.remote, target.branch
+                            ),
+                        });
+                    }
                 }
             }
         }
     };
-    push_branch(dir, &target, expected_head, PushMode::ForceWithLease(lease))?;
+    if check_arrived
+        && remote_branch_head(dir, &target.remote, &target.branch)
+            .map_err(PushRejection::Other)?
+            .as_ref()
+            == Some(target_oid)
+    {
+        update_tracking_ref(dir, &tracking.target, target_oid).map_err(PushRejection::Other)?;
+        if tracking.upstream == UpstreamConfig::None {
+            track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
+        }
+        return Ok(());
+    }
+    push_branch(dir, &target, target_oid, PushMode::ForceWithLease(lease))?;
     if tracking.upstream == UpstreamConfig::None {
         track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
     }
-    Ok(expected_head.clone())
+    Ok(())
 }
 
 fn tree_oid(dir: &Dir, commit: &GitOid) -> Result<GitOid, String> {
@@ -2882,8 +3034,20 @@ fn fetch_remote_branch(
         .named([remote.as_str(), refspec.as_str()])
         .run_alone(PUSH_LIMIT)
         .map_err(|error| format!("git fetch in {dir} could not be run: {error}"))?;
-    ran.answer()
-        .map_err(|why| format!("git fetch {remote} {branch} in {dir}: {why}"))?;
+    match ran {
+        Ran::Ended { status, .. } if status.success() => {}
+        Ran::Ended { status, stderr, .. } => {
+            return Err(format!(
+                "git fetch {remote} {branch} in {dir}: {}",
+                push_failure(&stderr, status)
+            ));
+        }
+        Ran::Stuck => {
+            return Err(format!(
+                "git fetch {remote} {branch} in {dir}: it did not answer in time"
+            ));
+        }
+    }
     let resolved_ref = remote_tracking_ref.unwrap_or("FETCH_HEAD");
     commit_oid(dir, resolved_ref)?.ok_or_else(|| {
         format!("fetched {branch} from {remote} in {dir}, but {resolved_ref} has no commit")
@@ -3065,6 +3229,101 @@ pub fn reconcile_remote_head(
         local_head: local_head.clone(),
         remote_head,
     })
+}
+
+pub fn merge_base(dir: &Dir, a: &GitOid, b: &GitOid) -> Result<GitOid, String> {
+    let ran = Git::at(dir, "merge-base")
+        .named([a.as_str(), b.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git merge-base in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git merge-base in {dir}: {why}"))?;
+    let raw = String::from_utf8(stdout)
+        .map_err(|_| format!("git merge-base in {dir} returned non-UTF-8 output"))?;
+    let trimmed = raw.trim();
+    GitOid::parse(trimmed)
+        .map_err(|why| format!("git merge-base in {dir} returned invalid oid {trimmed:?}: {why}"))
+}
+
+pub fn merge_tree(
+    dir: &Dir,
+    base: &GitOid,
+    ours: &GitOid,
+    theirs: &GitOid,
+) -> Result<Option<GitOid>, String> {
+    let mut git = Git::at(dir, "merge-tree");
+    git.args(["--write-tree", "--no-messages"])
+        .merge_base_oid(base);
+    let ran = git
+        .named([ours.as_str(), theirs.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git merge-tree in {dir} could not be run: {error}"))?;
+    match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => {
+            let raw = String::from_utf8(stdout)
+                .map_err(|_| format!("git merge-tree in {dir} returned non-UTF-8 output"))?;
+            let line = raw
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .ok_or_else(|| format!("git merge-tree in {dir} returned no tree oid"))?;
+            let tree = GitOid::parse(line).map_err(|why| {
+                format!("git merge-tree in {dir} returned invalid tree oid {line:?}: {why}")
+            })?;
+            Ok(Some(tree))
+        }
+        Ran::Ended { status, .. } if status.code() == Some(1) => Ok(None),
+        Ran::Ended { status, stderr, .. } => {
+            let why = String::from_utf8_lossy(&stderr);
+            let line = why.lines().next().map_or("", str::trim);
+            if line.is_empty() {
+                Err(format!("git merge-tree in {dir}: {status}"))
+            } else {
+                Err(format!("git merge-tree in {dir}: {line}"))
+            }
+        }
+        Ran::Stuck => Err(format!(
+            "git merge-tree in {dir}: it did not answer in time"
+        )),
+    }
+}
+
+pub fn commit_tree(
+    dir: &Dir,
+    tree: &GitOid,
+    parent: &GitOid,
+    message: &str,
+) -> Result<GitOid, String> {
+    let mut git = Git::at(dir, "commit-tree");
+    git.commit_tree_args(tree, parent, message);
+    let ran = git
+        .run(LIMIT)
+        .map_err(|error| format!("git commit-tree in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git commit-tree in {dir}: {why}"))?;
+    let raw = String::from_utf8(stdout)
+        .map_err(|_| format!("git commit-tree in {dir} returned non-UTF-8 output"))?;
+    let trimmed = raw.trim();
+    GitOid::parse(trimmed)
+        .map_err(|why| format!("git commit-tree in {dir} returned invalid oid {trimmed:?}: {why}"))
+}
+
+pub fn commit_subject(dir: &Dir, oid: &GitOid) -> Result<String, String> {
+    let mut git = Git::at(dir, "show");
+    git.args(["-s", "--format=%s"]);
+    let ran = git
+        .named([oid.as_str()])
+        .run(LIMIT)
+        .map_err(|error| format!("git show in {dir} could not be run: {error}"))?;
+    let stdout = ran
+        .answer()
+        .map_err(|why| format!("git show in {dir}: {why}"))?;
+    let raw = String::from_utf8(stdout)
+        .map_err(|_| format!("git show in {dir} returned non-UTF-8 output"))?;
+    Ok(raw.trim().to_owned())
 }
 
 fn pushed_refspec(head: &GitOid, branch: &ShortBranch) -> String {
@@ -12566,6 +12825,303 @@ mod tests {
             p95_latency.as_millis(),
             total,
             coordinator,
+        );
+    }
+
+    #[test]
+    fn batch_stack_merge_tree_commit_tree_and_replacing_lease_pushes() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        scratch(&work, &["config", "user.name", "t"]).unwrap();
+        scratch(&work, &["config", "user.email", "t@t"]).unwrap();
+
+        fs::write(work.join("base.txt"), "v1\n").unwrap();
+        scratch(&work, &["add", "base.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "base v1"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat-a"]).unwrap();
+        fs::write(work.join("a.txt"), "from a\n").unwrap();
+        scratch(&work, &["add", "a.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "add a"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "feat-a"]).unwrap();
+        let work_dir = Dir::parse(work.to_str().unwrap()).unwrap();
+        let head_a = super::head_oid(&work_dir).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat-b", "main"]).unwrap();
+        fs::write(work.join("b.txt"), "from b\n").unwrap();
+        scratch(&work, &["add", "b.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "add b"]).unwrap();
+        let head_b = super::head_oid(&work_dir).unwrap();
+
+        scratch(&work, &["switch", "-q", "-c", "feat-conflict", "main"]).unwrap();
+        fs::write(work.join("a.txt"), "conflicting a\n").unwrap();
+        scratch(&work, &["add", "a.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "conflict a"]).unwrap();
+        let head_conflict = super::head_oid(&work_dir).unwrap();
+
+        scratch(&work, &["switch", "-q", "main"]).unwrap();
+        fs::write(work.join("base.txt"), "v2\n").unwrap();
+        scratch(&work, &["add", "base.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "base v2"]).unwrap();
+        scratch(&work, &["push", "-q", "origin", "main"]).unwrap();
+        let main_v2 = super::head_oid(&work_dir).unwrap();
+
+        scratch(&work, &["switch", "-q", "feat-a"]).unwrap();
+
+        let mb_a = super::merge_base(&work_dir, &main_v2, &head_a).unwrap();
+        let tree_a = super::merge_tree(&work_dir, &mb_a, &main_v2, &head_a)
+            .unwrap()
+            .expect("feat-a merges cleanly onto main v2");
+        let stack_a = super::commit_tree(&work_dir, &tree_a, &main_v2, "stack a").unwrap();
+
+        let mb_b = super::merge_base(&work_dir, &main_v2, &head_b).unwrap();
+        let tree_b = super::merge_tree(&work_dir, &mb_b, &stack_a, &head_b)
+            .unwrap()
+            .expect("feat-b merges cleanly onto stack_a");
+        let stack_ab = super::commit_tree(&work_dir, &tree_b, &stack_a, "stack b").unwrap();
+        assert_eq!(
+            super::commit_subject(&work_dir, &stack_ab).unwrap(),
+            "stack b"
+        );
+
+        let mb_c = super::merge_base(&work_dir, &main_v2, &head_conflict).unwrap();
+        assert_eq!(
+            super::merge_tree(&work_dir, &mb_c, &stack_ab, &head_conflict).unwrap(),
+            None,
+            "conflicting rider must return Ok(None)"
+        );
+
+        let branch_a = super::ShortBranch::parse("feat-a").unwrap();
+        assert!(super::tip_seen_by_branch(&work_dir, &branch_a, &head_a, &head_a).unwrap());
+        assert!(
+            !super::tip_seen_by_branch(&work_dir, &branch_a, &head_a, &head_b).unwrap(),
+            "commit on another branch is not seen by feat-a"
+        );
+        assert!(
+            super::push_oid_force_with_lease(&work_dir, &branch_a, &head_b, &stack_ab, None)
+                .is_err(),
+            "push_oid_force_with_lease must refuse when local HEAD moved"
+        );
+        super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_ab, None).unwrap();
+        assert_eq!(
+            super::head_oid(&work_dir).unwrap(),
+            head_a,
+            "pushing stacked oid must not move local branch"
+        );
+        let remote_a = || {
+            let out = scratch(
+                &root,
+                &["--git-dir", origin_str, "rev-parse", "refs/heads/feat-a"],
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            super::GitOid::parse(text.trim()).unwrap()
+        };
+        assert_eq!(remote_a(), stack_ab);
+
+        assert!(
+            super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, None)
+                .is_err()
+        );
+        super::push_oid_force_with_lease(&work_dir, &branch_a, &head_a, &stack_a, Some(&stack_ab))
+            .unwrap();
+        assert_eq!(remote_a(), stack_a);
+
+        let restored =
+            super::push_if_ahead_replacing(&work_dir, &branch_a, Some(&stack_a), false).unwrap();
+        assert_eq!(restored, head_a);
+        assert_eq!(remote_a(), head_a);
+    }
+
+    #[test]
+    fn push_failure_preserves_ssh_cause_before_could_not_read_from_remote_repository() {
+        let failed = std::process::Command::new("false").status().unwrap();
+
+        let unanswered = b"ssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.\n";
+        let unanswered_reason = push_failure(unanswered, failed);
+        assert_eq!(
+            unanswered_reason,
+            "ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(&unanswered_reason));
+
+        let with_warning = b"Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\nssh: connect to host github.com port 22: Connection refused\nfatal: Could not read from remote repository.\n";
+        let warning_reason = push_failure(with_warning, failed);
+        assert_eq!(
+            warning_reason,
+            "ssh: connect to host github.com port 22: Connection refused; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(&warning_reason));
+
+        let refused_key = b"git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let refused_reason = push_failure(refused_key, failed);
+        assert_eq!(
+            refused_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&refused_reason));
+
+        let warning_and_refused = b"Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let warning_refused_reason = push_failure(warning_and_refused, failed);
+        assert_eq!(
+            warning_refused_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(
+            &warning_refused_reason
+        ));
+
+        let bare_fatal = b"fatal: Could not read from remote repository.\n";
+        assert!(!lune_domain::flows::is_network_failure(&push_failure(
+            bare_fatal, failed
+        )));
+
+        let dual_stack_refused = b"ssh: connect to host github.com port 22: Network is unreachable\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let dual_stack_reason = push_failure(dual_stack_refused, failed);
+        assert_eq!(
+            dual_stack_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&dual_stack_reason));
+
+        let identity_warning_timeout = b"Warning: Identity file /nonexistent not accessible: No such file or directory.\nssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.\n";
+        let identity_timeout_reason = push_failure(identity_warning_timeout, failed);
+        assert_eq!(
+            identity_timeout_reason,
+            "ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(
+            &identity_timeout_reason
+        ));
+
+        let host_key_changed = b"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\nHost key verification failed.\nfatal: Could not read from remote repository.\n";
+        let host_key_reason = push_failure(host_key_changed, failed);
+        assert_eq!(
+            host_key_reason,
+            "Host key verification failed.; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&host_key_reason));
+    }
+
+    #[test]
+    fn retried_push_checks_arrived_head_without_repushing_and_preserves_lease_when_unarrived() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "v1\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat v1"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "feat"]).unwrap();
+        let old_oid = head_oid(&work_dir).unwrap();
+        let feat_branch = ShortBranch::parse("feat").unwrap();
+
+        scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
+        scratch(&other, &["switch", "-q", "feat"]).unwrap();
+
+        fs::write(work.join("feat.txt"), "v2\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "feat v2"]).unwrap();
+        let rebased_oid = head_oid(&work_dir).unwrap();
+        assert_ne!(rebased_oid, old_oid);
+
+        scratch(
+            &work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{rebased_oid}:refs/heads/feat-tmp"),
+            ],
+        )
+        .unwrap();
+        scratch(
+            &root,
+            &[
+                "--git-dir",
+                origin_str,
+                "update-ref",
+                "refs/heads/feat",
+                rebased_oid.as_str(),
+            ],
+        )
+        .unwrap();
+        scratch(
+            &root,
+            &[
+                "--git-dir",
+                origin_str,
+                "update-ref",
+                "-d",
+                "refs/heads/feat-tmp",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            super::commit_oid(&work_dir, "refs/remotes/origin/feat").unwrap(),
+            Some(old_oid.clone()),
+            "local tracking ref still holds pre-push oid"
+        );
+
+        let hook = origin.join("hooks/pre-receive");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let arrived = super::push_force_with_lease_replacing(
+            &work_dir,
+            &feat_branch,
+            &rebased_oid,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(arrived, rebased_oid);
+        assert_eq!(
+            super::commit_oid(&work_dir, "refs/remotes/origin/feat").unwrap(),
+            Some(rebased_oid.clone()),
+            "arrived retry updates local tracking ref"
+        );
+
+        fs::remove_file(&hook).unwrap();
+
+        fs::write(work.join("feat.txt"), "v3\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "feat v3"]).unwrap();
+        let local_v3 = head_oid(&work_dir).unwrap();
+
+        fs::write(other.join("other.txt"), "diverged\n").unwrap();
+        scratch(&other, &["add", "other.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "other push"]).unwrap();
+        scratch(&other, &["push", "-q", "--force", "origin", "feat"]).unwrap();
+
+        let stale =
+            super::push_force_with_lease_replacing(&work_dir, &feat_branch, &local_v3, None, true);
+        assert!(
+            matches!(stale, Err(super::PushRejection::Stale { .. })),
+            "retried push must keep original lease and reject diverged remote: {stale:?}"
         );
     }
 }

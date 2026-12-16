@@ -526,7 +526,10 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     });
     assert_eq!(
         agent,
-        "--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n"
+        format!(
+            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\n--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n",
+            serde_json::to_string(issue.to_str().unwrap()).unwrap()
+        )
     );
     assert_eq!(
         fs::read_to_string(&agent_file).unwrap(),

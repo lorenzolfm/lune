@@ -11,11 +11,11 @@ enum Heard {
     case nothing
     case told(Telling)
     case stale(Telling)
-    case lost(Telling?, why: String, since: Date?)
+    case lost(Telling?, why: Explained, since: Date?)
 }
 
 enum Wire {
-    case refused(why: String)
+    case refused(why: Explained)
     case watching(core: Core, heard: Heard)
 }
 
@@ -154,17 +154,19 @@ final class Luned {
 
     private func route(toOptional machine: String?) throws -> (core: Core, far: String?) {
         guard let machine = machine ?? hosts.first else {
-            throw Unanswered.Refused(why: "no machine is named")
+            throw Unanswered.Refused(why: Explained("no machine is named"))
         }
         return try route(to: machine)
     }
 
     private func route(to machine: String) throws -> (core: Core, far: String?) {
         guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
-            throw Unanswered.Refused(why: "the phone no longer shows \(machine)")
+            throw Unanswered.Refused(
+                why: Explained("the phone no longer shows \(machine)"))
         }
         guard let reach = reaches.first(where: { $0.host == route.via }) else {
-            throw Unanswered.Refused(why: "the phone no longer watches \(route.via)")
+            throw Unanswered.Refused(
+                why: Explained("the phone no longer watches \(route.via)"))
         }
         switch reach.wire {
         case .refused(let why): throw Unanswered.Refused(why: why)
@@ -178,7 +180,7 @@ final class Luned {
             return Reach(
                 id: made, host: host, wire: .watching(core: try Core(host: host), heard: .nothing))
         } catch {
-            return Reach(id: made, host: host, wire: .refused(why: reason(error)))
+            return Reach(id: made, host: host, wire: .refused(why: Explained(error)))
         }
     }
 
@@ -222,7 +224,7 @@ final class Luned {
         }
     }
 
-    fileprivate func lost(_ why: String, of reach: UInt64, in watch: UInt64) {
+    fileprivate func lost(_ why: Explained, of reach: UInt64, in watch: UInt64) {
         hear(reach, in: watch) { host, heard in
             switch heard {
             case .nothing:
@@ -366,15 +368,6 @@ private func visit(kept: Any) -> Visit? {
     return Visit(machine: machine, terminal: terminal, at: seen)
 }
 
-func reason(_ error: Error) -> String {
-    switch error {
-    case Unanswered.Refused(let why), Unanswered.InDoubt(let why):
-        why
-    default:
-        error.localizedDescription
-    }
-}
-
 nonisolated private final class Watcher: Observer {
     private let luned: Luned
     private let reach: UInt64
@@ -390,7 +383,7 @@ nonisolated private final class Watcher: Observer {
         Task { @MainActor in luned.changed(telling, of: reach, in: watch) }
     }
 
-    func lost(why: String) {
+    func lost(why: Explained) {
         Task { @MainActor in luned.lost(why, of: reach, in: watch) }
     }
 }

@@ -44,10 +44,10 @@ gh pr view          # the pull request of the branch you run on
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
 lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
-lune review [--harness <claude|pi|agy>] [--skills <list>] <PR link>
+lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -118,7 +118,10 @@ lune update [--mux]
   (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
-  the branch's pull request open. `[running_flows]` in `config.toml` caps the
+  the branch's pull request open. An unattended `--prompt` flow on a branch
+  with no pull request yet asks for it as a draft (`gh pr create --draft`) and
+  marks it ready for review once its review stages pass and land begins; land
+  still pauses on a draft the flow did not open. `[running_flows]` in `config.toml` caps the
   flows that run at once: `machine_max` on this machine and `project_max` in
   one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
   shows as `queued` with its place in the queue and runs no agent; luned starts
@@ -137,7 +140,10 @@ lune update [--mux]
   timeout with a captured session, `resume` continues the same session while
   `retry` starts the stage over. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
-  records why the step is blocked so the flow pauses with that reason when the step ends.
+  records a blocker the agent cannot fix and pauses the flow when the step ends.
+  In the final message, mention any check deferred to CI because it needs another platform.
+  If the rebase helper reports a blocker, finish the rebase and use `resume` to verify
+  and push it. A paused land stage cannot be skipped.
   Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
@@ -359,10 +365,9 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness
   <claude|pi|agy|codex>` to override it for that run only without changing the
-  kept harness: `--ship` accepts `claude`, `pi`, or `agy` (flows do not run on
-  `codex`), and `--harness` without `--ship` applies only to an issue. An
-  issue's agent is told `Tackle <the issue's link>`. Don't start another agent
-  on it: `start` already has. Started again while its worktree has views, it
+  kept harness. All four can run flows. Without `--ship`, `--harness` applies
+  only to an issue. An issue's agent is told `Tackle <the issue's link>`.
+  Don't start another agent on it: `start` already has. Started again while its worktree has views, it
   starts no second agent; with none, the agent starts in it. If the worktree
   is on another branch than the issue's, no agent starts there. A pull request
   without `--ship` gets no agent; where its worktree is on another branch than

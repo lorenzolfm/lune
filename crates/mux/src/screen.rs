@@ -1870,7 +1870,7 @@ mod tests {
             const ALPHABET: &[u8; 64] =
                 b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
             let (chunks, remainder) = raw.as_chunks::<3>();
-            assert_eq!(remainder, []);
+            assert_eq!(remainder, b"");
             let mut out = String::with_capacity(chunks.len() * 4);
             for chunk in chunks {
                 let bits =

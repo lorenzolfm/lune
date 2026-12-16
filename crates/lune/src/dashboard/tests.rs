@@ -238,6 +238,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Pi),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1203"),
                 step: step(2, 3),
@@ -249,6 +250,7 @@ fn mock_fixture() -> Board {
                 jump: view_jump(Machine::Local, 12, 13),
             },
             FlowLine {
+                harness: Some(Harness::ClaudeCode),
                 name: "ship".to_owned(),
                 place: place("docs", "typo"),
                 step: step(1, 3),
@@ -352,6 +354,7 @@ fn mock_fixture() -> Board {
         ],
         flows: vec![
             FlowLine {
+                harness: Some(Harness::Codex),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1201"),
                 step: step(2, 3),
@@ -367,6 +370,7 @@ fn mock_fixture() -> Board {
                 jump: wt_jump(mac.clone(), 44),
             },
             FlowLine {
+                harness: Some(Harness::Antigravity),
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1195"),
                 step: step(3, 3),
@@ -539,6 +543,19 @@ fn render_120x40_shows_ranked_boxes_headings_counts_and_rows() {
         text.find(needle)
             .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
     };
+    for (place, harness) in [
+        ("lune/issue-1203", Harness::Pi),
+        ("docs/typo", Harness::ClaudeCode),
+        ("lune/issue-1195", Harness::Antigravity),
+        ("lune/issue-1201", Harness::Codex),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains(place) && line.contains(crate::icons::harness(harness))),
+            "{place}: {text}"
+        );
+    }
     let needs_at = pos("Needs you 3");
     let flows_at = pos("Flows 3 running");
     let pulls_at = pos("Pull requests 5");
@@ -1058,6 +1075,7 @@ fn sparkline_draws_two_samples_per_cell_and_3m_downsamples_to_15_cells() {
 #[test]
 fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     let flow = |notice_dismissed| FlowLine {
+        harness: Some(Harness::Codex),
         name: "ship".to_owned(),
         place: place("lune", "issue-1"),
         step: step(2, 3),

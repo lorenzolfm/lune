@@ -3,21 +3,16 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Came, Core, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName, Landed,
-    Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
-    Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
-    Worktree, gathered, waits,
+    At, Core, Explained, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName,
+    Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step, Telling,
+    TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
 use crate::host::{Host, folder_in, script, start};
 use crate::own::Owned;
 use crate::projects::project;
-use crate::prune::{self, merged, serving};
-use crate::rebase::{self, commit};
-use crate::remote::{
-    FakeSsh, claude_that_takes_turns, claude_that_writes_issues, hosts, reached, told,
-};
+use crate::remote::{FakeSsh, claude_that_takes_turns, hosts, reached, told};
 use crate::worktree::{cloned_as_wt, git};
 
 #[derive(Debug)]
@@ -33,8 +28,12 @@ impl Observer for Told {
         let _ = self.0.lock().unwrap().send(Heard::Changed(telling));
     }
 
-    fn lost(&self, why: String) {
-        let _ = self.0.lock().unwrap().send(Heard::Lost(why));
+    fn lost(&self, why: Explained) {
+        let _ = self
+            .0
+            .lock()
+            .unwrap()
+            .send(Heard::Lost(why.diagnostic().to_owned()));
     }
 }
 
@@ -113,7 +112,7 @@ impl Phone {
         Watched {
             luned: self.name.clone(),
             reached: Reached::Unreached {
-                why: "luned is out of reach".to_owned(),
+                why: Explained::plain("luned is out of reach"),
                 since: None,
             },
             known,
@@ -253,13 +252,13 @@ fn names(model: &Model) -> Vec<&str> {
 
 fn refused<T: std::fmt::Debug>(answered: Result<T, Unanswered>) -> String {
     match answered {
-        Err(Unanswered::Refused { why }) => why,
+        Err(Unanswered::Refused { why }) => why.summary,
         answered => panic!("luned refuses it: {answered:?}"),
     }
 }
 
 #[test]
-fn the_phone_hears_this_machine_s_projects_and_renames_and_reorders_them() {
+fn the_phone_hears_this_machine_s_projects_and_reconnects_when_luned_returns() {
     let host = Host::new();
     let daemon = start(host.vars()).unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -267,53 +266,24 @@ fn the_phone_hears_this_machine_s_projects_and_renames_and_reorders_them() {
     for dir in ["a", "b"] {
         fs::create_dir(scratch.join(dir)).unwrap();
     }
-    let a = project(&host, &scratch.join("a"), Some("alpha"));
-    let b = project(&host, &scratch.join("b"), Some("beta"));
+    project(&host, &scratch.join("a"), Some("alpha"));
+    project(&host, &scratch.join("b"), Some("beta"));
     let phone = Phone::of(&host);
     phone.sees("both projects, in the order made", |model| {
         names(model) == ["alpha", "beta"]
     });
-
-    phone
-        .block_on(phone.core.rename_project(None, a, "gamma".to_owned()))
-        .unwrap();
-    phone.sees("the project renamed", |model| {
-        names(model) == ["gamma", "beta"]
-    });
-    let taken = refused(phone.block_on(phone.core.rename_project(None, b, "gamma".to_owned())));
-    assert!(taken.contains("gamma"), "{taken}");
-
-    let reorder = Order {
-        seen: vec![a, b],
-        wanted: vec![b, a],
-    };
-    phone
-        .block_on(phone.core.reorder_projects(None, reorder))
-        .unwrap();
-    phone.sees("the projects reordered", |model| {
-        names(model) == ["beta", "gamma"]
-    });
-    let stale = phone.core.reorder_projects(
-        None,
-        Order {
-            seen: vec![a, b],
-            wanted: vec![a, b],
-        },
-    );
-    let stale = refused(phone.block_on(stale));
-    assert!(stale.contains("changed since"), "{stale}");
 
     drop(daemon);
     phone.loses("luned ended");
     host.until_the_folder_is_let_go();
     let _again = start(host.vars()).unwrap();
     phone.sees("the projects, once luned is back", |model| {
-        names(model) == ["beta", "gamma"]
+        names(model) == ["alpha", "beta"]
     });
 }
 
 #[test]
-fn the_phone_renames_and_reorders_a_clone_s_worktrees_and_closes_a_view_and_a_worktree() {
+fn the_phone_closes_a_clone_s_view_and_worktree() {
     let owned = Owned::new();
     let (made, main, two) = crate::layouts::two_in_a_clone(&owned, "clone");
     let phone = Phone::of(&owned.host);
@@ -329,34 +299,6 @@ fn the_phone_renames_and_reorders_a_clone_s_worktrees_and_closes_a_view_and_a_wo
         started_view(&model, main).unwrap(),
         started_view(&model, two).unwrap(),
     );
-
-    phone
-        .block_on(
-            phone
-                .core
-                .rename_worktree(None, main, Some("desk".to_owned())),
-        )
-        .unwrap();
-    phone
-        .block_on(
-            phone
-                .core
-                .rename_view(None, view.id, Some("server".to_owned())),
-        )
-        .unwrap();
-    phone.sees("the worktree and its view renamed", |model| {
-        let renamed = worktree_of(model, main).is_some_and(|it| it.renamed && it.name == "desk");
-        renamed && started_view(model, main).is_some_and(|it| it.name.as_deref() == Some("server"))
-    });
-    let reorder = Order {
-        seen: vec![main, two],
-        wanted: vec![two, main],
-    };
-    let reorder = phone.core.reorder_worktrees(None, made, reorder);
-    phone.block_on(reorder).unwrap();
-    phone.sees("the worktrees reordered", |model| {
-        order(model) == [two, main]
-    });
 
     let Found::Key { key } = last.found else {
         panic!("the last view has its terminal: {last:?}");
@@ -528,101 +470,6 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     assert!(!asked.exists(), "a worktree found starts no second agent");
 }
 
-#[test]
-fn the_phone_rebases_a_branch_onto_upstream_and_hears_why_not() {
-    let host = Host::new();
-    let _daemon = start(host.vars()).unwrap();
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let repository = rebase::Repository::new(&scratch);
-    let fix = repository.fix.to_str().unwrap().to_owned();
-    let phone = Phone::of(&host);
-
-    commit(&repository.fix, "own", "o\n");
-    commit(&repository.up, "theirs", "t\n");
-    fs::write(repository.fix.join("own"), "not committed\n").unwrap();
-    let dirty = refused(phone.block_on(phone.core.rebase(None, fix.clone(), None)));
-    assert!(
-        dirty.ends_with("has changes not committed: commit or stash them first"),
-        "{dirty}"
-    );
-    git(&repository.fix, &["checkout", "-q", "own"]);
-    let rebased = phone
-        .block_on(phone.core.rebase(None, fix.clone(), None))
-        .unwrap();
-    assert_eq!(
-        (rebased.branch.as_str(), rebased.onto.as_str()),
-        ("fix", "origin/main")
-    );
-    assert_eq!(rebased.came, Rebase::Clean { ahead: 1 });
-
-    commit(&repository.fix, "theirs", "mine\n");
-    commit(&repository.up, "theirs", "yours\n");
-    let stopped = phone
-        .block_on(phone.core.rebase(None, fix, Some("fix".to_owned())))
-        .unwrap();
-    let Rebase::Stopped { named, unnamed, .. } = stopped.came else {
-        panic!("a conflict stops the rebase: {stopped:?}");
-    };
-    assert_eq!((named, unnamed), (vec!["theirs".to_owned()], 0));
-}
-
-#[test]
-fn the_phone_plans_a_prune_and_deletes_what_it_agreed_to_once_the_plan_stands() {
-    let host = Host::new();
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = scratch.path().canonicalize().unwrap();
-    let repository = prune::Repository::new(&scratch);
-    host.gh.api("me\n");
-    let mine = repository.pushed("mine");
-    host.gh.open("mine", &merged(1, &mine, "me"));
-    let _serving = serving(&host, &repository.at("main"));
-    let main = repository.at("main").to_str().unwrap().to_owned();
-    let phone = Phone::of(&host);
-
-    let plan = phone
-        .block_on(phone.core.prunes(None, main.clone()))
-        .unwrap();
-    let Plan { goes, .. } = &plan;
-    let mine_at = repository.at("mine").to_str().unwrap().to_owned();
-    assert_eq!(
-        goes.iter()
-            .map(|it| (it.folder.as_str(), it.number.raw()))
-            .collect::<Vec<_>>(),
-        [(mine_at.as_str(), 1)]
-    );
-
-    let mut stale = goes[0].clone();
-    stale.head = "0".repeat(40);
-    let changed = phone
-        .block_on(phone.core.prune(None, main.clone(), vec![stale]))
-        .unwrap();
-    let Pruned::Changed { plan: now } = changed else {
-        panic!("a plan agreed to that is not luned's deletes nothing: {changed:?}");
-    };
-    let heads = |plan: &Plan| {
-        plan.goes
-            .iter()
-            .map(|it| (it.folder.clone(), it.head.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(heads(&now), heads(&plan), "and says luned's own");
-    assert!(repository.at("mine").exists());
-
-    let pruned = phone
-        .block_on(phone.core.prune(None, main, plan.goes))
-        .unwrap();
-    let Pruned::Went { outcomes } = pruned else {
-        panic!("the plan agreed to is deleted: {pruned:?}");
-    };
-    let came: Vec<(&str, &Came)> = outcomes
-        .iter()
-        .map(|it| (it.folder.as_str(), &it.came))
-        .collect();
-    assert_eq!(came, [(mine_at.as_str(), &Came::Gone)]);
-    assert!(!repository.at("mine").exists());
-}
-
 fn kept(held: &Held) -> Vec<&str> {
     match held {
         Held::Kept { projects } => projects.iter().map(|it| it.tag.name.as_str()).collect(),
@@ -733,62 +580,8 @@ fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reac
     );
 
     let route = &through.machines[1].at;
-    let renamed = on_here
-        .core
-        .rename_project(route.on.clone(), beta, "gamma".to_owned());
-    on_here.block_on(renamed).unwrap();
-    on_far.sees("the project renamed through the bridge", |model| {
-        held(model) == [("far", &At::luned("far"), vec!["gamma"])]
-    });
-}
-
-#[test]
-fn the_phone_files_an_issue_on_the_machine_it_names() {
-    let here = Host::new();
-    let far = Host::new();
-    FakeSsh::new(here.bin()).reaches("far", far.vars());
-    claude_that_writes_issues(&far);
-    let _far = start(far.vars()).unwrap();
-    hosts(&here, "far\n");
-    let _here = start(here.vars()).unwrap();
-    reached(&here, "far", |_| true);
-    let dir = far.home.path().join("w");
-    fs::create_dir(&dir).unwrap();
-    for args in [
-        &["init", "--quiet"][..],
-        &["remote", "add", "origin", "git@github.com:o/n.git"],
-    ] {
-        git(&dir, args);
-    }
-    let dir = dir.to_str().unwrap().to_owned();
-    let phone = Phone::of(&here);
-    let far_on = || Some("far".to_owned());
-
-    let listed = phone
-        .block_on(phone.core.issue_repositories(far_on(), dir.clone()))
-        .unwrap();
-    let listed: Vec<(&str, &str)> = listed
-        .iter()
-        .map(|it| (it.remote.as_str(), it.repository.as_str()))
-        .collect();
-    assert_eq!(listed, [("origin", "o/n")]);
-    let filed = phone.core.file_issue(
-        far_on(),
-        dir.clone(),
-        "o/n".to_owned(),
-        "a red button".to_owned(),
-    );
-    let filed = phone.block_on(filed).unwrap();
-    assert_eq!(
-        (filed.url.as_str(), filed.title.as_str()),
-        ("https://github.com/o/n/issues/360", "A red button")
-    );
-    assert!(
-        far.gh.created().is_some() && here.gh.created().is_none(),
-        "filed on far alone"
-    );
-    let relative = phone.core.issue_repositories(far_on(), "w".to_owned());
-    assert!(refused(phone.block_on(relative)).contains("absolute"));
+    let listed = on_here.core.work(route.on.clone(), beta);
+    assert_eq!(on_here.block_on(listed).unwrap(), Listed::Unhosted);
 }
 
 #[test]
@@ -985,7 +778,6 @@ fn a_turn_the_phone_lets_go_of_stops_its_claude_before_claude_says_anything() {
 #[test]
 fn the_phone_takes_a_code_for_a_refusal_where_luned_s_own_reader_of_that_verb_does() {
     use luned::changes::Unchanged;
-    use luned::issues::Unfiled;
     use luned::rebases::Unrebased;
     use tonic::{Code, Status};
     let refused = |code, refusals| {
@@ -1001,12 +793,6 @@ fn the_phone_takes_a_code_for_a_refusal_where_luned_s_own_reader_of_that_verb_do
             refused(code, Refusals::Changes),
             changed,
             "a change: {code:?}"
-        );
-        let filed = matches!(Unfiled::of("w".to_owned(), Some(code)), Unfiled::Refused(_));
-        assert_eq!(
-            refused(code, Refusals::Filings),
-            filed,
-            "an issue filed: {code:?}"
         );
         let rebased = matches!(
             Unrebased::of("w".to_owned(), Some(code)),
@@ -1029,10 +815,6 @@ fn the_phone_waits_for_each_verb_as_long_as_luned_may_work_at_it() {
     assert!(waits::TURN >= luned::asks::TURN);
     assert!(waits::MAKING >= luned::links::WORKTREE_PATIENCE);
     assert!(waits::LISTING >= luned::work::ANSWERED_MAX);
-    assert!(waits::PLANNING >= luned::prunes::PLANNING);
-    assert!(waits::DELETING >= luned::prunes::PLANNING + luned::prunes::DELETING);
-    assert!(waits::REBASING >= luned::rebases::REBASING);
-    assert!(waits::FILING >= luned::issues::AT_MOST);
 }
 
 #[test]
@@ -1099,7 +881,7 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before refusal");
     owned.start_daemon();
-    refused(phone.block_on(phone.core.issue_repositories(None, "relative".to_owned())));
+    refused(phone.block_on(phone.core.close_worktree(None, worktree, Vec::new())));
     back(&phone);
 
     owned.stop_daemon();

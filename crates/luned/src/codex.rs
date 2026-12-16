@@ -8,6 +8,7 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::agent::codex::{Invocation, invocation};
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::projects::Cwd;
 use lune_protocol::program_resume::ProcessArgv;
@@ -96,74 +97,8 @@ fn thread_in(locks: &Path, files: &[PathBuf]) -> Option<SessionId> {
     SessionId::parse(held.min()?)
 }
 
-const CODEX_VALUE_FLAGS: [&str; 21] = [
-    "-c",
-    "--config",
-    "--enable",
-    "--disable",
-    "--remote",
-    "--remote-auth-token-env",
-    "--env",
-    "-i",
-    "--image",
-    "-m",
-    "--model",
-    "--local-provider",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-    "-C",
-    "--cd",
-    "--add-dir",
-    "-a",
-    "--ask-for-approval",
-];
-
-const CODEX_NON_INTERACTIVE_SUBCOMMANDS: [&str; 23] = [
-    "exec",
-    "e",
-    "review",
-    "app-server",
-    "exec-server",
-    "remote-control",
-    "mcp",
-    "plugin",
-    "login",
-    "logout",
-    "completion",
-    "update",
-    "doctor",
-    "sandbox",
-    "debug",
-    "queue",
-    "archive",
-    "delete",
-    "unarchive",
-    "migrate-rollouts",
-    "migrate-nfs-db",
-    "features",
-    "help",
-];
-
-fn is_non_interactive_codex(argv: &[String]) -> bool {
-    let mut index = 1;
-    while index < argv.len() {
-        let word = argv[index].as_str();
-        if word == "--" {
-            return false;
-        }
-        if CODEX_VALUE_FLAGS.contains(&word) {
-            index = index.saturating_add(2);
-            continue;
-        }
-        if word.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return CODEX_NON_INTERACTIVE_SUBCOMMANDS.contains(&word);
-    }
-    false
+fn is_non_interactive_codex(args: &[String]) -> bool {
+    matches!(invocation(args), Invocation::Tool)
 }
 
 fn resumed_in(argv: &[String]) -> Option<SessionId> {
@@ -434,7 +369,7 @@ impl Threads {
                 .iter()
                 .map(|word| word.to_string_lossy().into_owned())
                 .collect();
-            if is_non_interactive_codex(&argv_words) {
+            if is_non_interactive_codex(argv_words.get(1..).unwrap_or_default()) {
                 continue;
             }
             let pid = agent_pid.get();
@@ -976,16 +911,15 @@ mod tests {
     #[test]
     fn non_interactive_codex_subcommands_are_excluded_from_tui_discovery() {
         let words = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert!(!is_non_interactive_codex(&words(&["codex"])));
-        assert!(!is_non_interactive_codex(&words(&["codex", "--", "exec"])));
+        assert!(!is_non_interactive_codex(&words(&[])));
+        assert!(!is_non_interactive_codex(&words(&["--", "exec"])));
         assert!(!is_non_interactive_codex(&words(&[
-            "codex", "-m", "gpt-5", "resume", OLDER,
+            "-m", "gpt-5", "resume", OLDER,
         ])));
         assert!(is_non_interactive_codex(&words(&[
-            "codex", "exec", "--json", "--", "review",
+            "exec", "--json", "--", "review",
         ])));
         assert!(is_non_interactive_codex(&words(&[
-            "codex",
             "-c",
             "web_search=\"disabled\"",
             "e",
@@ -993,7 +927,6 @@ mod tests {
             OLDER,
         ])));
         assert!(is_non_interactive_codex(&words(&[
-            "codex",
             "--sandbox",
             "read-only",
             "review",

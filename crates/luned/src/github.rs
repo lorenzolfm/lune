@@ -623,6 +623,62 @@ pub(crate) fn local_repository(dir: &Dir) -> Option<RepositoryName> {
     RepositoryName::parse("github.com", repo.owner(), repo.name()).ok()
 }
 
+enum CacheLookup {
+    Hit(Option<Box<Pulled>>),
+    Miss,
+}
+
+fn branch_cache_key<'a>(
+    selector: Option<&'a ViewSelector>,
+    branch_hint: Option<&'a str>,
+) -> Option<&'a str> {
+    match selector {
+        Some(ViewSelector::Bare(name) | ViewSelector::Qualified(name)) => Some(name.as_str()),
+        Some(ViewSelector::Pull(_)) => None,
+        None => branch_hint,
+    }
+}
+
+fn cached_find_with(
+    client: &GitHubClient,
+    repo_hint: Option<&RepositoryName>,
+    selector: Option<&ViewSelector>,
+    branch_hint: Option<&str>,
+    max_age: Duration,
+) -> Result<CacheLookup, GitHubError> {
+    if let (Some(repo), Some(key)) = (repo_hint, branch_cache_key(selector, branch_hint))
+        && let Some(cached) = client.cached_pull_by_branch(repo, key, max_age)
+    {
+        return match cached {
+            client::CachedPull::Found {
+                pulled,
+                suites_checked,
+            } => {
+                let item = client::CachedPagePull {
+                    pulled: *pulled,
+                    suites_checked,
+                };
+                resolve_batch_pull_with(client, item).map(|p| CacheLookup::Hit(Some(Box::new(p))))
+            }
+            client::CachedPull::Missing => Ok(CacheLookup::Hit(None)),
+        };
+    }
+    if let (Some(repo), Some(ViewSelector::Pull(number))) = (repo_hint, selector)
+        && let Ok(page) = PullPage::parse(&format!(
+            "https://{}/{}/{}/pull/{}",
+            repo.host(),
+            repo.owner(),
+            repo.name(),
+            number.get()
+        ))
+        && let Some(cached) = client.cached_pull_by_page(&page, max_age)
+    {
+        return resolve_batch_pull_with(client, cached)
+            .map(|p| CacheLookup::Hit(Some(Box::new(p))));
+    }
+    Ok(CacheLookup::Miss)
+}
+
 fn find(
     dir: &Dir,
     selector: Option<&ViewSelector>,
@@ -632,58 +688,12 @@ fn find(
     branch_hint: Option<&str>,
 ) -> Result<Option<Pulled>, GitHubError> {
     let repo_hint = base.cloned().or_else(|| local_repository(dir));
-    let cache_key = match selector {
-        Some(ViewSelector::Bare(name) | ViewSelector::Qualified(name)) => Some(name.as_str()),
-        Some(ViewSelector::Pull(_)) => None,
-        None => branch_hint,
-    };
-    if let Some(max_age) = cache_max_age {
-        if let (Some(repo), Some(key)) = (&repo_hint, cache_key)
-            && let Some(cached) = client().cached_pull_by_branch(repo, key, max_age)
-        {
-            return match cached {
-                client::CachedPull::Found {
-                    pulled,
-                    suites_checked,
-                } => {
-                    let pulled = if !suites_checked && suites_may_pend(&pulled) {
-                        let unfinished =
-                            checks::asked_suites_checked(&pulled.pull_request.page, &pulled.head)?;
-                        let resolved = with_unfinished_suites(*pulled, unfinished);
-                        client().cache_pulled(&resolved);
-                        client().cache_branch_pull(repo, key, Some(resolved.clone()));
-                        resolved
-                    } else {
-                        *pulled
-                    };
-                    Ok(Some(pulled))
-                }
-                client::CachedPull::Missing => Ok(None),
-            };
-        }
-        if let (Some(repo), Some(ViewSelector::Pull(number))) = (&repo_hint, selector)
-            && let Ok(page) = PullPage::parse(&format!(
-                "https://{}/{}/{}/pull/{}",
-                repo.host(),
-                repo.owner(),
-                repo.name(),
-                number.get()
-            ))
-            && let Some(cached) = client().cached_pull_by_page(&page, max_age)
-        {
-            let pulled = if !cached.suites_checked && suites_may_pend(&cached.pulled) {
-                let unfinished = checks::asked_suites_checked(
-                    &cached.pulled.pull_request.page,
-                    &cached.pulled.head,
-                )?;
-                let resolved = with_unfinished_suites(cached.pulled, unfinished);
-                client().cache_pulled(&resolved);
-                resolved
-            } else {
-                cached.pulled
-            };
-            return Ok(Some(pulled));
-        }
+    let cache_key = branch_cache_key(selector, branch_hint);
+    if let Some(max_age) = cache_max_age
+        && let CacheLookup::Hit(found) =
+            cached_find_with(client(), repo_hint.as_ref(), selector, branch_hint, max_age)?
+    {
+        return Ok(found.map(|pulled| *pulled));
     }
     let mut gh = Command::new("gh");
     git::local(gh.args(["pr", "view", "--json", VIEWED]).current_dir(dir));
@@ -732,6 +742,71 @@ fn find(
     Ok(Some(pulled))
 }
 
+pub(crate) enum MergeConfirmation {
+    Merged,
+    Pending,
+    NotMerged,
+}
+
+pub(crate) fn confirm_merge(
+    page: &PullPage,
+    head: &GitOid,
+) -> Result<MergeConfirmation, GitHubError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MergeStatus {
+        state: Stands,
+        url: String,
+        #[serde(with = "lune_domain::flows::git_oid")]
+        head_ref_oid: GitOid,
+    }
+
+    let repo = RepositoryName::of_page(page);
+    let number = page.number().get().to_string();
+    let asked = format!("gh pr view {number} of {repo}");
+    let mut gh = Command::new("gh");
+    git::local(gh.args([
+        "pr",
+        "view",
+        "--json",
+        "state,url,headRefOid",
+        "--",
+        &number,
+    ]))
+    .env("GH_REPO", repo.to_string());
+    let said = match client().run_gh(
+        Resource::GraphQl,
+        "flows::confirm_merge",
+        &mut gh,
+        &asked,
+        LIMIT,
+    ) {
+        Ok(said) => said,
+        Err(GitHubError::Failed(why))
+            if why
+                .strip_prefix(&format!("{asked}: "))
+                .is_some_and(|message| NONE.iter().any(|none| message.starts_with(none))) =>
+        {
+            return Ok(MergeConfirmation::NotMerged);
+        }
+        Err(error) => return Err(error),
+    };
+    let status: MergeStatus = serde_json::from_slice(&said)
+        .map_err(|why| GitHubError::Failed(format!("{asked}: {why}")))?;
+    let found = PullPage::parse(&status.url).map_err(GitHubError::Failed)?;
+    if !page.same_repository(&found)
+        || page.number() != found.number()
+        || status.head_ref_oid != *head
+    {
+        return Ok(MergeConfirmation::NotMerged);
+    }
+    Ok(match status.state {
+        Stands::Open => MergeConfirmation::Pending,
+        Stands::Closed => MergeConfirmation::NotMerged,
+        Stands::Merged => MergeConfirmation::Merged,
+    })
+}
+
 fn suites_may_pend(pulled: &Pulled) -> bool {
     match pulled.pull_request.state {
         State::Open {
@@ -743,8 +818,13 @@ fn suites_may_pend(pulled: &Pulled) -> bool {
 }
 
 pub(crate) fn with_unfinished_suites(mut pulled: Pulled, unfinished: u32) -> Pulled {
+    set_unfinished_suites(&mut pulled, unfinished);
+    pulled
+}
+
+fn set_unfinished_suites(pulled: &mut Pulled, unfinished: u32) {
     assert!(
-        suites_may_pend(&pulled),
+        suites_may_pend(pulled),
         "only a pull request with no pending check counts suites"
     );
     if let State::Open {
@@ -754,7 +834,6 @@ pub(crate) fn with_unfinished_suites(mut pulled: Pulled, unfinished: u32) -> Pul
     {
         checks.pending = unfinished;
     }
-    pulled
 }
 
 fn viewed_repository(
@@ -2199,12 +2278,12 @@ pub fn follow(
             let mut nudged: HashMap<Branch, Instant> = HashMap::new();
             let forks = Arc::new(Forks::default());
             let mut troubles = Troubles::default();
-            let mut seen = None;
-            let mut on = BTreeMap::new();
+            let mut locations = Locations::new(rests.settled());
             loop {
                 let Some(branches) = core::ask(&core, core::Command::Branches) else {
                     return;
                 };
+                let on = &locations.on;
                 while let Ok(heard) = answers.try_recv() {
                     match heard {
                         Answered::Pull { branch, said } => {
@@ -2224,7 +2303,7 @@ pub fn follow(
                                 was.as_ref().and_then(Asked::found).map(|pr| pr.is_open());
                             let was_known = was.as_ref().and_then(Asked::known);
                             let next = answered(was, said, rests);
-                            let dir = on.get(&branch).and_then(|dirs: &Vec<Dir>| dirs.first());
+                            let dir = on.get(&branch).and_then(|dirs| dirs.first());
                             for change in pull_changes(was_known.as_ref(), next.known().as_ref()) {
                                 change.say(&branch, dir);
                             }
@@ -2248,7 +2327,7 @@ pub fn follow(
                         Answered::Stream { id, heard } => {
                             let now = Instant::now();
                             if let Some(page) = streams.heard(id, heard, now) {
-                                nudge(&mut nudged, &on, &asked, &page, now + streams::GATHER);
+                                nudge(&mut nudged, on, &asked, &page, now + streams::GATHER);
                                 if let Some(watch) = &review_watch {
                                     watch.event_on(&page);
                                 }
@@ -2260,18 +2339,15 @@ pub fn follow(
                     }
                 }
                 let now = Instant::now();
-                let due = |asked: &HashMap<Branch, Ask>, branch: &Branch, plan: &Plan<'_>| {
-                    asked
-                        .get(branch)
-                        .is_none_or(|ask| plan.next(branch, ask).is_some_and(|next| next <= now))
-                };
                 let plan = Plan::of(&streams, &nudged, rests);
-                if seen.as_ref() != Some(&branches)
-                    || on.keys().any(|branch| due(&asked, branch, &plan))
-                {
-                    on = located(&branches);
-                    seen = Some(branches);
-                }
+                let due = locations.polls(
+                    branches,
+                    &asked,
+                    now,
+                    |branch, ask| plan.next(branch, ask),
+                    git::common,
+                );
+                let on = &locations.on;
                 let asking = |ask: &Ask| matches!(ask, Ask::Asking(_));
                 asked.retain(|branch, ask| on.contains_key(branch) || asking(ask));
                 issues.retain(|branch, ask| on.contains_key(branch) || ask.asking);
@@ -2283,24 +2359,17 @@ pub fn follow(
                 let flow_watched = flow_wake
                     .as_ref()
                     .map_or_else(Vec::new, flows::Wake::watched_pulls);
-                streams.want(&streamed(&on, &asked, &extra_watched, &flow_watched), now);
-                if !tell(&core, &on, &asked, &issues) {
+                streams.want(&streamed(on, &asked, &extra_watched, &flow_watched), now);
+                if !tell(&core, on, &asked, &issues) {
                     return;
                 }
-                let plan = Plan::of(&streams, &nudged, rests);
-                let mut due: Vec<&Branch> = on
-                    .keys()
-                    .filter(|branch| due(&asked, branch, &plan))
-                    .collect();
-                due.sort_by_key(|branch| asked.get(*branch).and_then(|ask| plan.next(branch, ask)));
                 let free = |asked: &HashMap<Branch, Ask>| {
                     ASKS_AT_ONCE.saturating_sub(asked.values().filter(|ask| asking(ask)).count())
                 };
                 if client().backoff_remaining(Resource::GraphQl).is_none() {
-                    let due_all: Vec<Branch> = due.into_iter().cloned().collect();
                     let batched = dispatch_follow_batches(
-                        &due_all,
-                        &on,
+                        &due,
+                        on,
                         &mut asked,
                         &mut nudged,
                         &forks,
@@ -2309,7 +2378,7 @@ pub fn follow(
                         rests,
                     );
                     let remaining_slots = free(&asked);
-                    let singles: Vec<Branch> = due_all
+                    let singles: Vec<Branch> = due
                         .into_iter()
                         .filter(|branch| !batched.contains(branch))
                         .take(remaining_slots)
@@ -2370,7 +2439,7 @@ pub fn follow(
                         };
                         asked.insert(branch, ask);
                     }
-                    ask_issues(&mut issues, &on, (&answer, &wake), rests);
+                    ask_issues(&mut issues, on, (&answer, &wake), rests);
                 }
                 let pulls = asked
                     .values()
@@ -2403,10 +2472,13 @@ pub fn follow(
                 } else {
                     None
                 };
-                let next = match (polls_wait, streams_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let lookup_wait = locations
+                    .retry_at
+                    .map(|at| at.saturating_duration_since(now));
+                let next = [polls_wait, streams_wait, lookup_wait]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 match woken.recv_timeout(next.unwrap_or(rests.settled())) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -2421,6 +2493,23 @@ struct BatchBranchTask {
     dir: Dir,
     head_was: Option<GitOid>,
     had_known_pr: bool,
+}
+
+fn resolve_batch_pull_with(
+    client: &GitHubClient,
+    item: client::CachedPagePull,
+) -> Result<Pulled, GitHubError> {
+    if item.suites_checked || !suites_may_pend(&item.pulled) {
+        return Ok(item.pulled);
+    }
+    let requested_at = Instant::now();
+    let unfinished = checks::asked_suites_checked_with(
+        client,
+        &item.pulled.pull_request.page,
+        &item.pulled.head,
+    )?;
+    client.cache_unfinished_suites(&item.pulled, unfinished, requested_at);
+    Ok(with_unfinished_suites(item.pulled, unfinished))
 }
 
 fn dispatch_follow_batches(
@@ -2506,31 +2595,15 @@ fn dispatch_follow_batches(
                         for task in tasks {
                             let matched = open_pulls
                                 .iter()
-                                .find(|pulled| {
-                                    client::is_same_repo_head(pulled)
-                                        && pulled.head_name == task.branch.1.as_str()
+                                .find(|item| {
+                                    client::is_same_repo_head(&item.pulled)
+                                        && item.pulled.head_name == task.branch.1.as_str()
                                 })
                                 .cloned();
                             let said = match matched {
-                                Some(pulled) => {
-                                    let resolved = if suites_may_pend(&pulled) {
-                                        checks::asked_suites_checked(
-                                            &pulled.pull_request.page,
-                                            &pulled.head,
-                                        )
-                                        .map(|unfinished| {
-                                            with_unfinished_suites(pulled, unfinished)
-                                        })
-                                        .map(|p| Answer::Stayed(Some(p)))
-                                        .map_err(|error| error.to_string())
-                                    } else {
-                                        Ok(Answer::Stayed(Some(pulled)))
-                                    };
-                                    if let Ok(Answer::Stayed(Some(ref p))) = resolved {
-                                        client().cache_pulled(p);
-                                    }
-                                    resolved
-                                }
+                                Some(item) => resolve_batch_pull_with(client(), item)
+                                    .map(|p| Answer::Stayed(Some(p)))
+                                    .map_err(|error| error.to_string()),
                                 None if !has_more
                                     && !task.had_known_pr
                                     && unpoisoned(&forks.of(&task.branch.0))
@@ -2766,16 +2839,94 @@ fn ask_issues(
     }
 }
 
-fn located(branches: &BTreeMap<Dir, said::Said>) -> BTreeMap<Branch, Vec<Dir>> {
-    let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
-    for (dir, branch) in branches {
-        if let git::Common::Of(repository) = git::common(dir) {
-            on.entry((repository, branch.clone()))
-                .or_default()
-                .push(dir.clone());
+struct Locations {
+    retry_after: Duration,
+    seen: BTreeMap<Dir, said::Said>,
+    on: BTreeMap<Branch, Vec<Dir>>,
+    retry_at: Option<Instant>,
+}
+
+impl Locations {
+    fn new(retry_after: Duration) -> Self {
+        Self {
+            retry_after,
+            seen: BTreeMap::new(),
+            on: BTreeMap::new(),
+            retry_at: None,
         }
     }
-    on
+
+    fn polls(
+        &mut self,
+        branches: BTreeMap<Dir, said::Said>,
+        asked: &HashMap<Branch, Ask>,
+        now: Instant,
+        next: impl Fn(&Branch, &Ask) -> Option<Instant>,
+        common: impl FnMut(&Dir) -> git::Common,
+    ) -> Vec<Branch> {
+        let due_at: HashMap<_, _> = asked
+            .iter()
+            .filter_map(|(branch, ask)| {
+                let at = next(branch, ask)?;
+                (at <= now).then_some((branch, at))
+            })
+            .collect();
+        let due = |branch: &Branch| !asked.contains_key(branch) || due_at.contains_key(branch);
+        self.update(branches, due, now, common);
+        let mut polls: Vec<_> = self
+            .on
+            .keys()
+            .filter(|branch| due(branch))
+            .cloned()
+            .collect();
+        polls.sort_by_key(|branch| due_at.get(branch));
+        polls
+    }
+
+    fn update(
+        &mut self,
+        branches: BTreeMap<Dir, said::Said>,
+        due: impl Fn(&Branch) -> bool,
+        now: Instant,
+        mut common: impl FnMut(&Dir) -> git::Common,
+    ) {
+        assert!(branches.len() <= core::FOLLOW_DIRS_MAX);
+        let groups = self.on.len();
+        self.on.retain(|branch, _| !due(branch));
+        if self.on.len() == groups
+            && branches == self.seen
+            && self.retry_at.is_none_or(|at| now < at)
+        {
+            return;
+        }
+
+        let cached: HashMap<_, _> = self
+            .on
+            .iter()
+            .flat_map(|(branch, dirs)| dirs.iter().map(move |dir| (dir, branch)))
+            .collect();
+        let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
+        let mut missing = false;
+        for (dir, name) in &branches {
+            let branch = match cached.get(dir) {
+                Some(&branch) if &branch.1 == name => branch.clone(),
+                _ => match common(dir) {
+                    git::Common::Of(repository) => (repository, name.clone()),
+                    git::Common::NoRepository
+                    | git::Common::BareUnread(_)
+                    | git::Common::Gone
+                    | git::Common::Unsaid(_) => {
+                        missing = true;
+                        continue;
+                    }
+                },
+            };
+            on.entry(branch).or_default().push(dir.clone());
+        }
+        self.retry_at = missing.then(|| Instant::now() + self.retry_after);
+        self.on = on;
+        self.seen = branches;
+    }
 }
 
 fn tell(
@@ -2801,8 +2952,9 @@ fn tell(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::panic;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use lune_domain::flows::GitOid;
@@ -2816,15 +2968,17 @@ mod tests {
     use lune_protocol::linear::LinearIssuePage;
 
     use super::{
-        Answer, Asked, BRANCH_NAME_BYTES_MAX, CLOSES_MAX, Closes, GitHubHeard, GitHubKept,
-        HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Known, Lineage, Others,
-        PullRequestAt, Pulled, RepositoryName, Rests, Said, SelectorError, ViewSelector,
-        ViewedRepository, answered, checks_changed, closes_of, closes_wanted, fork_of, head_said,
-        issue_step, issue_viewed, issued_local, moved_past_tracking, next_of, parse, pull_changes,
-        remember_issue, shown, standing, stored_issue, suites_may_pend, unpoisoned,
-        with_unfinished_suites,
+        Answer, Asked, BRANCH_NAME_BYTES_MAX, BatchOutcome, CLOSES_MAX, CacheLookup, Closes,
+        GitHubClient, GitHubHeard, GitHubKept, HEAD_SETTLES, Heads, IssueAsking, IssueHeard,
+        IssueStep, Known, Lineage, Locations, Others, PullRequestAt, Pulled, RepositoryName, Rests,
+        Said, SelectorError, ViewSelector, ViewedRepository, answered, cached_find_with,
+        checks_changed, client, closes_of, closes_wanted, fork_of, head_said, issue_step,
+        issue_viewed, issued_local, moved_past_tracking, next_of, parse, pull_changes,
+        remember_issue, resolve_batch_pull_with, shown, standing, stored_issue, suites_may_pend,
+        unpoisoned, with_unfinished_suites,
     };
-    use crate::git;
+    use crate::checks;
+    use crate::git::{self, OsDir};
     use crate::journal::Kind;
 
     #[test]
@@ -4172,5 +4326,669 @@ mod tests {
             IssueHeard::None,
             "local-only check clears a repaired config error when changed to GitHub"
         );
+    }
+
+    #[test]
+    fn located_caches_repositories_and_refreshes_only_due_directories() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let dirs: Vec<Dir> = (0..32)
+            .map(|i| Dir::parse(&format!("/tmp/worktree-{i:02}")).unwrap())
+            .collect();
+        let branches: BTreeMap<Dir, said::Said> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| {
+                (
+                    dir.clone(),
+                    said::Said::new(format!("feature-{i:02}")).unwrap(),
+                )
+            })
+            .collect();
+
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        let mut lookups = 0usize;
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| {
+                lookups += 1;
+                git::Common::Of(repo.clone())
+            },
+        );
+        assert_eq!(lookups, dirs.len());
+        assert_eq!(locations.on.len(), dirs.len());
+        let initial = locations.on.clone();
+
+        let mut cycle_lookups = 0usize;
+        for dir in &dirs {
+            let name = &branches[dir];
+            let mut touched = Vec::new();
+            locations.update(
+                branches.clone(),
+                |(_, branch)| branch == name,
+                now,
+                |target| {
+                    cycle_lookups += 1;
+                    touched.push(target.clone());
+                    git::Common::Of(repo.clone())
+                },
+            );
+            assert_eq!(touched, vec![dir.clone()]);
+            assert_eq!(locations.on, initial);
+        }
+        assert_eq!(cycle_lookups, dirs.len());
+    }
+
+    #[test]
+    fn located_refreshes_branch_changes_and_evicts_removed_directories() {
+        let repo_a = OsDir::parse("/tmp/repo-a/.git").unwrap();
+        let repo_b = OsDir::parse("/tmp/repo-b/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/wt-a").unwrap();
+        let dir_b = Dir::parse("/tmp/wt-b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let feat = said::Said::new("feat".to_owned()).unwrap();
+
+        let initial =
+            BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        locations.update(
+            initial,
+            |_| false,
+            now,
+            |dir| {
+                if dir == &dir_a {
+                    git::Common::Of(repo_a.clone())
+                } else {
+                    git::Common::Of(repo_b.clone())
+                }
+            },
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((repo_a.clone(), main.clone()), vec![dir_a.clone()]),
+                ((repo_b.clone(), main.clone()), vec![dir_b.clone()]),
+            ])
+        );
+
+        let moved = BTreeMap::from([(dir_a.clone(), feat.clone()), (dir_b.clone(), main.clone())]);
+        let mut looked_up = Vec::new();
+        locations.update(
+            moved.clone(),
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_a.clone())
+            },
+        );
+        assert_eq!(looked_up, vec![dir_a.clone()]);
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((repo_a.clone(), feat.clone()), vec![dir_a.clone()]),
+                ((repo_b.clone(), main.clone()), vec![dir_b.clone()]),
+            ])
+        );
+
+        let shrunk = BTreeMap::from([(dir_a.clone(), feat.clone())]);
+        let mut looked_up = Vec::new();
+        locations.update(
+            shrunk,
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_a.clone())
+            },
+        );
+        assert_eq!(looked_up, Vec::<Dir>::new());
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([((repo_a.clone(), feat.clone()), vec![dir_a.clone()])])
+        );
+
+        let mut looked_up = Vec::new();
+        locations.update(
+            moved,
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_b.clone())
+            },
+        );
+        assert_eq!(looked_up, vec![dir_b.clone()]);
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([((repo_a, feat), vec![dir_a]), ((repo_b, main), vec![dir_b]),])
+        );
+    }
+
+    #[test]
+    fn located_detects_repository_replacement_on_due_directory() {
+        let old_repo = OsDir::parse("/tmp/old/.git").unwrap();
+        let new_repo = OsDir::parse("/tmp/new/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/wt-a").unwrap();
+        let dir_b = Dir::parse("/tmp/wt-b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+
+        let branches =
+            BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| git::Common::Of(old_repo.clone()),
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([(
+                (old_repo.clone(), main.clone()),
+                vec![dir_a.clone(), dir_b.clone()],
+            )])
+        );
+
+        locations.update(
+            branches,
+            |(repo, name)| repo == &old_repo && name == &main,
+            now,
+            |dir| {
+                if dir == &dir_a {
+                    git::Common::Of(new_repo.clone())
+                } else {
+                    git::Common::Of(old_repo.clone())
+                }
+            },
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((new_repo, main.clone()), vec![dir_a]),
+                ((old_repo, main), vec![dir_b]),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_failed_repository_lookup_retries_even_when_no_branch_is_due() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let bare = OsDir::parse("/tmp/bare.git").unwrap();
+        let dir = Dir::parse("/tmp/wt").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let branches = BTreeMap::from([(dir.clone(), main.clone())]);
+        let now = Instant::now();
+        let rest = Duration::from_secs(120);
+
+        for failure in [
+            git::Common::NoRepository,
+            git::Common::BareUnread(bare),
+            git::Common::Gone,
+            git::Common::Unsaid("failed".to_owned()),
+        ] {
+            let mut locations = Locations::new(rest);
+            locations.update(
+                branches.clone(),
+                |_| false,
+                now,
+                |_| git::Common::Of(repo.clone()),
+            );
+            locations.update(branches.clone(), |_| true, now, |_| failure.clone());
+            assert!(locations.on.is_empty());
+            let retry_at = locations.retry_at.unwrap();
+            assert!(retry_at >= now + rest);
+
+            locations.update(
+                branches.clone(),
+                |_| false,
+                retry_at.checked_sub(Duration::from_nanos(1)).unwrap(),
+                |_| panic!("unrelated wake retried Git early"),
+            );
+            assert!(locations.on.is_empty());
+            assert_eq!(locations.retry_at, Some(retry_at));
+
+            locations.update(
+                branches.clone(),
+                |_| false,
+                retry_at,
+                |_| git::Common::Of(repo.clone()),
+            );
+            assert_eq!(
+                locations.on,
+                BTreeMap::from([((repo.clone(), main.clone()), vec![dir.clone()])])
+            );
+            assert_eq!(locations.retry_at, None);
+        }
+    }
+
+    #[test]
+    fn a_lookup_retry_probes_only_missing_worktrees() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let first = Dir::parse("/tmp/a").unwrap();
+        let second = Dir::parse("/tmp/b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let branches = BTreeMap::from([
+            (first.clone(), main.clone()),
+            (second.clone(), main.clone()),
+        ]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        locations.update(
+            branches.clone(),
+            |_| false,
+            Instant::now(),
+            |dir| {
+                if dir == &first {
+                    git::Common::Gone
+                } else {
+                    git::Common::Of(repo.clone())
+                }
+            },
+        );
+        let key = (repo.clone(), main);
+        assert_eq!(locations.on[&key].as_slice(), std::slice::from_ref(&second));
+
+        locations.update(
+            branches,
+            |_| false,
+            locations.retry_at.unwrap(),
+            |dir| {
+                assert_eq!(dir, &first);
+                git::Common::Of(repo.clone())
+            },
+        );
+        assert_eq!(locations.on[&key], [first, second]);
+        assert_eq!(locations.retry_at, None);
+    }
+
+    #[test]
+    fn a_branch_that_becomes_due_during_lookup_is_relocated_before_dispatch() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let dir = Dir::parse("/tmp/worktree").unwrap();
+        let added = Dir::parse("/tmp/added").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let feature = said::Said::new("feature".to_owned()).unwrap();
+        let old_repo = OsDir::parse("/tmp/old/.git").unwrap();
+        let new_repo = OsDir::parse("/tmp/new/.git").unwrap();
+        let mut branches = BTreeMap::from([(dir.clone(), main.clone())]);
+        let now = Instant::now();
+        let mut locations = Locations::new(Duration::from_mins(2));
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| git::Common::Of(old_repo.clone()),
+        );
+        let resting = super::Ask::Resting(answered(None, Ok(Answer::Stayed(None)), issue_rests()));
+        let mut asked = HashMap::from([((old_repo.clone(), main.clone()), resting)]);
+        let deadline = Cell::new(now + Duration::from_secs(60));
+        let next = |_: &super::Branch, ask: &super::Ask| match ask {
+            super::Ask::Resting(_) => Some(deadline.get()),
+            super::Ask::Asking(_) => None,
+        };
+        branches.insert(added.clone(), feature.clone());
+
+        let polls = locations.polls(branches.clone(), &asked, now, next, |lookup| {
+            assert_eq!(lookup, &added);
+            deadline.set(now);
+            git::Common::Of(old_repo.clone())
+        });
+        let added_branch = (old_repo, feature);
+        assert_eq!(polls.as_slice(), std::slice::from_ref(&added_branch));
+        asked.insert(added_branch, super::Ask::Asking(None));
+        let polls = locations.polls(branches, &asked, now, next, |lookup| {
+            assert_eq!(lookup, &dir);
+            git::Common::Of(new_repo.clone())
+        });
+        assert_eq!(polls, [(new_repo, main)]);
+    }
+
+    struct RecordingBatchTransport {
+        graphql_payload: String,
+        rest_payload: String,
+        graphql_calls: Mutex<usize>,
+        rest_paths: Mutex<Vec<String>>,
+    }
+
+    impl client::Transport for RecordingBatchTransport {
+        fn execute(
+            &self,
+            request: &client::RestRequest<'_>,
+            _limit: Duration,
+        ) -> Result<client::RawResponse, String> {
+            match request {
+                client::RestRequest::GraphQl { .. } => {
+                    *self.graphql_calls.lock().unwrap() += 1;
+                    Ok(client::RawResponse {
+                        status: Some(200),
+                        headers: client::ResponseHeaders::default(),
+                        body: self.graphql_payload.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                        success: true,
+                    })
+                }
+                client::RestRequest::Get { path, .. } => {
+                    self.rest_paths.lock().unwrap().push((*path).to_owned());
+                    Ok(client::RawResponse {
+                        status: Some(200),
+                        headers: client::ResponseHeaders::default(),
+                        body: self.rest_payload.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                        success: true,
+                    })
+                }
+            }
+        }
+    }
+
+    fn batch_pr_node(n: u32, branch: &str, check_suites: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "number": n,
+            "state": "OPEN",
+            "isDraft": false,
+            "url": format!("https://github.com/acme/widget/pull/{n}"),
+            "baseRefName": "main",
+            "headRefName": branch,
+            "headRefOid": format!("{n:040x}"),
+            "author": { "login": "lorenzo" },
+            "headRepository": { "name": "widget" },
+            "headRepositoryOwner": { "login": "acme" },
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "closingIssuesReferences": { "nodes": [] },
+            "commits": {
+                "nodes": [{
+                    "commit": {
+                        "oid": format!("{n:040x}"),
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [{
+                                    "__typename": "CheckRun",
+                                    "name": "test",
+                                    "status": "COMPLETED",
+                                    "conclusion": "SUCCESS",
+                                    "detailsUrl": format!("https://github.com/acme/widget/actions/runs/{n}/job/{n}"),
+                                    "startedAt": "2026-12-14T08:00:00Z",
+                                    "completedAt": "2026-12-14T08:01:00Z",
+                                    "checkSuite": { "workflowRun": { "workflow": { "name": "CI" } } }
+                                }]
+                            }
+                        },
+                        "checkSuites": check_suites
+                    }
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn settled_batch_open_prs_perform_one_graphql_call_and_zero_rest_suite_calls() {
+        let count = 5_u32;
+        let nodes: Vec<serde_json::Value> = (1..=count)
+            .map(|n| {
+                batch_pr_node(
+                    n,
+                    &format!("settled-{n}"),
+                    &serde_json::json!({
+                        "totalCount": 1,
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [{
+                            "status": "COMPLETED",
+                            "app": { "databaseId": 15368, "slug": "github-actions" },
+                            "checkRuns": { "totalCount": 1 }
+                        }]
+                    }),
+                )
+            })
+            .collect();
+        let graphql_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": nodes
+                    }
+                }
+            }
+        })
+        .to_string();
+        let transport = Arc::new(RecordingBatchTransport {
+            graphql_payload,
+            rest_payload: r#"{"total_count":0,"check_suites":[]}"#.to_owned(),
+            graphql_calls: Mutex::new(0),
+            rest_paths: Mutex::new(Vec::new()),
+        });
+        let client = GitHubClient::new(
+            client::BudgetConfig::default(),
+            Arc::clone(&transport) as Arc<dyn client::Transport>,
+        );
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let BatchOutcome::Fetched { pulls, has_more } = client
+            .batch_open_pulls(&repo, "github::follow_batch", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert!(!has_more);
+        assert_eq!(pulls.len(), count as usize);
+
+        for n in 1..=count {
+            let branch = said::Said::new(format!("settled-{n}")).unwrap();
+            let selector = ViewSelector::bare(&branch).unwrap();
+            let CacheLookup::Hit(Some(found)) = cached_find_with(
+                &client,
+                Some(&repo),
+                Some(&selector),
+                None,
+                Duration::from_secs(15),
+            )
+            .unwrap() else {
+                panic!("branch must hit cache");
+            };
+            assert_eq!(
+                found.pull_request.state,
+                State::Open {
+                    draft: false,
+                    checks: Some(lune_protocol::github::Checks {
+                        pending: 0,
+                        failed: 0,
+                        passed: 1,
+                    }),
+                    mergeability: Some(Mergeability::Mergeable),
+                }
+            );
+        }
+
+        for item in pulls {
+            assert!(item.suites_checked);
+            let resolved = resolve_batch_pull_with(&client, item).unwrap();
+            assert_eq!(
+                resolved.pull_request.state,
+                State::Open {
+                    draft: false,
+                    checks: Some(lune_protocol::github::Checks {
+                        pending: 0,
+                        failed: 0,
+                        passed: 1,
+                    }),
+                    mergeability: Some(Mergeability::Mergeable),
+                }
+            );
+        }
+
+        assert_eq!(*transport.graphql_calls.lock().unwrap(), 1);
+        assert!(
+            transport.rest_paths.lock().unwrap().is_empty(),
+            "settled PRs with inline checkSuites must make zero REST check-suites calls"
+        );
+    }
+
+    #[test]
+    fn truncated_check_suites_fall_back_to_rest_and_update_pending() {
+        let graphql_payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [
+                            batch_pr_node(
+                                1,
+                                "truncated-find",
+                                &serde_json::json!({
+                                    "totalCount": 2,
+                                    "pageInfo": { "hasNextPage": true },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                }),
+                            ),
+                            batch_pr_node(
+                                2,
+                                "truncated-follow",
+                                &serde_json::json!({
+                                    "totalCount": checks::SUITES_MAX + 1,
+                                    "pageInfo": { "hasNextPage": false },
+                                    "nodes": [{
+                                        "status": "COMPLETED",
+                                        "app": { "databaseId": 15368, "slug": "github-actions" },
+                                        "checkRuns": { "totalCount": 1 }
+                                    }]
+                                }),
+                            ),
+                        ]
+                    }
+                }
+            }
+        })
+        .to_string();
+        let rest_payload = serde_json::json!({
+            "total_count": 2,
+            "check_suites": [
+                {
+                    "status": "completed",
+                    "latest_check_runs_count": 1,
+                    "app": { "id": 15368, "slug": "github-actions" }
+                },
+                {
+                    "status": "queued",
+                    "latest_check_runs_count": 0,
+                    "app": { "id": 15368, "slug": "github-actions" }
+                }
+            ]
+        })
+        .to_string();
+        let transport = Arc::new(RecordingBatchTransport {
+            graphql_payload,
+            rest_payload,
+            graphql_calls: Mutex::new(0),
+            rest_paths: Mutex::new(Vec::new()),
+        });
+        let client = GitHubClient::new(
+            client::BudgetConfig::default(),
+            Arc::clone(&transport) as Arc<dyn client::Transport>,
+        );
+        let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+
+        let BatchOutcome::Fetched { pulls, .. } = client
+            .batch_open_pulls(&repo, "github::follow_batch", Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected BatchOutcome::Fetched");
+        };
+        assert_eq!(pulls.len(), 2);
+        assert!(!pulls[0].suites_checked);
+        assert!(!pulls[1].suites_checked);
+
+        let branch = said::Said::new("truncated-find".to_owned()).unwrap();
+        let selector = ViewSelector::bare(&branch).unwrap();
+        let CacheLookup::Hit(Some(found)) = cached_find_with(
+            &client,
+            Some(&repo),
+            Some(&selector),
+            None,
+            Duration::from_secs(15),
+        )
+        .unwrap() else {
+            panic!("PR 1 must hit cache and fall back to REST");
+        };
+        assert_eq!(
+            found.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 1,
+                    failed: 0,
+                    passed: 1,
+                }),
+                mergeability: Some(Mergeability::Mergeable),
+            }
+        );
+
+        let follow_resolved = resolve_batch_pull_with(&client, pulls[1].clone()).unwrap();
+        assert_eq!(
+            follow_resolved.pull_request.state,
+            State::Open {
+                draft: false,
+                checks: Some(lune_protocol::github::Checks {
+                    pending: 1,
+                    failed: 0,
+                    passed: 1,
+                }),
+                mergeability: Some(Mergeability::Mergeable),
+            }
+        );
+
+        let selector = ViewSelector::Pull(found.pull_request.number());
+        let CacheLookup::Hit(Some(by_page)) = cached_find_with(
+            &client,
+            Some(&repo),
+            Some(&selector),
+            None,
+            Duration::from_secs(15),
+        )
+        .unwrap() else {
+            panic!("resolved suites must be cached by PR number")
+        };
+        assert_eq!(by_page, found);
+
+        let old = &pulls[1].pulled;
+        let page = &old.pull_request.page;
+        client.cache_unfinished_suites(old, 2, Instant::now());
+        assert_eq!(
+            client
+                .cached_pull_by_page(page, Duration::from_secs(15))
+                .unwrap()
+                .pulled,
+            follow_resolved
+        );
+        client.invalidate_pull(page);
+        client.cache_unfinished_suites(old, 2, Instant::now());
+        assert!(
+            client
+                .cached_pull_by_page(page, Duration::from_secs(15))
+                .is_none()
+        );
+        assert!(
+            client
+                .cached_pull_by_branch(&repo, &old.head_name, Duration::from_secs(15))
+                .is_none()
+        );
+
+        assert_eq!(*transport.graphql_calls.lock().unwrap(), 1);
+        let rest_paths = transport.rest_paths.lock().unwrap();
+        assert_eq!(rest_paths.len(), 2);
+        assert!(rest_paths[0].contains("/check-suites?per_page=100"));
+        assert!(rest_paths[1].contains("/check-suites?per_page=100"));
     }
 }

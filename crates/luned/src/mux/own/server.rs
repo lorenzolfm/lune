@@ -1009,7 +1009,7 @@ fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
     Ok((stream, peer.pid().and_then(Pid::from_raw)))
 }
 
-fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
+fn opens(cwd: &Dir, runs: Runs<'_>, codex_worktree: Option<&Dir>) -> api::Opens {
     let cwd = cwd.as_str().to_owned();
     let launch = match runs {
         Runs::Shell(shell) => api::opens::Launch::Direct(api::opens::Direct {
@@ -1047,6 +1047,7 @@ fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
     };
     api::Opens {
         cwd,
+        codex_worktree: codex_worktree.map(|dir| dir.as_str().to_owned()),
         launch: Some(launch),
     }
 }
@@ -1316,7 +1317,17 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        Self::made_in_worktree(cwd, runs, None, tag, size)
+    }
+
+    pub(crate) fn made_in_worktree(
+        cwd: &Dir,
+        runs: Runs<'_>,
+        codex_worktree: Option<&Dir>,
+        tag: Tag,
+        size: Size,
+    ) -> Result<TerminalKey, Failure> {
+        let opens = opens(cwd, runs, codex_worktree);
         let (columns, rows) = size.get();
         let size = Some(api::Size {
             columns: columns.into(),
@@ -1343,6 +1354,18 @@ impl Terminals {
 
     pub fn tags(&self) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
         tags_of(listed()?)
+    }
+
+    pub fn ensure_answering(&self) -> Result<(), Failure> {
+        let _ = on_started(|server| {
+            server.ask(|mut client| async move { client.info(api::InfoRequest {}).await })
+        })?;
+        Ok(())
+    }
+
+    pub fn terminal(&self, wanted: TerminalKey) -> Result<Option<Terminal>, Failure> {
+        let (map, _, _) = terminals(listed()?);
+        Ok(map.get(&wanted).cloned())
     }
 
     pub async fn typed(&self, pastes: &[(TerminalKey, &Line)]) -> Result<(), Failure> {
@@ -1446,7 +1469,7 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        let opens = opens(cwd, runs, None);
         let (columns, rows) = size.get();
         let request = api::NewTerminalRequest {
             opens: Some(opens),
