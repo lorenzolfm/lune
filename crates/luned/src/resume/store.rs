@@ -75,6 +75,7 @@ pub struct StoredResume {
     pub source: RecordSource,
     pub record: OwnedResumeRecord,
     pub attempt: ResumeAttempt,
+    pub was_working: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +154,16 @@ struct DiskEntry {
     reported_at_secs: u64,
     reported_at_nanos: u32,
     attempt: ResumeAttempt,
+    #[serde(default, skip_serializing_if = "is_false")]
+    was_working: bool,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference"
+)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 enum StoreState {
@@ -262,6 +273,28 @@ impl ResumeStore {
         self.records().and_then(|records| records.get(&terminal))
     }
 
+    #[must_use]
+    pub fn has_working_pending(&self) -> bool {
+        self.records().is_some_and(|records| {
+            records
+                .values()
+                .any(|stored| !stored.attempt.is_tried() && stored.was_working)
+        })
+    }
+
+    #[must_use]
+    pub fn working_pending_views(&self) -> BTreeSet<ViewId> {
+        self.records()
+            .map(|records| {
+                records
+                    .iter()
+                    .filter(|(_, stored)| !stored.attempt.is_tried() && stored.was_working)
+                    .map(|(&view, _)| view)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn all(&self) -> Option<&BTreeMap<ViewId, StoredResume>> {
@@ -308,22 +341,32 @@ impl ResumeStore {
         source: RecordSource,
         record: OwnedResumeRecord,
     ) -> Result<(), String> {
+        self.upsert_working(terminal, source, record, false)
+    }
+
+    pub fn upsert_working(
+        &mut self,
+        terminal: ViewId,
+        source: RecordSource,
+        record: OwnedResumeRecord,
+        was_working: bool,
+    ) -> Result<(), String> {
         let next = match &mut self.state {
             StoreState::Unkept(why) => return Err(why.clone()),
             #[cfg(test)]
             StoreState::Memory(records) => {
-                if is_same_pending(records.get(&terminal), source, &record) {
+                if is_same_pending(records.get(&terminal), source, &record, was_working) {
                     return Ok(());
                 }
-                insert_bounded(records, terminal, source, record);
+                insert_bounded(records, terminal, source, record, was_working);
                 return Ok(());
             }
             StoreState::Kept { records, .. } => {
-                if is_same_pending(records.get(&terminal), source, &record) {
+                if is_same_pending(records.get(&terminal), source, &record, was_working) {
                     return Ok(());
                 }
                 let mut next = records.clone();
-                insert_bounded(&mut next, terminal, source, record);
+                insert_bounded(&mut next, terminal, source, record, was_working);
                 next
             }
         };
@@ -340,6 +383,7 @@ impl ResumeStore {
                     return Err(MarkTriedError::AlreadyTried);
                 }
                 entry.attempt = ResumeAttempt::Tried;
+                entry.was_working = false;
                 return Ok(());
             }
             StoreState::Kept { records, .. } => {
@@ -350,6 +394,7 @@ impl ResumeStore {
                 let mut next = records.clone();
                 let next_entry = next.get_mut(&terminal).expect("checked entry exists");
                 next_entry.attempt = ResumeAttempt::Tried;
+                next_entry.was_working = false;
                 next
             }
         };
@@ -432,12 +477,14 @@ fn is_same_pending(
     existing: Option<&StoredResume>,
     source: RecordSource,
     record: &OwnedResumeRecord,
+    was_working: bool,
 ) -> bool {
     let candidate = record.as_record();
     existing.is_some_and(|existing| {
         let kept = existing.record.as_record();
         existing.attempt == ResumeAttempt::Pending
             && existing.source == source
+            && existing.was_working == was_working
             && kept.pid() == candidate.pid()
             && kept.proc_start() == candidate.proc_start()
             && kept.argv() == candidate.argv()
@@ -452,6 +499,7 @@ fn insert_bounded(
     terminal: ViewId,
     source: RecordSource,
     record: OwnedResumeRecord,
+    was_working: bool,
 ) {
     let is_new = !records.contains_key(&terminal);
     if is_new && records.len() >= VIEWS_MAX {
@@ -473,6 +521,7 @@ fn insert_bounded(
             source,
             record,
             attempt: ResumeAttempt::Pending,
+            was_working,
         },
     );
     assert!(records.len() <= VIEWS_MAX);
@@ -671,6 +720,9 @@ fn load_file(path: &Path, our_uid: u32) -> Result<LoadedFile, String> {
 }
 
 fn parse_disk_entry(entry: DiskEntry) -> Option<StoredResume> {
+    if entry.attempt.is_tried() && entry.was_working {
+        return None;
+    }
     let pid = ProcessPid::parse(entry.pid).ok()?;
     let proc_start = ProcStart::parse(entry.proc_start).ok()?;
     let process_name = ProcessName::parse(entry.process_name).ok()?;
@@ -708,6 +760,7 @@ fn parse_disk_entry(entry: DiskEntry) -> Option<StoredResume> {
         source: entry.source,
         record,
         attempt: entry.attempt,
+        was_working: entry.was_working,
     })
 }
 
@@ -738,6 +791,10 @@ fn write_file(path: &Path, records: &BTreeMap<ViewId, StoredResume>) -> io::Resu
 
     let mut disk_records = BTreeMap::new();
     for (&terminal, stored) in records {
+        assert!(
+            !stored.attempt.is_tried() || !stored.was_working,
+            "a tried resume record is never marked working"
+        );
         let record = stored.record.as_record();
         let cwd = record.cwd().map(|source| match source {
             ResumeCwdSource::Explicit(dir) => DiskCwd::Explicit(dir.as_str().to_owned()),
@@ -760,6 +817,7 @@ fn write_file(path: &Path, records: &BTreeMap<ViewId, StoredResume>) -> io::Resu
                 reported_at_secs: reported_at.secs(),
                 reported_at_nanos: reported_at.nanos(),
                 attempt: stored.attempt,
+                was_working: stored.was_working,
             },
         );
     }
@@ -1058,6 +1116,22 @@ mod tests {
                     "reported_at_secs": u64::MAX,
                     "reported_at_nanos": 0u32,
                     "attempt": "pending"
+                },
+                "3": {
+                    "source": "osc7577",
+                    "pid": 43,
+                    "proc_start": "99",
+                    "uid": uid,
+                    "process_name": "claude",
+                    "process_exe": null,
+                    "process_argv": null,
+                    "placement": "shell_hosted",
+                    "argv": ["claude", "--resume", "abc"],
+                    "cwd": { "kind": "explicit", "path": "/tmp" },
+                    "reported_at_secs": 1800000000u64,
+                    "reported_at_nanos": 0u32,
+                    "attempt": "tried",
+                    "was_working": true
                 }
             }
         });
@@ -1072,6 +1146,6 @@ mod tests {
 
         let (loaded, warning) = ResumeStore::open_at(file);
         assert!(loaded.all().unwrap().is_empty());
-        assert!(warning.unwrap().contains("discarded 2"));
+        assert!(warning.unwrap().contains("discarded 3"));
     }
 }

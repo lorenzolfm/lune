@@ -105,6 +105,7 @@ impl Listeners {
         let ended = mem::replace(&mut *locked(&self.0), Children::Ended);
         if let Children::Running(live) = ended {
             for (_, live) in live {
+                super::client::shared().set_stream_listening(live.page.url(), false);
                 stop(live.alone);
             }
         }
@@ -219,6 +220,7 @@ impl Streams {
             unwanted
         };
         for live in self.children.live(unwanted).unwrap_or_default() {
+            super::client::shared().set_stream_listening(live.page.url(), false);
             stop(live.alone);
         }
         self.retries.retain(|url, _| is_wanted(url));
@@ -258,22 +260,29 @@ impl Streams {
                     live.told.listening.swap(false, Ordering::AcqRel);
                     live.page.clone()
                 })?;
+                super::client::shared().set_stream_listening(page.url(), true);
+                super::client::shared().invalidate_pull(&page);
                 self.retries.remove(page.url());
                 self.off = None;
                 Some(page)
             }
             Heard::Detached => {
-                self.children.of(id, |live| {
+                if let Some(page) = self.children.of(id, |live| {
                     live.told.detached.swap(false, Ordering::AcqRel);
-                });
+                    live.page.clone()
+                }) {
+                    super::client::shared().set_stream_listening(page.url(), false);
+                }
                 None
             }
             Heard::Event => self.children.of(id, |live| {
                 live.told.event.store(false, Ordering::Release);
+                super::client::shared().invalidate_pull(&live.page);
                 live.page.clone()
             }),
             Heard::Ended(failure) => {
                 if let Some(ended) = self.children.remove(id) {
+                    super::client::shared().set_stream_listening(ended.page.url(), false);
                     stop(ended.alone);
                     self.failed(&ended.page, failure, now);
                 }
@@ -613,15 +622,19 @@ fn locked(children: &Mutex<Children>) -> MutexGuard<'_, Children> {
 #[cfg(test)]
 mod tests {
     use std::io::{self, Read};
-    use std::sync::mpsc;
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use lune_protocol::github::PullPage;
+    use lune_domain::flows::GitOid;
+    use lune_protocol::github::{PullPage, PullRequest, State};
 
     use super::{
-        EVENTS, Failure, LINE_BYTES_MAX, Line, OFF, RETRY_FIRST, SAID_LINE_CHARS_MAX, Stderr,
-        Streams, Wanted, each_line, event_said, failure,
+        EVENTS, Failure, Heard, LINE_BYTES_MAX, Line, Live, OFF, RETRY_FIRST, SAID_LINE_CHARS_MAX,
+        Stderr, Streams, Told, Wanted, each_line, event_said, failure,
     };
+    use crate::github::{Closes, Pulled, RepositoryName, client};
+    use crate::program::Alone;
 
     fn said(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
@@ -861,5 +874,91 @@ mod tests {
             None,
             "off deadline already checked must not spin-wake"
         );
+    }
+
+    #[test]
+    fn hearing_listening_invalidates_cached_pull_and_ignores_stale_ids() {
+        let (tell, _answers) = mpsc::channel();
+        let (wake, _woken) = mpsc::sync_channel(1);
+        let mut streams = Streams::new(tell, wake);
+        let page =
+            PullPage::parse("https://github.com/owner/streams-listening-cache-invalidation/pull/7")
+                .unwrap();
+        let repo = RepositoryName::of_page(&page);
+        let pulled = Pulled {
+            pull_request: PullRequest {
+                page: page.clone(),
+                state: State::Open {
+                    draft: false,
+                    checks: None,
+                    mergeability: None,
+                },
+                stale: false,
+            },
+            base_name: "main".to_owned(),
+            head_name: "fix".to_owned(),
+            head: GitOid::parse("abcabcabcabcabcabcabcabcabcabcabcabcabca").unwrap(),
+            author: None,
+            head_repository: Some(repo.clone()),
+            mergeable: lune_domain::flows::Mergeable::Unknown,
+            merge_state: lune_domain::flows::MergeStateStatus::Unknown,
+            closes: Closes::default(),
+            statuses_pending: false,
+        };
+        let ttl = Duration::from_secs(15);
+        client::shared().cache_pulled(&pulled);
+        assert!(client::shared().cached_pull_by_page(&page, ttl).is_some());
+        assert!(
+            client::shared()
+                .cached_pull_by_branch(&repo, &pulled.head_name, ttl)
+                .is_some()
+        );
+
+        let now = Instant::now();
+        streams.failed(&page, Failure::Broke("reset".to_owned()), now);
+        streams.failed(&page, Failure::Refused("HTTP 403".to_owned()), now);
+        assert!(streams.troubles().next().is_some());
+
+        let mut command = Command::new("cat");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let alone = Alone::started(&mut command).unwrap();
+        let id = 42;
+        streams.children.live(|live| {
+            live.insert(
+                page.url().to_owned(),
+                Live {
+                    id,
+                    page: page.clone(),
+                    told: Arc::new(Told::default()),
+                    alone,
+                },
+            );
+        });
+
+        assert_eq!(streams.heard(id + 1, Heard::Listening, now), None);
+        assert!(!client::shared().is_stream_listening(&page));
+        assert!(client::shared().cached_pull_by_page(&page, ttl).is_some());
+        assert!(
+            client::shared()
+                .cached_pull_by_branch(&repo, &pulled.head_name, ttl)
+                .is_some()
+        );
+
+        assert_eq!(streams.heard(id, Heard::Listening, now), Some(page.clone()));
+        assert!(client::shared().is_stream_listening(&page));
+        assert!(client::shared().cached_pull_by_page(&page, ttl).is_none());
+        assert!(
+            client::shared()
+                .cached_pull_by_branch(&repo, &pulled.head_name, ttl)
+                .is_none()
+        );
+        assert!(streams.troubles().next().is_none());
+
+        streams.children.end();
+        assert!(!client::shared().is_stream_listening(&page));
+        client::shared().invalidate_pull(&page);
     }
 }

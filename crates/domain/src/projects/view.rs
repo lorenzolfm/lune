@@ -31,12 +31,38 @@ impl fmt::Display for TerminalViewId {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Role {
+    ProjectOrchestrator,
+    MainOrchestrator,
+}
+
+impl Role {
+    pub fn of_api(role: i32) -> Result<Option<Role>, String> {
+        match api::TerminalRole::try_from(role) {
+            Ok(api::TerminalRole::Unspecified) => Ok(None),
+            Ok(api::TerminalRole::ProjectOrchestrator) => Ok(Some(Role::ProjectOrchestrator)),
+            Ok(api::TerminalRole::MainOrchestrator) => Ok(Some(Role::MainOrchestrator)),
+            Err(_) => Err(format!("a terminal role {role} this lune does not know")),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> api::TerminalRole {
+        match self {
+            Role::ProjectOrchestrator => api::TerminalRole::ProjectOrchestrator,
+            Role::MainOrchestrator => api::TerminalRole::MainOrchestrator,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     id: TerminalViewId,
     folder: Dir,
     runs: Runs,
     name: Option<Name>,
+    role: Option<Role>,
 }
 
 impl Terminal {
@@ -47,6 +73,7 @@ impl Terminal {
             folder,
             runs,
             name: None,
+            role: None,
         }
     }
 
@@ -66,6 +93,16 @@ impl Terminal {
     }
 
     #[must_use]
+    pub fn roled(self, role: Option<Role>) -> Terminal {
+        Terminal { role, ..self }
+    }
+
+    #[must_use]
+    pub fn role(&self) -> Option<Role> {
+        self.role
+    }
+
+    #[must_use]
     pub fn folder(&self) -> &Dir {
         &self.folder
     }
@@ -82,6 +119,10 @@ impl Terminal {
 
     pub(super) fn renamed(&mut self, name: Option<Name>) {
         self.name = name;
+    }
+
+    pub(super) fn set_role(&mut self, role: Option<Role>) {
+        self.role = role;
     }
 }
 

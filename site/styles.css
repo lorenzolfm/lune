@@ -8,6 +8,7 @@
   --cyan: #86e1fc;
 
   --mute: #a7a3c2;
+  --border-interactive: #7c77a3;
 
   --ink-deep: #14131e;
   --header-bg: rgba(28, 27, 41, 0.86);
@@ -95,8 +96,7 @@ a {
 }
 
 .site-header {
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 50;
   background-color: var(--header-bg);
   backdrop-filter: blur(12px);
@@ -105,11 +105,13 @@ a {
 }
 
 .header-inner {
-  height: 64px;
+  min-height: 64px;
+  padding-block: 12px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px 16px;
 }
 
 .brand {
@@ -139,8 +141,9 @@ a {
 
 .site-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 24px;
+  gap: 8px 24px;
   font-size: 0.875rem;
 }
 
@@ -155,8 +158,15 @@ a {
   color: var(--text);
 }
 
-section[id] {
-  scroll-margin-top: 80px;
+@media (min-width: 40em) and (min-height: 24em) {
+  html {
+    scroll-padding-top: max(80px, 5rem);
+  }
+
+  .site-header {
+    position: sticky;
+    top: 0;
+  }
 }
 
 .hero {
@@ -173,6 +183,7 @@ section[id] {
   font-weight: 800;
   line-height: 1.12;
   letter-spacing: -0.03em;
+  overflow-wrap: break-word;
   color: var(--text);
 }
 
@@ -200,7 +211,7 @@ section[id] {
   gap: 12px;
   max-width: 100%;
   background-color: var(--surface);
-  border: 1px solid var(--raised);
+  border: 1px solid var(--border-interactive);
   border-radius: var(--radius-lg);
   padding: 8px 8px 8px 16px;
 }
@@ -344,7 +355,7 @@ section[id] {
 .mode-tab {
   min-height: 36px;
   padding: 8px 14px;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-interactive);
   border-radius: var(--radius-md);
   background-color: transparent;
   color: var(--mute);
@@ -352,16 +363,18 @@ section[id] {
   font-size: 0.8125rem;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 150ms ease, color 150ms ease;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
 }
 
 .mode-tab:hover {
   color: var(--text);
   background-color: var(--lifted);
+  border-color: var(--mute);
 }
 
 .mode-tab[aria-selected="true"] {
   background-color: var(--mauve);
+  border-color: var(--mauve);
   color: var(--ink);
 }
 
@@ -384,12 +397,19 @@ section[id] {
 }
 
 .mode-keys {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-family: var(--font-mono);
   font-size: 0.75rem;
+}
+
+.mode-keys li {
+  display: flex;
 }
 
 .mode-keys kbd {
@@ -434,11 +454,13 @@ section[id] {
 
 .capabilities-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 
 .capability-card {
+  min-width: 0;
+  overflow-wrap: break-word;
   background-color: var(--surface);
   border: 1px solid var(--lifted);
   border-radius: var(--radius-lg);
@@ -499,17 +521,18 @@ section[id] {
 @media (min-width: 768px) {
   .modes-card {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 24px;
   }
 
   .mode-tabs {
-    flex-shrink: 0;
+    max-width: 100%;
   }
 
   .mode-panel {
-    flex: 1;
+    flex: 1 1 14rem;
   }
 
   .capabilities-grid {
@@ -521,13 +544,18 @@ section[id] {
 @media (min-width: 1024px) {
   .mode-panel {
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 20px;
   }
 
+  .mode-description {
+    flex: 1 1 12rem;
+  }
+
   .mode-keys {
-    flex-shrink: 0;
+    max-width: 100%;
     justify-content: flex-end;
   }
 }
@@ -538,7 +566,7 @@ section[id] {
   }
 
   .site-nav {
-    gap: 16px;
+    gap: 8px 16px;
   }
 
   .hero {
@@ -563,14 +591,40 @@ section[id] {
 
   .mode-tabs {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
     gap: 6px;
   }
 
   .mode-tab {
-    padding: 8px 6px;
+    padding: 8px 10px;
     text-align: center;
+  }
+}
+
+@media (forced-colors: active) {
+  .install-bar {
+    border: 1px solid CanvasText;
+  }
+
+  .btn-primary {
+    border: 1px solid CanvasText;
+  }
+
+  .mode-tab {
+    border: 1px solid CanvasText;
+  }
+
+  .mode-tab:hover {
+    border-color: Highlight;
+  }
+
+  .mode-tab[aria-selected="true"] {
+    background-color: Highlight;
+    border-color: Highlight;
+    color: HighlightText;
+    outline-color: CanvasText;
+    forced-color-adjust: none;
   }
 }
 

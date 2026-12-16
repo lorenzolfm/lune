@@ -884,15 +884,36 @@ fn running_build(pid: Option<Pid>) -> Option<release::Build> {
     release::Build::of(&running.said.version, running.said.built)
 }
 
+fn peer_gone_on_connect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+    )
+}
+
+fn peer_gone_on_cred(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotConnected | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+    )
+}
+
 pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
-    let (first, pid) = match UnixStream::connect(socket).await {
-        Ok(stream) => mine(stream)?,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
+    let stream = match UnixStream::connect(socket).await {
+        Ok(stream) => stream,
+        Err(error) if peer_gone_on_connect(&error) => {
+            heard_ran(None);
+            return Ok(Reached::Unreached);
+        }
+        Err(error) => return Err(error),
+    };
+    let (first, pid) = match mine(stream) {
+        Ok(matched) => matched,
+        Err(error) if peer_gone_on_cred(&error) => {
             heard_ran(None);
             return Ok(Reached::Unreached);
         }
@@ -904,7 +925,7 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
         gone: gone.clone(),
     };
     let first = Arc::new(Mutex::new(Some(first)));
-    let channel = Endpoint::from_static("http://lune-mux")
+    let channel = match Endpoint::from_static("http://lune-mux")
         .connect_timeout(CONNECT)
         .initial_stream_window_size(STREAM_WINDOW)
         .initial_connection_window_size(CONNECTION_WINDOW)
@@ -916,7 +937,14 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
             }
         }))
         .await
-        .map_err(io::Error::other)?;
+    {
+        Ok(channel) => channel,
+        Err(_) if gone.is() => {
+            heard_ran(None);
+            return Ok(Reached::Unreached);
+        }
+        Err(error) => return Err(io::Error::other(error)),
+    };
     if pid.is_some() && running_pid() == pid {
         heard_ran(Some(Ran {
             pid,
@@ -955,6 +983,14 @@ pub(super) async fn connect(socket: &Path) -> io::Result<Reached> {
             }
         }
         Err(status) if status.code() == Code::Unimplemented => None,
+        Err(status)
+            if gone.is()
+                && (status.code() == Code::Unavailable
+                    || std::error::Error::source(&status).is_some()) =>
+        {
+            heard_ran(None);
+            return Ok(Reached::Unreached);
+        }
         Err(status) => return Err(io::Error::other(Reply::of(&status).to_string())),
     };
     heard_ran(Some(Ran {
@@ -973,7 +1009,7 @@ fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
     Ok((stream, peer.pid().and_then(Pid::from_raw)))
 }
 
-fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
+fn opens(cwd: &Dir, runs: Runs<'_>, codex_worktree: Option<&Dir>) -> api::Opens {
     let cwd = cwd.as_str().to_owned();
     let launch = match runs {
         Runs::Shell(shell) => api::opens::Launch::Direct(api::opens::Direct {
@@ -1011,6 +1047,7 @@ fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
     };
     api::Opens {
         cwd,
+        codex_worktree: codex_worktree.map(|dir| dir.as_str().to_owned()),
         launch: Some(launch),
     }
 }
@@ -1280,7 +1317,17 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        Self::made_in_worktree(cwd, runs, None, tag, size)
+    }
+
+    pub(crate) fn made_in_worktree(
+        cwd: &Dir,
+        runs: Runs<'_>,
+        codex_worktree: Option<&Dir>,
+        tag: Tag,
+        size: Size,
+    ) -> Result<TerminalKey, Failure> {
+        let opens = opens(cwd, runs, codex_worktree);
         let (columns, rows) = size.get();
         let size = Some(api::Size {
             columns: columns.into(),
@@ -1307,6 +1354,18 @@ impl Terminals {
 
     pub fn tags(&self) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
         tags_of(listed()?)
+    }
+
+    pub fn ensure_answering(&self) -> Result<(), Failure> {
+        let _ = on_started(|server| {
+            server.ask(|mut client| async move { client.info(api::InfoRequest {}).await })
+        })?;
+        Ok(())
+    }
+
+    pub fn terminal(&self, wanted: TerminalKey) -> Result<Option<Terminal>, Failure> {
+        let (map, _, _) = terminals(listed()?);
+        Ok(map.get(&wanted).cloned())
     }
 
     pub async fn typed(&self, pastes: &[(TerminalKey, &Line)]) -> Result<(), Failure> {
@@ -1410,7 +1469,7 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        let opens = opens(cwd, runs, None);
         let (columns, rows) = size.get();
         let request = api::NewTerminalRequest {
             opens: Some(opens),
@@ -2066,6 +2125,66 @@ mod tests {
         goes.join().unwrap();
         let listed = listed.unwrap_or_else(|failure| panic!("no terminals listed: {failure}"));
         assert!(listed.is_empty(), "a lune-mux gone lists no terminals");
+    }
+
+    #[test]
+    fn a_lune_mux_that_closes_before_accepting_is_unreached() {
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let tasks = crate::tasks::shared();
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join(SOCKET);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let reached = tasks.block_on(async {
+            let mut connecting = pin!(connect(&socket));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(
+                connecting.as_mut().poll(&mut cx).is_pending(),
+                "connect waits for the peer before returning"
+            );
+            drop(listener);
+            connecting.await
+        });
+        assert!(
+            matches!(reached, Ok(Reached::Unreached)),
+            "a listener dropped during connect is unreached, got: {}",
+            match reached {
+                Ok(Reached::Unreached) => "Unreached".to_owned(),
+                Ok(Reached::Matched(_)) => "Matched".to_owned(),
+                Ok(Reached::Incompatible(it)) => format!("Incompatible({it})"),
+                Err(error) => format!("Err({error})"),
+            }
+        );
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(
+                peer_gone_on_connect(&io::Error::from(kind)),
+                "{kind:?} on connect means the peer is gone"
+            );
+        }
+        assert!(
+            !peer_gone_on_connect(&io::Error::from(ErrorKind::PermissionDenied)),
+            "permission errors are not hidden as unreached"
+        );
+        for kind in [
+            ErrorKind::NotConnected,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(
+                peer_gone_on_cred(&io::Error::from(kind)),
+                "{kind:?} on peer_cred means the peer is gone"
+            );
+        }
+        assert!(
+            !peer_gone_on_cred(&io::Error::from(ErrorKind::PermissionDenied)),
+            "foreign uid refusal is not hidden as unreached"
+        );
     }
 
     #[test]

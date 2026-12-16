@@ -3,8 +3,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Came, Core, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName, Landed,
-    Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
+    At, Came, Core, Explained, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName,
+    Landed, Listed, Marked, Model, NonZeroDuration, Observer, Order, Plan, Pruned, Reached, Rebase,
     Refusals, Step, Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched,
     Worktree, gathered, waits,
 };
@@ -33,8 +33,12 @@ impl Observer for Told {
         let _ = self.0.lock().unwrap().send(Heard::Changed(telling));
     }
 
-    fn lost(&self, why: String) {
-        let _ = self.0.lock().unwrap().send(Heard::Lost(why));
+    fn lost(&self, why: Explained) {
+        let _ = self
+            .0
+            .lock()
+            .unwrap()
+            .send(Heard::Lost(why.diagnostic().to_owned()));
     }
 }
 
@@ -113,7 +117,7 @@ impl Phone {
         Watched {
             luned: self.name.clone(),
             reached: Reached::Unreached {
-                why: "luned is out of reach".to_owned(),
+                why: Explained::plain("luned is out of reach"),
                 since: None,
             },
             known,
@@ -253,7 +257,7 @@ fn names(model: &Model) -> Vec<&str> {
 
 fn refused<T: std::fmt::Debug>(answered: Result<T, Unanswered>) -> String {
     match answered {
-        Err(Unanswered::Refused { why }) => why,
+        Err(Unanswered::Refused { why }) => why.summary,
         answered => panic!("luned refuses it: {answered:?}"),
     }
 }
@@ -1410,6 +1414,69 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             &self,
             _: Request<api::UnwatchReviewRequest>,
         ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn start_orchestrator(
+            &self,
+            _: Request<api::StartOrchestratorRequest>,
+        ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: Request<api::StopOrchestratorRequest>,
+        ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: Request<api::ListOrchestratorsRequest>,
+        ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn note_journal(
+            &self,
+            _: Request<api::NoteJournalRequest>,
+        ) -> Result<Response<api::NoteJournalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn need_you(
+            &self,
+            _: Request<api::NeedYouRequest>,
+        ) -> Result<Response<api::NeedYouResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn need_done(
+            &self,
+            _: Request<api::NeedDoneRequest>,
+        ) -> Result<Response<api::NeedDoneResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn list_needs(
+            &self,
+            _: Request<api::ListNeedsRequest>,
+        ) -> Result<Response<api::ListNeedsResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn talk_brief(
+            &self,
+            _: Request<api::TalkBriefRequest>,
+        ) -> Result<Response<api::TalkBriefResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn note_input(
+            &self,
+            _: Request<api::NoteInputRequest>,
+        ) -> Result<Response<()>, Status> {
             Err(Status::unimplemented("unused"))
         }
 
