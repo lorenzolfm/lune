@@ -1290,8 +1290,6 @@ mod tests {
             step_total: 4,
             stage_label: "tigerstyle".to_owned(),
             badge: "2/4 tigerstyle".to_owned(),
-            badge_kind: api::FlowBadgeKind::Running.into(),
-            pause_reason: None,
             detail: None,
             active_view: Some(21),
             resume_session: None,
@@ -1302,11 +1300,8 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: Some("tigerstyle".to_owned()),
             stage_skills: vec!["tigerstyle".to_owned()],
-            taken_over: false,
-            notice_dismissed: false,
-            status: None,
+            status: Some(api::flow_summary::Status::Running(())),
             step_limits: None,
-            stopping_for_take_over: false,
             landing: false,
             since_secs: None,
         };
@@ -1339,9 +1334,9 @@ mod tests {
         bad_mode.mode = api::FlowMode::Unspecified.into();
         assert!(FlowRow::of_api(&bad_mode).is_err());
 
-        let mut bad_badge = valid();
-        bad_badge.badge_kind = api::FlowBadgeKind::Unspecified.into();
-        assert!(FlowRow::of_api(&bad_badge).is_err());
+        let mut missing_status = valid();
+        missing_status.status = None;
+        assert!(FlowRow::of_api(&missing_status).is_err());
 
         let mut zero_view = valid();
         zero_view.active_view = Some(0);
@@ -1372,25 +1367,17 @@ mod tests {
         control_name.flow_name = "bad\x1bname".to_owned();
         assert!(FlowRow::of_api(&control_name).is_err());
 
-        let mut running_with_reason = valid();
-        running_with_reason.pause_reason = Some(api::FlowPauseReason::UserPaused.into());
-        assert!(FlowRow::of_api(&running_with_reason).is_err());
-
-        let mut paused_without_reason = valid();
-        paused_without_reason.badge_kind = api::FlowBadgeKind::Paused.into();
-        assert!(FlowRow::of_api(&paused_without_reason).is_err());
-
-        let mut unspecified_reason = paused_without_reason.clone();
-        unspecified_reason.pause_reason = Some(api::FlowPauseReason::Unspecified.into());
-        assert!(FlowRow::of_api(&unspecified_reason).is_err());
-
-        let mut paused = paused_without_reason;
-        paused.pause_reason = Some(api::FlowPauseReason::DirtyTree.into());
+        let mut paused = valid();
+        paused.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+        }));
         let row = FlowRow::of_api(&paused).unwrap();
         assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
 
         let mut confirming = valid();
-        confirming.badge_kind = api::FlowBadgeKind::ConfirmMerge.into();
+        confirming.status = Some(api::flow_summary::Status::ConfirmMerge(()));
         assert_eq!(
             FlowRow::of_api(&confirming).unwrap().status,
             FlowStatus::ConfirmMerge
@@ -1442,19 +1429,15 @@ mod tests {
         duplicate_skills.stage_skills = vec!["tigerstyle".to_owned(), "tigerstyle".to_owned()];
         assert!(FlowRow::of_api(&duplicate_skills).is_err());
 
-        let mut running_taken_over = valid();
-        running_taken_over.taken_over = true;
-        assert!(FlowRow::of_api(&running_taken_over).is_err());
-
         let mut paused_taken_over = paused.clone();
-        paused_taken_over.taken_over = true;
+        paused_taken_over.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: true,
+            notice_dismissed: false,
+        }));
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
         assert!(!row.status.is_notice_dismissed());
-
-        let mut running_dismissed = valid();
-        running_dismissed.notice_dismissed = true;
-        assert!(FlowRow::of_api(&running_dismissed).is_err());
 
         let mut running_with_dismiss = valid();
         running_with_dismiss
@@ -1473,18 +1456,26 @@ mod tests {
         );
 
         let mut dismissed_with_dismiss = paused_with_dismiss;
-        dismissed_with_dismiss.notice_dismissed = true;
+        dismissed_with_dismiss.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::DirtyTree.into(),
+                taken_over: false,
+                notice_dismissed: true,
+            }));
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
-        let mut paused_dismissed = paused.clone();
-        paused_dismissed.notice_dismissed = true;
+        let mut paused_dismissed = paused;
+        paused_dismissed.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: true,
+        }));
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
         assert!(!row.status.needs_you());
         assert_eq!(row.status.hue(), lune_protocol::moonlight::Hue::Mute);
 
         let mut structured = valid();
-        structured.badge_kind = api::FlowBadgeKind::Unspecified.into();
         structured.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
             reason: api::FlowPauseReason::StepFailed.into(),
             taken_over: true,
@@ -1510,14 +1501,10 @@ mod tests {
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
 
         let mut stopping_take_over = valid();
-        stopping_take_over.stopping_for_take_over = true;
+        stopping_take_over.status = Some(api::flow_summary::Status::StoppingTakeOver(()));
         let row = FlowRow::of_api(&stopping_take_over).unwrap();
         assert!(row.status.is_stopping_for_take_over());
         assert!(!row.status.is_taken_over());
-
-        let mut paused_stopping = paused;
-        paused_stopping.stopping_for_take_over = true;
-        assert!(FlowRow::of_api(&paused_stopping).is_err());
 
         let mut bad_limits = valid();
         bad_limits.step_limits = Some(api::FlowStepLimits {
