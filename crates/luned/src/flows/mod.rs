@@ -8948,8 +8948,9 @@ mod tests {
         h.actor.sweep_at(now, t0 + 101, &h.worker_tx);
 
         let mut received = Vec::new();
+        let patience = lune_waits::Patience::begun();
         for _ in 2..=count {
-            let done = lune_waits::heard("selector check worker replies", &h.worker_rx);
+            let done = patience.heard("selector check worker replies", &h.worker_rx);
             assert!(matches!(done.report, WorkerReport::SelectorCheck(_)));
             received.push(done);
         }
@@ -9149,8 +9150,9 @@ mod tests {
         let listed = list_rx.blocking_recv().unwrap();
         assert_eq!(listed.flows.len(), count as usize);
 
+        let patience = lune_waits::Patience::begun();
         for _ in 1..=count {
-            let done = lune_waits::heard("batch PR poll worker replies", &h.worker_rx);
+            let done = patience.heard("batch PR poll worker replies", &h.worker_rx);
             assert!(matches!(done.report, WorkerReport::PrPoll(_)));
             h.actor.handle_worker_done_at(done, t0 + 101, &h.worker_tx);
         }
