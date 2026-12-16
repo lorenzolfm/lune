@@ -1,0 +1,13 @@
+[nix]
+systems = ["x86_64-linux"]
+
+[[steps]]
+name = "breaking"
+[steps.nix_shell]
+command = ["bash", "-euc", '''
+if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
+  echo "Skipping protocol comparison because GARIMPO_BASE_SHA is unset or empty."
+  exit 0
+fi
+exec dev lint --breaking "$GARIMPO_BASE_SHA"
+''']
