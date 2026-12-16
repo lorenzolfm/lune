@@ -3,11 +3,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use transcribe_cpp::{Model, RunOptions, Session, SessionOptions, Stream, StreamOptions};
+use transcribe_cpp::{
+    Model, RunOptions, Session, SessionOptions, Stream, StreamOptions, StreamUpdate,
+};
 
 use crate::echo::Echo;
 use crate::mic::{self, Mic};
-use crate::over::{self, Over};
+use crate::over::{self, Over, PreRoll};
 
 const TAIL: Duration = Duration::from_millis(200);
 
@@ -33,7 +35,8 @@ const UNSPOKEN: Duration = Duration::from_secs(30);
 
 const _: () = assert!(PAUSE.as_millis() > TAIL.as_millis());
 const _: () = assert!(UNSPOKEN.as_secs() < LONGEST.as_secs());
-const _: () = assert!(PREROLL > 0);
+const _: () = assert!(PREROLL >= STRETCH);
+const _: () = assert!(mic::RATE.is_multiple_of(1000));
 
 const THREADS: usize = 16;
 
@@ -114,18 +117,18 @@ fn heard(
     };
     said(Hearing::Listening);
     let mut started = Instant::now();
-    let (mut gate, mut batch) = (Gate::new(), Vec::new());
+    let mut mic = Some(mic);
     let mut leveled: Option<Instant> = None;
     let mut off: Option<Instant> = None;
-    let mut pause = Pause::default();
-    let mut waiting =
-        (ends == Ends::Over).then(|| (Over::new(mode), over::PreRoll::new(over::PREROLL)));
-    loop {
+    let mut waiting = (ends == Ends::Over).then(|| (Over::new(mode), PreRoll::new(over::PREROLL)));
+    let next = |pause: &Pause| loop {
+        if mic.is_none() {
+            return heard.try_iter().next().transpose();
+        }
         match stop.try_recv() {
             Ok(()) => {
                 if waiting.is_some() {
-                    drop(mic);
-                    return Ok(String::new());
+                    return Ok(None);
                 }
                 off.get_or_insert_with(|| Instant::now() + TAIL);
             }
@@ -137,7 +140,11 @@ fn heard(
             || now - started >= LONGEST
             || (waiting.is_none() && pause.over(ends, started, now))
         {
-            break;
+            if waiting.is_some() {
+                return Ok(None);
+            }
+            drop(mic.take());
+            continue;
         }
         let samples = match heard.recv_timeout(LOOK) {
             Ok(samples) => samples?,
@@ -161,113 +168,59 @@ fn heard(
         } else {
             samples
         };
-        if gate.push(&incoming, now, &mut batch) != GateStep::Opened {
-            continue;
-        }
-        let mut stream = open_stream(session)?;
-        let mut fed = batch.len();
-        if let Some(words) = feed(&mut stream, &batch)? {
-            gate.heard_words(&words);
-            pause.heard(&words, now);
-            said(Hearing::Words(words));
-        }
-        batch.clear();
-        let expired = loop {
-            match stop.try_recv() {
-                Ok(()) => {
-                    off.get_or_insert_with(|| Instant::now() + TAIL);
-                }
-                Err(TryRecvError::Disconnected) => return Err("given up".to_owned()),
-                Err(TryRecvError::Empty) => {}
-            }
-            let now = Instant::now();
-            if off.is_some_and(|off| now >= off)
-                || now - started >= LONGEST
-                || pause.over(ends, started, now)
-            {
-                break false;
-            }
-            if gate.expire(now) {
-                batch.clear();
-                break true;
-            }
-            let samples = match heard.recv_timeout(LOOK) {
-                Ok(samples) => samples?,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err("the microphone went".to_owned());
-                }
-            };
-            if leveled.is_none_or(|leveled| now - leveled >= LEVEL) {
-                said(Hearing::Level(level(&samples)));
-                leveled = Some(now);
-            }
-            gate.push(&samples, now, &mut batch);
-            if batch.len() >= BATCH {
-                fed += batch.len();
-                if let Some(words) = feed(&mut stream, &batch)? {
-                    gate.heard_words(&words);
-                    pause.heard(&words, now);
-                    said(Hearing::Words(words));
-                }
-                batch.clear();
-            }
-        };
-        if !expired {
-            drop(mic);
-            let ended = Instant::now();
-            for samples in heard.try_iter().flatten() {
-                gate.push(&samples, ended, &mut batch);
-            }
-            return finish(&mut stream, &mut batch, fed, ends, said);
-        }
-    }
-    drop(mic);
-    if waiting.is_some() {
-        return Ok(String::new());
-    }
-    let ended = Instant::now();
-    for samples in heard.try_iter().flatten() {
-        gate.push(&samples, ended, &mut batch);
-    }
-    if !gate.heard() {
-        return match ends {
-            Ends::Asked => Err(UNHEARD.to_owned()),
-            Ends::Paused | Ends::Over => Ok(String::new()),
-        };
-    }
-    if !gate.active() {
-        return match ends {
-            Ends::Asked => Err("the speech model made out no words".to_owned()),
-            Ends::Paused | Ends::Over => Ok(String::new()),
-        };
-    }
-    let mut stream = open_stream(session)?;
-    finish(&mut stream, &mut batch, 0, ends, said)
+        return Ok(Some(incoming));
+    };
+    transcribe(session, ends, said, next)
 }
 
-fn open_stream(session: &mut Session) -> Result<Stream<'_>, String> {
-    session
-        .stream(&RunOptions::default(), &StreamOptions::default())
-        .map_err(|error| format!("the speech model does not start: {error}"))
+fn transcribe(
+    session: &mut Session,
+    ends: Ends,
+    said: &dyn Fn(Hearing),
+    mut next: impl FnMut(&Pause) -> Result<Option<Vec<f32>>, String>,
+) -> Result<String, String> {
+    let mut gate = Gate::new();
+    while let Some(samples) = next(&Pause::default())? {
+        let Some(mut turn) = gate.onset(&samples) else {
+            continue;
+        };
+        let mut stream = session
+            .stream(&RunOptions::default(), &StreamOptions::default())
+            .map_err(|error| format!("the speech model does not start: {error}"))?;
+        loop {
+            if turn.fed == 0 || turn.batch.len() >= BATCH {
+                let update = turn.feed(&mut stream, said)?;
+                if turn.expired(&update) {
+                    break;
+                }
+            }
+            let Some(samples) = next(&turn.pause)? else {
+                return finish(&mut stream, turn, ends, said);
+            };
+            turn.push(&samples);
+        }
+    }
+    match ends {
+        Ends::Asked if !gate.loudest.heard() => Err(UNHEARD.to_owned()),
+        Ends::Asked => Err("the speech model made out no words".to_owned()),
+        Ends::Paused | Ends::Over => Ok(String::new()),
+    }
 }
 
 fn finish(
     stream: &mut Stream<'_>,
-    batch: &mut Vec<f32>,
-    fed: usize,
+    mut turn: Turn<'_>,
     ends: Ends,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
-    batch.resize(
-        batch.len() + SHORTEST.saturating_sub(fed + batch.len()),
-        0.0,
-    );
-    if !batch.is_empty()
-        && let Some(words) = feed(stream, batch)?
-    {
-        said(Hearing::Words(words));
+    let minimum = SHORTEST.saturating_sub(turn.fed);
+    if turn.batch.len() < minimum {
+        turn.batch.resize(minimum, 0.0);
     }
+    if !turn.batch.is_empty() {
+        turn.feed(stream, said)?;
+    }
+    assert!(turn.fed >= SHORTEST);
     stream
         .finalize()
         .map_err(|error| format!("the speech model failed: {error}"))?;
@@ -296,18 +249,6 @@ fn load(model: &SpeechFile) -> Result<Session, String> {
     };
     let session = model.session_with(&options);
     session.map_err(|error| format!("the speech model does not start: {error}"))
-}
-
-fn feed(stream: &mut Stream<'_>, samples: &[f32]) -> Result<Option<String>, String> {
-    assert!(
-        !samples.is_empty(),
-        "the speech model is fed no empty batch"
-    );
-    let update = stream
-        .feed(samples)
-        .map_err(|error| format!("the speech model failed: {error}"))?;
-    let changed = update.committed_changed || update.tentative_changed;
-    Ok(changed.then(|| stream.text().display()))
 }
 
 #[derive(Debug, Default)]
@@ -351,6 +292,7 @@ struct Loudest {
 
 impl Loudest {
     fn hear(&mut self, samples: &[f32]) -> bool {
+        assert!(self.summed < STRETCH);
         let mut loud = false;
         for sample in samples {
             self.sum += sample * sample;
@@ -373,76 +315,9 @@ impl Loudest {
 }
 
 #[derive(Debug)]
-struct PreRoll {
-    samples: Vec<f32>,
-    head: usize,
-    capacity: usize,
-}
-
-impl PreRoll {
-    fn new(capacity: usize) -> Self {
-        Self {
-            samples: Vec::with_capacity(capacity),
-            head: 0,
-            capacity,
-        }
-    }
-
-    fn push(&mut self, samples: &[f32]) {
-        if self.capacity == 0 {
-            return;
-        }
-        if samples.len() >= self.capacity {
-            self.samples.clear();
-            self.samples
-                .extend_from_slice(&samples[samples.len() - self.capacity..]);
-            self.head = 0;
-            return;
-        }
-        let free = self.capacity - self.samples.len();
-        let fill = free.min(samples.len());
-        self.samples.extend_from_slice(&samples[..fill]);
-        for &sample in &samples[fill..] {
-            self.samples[self.head] = sample;
-            self.head += 1;
-            if self.head == self.capacity {
-                self.head = 0;
-            }
-        }
-    }
-
-    fn drain_into(&mut self, out: &mut Vec<f32>) {
-        let (newest, oldest) = self.samples.split_at(self.head);
-        out.extend_from_slice(oldest);
-        out.extend_from_slice(newest);
-        self.samples.clear();
-        self.head = 0;
-    }
-
-    fn clear(&mut self) {
-        self.samples.clear();
-        self.head = 0;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GateStep {
-    Idle,
-    Opened,
-    Active,
-}
-
-#[derive(Debug)]
-enum GateState {
-    Idle,
-    Active { loud_at: Instant, words: bool },
-}
-
-#[derive(Debug)]
 struct Gate {
     loudest: Loudest,
     preroll: PreRoll,
-    state: GateState,
 }
 
 impl Gate {
@@ -450,63 +325,80 @@ impl Gate {
         Self {
             loudest: Loudest::default(),
             preroll: PreRoll::new(PREROLL),
-            state: GateState::Idle,
         }
     }
 
-    fn push(&mut self, samples: &[f32], now: Instant, out: &mut Vec<f32>) -> GateStep {
-        let loud = self.loudest.hear(samples);
-        match &mut self.state {
-            GateState::Idle => {
-                if loud {
-                    self.preroll.drain_into(out);
-                    out.extend_from_slice(samples);
-                    self.state = GateState::Active {
-                        loud_at: now,
-                        words: false,
-                    };
-                    GateStep::Opened
-                } else {
-                    self.preroll.push(samples);
-                    GateStep::Idle
-                }
+    fn onset(&mut self, samples: &[f32]) -> Option<Turn<'_>> {
+        if !self.loudest.hear(samples) {
+            self.preroll.push(samples);
+            return None;
+        }
+        let mut batch = self.preroll.take_recent(PREROLL);
+        assert!(batch.len() <= PREROLL);
+        batch.extend_from_slice(samples);
+        assert!(batch.len() >= STRETCH);
+        Some(Turn {
+            gate: self,
+            loud_until: batch.len(),
+            batch,
+            fed: 0,
+            pause: Pause::default(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Turn<'a> {
+    gate: &'a mut Gate,
+    batch: Vec<f32>,
+    fed: usize,
+    loud_until: usize,
+    pause: Pause,
+}
+
+impl Turn<'_> {
+    fn push(&mut self, samples: &[f32]) {
+        self.batch.extend_from_slice(samples);
+        if self.pause.changed.is_none() {
+            self.gate.preroll.push(samples);
+            if self.gate.loudest.hear(samples) {
+                self.loud_until = self.fed + self.batch.len();
             }
-            GateState::Active { loud_at, .. } => {
-                if loud {
-                    *loud_at = now;
-                }
-                out.extend_from_slice(samples);
-                GateStep::Active
-            }
         }
     }
 
-    fn heard_words(&mut self, words: &str) {
-        if !words.trim().is_empty()
-            && let GateState::Active { words, .. } = &mut self.state
-        {
-            *words = true;
+    fn feed(
+        &mut self,
+        stream: &mut Stream<'_>,
+        said: &dyn Fn(Hearing),
+    ) -> Result<StreamUpdate, String> {
+        assert!(
+            !self.batch.is_empty(),
+            "the speech model is fed no empty batch"
+        );
+        let update = stream
+            .feed(&self.batch)
+            .map_err(|error| format!("the speech model failed: {error}"))?;
+        self.advance();
+        if update.committed_changed || update.tentative_changed {
+            let words = stream.text().display();
+            self.pause.heard(&words, Instant::now());
+            said(Hearing::Words(words));
         }
+        Ok(update)
     }
 
-    fn expire(&mut self, now: Instant) -> bool {
-        if let GateState::Active { loud_at, words } = self.state
-            && !words
-            && now.saturating_duration_since(loud_at) >= PAUSE
-        {
-            self.state = GateState::Idle;
-            self.preroll.clear();
-            return true;
-        }
-        false
+    fn advance(&mut self) {
+        self.fed += self.batch.len();
+        self.batch.clear();
+        assert!(self.loud_until <= self.fed);
     }
 
-    fn heard(&self) -> bool {
-        self.loudest.heard()
-    }
-
-    fn active(&self) -> bool {
-        matches!(self.state, GateState::Active { .. })
+    fn expired(&self, update: &StreamUpdate) -> bool {
+        assert!(self.batch.is_empty(), "expiry follows a complete feed");
+        let loud_until_ms = self.loud_until.div_ceil(mic::RATE as usize / 1000);
+        self.pause.changed.is_none()
+            && update.audio_committed_ms >= loud_until_ms as i64 + PAUSE.as_millis() as i64
     }
 }
 
@@ -588,118 +480,109 @@ mod tests {
 
     #[test]
     fn thirty_seconds_of_silence_never_opens_the_gate() {
-        let started = Instant::now();
         let mut gate = Gate::new();
-        let mut batch = Vec::new();
         let quiet = vec![0.0; BATCH];
-        let mut feeds = 0usize;
-        let batches = UNSPOKEN.as_secs() as usize * 10;
-        for index in 0..batches {
-            let now = started + Duration::from_millis(index as u64 * 100);
-            assert!(!gate.expire(now));
-            let step = gate.push(&quiet, now, &mut batch);
-            if step != GateStep::Idle {
-                feeds += 1;
-            }
+        for _ in 0..UNSPOKEN.as_secs() as usize * mic::RATE as usize / BATCH {
+            assert!(gate.onset(&quiet).is_none());
         }
-        assert_eq!(feeds, 0);
-        assert_eq!(batch, [] as [f32; 0]);
-        assert!(!gate.active());
-        assert!(!gate.heard());
-        assert_eq!(gate.preroll.samples.capacity(), PREROLL);
+        assert!(!gate.loudest.heard());
+        assert_eq!(gate.preroll.take_recent(usize::MAX).len(), PREROLL);
     }
 
     #[test]
     fn speech_onset_flushes_preroll_in_order_before_the_triggering_batch() {
-        let started = Instant::now();
-        let mut gate = Gate::new();
-        let mut batch = Vec::new();
-        let quiet_chunks: Vec<f32> = (0..(PREROLL + BATCH))
-            .map(|index| (index as f32) * 1e-7)
+        let quiet: Vec<f32> = (0..PREROLL + BATCH)
+            .map(|index| index as f32 * 1e-7)
             .collect();
-        for (offset, chunk) in quiet_chunks.chunks(BATCH).enumerate() {
-            let now = started + Duration::from_millis(offset as u64 * 100);
-            assert_eq!(gate.push(chunk, now, &mut batch), GateStep::Idle);
+        for lead in [&quiet[..BATCH], &quiet[..]] {
+            let mut gate = Gate::new();
+            for chunk in lead.chunks(BATCH) {
+                assert!(gate.onset(chunk).is_none());
+            }
+            let onset = tone(0.1, 0.1);
+            let turn = gate.onset(&onset).unwrap();
+            let kept = &lead[lead.len().saturating_sub(PREROLL)..];
+            assert_eq!(&turn.batch[..kept.len()], kept);
+            assert_eq!(&turn.batch[kept.len()..], onset.as_slice());
         }
-        assert_eq!(batch, [] as [f32; 0]);
-        assert_eq!(gate.preroll.samples.capacity(), PREROLL);
+    }
 
+    #[test]
+    fn the_first_complete_window_opens_without_padding_or_losing_a_sample() {
+        let mut gate = Gate::new();
+        let word = tone(0.1, 0.03);
+        let (lead, last) = word.split_at(STRETCH - 1);
+        assert!(gate.onset(lead).is_none());
+        assert!(!gate.loudest.heard());
+        let turn = gate.onset(last).unwrap();
+        assert_eq!(turn.batch, word);
+        assert_eq!(turn.loud_until, STRETCH);
+        assert_eq!(turn.fed, 0);
+        assert!(turn.pause.changed.is_none());
+    }
+
+    #[test]
+    fn an_energy_window_spanning_expiry_reopens_with_both_halves() {
+        let mut gate = Gate::new();
+        let mut turn = gate.onset(&tone(0.1, 0.03)).unwrap();
+        turn.advance();
+        let word = tone(0.1, 0.03);
+        let (first, last) = word.split_at(STRETCH / 2);
+        turn.push(&vec![0.0; 110 * STRETCH]);
+        turn.push(first);
+        turn.advance();
+        let update = StreamUpdate {
+            audio_committed_ms: 2080,
+            ..StreamUpdate::default()
+        };
+        assert!(turn.expired(&update));
+        let reopened = gate.onset(last).unwrap();
+        assert_eq!(reopened.batch.len(), PREROLL + last.len());
+        assert_eq!(&reopened.batch[PREROLL - first.len()..], word.as_slice());
+    }
+
+    #[test]
+    fn short_speech_waits_for_words_buffered_past_the_first_decode() {
+        let mut gate = Gate::new();
+        let mut turn = gate.onset(&tone(0.1, 0.1)).unwrap();
+        let mut update = StreamUpdate::default();
+        turn.advance();
+        assert!(!turn.expired(&update));
+        turn.push(&vec![0.0; 2 * mic::RATE as usize]);
+        turn.advance();
+        update.audio_committed_ms = 1040;
+        assert!(!turn.expired(&update));
+        turn.push(&vec![0.0; 11 * BATCH]);
+        turn.advance();
+        update.audio_committed_ms = 2080;
+        turn.pause.heard("stop", Instant::now());
+        assert!(!turn.expired(&update));
+    }
+
+    #[test]
+    fn transient_noise_expires_only_after_decoded_quiet_and_keeps_the_next_onset() {
+        let mut gate = Gate::new();
+        let mut turn = gate.onset(&tone(0.1, 0.03)).unwrap();
+        turn.advance();
+        turn.pause.heard(" ", Instant::now());
+        turn.push(&vec![0.0; 66 * STRETCH]);
+        turn.push(&tone(0.1, 0.03));
+        turn.advance();
+        let mut update = StreamUpdate {
+            audio_committed_ms: 2040,
+            ..StreamUpdate::default()
+        };
+        assert!(!turn.expired(&update));
+        let lead = vec![0.001; 15 * BATCH];
+        turn.push(&lead);
+        turn.advance();
+        update.audio_committed_ms += PAUSE.as_millis() as i64 - 1;
+        assert!(!turn.expired(&update));
+        update.audio_committed_ms += 1;
+        assert!(turn.expired(&update));
         let onset = tone(0.1, 0.1);
-        let at = started + Duration::from_millis(500);
-        assert_eq!(gate.push(&onset, at, &mut batch), GateStep::Opened);
-        assert!(gate.active());
-        assert!(gate.heard());
-        assert_eq!(batch.len(), PREROLL + onset.len());
-        assert_eq!(
-            &batch[..PREROLL],
-            &quiet_chunks[quiet_chunks.len() - PREROLL..]
-        );
-        assert_eq!(&batch[PREROLL..], onset.as_slice());
-    }
-
-    #[test]
-    fn onset_with_partial_preroll_keeps_every_preceding_sample() {
-        let started = Instant::now();
-        let mut gate = Gate::new();
-        let mut batch = Vec::new();
-        let lead = vec![1e-6; BATCH];
-        assert_eq!(gate.push(&lead, started, &mut batch), GateStep::Idle);
-        let onset = tone(0.1, 0.05);
-        assert_eq!(
-            gate.push(&onset, started + Duration::from_millis(100), &mut batch),
-            GateStep::Opened
-        );
-        assert_eq!(batch.len(), lead.len() + onset.len());
-        assert_eq!(&batch[..lead.len()], lead.as_slice());
-        assert_eq!(&batch[lead.len()..], onset.as_slice());
-    }
-
-    #[test]
-    fn transient_noise_without_words_returns_the_gate_to_idle_after_hangover() {
-        let started = Instant::now();
-        let mut gate = Gate::new();
-        let mut batch = Vec::new();
-        let tap = tone(0.1, 0.03);
-        let quiet = vec![0.0; BATCH];
-
-        assert_eq!(gate.push(&tap, started, &mut batch), GateStep::Opened);
-        batch.clear();
-
-        let before = started + PAUSE.saturating_sub(Duration::from_millis(100));
-        assert!(!gate.expire(before));
-        assert_eq!(gate.push(&quiet, before, &mut batch), GateStep::Active);
-        batch.clear();
-
-        let after = started + PAUSE;
-        assert!(gate.expire(after));
-        assert!(!gate.active());
-        assert!(gate.heard());
-        assert_eq!(
-            gate.push(&quiet, after + Duration::from_millis(100), &mut batch),
-            GateStep::Idle
-        );
-        assert_eq!(batch, [] as [f32; 0]);
-
-        let speech = tone(0.1, 0.1);
-        assert_eq!(
-            gate.push(&speech, after + Duration::from_millis(200), &mut batch),
-            GateStep::Opened
-        );
-        assert_eq!(batch.len(), quiet.len() + speech.len());
-    }
-
-    #[test]
-    fn recognized_words_keep_the_gate_active_past_hangover() {
-        let started = Instant::now();
-        let mut gate = Gate::new();
-        let mut batch = Vec::new();
-        let speech = tone(0.1, 0.1);
-
-        assert_eq!(gate.push(&speech, started, &mut batch), GateStep::Opened);
-        gate.heard_words("   ");
-        assert!(!gate.expire(started + PAUSE.saturating_sub(Duration::from_millis(100))));
-        gate.heard_words("stop");
-        assert!(!gate.expire(started + PAUSE * 3));
-        assert!(gate.active());
+        let turn = gate.onset(&onset).unwrap();
+        assert_eq!(&turn.batch[..PREROLL], &lead[lead.len() - PREROLL..]);
+        assert_eq!(&turn.batch[PREROLL..], onset.as_slice());
     }
 }
