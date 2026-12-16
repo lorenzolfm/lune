@@ -25,7 +25,7 @@ use crossterm::event::{
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
-use lune_diff::viewer::{CommentBatch, CommentBuffer, CommentId};
+use lune_diff::viewer::{CommentBatch, CommentBuffer};
 use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
@@ -409,7 +409,6 @@ pub enum Event {
         on: Machine,
         worktree: WorktreeId,
         label: String,
-        ids: Vec<CommentId>,
         result: Result<(), String>,
     },
     Nameable {
@@ -1284,6 +1283,12 @@ enum Over {
 
 const WORKTREE_COMMENTS_MAX: usize = 64;
 
+#[derive(Default)]
+struct WorktreeComments {
+    current: CommentBuffer,
+    sending: Option<CommentBuffer>,
+}
+
 #[derive(Debug)]
 struct CommentTargetPicker {
     on: Machine,
@@ -1433,13 +1438,13 @@ impl CommentTargetPicker {
                 let status_text = format!("  {}", target.status);
                 lines.push(Line::from(vec![
                     Span::styled(marker, Style::new().fg(moonlight::CYAN).bg(bg)),
-                    Span::styled(target.label.clone(), label_style),
+                    Span::styled(format!("#{} {}", target.key.id, target.label), label_style),
                     Span::styled(status_text, Style::new().fg(moonlight::MUTE).bg(bg)),
                 ]));
             }
         }
         lines.extend(footer);
-        let count = self.batch.ids.len();
+        let count = self.batch.snapshot().len();
         let noun = if count == 1 { "comment" } else { "comments" };
         let right = format!("{count} {noun}");
         let _ = box_room.draw(buffer, "Send comments to agent", &right, &lines);
@@ -3017,7 +3022,7 @@ pub struct App {
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
-    worktree_comments: HashMap<(Machine, WorktreeId), CommentBuffer>,
+    worktree_comments: HashMap<(Machine, WorktreeId), WorktreeComments>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
     last_moment: Moment,
@@ -4357,7 +4362,7 @@ impl Runner {
                         worktree,
                         key,
                         label.clone(),
-                        batch.clone(),
+                        batch,
                         &self.events,
                     )
                 });
@@ -4367,7 +4372,6 @@ impl Runner {
                             on,
                             worktree,
                             label,
-                            ids: batch.ids,
                             result: Err(why),
                         },
                         now,
@@ -5670,7 +5674,13 @@ impl App {
                 let why = format!("talk: what you said was not sent: {why}");
                 self.notice_at(Level::Error, why, now);
             }
-            Effect::SendDiffComments { label, .. } => {
+            Effect::SendDiffComments {
+                on,
+                worktree,
+                label,
+                ..
+            } => {
+                self.finish_comment_send(&on, worktree, false);
                 let why = format!("could not send comments to {label}: {why}");
                 self.notice_at(Level::Error, why, now);
             }
@@ -6239,7 +6249,18 @@ impl App {
             Event::Shown(number, heard) => {
                 let laid = matches!(heard, luned::Heard::Laid { .. });
                 let heeded = self.pane.with_viewed_mut(|right| {
-                    (right.number() == number).then(|| right.heard(heard))
+                    (right.number() == number).then(|| {
+                        let heeded = right.heard(heard);
+                        if laid
+                            && right.has_review()
+                            && let Some(state) = self
+                                .worktree_comments
+                                .get(&(right.machine().clone(), right.worktree()))
+                        {
+                            right.set_review_comments(&state.current);
+                        }
+                        heeded
+                    })
                 });
                 let mut dirty = match heeded.flatten() {
                     Some(heeded) => self.heeded(heeded, now.system),
@@ -6303,13 +6324,7 @@ impl App {
                     .pane
                     .with_viewed_mut(|right| {
                         if *right.machine() == on && right.worktree() == worktree {
-                            let mut changed = right.diff_loaded(worktree, &loaded, revision);
-                            if let Some(comments) =
-                                self.worktree_comments.get(&(on.clone(), worktree))
-                            {
-                                changed |= right.set_review_comments(comments);
-                            }
-                            changed
+                            right.diff_loaded(worktree, &loaded, revision)
                         } else {
                             false
                         }
@@ -7129,31 +7144,12 @@ impl App {
                 on,
                 worktree,
                 label,
-                ids,
                 result,
             } => {
+                let count = self.finish_comment_send(&on, worktree, result.is_ok());
                 match result {
                     Ok(()) => {
-                        let count = ids.len();
                         let noun = if count == 1 { "comment" } else { "comments" };
-                        let key = (on.clone(), worktree);
-                        if let Some(buffer) = self.worktree_comments.get_mut(&key) {
-                            let _ = buffer.remove_ids(&ids);
-                            if buffer.is_empty() {
-                                self.worktree_comments.remove(&key);
-                            }
-                        }
-                        if let Some(open) = &mut self.diff_panel
-                            && open.source.matches(&on)
-                            && open.worktree == worktree
-                        {
-                            let _ = open.panel.remove_sent_comments(&ids);
-                        }
-                        let _ = self.pane.with_viewed_mut(|right| {
-                            if *right.machine() == on && right.worktree() == worktree {
-                                let _ = right.remove_sent_review_comments(&ids);
-                            }
-                        });
                         self.notice_at(Level::Info, format!("sent {count} {noun} to {label}"), now);
                     }
                     Err(why) => {
@@ -8015,9 +8011,6 @@ impl App {
                                 .diff_panel
                                 .as_mut()
                                 .is_some_and(|open| open.panel.paste(&text));
-                            if pasted {
-                                self.sync_comments_from_diff_panel();
-                            }
                             pasted | left
                         }
                         OpenHolder::Terminal(_) | OpenHolder::Log(_) => left,
@@ -8161,13 +8154,19 @@ impl App {
                             batch,
                         } => {
                             self.give(self.pane.side(), None, now.system);
-                            self.queue_effect(Effect::SendDiffComments {
-                                on,
-                                worktree,
-                                key: target.key,
-                                label: target.label,
-                                batch,
-                            });
+                            if self
+                                .sidebar
+                                .worktree_agents(&on, worktree)
+                                .iter()
+                                .any(|agent| agent.key == target.key && agent.pid == target.pid)
+                            {
+                                self.queue_comment_send(on, worktree, target, batch);
+                            } else {
+                                self.sidebar.notify(
+                                    Level::Warn,
+                                    "selected agent left this worktree — comments kept".to_owned(),
+                                );
+                            }
                         }
                     }
                     return true;
@@ -8382,15 +8381,24 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
-                let (on, worktree, action) = {
+                let (on, worktree, action, changed) = {
                     let open = self
                         .diff_panel
                         .as_mut()
                         .expect("the diff panel holds the keys");
-                    let action = open.panel.key(key);
-                    (open.source.machine(), open.worktree, action)
+                    let before = open.panel.comments().revision();
+                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                        || self
+                            .worktree_comments
+                            .contains_key(&(open.source.machine(), open.worktree));
+                    let action = open.panel.key_with_capacity(key, has_capacity);
+                    let changed = (open.panel.comments().revision() != before)
+                        .then(|| open.panel.comments().clone());
+                    (open.source.machine(), open.worktree, action, changed)
                 };
-                self.sync_comments_from_diff_panel();
+                if let Some(comments) = changed {
+                    self.store_worktree_comments(&on, worktree, &comments);
+                }
                 match action {
                     DiffPanelAction::None => {}
                     DiffPanelAction::Close => self.close_diff_panel(now.system),
@@ -8776,10 +8784,28 @@ impl App {
         let mut home_keyed = home::Keyed::Ignored;
         let inputs = self.inputs;
         let picked = self.sidebar.kept_harness();
+        let mut changed_comments = None;
         let (heeded, action) = self
             .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => right.key(key.event(), inputs),
+                Right::Worktree(right) => {
+                    if !right.reviews() {
+                        return right.key(key.event(), inputs, true);
+                    }
+                    let before = right.review_comments().map(CommentBuffer::revision);
+                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                        || self
+                            .worktree_comments
+                            .contains_key(&(right.machine().clone(), right.worktree()));
+                    let outcome = right.key(key.event(), inputs, has_capacity);
+                    if let Some(comments) = right.review_comments()
+                        && before != Some(comments.revision())
+                    {
+                        changed_comments =
+                            Some((right.machine().clone(), right.worktree(), comments.clone()));
+                    }
+                    outcome
+                }
                 Right::Home(shown) => {
                     home_keyed = self.homes.shown_mut(shown).key(
                         key,
@@ -8818,8 +8844,10 @@ impl App {
             self.leave_view(now);
             return true;
         }
+        if let Some((on, worktree, comments)) = changed_comments {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
         let mut dirty = home_dirty | self.heeded(heeded, now);
-        self.sync_comments_from_review();
         dirty |= self.handle_review_action(action, now);
         dirty
     }
@@ -10805,7 +10833,7 @@ impl App {
         };
         let mut panel = DiffPanel::loading(label);
         if let Some(comments) = self.worktree_comments.get(&(source.machine(), worktree)) {
-            panel.set_comments(comments.clone());
+            panel.set_comments(comments.current.clone());
         }
         self.diff_panel = Some(OpenDiffPanel {
             source,
@@ -10853,72 +10881,84 @@ impl App {
 
     fn store_worktree_comments(
         &mut self,
-        on: Machine,
+        on: &Machine,
         worktree: WorktreeId,
         comments: &CommentBuffer,
     ) {
-        let key = (on, worktree);
-        if comments.is_empty() {
-            self.worktree_comments.remove(&key);
-            return;
-        }
-        if !self.worktree_comments.contains_key(&key)
-            && self.worktree_comments.len() >= WORKTREE_COMMENTS_MAX
-            && let Some(evict) = self
+        let key = (on.clone(), worktree);
+        if comments.is_empty()
+            && self
                 .worktree_comments
-                .keys()
-                .find(|existing| *existing != &key)
-                .cloned()
+                .get(&key)
+                .is_none_or(|state| state.sending.is_none())
         {
-            self.worktree_comments.remove(&evict);
+            self.worktree_comments.remove(&key);
+        } else {
+            self.worktree_comments.entry(key).or_default().current = comments.clone();
         }
-        self.worktree_comments.insert(key, comments.clone());
-    }
-
-    fn sync_comments_from_diff_panel(&mut self) {
-        let Some((on, worktree, comments)) = self.diff_panel.as_ref().map(|open| {
-            (
-                open.source.machine(),
-                open.worktree,
-                open.panel.comments().clone(),
-            )
-        }) else {
-            return;
-        };
-        self.store_worktree_comments(on.clone(), worktree, &comments);
+        assert!(self.worktree_comments.len() <= WORKTREE_COMMENTS_MAX);
+        if let Some(open) = &mut self.diff_panel
+            && open.source.matches(on)
+            && open.worktree == worktree
+            && !open.panel.comments().same_snapshot(comments)
+        {
+            open.panel.set_comments(comments.clone());
+        }
         let _ = self.pane.with_viewed_mut(|right| {
-            if *right.machine() == on && right.worktree() == worktree {
-                let _ = right.set_review_comments(&comments);
+            if right.machine() == on && right.worktree() == worktree {
+                right.set_review_comments(comments);
             }
         });
     }
 
-    fn sync_comments_from_review(&mut self) {
-        let Some((on, worktree, comments)) = self.viewed().and_then(|right| {
-            right
-                .review_comments()
-                .map(|comments| (right.machine().clone(), right.worktree(), comments.clone()))
-        }) else {
+    fn finish_comment_send(&mut self, on: &Machine, worktree: WorktreeId, success: bool) -> usize {
+        let state = self
+            .worktree_comments
+            .get_mut(&(on.clone(), worktree))
+            .expect("dispatch reserves its worktree");
+        let sent = state
+            .sending
+            .take()
+            .expect("one completion per comment dispatch");
+        if success {
+            state.current.remove_sent(&sent);
+        }
+        let current = state.current.clone();
+        self.store_worktree_comments(on, worktree, &current);
+        sent.len()
+    }
+
+    fn queue_comment_send(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        target: WorktreeAgent,
+        batch: CommentBatch,
+    ) {
+        let state = self.worktree_comments.get_mut(&(on.clone(), worktree));
+        let Some(state) = state.filter(|state| state.current.same_snapshot(batch.snapshot()))
+        else {
+            self.sidebar.notify(
+                Level::Warn,
+                "comments changed — press S to send again".to_owned(),
+            );
             return;
         };
-        let unchanged = self
-            .worktree_comments
-            .get(&(on.clone(), worktree))
-            .is_some_and(|existing| existing.revision() == comments.revision());
-        if unchanged
-            || (comments.is_empty()
-                && !self.worktree_comments.contains_key(&(on.clone(), worktree)))
-        {
+        if state.sending.is_some() {
+            self.sidebar.notify(
+                Level::Warn,
+                "already sending comments for this worktree".to_owned(),
+            );
             return;
         }
-        self.store_worktree_comments(on.clone(), worktree, &comments);
-        if let Some(open) = &mut self.diff_panel
-            && open.source.matches(&on)
-            && open.worktree == worktree
-            && open.panel.comments().revision() != comments.revision()
-        {
-            open.panel.set_comments(comments);
-        }
+        state.sending = Some(batch.snapshot().clone());
+        self.queue_effect(Effect::SendDiffComments {
+            on,
+            worktree,
+            key: target.key,
+            label: target.label,
+            batch,
+        });
     }
 
     fn send_diff_comments(
@@ -10928,6 +10968,17 @@ impl App {
         batch: CommentBatch,
         now: SystemTime,
     ) {
+        if self
+            .worktree_comments
+            .get(&(on.clone(), worktree))
+            .is_some_and(|state| state.sending.is_some())
+        {
+            self.sidebar.notify(
+                Level::Warn,
+                "already sending comments for this worktree".to_owned(),
+            );
+            return;
+        }
         let targets = self.sidebar.worktree_agents(&on, worktree);
         match targets.len() {
             0 => {
@@ -10942,13 +10993,7 @@ impl App {
                     .into_iter()
                     .next()
                     .expect("single target guaranteed by len == 1");
-                self.queue_effect(Effect::SendDiffComments {
-                    on,
-                    worktree,
-                    key: target.key,
-                    label: target.label,
-                    batch,
-                });
+                self.queue_comment_send(on, worktree, target, batch);
             }
             _ => {
                 let picker = CommentTargetPicker::new(on, worktree, targets, batch);
@@ -14555,15 +14600,13 @@ fn diff_comments_send(
 ) -> Result<(), String> {
     let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
     let on_for_job = on.clone();
-    let ids = batch.ids;
-    let prompt = batch.prompt;
+    let prompt = batch.into_prompt();
     slot.run_due(
         events,
         move |result| Event::DiffCommentsSent {
             on,
             worktree,
             label,
-            ids,
             result,
         },
         move |due| {
@@ -29435,6 +29478,93 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn review_restores_pending_comments_before_loading_and_dd_preserves_them() {
+        use luned::api::{show_request, show_response};
+        let (mut app, _inbox, _state, _) = app_on_a_review(
+            "0123456789abcdef0123456789abcdef01234567",
+            show_response::view::Found::Review(()),
+        );
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        for ch in ['j', 'j', 'c'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.handle_at(Event::Input(Input::Paste("pending".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        let saved = app.worktree_comments[&(Machine::Local, worktree)]
+            .current
+            .clone();
+        assert_eq!(saved.comments()[0].body(), "pending");
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(
+            app.worktree_comments[&(Machine::Local, worktree)]
+                .current
+                .same_snapshot(&saved)
+        );
+
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let number = app.viewed().unwrap().number();
+        let laid = luned::Laid::heard(show_response::Laid {
+            worktree: worktree.get(),
+            size: Some(show_request::Size {
+                columns: 88,
+                rows: 26,
+            }),
+            views: vec![show_response::View {
+                id: 11,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 88,
+                    rows: 26,
+                }),
+                found: Some(show_response::view::Found::Review(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(app.viewed().unwrap().review_needs_load());
+        press(&mut app, KeyCode::Char('j'));
+        assert!(
+            app.viewed()
+                .unwrap()
+                .review_comments()
+                .unwrap()
+                .same_snapshot(&saved)
+        );
+        assert!(
+            app.worktree_comments[&(Machine::Local, worktree)]
+                .current
+                .same_snapshot(&saved)
+        );
+    }
+
+    #[test]
     fn diff_comments_dispatch_handles_zero_one_and_multiple_agents() {
         let (mut app, _inbox, _state) = test_app(120, 30);
         let now = Moment::now();
@@ -29491,7 +29621,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             app.worktree_comments
                 .get(&(Machine::Local, worktree))
-                .map(CommentBuffer::len),
+                .map(|state| state.current.len()),
             Some(1)
         );
 
@@ -29534,14 +29664,22 @@ diff --git a/src/lib.rs b/src/lib.rs
             });
         let (key, label, batch) = sent_one.expect("single agent auto-targets dispatch");
         assert_eq!(key.id.get(), 1);
-        assert!(batch.prompt.contains("Add doc check here"));
+        assert!(batch.prompt().contains("Add doc check here"));
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('S')))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
 
         app.handle_at(
             Event::DiffCommentsSent {
                 on: Machine::Local,
                 worktree,
                 label: label.clone(),
-                ids: batch.ids.clone(),
                 result: Err("daemon busy".to_owned()),
             },
             now,
@@ -29550,6 +29688,44 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.diff_panel.as_ref().unwrap().panel.comments().len(),
             1,
             "dispatch error must retain comments"
+        );
+
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        press(&mut app, KeyCode::Char('S'));
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
+        press(&mut app, KeyCode::Char('i'));
+        app.handle_at(Event::Input(Input::Paste(" revised".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label,
+                result: Ok(()),
+            },
+            now,
+        );
+        let current = &app.worktree_comments[&(Machine::Local, worktree)].current;
+        assert_eq!(current.comments()[0].body(), "Add doc check here revised");
+        assert!(
+            app.diff_panel
+                .as_ref()
+                .unwrap()
+                .panel
+                .comments()
+                .same_snapshot(current)
         );
 
         app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(2))), now);
@@ -29572,6 +29748,18 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
         assert!(app.over.is_none());
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+
+        press(&mut app, KeyCode::Char('S'));
+        let mut replacement = host_with_worktree_agents(2);
+        replacement.agents[0].pid = 77;
+        app.handle_at(Event::Daemon(Ok(replacement)), now);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
         assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
 
         app.handle_at(
@@ -29603,13 +29791,13 @@ diff --git a/src/lib.rs b/src/lib.rs
         let (second_key, second_label, second_batch) =
             sent_two.expect("confirming second target must queue dispatch");
         assert_eq!(second_key.id.get(), 2);
+        assert_eq!(second_batch.snapshot().len(), 1);
 
         app.handle_at(
             Event::DiffCommentsSent {
                 on: Machine::Local,
                 worktree,
                 label: second_label,
-                ids: second_batch.ids,
                 result: Ok(()),
             },
             now,

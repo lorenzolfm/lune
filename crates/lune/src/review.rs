@@ -17,9 +17,9 @@ use lune_diff::ribbon::{
 };
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
-    ActiveLayout, COMMENT_BATCH_BYTES_MAX, CommentAnchor, CommentBatch, CommentBuffer, CommentId,
-    CommentSide, InlineComment, LINE_NUMBER_COLS, LOCAL_COMMENTS_MAX, SPLIT_HARD_MIN_WIDTH,
-    SearchMatcher, SearchMatches, SelectionExcerpt, Viewer, ViewerFocus,
+    ActiveLayout, COMMENT_BATCH_BYTES_MAX, CommentBatch, CommentBuffer, CommentId, CommentSide,
+    InlineComment, LINE_NUMBER_COLS, LOCAL_COMMENTS_MAX, SPLIT_HARD_MIN_WIDTH, SearchMatcher,
+    SearchMatches, SelectionExcerpt, Viewer, ViewerFocus,
 };
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
@@ -36,9 +36,10 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::moonlight;
 use crate::review_findings::{
-    DraftEditor, DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome,
-    LoadedFindings, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp,
-    ReviewMutationOrigin, sanitize_display, short_sha, tag_color, wrap_box_text,
+    CommentDialog, CommentOutcome, DraftEditor, DraftPurpose, EditorOutcome,
+    FindingsUnavailableReason, LoadOutcome, LoadedFindings, LocalDraft, ReviewMutation,
+    ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin, sanitize_display, short_sha,
+    tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
 
@@ -292,18 +293,6 @@ enum DisplayRow {
     CommentBox { box_index: usize, line_index: usize },
 }
 
-#[derive(Clone, Debug)]
-enum LocalCommentMode {
-    Create(CommentAnchor),
-    Edit(CommentId),
-}
-
-#[derive(Debug)]
-struct LocalCommentEditor {
-    editor: DraftEditor,
-    mode: LocalCommentMode,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoxContent {
     Finding(usize),
@@ -355,7 +344,7 @@ pub struct ReviewPane {
     findings: FindingsState,
     findings_revision: u64,
     local_comments: CommentBuffer,
-    local_editor: Option<LocalCommentEditor>,
+    local_editor: Option<CommentDialog>,
     display_scroll: usize,
     last_area: Rect,
     tree_scroll: usize,
@@ -387,18 +376,12 @@ impl ReviewPane {
     }
 
     pub fn set_local_comments(&mut self, comments: CommentBuffer) {
-        if self.local_comments != comments {
+        if !self.local_comments.same_snapshot(&comments) {
+            if matches!(self.local_editor, Some(CommentDialog::Browse { .. })) {
+                self.local_editor = None;
+            }
             self.local_comments = comments;
             self.invalidate_plan();
-        }
-    }
-
-    pub fn remove_sent_comments(&mut self, ids: &[CommentId]) -> bool {
-        if self.local_comments.remove_ids(ids) > 0 {
-            self.invalidate_plan();
-            true
-        } else {
-            false
         }
     }
 
@@ -791,7 +774,7 @@ impl ReviewPane {
 
     pub fn paste(&mut self, text: &str) -> bool {
         if let Some(local) = &mut self.local_editor {
-            return local.editor.paste(text);
+            return local.paste(text);
         }
         if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
@@ -823,7 +806,12 @@ impl ReviewPane {
         }
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> ReviewAction {
+        self.key_with_capacity(key, true)
+    }
+
+    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> ReviewAction {
         if key.kind == KeyEventKind::Release {
             return ReviewAction::None;
         }
@@ -833,7 +821,7 @@ impl ReviewPane {
             self.sync_geometry(self.last_area)
         };
         if self.has_modal() {
-            return self.modal_key(key, body);
+            return self.modal_key(key, body, has_capacity);
         }
         if self.is_searching() {
             return self.search_key(key, body);
@@ -848,6 +836,10 @@ impl ReviewPane {
         let half_page = viewport.div_ceil(2);
         let last_area = self.last_area;
 
+        if key.code == KeyCode::Char('C') && (bare || shift) {
+            self.local_editor = CommentDialog::browse(&self.local_comments);
+            return ReviewAction::None;
+        }
         let in_diff = matches!(
             &self.state,
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused() && !viewer.is_selecting()
@@ -876,19 +868,15 @@ impl ReviewPane {
                     }
                     return self.open_edit_for_current();
                 }
-                KeyCode::Char('d') if bare => {
-                    if self.delete_local_comment_at_cursor(body) {
-                        return ReviewAction::None;
-                    }
+                KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
+                    self.delete_local_comment_at_cursor(body);
+                    return ReviewAction::None;
                 }
                 KeyCode::Char('x') if bare => {
                     return self.toggle_pick_for_current();
                 }
                 KeyCode::Char('a') if bare => {
                     return self.act_on_picked();
-                }
-                KeyCode::Char('S') if shift || bare => {
-                    return self.send_local_comments();
                 }
                 _ => {}
             }
@@ -903,7 +891,7 @@ impl ReviewPane {
                 KeyCode::Char('c') if bare => {
                     return self.open_new_local_comment_editor();
                 }
-                KeyCode::Char('S') if shift || bare => {
+                KeyCode::Char('S') if (shift || bare) && key.kind == KeyEventKind::Press => {
                     return self.send_local_comments();
                 }
                 _ => {}
@@ -1053,37 +1041,20 @@ impl ReviewPane {
         ReviewAction::None
     }
 
-    fn modal_key(&mut self, key: &KeyEvent, body: Rect) -> ReviewAction {
-        if let Some(mut local) = self.local_editor.take() {
-            match local.editor.key(key) {
-                EditorOutcome::Continue => {
-                    self.local_editor = Some(local);
-                    return ReviewAction::None;
-                }
-                EditorOutcome::Cancel => return ReviewAction::None,
-                EditorOutcome::Save(draft) => {
-                    let result = match &local.mode {
-                        LocalCommentMode::Create(anchor) => {
-                            self.local_comments.add(anchor.clone(), &draft).map(|_| ())
-                        }
-                        LocalCommentMode::Edit(id) => self.local_comments.edit(*id, &draft),
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.invalidate_plan();
-                            if !body.is_empty() {
-                                self.keep_display_visible(body, None);
-                            }
-                            return ReviewAction::None;
-                        }
-                        Err(err) => {
-                            local.editor.error = Some(err.to_string());
-                            self.local_editor = Some(local);
-                            return ReviewAction::None;
-                        }
+    fn modal_key(&mut self, key: &KeyEvent, body: Rect, has_capacity: bool) -> ReviewAction {
+        if let Some(local) = &mut self.local_editor {
+            match local.key(key, &mut self.local_comments, has_capacity) {
+                CommentOutcome::Continue => {}
+                CommentOutcome::Cancel => self.local_editor = None,
+                CommentOutcome::Changed => {
+                    self.local_editor = None;
+                    self.invalidate_plan();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
                     }
                 }
             }
+            return ReviewAction::None;
         }
         let mut editor = {
             let FindingsState::Loaded(state) = &mut self.findings else {
@@ -1266,7 +1237,7 @@ impl ReviewPane {
     fn open_new_local_comment_editor(&mut self) -> ReviewAction {
         if self.local_comments.len() >= LOCAL_COMMENTS_MAX {
             return ReviewAction::Notice(format!(
-                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
+                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or Delete to delete"
             ));
         }
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
@@ -1276,12 +1247,7 @@ impl ReviewPane {
             return ReviewAction::Notice("select a diff line to add a comment".to_owned());
         };
         viewer.clear_select();
-        let location = anchor.location_label();
-        let summary = first_snippet_line(anchor.snippet().as_str());
-        self.local_editor = Some(LocalCommentEditor {
-            editor: DraftEditor::new_local_comment(location, summary),
-            mode: LocalCommentMode::Create(anchor),
-        });
+        self.local_editor = Some(CommentDialog::draft(LocalDraft::Create(anchor)));
         ReviewAction::None
     }
 
@@ -1325,13 +1291,7 @@ impl ReviewPane {
         let Some(comment) = self.local_comments.get(id) else {
             return false;
         };
-        let location = comment.anchor().location_label();
-        let summary = first_snippet_line(comment.anchor().snippet().as_str());
-        let body = comment.body().to_owned();
-        self.local_editor = Some(LocalCommentEditor {
-            editor: DraftEditor::edit_local_comment(id, location, summary, &body),
-            mode: LocalCommentMode::Edit(id),
-        });
+        self.local_editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
         true
     }
 
@@ -1559,7 +1519,20 @@ impl ReviewPane {
                 .map_or(box_start, |d| d.min(box_start));
             (diff_start, box_end.saturating_sub(1).max(diff_start))
         } else if let Some(&disp) = plan.diff_to_display.get(cursor) {
-            (disp, disp)
+            let end = if plan
+                .comment_anchors
+                .iter()
+                .any(|anchor| anchor.diff_row() == Some(cursor))
+            {
+                plan.diff_to_display
+                    .get(cursor + 1)
+                    .copied()
+                    .unwrap_or(plan.rows.len())
+                    .saturating_sub(1)
+            } else {
+                disp
+            };
+            (disp, end)
         } else {
             (0, 0)
         };
@@ -1770,12 +1743,12 @@ impl ReviewPane {
         let banner = (area.height >= 3).then(|| self.findings_banner()).flatten();
         let has_selected_strip = self.selected_non_box_finding().is_some() && area.height >= 4;
         let (tree_area, diff_area, _) = self.sync_geometry(area);
-        let width_changed = self
-            .cached_plan
-            .as_ref()
-            .is_some_and(|(key, _)| key.diff_width != diff_area.width);
+        let needs_scroll_update = self.cached_plan.as_ref().map_or_else(
+            || !self.local_comments.is_empty(),
+            |(key, _)| key.diff_width != diff_area.width,
+        );
         let _ = self.ensure_display_plan(diff_area.width);
-        if width_changed {
+        if needs_scroll_update {
             self.keep_display_visible(diff_area, None);
         }
 
@@ -1933,7 +1906,7 @@ impl ReviewPane {
         }
 
         if let Some(local) = &mut self.local_editor {
-            local.editor.draw(buffer, area);
+            local.draw(buffer, area);
         } else if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
         {
@@ -2200,14 +2173,6 @@ fn shows_inline_box(finding: &ReviewFinding) -> bool {
         || finding.not_fixed_reason().is_some()
 }
 
-fn first_snippet_line(snippet: &str) -> String {
-    let first = snippet
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(snippet);
-    sidebar::cut(first.trim(), 96)
-}
-
 fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<FindingAnchor> {
     let file_count = viewer.patch().files.len();
     let path_to_file: HashMap<&str, usize> = viewer
@@ -2373,9 +2338,17 @@ fn build_display_plan(
     diff_width: u16,
 ) -> DisplayPlan {
     let findings = loaded.map_or(&[][..], |it| it.report.findings());
-    let anchors = anchor_findings(viewer, findings);
+    let anchors = if findings.is_empty() {
+        Vec::new()
+    } else {
+        anchor_findings(viewer, findings)
+    };
     assert_eq!(anchors.len(), findings.len());
-    let comment_anchors = anchor_local_comments(viewer, local_comments.comments());
+    let comment_anchors = if local_comments.is_empty() {
+        Vec::new()
+    } else {
+        anchor_local_comments(viewer, local_comments.comments())
+    };
     assert_eq!(comment_anchors.len(), local_comments.len());
     let inner_cols = comment_box_text_cols(diff_width);
     let mut boxes = Vec::new();
@@ -2537,7 +2510,7 @@ fn draw_header(
             "notes"
         };
         spans.push(Span::styled(
-            format!(" · {local_comment_count} {word} (S send)"),
+            format!(" · {local_comment_count} {word} (C list · S send)"),
             Style::new()
                 .fg(moonlight::CYAN)
                 .bg(bg)
@@ -2731,7 +2704,7 @@ fn draw_hints(buffer: &mut Buffer, area: Rect, mode: HintMode<'_>) {
             moonlight::MUTE,
         ),
         HintMode::Normal(ReviewFindingsContext::None) => (
-            " c comment · i edit · d del · S send · v select · j/k move · ]/[ hunk · }/{ file · e explain · ? ask · s split · f files · / search · dd close",
+            " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · e explain · ? ask · s split · f files · / search · dd close",
             moonlight::MUTE,
         ),
     };
@@ -3593,7 +3566,7 @@ fn draw_local_comment_box_line(
         buffer.set_line(box_x, row_area.y, &Line::from(spans), box_w);
     } else if line_index == last_line {
         let hint = if active {
-            " i edit · d delete · S send "
+            " i edit · Del delete · C list · S send "
         } else {
             ""
         };
@@ -5108,11 +5081,13 @@ diff --git a/src/lib.rs b/src/lib.rs
         let ReviewAction::SendComments(batch) = action else {
             panic!("expected ReviewAction::SendComments, got {action:?}");
         };
-        assert_eq!(batch.ids.len(), 1);
-        assert!(batch.prompt.contains("src/lib.rs"));
-        assert!(batch.prompt.contains("Handle error path here please"));
+        assert_eq!(batch.snapshot().len(), 1);
+        assert!(batch.prompt().contains("src/lib.rs"));
+        assert!(batch.prompt().contains("Handle error path here please"));
 
         pane.key(&press(KeyCode::Char('d')));
+        assert_eq!(pane.local_comments().len(), 1);
+        pane.key(&press(KeyCode::Delete));
         assert!(pane.local_comments().is_empty());
     }
 }

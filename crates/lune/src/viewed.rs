@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use lune_diff::viewer::{CommentBuffer, CommentId};
+use lune_diff::viewer::CommentBuffer;
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -2743,27 +2743,14 @@ impl Viewed {
         self.layout
             .focused()
             .and_then(|view| self.layout.reviews.get(&view))
-            .or_else(|| self.layout.reviews.values().next())
             .map(ReviewPane::local_comments)
     }
 
-    pub fn set_review_comments(&mut self, comments: &CommentBuffer) -> bool {
-        let mut dirty = false;
+    pub fn set_review_comments(&mut self, comments: &CommentBuffer) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
         for pane in self.layout.reviews.values_mut() {
-            if pane.local_comments().revision() != comments.revision() {
-                pane.set_local_comments(comments.clone());
-                dirty = true;
-            }
+            pane.set_local_comments(comments.clone());
         }
-        dirty
-    }
-
-    pub fn remove_sent_review_comments(&mut self, ids: &[CommentId]) -> bool {
-        let mut dirty = false;
-        for pane in self.layout.reviews.values_mut() {
-            dirty |= pane.remove_sent_comments(ids);
-        }
-        dirty
     }
 
     #[must_use]
@@ -3347,7 +3334,12 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn key(&mut self, key: &KeyEvent, input: u64) -> (Heeded, ReviewAction) {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        input: u64,
+        has_comment_capacity: bool,
+    ) -> (Heeded, ReviewAction) {
         let unselected = self.unselect();
         let plain = if unselected {
             Heeded::Changed
@@ -3480,7 +3472,9 @@ impl Viewed {
                 .layout
                 .reviews
                 .get_mut(&view)
-                .map_or(ReviewAction::None, |pane| pane.key(key));
+                .map_or(ReviewAction::None, |pane| {
+                    pane.key_with_capacity(key, has_comment_capacity)
+                });
             let heeded = if key.kind != KeyEventKind::Release || unselected {
                 Heeded::Changed
             } else {

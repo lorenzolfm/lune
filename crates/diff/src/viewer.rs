@@ -390,34 +390,6 @@ impl SelectionExcerpt {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct SearchHistory {
-    prefixes: VecDeque<Vec<SearchMatch>>,
-    match_count: usize,
-}
-
-impl SearchHistory {
-    fn push(&mut self, matches: Vec<SearchMatch>) {
-        assert!(matches.len() <= SEARCH_MATCHES_MAX);
-        assert!(self.prefixes.len() < SEARCH_QUERY_BYTES_MAX - 1);
-        while self.match_count + matches.len() > SEARCH_HISTORY_MATCHES_MAX {
-            let oldest = self.prefixes.pop_front().expect("history exceeds capacity");
-            self.match_count -= oldest.len();
-        }
-        self.match_count += matches.len();
-        self.prefixes.push_back(matches);
-        assert!(self.match_count <= SEARCH_HISTORY_MATCHES_MAX);
-    }
-
-    fn pop(&mut self) -> Option<Vec<SearchMatch>> {
-        let matches = self.prefixes.pop_back()?;
-        assert!(matches.len() <= self.match_count);
-        self.match_count -= matches.len();
-        assert!(!self.prefixes.is_empty() || self.match_count == 0);
-        Some(matches)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommentSide {
     Left,
@@ -561,15 +533,32 @@ impl InlineComment {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentBatch {
-    pub ids: Vec<CommentId>,
-    pub prompt: String,
+    snapshot: CommentBuffer,
+    prompt: String,
+}
+
+impl CommentBatch {
+    #[must_use]
+    pub fn snapshot(&self) -> &CommentBuffer {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    #[must_use]
+    pub fn into_prompt(self) -> String {
+        self.prompt
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommentBuffer {
     next_id: u64,
     revision: u64,
-    comments: Vec<InlineComment>,
+    comments: Arc<Vec<InlineComment>>,
 }
 
 fn validate_comment_body(body: &str) -> Result<String, CommentError> {
@@ -586,6 +575,16 @@ fn validate_comment_body(body: &str) -> Result<String, CommentError> {
         return Err(CommentError::BodyContainsNul);
     }
     Ok(trimmed.to_owned())
+}
+
+fn append_prompt_text(prompt: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            prompt.extend(ch.escape_unicode());
+        } else {
+            prompt.push(ch);
+        }
+    }
 }
 
 impl CommentBuffer {
@@ -629,7 +628,7 @@ impl CommentBuffer {
             .checked_add(1)
             .expect("comment ids do not wrap");
         let id = CommentId(NonZeroU64::new(self.next_id).expect("incremented id is non-zero"));
-        self.comments.push(InlineComment { id, anchor, body });
+        Arc::make_mut(&mut self.comments).push(InlineComment { id, anchor, body });
         self.revision = self.revision.wrapping_add(1);
         assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
         Ok(id)
@@ -637,7 +636,10 @@ impl CommentBuffer {
 
     pub fn edit(&mut self, id: CommentId, body: &str) -> Result<(), CommentError> {
         let body = validate_comment_body(body)?;
-        let Some(entry) = self.comments.iter_mut().find(|comment| comment.id == id) else {
+        let Some(entry) = Arc::make_mut(&mut self.comments)
+            .iter_mut()
+            .find(|comment| comment.id == id)
+        else {
             return Err(CommentError::NotFound);
         };
         entry.body = body;
@@ -647,7 +649,7 @@ impl CommentBuffer {
 
     pub fn delete(&mut self, id: CommentId) -> bool {
         let before = self.comments.len();
-        self.comments.retain(|comment| comment.id != id);
+        Arc::make_mut(&mut self.comments).retain(|comment| comment.id != id);
         let removed = self.comments.len() != before;
         if removed {
             self.revision = self.revision.wrapping_add(1);
@@ -655,24 +657,33 @@ impl CommentBuffer {
         removed
     }
 
-    pub fn remove_ids(&mut self, ids: &[CommentId]) -> usize {
-        let before = self.comments.len();
-        self.comments.retain(|comment| !ids.contains(&comment.id));
-        let removed = before - self.comments.len();
-        if removed > 0 {
+    #[must_use]
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.comments, &other.comments)
+    }
+
+    pub fn remove_sent(&mut self, sent: &Self) {
+        if self.same_snapshot(sent) {
+            self.clear();
+            return;
+        }
+        let before = self.len();
+        Arc::make_mut(&mut self.comments).retain(|comment| sent.get(comment.id) != Some(comment));
+        if self.len() != before {
             self.revision = self.revision.wrapping_add(1);
         }
-        removed
+        assert!(self.len() <= before);
     }
 
     pub fn clear(&mut self) {
         if !self.comments.is_empty() {
-            self.comments.clear();
+            self.comments = Arc::default();
             self.revision = self.revision.wrapping_add(1);
         }
     }
 
     pub fn format_batch(&self, max_bytes: usize) -> Result<CommentBatch, CommentError> {
+        let max_bytes = max_bytes.min(COMMENT_BATCH_BYTES_MAX);
         if self.comments.is_empty() {
             return Err(CommentError::EmptyBatch);
         }
@@ -686,23 +697,25 @@ impl CommentBuffer {
         )
         .expect("writing to String is infallible");
 
-        let mut ids = Vec::with_capacity(count);
         for (index, comment) in self.comments.iter().enumerate() {
-            ids.push(comment.id);
-            writeln!(
-                prompt,
-                "\n{}. `{}`",
-                index + 1,
-                comment.anchor.location_label()
-            )
-            .expect("writing to String is infallible");
-            writeln!(
-                prompt,
-                "```diff\n{}\n```",
-                comment.anchor.snippet().as_str()
-            )
-            .expect("writing to String is infallible");
-            writeln!(prompt, "{}", comment.body).expect("writing to String is infallible");
+            let location = comment.anchor.location_label();
+            write!(prompt, "\n{}. `", index + 1).expect("writing to String is infallible");
+            for ch in location.chars() {
+                if ch.is_control() || ch == '`' {
+                    prompt.extend(ch.escape_unicode());
+                } else {
+                    prompt.push(ch);
+                }
+            }
+            prompt.push_str("`\n\n");
+            for line in comment.anchor.snippet().as_str().split('\n') {
+                prompt.push_str("    ");
+                append_prompt_text(&mut prompt, line);
+                prompt.push('\n');
+            }
+            prompt.push('\n');
+            append_prompt_text(&mut prompt, &comment.body);
+            prompt.push('\n');
             if prompt.len() > max_bytes {
                 return Err(CommentError::BatchTooLarge {
                     bytes: prompt.len(),
@@ -711,7 +724,38 @@ impl CommentBuffer {
             }
         }
         assert!(prompt.len() <= max_bytes);
-        Ok(CommentBatch { ids, prompt })
+        Ok(CommentBatch {
+            snapshot: self.clone(),
+            prompt,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SearchHistory {
+    prefixes: VecDeque<Vec<SearchMatch>>,
+    match_count: usize,
+}
+
+impl SearchHistory {
+    fn push(&mut self, matches: Vec<SearchMatch>) {
+        assert!(matches.len() <= SEARCH_MATCHES_MAX);
+        assert!(self.prefixes.len() < SEARCH_QUERY_BYTES_MAX - 1);
+        while self.match_count + matches.len() > SEARCH_HISTORY_MATCHES_MAX {
+            let oldest = self.prefixes.pop_front().expect("history exceeds capacity");
+            self.match_count -= oldest.len();
+        }
+        self.match_count += matches.len();
+        self.prefixes.push_back(matches);
+        assert!(self.match_count <= SEARCH_HISTORY_MATCHES_MAX);
+    }
+
+    fn pop(&mut self) -> Option<Vec<SearchMatch>> {
+        let matches = self.prefixes.pop_back()?;
+        assert!(matches.len() <= self.match_count);
+        self.match_count -= matches.len();
+        assert!(!self.prefixes.is_empty() || self.match_count == 0);
+        Some(matches)
     }
 }
 
@@ -1377,7 +1421,7 @@ impl Viewer {
         let path = file.path().clone();
         let mut new_lines: Option<LineRange> = None;
         let mut old_lines: Option<LineRange> = None;
-        let mut selected = ExcerptBuffer::new();
+        let mut selected = ExcerptBuffer::default();
         let mut touched_hunks = BTreeSet::new();
         let mut seen_context: BTreeSet<ContextRef> = BTreeSet::new();
         let mut seen_hunk_headers: BTreeSet<usize> = BTreeSet::new();
@@ -1879,21 +1923,14 @@ struct ExtractedSelection {
     touched_hunks: BTreeSet<usize>,
 }
 
-struct ExcerptBuffer {
+#[derive(Default)]
+pub struct ExcerptBuffer {
     text: String,
     lines_count: usize,
     truncated: bool,
 }
 
 impl ExcerptBuffer {
-    fn new() -> ExcerptBuffer {
-        ExcerptBuffer {
-            text: String::new(),
-            lines_count: 0,
-            truncated: false,
-        }
-    }
-
     const fn at_line_limit(&self) -> bool {
         self.lines_count >= EXCERPT_LINES_MAX
     }
@@ -1902,7 +1939,8 @@ impl ExcerptBuffer {
         self.truncated = true;
     }
 
-    fn try_push_line(&mut self, prefix: Option<char>, line: &str) -> bool {
+    #[must_use]
+    pub fn try_push_line(&mut self, prefix: Option<char>, line: &str) -> bool {
         if self.lines_count < EXCERPT_LINES_MAX {
             let pushed = push_excerpt_line(&mut self.text, prefix, line, EXCERPT_CONTENT_BYTES_MAX);
             if pushed {
@@ -1918,7 +1956,8 @@ impl ExcerptBuffer {
         false
     }
 
-    fn finish(mut self) -> Option<ExcerptText> {
+    #[must_use]
+    pub fn finish(mut self) -> Option<ExcerptText> {
         assert!(
             self.lines_count <= EXCERPT_LINES_MAX,
             "excerpt line count stays within EXCERPT_LINES_MAX"
@@ -1967,7 +2006,7 @@ fn format_hunks_excerpt<I>(hunks: &[Hunk], indices: I) -> Option<ExcerptText>
 where
     I: IntoIterator<Item = usize>,
 {
-    let mut excerpt = ExcerptBuffer::new();
+    let mut excerpt = ExcerptBuffer::default();
 
     'hunks: for hunk_index in indices {
         assert!(
@@ -2761,6 +2800,151 @@ diff --git a/src/shifted.rs b/src/shifted.rs
     }
 
     #[test]
+    fn comment_anchor_and_buffer_lifecycle() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,4 @@
+ fn keep() {
+-    old_call();
++    new_call();
++    extra_call();
+ }
+";
+        let mut viewer = Viewer::new(
+            Patch::parse(diff.as_bytes()),
+            "main".to_owned(),
+            "feat".to_owned(),
+        );
+        viewer.sync_layout(60);
+        viewer.click_diff_row(0, 20);
+        assert!(viewer.selected_comment_anchor().is_none());
+
+        viewer.click_diff_row(3, 20);
+        let deleted = viewer
+            .selected_comment_anchor()
+            .expect("deleted line anchors on left side");
+        assert_eq!(deleted.path().as_str(), "src/lib.rs");
+        assert_eq!(deleted.lines(), LineRange::single(11));
+        assert_eq!(deleted.side(), CommentSide::Left);
+        assert_eq!(deleted.location_label(), "src/lib.rs:11 [old]");
+
+        viewer.click_diff_row(4, 20);
+        viewer.toggle_select();
+        viewer.move_down(1, 20);
+        let added_range = viewer
+            .selected_comment_anchor()
+            .expect("added range anchors on right side");
+        assert_eq!(added_range.lines(), LineRange::new(11, 12).expect("valid"));
+        assert_eq!(added_range.side(), CommentSide::Right);
+        assert_eq!(added_range.location_label(), "src/lib.rs:11-12");
+        assert!(added_range.snippet().as_str().contains("+    new_call();"));
+        assert!(
+            added_range
+                .snippet()
+                .as_str()
+                .contains("+    extra_call();")
+        );
+
+        let mut buffer = CommentBuffer::new();
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.add(deleted.clone(), "   "),
+            Err(CommentError::EmptyBody)
+        );
+        let first = buffer
+            .add(deleted, "why remove old_call?")
+            .expect("first comment added");
+        let second = buffer
+            .add(added_range, "guard extra_call on error")
+            .expect("second comment added");
+        assert_eq!(buffer.len(), 2);
+
+        buffer
+            .edit(second, "handle error from extra_call")
+            .expect("second comment edited");
+        assert_eq!(
+            buffer.get(second).expect("exists").body(),
+            "handle error from extra_call"
+        );
+
+        let batch = buffer
+            .format_batch(COMMENT_BATCH_BYTES_MAX)
+            .expect("batch formats within limit");
+        assert!(batch.snapshot().same_snapshot(&buffer));
+        assert!(batch.prompt.contains("2 review comments"));
+        assert!(batch.prompt.contains("`src/lib.rs:11 [old]`"));
+        assert!(batch.prompt.contains("`src/lib.rs:11-12`"));
+        assert!(batch.prompt.contains("handle error from extra_call"));
+
+        let too_small = buffer.format_batch(32);
+        assert!(matches!(too_small, Err(CommentError::BatchTooLarge { .. })));
+
+        buffer.edit(second, "revised after sending").unwrap();
+        buffer.remove_sent(batch.snapshot());
+        assert!(buffer.get(first).is_none());
+        assert_eq!(buffer.get(second).unwrap().body(), "revised after sending");
+        assert_eq!(buffer.len(), 1);
+        assert!(buffer.delete(second));
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.format_batch(COMMENT_BATCH_BYTES_MAX),
+            Err(CommentError::EmptyBatch)
+        );
+    }
+
+    #[test]
+    fn sent_snapshot_preserves_replacements_and_escapes_terminal_controls() {
+        let anchor = CommentAnchor::new(
+            FilePath::parse("file`\n.rs").unwrap(),
+            LineRange::single(1),
+            CommentSide::Right,
+            ExcerptText::new("+\u{1b}text\n ```".to_owned()).unwrap(),
+        );
+        let mut comments = CommentBuffer::new();
+        let first = comments.add(anchor.clone(), "check this").unwrap();
+        let batch = comments.format_batch(COMMENT_BATCH_BYTES_MAX).unwrap();
+        assert!(!batch.prompt().contains('\u{1b}'));
+        assert!(batch.prompt().contains("file\\u{60}\\u{a}.rs"));
+        assert!(batch.prompt().contains("\n     ```\n"));
+        assert!(comments.delete(first));
+        let replacement = comments.add(anchor, "check this").unwrap();
+        assert_ne!(first, replacement);
+        comments.remove_sent(batch.snapshot());
+        assert_eq!(comments.get(replacement).unwrap().body(), "check this");
+    }
+
+    #[test]
+    fn comment_buffer_enforces_capacity_and_body_bounds() {
+        let anchor = CommentAnchor::new(
+            FilePath::parse("src/main.rs").expect("valid path"),
+            LineRange::single(1),
+            CommentSide::Right,
+            ExcerptText::new("+fn main() {}".to_owned()).expect("valid excerpt"),
+        );
+        let mut buffer = CommentBuffer::new();
+        let oversized = "x".repeat(LOCAL_COMMENT_BODY_BYTES_MAX + 1);
+        assert!(matches!(
+            buffer.add(anchor.clone(), &oversized),
+            Err(CommentError::BodyTooLarge { .. })
+        ));
+        assert_eq!(
+            buffer.add(anchor.clone(), "bad\0text"),
+            Err(CommentError::BodyContainsNul)
+        );
+        for index in 0..LOCAL_COMMENTS_MAX {
+            let _ = buffer
+                .add(anchor.clone(), &format!("note {index}"))
+                .expect("within capacity");
+        }
+        assert_eq!(
+            buffer.add(anchor, "overflow"),
+            Err(CommentError::BufferFull)
+        );
+    }
+
+    #[test]
     fn prepared_needle_matches_ascii_bmh_and_unicode_folding_edges() {
         assert_eq!(find_case_insensitive_range("", "a"), None);
         assert_eq!(find_case_insensitive_range("abc", ""), None);
@@ -2991,126 +3175,5 @@ diff --git a/src/search.rs b/src/search.rs
         }
         assert_eq!(viewer.active_search_query(), None);
         assert_eq!(viewer.search_history.match_count, 0);
-    }
-
-    #[test]
-    fn comment_anchor_and_buffer_lifecycle() {
-        let diff = "\
-diff --git a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -10,3 +10,4 @@
- fn keep() {
--    old_call();
-+    new_call();
-+    extra_call();
- }
-";
-        let mut viewer = Viewer::new(
-            Patch::parse(diff.as_bytes()),
-            "main".to_owned(),
-            "feat".to_owned(),
-        );
-        viewer.sync_layout(60);
-        viewer.click_diff_row(0, 20);
-        assert!(viewer.selected_comment_anchor().is_none());
-
-        viewer.click_diff_row(3, 20);
-        let deleted = viewer
-            .selected_comment_anchor()
-            .expect("deleted line anchors on left side");
-        assert_eq!(deleted.path().as_str(), "src/lib.rs");
-        assert_eq!(deleted.lines(), LineRange::single(11));
-        assert_eq!(deleted.side(), CommentSide::Left);
-        assert_eq!(deleted.location_label(), "src/lib.rs:11 [old]");
-
-        viewer.click_diff_row(4, 20);
-        viewer.toggle_select();
-        viewer.move_down(1, 20);
-        let added_range = viewer
-            .selected_comment_anchor()
-            .expect("added range anchors on right side");
-        assert_eq!(added_range.lines(), LineRange::new(11, 12).expect("valid"));
-        assert_eq!(added_range.side(), CommentSide::Right);
-        assert_eq!(added_range.location_label(), "src/lib.rs:11-12");
-        assert!(added_range.snippet().as_str().contains("+    new_call();"));
-        assert!(
-            added_range
-                .snippet()
-                .as_str()
-                .contains("+    extra_call();")
-        );
-
-        let mut buffer = CommentBuffer::new();
-        assert!(buffer.is_empty());
-        assert_eq!(
-            buffer.add(deleted.clone(), "   "),
-            Err(CommentError::EmptyBody)
-        );
-        let first = buffer
-            .add(deleted, "why remove old_call?")
-            .expect("first comment added");
-        let second = buffer
-            .add(added_range, "guard extra_call on error")
-            .expect("second comment added");
-        assert_eq!(buffer.len(), 2);
-
-        buffer
-            .edit(second, "handle error from extra_call")
-            .expect("second comment edited");
-        assert_eq!(
-            buffer.get(second).expect("exists").body(),
-            "handle error from extra_call"
-        );
-
-        let batch = buffer
-            .format_batch(COMMENT_BATCH_BYTES_MAX)
-            .expect("batch formats within limit");
-        assert_eq!(batch.ids, vec![first, second]);
-        assert!(batch.prompt.contains("2 review comments"));
-        assert!(batch.prompt.contains("`src/lib.rs:11 [old]`"));
-        assert!(batch.prompt.contains("`src/lib.rs:11-12`"));
-        assert!(batch.prompt.contains("handle error from extra_call"));
-
-        let too_small = buffer.format_batch(32);
-        assert!(matches!(too_small, Err(CommentError::BatchTooLarge { .. })));
-
-        assert_eq!(buffer.remove_ids(&[first]), 1);
-        assert_eq!(buffer.len(), 1);
-        assert!(buffer.delete(second));
-        assert!(buffer.is_empty());
-        assert_eq!(
-            buffer.format_batch(COMMENT_BATCH_BYTES_MAX),
-            Err(CommentError::EmptyBatch)
-        );
-    }
-
-    #[test]
-    fn comment_buffer_enforces_capacity_and_body_bounds() {
-        let anchor = CommentAnchor::new(
-            FilePath::parse("src/main.rs").expect("valid path"),
-            LineRange::single(1),
-            CommentSide::Right,
-            ExcerptText::new("+fn main() {}".to_owned()).expect("valid excerpt"),
-        );
-        let mut buffer = CommentBuffer::new();
-        let oversized = "x".repeat(LOCAL_COMMENT_BODY_BYTES_MAX + 1);
-        assert!(matches!(
-            buffer.add(anchor.clone(), &oversized),
-            Err(CommentError::BodyTooLarge { .. })
-        ));
-        assert_eq!(
-            buffer.add(anchor.clone(), "bad\0text"),
-            Err(CommentError::BodyContainsNul)
-        );
-        for index in 0..LOCAL_COMMENTS_MAX {
-            let _ = buffer
-                .add(anchor.clone(), &format!("note {index}"))
-                .expect("within capacity");
-        }
-        assert_eq!(
-            buffer.add(anchor, "overflow"),
-            Err(CommentError::BufferFull)
-        );
     }
 }

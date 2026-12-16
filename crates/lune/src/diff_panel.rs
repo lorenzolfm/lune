@@ -12,8 +12,7 @@ use crossterm::event::{
 };
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
 use lune_diff::viewer::{
-    CommentAnchor, CommentBatch, CommentBuffer, CommentId, CommentSide, InlineComment,
-    LOCAL_COMMENTS_MAX,
+    CommentBatch, CommentBuffer, CommentId, CommentSide, InlineComment, LOCAL_COMMENTS_MAX,
 };
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
@@ -30,8 +29,8 @@ use crate::actions::DIFF_PANEL;
 use crate::host::{Event, ToLoop};
 use crate::moonlight;
 use crate::review::LoadedDiff;
-use crate::review_findings::{DraftEditor, EditorOutcome, wrap_box_text};
-use crate::sidebar::{self, ACCENT};
+use crate::review_findings::{CommentDialog, CommentOutcome, LocalDraft, wrap_box_text};
+use crate::sidebar::ACCENT;
 
 pub const PANEL_WIDTH_MAX: u16 = 96;
 
@@ -363,9 +362,7 @@ mod populated {
     use std::ops::RangeInclusive;
 
     use lune_diff::patch::{FilePatch, FilePath, NonEmpty, Patch};
-    use lune_diff::viewer::{
-        CommentAnchor, CommentBuffer, CommentSide, EXCERPT_BYTES_MAX, ExcerptText, LineRange,
-    };
+    use lune_diff::viewer::{CommentAnchor, CommentBuffer, CommentSide, ExcerptBuffer, LineRange};
     use ratatui::layout::Rect;
 
     use super::{
@@ -454,7 +451,7 @@ mod populated {
             let file = patch.files.get(file_index)?;
             let mut new_lines: Option<LineRange> = None;
             let mut old_lines: Option<LineRange> = None;
-            let mut snippet = String::new();
+            let mut snippet = ExcerptBuffer::default();
             let extend_lines = |lines: &mut Option<LineRange>, line: u32| match lines {
                 Some(span) => span.extend(line),
                 None => *lines = Some(LineRange::single(line)),
@@ -464,44 +461,34 @@ mod populated {
                 if row.file_index() != file_index {
                     break;
                 }
-                let entry = match row {
+                let (prefix, text, lines, number) = match row {
                     PanelRow::Added(address) => {
                         let line = address.get(file);
-                        extend_lines(&mut new_lines, line.line);
-                        Some(('+', line.text.as_str()))
+                        ('+', line.text.as_str(), &mut new_lines, line.line)
                     }
                     PanelRow::Deleted(address) => {
                         let line = address.get(file);
-                        extend_lines(&mut old_lines, line.line);
-                        Some(('-', line.text.as_str()))
+                        ('-', line.text.as_str(), &mut old_lines, line.line)
                     }
                     PanelRow::Context(address) => {
                         let line = address.get(file);
-                        extend_lines(&mut new_lines, line.new_line);
-                        Some((' ', line.text.as_str()))
+                        (' ', line.text.as_str(), &mut new_lines, line.new_line)
                     }
                     PanelRow::FileHeader { .. }
                     | PanelRow::HunkHeader { .. }
-                    | PanelRow::Notice { .. } => None,
+                    | PanelRow::Notice { .. } => continue,
                 };
-                if let Some((prefix, text)) = entry {
-                    let needed = usize::from(!snippet.is_empty()) + 1 + text.len();
-                    if snippet.len().saturating_add(needed) > EXCERPT_BYTES_MAX {
-                        break;
-                    }
-                    if !snippet.is_empty() {
-                        snippet.push('\n');
-                    }
-                    snippet.push(prefix);
-                    snippet.push_str(text);
+                if !snippet.try_push_line(Some(prefix), text) {
+                    break;
                 }
+                extend_lines(lines, number);
             }
             let (lines, side) = match (new_lines, old_lines) {
                 (Some(lines), _) => (lines, CommentSide::Right),
                 (None, Some(lines)) => (lines, CommentSide::Left),
                 (None, None) => return None,
             };
-            let snippet = ExcerptText::new(snippet).ok()?;
+            let snippet = snippet.finish()?;
             Some(CommentAnchor::new(
                 file.path().clone(),
                 lines,
@@ -782,18 +769,6 @@ impl LoadedState {
     }
 }
 
-#[derive(Clone, Debug)]
-enum PanelCommentMode {
-    Create(CommentAnchor),
-    Edit(CommentId),
-}
-
-#[derive(Debug)]
-struct PanelCommentEditor {
-    editor: DraftEditor,
-    mode: PanelCommentMode,
-}
-
 #[derive(Debug)]
 enum PanelState {
     Loading,
@@ -806,7 +781,7 @@ pub struct DiffPanel {
     label: Said,
     state: PanelState,
     comments: CommentBuffer,
-    editor: Option<PanelCommentEditor>,
+    editor: Option<CommentDialog>,
     last_area: Rect,
 }
 
@@ -833,23 +808,17 @@ impl DiffPanel {
     }
 
     pub fn set_comments(&mut self, comments: CommentBuffer) {
+        if matches!(self.editor, Some(CommentDialog::Browse { .. })) {
+            self.editor = None;
+        }
         self.comments = comments;
         self.keep_visible();
-    }
-
-    pub fn remove_sent_comments(&mut self, ids: &[CommentId]) -> bool {
-        if self.comments.remove_ids(ids) > 0 {
-            self.keep_visible();
-            true
-        } else {
-            false
-        }
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
         self.editor
             .as_mut()
-            .is_some_and(|panel_editor| panel_editor.editor.paste(text))
+            .is_some_and(|panel_editor| panel_editor.paste(text))
     }
 
     #[must_use]
@@ -907,12 +876,17 @@ impl DiffPanel {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> DiffPanelAction {
+        self.key_with_capacity(key, true)
+    }
+
+    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
         if key.kind == KeyEventKind::Release {
             return DiffPanelAction::None;
         }
         if self.editor.is_some() {
-            return self.modal_key(key);
+            return self.modal_key(key, has_capacity);
         }
         let bare = key.modifiers.is_empty();
         let shift = key.modifiers == KeyModifiers::SHIFT;
@@ -932,7 +906,11 @@ impl DiffPanel {
             }
             return DiffPanelAction::Close;
         }
-        if key.code == KeyCode::Char('S') && (shift || bare) {
+        if key.code == KeyCode::Char('C') && (bare || shift) {
+            self.editor = CommentDialog::browse(&self.comments);
+            return DiffPanelAction::None;
+        }
+        if key.code == KeyCode::Char('S') && (shift || bare) && key.kind == KeyEventKind::Press {
             return self.send_comments();
         }
         let body = body_rect(inner_rect(self.last_area));
@@ -975,7 +953,7 @@ impl DiffPanel {
             KeyCode::Char('i') if bare => {
                 self.open_edit_comment_at_cursor();
             }
-            KeyCode::Char('d') if bare => {
+            KeyCode::Char('d') | KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
                 self.delete_comment_at_cursor();
             }
             _ => {}
@@ -983,29 +961,14 @@ impl DiffPanel {
         DiffPanelAction::None
     }
 
-    fn modal_key(&mut self, key: &KeyEvent) -> DiffPanelAction {
-        let Some(mut panel_editor) = self.editor.take() else {
-            return DiffPanelAction::None;
-        };
-        match panel_editor.editor.key(key) {
-            EditorOutcome::Continue => {
-                self.editor = Some(panel_editor);
-            }
-            EditorOutcome::Cancel => {}
-            EditorOutcome::Save(draft) => {
-                let result = match &panel_editor.mode {
-                    PanelCommentMode::Create(anchor) => {
-                        self.comments.add(anchor.clone(), &draft).map(|_| ())
-                    }
-                    PanelCommentMode::Edit(id) => self.comments.edit(*id, &draft),
-                };
-                match result {
-                    Ok(()) => self.keep_visible(),
-                    Err(err) => {
-                        panel_editor.editor.error = Some(err.to_string());
-                        self.editor = Some(panel_editor);
-                    }
-                }
+    fn modal_key(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
+        let editor = self.editor.as_mut().expect("editor holds keys");
+        match editor.key(key, &mut self.comments, has_capacity) {
+            CommentOutcome::Continue => {}
+            CommentOutcome::Cancel => self.editor = None,
+            CommentOutcome::Changed => {
+                self.editor = None;
+                self.keep_visible();
             }
         }
         DiffPanelAction::None
@@ -1027,12 +990,7 @@ impl DiffPanel {
             return DiffPanelAction::Notice("select a diff line to add a comment".to_owned());
         };
         rows.clear_select();
-        let location = anchor.location_label();
-        let summary = first_snippet_line(anchor.snippet().as_str());
-        self.editor = Some(PanelCommentEditor {
-            editor: DraftEditor::new_local_comment(location, summary),
-            mode: PanelCommentMode::Create(anchor),
-        });
+        self.editor = Some(CommentDialog::draft(LocalDraft::Create(anchor)));
         DiffPanelAction::None
     }
 
@@ -1055,13 +1013,7 @@ impl DiffPanel {
         let Some(comment) = self.comments.get(id) else {
             return;
         };
-        let location = comment.anchor().location_label();
-        let summary = first_snippet_line(comment.anchor().snippet().as_str());
-        let body = comment.body().to_owned();
-        self.editor = Some(PanelCommentEditor {
-            editor: DraftEditor::edit_local_comment(id, location, summary, &body),
-            mode: PanelCommentMode::Edit(id),
-        });
+        self.editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
     }
 
     fn delete_comment_at_cursor(&mut self) {
@@ -1176,7 +1128,7 @@ impl DiffPanel {
             draw_footer(buffer, footer, is_selecting, self.comments.len());
         }
         if let Some(panel_editor) = &mut self.editor {
-            panel_editor.editor.draw(buffer, inner);
+            panel_editor.draw(buffer, inner);
         }
     }
 
@@ -1587,14 +1539,6 @@ fn resolve_line_anchor(
     best_same_line.or_else(|| nearest.map(|(_, position)| position))
 }
 
-fn first_snippet_line(snippet: &str) -> String {
-    let first = snippet
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(snippet);
-    sidebar::cut(first.trim(), 96)
-}
-
 fn comments_for_row<'a>(
     row: PanelRow,
     patch: &Patch,
@@ -1885,9 +1829,9 @@ fn draw_footer(buffer: &mut Buffer, area: Rect, is_selecting: bool, comment_coun
     } else if comment_count > 0 {
         (
             &[
-                " j/k move · v sel · c note · i edit · d del · S send · Esc close",
-                " v sel · c note · i/d · S send · Esc",
-                " c note · S send · Esc",
+                " j/k move · v sel · c note · i edit · d del · C list · S send · Esc close",
+                " v sel · c note · i/d · C list · S send · Esc",
+                " C list · S send · Esc",
                 " Esc",
             ],
             moonlight::MUTE,
@@ -3473,6 +3417,65 @@ new mode 100755\n";
     }
 
     #[test]
+    fn long_selections_anchor_only_lines_in_the_excerpt() {
+        let raw = format!(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,3 @@\n+{}\n+{}\n+third\n",
+            "x".repeat(8192),
+            "y".repeat(8192)
+        );
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(raw.as_bytes())), NonZeroU64::MIN));
+        for ch in ['j', 'j', 'v', 'j', 'j', 'c'] {
+            assert_eq!(panel.key(&key(KeyCode::Char(ch))), DiffPanelAction::None);
+        }
+        assert!(panel.paste("first only"));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key_with_capacity(&save, false), DiffPanelAction::None);
+        assert!(panel.is_capturing_keys());
+        assert!(panel.comments().is_empty());
+        assert_eq!(panel.key(&save), DiffPanelAction::None);
+        let note = &panel.comments().comments()[0];
+        assert_eq!(note.anchor().lines().end(), 1);
+        assert!(
+            note.anchor()
+                .snippet()
+                .as_str()
+                .ends_with("... [truncated]")
+        );
+        assert_eq!(note.body(), "first only");
+    }
+
+    #[test]
+    fn pending_list_targets_overlapping_notes_and_keeps_an_open_edit_after_delivery() {
+        let raw = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+line\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::MIN));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let press =
+            |panel: &mut DiffPanel, code| assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        press(&mut panel, KeyCode::Char('j'));
+        press(&mut panel, KeyCode::Char('j'));
+        for text in ["first", "second"] {
+            press(&mut panel, KeyCode::Char('c'));
+            assert!(panel.paste(text));
+            assert_eq!(panel.key(&save), DiffPanelAction::None);
+        }
+        press(&mut panel, KeyCode::Char('C'));
+        let (_, lines) = render_lines(&mut panel, 72, 16);
+        assert!(lines.join("\n").contains("Pending comments"));
+        press(&mut panel, KeyCode::Down);
+        press(&mut panel, KeyCode::Delete);
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(panel.comments().comments()[0].body(), "first");
+        press(&mut panel, KeyCode::Char('C'));
+        press(&mut panel, KeyCode::Enter);
+        assert!(panel.paste(" updated"));
+        panel.set_comments(CommentBuffer::new());
+        assert_eq!(panel.key(&save), DiffPanelAction::None);
+        assert_eq!(panel.comments().comments()[0].body(), "first updated");
+    }
+
+    #[test]
     fn inline_comments_visual_select_author_render_edit_delete_and_send() {
         let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
 --- a/src/app.rs\n\
@@ -3541,9 +3544,9 @@ new mode 100755\n";
         let DiffPanelAction::SendComments(batch) = action else {
             panic!("expected DiffPanelAction::SendComments, got {action:?}");
         };
-        assert_eq!(batch.ids.len(), 1);
-        assert!(batch.prompt.contains("src/app.rs"));
-        assert!(batch.prompt.contains("Combine these two calls now"));
+        assert_eq!(batch.snapshot().len(), 1);
+        assert!(batch.prompt().contains("src/app.rs"));
+        assert!(batch.prompt().contains("Combine these two calls now"));
 
         assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
         assert!(panel.comments().is_empty());

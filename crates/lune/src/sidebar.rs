@@ -385,6 +385,7 @@ impl SleepingPlace {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeAgent {
+    pub pid: u32,
     pub key: TerminalKey,
     pub label: String,
     pub status: String,
@@ -6669,6 +6670,7 @@ impl SidebarState {
                     continue;
                 };
                 agents.push(WorktreeAgent {
+                    pid: agent.pid,
                     key: view.key,
                     label: label(Some(agent), view),
                     status: status_word(agent),
