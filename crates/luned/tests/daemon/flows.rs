@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use lune_waits::eventually;
+use lune_waits::{eventually, eventually_showing};
 use serde_json::json;
 
 use crate::host::{Host, LUNE, script};
@@ -2827,4 +2827,351 @@ fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     assert!(secret.exists());
     assert_eq!(fs::read(secret.join(".env")).unwrap(), b"TOKEN=keep\n");
     git(&main, &["rev-parse", "--verify", "refs/heads/secret"]);
+}
+
+#[test]
+fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_and_without_mux() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    crate::journal::origin_on_github(&up, &clone);
+    let main = clone.join("main");
+
+    let make_wt = |name: &str| {
+        said(&lune(&owned.host, &main, &["start", name]));
+        let wt = clone.join(name);
+        fs::write(wt.join(format!("{name}.txt")), format!("{name}\n")).unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", name]);
+        git(&wt, &["push", "-u", "origin", name]);
+        wt
+    };
+
+    let imp = make_wt("imp");
+    let rev = make_wt("rev");
+    let fix = make_wt("fix");
+    let land = make_wt("land");
+    let paused = make_wt("paused");
+
+    let head_of = |dir: &Path| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let rev_head = head_of(&rev);
+    let fix_head = head_of(&fix);
+    let land_head = head_of(&land);
+
+    let failed_job_url = "https://github.com/owner/repo/actions/runs/99/job/77";
+    let failed_rollup = json!([{
+        "__typename": "CheckRun",
+        "name": "test",
+        "workflowName": "ci",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+        "detailsUrl": failed_job_url,
+    }]);
+    let pending_rollup = json!([{
+        "__typename": "CheckRun",
+        "name": "ci",
+        "workflowName": "ci",
+        "status": "IN_PROGRESS",
+        "conclusion": "",
+    }]);
+
+    owned.host.gh.open(
+        "rev",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/11",
+            "baseRefName": "main",
+            "headRefName": "rev",
+            "headRefOid": rev_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [],
+        }),
+    );
+    owned.host.gh.open(
+        "fix",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/12",
+            "baseRefName": "main",
+            "headRefName": "fix",
+            "headRefOid": fix_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": failed_rollup,
+        }),
+    );
+    owned.host.gh.checks(12, "OPEN", &fix_head, &failed_rollup);
+    owned
+        .host
+        .gh
+        .log(77, "test\tRun\terror[E0308]: mismatched types\n");
+    owned.host.gh.open(
+        "land",
+        &json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/owner/repo/pull/13",
+            "baseRefName": "main",
+            "headRefName": "land",
+            "headRefOid": land_head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": pending_rollup,
+        }),
+    );
+
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[flows.land]\nstages = [\"land\"]\n",
+    )
+    .unwrap();
+
+    let calls_log = scratch.join("claude_calls.log");
+    let fake_script = format!(
+        "wt=$(basename \"$PWD\")\n\
+         printf '%s|%s\\n' \"$wt\" \"$*\" >> '{calls}'\n\
+         printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-%s\"}}\\n' \"$wt\"\n\
+         trap 'exit 0' TERM HUP INT\n\
+         exec tail -f /dev/null\n",
+        calls = calls_log.display(),
+    );
+    script(&owned.host.bin().join("claude"), &fake_script);
+
+    said(&lune(
+        &owned.host,
+        &imp,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "build imp",
+        ],
+    ));
+    said(&lune(
+        &owned.host,
+        &rev,
+        &["flow", "start", "--harness", "claude"],
+    ));
+    said(&lune(
+        &owned.host,
+        &fix,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    said(&lune(
+        &owned.host,
+        &land,
+        &["flow", "start", "--flow", "land", "--harness", "claude"],
+    ));
+    said(&lune(
+        &owned.host,
+        &paused,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "paused task",
+        ],
+    ));
+
+    let calls_for = |wt: &str| -> Vec<String> {
+        fs::read_to_string(&calls_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with(&format!("{wt}|")))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    eventually_showing(
+        "all four active flows reach their target steps and capture sessions",
+        || {
+            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
+            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
+            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
+            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
+            let imp_ok =
+                imp_st.contains("stage: 1/3 implement") && imp_st.contains("session: sess-imp");
+            let rev_ok = rev_st.contains("review") && rev_st.contains("session: sess-rev");
+            let fix_ok = fix_st.contains("fix CI") && fix_st.contains("session: sess-fix");
+            let land_ok = land_st.contains("stage: 1/1 land") && land_st.contains("status: 1/1 CI");
+            if imp_ok && rev_ok && fix_ok && land_ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "imp:\n{imp_st}\nrev:\n{rev_st}\nfix:\n{fix_st}\nland:\n{land_st}"
+                ))
+            }
+        },
+    );
+
+    eventually("paused flow opens its step before user pauses it", || {
+        (!calls_for("paused").is_empty()).then_some(())
+    });
+    said(&lune(&owned.host, &paused, &["flow", "pause"]));
+    eventually("user-paused flow settles in paused state", || {
+        let st = said(&lune(&owned.host, &paused, &["flow", "status"]));
+        st.contains("pause: paused").then_some(())
+    });
+
+    owned.stop_daemon();
+    owned.start_daemon();
+
+    let notice_after_luned_only = eventually(
+        "all four flows auto-resume after luned-only restart and report summary",
+        || {
+            let notice = owned.host.host().restart_notice?;
+            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
+            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
+            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
+            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
+            let all_running = !imp_st.contains("pause:")
+                && !rev_st.contains("pause:")
+                && !fix_st.contains("pause:")
+                && !land_st.contains("pause:")
+                && fix_st.contains("fix CI")
+                && land_st.contains("status: 1/1 CI");
+            (all_running
+                && notice
+                    .text
+                    .contains("Resumed 4 flows and 0 agents after restart"))
+            .then_some(notice)
+        },
+    );
+    assert!(!notice_after_luned_only.warn, "{notice_after_luned_only:?}");
+    assert!(
+        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
+        "user-paused flow must stay paused after luned restart"
+    );
+    assert!(
+        calls_for("imp")
+            .iter()
+            .any(|line| line.contains("--resume sess-imp")),
+        "imp must keep its session across restart: {:?}",
+        calls_for("imp")
+    );
+    assert!(
+        calls_for("rev")
+            .iter()
+            .any(|line| line.contains("--resume sess-rev")),
+        "rev must keep its session across restart: {:?}",
+        calls_for("rev")
+    );
+    assert!(
+        calls_for("fix")
+            .iter()
+            .any(|line| line.contains("--resume sess-fix")),
+        "fix-checks must keep its session across restart: {:?}",
+        calls_for("fix")
+    );
+    let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
+    assert!(
+        resumed_events.len() >= 4,
+        "expected flow_resumed journal entries: {resumed_events:?}"
+    );
+    let summary_events = journal(owned.host.vars(), &["--kind", "restart_resumed"]);
+    assert!(
+        !summary_events.is_empty(),
+        "expected restart_resumed journal entry"
+    );
+
+    owned.stop_daemon();
+    owned.mux.kill();
+    owned.spawn_mux(|_| {});
+    owned.start_daemon();
+
+    let notice_after_both = eventually(
+        "all four flows auto-resume after luned + lune-mux restart",
+        || {
+            let notice = owned.host.host().restart_notice?;
+            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
+            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
+            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
+            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
+            let all_running = !imp_st.contains("pause:")
+                && !rev_st.contains("pause:")
+                && !fix_st.contains("pause:")
+                && !land_st.contains("pause:")
+                && fix_st.contains("fix CI")
+                && land_st.contains("status: 1/1 CI");
+            (all_running
+                && notice
+                    .text
+                    .contains("Resumed 4 flows and 0 agents after restart"))
+            .then_some(notice)
+        },
+    );
+    assert!(!notice_after_both.warn, "{notice_after_both:?}");
+    assert!(
+        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
+        "user-paused flow must stay paused after luned + mux restart"
+    );
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    eventually(
+        "third consecutive restart still auto-resumes all four flows",
+        || {
+            let notice = owned.host.host().restart_notice?;
+            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
+            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
+            (!imp_st.contains("pause:")
+                && !land_st.contains("pause:")
+                && notice
+                    .text
+                    .contains("Resumed 4 flows and 0 agents after restart"))
+            .then_some(())
+        },
+    );
+
+    owned.stop_daemon();
+    owned.start_daemon();
+    let capped_notice = eventually(
+        "fourth consecutive restart reaches limit and pauses with clear reason",
+        || {
+            let notice = owned.host.host().restart_notice?;
+            let imp_st = said(&lune(&owned.host, &imp, &["flow", "status"]));
+            let rev_st = said(&lune(&owned.host, &rev, &["flow", "status"]));
+            let fix_st = said(&lune(&owned.host, &fix, &["flow", "status"]));
+            let land_st = said(&lune(&owned.host, &land, &["flow", "status"]));
+            let all_capped = imp_st.contains("pause: restart limit reached")
+                && rev_st.contains("pause: restart limit reached")
+                && fix_st.contains("pause: restart limit reached")
+                && land_st.contains("pause: restart limit reached");
+            (all_capped && notice.warn).then_some(notice)
+        },
+    );
+    assert!(
+        capped_notice
+            .text
+            .contains("Resumed 0 flows and 0 agents after restart; not resumed:"),
+        "{capped_notice:?}"
+    );
+    assert!(
+        capped_notice.text.contains("imp (restart limit reached)"),
+        "{capped_notice:?}"
+    );
+    assert!(
+        said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
+        "user-paused flow remains user-paused"
+    );
 }

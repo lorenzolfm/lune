@@ -68,6 +68,8 @@ pub const NETWORK_WAIT_MAX_SECS: u64 = 15 * 60;
 
 pub const NETWORK_RETRY_ATTEMPTS_MAX: u32 = 64;
 
+pub const DAEMON_RESTART_RESUMES_MAX: u32 = 3;
+
 pub const NAME_BYTES_MAX: usize = 64;
 
 pub const PROMPT_BYTES_MAX: usize = 64 * 1024;
@@ -157,6 +159,7 @@ const _: () = assert!(NETWORK_WAIT_INITIAL_SECS > 0);
 const _: () = assert!(NETWORK_WAIT_INITIAL_SECS <= NETWORK_WAIT_STEP_MAX_SECS);
 const _: () = assert!(NETWORK_WAIT_STEP_MAX_SECS < NETWORK_WAIT_MAX_SECS);
 const _: () = assert!(NETWORK_RETRY_ATTEMPTS_MAX > 0);
+const _: () = assert!(DAEMON_RESTART_RESUMES_MAX >= 1);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(STEP_PROMPT_BYTES_MAX >= PROMPT_BYTES_MAX);
@@ -3891,10 +3894,11 @@ pub enum PauseReason {
     GitHubRateLimited,
     TrustPrompt,
     NetworkFailed,
+    DaemonRestartAttemptsExhausted,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 25] = [
+    pub const ALL: [PauseReason; 26] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -3920,6 +3924,7 @@ impl PauseReason {
         PauseReason::GitHubRateLimited,
         PauseReason::TrustPrompt,
         PauseReason::NetworkFailed,
+        PauseReason::DaemonRestartAttemptsExhausted,
     ];
 
     #[must_use]
@@ -3950,6 +3955,7 @@ impl PauseReason {
             PauseReason::GitHubRateLimited => "GitHub rate limit",
             PauseReason::TrustPrompt => "trust prompt",
             PauseReason::NetworkFailed => "network failed",
+            PauseReason::DaemonRestartAttemptsExhausted => "restart limit reached",
         }
     }
 
@@ -4029,6 +4035,9 @@ impl PauseReason {
                 "take over to answer the trust prompt, or retry",
             ),
             PauseReason::NetworkFailed => (Remedy::Resume, "resume once the network is back"),
+            PauseReason::DaemonRestartAttemptsExhausted => {
+                (Remedy::Resume, "resume to allow more tries")
+            }
         }
     }
 
@@ -4110,6 +4119,9 @@ impl PauseReason {
             PauseReason::GitHubRateLimited => api::FlowPauseReason::GithubRateLimited,
             PauseReason::TrustPrompt => api::FlowPauseReason::TrustPrompt,
             PauseReason::NetworkFailed => api::FlowPauseReason::NetworkFailed,
+            PauseReason::DaemonRestartAttemptsExhausted => {
+                api::FlowPauseReason::DaemonRestartAttemptsExhausted
+            }
         }
     }
 
@@ -4156,7 +4168,8 @@ impl PauseReason {
             | PauseReason::PushFailed
             | PauseReason::MergeFailed
             | PauseReason::TrustPrompt
-            | PauseReason::NetworkFailed => true,
+            | PauseReason::NetworkFailed
+            | PauseReason::DaemonRestartAttemptsExhausted => true,
         }
     }
 }
@@ -4539,6 +4552,7 @@ impl PauseState {
                 | PauseReason::TrustPrompt
                 | PauseReason::GitHubRateLimited
                 | PauseReason::NetworkFailed
+                | PauseReason::DaemonRestartAttemptsExhausted
         );
         !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
     }
@@ -5913,6 +5927,16 @@ pub struct FlowRun {
     merged_cleanup: Option<MergedCleanup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_wait: Option<NetworkWait>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    daemon_restart_attempts: u32,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference"
+)]
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Deserialize)]
@@ -5951,6 +5975,8 @@ struct FlowRunOnDisk {
     merged_cleanup: Option<MergedCleanup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_wait: Option<NetworkWait>,
+    #[serde(default)]
+    daemon_restart_attempts: u32,
     #[serde(default, rename = "landing_checkout")]
     _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
@@ -6021,6 +6047,7 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             local_checkout: said.local_checkout,
             merged_cleanup: said.merged_cleanup,
             network_wait: said.network_wait,
+            daemon_restart_attempts: said.daemon_restart_attempts,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -6165,6 +6192,7 @@ impl FlowRun {
             local_checkout: None,
             merged_cleanup: None,
             network_wait: None,
+            daemon_restart_attempts: 0,
         };
         run.assert_invariants();
         run
@@ -6563,6 +6591,12 @@ impl FlowRun {
                 self.merge_race_repolls
             ));
         }
+        if self.daemon_restart_attempts > DAEMON_RESTART_RESUMES_MAX {
+            return Err(format!(
+                "flow daemon_restart_attempts {} exceeds {DAEMON_RESTART_RESUMES_MAX}",
+                self.daemon_restart_attempts
+            ));
+        }
         if self.merged_cleanup.is_some() && (!self.landing() || self.last_pr_url.is_none()) {
             return Err(
                 "merged cleanup requires a landing stage and a known pull request".to_owned(),
@@ -6764,8 +6798,9 @@ impl FlowRun {
         if self.rebase_attempts != 0
             || self.fix_checks_attempts != 0
             || self.merge_race_repolls != 0
+            || self.daemon_restart_attempts != 0
         {
-            return Err("a queued flow has not tried to land yet".to_owned());
+            return Err("a queued flow has not tried to land or restart yet".to_owned());
         }
         if self.heals != Heals::default() {
             return Err("a queued flow has not been healed yet".to_owned());
@@ -7083,6 +7118,7 @@ impl FlowRun {
         assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
+        assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         match &self.context {
             FlowContext::Ship => {}
@@ -7859,6 +7895,7 @@ impl FlowRun {
         self.network_wait = None;
         let offset = usize::try_from(index).expect("STAGES_MAX fits usize");
         if offset >= self.stages.len() {
+            self.daemon_restart_attempts = 0;
             match self.context {
                 FlowContext::Review(_) => {
                     self.phase = FlowPhase::Done(FlowDone::Reviewed);
@@ -7901,6 +7938,9 @@ impl FlowRun {
         }
         if matches!(self.stages[offset].kind, RunStageKind::Land) {
             self.merge_race_repolls = 0;
+        }
+        if index != self.stage_index {
+            self.daemon_restart_attempts = 0;
         }
         let phase = self.entering().phase(offset, effects);
         self.stage_index = index;
@@ -9399,7 +9439,10 @@ impl FlowRun {
         };
         let (onto, step, turn) = (onto.clone(), step.clone(), turn.clone());
         match result {
-            Ok(new_head) => self.push_rebase(new_head, turn, effects),
+            Ok(new_head) => {
+                self.daemon_restart_attempts = 0;
+                self.push_rebase(new_head, turn, effects);
+            }
             Err(why) => {
                 let paused =
                     step.paused_resolve_rebase(PauseReason::RebasePostConditionFailed, why, onto);
@@ -9497,6 +9540,7 @@ impl FlowRun {
         let (reason, detail) = match result {
             Ok(fixed) => {
                 self.network_wait = None;
+                self.daemon_restart_attempts = 0;
                 if let FixedChecks::Committed { new_head } = fixed {
                     assert_ne!(new_head, previous_head, "a committed CI fix moved the head");
                 }
@@ -9548,6 +9592,7 @@ impl FlowRun {
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match outcome {
             MergeOutcome::Merged => {
+                self.daemon_restart_attempts = 0;
                 self.local_checkout = self
                     .local_checkout
                     .take()
@@ -9639,6 +9684,7 @@ impl FlowRun {
                 }
             }
             FlowControl::RetryStep => {
+                self.daemon_restart_attempts = 0;
                 if self.landing() {
                     self.rebase_attempts = 0;
                     self.fix_checks_attempts = 0;
@@ -10090,6 +10136,9 @@ impl FlowRun {
         effects: &mut Vec<FlowEffect>,
     ) {
         let reason = paused.reason;
+        if reason != PauseReason::DaemonRestarted {
+            self.daemon_restart_attempts = 0;
+        }
         match paused.body {
             PauseBody::Continuing {
                 detail,
@@ -10175,13 +10224,68 @@ impl FlowRun {
         }
     }
 
+    #[must_use]
+    pub const fn daemon_restart_attempts(&self) -> u32 {
+        self.daemon_restart_attempts
+    }
+
+    #[must_use]
+    pub fn paused_for_daemon_restart(&self) -> bool {
+        matches!(
+            &self.phase,
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::DaemonRestarted
+        )
+    }
+
+    #[must_use]
+    pub fn paused_for_daemon_restart_limit(&self) -> bool {
+        matches!(
+            &self.phase,
+            FlowPhase::Paused(paused)
+                if paused.reason() == PauseReason::DaemonRestartAttemptsExhausted
+        )
+    }
+
+    #[must_use]
+    fn running_unattended_view(&self) -> Option<ViewId> {
+        match &self.phase {
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
+                LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
+            ) => step.view,
+            _ => None,
+        }
+    }
+
+    fn pause_for_auto_resume(&mut self, paused: PauseState) {
+        assert_eq!(paused.reason, PauseReason::DaemonRestarted);
+        self.network_wait = None;
+        self.phase = FlowPhase::Paused(paused.clamp_detail());
+    }
+
     fn on_daemon_restarted(&mut self, effects: &mut Vec<FlowEffect>) {
         if self.network_wait.is_some() {
             return;
         }
-        let reason = PauseReason::DaemonRestarted;
-        let land_detail = "luned restarted while the flow was landing".to_owned();
-        let paused = match &self.phase {
+        if let FlowPhase::StoppingForTakeOver { step, target } = &self.phase {
+            let detail = format!(
+                "luned restarted while stopping {} for take-over",
+                step.view_name
+            );
+            let paused = match target {
+                TakeOverTarget::Stage | TakeOverTarget::FixChecks => {
+                    step.clone().paused_restart(PauseReason::UserPaused, detail)
+                }
+                TakeOverTarget::Rebase { onto } => step.clone().paused_resolve_rebase(
+                    PauseReason::UserPaused,
+                    detail,
+                    onto.clone(),
+                ),
+            };
+            self.pause(paused, effects, true);
+            return;
+        }
+        let step_reported = match &self.phase {
             FlowPhase::Queued { .. }
             | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
@@ -10189,40 +10293,85 @@ impl FlowRun {
             | FlowPhase::Done(_) => {
                 return;
             }
+            FlowPhase::StoppingForTakeOver { .. } => {
+                unreachable!("StoppingForTakeOver returned above")
+            }
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
+                LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
+            ) => step.reported().is_some(),
+            _ => false,
+        };
+        let (reason, exhausted) = if step_reported {
+            (PauseReason::DaemonRestarted, false)
+        } else if self.daemon_restart_attempts < DAEMON_RESTART_RESUMES_MAX {
+            self.daemon_restart_attempts += 1;
+            assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
+            (PauseReason::DaemonRestarted, false)
+        } else {
+            (PauseReason::DaemonRestartAttemptsExhausted, true)
+        };
+        let suffix = if exhausted {
+            format!(", {DAEMON_RESTART_RESUMES_MAX} times in a row")
+        } else {
+            String::new()
+        };
+        let land_detail = format!("luned restarted while the flow was landing{suffix}");
+        let paused = match &self.phase {
+            FlowPhase::Queued { .. }
+            | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::ConfirmingMerge { .. }
+            | FlowPhase::Paused(_)
+            | FlowPhase::Done(_) => {
+                unreachable!("inactive phases returned above")
+            }
             FlowPhase::OpeningInteractive { view_name } => {
-                let detail = format!("luned restarted while {view_name} ran");
+                let detail = format!("luned restarted while {view_name} ran{suffix}");
                 ActiveStep::fresh(view_name.as_str().to_owned()).paused_restart(reason, detail)
             }
             FlowPhase::RunningStage(step) => {
-                let detail = format!("luned restarted while {} ran", step.view_name);
-                step.clone().paused_restart_or_reported(reason, detail)
+                let detail = format!("luned restarted while {} ran{suffix}", step.view_name);
+                if step.reported().is_some() {
+                    step.clone().paused_restart_or_reported(reason, detail)
+                } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                    PauseState::continuing(reason, detail, continuing, PauseContinuation::Stage)
+                } else {
+                    step.clone().paused_restart_or_reported(reason, detail)
+                }
             }
             FlowPhase::CheckingStage(step) => {
-                let detail = format!("luned restarted while checking {}", step.view_name);
+                let detail = format!("luned restarted while checking {}{suffix}", step.view_name);
                 step.clone().paused_check_stage(reason, detail)
             }
-            FlowPhase::StoppingForTakeOver { step, target } => {
-                let detail = format!(
-                    "luned restarted while stopping {} for take-over",
-                    step.view_name
-                );
-                match target {
-                    TakeOverTarget::Stage | TakeOverTarget::FixChecks => {
-                        step.clone().paused_restart(reason, detail)
-                    }
-                    TakeOverTarget::Rebase { onto } => {
-                        step.clone()
-                            .paused_resolve_rebase(reason, detail, onto.clone())
-                    }
-                }
+            FlowPhase::StoppingForTakeOver { .. } => {
+                unreachable!("StoppingForTakeOver returned above")
             }
             FlowPhase::Landing(land) => match land {
                 LandState::WaitingTurn { resumes, .. } => {
                     resumes.clone().into_pause(reason, land_detail)
                 }
-                LandState::ResolvingRebase { onto, step, .. } => step
-                    .clone()
-                    .paused_resolve_rebase_or_reported(reason, land_detail, onto.clone()),
+                LandState::ResolvingRebase { onto, step, .. } => {
+                    if step.reported().is_some() {
+                        step.clone().paused_resolve_rebase_or_reported(
+                            reason,
+                            land_detail,
+                            onto.clone(),
+                        )
+                    } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                        PauseState::continuing(
+                            reason,
+                            land_detail,
+                            continuing,
+                            PauseContinuation::Rebase { onto: onto.clone() },
+                        )
+                    } else {
+                        step.clone().paused_resolve_rebase_or_reported(
+                            reason,
+                            land_detail,
+                            onto.clone(),
+                        )
+                    }
+                }
                 LandState::CheckingRebase { onto, step, .. } => {
                     step.clone()
                         .paused_resolve_rebase(reason, land_detail, onto.clone())
@@ -10237,8 +10386,25 @@ impl FlowRun {
                         expected_head: expected_head.clone(),
                     },
                 ),
-                LandState::FixingChecks { step, .. } => {
-                    step.clone().paused_restart_or_reported(reason, land_detail)
+                LandState::FixingChecks {
+                    expected_head,
+                    step,
+                    ..
+                } => {
+                    if step.reported().is_some() {
+                        step.clone().paused_restart_or_reported(reason, land_detail)
+                    } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                        PauseState::continuing(
+                            reason,
+                            land_detail,
+                            continuing,
+                            PauseContinuation::FixChecks {
+                                expected_head: expected_head.clone(),
+                            },
+                        )
+                    } else {
+                        step.clone().paused_restart_or_reported(reason, land_detail)
+                    }
                 }
                 LandState::CheckingFixChecks { step, .. } => {
                     step.clone().paused_restart(reason, land_detail)
@@ -10255,7 +10421,11 @@ impl FlowRun {
                 | LandState::Merging { .. } => PauseState::bare_restart(reason, land_detail),
             },
         };
-        self.pause(paused, effects, true);
+        if paused.reason == PauseReason::DaemonRestarted {
+            self.pause_for_auto_resume(paused);
+        } else {
+            self.pause(paused, effects, true);
+        }
     }
 }
 
@@ -10348,6 +10518,15 @@ impl Running {
             max: slots.project,
         })
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonRestartOutcome {
+    pub effects: Vec<FlowEffect>,
+    pub to_resume: Vec<WorktreeId>,
+    pub limit_reached: Vec<WorktreeId>,
+    pub interrupted: Vec<WorktreeId>,
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -12578,6 +12757,10 @@ impl FlowRegistry {
     }
 
     pub fn on_daemon_restarted(&mut self) -> Vec<FlowEffect> {
+        self.on_daemon_restarted_detailed().effects
+    }
+
+    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
         let waiting_batch_leaders: BTreeSet<WorktreeId> = self
             .flows
@@ -12589,16 +12772,86 @@ impl FlowRegistry {
             })
             .collect();
         let mut effects = Vec::new();
-        for run in self.flows.values_mut() {
+        let mut to_resume = Vec::new();
+        let mut limit_reached = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut changed = false;
+        for (&id, run) in &mut self.flows {
             if let Some(leader) = run.phase.batch_leader()
                 && waiting_batch_leaders.contains(&leader)
             {
                 continue;
             }
+            let was_paused_for_restart = run.paused_for_daemon_restart();
+            let was_limit_reached = run.paused_for_daemon_restart_limit();
+            let before = run.phase.clone();
             effects.extend(run.handle(FlowEvent::DaemonRestarted));
+            if run.phase != before {
+                changed = true;
+                interrupted.push(id);
+            }
+            if run.paused_for_daemon_restart() {
+                to_resume.push(id);
+            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
+                limit_reached.push(id);
+            } else if was_paused_for_restart {
+                unreachable!("a flow already paused for daemon restart stays paused for it");
+            }
         }
         self.assert_turns();
-        effects
+        assert!(to_resume.len() <= FLOWS_MAX);
+        assert!(limit_reached.len() <= FLOWS_MAX);
+        assert!(interrupted.len() <= FLOWS_MAX);
+        DaemonRestartOutcome {
+            effects,
+            to_resume,
+            limit_reached,
+            interrupted,
+            changed,
+        }
+    }
+
+    pub fn on_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) -> DaemonRestartOutcome {
+        assert!(self.flows.len() <= FLOWS_MAX);
+        if lost_views.is_empty() {
+            return DaemonRestartOutcome::default();
+        }
+        let mut effects = Vec::new();
+        let mut to_resume = Vec::new();
+        let mut limit_reached = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut changed = false;
+        for (&id, run) in &mut self.flows {
+            let Some(view) = run.running_unattended_view() else {
+                continue;
+            };
+            if !lost_views.contains(&view) {
+                continue;
+            }
+            let was_limit_reached = run.paused_for_daemon_restart_limit();
+            let before = run.phase.clone();
+            effects.extend(run.handle(FlowEvent::DaemonRestarted));
+            if run.phase != before {
+                changed = true;
+                interrupted.push(id);
+            }
+            if run.paused_for_daemon_restart() {
+                to_resume.push(id);
+            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
+                limit_reached.push(id);
+            }
+        }
+        self.assert_turns();
+        assert!(to_resume.len() <= FLOWS_MAX);
+        assert!(limit_reached.len() <= FLOWS_MAX);
+        assert!(interrupted.len() <= FLOWS_MAX);
+        DaemonRestartOutcome {
+            effects,
+            to_resume,
+            limit_reached,
+            interrupted,
+            changed,
+        }
     }
 
     pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) -> Vec<FlowEffect> {
@@ -14159,17 +14412,200 @@ mod tests {
         );
         let serialized = serde_json::to_string(&registry).unwrap();
         let mut restored: FlowRegistry = serde_json::from_str(&serialized).unwrap();
-        let effects = restored.on_daemon_restarted();
-        assert!(matches!(
-            effects.as_slice(),
-            [FlowEffect::Alert { urgent: true, .. }]
-        ));
+        let restart = restored.on_daemon_restarted_detailed();
+        assert_eq!(restart.effects, Vec::new());
+        assert_eq!(restart.to_resume, vec![wt(8)]);
+        assert_eq!(restart.limit_reached, Vec::new());
         let summary = restored.get(wt(8)).unwrap().summary();
         assert_eq!(
             summary.status.pause_reason(),
             Some(PauseReason::DaemonRestarted)
         );
         assert_eq!(summary.resume_session, Some(session("sess-80")));
+        let resumed_effects = restored.control(wt(8), FlowControl::Resume, 10).unwrap();
+        assert!(resumed_effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(StageResume { session: id, .. }),
+                ..
+            } if id.as_str() == "sess-80"
+        )));
+    }
+
+    #[test]
+    fn daemon_restart_caps_repeated_restarts_keeps_session_and_respects_user_pause() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
+        registry.handle(
+            wt(1),
+            FlowEvent::SessionCaptured {
+                view: view(10),
+                session_id: "sess-10".to_owned(),
+            },
+            0,
+        );
+        registry
+            .start(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 0);
+        registry.control(wt(2), FlowControl::Pause, 1).unwrap();
+        assert_eq!(
+            registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+
+        for attempt in 1..=DAEMON_RESTART_RESUMES_MAX {
+            let restart = registry.on_daemon_restarted_detailed();
+            assert_eq!(restart.effects, Vec::new());
+            assert_eq!(restart.to_resume, vec![wt(1)]);
+            assert_eq!(restart.limit_reached, Vec::new());
+            assert_eq!(
+                registry.get(wt(1)).unwrap().daemon_restart_attempts(),
+                attempt
+            );
+            assert_eq!(
+                registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+                Some(PauseReason::UserPaused)
+            );
+            let effects = registry
+                .control(wt(1), FlowControl::Resume, 10 + u64::from(attempt))
+                .unwrap();
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                FlowEffect::OpenUnattendedStage {
+                    resume: Some(StageResume { session: id, .. }),
+                    ..
+                } if id.as_str() == "sess-10"
+            )));
+            registry.handle(
+                wt(1),
+                FlowEvent::ViewOpened {
+                    view: view(10 + u64::from(attempt)),
+                },
+                10 + u64::from(attempt),
+            );
+        }
+
+        let capped = registry.on_daemon_restarted_detailed();
+        assert_eq!(capped.to_resume, Vec::new());
+        assert_eq!(capped.limit_reached, vec![wt(1)]);
+        assert!(matches!(
+            capped.effects.as_slice(),
+            [FlowEffect::Alert {
+                urgent: true,
+                about: Alerted::Paused(PauseReason::DaemonRestartAttemptsExhausted),
+                ..
+            }]
+        ));
+        let summary = registry.get(wt(1)).unwrap().summary();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::DaemonRestartAttemptsExhausted)
+        );
+        assert_eq!(summary.resume_session, Some(session("sess-10")));
+
+        let manual = registry.control(wt(1), FlowControl::Resume, 100).unwrap();
+        assert!(manual.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(StageResume { session: id, .. }),
+                ..
+            } if id.as_str() == "sess-10"
+        )));
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 0);
+
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(99) }, 101);
+        let mux = registry.on_mux_replaced(&BTreeSet::from([view(99)]));
+        assert_eq!(mux.to_resume, vec![wt(1)]);
+        assert_eq!(mux.limit_reached, Vec::new());
+        assert_eq!(mux.interrupted, vec![wt(1)]);
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 1);
+    }
+
+    #[test]
+    fn daemon_restart_keeps_stopping_takeover_paused_and_reports_already_reported_mux_interrupt() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
+        registry.control(wt(1), FlowControl::TakeOver, 1).unwrap();
+        let restart = registry.on_daemon_restarted_detailed();
+        assert_eq!(restart.to_resume, Vec::new());
+        assert_eq!(restart.limit_reached, Vec::new());
+        assert_eq!(restart.interrupted, vec![wt(1)]);
+        assert_eq!(
+            registry.get(wt(1)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 0);
+
+        registry
+            .start(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 2);
+        registry
+            .report_step(wt(2), StepSaid::parse("blocked on creds").unwrap())
+            .unwrap();
+        let mux = registry.on_mux_replaced(&BTreeSet::from([view(20)]));
+        assert!(mux.changed);
+        assert_eq!(mux.to_resume, Vec::new());
+        assert_eq!(mux.limit_reached, Vec::new());
+        assert_eq!(mux.interrupted, vec![wt(2)]);
+        assert_eq!(
+            registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::StepFailed)
+        );
+
+        let queued = FlowRun::queued(
+            wt(4),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "queued".to_owned(),
+            },
+            0,
+        )
+        .unwrap();
+        let mut on_disk: serde_json::Value = serde_json::to_value(&queued).unwrap();
+        on_disk["daemon_restart_attempts"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<FlowRun>(on_disk).is_err());
     }
 
     #[test]

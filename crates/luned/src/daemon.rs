@@ -2943,6 +2943,21 @@ impl Daemon for Host {
                     "no lune-mux on luned's PATH says its build, so none is there to update to",
                 )
             })?;
+        let layouts = self.layouts.clone();
+        match blocking(move || {
+            layouts::ask(&layouts, |answer| {
+                layouts::Command::SnapshotBeforeMuxRestart { answer }
+            })
+        })
+        .await
+        {
+            Ok(Some(())) => {}
+            Ok(None) => log::say("update_mux: layouts did not answer snapshot before mux restart"),
+            Err(error) => log::say(&format!(
+                "update_mux: snapshot before mux restart did not finish: {}",
+                Status::from(error).message()
+            )),
+        }
         let updated = server::update(&installed.path, installed.build)
             .await
             .map_err(Status::internal)?;
@@ -3897,19 +3912,19 @@ impl Host {
             return;
         };
         let worktrees = match &target {
-            crate::asks::AskTrustTarget::WorktreeCwd { .. } => {
+            crate::asks::AskTrustTarget::ClaudeWorktreeCwd(_) => {
                 let Ok(worktrees) = self.ask(Command::WorktreeFolders).await else {
                     return;
                 };
                 Some(worktrees)
             }
-            crate::asks::AskTrustTarget::BareFolder { .. }
+            crate::asks::AskTrustTarget::AgyBareFolder
             | crate::asks::AskTrustTarget::TalkFolder => None,
         };
         let joined = tokio::task::spawn_blocking(move || {
             let trust = crate::trust::TrustStore::system();
             match target {
-                crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
+                crate::asks::AskTrustTarget::ClaudeWorktreeCwd(cwd) => {
                     let Ok(canonical) = fs::canonicalize(&cwd) else {
                         return;
                     };
@@ -3931,11 +3946,13 @@ impl Host {
                     else {
                         return;
                     };
-                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::ClaudeCode, &trust_target)
+                    {
                         log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
                     }
                 }
-                crate::asks::AskTrustTarget::BareFolder { harness } => {
+                crate::asks::AskTrustTarget::AgyBareFolder => {
                     let Ok(bare) = crate::headless::bare_folder() else {
                         return;
                     };
@@ -3946,7 +3963,9 @@ impl Host {
                         return;
                     };
                     let trust_target = crate::trust::TrustTarget::standalone(bare_dir.clone());
-                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::Antigravity, &trust_target)
+                    {
                         log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
                     }
                 }

@@ -24,7 +24,6 @@ use crate::program::{self, Wanted};
 use crate::state;
 use crate::talk::{self, HeadlessSession};
 use crate::transcripts::{SESSION_ID_BYTES_MAX, SessionId};
-use crate::trust::TrustHarness;
 use crate::work::{self, Item};
 use crate::{git, log};
 
@@ -1307,8 +1306,8 @@ impl Asked {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AskTrustTarget {
-    WorktreeCwd { harness: TrustHarness, cwd: PathBuf },
-    BareFolder { harness: TrustHarness },
+    ClaudeWorktreeCwd(PathBuf),
+    AgyBareFolder,
     TalkFolder,
 }
 
@@ -1316,29 +1315,31 @@ impl Asked {
     #[must_use]
     pub(crate) fn trust_target(&self) -> Option<AskTrustTarget> {
         match &self.kind {
-            AskKind::General { harness, .. } => {
-                let trust = TrustHarness::of_harness(harness.harness())?;
-                let cwd = self.cwd.clone()?;
-                Some(AskTrustTarget::WorktreeCwd {
-                    harness: trust,
-                    cwd,
-                })
-            }
+            AskKind::General {
+                harness: CommandHarness::ClaudeCode,
+                ..
+            } => self.cwd.clone().map(AskTrustTarget::ClaudeWorktreeCwd),
             AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
-            AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => {
-                match TrustHarness::of_harness(*harness)? {
-                    TrustHarness::Antigravity => Some(AskTrustTarget::BareFolder {
-                        harness: TrustHarness::Antigravity,
-                    }),
-                    TrustHarness::ClaudeCode => {
-                        let cwd = self.cwd.clone()?;
-                        Some(AskTrustTarget::WorktreeCwd {
-                            harness: TrustHarness::ClaudeCode,
-                            cwd,
-                        })
-                    }
-                }
+            AskKind::Review {
+                harness: Harness::Antigravity,
+                ..
             }
+            | AskKind::LegacyReview {
+                harness: Harness::Antigravity,
+                ..
+            } => Some(AskTrustTarget::AgyBareFolder),
+            AskKind::General {
+                harness: CommandHarness::Pi,
+                ..
+            }
+            | AskKind::Review {
+                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
+                ..
+            }
+            | AskKind::LegacyReview {
+                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
+                ..
+            } => None,
         }
     }
 
@@ -1542,7 +1543,14 @@ impl Asked {
 
     fn claude_review(&self, resumed: Option<&SessionId>) -> Command {
         let mut claude = Self::claude_base();
-        claude.args(["--tools", "", "--output-format", "stream-json", "--verbose"]);
+        claude.args([
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]);
         claude.arg("--system-prompt").arg(REVIEW_SYSTEM);
         if let Some(session) = resumed {
             claude.args(["--resume", session.as_str()]);
@@ -2726,6 +2734,12 @@ mod tests {
         let review_asked = Asked::from(reviewed.clone());
         let review_args = args(&review_asked.run().unwrap().command);
         assert!(review_args.windows(2).any(|pair| pair == ["--tools", ""]));
+        assert!(review_args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(
+            review_args
+                .windows(2)
+                .any(|pair| pair == ["--setting-sources", "user"])
+        );
         assert!(
             review_args
                 .windows(2)
@@ -2751,6 +2765,12 @@ mod tests {
         )
         .unwrap();
         let follow_args = args(&Asked::from(follow_up.clone()).run().unwrap().command);
+        assert!(follow_args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(
+            follow_args
+                .windows(2)
+                .any(|pair| pair == ["--setting-sources", "user"])
+        );
         assert!(follow_args.windows(2).any(|pair| pair == ["--tools", ""]));
         assert!(
             follow_args
@@ -4161,12 +4181,28 @@ console.log(JSON.stringify({ entries, results }));
             talk: false,
         })
         .unwrap();
+        assert_eq!(claude_review.trust_target(), None);
+
+        let (_, claude_general) = Asked::of(AskRequest {
+            on: None,
+            cwd: Some("/tmp/repo/wt".to_owned()),
+            words: "help".to_owned(),
+            resumed: None,
+            highlighted: String::new(),
+            turn: 1,
+            before: None,
+            marked_issues: Vec::new(),
+            marked_pulls: Vec::new(),
+            review_only: false,
+            harness: Some(crate::api::Harness::ClaudeCode.into()),
+            talk: false,
+        })
+        .unwrap();
         assert_eq!(
-            claude_review.trust_target(),
-            Some(AskTrustTarget::WorktreeCwd {
-                harness: TrustHarness::ClaudeCode,
-                cwd: PathBuf::from("/tmp/repo/wt"),
-            })
+            claude_general.trust_target(),
+            Some(AskTrustTarget::ClaudeWorktreeCwd(PathBuf::from(
+                "/tmp/repo/wt"
+            )))
         );
 
         let (_, claude_review_no_cwd) = Asked::of(AskRequest {
@@ -4203,9 +4239,7 @@ console.log(JSON.stringify({ entries, results }));
         .unwrap();
         assert_eq!(
             agy_review.trust_target(),
-            Some(AskTrustTarget::BareFolder {
-                harness: TrustHarness::Antigravity,
-            })
+            Some(AskTrustTarget::AgyBareFolder)
         );
     }
 
