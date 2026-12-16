@@ -1,7 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +18,7 @@ use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
 use lune_protocol::status::RefusalScope;
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use tonic::Code;
 
 use crate::api::{self, On, PruneRequest, PruneResponse, PrunesRequest, PrunesResponse};
@@ -65,6 +69,28 @@ const GIT_METADATA_DIRS: &[&str] = &[
     "objects",
     "refs",
     "worktrees",
+];
+
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+const CACHEDIR_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+const CACHEDIR_PROBE_BYTES: usize = CACHEDIR_SIGNATURE.len() + 2;
+const KEPT_FILES_LOGGED_MAX: usize = 8;
+
+const _: () = assert!(KEPT_FILES_LOGGED_MAX > 0);
+
+const DISPOSABLE_DIRS: &[&str] = &[
+    ".direnv",
+    ".gradle",
+    ".next",
+    ".nuxt",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".turbo",
+    ".venv",
+    ".vite",
+    ".zig-cache",
+    "__pycache__",
+    "node_modules",
 ];
 
 pub use crate::git::{RemoteName, ShortBranch};
@@ -572,17 +598,189 @@ fn worktrees(common: &OsDir) -> Result<Vec<Listed>, String> {
     says(git.run(GIT_SAYS), "worktree list").and_then(|said| parse_listed(&said))
 }
 
-fn clean(folder: &Dir, include_ignored: bool) -> Result<bool, String> {
+#[derive(Default)]
+struct KeptFiles {
+    shown: Vec<String>,
+    total: usize,
+}
+
+impl KeptFiles {
+    fn push(&mut self, raw_path: &[u8]) {
+        self.total += 1;
+        if self.shown.len() < KEPT_FILES_LOGGED_MAX {
+            self.shown.push(display_path(raw_path));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn summary(&self) -> String {
+        assert!(!self.is_empty());
+        let extra = self.total - self.shown.len();
+        if extra == 0 {
+            self.shown.join(", ")
+        } else {
+            format!("{}, and {extra} more", self.shown.join(", "))
+        }
+    }
+}
+
+fn display_path(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut clean = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            clean.extend(ch.escape_default());
+        } else {
+            clean.push(ch);
+        }
+    }
+    clean
+}
+
+fn is_nix_result_link(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == "result"
+        || name
+            .strip_prefix("result-")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+
+fn has_valid_cachedir_signature(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(CACHEDIR_SIGNATURE.as_slice()) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n")
+}
+
+fn dir_has_cachedir_tag(parent: &OwnedFd, leaf: &OsStr) -> bool {
+    let Ok(dir_fd) = rustix::fs::openat(
+        parent,
+        leaf,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(tag_fd) = rustix::fs::openat(
+        &dir_fd,
+        CACHEDIR_TAG,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(stat) = rustix::fs::fstat(&tag_fd) else {
+        return false;
+    };
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return false;
+    }
+    let mut file = fs::File::from(tag_fd);
+    let mut probe = [0u8; CACHEDIR_PROBE_BYTES];
+    let mut filled = 0;
+    while filled < probe.len() {
+        match file.read(&mut probe[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    has_valid_cachedir_signature(&probe[..filled])
+}
+
+fn is_disposable_ignored(root: &OwnedFd, raw_path: &[u8]) -> bool {
+    let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut parts = trimmed.split(|&byte| byte == b'/');
+    let Some(mut current) = parts.next() else {
+        return false;
+    };
+    let mut held: Option<OwnedFd> = None;
+    for next in parts {
+        if current.is_empty() || current == b"." || current == b".." {
+            return false;
+        }
+        let parent = held.as_ref().unwrap_or(root);
+        let Ok(dir) = rustix::fs::openat(
+            parent,
+            OsStr::from_bytes(current),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        held = Some(dir);
+        current = next;
+    }
+    if current.is_empty() || current == b"." || current == b".." {
+        return false;
+    }
+    let parent = held.as_ref().unwrap_or(root);
+    let leaf = OsStr::from_bytes(current);
+    let Ok(stat) = rustix::fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
+        return false;
+    };
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Symlink => is_nix_result_link(leaf),
+        FileType::Directory => {
+            leaf.to_str()
+                .is_some_and(|name| DISPOSABLE_DIRS.contains(&name))
+                || dir_has_cachedir_tag(parent, leaf)
+        }
+        _ => false,
+    }
+}
+
+fn unclean_reason(folder: &Dir, include_ignored: bool) -> Result<Option<String>, String> {
     let mut git = Git::at(folder, "status");
-    git.args(["--porcelain", "--untracked-files=normal"]);
+    git.args(["--porcelain", "-z", "--untracked-files=normal"]);
     if include_ignored {
         git.arg("--ignored=matching");
     }
-    if !says(git.run(GIT_SAYS), "status")?.is_empty() {
-        return Ok(false);
-    }
+    let said = says(git.run(GIT_SAYS), "status")?;
     if !include_ignored {
-        return Ok(true);
+        return Ok((!said.is_empty()).then(|| CHANGED.to_owned()));
+    }
+    let mut changed = KeptFiles::default();
+    let mut ignored = KeptFiles::default();
+    let mut root: Option<OwnedFd> = None;
+    let mut entries = said.split(|&byte| byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        let [x, y, b' ', path @ ..] = entry else {
+            return Err("git status gave an unreadable status entry".to_owned());
+        };
+        if matches!(*x, b'R' | b'C') || matches!(*y, b'R' | b'C') {
+            let _ = entries.next();
+        }
+        if *x == b'!' && *y == b'!' {
+            let root = if let Some(fd) = &root {
+                fd
+            } else {
+                let fd = rustix::fs::open(
+                    folder.as_path(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|error| format!("worktree {folder} could not be opened: {error}"))?;
+                root.insert(fd)
+            };
+            if !is_disposable_ignored(root, path) {
+                ignored.push(path);
+            }
+        } else {
+            changed.push(path);
+        }
     }
     let mut git = Git::at(folder, "ls-files");
     git.args(["-v", "-z"]);
@@ -595,19 +793,28 @@ fn clean(folder: &Dir, include_ignored: bool) -> Result<bool, String> {
             return Err("git ls-files gave an unreadable index entry".to_owned());
         };
         if flag.is_ascii_lowercase() {
-            return Ok(false);
+            changed.push(name);
+            continue;
         }
         if *flag == b'S' {
-            use std::os::unix::ffi::OsStrExt as _;
-            let path = folder.as_path().join(std::ffi::OsStr::from_bytes(name));
+            let path = folder.as_path().join(OsStr::from_bytes(name));
             match fs::symlink_metadata(path) {
-                Ok(_) => return Ok(false),
+                Ok(_) => changed.push(name),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.to_string()),
             }
         }
     }
-    Ok(true)
+    match (changed.is_empty(), ignored.is_empty()) {
+        (true, true) => Ok(None),
+        (false, true) => Ok(Some(format!("{CHANGED}: {}", changed.summary()))),
+        (true, false) => Ok(Some(format!("it has ignored files: {}", ignored.summary()))),
+        (false, false) => Ok(Some(format!(
+            "{CHANGED}: {}; ignored files: {}",
+            changed.summary(),
+            ignored.summary()
+        ))),
+    }
 }
 
 fn holds_another(listed: &Listed, all: &[Listed]) -> bool {
@@ -630,34 +837,36 @@ fn stays(
     common: &OsDir,
     head: &GitOid,
     removal: Removal<'_>,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<String>, String> {
     assert_eq!(
         listed.path.keepable(),
         Some(folder),
         "stays checks the keepable path of the listed worktree"
     );
     if listed.head() != Some(head) {
-        return Ok(Some(NOT_AT_HEAD));
+        return Ok(Some(NOT_AT_HEAD.to_owned()));
     }
     if listed.main {
-        return Ok(Some(MAIN));
+        return Ok(Some(MAIN.to_owned()));
     }
     if listed.locked {
-        return Ok(Some(LOCKED));
+        return Ok(Some(LOCKED.to_owned()));
     }
     if holds_another(listed, all) {
-        return Ok(Some(HOLDS_ANOTHER));
+        return Ok(Some(HOLDS_ANOTHER.to_owned()));
     }
     let real = match verify_worktree_path_safe(common, folder) {
         Ok(real) => real,
-        Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH)),
+        Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH.to_owned())),
         Err(PathRefusal::Io(why)) => return Err(why),
     };
-    if !clean(folder, matches!(removal, Removal::AfterMerge(_)))? {
-        return Ok(Some(CHANGED));
+    if let Some(why) = unclean_reason(folder, matches!(removal, Removal::AfterMerge(_)))? {
+        return Ok(Some(why));
     }
     let (Removal::Prune(occupied) | Removal::AfterMerge(occupied)) = removal;
-    Ok(occupied.why_in_real(folder.as_path(), Some(&real)))
+    Ok(occupied
+        .why_in_real(folder.as_path(), Some(&real))
+        .map(str::to_owned))
 }
 
 fn at_once<T: Sync, S, R: Send>(
@@ -1072,7 +1281,7 @@ fn sorted_out<'a>(
             plan.kept.push(Kept {
                 folder,
                 number,
-                why: why.to_owned(),
+                why,
             });
             continue;
         }
@@ -1384,7 +1593,7 @@ fn verify_listed_worktree<'a>(
         return Err(format!("it is no longer on {branch}"));
     }
     if let Some(why) = stays(listed, folder, &all, common, head, removal)? {
-        return Err(why.to_owned());
+        return Err(why);
     }
     Ok(VerifiedWorktree { folder })
 }
@@ -2427,7 +2636,7 @@ mod tests {
         let admin = root.join(".git/worktrees/feature");
         let merging = admin.join("MERGE_HEAD");
         fs::write(&merging, checkout.head.as_str()).unwrap();
-        assert!(clean(&folder, true).unwrap());
+        assert_eq!(unclean_reason(&folder, true).unwrap(), None);
         assert_eq!(
             remove_landed(&checkout, &occupied),
             Err("git merge is in progress".to_owned())
@@ -2441,14 +2650,20 @@ mod tests {
         assert_eq!(remove_landed(&checkout, &busy), Err(AN_AGENT.to_owned()));
         fs::write(root.join(".git/info/exclude"), "private.local\n").unwrap();
         fs::write(path.join("private.local"), "local settings").unwrap();
-        assert_eq!(remove_landed(&checkout, &occupied), Err(CHANGED.to_owned()));
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: private.local".to_owned())
+        );
         assert_eq!(
             fs::read(path.join("private.local")).unwrap(),
             b"local settings"
         );
         fs::remove_file(path.join("private.local")).unwrap();
         fs::write(path.join("new-file"), "uncommitted").unwrap();
-        assert_eq!(remove_landed(&checkout, &occupied), Err(CHANGED.to_owned()));
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err(format!("{CHANGED}: new-file"))
+        );
         ran(&path, &["add", "new-file"]);
         ran(&path, &["commit", "-qm", "later work"]);
         assert_eq!(
@@ -2474,14 +2689,264 @@ mod tests {
         let folder = dir(root.to_str().unwrap());
         fs::write(root.join("tracked"), "local edit").unwrap();
         ran(&root, &["update-index", "--assume-unchanged", "tracked"]);
-        assert!(clean(&folder, false).unwrap());
-        assert!(!clean(&folder, true).unwrap());
+        assert_eq!(unclean_reason(&folder, false).unwrap(), None);
+        assert_eq!(
+            unclean_reason(&folder, true).unwrap(),
+            Some(format!("{CHANGED}: tracked"))
+        );
         ran(&root, &["update-index", "--no-assume-unchanged", "tracked"]);
         ran(&root, &["update-index", "--skip-worktree", "tracked"]);
-        assert!(clean(&folder, false).unwrap());
-        assert!(!clean(&folder, true).unwrap());
+        assert_eq!(unclean_reason(&folder, false).unwrap(), None);
+        assert_eq!(
+            unclean_reason(&folder, true).unwrap(),
+            Some(format!("{CHANGED}: tracked"))
+        );
         fs::remove_file(root.join("tracked")).unwrap();
-        assert!(clean(&folder, true).unwrap());
+        assert_eq!(unclean_reason(&folder, true).unwrap(), None);
+    }
+
+    fn landed_checkout_for(root: &Path, name: &str) -> (PathBuf, LandingCheckout) {
+        let path = root.join(name);
+        let folder = dir(path.to_str().unwrap());
+        ran(root, &["worktree", "add", "-qb", name, folder.as_str()]);
+        let checkout = LandingCheckout {
+            location: lune_domain::flows::CheckoutLocation {
+                folder: folder.clone(),
+                common_dir: common_in(root),
+                branch: ShortBranch::parse(name).unwrap(),
+            },
+            head: git::head_oid(&folder).unwrap(),
+        };
+        (path, checkout)
+    }
+
+    #[test]
+    fn landed_cleanup_removes_worktree_holding_only_disposable_build_outputs() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let root = scratch.join("repo");
+        fs::create_dir(&root).unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        fs::write(
+            root.join(".gitignore"),
+            "/target\n/exact-cache\n/crlf-cache\nnode_modules/\n/.direnv\n/result\n/result-*\n",
+        )
+        .unwrap();
+        fs::create_dir(root.join("web")).unwrap();
+        fs::write(root.join("web/package.json"), "{}\n").unwrap();
+        ran(&root, &["add", ".gitignore", "web/package.json"]);
+        ran(&root, &["commit", "-qm", "init"]);
+
+        let outside = scratch.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "do not delete").unwrap();
+
+        let (wt, checkout) = landed_checkout_for(&root, "feature");
+        fs::create_dir_all(wt.join("target/debug")).unwrap();
+        fs::write(
+            wt.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# cargo cache\n",
+        )
+        .unwrap();
+        fs::write(wt.join("target/debug/app"), "binary").unwrap();
+        symlink(&outside, wt.join("target/ext-link")).unwrap();
+
+        fs::create_dir(wt.join("exact-cache")).unwrap();
+        fs::write(wt.join("exact-cache/CACHEDIR.TAG"), CACHEDIR_SIGNATURE).unwrap();
+
+        fs::create_dir(wt.join("crlf-cache")).unwrap();
+        fs::write(
+            wt.join("crlf-cache/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\r\n# crlf\r\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+        fs::write(wt.join("node_modules/pkg/index.js"), "export {}\n").unwrap();
+        fs::create_dir_all(wt.join("web/node_modules/pkg")).unwrap();
+        fs::create_dir_all(wt.join(".direnv/flake-profile")).unwrap();
+        symlink(&outside, wt.join("result")).unwrap();
+        symlink(&outside, wt.join("result-bin")).unwrap();
+        symlink(scratch.join("missing-store-path"), wt.join("result-doc")).unwrap();
+
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
+        assert_eq!(remove_landed(&checkout, &occupied), Ok(()));
+        assert!(!wt.exists());
+        assert_eq!(delete_landed_branch(&checkout), Ok(()));
+        assert_eq!(
+            fs::read(outside.join("keep.txt")).unwrap(),
+            b"do not delete"
+        );
+    }
+
+    #[test]
+    fn landed_cleanup_keeps_worktree_with_non_disposable_ignored_files_and_names_them() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let root = scratch.join("repo");
+        fs::create_dir(&root).unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        fs::write(
+            root.join(".gitignore"),
+            "/target\n/.env\n/node_modules\n/.direnv\n/result\n/result-*\n/extra-*\n/bad*\n",
+        )
+        .unwrap();
+        fs::write(root.join("tracked.txt"), "hello\n").unwrap();
+        ran(&root, &["add", ".gitignore", "tracked.txt"]);
+        ran(&root, &["commit", "-qm", "init"]);
+
+        let (wt, checkout) = landed_checkout_for(&root, "feature");
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
+
+        fs::create_dir(wt.join("target")).unwrap();
+        fs::write(
+            wt.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: .env".to_owned())
+        );
+        assert!(wt.exists());
+        fs::remove_file(wt.join(".env")).unwrap();
+
+        fs::remove_file(wt.join("target/CACHEDIR.TAG")).unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: target/".to_owned())
+        );
+
+        for invalid in [
+            b"not a tag\n".as_slice(),
+            b"Signature: 8a477f597d28d172789f06886806bc5",
+            b"Signature: 8A477F597D28D172789F06886806BC55\n",
+            b"Signature: 8a477f597d28d172789f06886806bc55extra\n",
+            b"Signature: 8a477f597d28d172789f06886806bc55\r",
+        ] {
+            fs::write(wt.join("target/CACHEDIR.TAG"), invalid).unwrap();
+            assert_eq!(
+                remove_landed(&checkout, &occupied),
+                Err("it has ignored files: target/".to_owned())
+            );
+        }
+
+        fs::remove_file(wt.join("target/CACHEDIR.TAG")).unwrap();
+        fs::create_dir(wt.join("target/CACHEDIR.TAG")).unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: target/".to_owned())
+        );
+        fs::remove_dir(wt.join("target/CACHEDIR.TAG")).unwrap();
+
+        let outside_tag = scratch.join("outside-tag");
+        fs::write(
+            &outside_tag,
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        symlink(&outside_tag, wt.join("target/CACHEDIR.TAG")).unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: target/".to_owned())
+        );
+        fs::remove_dir_all(wt.join("target")).unwrap();
+
+        for name in ["node_modules", ".direnv", "result", "result-bin"] {
+            fs::write(wt.join(name), "not a folder or link").unwrap();
+            assert_eq!(
+                remove_landed(&checkout, &occupied),
+                Err(format!("it has ignored files: {name}"))
+            );
+            fs::remove_file(wt.join(name)).unwrap();
+        }
+
+        fs::create_dir(wt.join("result")).unwrap();
+        fs::write(wt.join("result/data.csv"), "1,2,3\n").unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: result/".to_owned())
+        );
+        fs::remove_dir_all(wt.join("result")).unwrap();
+
+        ran(&wt, &["mv", "tracked.txt", "renamed.txt"]);
+        fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err(format!("{CHANGED}: renamed.txt; ignored files: .env"))
+        );
+        ran(&wt, &["mv", "renamed.txt", "tracked.txt"]);
+        fs::remove_file(wt.join(".env")).unwrap();
+
+        for idx in 0..10 {
+            fs::write(wt.join(format!("extra-{idx:02}")), "x").unwrap();
+        }
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err(
+                "it has ignored files: extra-00, extra-01, extra-02, extra-03, extra-04, \
+                 extra-05, extra-06, extra-07, and 2 more"
+                    .to_owned()
+            )
+        );
+        for idx in 0..10 {
+            fs::remove_file(wt.join(format!("extra-{idx:02}"))).unwrap();
+        }
+
+        fs::write(wt.join("bad\nname"), "x").unwrap();
+        assert_eq!(
+            remove_landed(&checkout, &occupied),
+            Err("it has ignored files: bad\\nname".to_owned())
+        );
+    }
+
+    #[test]
+    fn landed_cleanup_never_follows_symlinks_replacing_build_folders() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch.path().canonicalize().unwrap();
+        let root = scratch.join("repo");
+        fs::create_dir(&root).unwrap();
+        ran(&root, &["init", "-q", "-b", "main"]);
+        fs::write(
+            root.join(".gitignore"),
+            "/target\n/node_modules\n/.direnv\n/sub\n",
+        )
+        .unwrap();
+        ran(&root, &["add", ".gitignore"]);
+        ran(&root, &["commit", "-qm", "init"]);
+
+        let outside = scratch.join("outside");
+        fs::create_dir_all(outside.join("node_modules")).unwrap();
+        fs::write(
+            outside.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        fs::write(outside.join("important.txt"), "precious").unwrap();
+
+        let (wt, checkout) = landed_checkout_for(&root, "feature");
+        let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
+
+        for name in ["target", "node_modules", ".direnv", "sub"] {
+            symlink(&outside, wt.join(name)).unwrap();
+            assert_eq!(
+                remove_landed(&checkout, &occupied),
+                Err(format!("it has ignored files: {name}"))
+            );
+            assert!(wt.exists());
+            assert_eq!(
+                fs::read(outside.join("important.txt")).unwrap(),
+                b"precious"
+            );
+            fs::remove_file(wt.join(name)).unwrap();
+        }
     }
 
     #[test]
