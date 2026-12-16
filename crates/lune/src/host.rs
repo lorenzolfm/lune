@@ -7840,7 +7840,7 @@ impl App {
                         PastReviewsOutcome::Close => self.give(self.pane.side(), None, now.system),
                         PastReviewsOutcome::Open(saved) => {
                             self.give(self.pane.side(), None, now.system);
-                            self.open_saved_review(*saved, now.system);
+                            self.open_saved_review(&saved, None, now.system);
                         }
                     }
                     return true;
@@ -10049,7 +10049,9 @@ impl App {
             Asked::PastReviews => {
                 self.open_past_reviews(wall);
             }
-            Asked::OpenReview(saved) => self.open_saved_review(*saved, wall),
+            Asked::OpenReview(review) => {
+                self.open_saved_review(&review.saved, review.worktree, wall);
+            }
             Asked::Section(showing) => {
                 self.effects.keep_section = true;
                 if showing == Showing::Reviews {
@@ -11085,45 +11087,41 @@ impl App {
 
     fn open_saved_review(
         &mut self,
-        saved: luned::flows::review_store::SavedReview,
+        saved: &SavedReview,
+        worktree: Option<(Machine, WorktreeId)>,
         wall: SystemTime,
     ) {
-        let matching_worktree = self
-            .projected
-            .projects(&Machine::Local)
-            .iter()
-            .flat_map(lune_domain::rows::Project::worktrees)
-            .find_map(|wt| {
-                let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
-                let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                (page == saved.pr).then_some(wt.id)
-            });
-        if let Some(worktree) = matching_worktree {
-            self.pending_pinned_review = Some((
-                Machine::Local,
-                worktree,
-                saved.pr,
-                saved.dir,
-                saved.head_sha,
-            ));
-            self.go_worktree(&Machine::Local, worktree, None, wall);
-            self.with_shown(Viewed::findings);
-            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-            let _ = self.sync_review_findings(true);
-        } else if let Some((on, worktree)) = self
-            .viewed()
-            .map(|right| (right.machine().clone(), right.worktree()))
-        {
-            self.pending_pinned_review = Some((on, worktree, saved.pr, saved.dir, saved.head_sha));
-            self.with_shown(Viewed::findings);
-            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-            let _ = self.sync_review_findings(true);
-        } else {
+        let matching_worktree = worktree.or_else(|| {
+            self.projected
+                .projects(&Machine::Local)
+                .iter()
+                .flat_map(lune_domain::rows::Project::worktrees)
+                .find_map(|wt| {
+                    let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                    let page = GitHubPullPage::from_pull_page(pr).ok()?;
+                    (page == saved.pr).then_some((Machine::Local, wt.id))
+                })
+        });
+        if let Some((on, worktree)) = matching_worktree {
+            self.go_worktree(&on, worktree, None, wall);
+        }
+        let Some(right) = self.viewed() else {
             self.sidebar.notify(
                 Level::Warn,
                 "Open a worktree first to view this saved review".to_owned(),
             );
-        }
+            return;
+        };
+        self.pending_pinned_review = Some((
+            right.machine().clone(),
+            right.worktree(),
+            saved.pr.clone(),
+            saved.dir.clone(),
+            saved.head_sha.clone(),
+        ));
+        self.with_shown(Viewed::findings);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        let _ = self.sync_review_findings(true);
     }
 
     fn start_fix_for_findings(
@@ -11608,6 +11606,14 @@ impl App {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
             Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
+            Picked::FilterProject { on, project } => {
+                self.give(
+                    SplitSide::Sidebar(self.pane.side().sidebar_browsing()),
+                    None,
+                    wall,
+                );
+                self.sidebar.filter_project(on, project, wall);
+            }
             Picked::Go { on, place } => match self.go(&on, &place, wall) {
                 Navigated::Shown => {
                     self.give(self.pane.side().session(ViewMode::Insert), None, wall);
@@ -17586,10 +17592,38 @@ mod tests {
         );
 
         let latest = Duration::from_secs(2);
-        app.handle_at(Event::Daemon(Ok(make_host(true, true))), at(latest));
+        let mut host = make_host(true, true);
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("expected kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("expected a clone");
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Interactive.into(),
+            harness: Harness::Antigravity.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "1/2 implement".to_owned(),
+            status: Some(api::flow_summary::Status::WaitingInteractive(())),
+            active_view: Some(1),
+            ..api::FlowSummary::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(latest));
         let wall = at(latest).system;
         let bar = bar_on(&app, &on_agent, wall);
-        let own = bar.view.as_ref().unwrap().telemetry.as_ref().unwrap();
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
+        let own = view.telemetry.as_ref().unwrap();
         assert_eq!(own.usage().unwrap().windows()[0].label.as_str(), "7d");
         assert_eq!(
             subscriptions_shown(&bar),
@@ -17600,6 +17634,19 @@ mod tests {
             subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
             [claude(), agy()]
         );
+
+        let sleeping_before_host_update = on_view(viewed::FocusedView::Sleeping {
+            id: ViewId::of(1).unwrap(),
+            harness: agents::Harness::ClaudeCode,
+        });
+        let bar = bar_on(&app, &sleeping_before_host_update, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(view.label, "claude");
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(subscriptions_shown(&bar), [claude(), agy()]);
     }
 
     #[test]
@@ -18297,6 +18344,7 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),
@@ -18495,6 +18543,96 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn projects_picker_changes_the_sidebar_filter_and_p_clears_it() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        for (choose, hidden) in [("mux", "lune"), ("lune", "mux")] {
+            let (code, modifiers) = crate::actions::PROJECTS;
+            assert!(app.key(&KeyEvent::new(code, modifiers), now));
+            for c in choose.chars() {
+                assert!(app.key(&KeyEvent::from(KeyCode::Char(c)), now));
+            }
+            assert!(app.key(
+                &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                now
+            ));
+            assert!(app.over.is_none());
+            assert!(app.pane.is_sidebar());
+            let shown = sidebar_text(&mut app, now);
+            assert!(shown.contains(&format!("Filter · {choose}")), "{shown}");
+            assert!(
+                shown.contains(&format!("{} {choose}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+            assert!(
+                !shown.contains(&format!("{} {hidden}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+        }
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('p')), now));
+        let shown = sidebar_text(&mut app, now);
+        assert!(!shown.contains("Filter ·"), "{shown}");
+        for name in ["lune", "mux"] {
+            assert!(
+                shown.contains(&format!("{} {name}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_filtered_review_uses_its_matching_remote_worktree() {
+        use luned::api::{Remote, WatchedReview, WatchedReviewState, remote};
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let url = "https://github.com/o/r/pull/7";
+        let head = "a".repeat(40);
+        let local_pr = lune_protocol::github::PullRequest {
+            page: PullPage::parse(url).unwrap(),
+            state: lune_protocol::github::State::Merged,
+            stale: false,
+        };
+        host.pull_requests.push(local_pr.to_api("/w/lune"));
+        let on = Machine::Remote("nixos".parse().unwrap());
+        host.remotes.push(Remote {
+            destination: "nixos".to_owned(),
+            reached: Some(remote::Reached::Host(remote::Host {
+                projects: host.projects.clone(),
+                watched_reviews: vec![WatchedReview {
+                    pr_url: "https://github.com/O/R/pull/7".to_owned(),
+                    worktree_dir: Some("/w/mux".to_owned()),
+                    last_reviewed_head: head.clone(),
+                    state: WatchedReviewState::Quiet.into(),
+                    ready_step: None,
+                }],
+                ..remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.sidebar.reviews_listed(vec![SavedReview {
+            pr: GitHubPullPage::parse(url).unwrap(),
+            head_sha: flows::GitOid::parse(&head).unwrap(),
+            dir: PathBuf::from("/state/reviews/o/r/7").join(head),
+            mode: lune_domain::reviews::ReviewMode::OthersPr,
+            summary: None,
+            modified: now.system,
+            counts: luned::flows::review_store::SavedReviewCounts::default(),
+            stage: lune_domain::reviews::ReviewStage::Findings,
+        }]);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        app.sidebar
+            .filter_project(on.clone(), ProjectId::of(2).unwrap(), now.system);
+        for code in [KeyCode::Char('3'), KeyCode::Enter] {
+            assert!(app.key(&KeyEvent::from(code), now));
+        }
+        let right = app.viewed().unwrap();
+        assert_eq!(right.machine(), &on);
+        assert_eq!(right.worktree(), WorktreeId::of(200).unwrap());
     }
 
     #[test]

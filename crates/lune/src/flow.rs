@@ -418,7 +418,6 @@ fn list(
 struct ListedFlow {
     worktree: WorktreeId,
     row: FlowRow,
-    harness: Option<Harness>,
     past_steps: Vec<flows::PastStep>,
 }
 
@@ -428,11 +427,9 @@ impl ListedFlow {
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
-        let harness = Harness::said(Some(said.harness)).ok();
         Ok(ListedFlow {
             worktree,
             row,
-            harness,
             past_steps,
         })
     }
@@ -800,9 +797,10 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     let mode = mode_label(flow.mode);
     println!(
-        "{}  {} ({mode})  {}",
+        "{}  {} ({mode})  {}  {}",
         folders.named(listed.worktree),
         flow.flow_name,
+        flow.harness.map_or("unknown", Harness::program),
         flow.badge
     );
     if let Some(detail) = &flow.detail {
@@ -814,6 +812,10 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
+    println!(
+        "harness: {}",
+        flow.harness.map_or("unknown", Harness::program)
+    );
     println!("stage: {} {}", flow.step, flow.stage_label);
     if let Some(skills) = flow.stage_skills.as_ref() {
         if skills.is_single() {
@@ -850,7 +852,7 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         .iter()
         .map(|&control| control_name(control))
         .collect();
-    print_past_steps(&listed.past_steps, listed.harness);
+    print_past_steps(&listed.past_steps, flow.harness);
     if flow.status.pause_reason().is_some()
         && let Some(first) = controls.first()
     {

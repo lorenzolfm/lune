@@ -210,6 +210,30 @@ fn removing_a_worktree_removes_its_trust_entries_from_both_harnesses() {
     said(&lune(host, &main, &["start", "drop-me"]));
     said(&lune(host, &main, &["start", "keep-me"]));
 
+    let drop_dir = drop_wt.to_str().unwrap();
+    let drop_terminals = || {
+        let luned::api::projects::Held::Kept(kept) = host.host().projects?.held? else {
+            return None;
+        };
+        let worktree = kept
+            .projects
+            .iter()
+            .filter_map(|project| project.worktrees())
+            .flatten()
+            .find(|worktree| worktree.folder == drop_dir)?;
+        Some(CloseWorktree {
+            worktree: worktree.id,
+            seen: worktree
+                .terminals
+                .iter()
+                .map(|terminal| terminal.id)
+                .collect(),
+        })
+    };
+    let original = eventually("drop-me has its starting terminal", || {
+        drop_terminals().filter(|worktree| !worktree.seen.is_empty())
+    });
+
     said(&lune(
         host,
         &drop_wt,
@@ -254,7 +278,6 @@ fn removing_a_worktree_removes_its_trust_entries_from_both_harnesses() {
     )
     .unwrap();
 
-    let drop_dir = drop_wt.display().to_string();
     eventually("drop-me flow pauses", || {
         logged(host)
             .contains(&format!("flow {drop_dir}: Flow paused"))
@@ -262,32 +285,11 @@ fn removing_a_worktree_removes_its_trust_entries_from_both_harnesses() {
     });
     said(&lune(host, &drop_wt, &["flow", "abort"]));
 
-    eventually("drop-me worktree closes cleanly", || {
-        let Some(luned::api::projects::Held::Kept(kept)) =
-            host.host().projects.and_then(|projects| projects.held)
-        else {
-            return None;
-        };
-        let wt_row = kept
-            .projects
-            .iter()
-            .filter_map(|p| match &p.holds {
-                Some(luned::api::project::Holds::Clone(c)) => Some(c.worktrees.as_slice()),
-                _ => None,
-            })
-            .flatten()
-            .find(|w| w.folder == drop_dir)?;
-        let seen: Vec<u64> = wt_row.terminals.iter().map(|t| t.id).collect();
-        let closing = Change::CloseWorktree(CloseWorktree {
-            worktree: wt_row.id,
-            seen,
-        });
-        match asked(host, closing) {
-            Ok(None) => Some(()),
-            Err(status) if status.code() == tonic::Code::Aborted => None,
-            other => panic!("unexpected CloseWorktree outcome: {other:?}"),
-        }
-    });
+    eventually(
+        "the aborted flow leaves only the original drop-me terminals",
+        || (drop_terminals()? == original).then_some(()),
+    );
+    assert_eq!(asked(host, Change::CloseWorktree(original)).unwrap(), None);
 
     eventually("drop-me is removed from agy trustedWorkspaces", || {
         let json: Value = serde_json::from_str(&fs::read_to_string(&agy_settings).ok()?).ok()?;
