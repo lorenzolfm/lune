@@ -1,10 +1,8 @@
-use std::fs;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use lune_domain::projects::{Dir, Opens};
+use lune_domain::projects::{Dir, Opens, PROJECTS_MAX, WORKTREES_MAX};
 use lune_protocol::said::Said;
-use tokio::task;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::Host;
@@ -76,90 +74,86 @@ fn served_make_target(folder: Option<&str>) -> Result<(), UnservedCall> {
     Ok(())
 }
 
-fn project_dirs(projects: &[api::Project]) -> Vec<Dir> {
-    let mut dirs = Vec::new();
-    for project in projects {
-        if let Ok(dir) = Dir::parse(&project.dir) {
-            dirs.push(dir);
-        }
-        match &project.holds {
-            Some(api::project::Holds::Folder(worktree)) => {
-                if let Ok(dir) = Dir::parse(&worktree.folder) {
-                    dirs.push(dir);
-                }
-            }
-            Some(api::project::Holds::Clone(clone)) => {
-                for worktree in &clone.worktrees {
-                    if let Ok(dir) = Dir::parse(&worktree.folder) {
-                        dirs.push(dir);
-                    }
-                }
-            }
-            None => {}
-        }
+fn project_dirs(projects: &[api::Project]) -> Option<Vec<Dir>> {
+    if projects.len() > PROJECTS_MAX {
+        return None;
     }
-    dirs
+    let mut dirs = Vec::with_capacity(projects.len());
+    let mut remaining = WORKTREES_MAX;
+    for project in projects {
+        if project.missing {
+            continue;
+        }
+        let root = Dir::parse(&project.dir).ok()?;
+        let worktrees = match project.holds.as_ref()? {
+            api::project::Holds::Folder(own) => {
+                if own.folder != project.dir {
+                    return None;
+                }
+                if matches!(own.seen, Some(api::worktree::Seen::Missing(()))) {
+                    continue;
+                }
+                remaining = remaining.checked_sub(1)?;
+                dirs.push(root);
+                continue;
+            }
+            api::project::Holds::Clone(clone) => clone.worktrees.as_slice(),
+        };
+        remaining = remaining.checked_sub(worktrees.len())?;
+        for worktree in worktrees {
+            if matches!(worktree.seen, Some(api::worktree::Seen::Missing(()))) {
+                continue;
+            }
+            let folder = Dir::parse(&worktree.folder).ok()?;
+            if folder != root {
+                dirs.push(folder);
+            }
+        }
+        dirs.push(root);
+    }
+    assert!(dirs.len() <= PROJECTS_MAX + WORKTREES_MAX);
+    Some(dirs)
 }
 
-fn local_dir_served(requested: &Dir, registered: &[Dir]) -> bool {
-    let Ok(canonical_requested) = fs::canonicalize(requested.as_path()) else {
-        return false;
-    };
-    registered.iter().any(|dir| {
-        fs::canonicalize(dir.as_path())
-            .is_ok_and(|canonical| canonical_requested.starts_with(&canonical))
-    })
-}
-
-fn remote_dir_served(requested: &Dir, registered: &[Dir]) -> bool {
-    registered.iter().any(|dir| dir.below(requested).is_some())
+fn local_dir_served(requested: &Dir, registered: &[Dir]) -> Option<Dir> {
+    let resolved = crate::projects::found(requested.as_str()).ok()?;
+    registered
+        .iter()
+        .any(|root| resolved.as_path().starts_with(root.as_path()))
+        .then_some(resolved)
 }
 
 impl OverTailnet {
-    async fn served_dir(&self, call: &str, on: Option<&api::On>, dir: &str) -> Result<(), Status> {
+    async fn served_dir(&self, call: &str, on: Option<&api::On>, dir: &str) -> Result<Dir, Status> {
         let requested = super::directory(dir)?;
         let denied = || Status::from(unserved(&format!("{call} outside a registered project")));
-        let Some(api::On { destination }) = on else {
-            let local = self
-                .0
-                .host_local()
-                .await
-                .map_err(|_| denied())?
-                .into_local();
-            let api::projects::Held::Kept(kept) = &local.projects else {
-                return Err(denied());
-            };
-            let registered = project_dirs(&kept.projects);
-            let allowed = task::spawn_blocking(move || local_dir_served(&requested, &registered))
-                .await
-                .unwrap_or(false);
-            if !allowed {
-                return Err(denied());
-            }
-            return Ok(());
-        };
-        let destination: Destination = destination
-            .parse()
-            .map_err(BridgeError::InvalidDestination)?;
-        let snapshot = self.0.host_all().await.map_err(|_| denied())?;
-        let projects = snapshot
-            .remotes()
-            .iter()
-            .find(|remote| remote.destination == destination.as_str())
-            .and_then(|remote| match remote.reached.as_ref() {
-                Some(api::remote::Reached::Host(host)) => host.projects.as_ref(),
-                _ => None,
-            })
-            .and_then(|projects| match projects.held.as_ref() {
-                Some(api::projects::Held::Kept(kept)) => Some(kept.projects.as_slice()),
-                _ => None,
-            })
-            .ok_or_else(denied)?;
-        let registered = project_dirs(projects);
-        if !remote_dir_served(&requested, &registered) {
-            return Err(denied());
+        if let Some(api::On { destination }) = on {
+            let destination: Destination = destination
+                .parse()
+                .map_err(BridgeError::InvalidDestination)?;
+            let snapshot = self.0.host_all().await.map_err(|_| denied())?;
+            let registered = snapshot
+                .remote_projects(&destination)
+                .and_then(project_dirs)
+                .ok_or_else(denied)?;
+            return registered
+                .contains(&requested)
+                .then_some(requested)
+                .ok_or_else(denied);
         }
-        Ok(())
+        let local = self
+            .0
+            .host_local()
+            .await
+            .map_err(|_| denied())?
+            .into_local();
+        let api::projects::Held::Kept(kept) = &local.projects else {
+            return Err(denied());
+        };
+        let registered = project_dirs(&kept.projects).ok_or_else(denied)?;
+        super::blocking(move || local_dir_served(&requested, &registered))
+            .await?
+            .ok_or_else(denied)
     }
 }
 
@@ -247,11 +241,13 @@ impl Daemon for OverTailnet {
 
     async fn file_issue(
         &self,
-        request: Request<FileIssueRequest>,
+        mut request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
-        let req = request.get_ref();
-        self.served_dir("FileIssue", req.on.as_ref(), &req.dir)
-            .await?;
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("FileIssue", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::file_issue(&*self.0, request).await
     }
 
@@ -271,11 +267,13 @@ impl Daemon for OverTailnet {
 
     async fn issue_repositories(
         &self,
-        request: Request<IssueRepositoriesRequest>,
+        mut request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
-        let req = request.get_ref();
-        self.served_dir("IssueRepositories", req.on.as_ref(), &req.dir)
-            .await?;
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("IssueRepositories", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::issue_repositories(&*self.0, request).await
     }
 
@@ -403,28 +401,37 @@ impl Daemon for OverTailnet {
 
     async fn prune(
         &self,
-        request: Request<PruneRequest>,
+        mut request: Request<PruneRequest>,
     ) -> Result<Response<Self::PruneStream>, Status> {
-        let req = request.get_ref();
-        self.served_dir("Prune", req.on.as_ref(), &req.dir).await?;
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Prune", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::prune(&*self.0, request).await
     }
 
     async fn prunes(
         &self,
-        request: Request<PrunesRequest>,
+        mut request: Request<PrunesRequest>,
     ) -> Result<Response<Self::PrunesStream>, Status> {
-        let req = request.get_ref();
-        self.served_dir("Prunes", req.on.as_ref(), &req.dir).await?;
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Prunes", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::prunes(&*self.0, request).await
     }
 
     async fn rebase(
         &self,
-        request: Request<RebaseRequest>,
+        mut request: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
-        let req = request.get_ref();
-        self.served_dir("Rebase", req.on.as_ref(), &req.dir).await?;
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Rebase", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::rebase(&*self.0, request).await
     }
 
@@ -1293,16 +1300,16 @@ mod tests {
         });
     }
 
-    #[test]
-    fn over_tailnet_frames_drops_copied_events_while_host_frames_forwards_them() {
+    mod upstream {
         use std::pin::Pin;
-        use std::time::Duration;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use tokio_stream::{Stream, StreamExt as _};
+        use tokio_stream::Stream;
         use tonic::{Request, Response, Status, Streaming};
 
+        use super::{FramesRequest, Host, KeepImageRequest, ShowRequest, api};
         use crate::api::daemon_server::Daemon;
-        use crate::api::frames_request::{Event as RequestEvent, Hello};
         use crate::api::{
             AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
             ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
@@ -1312,30 +1319,31 @@ mod tests {
             ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
             ListFlowsResponse, ListGithubRepositoriesRequest, ListRepositoriesRequest,
             ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, On, PasteRequest,
+            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
             PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
             ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
             SetFlowLimitsResponse, StartFlowRequest, StartReviewFixFlowRequest,
             StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
             WaitingResponse,
         };
-        use crate::client::{Older, Within};
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
-        use crate::remote::{Bridges, Destination, TestBridge};
 
-        struct UpstreamFrames;
+        #[derive(Default)]
+        pub(super) struct Upstream {
+            pub(super) calls: Arc<AtomicUsize>,
+        }
 
-        type NeverStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+        type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
         #[tonic::async_trait]
-        impl Daemon for UpstreamFrames {
+        impl Daemon for Upstream {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
-            type FileIssueStream = <Host as Daemon>::FileIssueStream;
-            type FramesStream = NeverStream<ToViewer>;
+            type FileIssueStream = BoxStream<api::FileIssueResponse>;
+            type FramesStream = BoxStream<ToViewer>;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
             type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -1347,10 +1355,10 @@ mod tests {
             type PasteStream = <Host as Daemon>::PasteStream;
             type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
             type PostReviewCommentsStream = <Host as Daemon>::PostReviewCommentsStream;
-            type PruneStream = <Host as Daemon>::PruneStream;
-            type PrunesStream = <Host as Daemon>::PrunesStream;
+            type PruneStream = BoxStream<api::PruneResponse>;
+            type PrunesStream = BoxStream<api::PrunesResponse>;
             type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
-            type RebaseStream = <Host as Daemon>::RebaseStream;
+            type RebaseStream = BoxStream<api::RebaseResponse>;
             type ShowStream = <Host as Daemon>::ShowStream;
             type TunnelStream = <Host as Daemon>::TunnelStream;
 
@@ -1406,7 +1414,10 @@ mod tests {
                 &self,
                 _: Request<FileIssueRequest>,
             ) -> Result<Response<Self::FileIssueStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::FileIssueResponse::default(),
+                )))))
             }
             async fn draft_issue(
                 &self,
@@ -1424,7 +1435,8 @@ mod tests {
                 &self,
                 _: Request<IssueRepositoriesRequest>,
             ) -> Result<Response<IssueRepositoriesResponse>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(IssueRepositoriesResponse::default()))
             }
             async fn inspect_pull_ack(
                 &self,
@@ -1538,19 +1550,28 @@ mod tests {
                 &self,
                 _: Request<PruneRequest>,
             ) -> Result<Response<Self::PruneStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::PruneResponse::default(),
+                )))))
             }
             async fn prunes(
                 &self,
                 _: Request<PrunesRequest>,
             ) -> Result<Response<Self::PrunesStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::PrunesResponse::default(),
+                )))))
             }
             async fn rebase(
                 &self,
                 _: Request<RebaseRequest>,
             ) -> Result<Response<Self::RebaseStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::RebaseResponse::default(),
+                )))))
             }
             async fn waiting(
                 &self,
@@ -1763,6 +1784,19 @@ mod tests {
                 Err(Status::unimplemented("unused"))
             }
         }
+    }
+
+    #[test]
+    fn over_tailnet_frames_drops_copied_events_while_host_frames_forwards_them() {
+        use std::time::Duration;
+
+        use tokio_stream::StreamExt as _;
+
+        use crate::api::On;
+        use crate::api::frames_request::{Event as RequestEvent, Hello};
+        use crate::client::{Older, Within};
+        use crate::mux::own::api::{self as mux, to_viewer};
+        use crate::remote::{Bridges, Destination, TestBridge};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1775,7 +1809,7 @@ mod tests {
                 UnixListenerStream::new(UnixListener::bind(&upstream_socket).unwrap());
             tokio::spawn(
                 Server::builder()
-                    .add_service(DaemonServer::new(UpstreamFrames))
+                    .add_service(DaemonServer::new(upstream::Upstream::default()))
                     .serve_with_incoming(upstream_incoming),
             );
             let upstream_channel = Endpoint::from_static("http://upstream")
@@ -1905,19 +1939,67 @@ mod tests {
     }
 
     #[test]
-    fn local_and_remote_dir_scoping_blocks_unregistered_siblings_and_symlink_escapes() {
+    fn project_scope_rejects_incomplete_and_oversized_snapshots_and_skips_missing_paths() {
+        use super::{PROJECTS_MAX, WORKTREES_MAX, project_dirs};
+
+        let mut project = api::Project {
+            dir: "/app".to_owned(),
+            ..Default::default()
+        };
+        let scope = |project: &api::Project| project_dirs(std::slice::from_ref(project));
+        assert!(scope(&project).is_none());
+        project.holds = Some(api::project::Holds::Folder(api::Worktree {
+            folder: project.dir.clone(),
+            ..Default::default()
+        }));
+        assert_eq!(scope(&project).unwrap().len(), 1);
+        assert!(project_dirs(&vec![project.clone(); PROJECTS_MAX]).is_some());
+        assert!(project_dirs(&vec![project.clone(); PROJECTS_MAX + 1]).is_none());
+        project.missing = true;
+        assert_eq!(scope(&project), Some(Vec::new()));
+        project.missing = false;
+        project.holds = Some(api::project::Holds::Folder(api::Worktree {
+            folder: "/unrelated".to_owned(),
+            ..Default::default()
+        }));
+        assert!(scope(&project).is_none());
+        let missing = api::Worktree {
+            folder: "/gone".to_owned(),
+            seen: Some(api::worktree::Seen::Missing(())),
+            ..Default::default()
+        };
+        let clone = |count| {
+            api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![missing.clone(); count],
+                listing: None,
+            })
+        };
+        project.holds = Some(clone(WORKTREES_MAX));
+        let dirs = scope(&project).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].as_str(), "/app");
+        project.holds = Some(clone(WORKTREES_MAX + 1));
+        assert!(scope(&project).is_none());
+        project.dir = "/".to_owned();
+        project.holds = Some(clone(0));
+        assert!(scope(&project).is_none());
+    }
+
+    #[test]
+    fn local_scope_uses_registered_paths_and_returns_the_resolved_directory() {
         use std::os::unix::fs::symlink;
 
         use lune_domain::projects::Dir;
 
-        use super::{local_dir_served, project_dirs, remote_dir_served};
+        use super::{local_dir_served, project_dirs};
 
         let temp = tempfile::tempdir().unwrap();
-        let proj = temp.path().join("proj");
+        let base = temp.path().canonicalize().unwrap();
+        let proj = base.join("proj");
         let proj_sub = proj.join("nested");
-        let worktree = temp.path().join("wt-outside");
-        let sibling = temp.path().join("proj-evil");
-        let unreg = temp.path().join("unregistered");
+        let worktree = base.join("wt-outside");
+        let sibling = base.join("proj-evil");
+        let unreg = base.join("unregistered");
         std::fs::create_dir_all(&proj_sub).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
@@ -1941,24 +2023,30 @@ mod tests {
                 listing: None,
             })),
         }];
-        let registered = project_dirs(&projects);
+        let registered = project_dirs(&projects).unwrap();
 
-        assert!(local_dir_served(&dir_of(&proj), &registered));
-        assert!(local_dir_served(&dir_of(&proj_sub), &registered));
-        assert!(local_dir_served(&dir_of(&worktree), &registered));
-        assert!(!local_dir_served(&dir_of(&sibling), &registered));
-        assert!(!local_dir_served(&dir_of(&unreg), &registered));
-        assert!(!local_dir_served(&dir_of(&escape), &registered));
-        assert!(!local_dir_served(
-            &dir_of(&temp.path().join("does-not-exist")),
-            &registered
-        ));
+        for path in [&proj, &proj_sub, &worktree] {
+            assert_eq!(
+                local_dir_served(&dir_of(path), &registered),
+                Some(dir_of(path))
+            );
+        }
+        let alias = proj.join("alias");
+        symlink(&proj_sub, &alias).unwrap();
+        assert_eq!(
+            local_dir_served(&dir_of(&alias), &registered),
+            Some(dir_of(&proj_sub))
+        );
+        let file = proj.join("file");
+        std::fs::write(&file, "").unwrap();
+        for path in [&sibling, &unreg, &escape, &file, &proj.join("absent")] {
+            assert_eq!(local_dir_served(&dir_of(path), &registered), None);
+        }
 
-        assert!(remote_dir_served(&dir_of(&proj), &registered));
-        assert!(remote_dir_served(&dir_of(&proj_sub), &registered));
-        assert!(remote_dir_served(&dir_of(&worktree), &registered));
-        assert!(!remote_dir_served(&dir_of(&sibling), &registered));
-        assert!(!remote_dir_served(&dir_of(&unreg), &registered));
+        std::fs::remove_dir(&worktree).unwrap();
+        symlink(&unreg, &worktree).unwrap();
+        assert_eq!(local_dir_served(&dir_of(&worktree), &registered), None);
+        assert_eq!(local_dir_served(&dir_of(&unreg), &registered), None);
     }
 
     #[test]
@@ -1977,19 +2065,12 @@ mod tests {
                 let status = Process::new("git")
                     .args(args)
                     .current_dir(path)
-                    .env("GIT_AUTHOR_NAME", "Test")
-                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                    .env("GIT_COMMITTER_NAME", "Test")
-                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
                     .status()
                     .unwrap();
                 assert!(status.success(), "git {args:?} failed");
             };
-            run(&["init", "-b", "main"]);
+            run(&["init", "--quiet", "--initial-branch=main"]);
             run(&["remote", "add", "origin", remote_url]);
-            std::fs::write(path.join("README.md"), "hello\n").unwrap();
-            run(&["add", "README.md"]);
-            run(&["commit", "-m", "initial"]);
         }
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1999,7 +2080,7 @@ mod tests {
         runtime.block_on(async {
             let folder = tempfile::tempdir().unwrap();
             let unreg_path = folder.path().join("unregistered");
-            let reg_path = folder.path().join("registered");
+            let reg_path = folder.path().canonicalize().unwrap().join("registered");
             init_git_repo(
                 &unreg_path,
                 "https://github.com/example-owner/unregistered-sentinel-repo.git",
@@ -2332,480 +2413,16 @@ mod tests {
 
     #[test]
     fn a_tailnet_device_scopes_bridged_dirs_to_remote_registered_projects() {
-        use std::pin::Pin;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        use tokio_stream::Stream;
-        use tonic::{Request, Response, Status, Streaming};
-
-        use crate::api::daemon_server::Daemon;
         use crate::api::{
-            AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
-            ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
-            DraftIssueRequest, FileIssueRequest, FileIssueResponse, FlowStateResponse,
-            HardwareRequest, HardwareResponse, InfoResponse, InspectPullAckRequest,
-            IssueRepositoriesRequest, IssueRepositoriesResponse, KeepChecksRequest,
-            KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
-            ListContentsResponse, ListFlowsRequest, ListFlowsResponse,
-            ListGithubRepositoriesRequest, ListRepositoriesRequest, ListRepositoriesResponse,
-            ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse,
-            ListWorkRequest, MakeWorktreeRequest, On, PasteRequest, PostPullAckRequest,
-            PruneRequest, PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest,
-            RebaseRequest, RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, SayRequest,
-            SetFlowLimitsRequest, SetFlowLimitsResponse, StartFlowRequest,
-            StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
-            TranscriptEndsResponse, WaitingRequest, WaitingResponse,
+            FileIssueRequest, IssueRepositoriesRequest, On, PruneRequest, PrunesRequest,
+            RebaseRequest,
         };
         use crate::client::{Older, Within};
         use crate::core::{self, Command, Wakes};
         use crate::remote::{Bridges, Destination, Line, Named, Reached, TestBridge};
-
-        type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
-
-        struct UpstreamScoped {
-            calls: Arc<AtomicUsize>,
-        }
-
-        #[tonic::async_trait]
-        impl Daemon for UpstreamScoped {
-            type AskReviewStream = <Host as Daemon>::AskReviewStream;
-            type AskStream = <Host as Daemon>::AskStream;
-            type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
-            type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
-            type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
-            type FileIssueStream = BoxStream<FileIssueResponse>;
-            type FramesStream = <Host as Daemon>::FramesStream;
-            type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
-            type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
-            type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
-            type KeepChecksStream = <Host as Daemon>::KeepChecksStream;
-            type KeepImageStream = <Host as Daemon>::KeepImageStream;
-            type ListGithubRepositoriesStream = <Host as Daemon>::ListGithubRepositoriesStream;
-            type ListWorkStream = <Host as Daemon>::ListWorkStream;
-            type MakeWorktreeStream = <Host as Daemon>::MakeWorktreeStream;
-            type PasteStream = <Host as Daemon>::PasteStream;
-            type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
-            type PostReviewCommentsStream = <Host as Daemon>::PostReviewCommentsStream;
-            type PruneStream = BoxStream<PruneResponse>;
-            type PrunesStream = BoxStream<PrunesResponse>;
-            type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
-            type RebaseStream = BoxStream<RebaseResponse>;
-            type ShowStream = <Host as Daemon>::ShowStream;
-            type TunnelStream = <Host as Daemon>::TunnelStream;
-
-            async fn issue_repositories(
-                &self,
-                _: Request<IssueRepositoriesRequest>,
-            ) -> Result<Response<IssueRepositoriesResponse>, Status> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Response::new(IssueRepositoriesResponse::default()))
-            }
-
-            async fn prunes(
-                &self,
-                _: Request<PrunesRequest>,
-            ) -> Result<Response<Self::PrunesStream>, Status> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
-                    PrunesResponse::default(),
-                )))))
-            }
-
-            async fn prune(
-                &self,
-                _: Request<PruneRequest>,
-            ) -> Result<Response<Self::PruneStream>, Status> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
-                    PruneResponse::default(),
-                )))))
-            }
-
-            async fn rebase(
-                &self,
-                _: Request<RebaseRequest>,
-            ) -> Result<Response<Self::RebaseStream>, Status> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
-                    RebaseResponse::default(),
-                )))))
-            }
-
-            async fn file_issue(
-                &self,
-                _: Request<FileIssueRequest>,
-            ) -> Result<Response<Self::FileIssueStream>, Status> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
-                    FileIssueResponse::default(),
-                )))))
-            }
-
-            async fn frames(
-                &self,
-                _: Request<Streaming<FramesRequest>>,
-            ) -> Result<Response<Self::FramesStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn hold_size(
-                &self,
-                _: Request<Streaming<api::HoldSizeRequest>>,
-            ) -> Result<Response<Self::HoldSizeStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn answer(&self, _: Request<AnswerRequest>) -> Result<Response<()>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn ask(
-                &self,
-                _: Request<AskRequest>,
-            ) -> Result<Response<Self::AskStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn ask_review(
-                &self,
-                _: Request<AskReviewRequest>,
-            ) -> Result<Response<Self::AskReviewStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn change_projects(
-                &self,
-                _: Request<ChangeProjectsRequest>,
-            ) -> Result<Response<ChangeProjectsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn draft_issue(
-                &self,
-                _: Request<DraftIssueRequest>,
-            ) -> Result<Response<Self::DraftIssueStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn create_issue(
-                &self,
-                _: Request<CreateIssueRequest>,
-            ) -> Result<Response<Self::CreateIssueStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn inspect_pull_ack(
-                &self,
-                _: Request<InspectPullAckRequest>,
-            ) -> Result<Response<Self::InspectPullAckStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn post_pull_ack(
-                &self,
-                _: Request<PostPullAckRequest>,
-            ) -> Result<Response<Self::PostPullAckStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn inspect_review_post(
-                &self,
-                _: Request<api::InspectReviewPostRequest>,
-            ) -> Result<Response<Self::InspectReviewPostStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn post_review_comments(
-                &self,
-                _: Request<api::PostReviewCommentsRequest>,
-            ) -> Result<Response<Self::PostReviewCommentsStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn watch_review(
-                &self,
-                _: Request<api::WatchReviewRequest>,
-            ) -> Result<Response<()>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn unwatch_review(
-                &self,
-                _: Request<api::UnwatchReviewRequest>,
-            ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn start_orchestrator(
-                &self,
-                _: Request<api::StartOrchestratorRequest>,
-            ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn stop_orchestrator(
-                &self,
-                _: Request<api::StopOrchestratorRequest>,
-            ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_orchestrators(
-                &self,
-                _: Request<api::ListOrchestratorsRequest>,
-            ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn note_journal(
-                &self,
-                _: Request<api::NoteJournalRequest>,
-            ) -> Result<Response<api::NoteJournalResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn need_you(
-                &self,
-                _: Request<api::NeedYouRequest>,
-            ) -> Result<Response<api::NeedYouResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn need_done(
-                &self,
-                _: Request<api::NeedDoneRequest>,
-            ) -> Result<Response<api::NeedDoneResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_needs(
-                &self,
-                _: Request<api::ListNeedsRequest>,
-            ) -> Result<Response<api::ListNeedsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn talk_brief(
-                &self,
-                _: Request<api::TalkBriefRequest>,
-            ) -> Result<Response<api::TalkBriefResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn note_input(
-                &self,
-                _: Request<api::NoteInputRequest>,
-            ) -> Result<Response<()>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_work(
-                &self,
-                _: Request<ListWorkRequest>,
-            ) -> Result<Response<Self::ListWorkStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn read_diff(
-                &self,
-                _: Request<ReadDiffRequest>,
-            ) -> Result<Response<Self::ReadDiffStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn make_worktree(
-                &self,
-                _: Request<MakeWorktreeRequest>,
-            ) -> Result<Response<Self::MakeWorktreeStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn waiting(
-                &self,
-                _: Request<WaitingRequest>,
-            ) -> Result<Response<WaitingResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn watch(
-                &self,
-                _: Request<api::WatchRequest>,
-            ) -> Result<Response<api::Host>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn watch_changes(
-                &self,
-                _: Request<api::WatchChangesRequest>,
-            ) -> Result<Response<api::WatchResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn watch_local_changes(
-                &self,
-                _: Request<api::WatchLocalChangesRequest>,
-            ) -> Result<Response<api::WatchLocalResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn info(&self, _: Request<()>) -> Result<Response<InfoResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_agents(
-                &self,
-                _: Request<()>,
-            ) -> Result<Response<ListAgentsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_skills(
-                &self,
-                _: Request<ListSkillsRequest>,
-            ) -> Result<Response<ListSkillsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn keep_checks(
-                &self,
-                _: Request<KeepChecksRequest>,
-            ) -> Result<Response<Self::KeepChecksStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn keep_printed(
-                &self,
-                _: Request<KeepPrintedRequest>,
-            ) -> Result<Response<KeepPrintedResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_repositories(
-                &self,
-                _: Request<ListRepositoriesRequest>,
-            ) -> Result<Response<ListRepositoriesResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_github_repositories(
-                &self,
-                _: Request<ListGithubRepositoriesRequest>,
-            ) -> Result<Response<Self::ListGithubRepositoriesStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn clone_repository(
-                &self,
-                _: Request<CloneRepositoryRequest>,
-            ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_contents(
-                &self,
-                _: Request<ListContentsRequest>,
-            ) -> Result<Response<ListContentsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn transcript_ends(
-                &self,
-                _: Request<TranscriptEndsRequest>,
-            ) -> Result<Response<TranscriptEndsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn paste(
-                &self,
-                _: Request<PasteRequest>,
-            ) -> Result<Response<Self::PasteStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn keep_image(
-                &self,
-                _: Request<Streaming<KeepImageRequest>>,
-            ) -> Result<Response<Self::KeepImageStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn say(&self, _: Request<SayRequest>) -> Result<Response<()>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn show(
-                &self,
-                _: Request<Streaming<ShowRequest>>,
-            ) -> Result<Response<Self::ShowStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_resume(
-                &self,
-                _: Request<ListResumeRequest>,
-            ) -> Result<Response<ListResumeResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn reload_resume(
-                &self,
-                _: Request<ReloadResumeRequest>,
-            ) -> Result<Response<ReloadResumeResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn start_flow(
-                &self,
-                _: Request<StartFlowRequest>,
-            ) -> Result<Response<FlowStateResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn start_review_flow(
-                &self,
-                _: Request<StartReviewFlowRequest>,
-            ) -> Result<Response<FlowStateResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn start_review_fix_flow(
-                &self,
-                _: Request<StartReviewFixFlowRequest>,
-            ) -> Result<Response<FlowStateResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn control_flow(
-                &self,
-                _: Request<ControlFlowRequest>,
-            ) -> Result<Response<FlowStateResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn set_flow_limits(
-                &self,
-                _: Request<SetFlowLimitsRequest>,
-            ) -> Result<Response<SetFlowLimitsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn report_flow_step(
-                &self,
-                _: Request<api::ReportFlowStepRequest>,
-            ) -> Result<Response<api::ReportFlowStepResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_flows(
-                &self,
-                _: Request<ListFlowsRequest>,
-            ) -> Result<Response<ListFlowsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn hardware(
-                &self,
-                _: Request<HardwareRequest>,
-            ) -> Result<Response<HardwareResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn builds(
-                &self,
-                _: Request<api::BuildsRequest>,
-            ) -> Result<Response<api::BuildsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn update_mux(
-                &self,
-                _: Request<api::UpdateMuxRequest>,
-            ) -> Result<Response<api::UpdateMuxResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn journal(
-                &self,
-                _: Request<api::JournalRequest>,
-            ) -> Result<Response<api::JournalResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_listening_ports(
-                &self,
-                _: Request<api::ListListeningPortsRequest>,
-            ) -> Result<Response<api::ListListeningPortsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn open_forward(
-                &self,
-                _: Request<api::OpenForwardRequest>,
-            ) -> Result<Response<api::OpenForwardResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn close_forward(
-                &self,
-                _: Request<api::CloseForwardRequest>,
-            ) -> Result<Response<api::CloseForwardResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn list_forwards(
-                &self,
-                _: Request<api::ListForwardsRequest>,
-            ) -> Result<Response<api::ListForwardsResponse>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-            async fn tunnel(
-                &self,
-                _: Request<Streaming<api::TunnelFromClient>>,
-            ) -> Result<Response<Self::TunnelStream>, Status> {
-                Err(Status::unimplemented("unused"))
-            }
-        }
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2819,7 +2436,7 @@ mod tests {
                 UnixListenerStream::new(UnixListener::bind(&upstream_socket).unwrap());
             tokio::spawn(
                 Server::builder()
-                    .add_service(DaemonServer::new(UpstreamScoped {
+                    .add_service(DaemonServer::new(upstream::Upstream {
                         calls: Arc::clone(&calls),
                     }))
                     .serve_with_incoming(upstream_incoming),
@@ -2938,7 +2555,11 @@ mod tests {
                 })
             };
 
-            for denied_dir in ["/remote/secret", "/remote/app-secret"] {
+            for denied_dir in [
+                "/remote/secret",
+                "/remote/app-secret",
+                "/remote/app/unlisted",
+            ] {
                 assert_eq!(
                     device
                         .issue_repositories(IssueRepositoriesRequest {
