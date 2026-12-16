@@ -973,6 +973,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
         assert!(actor.registry.len() <= FLOWS_MAX);
         assert!(actor.pr_poll_in_flight.len() <= FLOWS_MAX);
         assert!(actor.trust_check_in_flight.len() <= FLOWS_MAX);
+        assert!(actor.network_retry_in_flight.len() <= FLOWS_MAX);
         assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
         let wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
@@ -2630,11 +2631,33 @@ impl Actor {
         self.sweep_at(Instant::now(), unix_now_secs(), worker_tx);
     }
 
+    fn dispatch_tracked_network_retry(
+        &mut self,
+        worktree: WorktreeId,
+        effect: FlowEffect,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
+        let generation = self.current_generation(worktree);
+        self.network_retry_in_flight.insert(worktree, generation);
+        let more = self.dispatch_one(effect, &mut None, worker_tx);
+        if !more.is_empty()
+            || !self
+                .registry
+                .get(worktree)
+                .is_some_and(FlowRun::is_waiting_for_network)
+        {
+            self.network_retry_in_flight.remove(&worktree);
+        }
+        assert!(self.network_retry_in_flight.len() <= FLOWS_MAX);
+        self.dispatch(more, worker_tx);
+    }
+
     fn dispatch_due_network_retries(&mut self, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
         if !self.worktrees.is_known() {
             return;
         }
         let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
+        assert!(worktrees.len() <= FLOWS_MAX);
         for worktree in worktrees {
             if self.network_retry_in_flight.contains_key(&worktree)
                 || self.github_waits.contains_key(&worktree)
@@ -2642,18 +2665,7 @@ impl Actor {
                 continue;
             }
             if let Some(effect) = self.registry.network_retry_effect(worktree, now_secs) {
-                let generation = self.current_generation(worktree);
-                self.network_retry_in_flight.insert(worktree, generation);
-                let more = self.dispatch_one(effect, &mut None, worker_tx);
-                if !more.is_empty()
-                    || !self
-                        .registry
-                        .get(worktree)
-                        .is_some_and(FlowRun::is_waiting_for_network)
-                {
-                    self.network_retry_in_flight.remove(&worktree);
-                }
-                self.dispatch(more, worker_tx);
+                self.dispatch_tracked_network_retry(worktree, effect, worker_tx);
             }
         }
     }
@@ -2836,8 +2848,16 @@ impl Actor {
                 return;
             }
         };
-        let more = self.dispatch_one(flow_effect, &mut None, worker_tx);
-        self.dispatch(more, worker_tx);
+        if self
+            .registry
+            .get(worktree)
+            .is_some_and(FlowRun::is_waiting_for_network)
+        {
+            self.dispatch_tracked_network_retry(worktree, flow_effect, worker_tx);
+        } else {
+            let more = self.dispatch_one(flow_effect, &mut None, worker_tx);
+            self.dispatch(more, worker_tx);
+        }
     }
 
     fn read_session_file_for(&mut self, worktree: WorktreeId) {
@@ -7732,7 +7752,7 @@ mod tests {
         h.actor.flush_dirty();
         let mut reloaded = h.actor.store.load().unwrap();
         let restart_effects = reloaded.on_daemon_restarted();
-        assert!(restart_effects.is_empty());
+        assert_eq!(restart_effects, []);
         let restarted_run = reloaded.get(wt(1)).unwrap();
         assert!(matches!(restarted_run.phase(), FlowPhase::CheckingStage(_)));
         assert_eq!(
@@ -7815,5 +7835,121 @@ mod tests {
                 .as_str(),
             "review"
         );
+    }
+
+    #[test]
+    fn github_rate_limit_during_network_wait_retries_once_without_spawning_duplicate_worker() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                },
+                &ShipReviewSkills::Default,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let generation = h.actor.current_generation(wt(1));
+        let t0 = unix_now_secs() + 1000;
+        let slot = try_acquire_worker(&h.actor.workers_active).unwrap();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "gh pr view in /repo/feat: it did not answer in time".to_owned(),
+                    ),
+                ))),
+                slot: Some(slot),
+            },
+            t0,
+            &h.worker_tx,
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+
+        let hit = github::RateLimitHit {
+            resource: github::Resource::GraphQl,
+            retry_after: Duration::from_secs(30),
+            reset_secs: Some(t0 + 1800),
+            caller: "flows::check_stage_post_conditions".to_owned(),
+            why: "GraphQL: API rate limit already exceeded for user ID 1.".to_owned(),
+        };
+        let slot = try_acquire_worker(&h.actor.workers_active).unwrap();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::GitHubRateLimited {
+                    effect: RetryableGitHub::CheckStagePostConditions {
+                        require_open_pr: true,
+                    },
+                    hit,
+                },
+                slot: Some(slot),
+            },
+            t0 + 5,
+            &h.worker_tx,
+        );
+        assert!(h.actor.github_waits.contains_key(&wt(1)));
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        let mut held_slots = Vec::new();
+        while h.actor.workers_active.load(Ordering::Acquire) + 1 < WORKERS_MAX {
+            held_slots.push(try_acquire_worker(&h.actor.workers_active).unwrap());
+        }
+        assert_eq!(
+            h.actor.workers_active.load(Ordering::Acquire),
+            WORKERS_MAX - 1
+        );
+
+        let (sweep_tx, sweep_rx) = mpsc::sync_channel(4);
+        let now = Instant::now();
+        h.actor.github_waits.get_mut(&wt(1)).unwrap().retry_at = now;
+        h.actor.sweep_at(now, t0 + 35, &sweep_tx);
+
+        assert!(
+            !h.actor.github_waits.contains_key(&wt(1)),
+            "due github wait must be dispatched"
+        );
+        assert!(
+            h.actor.network_retry_in_flight.contains_key(&wt(1)),
+            "github retry while in network wait must mark network_retry_in_flight"
+        );
+        assert!(
+            matches!(h.phase(), FlowPhase::CheckingStage(_)),
+            "must not spawn a second duplicate worker that hits worker limit and pauses: {:?}",
+            h.phase()
+        );
+        let retried = lune_waits::heard("single retried worker finishes", &sweep_rx);
+        drop(retried);
+        assert!(
+            sweep_rx.try_recv().is_err(),
+            "sweep must spawn only one retry worker"
+        );
+        drop(held_slots);
     }
 }

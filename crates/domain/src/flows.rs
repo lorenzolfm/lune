@@ -3646,14 +3646,18 @@ const NETWORK_FAILURE_EXCLUSIONS: [&str; 28] = [
     "git rev-parse ",
 ];
 
-const LOCAL_GIT_EXCLUSIONS: [&str; 4] = [
+const LOCAL_GIT_EXCLUSIONS: [&str; 8] = [
     "git merge-tree ",
+    "git merge-base ",
     "git diff-tree ",
     "git update-ref ",
     "git commit-tree ",
+    "git config ",
+    "git branch ",
+    "git rebase ",
 ];
 
-const NETWORK_FAILURE_MARKERS: [&str; 36] = [
+const NETWORK_FAILURE_MARKERS: [&str; 35] = [
     "did not answer in time",
     "connection refused",
     "connection reset",
@@ -3687,10 +3691,16 @@ const NETWORK_FAILURE_MARKERS: [&str; 36] = [
     "the remote end hung up unexpectedly",
     "unexpected eof",
     "early eof",
-    ": eof",
     "ssl_connect",
     "ssl_read",
 ];
+
+fn has_transport_eof(lower: &str) -> bool {
+    lower.ends_with(": eof")
+        || lower.contains(": eof\n")
+        || lower.contains(": eof;")
+        || lower.contains(": eof)")
+}
 
 #[must_use]
 pub fn is_github_rate_limit(said: &str) -> bool {
@@ -3713,7 +3723,7 @@ pub fn is_network_failure(said: &str) -> bool {
     {
         return false;
     }
-    if lower.contains("gnutls recv error") {
+    if lower.contains("gnutls recv error") || has_transport_eof(&lower) {
         return true;
     }
     NETWORK_FAILURE_MARKERS
@@ -3727,11 +3737,14 @@ pub const fn network_wait_delay_secs(attempts: u32) -> u64 {
     let shift = attempts.saturating_sub(1);
     let capped_shift = if shift > 6 { 6 } else { shift };
     let doubled = NETWORK_WAIT_INITIAL_SECS.saturating_mul(1u64 << capped_shift);
-    if doubled > NETWORK_WAIT_STEP_MAX_SECS {
+    let delay = if doubled > NETWORK_WAIT_STEP_MAX_SECS {
         NETWORK_WAIT_STEP_MAX_SECS
     } else {
         doubled
-    }
+    };
+    assert!(delay >= NETWORK_WAIT_INITIAL_SECS);
+    assert!(delay <= NETWORK_WAIT_STEP_MAX_SECS);
+    delay
 }
 
 #[must_use]
@@ -5804,8 +5817,13 @@ impl FlowSummary {
     pub fn waiting_for_network(mut self, detail: &str) -> FlowSummary {
         let badge = format!("{} waiting for network", self.step);
         assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        let clamped = clamp_reason(detail);
+        assert!(
+            clamped.len() <= REASON_BYTES_MAX,
+            "a summary detail fits its bound"
+        );
         self.badge = badge;
-        self.detail = Some(clamp_reason(detail));
+        self.detail = Some(clamped);
         self
     }
 }
@@ -6328,14 +6346,19 @@ impl FlowRun {
             FlowPhase::Landing(
                 LandState::Pushing { .. }
                 | LandState::PushingRebase { .. }
-                | LandState::ReconcilingRemoteHead { .. }
                 | LandState::Rebasing { .. }
                 | LandState::StackingBatch { .. }
-                | LandState::FetchingChecks { .. }
                 | LandState::CheckingFixChecks { .. }
                 | LandState::Merging { .. }
-                | LandState::MergingBatch { .. },
+                | LandState::MergingBatch {
+                    riders: BatchMergeRiders::Intact(_),
+                    ..
+                },
             ) => true,
+            FlowPhase::Landing(LandState::ReconcilingRemoteHead { base_name, .. }) => base_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            FlowPhase::Landing(LandState::FetchingChecks { .. }) => self.last_pr_url.is_some(),
             _ => false,
         }
     }
@@ -6815,6 +6838,14 @@ impl FlowRun {
                         "remote head reconciliation requires a differing observed head".to_owned(),
                     );
                 }
+                if base_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+                {
+                    return Err(
+                        "a remote head reconciliation names an empty base branch".to_owned()
+                    );
+                }
                 if self.network_wait.is_some() && base_name.is_none() {
                     return Err("a reconciling network wait must record its base branch".to_owned());
                 }
@@ -6900,9 +6931,10 @@ impl FlowRun {
                         self.validate_stacked_riders(turn, riders)
                     }
                     BatchMergeRiders::Detached { remaining } => {
-                        if self.network_wait.is_some() && remaining.is_empty() {
-                            return Err("a batch merge network wait must carry at least one rider"
-                                .to_owned());
+                        if self.network_wait.is_some() {
+                            return Err(
+                                "a detached batch merge cannot wait for the network".to_owned()
+                            );
                         }
                         if remaining.len() >= LAND_BATCH_MAX - 1 {
                             return Err(format!(
@@ -7382,6 +7414,10 @@ impl FlowRun {
             let badge = format!("{step} waiting for network");
             assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
             let detail = clamp_reason(&format!("waiting for network: {}", wait.why));
+            assert!(
+                detail.len() <= REASON_BYTES_MAX,
+                "a summary detail fits its bound"
+            );
             return FlowSummary {
                 worktree: self.worktree,
                 flow_name: self.flow_name.clone(),
@@ -8445,6 +8481,8 @@ impl FlowRun {
             None => {
                 let delay = network_wait_delay_secs(1).min(NETWORK_WAIT_MAX_SECS);
                 let retry_at_secs = now_secs.saturating_add(delay);
+                assert!(retry_at_secs >= now_secs);
+                assert!(retry_at_secs - now_secs <= NETWORK_WAIT_MAX_SECS);
                 self.network_wait = Some(NetworkWait {
                     started_at_secs: now_secs,
                     retry_at_secs,
@@ -8472,6 +8510,10 @@ impl FlowRun {
                 let base = now_secs.max(wait.started_at_secs);
                 let deadline = wait.started_at_secs.saturating_add(NETWORK_WAIT_MAX_SECS);
                 let retry_at_secs = base.saturating_add(delay).min(deadline);
+                assert!(next_attempts >= 1);
+                assert!(next_attempts <= NETWORK_RETRY_ATTEMPTS_MAX);
+                assert!(retry_at_secs >= wait.started_at_secs);
+                assert!(retry_at_secs - wait.started_at_secs <= NETWORK_WAIT_MAX_SECS);
                 wait.attempts = next_attempts;
                 wait.retry_at_secs = retry_at_secs;
                 wait.why = clamped_why;
@@ -10631,10 +10673,15 @@ impl FlowRegistry {
         effects: &mut Vec<FlowEffect>,
     ) {
         let can_defer = matches!(
-            self.flows.get(&worktree).map(|run| &run.phase),
-            Some(FlowPhase::Landing(LandState::Pushing {
-                turn: PushTurn::Unasked | PushTurn::Placed(_),
-            }))
+            self.flows.get(&worktree),
+            Some(run)
+                if !run.is_waiting_for_network()
+                    && matches!(
+                        run.phase,
+                        FlowPhase::Landing(LandState::Pushing {
+                            turn: PushTurn::Unasked | PushTurn::Placed(_),
+                        })
+                    )
         );
         if !can_defer || !self.push_turn_taken_for(worktree) {
             return;
@@ -12532,8 +12579,22 @@ impl FlowRegistry {
 
     pub fn on_daemon_restarted(&mut self) -> Vec<FlowEffect> {
         assert!(self.flows.len() <= FLOWS_MAX);
+        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
+            .flows
+            .iter()
+            .filter_map(|(&id, run)| {
+                (run.is_waiting_for_network()
+                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
+                .then_some(id)
+            })
+            .collect();
         let mut effects = Vec::new();
         for run in self.flows.values_mut() {
+            if let Some(leader) = run.phase.batch_leader()
+                && waiting_batch_leaders.contains(&leader)
+            {
+                continue;
+            }
             effects.extend(run.handle(FlowEvent::DaemonRestarted));
         }
         self.assert_turns();
@@ -20402,6 +20463,7 @@ mod tests {
             "fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to github.com:443 after 21000 ms: Could not connect to server",
             "fatal: the remote end hung up unexpectedly",
             "gh pr view: Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout",
+            "gh pr view: Post \"https://api.github.com/graphql\": EOF",
         ] {
             assert!(
                 is_network_failure(passing),
@@ -20424,8 +20486,11 @@ mod tests {
             "gh pr merge: GraphQL: API rate limit already exceeded for user ID 1.",
             "gh pr merge: You have exceeded a secondary rate limit.",
             "gh pr merge: refusing to allow an OAuth App to create or update workflow without `workflow` scope",
+            "gh pr view 42 of owner/repo: EOF while parsing a value at line 1 column 0",
             "git status in /repo/feat did not answer in time",
             "git rev-parse in /repo/feat did not answer in time",
+            "git merge-base in /repo/feat: it did not answer in time",
+            "git branch in /repo/feat: it did not answer in time",
         ] {
             assert!(!is_network_failure(real), "must pause at once: {real}");
         }
@@ -20763,7 +20828,8 @@ mod tests {
 
         let mut now = 10_000u64;
         let mut delays = Vec::new();
-        loop {
+        let mut paused_on_exhaustion = false;
+        for _ in 0..=NETWORK_RETRY_ATTEMPTS_MAX {
             let effects = run.handle_at(
                 FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
                     "gh pr view in /repo/feat: it did not answer in time".to_owned(),
@@ -20784,9 +20850,11 @@ mod tests {
                         ..
                     }]
                 ));
+                paused_on_exhaustion = true;
                 break;
             }
         }
+        assert!(paused_on_exhaustion);
         assert_eq!(&delays[..5], &[5, 10, 20, 40, 60]);
         assert_eq!(now - 10_000, NETWORK_WAIT_MAX_SECS);
         let FlowPhase::Paused(paused) = run.phase() else {
@@ -20888,5 +20956,233 @@ mod tests {
         let mut bad_phase: serde_json::Value = serde_json::from_str(&saved).unwrap();
         bad_phase["flows"][0]["phase"] = serde_json::json!({ "Queued": { "order": 1 } });
         assert!(serde_json::from_value::<FlowRegistry>(bad_phase).is_err());
+    }
+
+    #[test]
+    fn pushing_flow_in_network_wait_is_not_deferred_behind_waiting_push_peer() {
+        let project = ProjectId::of(7).unwrap();
+        let mut land_only = FlowSpec::default_spec();
+        land_only.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        let first = registry
+            .start_at(
+                wt(1),
+                land_only.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(first, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
+
+        let second = registry
+            .start_at(
+                wt(2),
+                land_only,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1001,
+            )
+            .unwrap();
+        assert_eq!(second, []);
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPush { .. })
+        ));
+
+        let wait_effects = registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Err(
+                    "git push in /repo/feat: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+                        .to_owned(),
+                ),
+                now_secs: 1002,
+            },
+            1002,
+        );
+        assert_eq!(wait_effects, []);
+        assert!(matches!(
+            registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+        assert!(registry.get(wt(1)).unwrap().is_waiting_for_network());
+        assert_eq!(
+            registry.network_retry_effect(wt(1), 1007),
+            Some(FlowEffect::PushIfAhead { worktree: wt(1) })
+        );
+    }
+
+    #[test]
+    fn daemon_restart_preserves_batch_riders_when_leader_waits_for_network() {
+        let project = ProjectId::of(9).unwrap();
+        let mut land_only = FlowSpec::default_spec();
+        land_only.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        registry
+            .start_at(
+                wt(1),
+                land_only.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 1001,
+            },
+            1001,
+        );
+        registry
+            .start_at(
+                wt(2),
+                land_only,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1002,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPush { .. })
+        ));
+
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/owner/widget/pull/{id}")).unwrap()
+        };
+        let mut leader_snap = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Behind,
+            0,
+            0,
+            1,
+        );
+        leader_snap.url = pr_url(1);
+        let batch_effects = registry.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: leader_snap,
+                now_secs: 1010,
+            },
+            1010,
+        );
+        assert!(matches!(
+            batch_effects.as_slice(),
+            [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
+        ));
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+
+        let wait_effects = registry.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Failed(
+                    "git fetch: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+                        .to_owned(),
+                ),
+                now_secs: 1020,
+            },
+            1020,
+        );
+        assert_eq!(wait_effects, []);
+        assert!(registry.get(wt(1)).unwrap().is_waiting_for_network());
+
+        let saved = serde_json::to_string(&registry).unwrap();
+        let mut reloaded: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        reloaded.validate().unwrap();
+        let restart_effects = reloaded.on_daemon_restarted();
+        assert!(restart_effects.is_empty(), "{restart_effects:?}");
+        assert!(matches!(
+            reloaded.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::StackingBatch { .. })
+        ));
+        assert!(matches!(
+            reloaded.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+        assert!(reloaded.network_retry_effect(wt(1), 1025).is_some());
+
+        reloaded.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
+                    stack_head: oid('e'),
+                    included: vec![stacked(2, pr_url(2))],
+                    excluded: Vec::new(),
+                },
+                now_secs: 1030,
+            },
+            1030,
+        );
+        let mut clean_batch = pr(
+            'e',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        clean_batch.url = pr_url(1);
+        reloaded.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: clean_batch,
+                now_secs: 1035,
+            },
+            1035,
+        );
+        reloaded.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(
+                    "gh pr merge: Post \"https://api.github.com/graphql\": dial tcp: i/o timeout"
+                        .to_owned(),
+                ),
+                now_secs: 1040,
+            },
+            1040,
+        );
+        assert!(reloaded.get(wt(1)).unwrap().is_waiting_for_network());
+        let saved_merge = serde_json::to_string(&reloaded).unwrap();
+        let mut reloaded_merge: FlowRegistry = serde_json::from_str(&saved_merge).unwrap();
+        let merge_restart = reloaded_merge.on_daemon_restarted();
+        assert!(merge_restart.is_empty(), "{merge_restart:?}");
+        assert!(matches!(
+            reloaded_merge.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::MergingBatch { .. })
+        ));
+        assert!(matches!(
+            reloaded_merge.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+
+        let mut bad_detached: serde_json::Value = serde_json::from_str(&saved_merge).unwrap();
+        let riders_val =
+            bad_detached["flows"][0]["phase"]["Landing"]["MergingBatch"]["riders"]["Intact"]
+                .clone();
+        bad_detached["flows"][0]["phase"]["Landing"]["MergingBatch"]["riders"] =
+            serde_json::json!({ "Detached": { "remaining": riders_val } });
+        assert!(serde_json::from_value::<FlowRegistry>(bad_detached).is_err());
     }
 }

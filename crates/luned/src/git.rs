@@ -2561,9 +2561,7 @@ fn is_could_not_read_remote(line: &str) -> bool {
 }
 
 fn is_remote_cause_line(line: &str) -> bool {
-    !line.starts_with("To ")
-        && !line.starts_with("remote:")
-        && !line.starts_with("Warning: Permanently added ")
+    !line.starts_with("To ") && !line.starts_with("remote:") && !line.starts_with("Warning:")
 }
 
 pub(crate) fn remote_failure(stderr: &[u8], status: ExitStatus) -> String {
@@ -2592,7 +2590,7 @@ fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
             rejected = Some(line);
             break;
         }
-        if is_remote_cause_line(line) && cause.is_none() {
+        if is_remote_cause_line(line) {
             cause = Some(line);
         }
     }
@@ -2617,6 +2615,10 @@ fn remote_branch_head(
     branch: &ShortBranch,
 ) -> Result<Option<GitOid>, String> {
     let remote_ref = format!("refs/heads/{branch}");
+    assert!(
+        remote_ref.starts_with("refs/heads/"),
+        "ls-remote queries a branch ref"
+    );
     let mut git = Git::at(dir, "ls-remote");
     git.configured(&NO_WORKTREE_SIDE_EFFECTS)
         .saying_in_english()
@@ -2637,6 +2639,11 @@ fn remote_branch_head(
             return Err(format!("git ls-remote in {dir}: it did not answer in time"));
         }
     };
+    let stdout_bytes = u64::try_from(stdout.len()).expect("stdout byte length fits u64");
+    assert!(
+        stdout_bytes <= program::SAID_MAX,
+        "git ls-remote stdout never exceeds SAID_MAX"
+    );
     let text = String::from_utf8_lossy(&stdout);
     for line in text.lines() {
         let mut parts = line.split('\t');
@@ -12965,6 +12972,32 @@ mod tests {
         assert!(!lune_domain::flows::is_network_failure(&push_failure(
             bare_fatal, failed
         )));
+
+        let dual_stack_refused = b"ssh: connect to host github.com port 22: Network is unreachable\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let dual_stack_reason = push_failure(dual_stack_refused, failed);
+        assert_eq!(
+            dual_stack_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&dual_stack_reason));
+
+        let identity_warning_timeout = b"Warning: Identity file /nonexistent not accessible: No such file or directory.\nssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.\n";
+        let identity_timeout_reason = push_failure(identity_warning_timeout, failed);
+        assert_eq!(
+            identity_timeout_reason,
+            "ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(
+            &identity_timeout_reason
+        ));
+
+        let host_key_changed = b"@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\nHost key verification failed.\nfatal: Could not read from remote repository.\n";
+        let host_key_reason = push_failure(host_key_changed, failed);
+        assert_eq!(
+            host_key_reason,
+            "Host key verification failed.; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&host_key_reason));
     }
 
     #[test]
