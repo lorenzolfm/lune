@@ -1543,7 +1543,14 @@ impl Asked {
 
     fn claude_review(&self, resumed: Option<&SessionId>) -> Command {
         let mut claude = Self::claude_base();
-        claude.args(["--tools", "", "--output-format", "stream-json", "--verbose"]);
+        claude.args([
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ]);
         claude.arg("--system-prompt").arg(REVIEW_SYSTEM);
         if let Some(session) = resumed {
             claude.args(["--resume", session.as_str()]);
@@ -2727,6 +2734,12 @@ mod tests {
         let review_asked = Asked::from(reviewed.clone());
         let review_args = args(&review_asked.run().unwrap().command);
         assert!(review_args.windows(2).any(|pair| pair == ["--tools", ""]));
+        assert!(review_args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(
+            review_args
+                .windows(2)
+                .any(|pair| pair == ["--setting-sources", "user"])
+        );
         assert!(
             review_args
                 .windows(2)
@@ -2752,6 +2765,12 @@ mod tests {
         )
         .unwrap();
         let follow_args = args(&Asked::from(follow_up.clone()).run().unwrap().command);
+        assert!(follow_args.iter().any(|arg| arg == "--strict-mcp-config"));
+        assert!(
+            follow_args
+                .windows(2)
+                .any(|pair| pair == ["--setting-sources", "user"])
+        );
         assert!(follow_args.windows(2).any(|pair| pair == ["--tools", ""]));
         assert!(
             follow_args
