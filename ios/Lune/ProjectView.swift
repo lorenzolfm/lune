@@ -222,35 +222,54 @@ struct ViewRow: View {
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
-        Group {
-            if let agent, let terminal = agent.terminal {
-                NavigationLink(value: terminal) {
-                    row(status: agent.status.words)
-                }
-            } else if let terminal = view.key {
-                NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
+        HStack {
+            Group {
+                if let agent, let terminal = agent.terminal {
+                    NavigationLink(value: terminal) {
+                        row(status: agent.status.words)
+                    }
+                } else if let terminal = view.key {
+                    NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
+                        row(status: view.found.words ?? view.command)
+                    }
+                } else {
                     row(status: view.found.words ?? view.command)
                 }
-            } else {
-                row(status: view.found.words ?? view.command)
+            }
+            if let terminal = view.key {
+                Menu {
+                    Button("Close", systemImage: "xmark", role: .destructive) {
+                        close(terminal)
+                    }
+                    .disabled(closing)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("Actions for \(view.title)")
+                        .touchTarget()
+                }
+                .buttonStyle(.borderless)
             }
         }
         .swipeActions {
             if let terminal = view.key {
                 Button("Close", role: .destructive) {
-                    precondition(!closing)
-                    closing = true
-                    Task {
-                        do {
-                            try await luned.close(terminal)
-                        } catch {
-                            failed = reason(error)
-                        }
-                        closing = false
-                    }
+                    close(terminal)
                 }
                 .disabled(closing)
             }
+        }
+    }
+
+    private func close(_ terminal: TerminalKey) {
+        guard !closing else { return }
+        closing = true
+        Task {
+            do {
+                try await luned.close(terminal)
+            } catch {
+                failed = reason(error)
+            }
+            closing = false
         }
     }
 
