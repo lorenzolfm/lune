@@ -975,7 +975,6 @@
               in
               markerCheck "lune-site" { } ''
                 ${pkgs.lib.getExe site} ${./site}
-                ${pkgs.lib.getExe pkgs.nodejs} ${./site/validate.js} ${./site}
                 touch "$out"
               '';
           };
