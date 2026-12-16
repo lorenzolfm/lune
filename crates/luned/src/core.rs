@@ -177,9 +177,20 @@ impl MuxTerminal {
             .partition(|child| harness.dialogs().holds(child.id.as_str()));
         let asked = dialogs
             .iter()
+            .find(|dialog| matches!(dialog.status.phase, ProgramPhase::Blocked { .. }));
+        let told = asked
             .map(|dialog| &dialog.status)
-            .find(|dialog| matches!(dialog.phase, ProgramPhase::Blocked { .. }));
-        let told = asked.or(statuses.root.as_ref())?;
+            .or(statuses.root.as_ref())?;
+        let mut status = osc_7501::phase(&told.phase);
+        if asked.is_some_and(|dialog| dialog.id.as_str() == "startup/trust")
+            && app.as_str() == Harness::Codex.program()
+            && let ActiveStatus::Blocked { message, .. } = &mut status
+            && message.is_none()
+        {
+            *message = lune_protocol::program_status::Message::from_raw_bytes(
+                b"Codex is waiting for folder trust",
+            );
+        }
         let subagents: Vec<Subagent> = others.into_iter().map(osc_7501::subagent).collect();
         assert!(subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
         let shell_idle = matches!(
@@ -192,7 +203,7 @@ impl MuxTerminal {
             front: front.clone(),
             shell_idle,
             harness,
-            status: osc_7501::phase(&told.phase),
+            status,
             at: told.at,
             subagents,
         })
@@ -406,6 +417,7 @@ impl ForwardsSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldView {
+    pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
 }
@@ -2061,7 +2073,11 @@ impl Known {
                             (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
-                    held.push(HeldView { terminal, folder });
+                    held.push(HeldView {
+                        worktree: worktree.id(),
+                        terminal,
+                        folder,
+                    });
                 }
             }
         }
@@ -3040,7 +3056,20 @@ mod tests {
 
         assert_eq!(
             told(trust),
-            Some((Harness::Codex, blocked(BlockedReason::Permission), vec![])),
+            Some((
+                Harness::Codex,
+                ActiveStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: Some(
+                        lune_protocol::program_status::Message::parse(
+                            "message",
+                            "Codex is waiting for folder trust"
+                        )
+                        .unwrap()
+                    ),
+                },
+                vec![]
+            )),
             "Codex asks for trust before it reports a root record"
         );
         assert_eq!(told(&format!("{trust}{answered}")), None);

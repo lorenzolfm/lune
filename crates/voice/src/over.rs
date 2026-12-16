@@ -480,6 +480,33 @@ mod tests {
     }
 
     #[test]
+    fn speech_interrupts_at_every_reading_speed_but_playback_alone_does_not() {
+        let input = spoken_brief(5.0, 185.0, 0.25);
+        for quarters in 3..=8 {
+            let speed = quarters as f32 / 4.0;
+            let playback = crate::voice::at_speed(&input, mic::RATE, speed);
+            for (mode, gain, amplitude) in [
+                (Mode::EchoCancelled, 0.03, 0.14),
+                (Mode::Fallback, 0.35, 0.42),
+            ] {
+                let mut mic = room_echo(&playback, gain, 60, 0.004);
+                assert_eq!(
+                    run_track(mode, &playback, &mic),
+                    None,
+                    "{mode:?} at {speed}x"
+                );
+                add_voice(&mut mic, 1.5, 1.0, amplitude);
+                let heard = run_track(mode, &playback, &mic).expect("the user interrupts");
+                let onset = (RATE * 1.5) as usize;
+                assert!(
+                    (onset + 1..=onset + mic::RATE as usize / 2).contains(&heard),
+                    "{mode:?} at {speed}x"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn speaking_over_playback_with_echo_cancellation_stops_within_half_a_second() {
         let playback = spoken_brief(8.0, 190.0, 0.35);
         let mut mic = room_echo(&playback, 0.03, 50, 0.004);

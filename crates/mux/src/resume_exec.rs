@@ -6,6 +6,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use lune_domain::projects::{Dir, PATH_BYTES_MAX};
 use lune_protocol::program_resume::{ARGV_BYTES_MAX, ARGV_ELEMENTS_MAX, ResumeArgv, ShellKind};
 use rustix::fs::{FileType, Mode, OFlags};
 
@@ -20,6 +21,8 @@ const LAUNCH_PREFIX: &str = "launch-";
 const ARGV_FILE: &str = "argv";
 
 const ARGV_FILE_BYTES_MAX: usize = ARGV_BYTES_MAX + ARGV_ELEMENTS_MAX + 64;
+
+const LAUNCH_FILE_BYTES_MAX: usize = ARGV_FILE_BYTES_MAX + PATH_BYTES_MAX + 2;
 
 const RANDOM_NAME_BYTES: usize = 16;
 
@@ -83,6 +86,17 @@ pub fn prepare(
     kind: ShellKind,
     resume_argv: &ResumeArgv,
 ) -> Result<Prepared, String> {
+    prepare_in_worktree(runtime_dir, cwd, shell, kind, resume_argv, None)
+}
+
+pub(super) fn prepare_in_worktree(
+    runtime_dir: Option<&Path>,
+    cwd: &AbsoluteCwd,
+    shell: &str,
+    kind: ShellKind,
+    resume_argv: &ResumeArgv,
+    codex_worktree: Option<&Dir>,
+) -> Result<Prepared, String> {
     let exe = env::current_exe()
         .map_err(|error| format!("lune-mux executable path is unknown: {error}"))?;
     let exe = AbsoluteUtf8Path::parse("lune-mux executable path", exe)?;
@@ -94,7 +108,7 @@ pub fn prepare(
         dir: launch_dir.clone(),
     };
     let argv_path = launch_dir.join(ARGV_FILE);
-    write_argv_file(&argv_path, resume_argv)
+    write_argv_file(&argv_path, resume_argv, codex_worktree)
         .map_err(|error| format!("resume argv file failed: {error}"))?;
     let argv_path = AbsoluteUtf8Path::parse("resume argv path", argv_path)?;
     let launch_dir_str = launch_dir
@@ -166,7 +180,7 @@ fn read_optional_env_utf8(name: &str) -> Result<Option<String>, String> {
 
 #[must_use]
 pub fn run(argv_path: &Path) -> ExitCode {
-    let argv = match consume_argv_file(argv_path) {
+    let (worktree, argv) = match consume_launch(argv_path) {
         Ok(argv) => argv,
         Err(why) => {
             eprintln!("lune-mux: resume failed: {why}");
@@ -174,7 +188,16 @@ pub fn run(argv_path: &Path) -> ExitCode {
         }
     };
     let program = argv.program().to_owned();
-    let error = Command::new(&program).args(argv.args()).exec();
+    let trust = worktree.as_ref().and_then(|root| {
+        crate::codex::worktree_arg(
+            Some(root),
+            &env::current_dir().ok()?,
+            &program,
+            argv.args(),
+            |name| env::var_os(name),
+        )
+    });
+    let error = Command::new(&program).args(trust).args(argv.args()).exec();
     eprintln!("lune-mux: resume failed to start {program}: {error}");
     match error.kind() {
         ErrorKind::NotFound => ExitCode::from(127),
@@ -184,6 +207,10 @@ pub fn run(argv_path: &Path) -> ExitCode {
 }
 
 pub fn consume_argv_file(path: &Path) -> Result<ResumeArgv, String> {
+    consume_launch(path).map(|(_, argv)| argv)
+}
+
+fn consume_launch(path: &Path) -> Result<(Option<Dir>, ResumeArgv), String> {
     if !path.is_absolute() {
         return Err("argv path is not absolute".to_owned());
     }
@@ -202,18 +229,28 @@ pub fn consume_argv_file(path: &Path) -> Result<ResumeArgv, String> {
     if stat.st_mode & 0o077 != 0 {
         return Err("argv file is accessible to other users".to_owned());
     }
-    let limit = u64::try_from(ARGV_FILE_BYTES_MAX).expect("argv file limit fits u64");
+    let limit = u64::try_from(LAUNCH_FILE_BYTES_MAX).expect("argv file limit fits u64");
     let mut raw = Vec::new();
     let file = File::from(fd);
     file.take(limit + 1)
         .read_to_end(&mut raw)
         .map_err(|error| format!("cannot read argv file: {error}"))?;
     cleanup_consumed(path).map_err(|error| format!("cannot remove argv file: {error}"))?;
-    if raw.len() > ARGV_FILE_BYTES_MAX {
-        return Err(format!("argv file exceeds {ARGV_FILE_BYTES_MAX} bytes"));
+    if raw.len() > LAUNCH_FILE_BYTES_MAX {
+        return Err(format!("argv file exceeds {LAUNCH_FILE_BYTES_MAX} bytes"));
     }
-    assert!(raw.len() <= ARGV_FILE_BYTES_MAX);
-    decode_argv_bytes(&raw)
+    let (worktree, words) = match raw.strip_prefix(&[0]) {
+        Some(header) => {
+            let end = header
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or("missing worktree delimiter")?;
+            let path = std::str::from_utf8(&header[..end]).map_err(|_| "worktree is not UTF-8")?;
+            (Some(Dir::parse(path)?), &header[end + 1..])
+        }
+        None => (None, raw.as_slice()),
+    };
+    Ok((worktree, decode_argv_bytes(words)?))
 }
 
 fn cleanup_consumed(argv_path: &Path) -> io::Result<()> {
@@ -242,9 +279,14 @@ fn cleanup_consumed(argv_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn encode_argv_bytes(argv: &ResumeArgv) -> Vec<u8> {
+fn encode_argv_bytes(argv: &ResumeArgv, worktree: Option<&Dir>) -> Vec<u8> {
     assert_ne!(argv.words().len(), 0);
     let mut out = Vec::new();
+    if let Some(root) = worktree {
+        out.push(0);
+        out.extend_from_slice(root.as_str().as_bytes());
+        out.push(0);
+    }
     for word in argv.words() {
         out.extend_from_slice(word.as_bytes());
         out.push(0);
@@ -269,9 +311,9 @@ fn decode_argv_bytes(raw: &[u8]) -> Result<ResumeArgv, String> {
     ResumeArgv::parse(words)
 }
 
-fn write_argv_file(path: &Path, argv: &ResumeArgv) -> io::Result<()> {
-    let bytes = encode_argv_bytes(argv);
-    assert!(bytes.len() <= ARGV_FILE_BYTES_MAX);
+fn write_argv_file(path: &Path, argv: &ResumeArgv, worktree: Option<&Dir>) -> io::Result<()> {
+    let bytes = encode_argv_bytes(argv, worktree);
+    assert!(bytes.len() <= LAUNCH_FILE_BYTES_MAX);
     write_private_file(path, &bytes)
 }
 
@@ -529,7 +571,7 @@ mod tests {
             "it's \"quoted\" \\ $HOME".to_owned(),
         ];
         let argv = ResumeArgv::parse(words.clone()).unwrap();
-        let encoded = encode_argv_bytes(&argv);
+        let encoded = encode_argv_bytes(&argv, None);
         let decoded = decode_argv_bytes(&encoded).unwrap();
         assert_eq!(decoded.words(), words.as_slice());
     }
@@ -548,7 +590,7 @@ mod tests {
             "/tmp/s".to_owned(),
         ])
         .unwrap();
-        write_argv_file(&argv_path, &argv).unwrap();
+        write_argv_file(&argv_path, &argv, None).unwrap();
         write_private_file(&launch.join("rc"), b"echo hi").unwrap();
 
         let consumed = consume_argv_file(&argv_path).unwrap();
@@ -562,13 +604,13 @@ mod tests {
         );
 
         let open_path = dir.path().join("open-argv");
-        write_argv_file(&open_path, &argv).unwrap();
+        write_argv_file(&open_path, &argv, None).unwrap();
         fs::set_permissions(&open_path, fs::Permissions::from_mode(0o644)).unwrap();
         let error = consume_argv_file(&open_path).unwrap_err();
         assert!(error.contains("other users"), "{error}");
 
         let target = dir.path().join("target-argv");
-        write_argv_file(&target, &argv).unwrap();
+        write_argv_file(&target, &argv, None).unwrap();
         let link = dir.path().join("link-argv");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(consume_argv_file(&link).is_err());

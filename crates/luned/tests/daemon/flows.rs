@@ -70,6 +70,14 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     cloned_as_wt(&scratch, &up, &clone);
     let (main, feat) = (clone.join("main"), clone.join("feat"));
     said(&lune(&owned.host, &main, &["start", "feat"]));
+    git(
+        &feat,
+        &[
+            "config",
+            "branch.feat.lune-issue",
+            "https://github.com/acme/widget/issues/42",
+        ],
+    );
     fake_claude(owned.host.bin());
     let dir = feat.display().to_string();
 
@@ -111,7 +119,10 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
     assert!(log.contains(&output.display().to_string()), "{log}");
     let printed = fs::read_to_string(output).unwrap();
     assert!(printed.contains(SAID), "{printed}");
-    assert!(printed.contains("═══ implement (claude) ═══"), "{printed}");
+    assert!(
+        printed.contains("Claude Code · implement · #42"),
+        "{printed}"
+    );
     assert!(!printed.contains('\x1b'), "{printed:?}");
 
     let listed = said(&lune(&owned.host, &main, &["flow", "list"]));
@@ -619,7 +630,7 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     owned.spawn_mux(|_| {});
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (_up, clone, main) = github_clone(&scratch);
+    let (up, clone, main) = github_clone(&scratch);
     said(&lune(&owned.host, &main, &["start", "feat"]));
     let feat = clone.join("feat");
     fs::write(feat.join("feat.txt"), "feat\n").unwrap();
@@ -645,6 +656,10 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
         })
     };
     owned.host.gh.open("feat", &pull("OPEN"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("OPEN"));
     owned.host.gh.limit_merges();
 
     said(&lune(
@@ -674,12 +689,53 @@ fn a_merge_github_refuses_for_its_rate_limit_waits_and_goes_on_by_itself() {
     eventually("the flow merges again once the wait is out", || {
         (owned.host.gh.merges() == 2).then_some(())
     });
+    eventually(
+        "cleanup checks the submitted merge by pull request number",
+        || {
+            owned
+                .host
+                .gh
+                .asked()
+                .iter()
+                .any(|ask| ask == "github.com/owner/repo 1")
+                .then_some(())
+        },
+    );
+    assert!(feat.exists());
+    git(&main, &["rev-parse", "--verify", "refs/heads/feat"]);
+    owned.stop_daemon();
     owned.host.gh.open("feat", &pull("MERGED"));
+    owned
+        .host
+        .gh
+        .open_in("github.com/owner/repo", "1", &pull("MERGED"));
+    owned.start_daemon();
     let vars = owned.host.vars();
     eventually("the merge is seen and the flow lands", || {
         let events = journal(vars, &["--kind", "flow_landed"]);
         (!events.is_empty()).then_some(())
     });
+    eventually("the landed worktree leaves Git and the sidebar", || {
+        let projects = owned.host.host().projects?.held?;
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return None;
+        };
+        let [project] = kept.projects.as_slice() else {
+            return None;
+        };
+        let rows = project.worktrees()?;
+        (!feat.exists() && rows.iter().all(|row| row.folder != dir)).then_some(())
+    });
+    eventually("the local feature branch is deleted", || {
+        let mut branches = Command::new("git");
+        let listed = luned::local_git(&mut branches)
+            .current_dir(&main)
+            .args(["branch", "--list", "feat"])
+            .output()
+            .unwrap();
+        said(&listed).is_empty().then_some(())
+    });
+    git(&up, &["rev-parse", "--verify", "refs/heads/feat"]);
     assert!(
         !logged(&owned.host).contains(&format!("flow {dir}: Flow paused")),
         "a rate limit never paused the flow"
@@ -2582,4 +2638,193 @@ async fn followup_finding_files_issue_via_fake_gh_records_url_and_blocks_duplica
         .is_err(),
         "already-filed finding cannot be filed a second time"
     );
+}
+
+#[test]
+fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone, main) = github_clone(&scratch);
+
+    let cargo_home = scratch.join("cargo-home");
+    fs::create_dir(&cargo_home).unwrap();
+    let write_and_build = |dir: &Path, branch: &str, answer: u32| {
+        fs::write(dir.join(".gitignore"), "/target\n/.env\n").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            format!("pub fn answer() -> u32 {{ {answer} }}\n"),
+        )
+        .unwrap();
+        let out = Command::new("cargo")
+            .args(["check", "--offline", "--quiet"])
+            .current_dir(dir)
+            .env("CARGO_HOME", &cargo_home)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_BUILD_RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "cargo check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dir.join("target/CACHEDIR.TAG").is_file());
+        git(
+            dir,
+            &[
+                "add",
+                ".gitignore",
+                "Cargo.toml",
+                "Cargo.lock",
+                "src/lib.rs",
+            ],
+        );
+        git(dir, &["commit", "-q", "-m", branch]);
+        git(dir, &["push", "-q", "-u", "origin", branch]);
+    };
+
+    fake_claude(owned.host.bin());
+    land_only(&owned.host);
+
+    said(&lune(&owned.host, &main, &["start", "built"]));
+    let built = clone.join("built");
+    write_and_build(&built, "built", 43);
+    let built_head = head_oid(&built);
+
+    said(&lune(&owned.host, &main, &["start", "secret"]));
+    let secret = clone.join("secret");
+    write_and_build(&secret, "secret", 44);
+    fs::write(secret.join(".env"), "TOKEN=keep\n").unwrap();
+    let secret_head = head_oid(&secret);
+
+    let pull = |number: u32, branch: &str, head: &str, state: &str| {
+        json!({
+            "state": state,
+            "isDraft": false,
+            "url": format!("https://github.com/owner/repo/pull/{number}"),
+            "baseRefName": "main",
+            "headRefName": branch,
+            "headRefOid": head,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [{
+                "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"
+            }]
+        })
+    };
+    owned
+        .host
+        .gh
+        .open("built", &pull(1, "built", &built_head, "OPEN"));
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "1",
+        &pull(1, "built", &built_head, "OPEN"),
+    );
+    owned
+        .host
+        .gh
+        .open("secret", &pull(2, "secret", &secret_head, "OPEN"));
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "2",
+        &pull(2, "secret", &secret_head, "OPEN"),
+    );
+
+    said(&lune(
+        &owned.host,
+        &built,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--interactive",
+        ],
+    ));
+    eventually("the built flow waits to be merged", || {
+        let status = said(&lune(&owned.host, &built, &["flow", "status"]));
+        status.contains("ready to merge").then_some(())
+    });
+    owned
+        .host
+        .gh
+        .open("built", &pull(1, "built", &built_head, "MERGED"));
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "1",
+        &pull(1, "built", &built_head, "MERGED"),
+    );
+
+    let built_dir = built.display().to_string();
+    eventually("the built worktree leaves Git and the sidebar", || {
+        let projects = owned.host.host().projects?.held?;
+        let luned::api::projects::Held::Kept(kept) = projects else {
+            return None;
+        };
+        let [project] = kept.projects.as_slice() else {
+            return None;
+        };
+        let rows = project.worktrees()?;
+        (!built.exists() && rows.iter().all(|row| row.folder != built_dir)).then_some(())
+    });
+    eventually("the built worktree's local branch is deleted", || {
+        let mut branches = Command::new("git");
+        let listed = luned::local_git(&mut branches)
+            .current_dir(&main)
+            .args(["branch", "--list", "built"])
+            .output()
+            .unwrap();
+        said(&listed).is_empty().then_some(())
+    });
+    git(&up, &["rev-parse", "--verify", "refs/heads/built"]);
+
+    said(&lune(
+        &owned.host,
+        &secret,
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--interactive",
+        ],
+    ));
+    eventually("the secret flow waits to be merged", || {
+        let status = said(&lune(&owned.host, &secret, &["flow", "status"]));
+        status.contains("ready to merge").then_some(())
+    });
+    owned
+        .host
+        .gh
+        .open("secret", &pull(2, "secret", &secret_head, "MERGED"));
+    owned.host.gh.open_in(
+        "github.com/owner/repo",
+        "2",
+        &pull(2, "secret", &secret_head, "MERGED"),
+    );
+
+    let secret_dir = secret.display().to_string();
+    let kept_line = format!("flow {secret_dir}: merged worktree kept: it has ignored files: .env");
+    eventually(
+        "the worktree with .env is kept and logged by filename",
+        || logged(&owned.host).contains(&kept_line).then_some(()),
+    );
+    assert!(secret.exists());
+    assert_eq!(fs::read(secret.join(".env")).unwrap(), b"TOKEN=keep\n");
+    git(&main, &["rev-parse", "--verify", "refs/heads/secret"]);
 }
