@@ -5,7 +5,7 @@ pub mod review_store;
 pub mod store;
 mod worktrees;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -23,11 +23,11 @@ use lune_domain::flows::{
     FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
     FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
     GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, RemoteHeadOutcome, ReportStepEffect,
-    ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV, SessionId,
-    ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate, StepPromptText,
-    StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit, UnattendedStage,
-    default_review_skills, review_stages_for, step_and_skill,
+    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
+    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
+    SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
+    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -45,6 +45,7 @@ use crate::layouts::{self, Home, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::projects::Revision;
+use crate::restart::{RestartFailure, SideOutcome};
 
 use self::config::LoadedFlows;
 use self::store::FlowStore;
@@ -76,6 +77,18 @@ const TAKEOVER_WAIT_POLL: Duration = Duration::from_millis(200);
 
 const TAKEOVER_WAIT_POLLS_MAX: u32 = 50;
 
+const RESTART_RESUME_BATCH_MAX: usize = 2;
+
+const RESTART_RESUME_PACE: Duration = Duration::from_secs(2);
+
+const RESTART_RECOVERY_POLL: Duration = Duration::from_millis(200);
+
+const RESTART_ORPHAN_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+
+const MUX_PROBE_ATTEMPTS_MAX: u32 = 15;
+
+const MUX_LOOKED_ATTEMPTS_MAX: u32 = 150;
+
 const STEP_OPENING_REFUSAL: &str =
     "a step is still opening in this worktree; wait for its view to show, or abort the flow";
 
@@ -100,6 +113,13 @@ const _: () = assert!(LAND_POLL_INTERVAL.as_secs() * 3 <= PR_UNKNOWN_GAP_SECS_MA
 const _: () = assert!(ASK_PATIENCE.as_secs() > 0);
 const _: () = assert!(UNCLAIMED_EXITS_MAX > 0);
 const _: () = assert!(TAKEOVER_WAIT_POLLS_MAX > 0);
+const _: () = assert!(RESTART_RESUME_BATCH_MAX > 0);
+const _: () = assert!(RESTART_RESUME_BATCH_MAX <= FLOWS_MAX);
+const _: () = assert!(RESTART_RESUME_PACE.as_millis() > 0);
+const _: () = assert!(RESTART_RECOVERY_POLL.as_millis() > 0);
+const _: () = assert!(RESTART_ORPHAN_CLOSE_TIMEOUT.as_secs() > 0);
+const _: () = assert!(MUX_PROBE_ATTEMPTS_MAX > 0);
+const _: () = assert!(MUX_LOOKED_ATTEMPTS_MAX > 0);
 
 const TAKE_OVER_AUTH_ATTEMPTS_MAX: usize = 2;
 
@@ -219,6 +239,9 @@ pub enum Command {
     AgentSessions(BTreeMap<ViewId, String>),
     AttachReviewWatch(SyncSender<crate::review_watch::Command>),
     GitHubEvent(PullPage),
+    MuxReplaced {
+        lost_views: BTreeSet<ViewId>,
+    },
 }
 
 #[derive(Clone)]
@@ -464,7 +487,7 @@ pub fn start(
         Ok(cleared) => log::say(&format!("flows cleared {cleared} files of earlier steps")),
         Err(why) => log::say(&format!("flows could not clear earlier step files: {why}")),
     }
-    let restart_effects = registry.on_daemon_restarted();
+    let restart = registry.on_daemon_restarted_detailed();
     match store.clear_pi_sessions_except(&pi_sessions_kept(&registry)) {
         Ok(0) => {}
         Ok(cleared) => log::say(&format!(
@@ -472,11 +495,12 @@ pub fn start(
         )),
         Err(why) => log::say(&format!("flows could not clear old pi sessions: {why}")),
     }
-    let restarted = !restart_effects.is_empty();
+    let restarted = restart.changed;
     let mut actor = Actor::new(registry, store, loaded_config, core, layouts, wake_github);
     actor.watched_pulls = watched;
     actor.sync_watched_pulls();
-    actor.hold_alerts(restart_effects);
+    actor.hold_alerts(restart.effects);
+    actor.begin_restart_recovery(restart.to_resume, restart.limit_reached);
     actor.stages_said = actor.stages();
     actor.dirty = restarted;
     actor.load_warning = load_warning;
@@ -588,6 +612,10 @@ impl Actor {
             persist_blocked: false,
             persist_failure: None,
             control_failure: None,
+            restart_recovery: None,
+            restart_resume_pace: RESTART_RESUME_PACE,
+            #[cfg(test)]
+            mux_probe_override: None,
         }
     }
 }
@@ -763,6 +791,144 @@ struct Actor {
     persist_blocked: bool,
     persist_failure: Option<String>,
     control_failure: Option<String>,
+    restart_recovery: Option<RestartRecovery>,
+    restart_resume_pace: Duration,
+    #[cfg(test)]
+    mux_probe_override: Option<Result<(), String>>,
+}
+
+enum MuxProbe {
+    Waiting {
+        in_flight: Option<oneshot::Receiver<Result<(), String>>>,
+        attempts: u32,
+        looked_attempts: u32,
+        next_at: Option<Instant>,
+    },
+    Ready,
+}
+
+impl MuxProbe {
+    fn waiting() -> Self {
+        Self::Waiting {
+            in_flight: None,
+            attempts: 0,
+            looked_attempts: 0,
+            next_at: None,
+        }
+    }
+
+    #[must_use]
+    fn is_ready(&self) -> bool {
+        matches!(self, MuxProbe::Ready)
+    }
+}
+
+struct RestartRecovery {
+    queue: VecDeque<WorktreeId>,
+    closing_orphans: BTreeMap<WorktreeId, (ViewId, Instant)>,
+    limit_orphans: Vec<WorktreeId>,
+    resumed: usize,
+    failed: Vec<(WorktreeId, String)>,
+    last_batch_at: Option<Instant>,
+    mux: MuxProbe,
+}
+
+impl RestartRecovery {
+    fn new(to_resume: Vec<WorktreeId>, limit_reached: Vec<WorktreeId>) -> Self {
+        let mut recovery = Self {
+            queue: VecDeque::with_capacity(to_resume.len()),
+            closing_orphans: BTreeMap::new(),
+            limit_orphans: Vec::with_capacity(limit_reached.len()),
+            resumed: 0,
+            failed: Vec::with_capacity(limit_reached.len()),
+            last_batch_at: None,
+            mux: MuxProbe::waiting(),
+        };
+        recovery.merge(to_resume, limit_reached);
+        recovery
+    }
+
+    fn record_failure(&mut self, worktree: WorktreeId, reason: String) {
+        if let Some((_, existing)) = self.failed.iter_mut().find(|(id, _)| *id == worktree) {
+            *existing = reason;
+        } else if self.failed.len() < FLOWS_MAX {
+            self.failed.push((worktree, reason));
+        }
+        assert!(self.failed.len() <= FLOWS_MAX);
+    }
+
+    fn merge(&mut self, to_resume: Vec<WorktreeId>, limit_reached: Vec<WorktreeId>) {
+        for worktree in to_resume {
+            if !self.queue.contains(&worktree) && !self.closing_orphans.contains_key(&worktree) {
+                self.queue.push_back(worktree);
+            }
+        }
+        for worktree in limit_reached {
+            self.queue.retain(|&id| id != worktree);
+            self.closing_orphans.remove(&worktree);
+            if !self.limit_orphans.contains(&worktree) {
+                self.limit_orphans.push(worktree);
+            }
+            self.record_failure(
+                worktree,
+                PauseReason::DaemonRestartAttemptsExhausted
+                    .label()
+                    .to_owned(),
+            );
+        }
+        assert!(self.queue.len() <= FLOWS_MAX);
+        assert!(self.closing_orphans.len() <= FLOWS_MAX);
+        assert!(self.limit_orphans.len() <= FLOWS_MAX);
+        assert!(self.failed.len() <= FLOWS_MAX);
+    }
+
+    fn fail_mux_probe(&mut self, now: Instant, why: &str) -> bool {
+        let MuxProbe::Waiting {
+            in_flight,
+            attempts,
+            next_at,
+            ..
+        } = &mut self.mux
+        else {
+            return true;
+        };
+        *in_flight = None;
+        *attempts += 1;
+        log::say(&format!(
+            "flows waiting for lune-mux before resuming (try {attempts}/{MUX_PROBE_ATTEMPTS_MAX}): {why}"
+        ));
+        if *attempts >= MUX_PROBE_ATTEMPTS_MAX {
+            let reason = format!("lune-mux did not answer: {why}");
+            while let Some(worktree) = self.queue.pop_front() {
+                self.record_failure(worktree, reason.clone());
+            }
+            self.mux = MuxProbe::Ready;
+            return true;
+        }
+        *next_at = Some(now + FLOW_SWEEP);
+        false
+    }
+
+    fn fail_mux_looked(&mut self) -> bool {
+        let MuxProbe::Waiting {
+            looked_attempts, ..
+        } = &mut self.mux
+        else {
+            return true;
+        };
+        *looked_attempts += 1;
+        if *looked_attempts >= MUX_LOOKED_ATTEMPTS_MAX {
+            log::say("flows stopped waiting for layouts to list lune-mux before resuming");
+            let reason = "lune-mux did not answer in time".to_owned();
+            while let Some(worktree) = self.queue.pop_front() {
+                self.record_failure(worktree, reason.clone());
+            }
+            self.limit_orphans.clear();
+            self.mux = MuxProbe::Ready;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -976,7 +1142,10 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
         assert!(actor.network_retry_in_flight.len() <= FLOWS_MAX);
         assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
-        let wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
+        let mut wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
+        if let Some(recovery_wait) = actor.restart_recovery_wait(Instant::now()) {
+            wait = wait.min(recovery_wait);
+        }
         match commands.recv_timeout(wait) {
             Ok(command) => actor.handle_command(command, &worker_tx),
             Err(RecvTimeoutError::Timeout) => {}
@@ -992,6 +1161,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>) {
             actor.sweep(&worker_tx);
             last_sweep = Instant::now();
         }
+        actor.advance_restart_recovery(Instant::now(), &worker_tx);
         actor.admit_queued(&worker_tx);
         actor.wake_next_in_line(&worker_tx);
         actor.flush_dirty();
@@ -2293,6 +2463,9 @@ impl Actor {
                         self.dirty = true;
                     }
                 }
+            }
+            Command::MuxReplaced { lost_views } => {
+                self.handle_mux_replaced(&lost_views);
             }
         }
     }
@@ -3841,6 +4014,334 @@ impl Actor {
         );
     }
 
+    fn short_worktree_name(&self, worktree: WorktreeId) -> String {
+        match self.worktrees.folder(worktree) {
+            Some(dir) => Path::new(dir.as_str())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(dir.as_str())
+                .to_owned(),
+            None => format!("worktree {worktree}"),
+        }
+    }
+
+    fn begin_restart_recovery(
+        &mut self,
+        to_resume: Vec<WorktreeId>,
+        limit_reached: Vec<WorktreeId>,
+    ) {
+        if to_resume.is_empty() && limit_reached.is_empty() {
+            return;
+        }
+        if let Some(recovery) = &mut self.restart_recovery {
+            recovery.merge(to_resume, limit_reached);
+        } else {
+            if self.core.send(core::Command::RestartFlowsPending).is_err() {
+                log::say("flows could not tell core that restart recovery started");
+            }
+            self.restart_recovery = Some(RestartRecovery::new(to_resume, limit_reached));
+        }
+    }
+
+    fn handle_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) {
+        if let Some(recovery) = &mut self.restart_recovery {
+            recovery.mux = MuxProbe::waiting();
+        }
+        let outcome = self.registry.on_mux_replaced(lost_views);
+        if !outcome.effects.is_empty() {
+            if self.worktrees.is_known() {
+                self.log_alerts(outcome.effects);
+            } else {
+                self.held_alerts.extend(alerts_said(outcome.effects));
+            }
+        }
+        if outcome.changed {
+            self.dirty = true;
+            for &worktree in &outcome.interrupted {
+                self.bump_generation(worktree);
+                self.step_openings.remove(&worktree);
+                self.cleanup_step_files(worktree);
+            }
+        }
+        self.begin_restart_recovery(outcome.to_resume, outcome.limit_reached);
+    }
+
+    fn restart_recovery_wait(&self, now: Instant) -> Option<Duration> {
+        let recovery = self.restart_recovery.as_ref()?;
+        if !self.worktrees.is_known() {
+            return None;
+        }
+        if !recovery.mux.is_ready() || !recovery.closing_orphans.is_empty() {
+            return Some(RESTART_RECOVERY_POLL);
+        }
+        if recovery.queue.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        if self.step_openings.len() >= RESTART_RESUME_BATCH_MAX {
+            return Some(RESTART_RECOVERY_POLL);
+        }
+        match recovery.last_batch_at {
+            Some(at) => Some(
+                self.restart_resume_pace
+                    .saturating_sub(now.saturating_duration_since(at))
+                    .max(RESTART_RECOVERY_POLL),
+            ),
+            None => Some(Duration::ZERO),
+        }
+    }
+
+    fn mux_looked(&self) -> bool {
+        #[cfg(test)]
+        if self.mux_probe_override.is_some() {
+            return true;
+        }
+        layouts::ask(&self.layouts, |answer| layouts::Command::MuxLooked {
+            answer,
+        })
+        .unwrap_or(false)
+    }
+
+    fn poll_mux_probe(&mut self, now: Instant) -> bool {
+        let (already_ready, no_work, has_limit_orphans) = match &self.restart_recovery {
+            None => return false,
+            Some(recovery) => (
+                recovery.mux.is_ready(),
+                recovery.queue.is_empty() && recovery.closing_orphans.is_empty(),
+                !recovery.limit_orphans.is_empty(),
+            ),
+        };
+        if already_ready {
+            return true;
+        }
+        if no_work {
+            if !has_limit_orphans {
+                self.restart_recovery.as_mut().expect("checked above").mux = MuxProbe::Ready;
+                return true;
+            }
+            if !self.mux_looked() {
+                return self
+                    .restart_recovery
+                    .as_mut()
+                    .expect("checked above")
+                    .fail_mux_looked();
+            }
+            self.restart_recovery.as_mut().expect("checked above").mux = MuxProbe::Ready;
+            return true;
+        }
+        #[cfg(test)]
+        if let Some(result) = self.mux_probe_override.clone() {
+            let recovery = self.restart_recovery.as_mut().expect("checked above");
+            return match result {
+                Ok(()) => {
+                    recovery.mux = MuxProbe::Ready;
+                    true
+                }
+                Err(why) => recovery.fail_mux_probe(now, &why),
+            };
+        }
+        let poll_outcome = match &mut self.restart_recovery.as_mut().expect("checked above").mux {
+            MuxProbe::Ready => return true,
+            MuxProbe::Waiting {
+                in_flight: Some(rx),
+                ..
+            } => Some(rx.try_recv()),
+            MuxProbe::Waiting {
+                in_flight: None,
+                next_at,
+                ..
+            } => {
+                if next_at.is_some_and(|at| now < at) {
+                    return false;
+                }
+                None
+            }
+        };
+        if let Some(outcome) = poll_outcome {
+            let recovery = self.restart_recovery.as_mut().expect("checked above");
+            return match outcome {
+                Ok(Ok(())) => {
+                    recovery.mux = MuxProbe::Ready;
+                    true
+                }
+                Ok(Err(why)) => recovery.fail_mux_probe(now, &why),
+                Err(oneshot::error::TryRecvError::Empty) => false,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    recovery.fail_mux_probe(now, "mux probe ended unexpectedly")
+                }
+            };
+        }
+        if !self.mux_looked() {
+            return self
+                .restart_recovery
+                .as_mut()
+                .expect("checked above")
+                .fail_mux_looked();
+        }
+        let (tx, rx) = oneshot::channel();
+        let spawned = thread::Builder::new()
+            .name("flow-mux-probe".to_owned())
+            .spawn(move || {
+                let result = crate::mux::own::server::Terminals
+                    .ensure_answering()
+                    .map_err(|failure| failure.to_string());
+                let _ = tx.send(result);
+            });
+        let recovery = self.restart_recovery.as_mut().expect("checked above");
+        match spawned {
+            Ok(_) => {
+                if let MuxProbe::Waiting { in_flight, .. } = &mut recovery.mux {
+                    *in_flight = Some(rx);
+                }
+                false
+            }
+            Err(error) => {
+                recovery.fail_mux_probe(now, &format!("could not spawn flow mux probe: {error}"))
+            }
+        }
+    }
+
+    fn advance_restart_recovery(&mut self, now: Instant, worker_tx: &SyncSender<WorkerDone>) {
+        if self.restart_recovery.is_none() || !self.worktrees.is_known() {
+            return;
+        }
+        if !self.poll_mux_probe(now) {
+            return;
+        }
+        let limit_orphans = self
+            .restart_recovery
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.limit_orphans))
+            .unwrap_or_default();
+        for worktree in limit_orphans {
+            if let Some(view) = self.registry.get(worktree).and_then(FlowRun::active_view)
+                && self.step_running(view)
+            {
+                close_flow_view(&self.layouts, view);
+            }
+        }
+        let closing_snapshot: Vec<(WorktreeId, ViewId, Instant)> = self
+            .restart_recovery
+            .as_ref()
+            .expect("checked above")
+            .closing_orphans
+            .iter()
+            .map(|(&worktree, &(view, since))| (worktree, view, since))
+            .collect();
+        for (worktree, view, since) in closing_snapshot {
+            let still_waiting = self
+                .registry
+                .get(worktree)
+                .is_some_and(FlowRun::paused_for_daemon_restart);
+            if !still_waiting {
+                self.restart_recovery
+                    .as_mut()
+                    .expect("checked above")
+                    .closing_orphans
+                    .remove(&worktree);
+            } else if !self.step_running(view) {
+                let recovery = self.restart_recovery.as_mut().expect("checked above");
+                recovery.closing_orphans.remove(&worktree);
+                if !recovery.queue.contains(&worktree) {
+                    recovery.queue.push_front(worktree);
+                }
+            } else if now.saturating_duration_since(since) >= RESTART_ORPHAN_CLOSE_TIMEOUT {
+                let recovery = self.restart_recovery.as_mut().expect("checked above");
+                recovery.closing_orphans.remove(&worktree);
+                recovery.record_failure(
+                    worktree,
+                    format!("previous step in view {view} did not stop in time"),
+                );
+            }
+        }
+        let paced = self
+            .restart_recovery
+            .as_ref()
+            .expect("checked above")
+            .last_batch_at
+            .is_some_and(|at| now.saturating_duration_since(at) < self.restart_resume_pace);
+        if !paced {
+            let mut started_in_batch = 0usize;
+            while started_in_batch < RESTART_RESUME_BATCH_MAX
+                && self.step_openings.len() < RESTART_RESUME_BATCH_MAX
+            {
+                let next = self
+                    .restart_recovery
+                    .as_mut()
+                    .expect("checked above")
+                    .queue
+                    .pop_front();
+                let Some(worktree) = next else {
+                    break;
+                };
+                let Some(run) = self.registry.get(worktree) else {
+                    continue;
+                };
+                if !run.paused_for_daemon_restart() {
+                    continue;
+                }
+                if let Some(view) = run.active_view()
+                    && self.step_running(view)
+                {
+                    close_flow_view(&self.layouts, view);
+                    self.restart_recovery
+                        .as_mut()
+                        .expect("checked above")
+                        .closing_orphans
+                        .insert(worktree, (view, now));
+                    continue;
+                }
+                self.say(worktree, "luned restarted, so the flow resumes itself");
+                let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
+                let result = match outcome {
+                    ControlOutcome::Done(result) => *result,
+                    ControlOutcome::NeedsAgyAuth => {
+                        unreachable!("Resume never asks for Antigravity auth")
+                    }
+                };
+                let recovery = self.restart_recovery.as_mut().expect("checked above");
+                match result {
+                    Ok(_) => {
+                        recovery.resumed += 1;
+                    }
+                    Err(why) => {
+                        recovery.record_failure(worktree, why);
+                    }
+                }
+                started_in_batch += 1;
+            }
+            if started_in_batch > 0
+                && let Some(recovery) = &mut self.restart_recovery
+            {
+                recovery.last_batch_at = Some(now);
+            }
+        }
+        let finished = self
+            .restart_recovery
+            .as_ref()
+            .is_some_and(|r| r.queue.is_empty() && r.closing_orphans.is_empty());
+        if finished {
+            let recovery = self.restart_recovery.take().expect("checked above");
+            let failed = recovery
+                .failed
+                .into_iter()
+                .map(|(worktree, reason)| {
+                    RestartFailure::new(self.short_worktree_name(worktree), reason)
+                })
+                .collect();
+            if self
+                .core
+                .send(core::Command::RestartFlowsDone(SideOutcome {
+                    resumed: recovery.resumed,
+                    failed,
+                }))
+                .is_err()
+            {
+                log::say("flows could not tell core that restart recovery finished");
+            }
+        }
+    }
+
     fn dispatch_limit_read(&mut self, worktree: WorktreeId, worker_tx: &SyncSender<WorkerDone>) {
         if self.pr_poll_in_flight.contains_key(&worktree) {
             return;
@@ -4787,6 +5288,9 @@ mod tests {
                     layouts::Command::CloseFlowView(view) => {
                         let _ = closed.send(view);
                     }
+                    layouts::Command::MuxLooked { answer } => {
+                        let _ = answer.send(true);
+                    }
                     layouts::Command::FocusView { answer, .. } => {
                         let _ = answer.send(Ok(()));
                     }
@@ -5081,12 +5585,253 @@ mod tests {
         let mut h = harnessed(spec.clone());
         h.start(&spec, FlowMode::Unattended);
         h.open_the_step();
-        let restart_effects = h.actor.registry.on_daemon_restarted();
+        let mut restart_effects = Vec::new();
+        for _ in 0..=lune_domain::flows::DAEMON_RESTART_RESUMES_MAX {
+            restart_effects = h.actor.registry.on_daemon_restarted();
+            if restart_effects.is_empty() {
+                h.actor
+                    .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+                    .unwrap();
+                h.open_the_step();
+            }
+        }
         assert_ne!(restart_effects, Vec::new());
         h.actor.hold_alerts(restart_effects);
         assert_ne!(h.actor.held_alerts, Vec::new());
         h.known(BTreeMap::from([(wt(1), h.dir())]), revision(1));
         assert_eq!(h.actor.held_alerts, Vec::new());
+    }
+
+    #[test]
+    fn restart_recovery_waits_for_mux_batches_a_few_at_a_time_and_prevents_double_resume() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let mut dirs = BTreeMap::new();
+        for raw in 1..=6u64 {
+            let dir = h.folder.path().join(format!("wt-{raw}"));
+            fs::create_dir_all(&dir).unwrap();
+            dirs.insert(wt(raw), dir.to_str().unwrap().to_owned());
+        }
+        h.known(dirs, revision(1));
+        for raw in 1..=6u64 {
+            let folder = h.actor.worktrees.folder(wt(raw)).unwrap().clone();
+            h.actor
+                .start_flow(
+                    wt(raw),
+                    Rooted {
+                        dir: folder,
+                        project: project(1),
+                        revision: revision(1),
+                    },
+                    None,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::Implement {
+                        prompt: "build it".to_owned(),
+                    },
+                    &ShipReviewSkills::default(),
+                    &h.worker_tx,
+                )
+                .unwrap();
+            let done = h.worker_rx.recv().unwrap();
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+        h.actor
+            .control_flow(wt(6), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+
+        let restart = h.actor.registry.on_daemon_restarted_detailed();
+        assert_eq!(restart.to_resume, vec![wt(1), wt(2), wt(3), wt(4), wt(5)]);
+        assert_eq!(restart.limit_reached, Vec::new());
+        assert_eq!(
+            h.actor
+                .registry
+                .summary(wt(6))
+                .unwrap()
+                .status
+                .pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+        h.actor
+            .begin_restart_recovery(restart.to_resume, restart.limit_reached);
+
+        let t0 = Instant::now();
+        h.actor.mux_probe_override = Some(Err("mux starting".to_owned()));
+        h.actor.advance_restart_recovery(t0, &h.worker_tx);
+        assert!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .paused_for_daemon_restart()
+        );
+
+        h.actor.mux_probe_override = Some(Ok(()));
+        h.actor.advance_restart_recovery(t0, &h.worker_tx);
+        assert!(matches!(
+            h.actor.registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::RunningStage(_)
+        ));
+        assert!(matches!(
+            h.actor.registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::RunningStage(_)
+        ));
+        assert!(
+            h.actor
+                .registry
+                .get(wt(3))
+                .unwrap()
+                .paused_for_daemon_restart()
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(4))
+                .unwrap()
+                .paused_for_daemon_restart()
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(5))
+                .unwrap()
+                .paused_for_daemon_restart()
+        );
+
+        assert!(
+            h.actor
+                .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+                .is_err(),
+            "manual Resume while auto-resume already opened the step is refused"
+        );
+        h.actor
+            .control_flow(wt(3), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
+        assert!(matches!(
+            h.actor.registry.get(wt(3)).unwrap().phase(),
+            FlowPhase::RunningStage(_)
+        ));
+
+        for _ in 0..3 {
+            let done = h.worker_rx.recv().unwrap();
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+
+        let t1 = t0 + RESTART_RESUME_PACE;
+        h.actor.advance_restart_recovery(t1, &h.worker_tx);
+        assert!(matches!(
+            h.actor.registry.get(wt(4)).unwrap().phase(),
+            FlowPhase::RunningStage(_)
+        ));
+        assert!(matches!(
+            h.actor.registry.get(wt(5)).unwrap().phase(),
+            FlowPhase::RunningStage(_)
+        ));
+        for _ in 0..2 {
+            let done = h.worker_rx.recv().unwrap();
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+        assert!(h.worker_rx.try_recv().is_err(), "no step was opened twice");
+        assert!(h.actor.restart_recovery.is_none());
+        assert_eq!(
+            h.actor
+                .registry
+                .summary(wt(6))
+                .unwrap()
+                .status
+                .pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+    }
+
+    #[test]
+    fn restart_recovery_avoids_busy_spin_bounds_closed_probes_and_drops_aborted_orphans() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let mut dirs = BTreeMap::new();
+        for raw in 1..=3u64 {
+            let dir = h.folder.path().join(format!("wt-{raw}"));
+            fs::create_dir_all(&dir).unwrap();
+            dirs.insert(wt(raw), dir.to_str().unwrap().to_owned());
+        }
+        h.known(dirs, revision(1));
+        for raw in 1..=3u64 {
+            let folder = h.actor.worktrees.folder(wt(raw)).unwrap().clone();
+            h.actor
+                .start_flow(
+                    wt(raw),
+                    Rooted {
+                        dir: folder,
+                        project: project(1),
+                        revision: revision(1),
+                    },
+                    None,
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::Implement {
+                        prompt: "build it".to_owned(),
+                    },
+                    &ShipReviewSkills::default(),
+                    &h.worker_tx,
+                )
+                .unwrap();
+        }
+        assert!(h.actor.step_openings.len() >= RESTART_RESUME_BATCH_MAX);
+        h.actor.begin_restart_recovery(vec![wt(3)], Vec::new());
+        h.actor.restart_recovery.as_mut().unwrap().mux = MuxProbe::Ready;
+        let t0 = Instant::now();
+        assert_eq!(
+            h.actor.restart_recovery_wait(t0),
+            Some(RESTART_RECOVERY_POLL),
+            "saturated step_openings must not busy-spin with Duration::ZERO"
+        );
+
+        let mut probe_only = RestartRecovery::new(vec![wt(1)], Vec::new());
+        let mut now = t0;
+        for attempt in 1..=MUX_PROBE_ATTEMPTS_MAX {
+            let done = probe_only.fail_mux_probe(now, "mux probe ended unexpectedly");
+            if attempt < MUX_PROBE_ATTEMPTS_MAX {
+                assert!(!done);
+                now += FLOW_SWEEP;
+            } else {
+                assert!(done);
+            }
+        }
+        assert!(probe_only.queue.is_empty());
+        assert_eq!(probe_only.failed.len(), 1);
+        assert!(probe_only.mux.is_ready());
+
+        h.actor.restart_recovery = None;
+        for _ in 0..3 {
+            let done = h.worker_rx.recv().unwrap();
+            h.actor.handle_worker_done(done, &h.worker_tx);
+        }
+        let restart = h.actor.registry.on_daemon_restarted_detailed();
+        h.actor
+            .begin_restart_recovery(restart.to_resume, restart.limit_reached);
+        h.actor.mux_probe_override = Some(Ok(()));
+        h.step_running.store(true, Ordering::Release);
+        h.actor.advance_restart_recovery(t0, &h.worker_tx);
+        let orphan_wt = *h
+            .actor
+            .restart_recovery
+            .as_ref()
+            .unwrap()
+            .closing_orphans
+            .keys()
+            .next()
+            .unwrap();
+        h.actor
+            .control_flow(orphan_wt, FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor
+            .advance_restart_recovery(t0 + RESTART_ORPHAN_CLOSE_TIMEOUT, &h.worker_tx);
+        if let Some(recovery) = &h.actor.restart_recovery {
+            assert!(
+                !recovery.failed.iter().any(|(id, _)| *id == orphan_wt),
+                "an aborted flow must not be reported as a timed-out orphan"
+            );
+        }
     }
 
     #[test]

@@ -403,6 +403,14 @@ message Host {
   repeated WatchedReview watched_reviews = 14;
   optional GitHubBudget github_budget = 15;
   repeated Need needs = 16;
+  optional RestartNotice restart_notice = 17;
+}
+
+message RestartNotice {
+  uint32 pid = 1;
+  uint64 number = 2;
+  string text = 3;
+  bool warn = 4;
 }
 
 message Say {
@@ -448,6 +456,7 @@ message Remote {
     repeated Issue issues = 9;
     repeated WatchedReview watched_reviews = 10;
     repeated Need needs = 11;
+    optional RestartNotice restart_notice = 12;
   }
 
   message Unreached {
@@ -1765,6 +1774,7 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_GITHUB_RATE_LIMITED = 23;
   FLOW_PAUSE_REASON_TRUST_PROMPT = 24;
   FLOW_PAUSE_REASON_NETWORK_FAILED = 25;
+  FLOW_PAUSE_REASON_DAEMON_RESTART_ATTEMPTS_EXHAUSTED = 26;
 }
 
 message FlowPausedStatus {

@@ -2943,6 +2943,21 @@ impl Daemon for Host {
                     "no lune-mux on luned's PATH says its build, so none is there to update to",
                 )
             })?;
+        let layouts = self.layouts.clone();
+        match blocking(move || {
+            layouts::ask(&layouts, |answer| {
+                layouts::Command::SnapshotBeforeMuxRestart { answer }
+            })
+        })
+        .await
+        {
+            Ok(Some(())) => {}
+            Ok(None) => log::say("update_mux: layouts did not answer snapshot before mux restart"),
+            Err(error) => log::say(&format!(
+                "update_mux: snapshot before mux restart did not finish: {}",
+                Status::from(error).message()
+            )),
+        }
         let updated = server::update(&installed.path, installed.build)
             .await
             .map_err(Status::internal)?;
