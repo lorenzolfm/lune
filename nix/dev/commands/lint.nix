@@ -7,7 +7,7 @@ let
 in
 {
   name = "lint";
-  usage = "[--breaking]";
+  usage = "[--breaking [BASE]]";
   help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, swift-format and swiftlint over the app, typescript over extensions, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
@@ -73,10 +73,14 @@ in
 
     breaking() {
       local base was now status=0
-      base="$(git merge-base HEAD origin/main)" || {
-        echo "dev lint: HEAD has no merge base with origin/main" >&2
-        return 1
-      }
+      if (( $# )); then
+        base="$(git rev-parse --verify --end-of-options "$1^{commit}")" || return 1
+      else
+        base="$(git merge-base HEAD origin/main)" || {
+          echo "dev lint: HEAD has no merge base with origin/main" >&2
+          return 1
+        }
+      fi
       (
         cd proto &&
           buf breaking \
@@ -97,7 +101,7 @@ in
       return 1
     }
 
-    case "$#:$*" in
+    case "$#:''${1:-}" in
       0:)
         status=0
         statix check . || status=1
@@ -114,11 +118,12 @@ in
         breaking || status=1
         exit "$status"
         ;;
-      1:--breaking)
-        breaking
+      1:--breaking | 2:--breaking)
+        shift
+        breaking "$@"
         ;;
       *)
-        echo "usage: dev lint [--breaking]" >&2
+        echo "usage: dev lint [--breaking [BASE]]" >&2
         exit 2
         ;;
     esac

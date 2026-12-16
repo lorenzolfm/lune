@@ -1189,6 +1189,27 @@
           gateChecks = {
             inherit advisories dev;
             release-eval = releaseEval;
+          }
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            site =
+              markerCheck "lune-site"
+                {
+                  nativeBuildInputs = [ pkgs.nodejs ];
+                  src = pkgs.lib.fileset.toSource {
+                    root = ./site;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./site/index.html
+                      ./site/styles.css
+                      ./site/app.js
+                      ./site/assets
+                    ];
+                  };
+                }
+                ''
+                  node --check "$src/app.js"
+                  node ${./site/validate.js} "$src"
+                  touch "$out"
+                '';
           };
 
           workflowChecks = cachedChecks // {
