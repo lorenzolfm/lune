@@ -573,6 +573,7 @@ impl Actor {
             unclaimed_exits: BTreeMap::new(),
             pr_poll_in_flight: BTreeMap::new(),
             trust_check_in_flight: BTreeMap::new(),
+            network_retry_in_flight: BTreeMap::new(),
             last_pr_poll: BTreeMap::new(),
             github_waits: BTreeMap::new(),
             watched_pulls: Arc::new(Mutex::new(Vec::new())),
@@ -747,6 +748,7 @@ struct Actor {
     unclaimed_exits: BTreeMap<ViewId, TerminalExit>,
     pr_poll_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     trust_check_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
+    network_retry_in_flight: BTreeMap<WorktreeId, NonZeroU64>,
     last_pr_poll: BTreeMap<WorktreeId, Instant>,
     github_waits: BTreeMap<WorktreeId, PendingGitHubRetry>,
     watched_pulls: Arc<Mutex<Vec<(PullPage, bool)>>>,
@@ -1155,6 +1157,7 @@ impl Actor {
         }
         self.pr_poll_in_flight.remove(&worktree);
         self.trust_check_in_flight.remove(&worktree);
+        self.network_retry_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
         minted
     }
@@ -1182,7 +1185,10 @@ impl Actor {
     }
 
     fn summaries(&self) -> BTreeMap<WorktreeId, FlowSummary> {
-        let now_secs = unix_now_secs();
+        self.summaries_at(unix_now_secs())
+    }
+
+    fn summaries_at(&self, now_secs: u64) -> BTreeMap<WorktreeId, FlowSummary> {
         let mut summaries = self.registry.summaries();
         for (worktree, summary) in &mut summaries {
             if let Some(pending) = self.github_waits.get(worktree)
@@ -1198,6 +1204,19 @@ impl Actor {
                     format!("waiting for GitHub: {}", pending.why)
                 };
                 *summary = summary.clone().waiting_for_github(&detail);
+            } else if let Some(wait) = self.registry.get(*worktree).and_then(FlowRun::network_wait)
+            {
+                let remaining = wait.retry_at_secs().saturating_sub(now_secs);
+                let detail = if remaining > 0 {
+                    format!(
+                        "waiting for network (retry in {}): {}",
+                        lune_domain::flows::format_wait_duration(remaining),
+                        wait.why()
+                    )
+                } else {
+                    format!("waiting for network: {}", wait.why())
+                };
+                *summary = summary.clone().waiting_for_network(&detail);
             }
         }
         summaries
@@ -1303,6 +1322,7 @@ impl Actor {
         }
         self.last_pr_poll.remove(&worktree);
         self.pr_poll_in_flight.remove(&worktree);
+        self.network_retry_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
         self.last_push_generation.remove(&worktree);
     }
@@ -2212,6 +2232,8 @@ impl Actor {
                 self.pr_poll_in_flight.retain(|id, _| worktrees.holds(*id));
                 self.trust_check_in_flight
                     .retain(|id, _| worktrees.holds(*id));
+                self.network_retry_in_flight
+                    .retain(|id, _| worktrees.holds(*id));
                 self.github_waits.retain(|id, _| worktrees.holds(*id));
                 if self.registry.len() != before || !retain_effects.is_empty() {
                     self.dirty = true;
@@ -2220,6 +2242,7 @@ impl Actor {
                     self.bump_for_cross_worktree_effects(None, &retain_effects);
                     self.dispatch(retain_effects, worker_tx);
                 }
+                self.dispatch_due_network_retries(unix_now_secs(), worker_tx);
             }
             Command::AttachReviewWatch(watch) => {
                 self.review_watch = Some(watch);
@@ -2274,6 +2297,15 @@ impl Actor {
     }
 
     fn handle_worker_done(&mut self, done: WorkerDone, worker_tx: &SyncSender<WorkerDone>) {
+        self.handle_worker_done_at(done, unix_now_secs(), worker_tx);
+    }
+
+    fn handle_worker_done_at(
+        &mut self,
+        done: WorkerDone,
+        now_secs: u64,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) {
         let WorkerDone {
             worktree,
             generation,
@@ -2327,13 +2359,24 @@ impl Actor {
         {
             self.trust_check_in_flight.remove(&worktree);
         }
+        let clears_network_retry = matches!(
+            report,
+            WorkerReport::Operation(_)
+                | WorkerReport::GitHubRateLimited { .. }
+                | WorkerReport::OpenStep { .. }
+                | WorkerReport::StepEnded(_)
+                | WorkerReport::TakeOverFailed { .. }
+        );
+        if clears_network_retry && self.network_retry_in_flight.get(&worktree) == Some(&generation)
+        {
+            self.network_retry_in_flight.remove(&worktree);
+        }
         if Some(generation) != self.generation(worktree) {
             self.abandoned(worktree, generation, report, told_to_stop);
             return;
         }
         if let WorkerReport::GitHubRateLimited { effect, hit } = report {
             let now = Instant::now();
-            let now_secs = unix_now_secs();
             let wait_secs = hit.retry_after.as_secs().max(1);
             let retry_at = now + hit.retry_after;
             let retry_at_secs = now_secs.saturating_add(wait_secs);
@@ -2427,8 +2470,26 @@ impl Actor {
         if advances_remote_head {
             self.last_push_generation.insert(worktree, generation);
         }
-        let effects = self.registry.handle(worktree, event, unix_now_secs());
+        let prev_network_attempts = self
+            .registry
+            .get(worktree)
+            .and_then(FlowRun::network_wait)
+            .map(lune_domain::flows::NetworkWait::attempts);
+        let effects = self.registry.handle(worktree, event, now_secs);
         self.dirty = true;
+        if let Some(wait) = self.registry.get(worktree).and_then(FlowRun::network_wait)
+            && Some(wait.attempts()) != prev_network_attempts
+        {
+            let wait_secs = wait.retry_at_secs().saturating_sub(now_secs);
+            self.say(
+                worktree,
+                &format!(
+                    "waiting for network (attempt {}, retry in {wait_secs}s): {}",
+                    wait.attempts(),
+                    wait.why()
+                ),
+            );
+        }
         self.bump_for_cross_worktree_effects(Some(worktree), &effects);
         self.settle_ended(worktree);
         self.dispatch(effects, worker_tx);
@@ -2566,8 +2627,38 @@ impl Actor {
     }
 
     fn sweep(&mut self, worker_tx: &SyncSender<WorkerDone>) {
-        let now = Instant::now();
-        let now_secs = unix_now_secs();
+        self.sweep_at(Instant::now(), unix_now_secs(), worker_tx);
+    }
+
+    fn dispatch_due_network_retries(&mut self, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
+        if !self.worktrees.is_known() {
+            return;
+        }
+        let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
+        for worktree in worktrees {
+            if self.network_retry_in_flight.contains_key(&worktree)
+                || self.github_waits.contains_key(&worktree)
+            {
+                continue;
+            }
+            if let Some(effect) = self.registry.network_retry_effect(worktree, now_secs) {
+                let generation = self.current_generation(worktree);
+                self.network_retry_in_flight.insert(worktree, generation);
+                let more = self.dispatch_one(effect, &mut None, worker_tx);
+                if !more.is_empty()
+                    || !self
+                        .registry
+                        .get(worktree)
+                        .is_some_and(FlowRun::is_waiting_for_network)
+                {
+                    self.network_retry_in_flight.remove(&worktree);
+                }
+                self.dispatch(more, worker_tx);
+            }
+        }
+    }
+
+    fn sweep_at(&mut self, now: Instant, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
         self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
         if self
             .registry
@@ -2593,6 +2684,7 @@ impl Actor {
                 self.retry_github_wait(worktree, pending.effect, worker_tx);
             }
         }
+        self.dispatch_due_network_retries(now_secs, worker_tx);
         let worktrees: Vec<WorktreeId> = self.registry.iter().map(|(id, _)| id).collect();
         let registry = &self.registry;
         self.limit_resumes_tried.retain(|worktree, _| {
@@ -3247,6 +3339,10 @@ impl Actor {
                     .get(worktree)
                     .and_then(FlowRun::batch_pushed_head)
                     .cloned();
+                let check_arrived = self
+                    .registry
+                    .get(worktree)
+                    .is_some_and(FlowRun::is_waiting_for_network);
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -3255,7 +3351,13 @@ impl Actor {
                     move || {
                         let result = dir.and_then(|dir| {
                             let pushed = ops::retried_while_transient(
-                                || ops::push_if_ahead_replacing(&dir, replacing.as_ref()),
+                                || {
+                                    ops::push_if_ahead_replacing(
+                                        &dir,
+                                        replacing.as_ref(),
+                                        check_arrived,
+                                    )
+                                },
                                 thread::sleep,
                             );
                             if pushed.is_ok()
@@ -3283,6 +3385,10 @@ impl Actor {
                     .get(worktree)
                     .and_then(FlowRun::batch_pushed_head)
                     .cloned();
+                let check_arrived = self
+                    .registry
+                    .get(worktree)
+                    .is_some_and(FlowRun::is_waiting_for_network);
                 self.spawn_worker(
                     worktree,
                     generation,
@@ -3296,6 +3402,7 @@ impl Actor {
                                         &dir,
                                         &expected_head,
                                         replacing.as_ref(),
+                                        check_arrived,
                                     )
                                 },
                                 thread::sleep,
@@ -3484,10 +3591,22 @@ impl Actor {
                     merge_method,
                     expected_head: expected_head.clone(),
                 };
+                let check_arrived = self
+                    .registry
+                    .get(worktree)
+                    .is_some_and(FlowRun::is_waiting_for_network);
                 self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
                     let outcome = match dir {
                         Ok(dir) => ops::merged_unless_lasting_checked(
-                            || ops::merge_pr_checked(&dir, &pr_url, merge_method, &expected_head),
+                            || {
+                                ops::merge_pr_checked(
+                                    &dir,
+                                    &pr_url,
+                                    merge_method,
+                                    &expected_head,
+                                    check_arrived,
+                                )
+                            },
                             thread::sleep,
                         )?,
                         Err(why) => lune_domain::flows::MergeOutcome::Failed(why),
@@ -3515,6 +3634,10 @@ impl Actor {
                     expected_head: expected_head.clone(),
                     riders: riders.clone(),
                 };
+                let check_arrived = self
+                    .registry
+                    .get(worktree)
+                    .is_some_and(FlowRun::is_waiting_for_network);
                 self.spawn_github_worker(worktree, generation, retry, worker_tx, move || {
                     let outcome = match dir {
                         Ok(dir) => ops::merged_unless_lasting_checked(
@@ -3525,6 +3648,7 @@ impl Actor {
                                     merge_method,
                                     &expected_head,
                                     &riders,
+                                    check_arrived,
                                 )
                             },
                             thread::sleep,
@@ -7539,6 +7663,157 @@ mod tests {
             h.actor.registry.get(wt(1)).unwrap().batch_pushed_head(),
             None,
             "stale BatchStacked older than a completed solo push must not overwrite batch_pushed_head"
+        );
+    }
+
+    #[test]
+    fn network_wait_keeps_step_active_retries_without_rerunning_agent_and_survives_restart() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                },
+                &ShipReviewSkills::Default,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        assert_eq!(h.actor.steps_opened_count, 1);
+
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+        let generation = h.actor.current_generation(wt(1));
+
+        let t0 = unix_now_secs() + 1000;
+        let slot = try_acquire_worker(&h.actor.workers_active).unwrap();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "gh pr view in /repo/feat: it did not answer in time".to_owned(),
+                    ),
+                ))),
+                slot: Some(slot),
+            },
+            t0,
+            &h.worker_tx,
+        );
+
+        assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+        assert_eq!(h.actor.steps_opened_count, 1);
+        let summary = &h.actor.summaries_at(t0 + 2)[&wt(1)];
+        assert_eq!(summary.status, FlowStatus::Running);
+        assert_eq!(summary.badge, "1/3 waiting for network");
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|text| text.contains("waiting for network (retry in 3s)")),
+            "{:?}",
+            summary.detail
+        );
+
+        h.actor.flush_dirty();
+        let mut reloaded = h.actor.store.load().unwrap();
+        let restart_effects = reloaded.on_daemon_restarted();
+        assert!(restart_effects.is_empty());
+        let restarted_run = reloaded.get(wt(1)).unwrap();
+        assert!(matches!(restarted_run.phase(), FlowPhase::CheckingStage(_)));
+        assert_eq!(
+            restarted_run.network_wait().unwrap().retry_at_secs(),
+            t0 + 5
+        );
+
+        let dir_str = h.dir();
+        let (core_tx, _core_rx) = mpsc::sync_channel(16);
+        let (layouts_tx, _layouts_rx) = mpsc::sync_channel(16);
+        let (wake_tx, _wake_rx) = mpsc::sync_channel(16);
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(16);
+        let mut restarted_config = LoadedFlows::default();
+        restarted_config.specs.insert(spec.name.clone(), spec);
+        let mut restarted_actor = Actor::new(
+            reloaded,
+            FlowStore::at(h.folder.path()),
+            restarted_config,
+            core_tx,
+            layouts_tx,
+            wake_tx,
+        );
+        let now = Instant::now();
+        restarted_actor.sweep_at(now, t0 + 5, &worker_tx);
+        assert!(
+            !restarted_actor.network_retry_in_flight.contains_key(&wt(1)),
+            "restarted actor must wait until worktrees are known before dispatching"
+        );
+        restarted_actor.handle_command(
+            Command::WorktreesKnown {
+                dirs: BTreeMap::from([(
+                    wt(1),
+                    layouts::Home {
+                        project: project(1),
+                        dir: Dir::parse(&dir_str).unwrap(),
+                    },
+                )]),
+                revision: revision(2),
+            },
+            &worker_tx,
+        );
+        assert!(
+            !restarted_actor.network_retry_in_flight.contains_key(&wt(1)),
+            "restarted actor keeps waiting while retry_at_secs is still ahead"
+        );
+        let restarted_summary = &restarted_actor.summaries_at(t0 + 2)[&wt(1)];
+        assert_eq!(restarted_summary.status, FlowStatus::Running);
+        assert_eq!(restarted_summary.badge, "1/3 waiting for network");
+
+        restarted_actor.sweep_at(now, t0 + 4, &worker_tx);
+        assert!(!restarted_actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        restarted_actor.sweep_at(now, t0 + 5, &worker_tx);
+        assert!(restarted_actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert_eq!(restarted_actor.steps_opened_count, 0);
+
+        let retry_gen = restarted_actor.current_generation(wt(1));
+        restarted_actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: retry_gen,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(()))),
+                slot: None,
+            },
+            t0 + 6,
+            &worker_tx,
+        );
+        assert!(!restarted_actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert_eq!(
+            restarted_actor.registry.get(wt(1)).unwrap().network_wait(),
+            None
+        );
+        assert_eq!(
+            restarted_actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .current_stage()
+                .label
+                .as_str(),
+            "review"
         );
     }
 }

@@ -2555,6 +2555,21 @@ fn is_stale_push_rejection(reason: &str) -> bool {
         || reason.contains("(non-fast-forward)")
 }
 
+fn is_could_not_read_remote(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .contains("could not read from remote repository")
+}
+
+fn is_remote_cause_line(line: &str) -> bool {
+    !line.starts_with("To ")
+        && !line.starts_with("remote:")
+        && !line.starts_with("Warning: Permanently added ")
+}
+
+pub(crate) fn remote_failure(stderr: &[u8], status: ExitStatus) -> String {
+    push_failure(stderr, status)
+}
+
 fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
     assert!(
         !status.success(),
@@ -2567,6 +2582,7 @@ fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
     );
     let text = String::from_utf8_lossy(stderr);
     let mut first = None;
+    let mut cause = None;
     let mut rejected = None;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         if first.is_none() {
@@ -2576,15 +2592,89 @@ fn push_failure(stderr: &[u8], status: ExitStatus) -> String {
             rejected = Some(line);
             break;
         }
+        if is_remote_cause_line(line) && cause.is_none() {
+            cause = Some(line);
+        }
     }
-    let reason = rejected
-        .or(first)
-        .map_or_else(|| status.to_string(), str::to_owned);
+    let reason = match (rejected, cause) {
+        (Some(fatal), Some(cause)) if is_could_not_read_remote(fatal) => {
+            format!("{cause}; {fatal}")
+        }
+        _ => rejected
+            .or(first)
+            .map_or_else(|| status.to_string(), str::to_owned),
+    };
     assert!(
         !reason.is_empty(),
         "push_failure always explains why git push failed"
     );
     reason
+}
+
+fn remote_branch_head(
+    dir: &Dir,
+    remote: &RemoteName,
+    branch: &ShortBranch,
+) -> Result<Option<GitOid>, String> {
+    let remote_ref = format!("refs/heads/{branch}");
+    let mut git = Git::at(dir, "ls-remote");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .arg("--heads");
+    let ran = git
+        .named([remote.as_str(), remote_ref.as_str()])
+        .run_alone(PUSH_LIMIT)
+        .map_err(|error| format!("git ls-remote in {dir} could not be run: {error}"))?;
+    let stdout = match ran {
+        Ran::Ended { status, stdout, .. } if status.success() => stdout,
+        Ran::Ended { status, stderr, .. } => {
+            return Err(format!(
+                "git ls-remote in {dir}: {}",
+                push_failure(&stderr, status)
+            ));
+        }
+        Ran::Stuck => {
+            return Err(format!("git ls-remote in {dir}: it did not answer in time"));
+        }
+    };
+    let text = String::from_utf8_lossy(&stdout);
+    for line in text.lines() {
+        let mut parts = line.split('\t');
+        let (Some(oid), Some(refname)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if refname.trim() == remote_ref {
+            let parsed = GitOid::parse(oid.trim())
+                .map_err(|why| format!("git ls-remote in {dir} returned invalid oid: {why}"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn update_tracking_ref(
+    dir: &Dir,
+    tracking: &TargetTracking,
+    target: &GitOid,
+) -> Result<(), String> {
+    let TargetTracking::Mapped { tracking_ref, .. } = tracking else {
+        return Ok(());
+    };
+    assert!(
+        tracking_ref.starts_with("refs/remotes/"),
+        "tracking ref update stays under refs/remotes/"
+    );
+    let mut git = Git::at(dir, "update-ref");
+    git.configured(&NO_WORKTREE_SIDE_EFFECTS)
+        .saying_in_english()
+        .args(["-m", "luned: record arrived remote head"]);
+    let ran = git
+        .named([tracking_ref.as_str(), target.as_str()])
+        .run_alone(LIMIT)
+        .map_err(|error| format!("git update-ref in {dir} could not be run: {error}"))?;
+    ran.answer()
+        .map(|_| ())
+        .map_err(|why| format!("git update-ref {tracking_ref} {target} in {dir}: {why}"))
 }
 
 fn push_answer(ran: Ran) -> Result<(), String> {
@@ -2663,13 +2753,14 @@ fn branch_commit_oid(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, String> 
 
 #[cfg(test)]
 pub fn push_if_ahead(dir: &Dir, branch: &ShortBranch) -> Result<GitOid, PushRejection> {
-    push_if_ahead_replacing(dir, branch, None)
+    push_if_ahead_replacing(dir, branch, None, false)
 }
 
 pub fn push_if_ahead_replacing(
     dir: &Dir,
     branch: &ShortBranch,
     replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<GitOid, PushRejection> {
     if !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
@@ -2733,6 +2824,18 @@ pub fn push_if_ahead_replacing(
             }
         }
     };
+    if check_arrived
+        && remote_branch_head(dir, &target.remote, &target.branch)
+            .map_err(PushRejection::Other)?
+            .as_ref()
+            == Some(&head)
+    {
+        update_tracking_ref(dir, &tracking.target, &head).map_err(PushRejection::Other)?;
+        if tracking.upstream == UpstreamConfig::None {
+            track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
+        }
+        return Ok(head);
+    }
     push_branch(dir, &target, &head, mode)?;
     if tracking.upstream == UpstreamConfig::None {
         track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
@@ -2746,7 +2849,7 @@ pub fn push_force_with_lease(
     branch: &ShortBranch,
     expected_head: &GitOid,
 ) -> Result<GitOid, PushRejection> {
-    push_force_with_lease_replacing(dir, branch, expected_head, None)
+    push_force_with_lease_replacing(dir, branch, expected_head, None, false)
 }
 
 pub fn push_force_with_lease_replacing(
@@ -2754,6 +2857,7 @@ pub fn push_force_with_lease_replacing(
     branch: &ShortBranch,
     expected_head: &GitOid,
     replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<GitOid, PushRejection> {
     if !is_clean(dir).map_err(PushRejection::Other)? {
         return Err(PushRejection::Other(
@@ -2767,7 +2871,14 @@ pub fn push_force_with_lease_replacing(
             "HEAD moved to {head} after the rebase was checked at {expected_head}; not pushing"
         )));
     }
-    push_oid_force_with_lease_checked(dir, branch, &head, expected_head, replacing_head)?;
+    push_oid_force_with_lease_checked(
+        dir,
+        branch,
+        &head,
+        expected_head,
+        replacing_head,
+        check_arrived,
+    )?;
     Ok(expected_head.clone())
 }
 
@@ -2791,7 +2902,7 @@ pub fn push_oid_force_with_lease(
              not pushing"
         ));
     }
-    push_oid_force_with_lease_checked(dir, branch, &local_head, target_oid, replacing_head)
+    push_oid_force_with_lease_checked(dir, branch, &local_head, target_oid, replacing_head, false)
         .map_err(|err| err.to_string())
 }
 
@@ -2801,6 +2912,7 @@ fn push_oid_force_with_lease_checked(
     local_head: &GitOid,
     target_oid: &GitOid,
     replacing_head: Option<&GitOid>,
+    check_arrived: bool,
 ) -> Result<(), PushRejection> {
     let remote = push_remote(dir, branch).map_err(PushRejection::Other)?;
     let target = PushTarget {
@@ -2841,6 +2953,18 @@ fn push_oid_force_with_lease_checked(
             }
         }
     };
+    if check_arrived
+        && remote_branch_head(dir, &target.remote, &target.branch)
+            .map_err(PushRejection::Other)?
+            .as_ref()
+            == Some(target_oid)
+    {
+        update_tracking_ref(dir, &tracking.target, target_oid).map_err(PushRejection::Other)?;
+        if tracking.upstream == UpstreamConfig::None {
+            track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
+        }
+        return Ok(());
+    }
     push_branch(dir, &target, target_oid, PushMode::ForceWithLease(lease))?;
     if tracking.upstream == UpstreamConfig::None {
         track(dir, &target, &tracking.target).map_err(PushRejection::Other)?;
@@ -2893,8 +3017,20 @@ fn fetch_remote_branch(
         .named([remote.as_str(), refspec.as_str()])
         .run_alone(PUSH_LIMIT)
         .map_err(|error| format!("git fetch in {dir} could not be run: {error}"))?;
-    ran.answer()
-        .map_err(|why| format!("git fetch {remote} {branch} in {dir}: {why}"))?;
+    match ran {
+        Ran::Ended { status, .. } if status.success() => {}
+        Ran::Ended { status, stderr, .. } => {
+            return Err(format!(
+                "git fetch {remote} {branch} in {dir}: {}",
+                push_failure(&stderr, status)
+            ));
+        }
+        Ran::Stuck => {
+            return Err(format!(
+                "git fetch {remote} {branch} in {dir}: it did not answer in time"
+            ));
+        }
+    }
     let resolved_ref = remote_tracking_ref.unwrap_or("FETCH_HEAD");
     commit_oid(dir, resolved_ref)?.ok_or_else(|| {
         format!("fetched {branch} from {remote} in {dir}, but {resolved_ref} has no commit")
@@ -12782,8 +12918,167 @@ mod tests {
         assert_eq!(remote_a(), stack_a);
 
         let restored =
-            super::push_if_ahead_replacing(&work_dir, &branch_a, Some(&stack_a)).unwrap();
+            super::push_if_ahead_replacing(&work_dir, &branch_a, Some(&stack_a), false).unwrap();
         assert_eq!(restored, head_a);
         assert_eq!(remote_a(), head_a);
+    }
+
+    #[test]
+    fn push_failure_preserves_ssh_cause_before_could_not_read_from_remote_repository() {
+        let failed = std::process::Command::new("false").status().unwrap();
+
+        let unanswered = b"ssh: connect to host github.com port 22: Connection timed out\nfatal: Could not read from remote repository.\n";
+        let unanswered_reason = push_failure(unanswered, failed);
+        assert_eq!(
+            unanswered_reason,
+            "ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(&unanswered_reason));
+
+        let with_warning = b"Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\nssh: connect to host github.com port 22: Connection refused\nfatal: Could not read from remote repository.\n";
+        let warning_reason = push_failure(with_warning, failed);
+        assert_eq!(
+            warning_reason,
+            "ssh: connect to host github.com port 22: Connection refused; fatal: Could not read from remote repository."
+        );
+        assert!(lune_domain::flows::is_network_failure(&warning_reason));
+
+        let refused_key = b"git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let refused_reason = push_failure(refused_key, failed);
+        assert_eq!(
+            refused_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(&refused_reason));
+
+        let warning_and_refused = b"Warning: Permanently added 'github.com' (ED25519) to the list of known hosts.\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n";
+        let warning_refused_reason = push_failure(warning_and_refused, failed);
+        assert_eq!(
+            warning_refused_reason,
+            "git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository."
+        );
+        assert!(!lune_domain::flows::is_network_failure(
+            &warning_refused_reason
+        ));
+
+        let bare_fatal = b"fatal: Could not read from remote repository.\n";
+        assert!(!lune_domain::flows::is_network_failure(&push_failure(
+            bare_fatal, failed
+        )));
+    }
+
+    #[test]
+    fn retried_push_checks_arrived_head_without_repushing_and_preserves_lease_when_unarrived() {
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(scratch_dir.path()).unwrap();
+        let origin = root.join("origin.git");
+        let work = root.join("work");
+        let other = root.join("other");
+        fs::create_dir(&origin).unwrap();
+        scratch(&origin, &["init", "--bare", "-q", "-b", "main"]).unwrap();
+        let origin_str = origin.to_str().unwrap();
+        scratch(&root, &["clone", "-q", origin_str, work.to_str().unwrap()]).unwrap();
+        let work_dir = Dir::parse(work.to_str().unwrap()).unwrap();
+
+        fs::write(work.join("README"), "v1\n").unwrap();
+        scratch(&work, &["add", "README"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "initial"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "main"]).unwrap();
+        scratch(&work, &["switch", "-q", "-c", "feat"]).unwrap();
+        fs::write(work.join("feat.txt"), "v1\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "-m", "feat v1"]).unwrap();
+        scratch(&work, &["push", "-q", "-u", "origin", "feat"]).unwrap();
+        let old_oid = head_oid(&work_dir).unwrap();
+        let feat_branch = ShortBranch::parse("feat").unwrap();
+
+        scratch(&root, &["clone", "-q", origin_str, other.to_str().unwrap()]).unwrap();
+        scratch(&other, &["switch", "-q", "feat"]).unwrap();
+
+        fs::write(work.join("feat.txt"), "v2\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "feat v2"]).unwrap();
+        let rebased_oid = head_oid(&work_dir).unwrap();
+        assert_ne!(rebased_oid, old_oid);
+
+        scratch(
+            &work,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{rebased_oid}:refs/heads/feat-tmp"),
+            ],
+        )
+        .unwrap();
+        scratch(
+            &root,
+            &[
+                "--git-dir",
+                origin_str,
+                "update-ref",
+                "refs/heads/feat",
+                rebased_oid.as_str(),
+            ],
+        )
+        .unwrap();
+        scratch(
+            &root,
+            &[
+                "--git-dir",
+                origin_str,
+                "update-ref",
+                "-d",
+                "refs/heads/feat-tmp",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            super::commit_oid(&work_dir, "refs/remotes/origin/feat").unwrap(),
+            Some(old_oid.clone()),
+            "local tracking ref still holds pre-push oid"
+        );
+
+        let hook = origin.join("hooks/pre-receive");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let arrived = super::push_force_with_lease_replacing(
+            &work_dir,
+            &feat_branch,
+            &rebased_oid,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(arrived, rebased_oid);
+        assert_eq!(
+            super::commit_oid(&work_dir, "refs/remotes/origin/feat").unwrap(),
+            Some(rebased_oid.clone()),
+            "arrived retry updates local tracking ref"
+        );
+
+        fs::remove_file(&hook).unwrap();
+
+        fs::write(work.join("feat.txt"), "v3\n").unwrap();
+        scratch(&work, &["add", "feat.txt"]).unwrap();
+        scratch(&work, &["commit", "-q", "--amend", "-m", "feat v3"]).unwrap();
+        let local_v3 = head_oid(&work_dir).unwrap();
+
+        fs::write(other.join("other.txt"), "diverged\n").unwrap();
+        scratch(&other, &["add", "other.txt"]).unwrap();
+        scratch(&other, &["commit", "-q", "-m", "other push"]).unwrap();
+        scratch(&other, &["push", "-q", "--force", "origin", "feat"]).unwrap();
+
+        let stale =
+            super::push_force_with_lease_replacing(&work_dir, &feat_branch, &local_v3, None, true);
+        assert!(
+            matches!(stale, Err(super::PushRejection::Stale { .. })),
+            "retried push must keep original lease and reject diverged remote: {stale:?}"
+        );
     }
 }
