@@ -14,7 +14,7 @@ struct KeyBar: View {
 
     private static let escapeKey = KeySpec(face: "esc", accessibilityLabel: "Escape")
     private static let tabKey = KeySpec(face: "tab", accessibilityLabel: "Tab")
-    private static let controlKey = KeySpec(face: "ctrl", accessibilityLabel: "Control")
+    private static let controlKey = KeySpec(face: "ctrl", accessibilityLabel: "ctrl, Control")
     private static let symbols = [
         KeySpec(face: "/", accessibilityLabel: "Slash"),
         KeySpec(face: "-", accessibilityLabel: "Hyphen"),
@@ -43,6 +43,7 @@ struct KeyBar: View {
                                 in: RoundedRectangle(cornerRadius: 8))
                     }
                     .accessibilityLabel(KeyBar.controlKey.accessibilityLabel)
+                    .accessibilityInputLabels(["ctrl", "Control"])
                     .accessibilitySelected(ctrl)
                     arrow("Left", "arrow.left", .left)
                     arrow("Up", "arrow.up", .up)
