@@ -13,10 +13,10 @@ use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, AuditOutcome, BatchStackOutcome, CheckoutLocation, FetchedChecks,
     FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX, LandingCheckout,
-    MergeMethod, MergeOutcome, MergeStateStatus, Nudge, PROMPT_BYTES_MAX, PrSnapshot, PrState,
-    RebaseOutcome, RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage,
+    MergeMethod, MergeOutcome, MergeStateStatus, Nudge, PROMPT_BYTES_MAX, PrOpening, PrSnapshot,
+    PrState, RebaseOutcome, RemoteHeadOutcome, ReviewContext, ReviewFixContext, ReviewStage,
     STAGE_SKILLS_MAX, STEP_PROMPT_BYTES_MAX, SessionId, SkillName, StackedMember, StageGateFailure,
-    StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
+    StageGatePass, StepLimits, StepPromptText, StepStamp, StepTimeout, UnattendedStage,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
 use lune_domain::projects::{Access, Argv, Dir, WorktreeId};
@@ -113,13 +113,14 @@ const _: () = assert!(
 const _: () = assert!(
     PROMPT_BYTES_MAX
         + "\n\n".len()
-        + IMPLEMENT_SUFFIX.len()
+        + IMPLEMENT_DRAFT_SUFFIX.len()
         + "\n\n".len()
         + REPORT_BLOCKER_CLAUSE.len()
         + STEP_LIMITS_SEPARATOR.len()
         + STEP_LIMITS_NOTICE_BYTES_MAX
         <= STEP_PROMPT_BYTES_MAX
 );
+const _: () = assert!(IMPLEMENT_DRAFT_SUFFIX.len() >= IMPLEMENT_SUFFIX.len());
 const _: () = assert!(REVIEW_TITLE_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_URL_BYTES_MAX > 0);
 const _: () = assert!(REVIEW_META_BYTES_MAX > 0);
@@ -179,9 +180,18 @@ const REVIEW_SUFFIX: &str = "Fix the findings you agree with cleanly, commit all
 const IMPLEMENT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your changes \
     cleanly, push the branch, and open a pull request with `gh pr create`.";
 
+const IMPLEMENT_DRAFT_SUFFIX: &str = "Implement this end-to-end in this worktree. Commit your \
+    changes cleanly, push the branch, and open a draft pull request with `gh pr create --draft`. \
+    Leave it a draft: the flow marks it ready for review once its review steps finish.";
+
 const CONTINUE_IMPLEMENT_PROMPT: &str = "Continue from where you left off in this worktree, finish implementing the task, \
     commit your changes cleanly, push the branch, and ensure the pull request is open with \
     `gh pr create`.";
+
+const CONTINUE_IMPLEMENT_DRAFT_PROMPT: &str = "Continue from where you left off in this worktree, finish implementing the task, \
+    commit your changes cleanly, push the branch, and ensure the pull request is open as a draft \
+    with `gh pr create --draft`. Leave it a draft: the flow marks it ready for review once its \
+    review steps finish.";
 
 const CONTINUE_REVIEW_PROMPT: &str = "Continue from where you left off: finish the review if you have not yet, fix the findings you \
     agree with cleanly, commit all changes, and push to the branch. Report what you fixed and \
@@ -250,7 +260,7 @@ pub fn spelled_skill(harness: FlowHarness, skill: &str) -> String {
 pub fn check_stage_post_conditions(
     dir: &Dir,
     require_open_pr: bool,
-) -> Result<(), StageGateFailure> {
+) -> Result<StageGatePass, StageGateFailure> {
     match check_stage_post_conditions_checked(dir, require_open_pr) {
         Ok(result) => result,
         Err(hit) => Err(StageGateFailure::Failed(hit.to_string())),
@@ -260,7 +270,7 @@ pub fn check_stage_post_conditions(
 pub fn check_stage_post_conditions_checked(
     dir: &Dir,
     require_open_pr: bool,
-) -> Result<Result<(), StageGateFailure>, RateLimitHit> {
+) -> Result<Result<StageGatePass, StageGateFailure>, RateLimitHit> {
     let clean = match git::is_clean(dir) {
         Ok(clean) => clean,
         Err(why) => return Ok(Err(StageGateFailure::Failed(why))),
@@ -277,37 +287,91 @@ pub fn check_stage_post_conditions_checked(
         Ok(false) => {}
         Err(why) => return Ok(Err(StageGateFailure::Failed(why))),
     }
-    if require_open_pr {
-        let polled = match poll_pr_checked(dir, "flows::check_stage_post_conditions", None) {
-            Ok(polled) => polled,
-            Err(GitHubError::RateLimited(hit)) => return Err(hit),
-            Err(GitHubError::Failed(why)) => return Ok(Err(StageGateFailure::Failed(why))),
-        };
-        let open = match polled {
-            PrPoll::Found(pr) => matches!(pr.state, PrState::Open | PrState::Draft),
-            PrPoll::NoPullRequest | PrPoll::Detached => false,
-            PrPoll::Moved => {
-                return Ok(Err(StageGateFailure::Failed(format!(
-                    "{dir} moved branches while checking its pull request"
-                ))));
-            }
-            PrPoll::UnreadableSelector { branch } => {
-                return Ok(Err(StageGateFailure::Failed(format!(
-                    "gh pr view would not read rebasing branch {:?} as a branch",
-                    branch.as_str()
-                ))));
-            }
-        };
-        if !open {
-            return Ok(Err(StageGateFailure::NoOpenPr));
-        }
+    if !require_open_pr {
+        return Ok(Ok(StageGatePass::Clean));
     }
-    Ok(Ok(()))
+    let polled = match poll_pr_checked(dir, "flows::check_stage_post_conditions", None) {
+        Ok(polled) => polled,
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Err(GitHubError::Failed(why)) => return Ok(Err(StageGateFailure::Failed(why))),
+    };
+    Ok(match polled {
+        PrPoll::Found(pr) => match pr.state {
+            PrState::Open => Ok(StageGatePass::Clean),
+            PrState::Draft => Ok(StageGatePass::DraftPullRequest(pr.url)),
+            PrState::Merged | PrState::Closed => Err(StageGateFailure::NoOpenPr),
+        },
+        PrPoll::NoPullRequest | PrPoll::Detached => Err(StageGateFailure::NoOpenPr),
+        PrPoll::Moved => Err(StageGateFailure::Failed(format!(
+            "{dir} moved branches while checking its pull request"
+        ))),
+        PrPoll::UnreadableSelector { branch } => Err(StageGateFailure::Failed(format!(
+            "gh pr view would not read rebasing branch {:?} as a branch",
+            branch.as_str()
+        ))),
+    })
 }
 
-pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
+pub fn mark_pr_ready_checked(
+    dir: &Dir,
+    page: &PullPage,
+) -> Result<Result<(), String>, RateLimitHit> {
+    let mut ready = Command::new("gh");
+    git::local(ready.args(["pr", "ready", page.url()]).current_dir(dir));
+    let why = match github::client().run_gh(
+        Resource::GraphQl,
+        "flows::mark_pr_ready",
+        &mut ready,
+        "gh pr ready",
+        github::LIMIT,
+    ) {
+        Ok(_) => {
+            github::client().invalidate_pull(page);
+            return Ok(Ok(()));
+        }
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Err(GitHubError::Failed(why)) => why,
+    };
+    let failed = Err(format!(
+        "could not mark {} ready for review: {why}",
+        page.url()
+    ));
+    Ok(match poll_pr_checked(dir, "flows::mark_pr_ready", None) {
+        Ok(PrPoll::Found(pr)) => {
+            let same_pull = pr.url.same_repository(page) && pr.url.number() == page.number();
+            if same_pull && pr.state == PrState::Draft {
+                failed
+            } else {
+                Ok(())
+            }
+        }
+        Ok(PrPoll::NoPullRequest) => Ok(()),
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Ok(PrPoll::Detached | PrPoll::Moved | PrPoll::UnreadableSelector { .. })
+        | Err(GitHubError::Failed(_)) => failed,
+    })
+}
+
+pub fn check_start(dir: &Dir, entry: FlowEntry) -> Result<FlowEntry, String> {
     let branch = refuse_default_branch(dir)?;
-    if *entry == FlowEntry::PullRequest {
+    if let FlowEntry::Implement {
+        prompt,
+        pr: PrOpening::Draft,
+    } = entry
+    {
+        let pr = match poll_pr_checked(dir, "flows::check_start", None) {
+            Ok(PrPoll::NoPullRequest) => PrOpening::Draft,
+            Ok(PrPoll::Found(found)) => match found.state {
+                PrState::Merged | PrState::Closed => PrOpening::Draft,
+                PrState::Open | PrState::Draft => PrOpening::Ready,
+            },
+            Ok(PrPoll::Detached | PrPoll::Moved | PrPoll::UnreadableSelector { .. }) | Err(_) => {
+                PrOpening::Ready
+            }
+        };
+        return Ok(FlowEntry::Implement { prompt, pr });
+    }
+    if entry == FlowEntry::PullRequest {
         let open = match poll_pr_checked(dir, "flows::check_start", None)
             .map_err(|error| error.to_string())?
         {
@@ -332,7 +396,7 @@ pub fn check_start(dir: &Dir, entry: &FlowEntry) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(entry)
 }
 
 #[derive(Deserialize)]
@@ -3154,8 +3218,12 @@ pub fn stage_prompt(
     pr_url: Option<&PullPage>,
 ) -> Result<StepPromptText, String> {
     let text = match stage {
-        AgentStage::Implement { prompt } => {
-            format!("{}\n\n{IMPLEMENT_SUFFIX}", prompt.as_str())
+        AgentStage::Implement { prompt, pr } => {
+            let suffix = match pr {
+                PrOpening::Ready => IMPLEMENT_SUFFIX,
+                PrOpening::Draft => IMPLEMENT_DRAFT_SUFFIX,
+            };
+            format!("{}\n\n{suffix}", prompt.as_str())
         }
         AgentStage::ReviewSkill(skills) => {
             let spelled = spelled_skill(harness, skills.primary().as_str());
@@ -3329,7 +3397,14 @@ pub fn continue_stage_prompt(
     nudge: &Nudge,
 ) -> String {
     let rest = match stage {
-        UnattendedStage::Ship(AgentStage::Implement { .. }) => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
+        UnattendedStage::Ship(AgentStage::Implement {
+            pr: PrOpening::Ready,
+            ..
+        }) => CONTINUE_IMPLEMENT_PROMPT.to_owned(),
+        UnattendedStage::Ship(AgentStage::Implement {
+            pr: PrOpening::Draft,
+            ..
+        }) => CONTINUE_IMPLEMENT_DRAFT_PROMPT.to_owned(),
         UnattendedStage::Ship(AgentStage::ReviewSkill { .. }) => CONTINUE_REVIEW_PROMPT.to_owned(),
         UnattendedStage::Review {
             stage: ReviewStage::Audit(artifact),
@@ -3361,7 +3436,7 @@ pub fn interactive_stage_argv(
     pr_url: Option<&PullPage>,
 ) -> Result<Argv, String> {
     match stage {
-        AgentStage::Implement { prompt } => Argv::on_words(
+        AgentStage::Implement { prompt, .. } => Argv::on_words(
             harness.harness(),
             prompt.as_str().to_owned(),
             Access::Unprompted,
@@ -3951,8 +4026,12 @@ mod tests {
         assert_eq!(refuse_default_branch(&work_dir).unwrap().as_str(), "feat");
         let implement = FlowEntry::Implement {
             prompt: "add a feature".to_owned(),
+            pr: PrOpening::Ready,
         };
-        check_start(&work_dir, &implement).unwrap();
+        assert_eq!(
+            check_start(&work_dir, implement.clone()).unwrap(),
+            implement
+        );
     }
 
     #[test]
@@ -3968,6 +4047,25 @@ mod tests {
             let log = Path::new(log_str);
             let expected_url = PullPage::parse("https://github.com/owner/repo/pull/42").unwrap();
             let expected_head = GitOid::parse(&"a".repeat(40)).unwrap();
+
+            let implement = |pr| FlowEntry::Implement {
+                prompt: "add a feature".to_owned(),
+                pr,
+            };
+            assert_eq!(
+                check_start(&work_dir, implement(PrOpening::Draft)).unwrap(),
+                implement(PrOpening::Ready),
+                "a flow started on a branch that has a pull request does not open a draft"
+            );
+            assert_eq!(
+                check_stage_post_conditions(&work_dir, true).unwrap(),
+                StageGatePass::Clean
+            );
+            assert_eq!(
+                mark_pr_ready_checked(&work_dir, &expected_url).unwrap(),
+                Ok(()),
+                "a pull request that is no longer a draft leaves nothing to mark ready"
+            );
 
             let PrPoll::Found(before) = poll_pr(&work_dir).unwrap() else {
                 panic!("expected PR snapshot while checked out");
@@ -4021,7 +4119,14 @@ mod tests {
             let recorded = std::fs::read_to_string(log).unwrap();
             assert_eq!(
                 recorded.lines().collect::<Vec<_>>(),
-                ["checked-out feat", "by-branch feat", "by-branch feat"]
+                [
+                    "checked-out feat",
+                    "checked-out feat",
+                    "checked-out feat",
+                    "checked-out feat",
+                    "by-branch feat",
+                    "by-branch feat"
+                ]
             );
             return;
         }
@@ -4900,18 +5005,36 @@ mod tests {
     fn ship_prompts_omit_verify_locally_clause_and_keep_done_conditions() {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, _head) = init_clean_git_repo(tmp.path());
-        let implement = AgentStage::Implement {
+        let implement = |pr| AgentStage::Implement {
             prompt: lune_domain::flows::ImplementPrompt::parse("Fix issue #1".to_owned()).unwrap(),
+            pr,
         };
         let review = AgentStage::ReviewSkill(lune_domain::flows::ReviewSkills::single(
             SkillName::parse("audit").unwrap(),
         ));
 
-        let implement_prompt =
-            stage_prompt(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
+        let implement_prompt = stage_prompt(
+            &dir,
+            FlowHarness::ClaudeCode,
+            &implement(PrOpening::Ready),
+            None,
+        )
+        .unwrap();
+        let draft_prompt = stage_prompt(
+            &dir,
+            FlowHarness::ClaudeCode,
+            &implement(PrOpening::Draft),
+            None,
+        )
+        .unwrap();
         let review_prompt = stage_prompt(&dir, FlowHarness::ClaudeCode, &review, None).unwrap();
         let continue_implement = continue_stage_prompt(
-            &UnattendedStage::Ship(implement),
+            &UnattendedStage::Ship(implement(PrOpening::Ready)),
+            None,
+            &Nudge::NoPullRequest,
+        );
+        let continue_draft = continue_stage_prompt(
+            &UnattendedStage::Ship(implement(PrOpening::Draft)),
             None,
             &Nudge::NoPullRequest,
         );
@@ -4920,8 +5043,10 @@ mod tests {
 
         for prompt in [
             implement_prompt.as_str(),
+            draft_prompt.as_str(),
             review_prompt.as_str(),
             continue_implement.as_str(),
+            continue_draft.as_str(),
             continue_review.as_str(),
         ] {
             let rendered = with_report_instruction(prompt).unwrap();
@@ -4934,11 +5059,23 @@ mod tests {
             );
         }
 
-        for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
+        for prompt in [
+            implement_prompt.as_str(),
+            draft_prompt.as_str(),
+            continue_implement.as_str(),
+            continue_draft.as_str(),
+        ] {
             let lower = prompt.to_ascii_lowercase();
             assert!(lower.contains("commit your changes"), "{prompt}");
             assert!(lower.contains("push the branch"), "{prompt}");
+        }
+        for prompt in [implement_prompt.as_str(), continue_implement.as_str()] {
             assert!(prompt.contains("`gh pr create`"), "{prompt}");
+            assert!(!prompt.contains("draft"), "{prompt}");
+        }
+        for prompt in [draft_prompt.as_str(), continue_draft.as_str()] {
+            assert!(prompt.contains("`gh pr create --draft`"), "{prompt}");
+            assert!(prompt.contains("Leave it a draft"), "{prompt}");
         }
 
         for prompt in [review_prompt.as_str(), continue_review.as_str()] {
@@ -5279,6 +5416,7 @@ mod tests {
         let (dir, _) = init_clean_git_repo(tmp.path());
         let implement = AgentStage::Implement {
             prompt: lune_domain::flows::ImplementPrompt::parse("Tackle #1141".to_owned()).unwrap(),
+            pr: PrOpening::Draft,
         };
         assert_eq!(
             interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None)
