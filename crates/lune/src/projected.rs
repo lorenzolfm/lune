@@ -164,7 +164,7 @@ impl Projected {
 
     #[must_use]
     pub fn tabs(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeTabs> {
-        let (project, _) = self.holding(on, worktree)?;
+        let (project, held) = self.holding(on, worktree)?;
         let tab = |it: &Worktree| Tab {
             worktree: it.id,
             name: it.name.as_str().to_owned(),
@@ -175,6 +175,7 @@ impl Projected {
             "the tabs hold the worktree held"
         );
         Some(WorktreeTabs {
+            active_agent: held.flow.as_ref().and_then(|flow| flow.active_agent()),
             project: project.id,
             tabs,
         })

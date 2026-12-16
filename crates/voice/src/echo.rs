@@ -157,13 +157,13 @@ impl<U> VpioPool<U> {
     fn attach_output<R>(
         &mut self,
         start: impl FnOnce() -> Result<U, String>,
-        attach: impl FnOnce(&U) -> R,
+        attach: impl FnOnce(&U) -> Result<R, String>,
     ) -> Result<(LeaseId, R), String> {
         let id = self.alloc_id();
         match &mut self.state {
             VpioState::Stopped => {
                 let unit = start()?;
-                let result = attach(&unit);
+                let result = attach(&unit)?;
                 self.state = VpioState::Running {
                     unit,
                     leases: VpioLeases::OutputOnly(id),
@@ -172,7 +172,7 @@ impl<U> VpioPool<U> {
             }
             VpioState::Running { unit, leases } => match *leases {
                 VpioLeases::InputOnly(input) => {
-                    let result = attach(unit);
+                    let result = attach(unit)?;
                     *leases = VpioLeases::Both { output: id, input };
                     Ok((id, result))
                 }
@@ -343,6 +343,7 @@ impl Echo {
         &self,
         feed: Arc<Feed>,
         quiet: Quiet,
+        expected_rate: Option<u64>,
     ) -> Result<(OutputLease, u32), String> {
         let mut pool = self
             .inner
@@ -352,8 +353,12 @@ impl Echo {
         let (id, rate) = pool.attach_output(
             || vpio::Unit::start(Arc::clone(&self.inner.meter)),
             |unit| {
+                let rate = unit.out_rate();
+                if expected_rate.is_some_and(|expected| expected != u64::from(rate)) {
+                    return Err("the speaker sample rate changed while paused".to_owned());
+                }
                 unit.set_output(Some(PlaybackSlot { feed, quiet }));
-                unit.out_rate()
+                Ok(rate)
             },
         )?;
         drop(pool);
@@ -488,13 +493,16 @@ mod tests {
                     starts += 1;
                     Ok(FakeUnit::default())
                 },
-                |unit| unit.output.set(true),
+                |unit| {
+                    unit.output.set(true);
+                    Ok(())
+                },
             )
             .unwrap();
         assert_eq!(starts, 1);
 
         assert!(
-            pool.attach_output(|| Ok(FakeUnit::default()), |_| ())
+            pool.attach_output(|| Ok(FakeUnit::default()), |_| Ok(()))
                 .is_err(),
             "a second output lease cannot clobber the active output"
         );
@@ -520,6 +528,14 @@ mod tests {
             pool.release_output(out_id, |unit| unit.output.set(false))
                 .is_none(),
             "unit stays alive while input lease is held"
+        );
+        assert!(
+            pool.attach_output(
+                || unreachable!(),
+                |_| Err::<(), _>("rate changed".to_owned())
+            )
+            .is_err(),
+            "a failed resume leaves the input lease alone"
         );
         let stopped = pool
             .release_input(in_id, |unit| unit.input.set(false))

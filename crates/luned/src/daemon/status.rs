@@ -753,7 +753,7 @@ impl From<Failure> for Status {
 #[cfg(test)]
 mod tests {
     use lune_domain::projects::{ProjectId, WorktreeId};
-    use lune_phone::{Refusals as PhoneRefusals, Unanswered as PhoneUnanswered};
+    use lune_phone::{Explained, Refusals as PhoneRefusals, Unanswered as PhoneUnanswered};
 
     use super::*;
     use crate::changes::{Unadded, Unchanged};
@@ -1226,7 +1226,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Changes),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1241,7 +1241,7 @@ mod tests {
         assert_eq!(
             PhoneUnanswered::of(&nests, PhoneRefusals::Changes),
             PhoneUnanswered::Refused {
-                why: "inside".to_owned(),
+                why: Explained::plain("inside"),
             }
         );
 
@@ -1261,7 +1261,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Changes),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1283,7 +1283,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1309,7 +1309,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1330,7 +1330,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1354,7 +1354,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1374,7 +1374,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1395,13 +1395,6 @@ mod tests {
                 Unfiled::Refused(status.message().to_owned()),
                 "{status:?}"
             );
-            assert_eq!(
-                PhoneUnanswered::of(&status, PhoneRefusals::Filings),
-                PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
-                },
-                "{status:?}"
-            );
         }
         let filed_in_doubt = Status::from(Unfiled::InDoubt("lost".to_owned()));
         assert_eq!(
@@ -1410,12 +1403,6 @@ mod tests {
                 Some(filed_in_doubt.code())
             ),
             Unfiled::InDoubt("lost".to_owned())
-        );
-        assert_eq!(
-            PhoneUnanswered::of(&filed_in_doubt, PhoneRefusals::Filings),
-            PhoneUnanswered::InDoubt {
-                why: "lost".to_owned(),
-            }
         );
 
         let posted_refused = Status::from(Unposted::Refused("no gh".to_owned()));
@@ -1467,7 +1454,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );

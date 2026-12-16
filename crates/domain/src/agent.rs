@@ -1,3 +1,5 @@
+pub mod codex;
+
 use lune_protocol::v1 as api;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

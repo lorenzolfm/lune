@@ -1820,7 +1820,9 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
     let mut daemon = start(host.vars()).unwrap();
     watched(&host, &cwd);
     let first = listens_alone(&host, 7);
-    asked_at_least(&host, "gh is asked again once the stream listens", 2);
+    eventually("gh has answered again once the stream listens", || {
+        (host.gh.answered().len() >= 2).then_some(())
+    });
     let asked = host.gh.asked().len();
 
     host.gh.tell(7, "broke");
@@ -1828,12 +1830,81 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
         \"stream error: connection reset by peer\", so it is polled until it listens again";
     daemon.says("luned says the stream broke", |line| line.ends_with(broke));
     eventually("the broken stream ends", || (!alive(first)).then_some(()));
-    let second = listens_alone(&host, 7);
+    host.gh
+        .open("main", &open_pull(7, &json!({ "isDraft": true })));
+    let mut after = None;
+    let second = eventually(
+        "the replacement stream listens and gh is asked once it does",
+        || {
+            let (snapshot, _) = host.watch(after);
+            let version = HostVersion::of_api(snapshot.version.unwrap()).unwrap();
+            assert_eq!(version.pid().get(), daemon.pid());
+            after = Some(version);
+            let &[second] = listening(&host, 7).as_slice() else {
+                return None;
+            };
+            let draft = snapshot.pull_requests.iter().any(|pr| {
+                pr.dir == cwd && number(pr) == 7 && pr.state() == PullRequestState::Draft
+            });
+            (second != first && draft && host.gh.asked().len() > asked).then_some(second)
+        },
+    );
     assert_ne!(first, second);
+    let asked_after =
+        "gh is asked about main of https://github.com/owner/repo/pull/7 after an event on it";
+    daemon.says_at_least(
+        "luned says the replacement stream led to an ask",
+        2,
+        |line| line.ends_with(asked_after),
+    );
+}
+
+#[test]
+fn a_stream_that_reconnects_during_an_ask_asks_gh_again_once_it_finishes() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh.open(
+        "main",
+        &open_pull(
+            7,
+            &json!({ "statusCheckRollup": [passed_run("ci")], "mergeable": "MERGEABLE" }),
+        ),
+    );
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let first = listens_alone(&host, 7);
+    eventually("gh has answered again once the stream listens", || {
+        (host.gh.answered().len() >= 2).then_some(())
+    });
+
+    host.gh.hang("main");
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.merge_conflict.v1"}"#);
+    asked_at_least(&host, "the event starts an ask that stays in flight", 3);
+
+    host.gh.tell(7, "reconnect");
+    lune_waits::never(
+        "no second ask starts for main while one is in flight",
+        || (host.gh.asked().len() > 3).then_some(()),
+    );
+    assert_eq!(host.gh.answered().len(), 2);
+    host.gh.answer("main");
     asked_at_least(
         &host,
-        "gh is asked once the stream listens again",
-        asked + 1,
+        "gh is asked again once the in-flight ask finishes",
+        4,
+    );
+    assert_eq!(listening(&host, 7), [first]);
+    let asked_after =
+        "gh is asked about main of https://github.com/owner/repo/pull/7 after an event on it";
+    daemon.says_at_least(
+        "luned says the reconnect led to a follow-up ask",
+        3,
+        |line| line.ends_with(asked_after),
     );
 }
 

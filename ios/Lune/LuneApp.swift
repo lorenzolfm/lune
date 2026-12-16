@@ -15,20 +15,29 @@ struct LuneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                Tab("Inbox", systemImage: "tray") {
-                    InboxView()
-                }
-                .badge(luned.model?.inbox.filter(\.waits).count ?? 0)
-                Tab("Tree", systemImage: "list.bullet.indent") {
-                    TreeView()
-                }
-                Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
+            Group {
+                if let model = luned.model {
+                    TabView {
+                        Tab("Inbox", systemImage: "tray") {
+                            InboxView(model: model)
+                        }
+                        .badge(model.inbox.filter(\.waits).count)
+                        Tab("Tree", systemImage: "list.bullet.indent") {
+                            TreeView(model: model)
+                        }
+                        Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
+                            NavigationStack {
+                                AskView(
+                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"),
+                                    opening: nil
+                                )
+                                .id(luned.reaches.first?.host)
+                            }
+                        }
+                    }
+                } else {
                     NavigationStack {
-                        AskView(
-                            place: AskPlace(machine: nil, target: .talk, title: "Ask"), opening: nil
-                        )
-                        .id(luned.hosts.first)
+                        MachineView()
                     }
                 }
             }

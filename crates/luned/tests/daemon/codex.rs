@@ -68,7 +68,13 @@ fn a_codex_in_lune_mux_tells_its_dialogs_its_status_and_the_thread_it_writes() {
         AgentStatus::of_api(&asked),
         AgentStatus::Blocked {
             reason: BlockedReason::Permission,
-            message: None,
+            message: Some(
+                lune_protocol::program_status::Message::parse(
+                    "message",
+                    "Codex is waiting for folder trust"
+                )
+                .unwrap()
+            ),
         }
     );
     assert_eq!(asked.status_rung, Some(StatusRung::Osc7501.into()));

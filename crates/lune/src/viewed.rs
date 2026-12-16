@@ -41,6 +41,7 @@ use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
+use crate::icons;
 use crate::machines::Machine;
 use crate::menu;
 use crate::moonlight;
@@ -158,6 +159,7 @@ pub struct Tab {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeTabs {
+    pub active_agent: Option<(ViewId, Harness)>,
     pub project: ProjectId,
     pub tabs: Vec<Tab>,
 }
@@ -1730,6 +1732,21 @@ impl Layout {
         let worktree_tabs = self.worktree_tabs.as_ref();
         let colour = worktree_tabs.map_or(moonlight::GREEN, |it| colour_of(it.project));
         draw_tab_spans(buffer, bar, &spans, self.worktree, colour);
+        let active_agent = worktree_tabs.and_then(|tabs| tabs.active_agent);
+        let agent_tab = active_agent.and_then(|(view, harness)| {
+            let tab = self
+                .laid()?
+                .tabs()
+                .iter()
+                .find(|tab| tab.views.contains(&view))?;
+            let focused = self.focused()?;
+            let id = if tab.views.contains(&focused) {
+                focused
+            } else {
+                tab.focus
+            };
+            Some((id, harness))
+        });
         let focused = self.focused();
         let selection = self.pointer.selection();
         let pointed = hover.and_then(|at| self.pointed(at));
@@ -1788,11 +1805,24 @@ impl Layout {
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
             border(buffer, views, outer, title, Style::new().fg(edge), named);
+            if tabs.is_empty()
+                && let Some((active, harness)) = active_agent
+                && active == view_id
+                && outer.width > 2
+            {
+                let start = Position::new(outer.x + 1, outer.y);
+                if views.contains(start) {
+                    buffer[start]
+                        .set_symbol(icons::harness(harness))
+                        .set_fg(moonlight::TEXT);
+                }
+            }
             draw_view_tabs(
                 buffer,
                 views,
                 outer,
                 &tabs,
+                agent_tab,
                 focused.unwrap_or(view_id),
                 colour,
             );
@@ -1995,6 +2025,7 @@ fn draw_view_tabs(
     views: Rect,
     outer: Rect,
     tabs: &[TabSpan<ViewId>],
+    agent_tab: Option<(ViewId, Harness)>,
     focused: ViewId,
     colour: Color,
 ) {
@@ -2038,6 +2069,13 @@ fn draw_view_tabs(
             );
         }
         buffer.set_line(x, outer.y, &said, lit.width);
+        if let Some((id, harness)) = agent_tab
+            && id == span.id
+        {
+            buffer[(x, outer.y)]
+                .set_symbol(icons::harness(harness))
+                .set_fg(moonlight::TEXT);
+        }
     }
 }
 
@@ -4158,7 +4196,11 @@ mod tests {
         ];
         let project = ProjectId::of(2).unwrap();
         assert_eq!(colour_of(project), moonlight::MAUVE);
-        layout.worktree_tabs = Some(WorktreeTabs { project, tabs });
+        layout.worktree_tabs = Some(WorktreeTabs {
+            project,
+            tabs,
+            active_agent: None,
+        });
         layout.titles = [
             (terminal(11), "p1".to_owned()),
             (terminal(12), "p2".to_owned()),
@@ -4366,6 +4408,22 @@ mod tests {
             moonlight::MUTE,
             "a tab not focused is dim"
         );
+        let agent = Harness::Pi;
+        let original = row(&buffer, 1, 0, 20);
+        for (id, column) in [(11, 1), (12, 7)] {
+            buffer.reset();
+            layout.worktree_tabs.as_mut().unwrap().active_agent = Some((terminal(id), agent));
+            layout.draw(
+                Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
+                None,
+                None,
+            );
+            assert_eq!(buffer[(column, 1)].symbol(), icons::harness(agent));
+            assert_eq!(
+                row(&buffer, 1, 0, 20).replace(icons::harness(agent), " "),
+                original
+            );
+        }
         let down = mouse(MouseEventKind::Down(MouseButton::Left));
         assert_eq!(
             layout.moused(down, spot(1, 2), 20),
