@@ -20,11 +20,11 @@ struct MachineView: View {
                             Spacer()
                             Menu {
                                 Button("Move up", systemImage: "arrow.up") {
-                                    move(reach.host, by: -1)
+                                    move(reach.host, .upward)
                                 }
                                 .disabled(luned.reaches.first?.id == reach.id)
                                 Button("Move down", systemImage: "arrow.down") {
-                                    move(reach.host, by: 1)
+                                    move(reach.host, .downward)
                                 }
                                 .disabled(luned.reaches.last?.id == reach.id)
                                 Button("Remove", systemImage: "trash", role: .destructive) {
@@ -75,13 +75,20 @@ struct MachineView: View {
         }
     }
 
-    private func move(_ host: String, by delta: Int) {
+    private enum MoveDirection: Int {
+        case upward = -1
+        case downward = 1
+    }
+
+    private func move(_ host: String, _ direction: MoveDirection) {
         var hosts = luned.hosts
         guard let index = hosts.firstIndex(of: host) else { return }
-        let target = index + delta
-        guard target != index, hosts.indices.contains(target) else { return }
+        let target = index + direction.rawValue
+        guard hosts.indices.contains(target) else { return }
+        assert(hosts[index] != hosts[target])
         hosts.swapAt(index, target)
         luned.order(hosts)
+        assert(luned.hosts == hosts)
     }
 
     private func add() {
