@@ -155,8 +155,7 @@ pub enum Command {
         #[arg(
             long,
             value_enum,
-            help = "Agent harness for `--ship` or an issue: claude, pi, agy, or codex (flows do \
-                    not run on codex). Applies to this run only"
+            help = "Choose the harness for this ship flow or issue agent. Applies to this run only"
         )]
         harness: Option<start::StartHarness>,
         #[arg(
@@ -203,8 +202,8 @@ pub enum Command {
             long,
             value_enum,
             conflicts_with_all = ["ack", "post"],
-            help = "Agent harness: claude, pi, or agy (defaults to the harness picked last in \
-                    lune's menu; codex is not supported). Applies to this run only"
+            help = "Choose the harness for this review. Defaults to the harness picked last in \
+                    lune's menu"
         )]
         harness: Option<crate::step::StepHarness>,
         #[arg(
@@ -308,11 +307,7 @@ pub enum Command {
             help = "Run `lune flow start` in interactive mode instead of unattended"
         )]
         interactive: bool,
-        #[arg(
-            long,
-            value_enum,
-            help = "Agent harness for `lune flow start`: claude, pi, or agy"
-        )]
+        #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
         harness: Option<crate::step::StepHarness>,
         #[arg(
             long,

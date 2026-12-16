@@ -431,6 +431,7 @@ actions! {
     WorkSection,
     FlowsSection,
     ReviewsSection,
+    OrchestratorsSection,
     TalkOpen,
     TalkNew,
     TalkSpeaks,
@@ -1076,6 +1077,12 @@ impl Action {
                 &[
                     "sidebar", "tab", "findings", "post", "ack", "pull", "requests",
                 ],
+            ),
+            Action::OrchestratorsSection => sub(
+                Domain::Layout,
+                'o',
+                "Orchestrators section",
+                &["sidebar", "tab", "main", "projects", "agents"],
             ),
             Action::TalkOpen => sub(
                 Domain::Talk,

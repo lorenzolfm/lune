@@ -1537,25 +1537,45 @@ fn spawned(
     let token =
         ResumeToken::generate().map_err(|error| failed("no resume token generated", error))?;
     let (spec, ends, extra_vars, resume_guard) = match &opens.launch {
-        Launch::Direct { program, ends, env } => (
-            SpawnSpec {
-                cwd: opens.cwd.clone(),
-                program: program.program().to_owned(),
-                args: program.args().to_vec(),
-            },
-            *ends,
-            env.iter()
-                .map(|entry| (entry.name().to_owned(), entry.value().to_owned()))
-                .collect(),
-            None,
-        ),
+        Launch::Direct { program, ends, env } => {
+            let value = |name: &str| {
+                env.iter()
+                    .find(|entry| entry.name() == name)
+                    .map(|entry| std::ffi::OsString::from(entry.value()))
+                    .or_else(|| std::env::var_os(name))
+            };
+            let trust = crate::codex::worktree_arg(
+                opens.codex_worktree.as_ref(),
+                opens.cwd.as_ref(),
+                program.program(),
+                program.args(),
+                value,
+            );
+            let args = trust
+                .into_iter()
+                .chain(program.args().iter().cloned())
+                .collect();
+            (
+                SpawnSpec {
+                    cwd: opens.cwd.clone(),
+                    program: program.program().to_owned(),
+                    args,
+                },
+                *ends,
+                env.iter()
+                    .map(|entry| (entry.name().to_owned(), entry.value().to_owned()))
+                    .collect(),
+                None,
+            )
+        }
         Launch::ResumeInShell { shell, resume } => {
-            let prep = resume_exec::prepare(
+            let prep = resume_exec::prepare_in_worktree(
                 mux.runtime_dir.as_deref(),
                 &opens.cwd,
                 shell.path(),
                 shell.kind(),
                 resume,
+                opens.codex_worktree.as_ref(),
             )
             .map_err(Status::failed_precondition)?;
             (prep.spec, Ends::Closes, prep.vars, Some(prep.guard))
@@ -1630,6 +1650,7 @@ pub(crate) mod tests {
             .map(|arg| (*arg).to_owned())
             .collect();
         Opens {
+            codex_worktree: None,
             cwd: cwd("/"),
             launch: Launch::Direct {
                 program: crate::asked::DirectProgram::parse("argv", words).unwrap(),
@@ -1642,6 +1663,7 @@ pub(crate) mod tests {
     fn unstartable() -> Opens {
         let argv = vec!["/nonexistent/program".to_owned()];
         Opens {
+            codex_worktree: None,
             cwd: cwd("/"),
             launch: Launch::Direct {
                 program: crate::asked::DirectProgram::parse("argv", argv).unwrap(),

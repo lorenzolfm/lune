@@ -16,6 +16,7 @@ use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
 use crate::moonlight::MoonlightHue;
+use crate::unanswered::Explained;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -200,7 +201,7 @@ pub enum Reached {
     Reaching,
     Reached,
     Unreached {
-        why: String,
+        why: Explained,
         since: Option<SystemTime>,
     },
 }
@@ -350,6 +351,7 @@ impl FlowControl {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Flow {
+    pub harness: Option<Harness>,
     pub flow_name: String,
     pub badge: String,
     pub state: FlowState,
@@ -554,7 +556,7 @@ impl Telling {
                     let since = unreached
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
-                    let why = unreached.why.clone();
+                    let why = Explained::plain(unreached.why.clone());
                     let seat = seat(None, &[], &[], &[], unreached.projects.as_ref());
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
@@ -1035,6 +1037,9 @@ fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         Ok(api::FlowMode::Interactive)
     );
     Ok(Flow {
+        harness: lune_domain::agent::Harness::said(Some(said.harness))
+            .ok()
+            .map(Into::into),
         flow_name: flow_name.as_str().to_owned(),
         badge: said.badge.clone(),
         state,
@@ -1568,7 +1573,7 @@ mod tests {
             telling: Some(Arc::new(Telling::of(luned, host))),
         };
         let lost = Reached::Unreached {
-            why: "luned is out of reach".to_owned(),
+            why: Explained::plain("luned is out of reach"),
             since: None,
         };
         let direct = gathered(
@@ -2063,7 +2068,7 @@ mod tests {
             .map(|it| (it.name.as_str(), &it.reached))
             .collect();
         let unreached = Reached::Unreached {
-            why: "ssh ended".to_owned(),
+            why: Explained::plain("ssh ended"),
             since: None,
         };
         assert_eq!(
@@ -2141,7 +2146,10 @@ mod tests {
     #[test]
     fn a_worktree_flow_maps_badge_controls_and_pause_detail_onto_the_phone_model() {
         let mut wt = worktree_with(5, "fix", 9);
-        wt.flow = Some(paused(5));
+        wt.flow = Some(api::FlowSummary {
+            harness: api::Harness::Antigravity.into(),
+            ..paused(5)
+        });
         let host = api::Host {
             projects: Some(kept(vec![clone_of(vec![wt])])),
             ..api::Host::default()
@@ -2153,6 +2161,8 @@ mod tests {
         let WorktreeFlow::Active { flow } = &projects[0].holds.worktrees()[0].flow else {
             panic!("the worktree has an active flow");
         };
+        assert_eq!(flow.harness, Some(Harness::Antigravity));
+        assert_eq!(model.flows[0].flow.harness, flow.harness);
         assert_eq!(flow.flow_name, "default");
         assert_eq!(flow.badge, "paused");
         assert_eq!(

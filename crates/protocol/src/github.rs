@@ -543,6 +543,13 @@ impl PartialEq for GitHubPullPage {
 
 impl Eq for GitHubPullPage {}
 
+impl Hash for GitHubPullPage {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.repository().hash(state);
+        self.number().hash(state);
+    }
+}
+
 impl TryFrom<PullPage> for GitHubPullPage {
     type Error = String;
 

@@ -212,6 +212,16 @@ pub enum Command {
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    CanRemoveMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: oneshot::Sender<Result<MergedRow, String>>,
+    },
+    CloseMergedWorktree {
+        worktree: WorktreeId,
+        folder: Dir,
+        answer: Answering,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -232,6 +242,13 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MergedRow {
+    Ready,
+    Gone,
+    Keep,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1632,6 +1649,21 @@ impl Layouts {
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CanRemoveMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let _ = answer.send(self.can_remove_merged_worktree(worktree, &folder));
+            }
+            Command::CloseMergedWorktree {
+                worktree,
+                folder,
+                answer,
+            } => {
+                let changing = self.close_merged_worktree(worktree, &folder);
+                self.changing(changing, answer);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -2554,22 +2586,25 @@ impl Layouts {
         })
     }
 
-    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) {
+    fn trust_runs(&mut self, terminal: TerminalViewId, cwd: &Dir, runs: &RunsOwned) -> Option<Dir> {
         let (program, args) = match runs {
-            RunsOwned::Shell(_) => return,
+            RunsOwned::Shell(_) => return None,
             RunsOwned::Command { program, args, .. } => (program.as_str(), args.as_slice()),
             RunsOwned::ResumeInShell { argv, .. } => (argv.program(), argv.args()),
         };
-        let Some(harness) = crate::trust::TrustHarness::from_argv(program, args) else {
-            return;
-        };
-        let Some(target) = self.trust_target_for(terminal, cwd) else {
-            return;
-        };
+        if Path::new(program).ends_with("codex") {
+            return self
+                .trust_target_for(terminal, cwd)?
+                .worktree_root()
+                .cloned();
+        }
+        let harness = crate::trust::TrustHarness::from_argv(program, args)?;
+        let target = self.trust_target_for(terminal, cwd)?;
         if let Err(error) = self.trust.trust_folder(harness, &target) {
             self.troubles
                 .say(format!("trust for {program} in {}: {error}", cwd.as_str()));
         }
+        None
     }
 
     fn trust_target_for(
@@ -2638,8 +2673,8 @@ impl Layouts {
         if !self.calls.room() {
             return None;
         }
-        self.trust_runs(terminal, &cwd, &runs);
-        self.calls.make(terminal, cwd, runs, size)
+        let codex_worktree = self.trust_runs(terminal, &cwd, &runs);
+        self.calls.make(terminal, cwd, runs, codex_worktree, size)
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
@@ -2823,6 +2858,67 @@ impl Layouts {
         }
         self.forget_closed_project(project);
         self.forget_closed(&terminals);
+    }
+
+    fn can_remove_merged_worktree(
+        &self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<MergedRow, String> {
+        let Some((project, shown)) = self.kept()?.find(worktree) else {
+            return Ok(MergedRow::Gone);
+        };
+        if project.folder(worktree).as_ref() != Some(folder) {
+            return Ok(MergedRow::Keep);
+        }
+        for terminal in shown.layout().terminals() {
+            if !self.looked {
+                return Err("waiting for the terminal listing".to_owned());
+            }
+            let listed = self
+                .known
+                .get(&terminal.id())
+                .and_then(|known| self.listed.get(&known.key));
+            if !idle_for_cleanup(listed, terminal.runs(), &self.shell) {
+                return Ok(MergedRow::Keep);
+            }
+        }
+        Ok(MergedRow::Ready)
+    }
+
+    fn close_merged_worktree(
+        &mut self,
+        worktree: WorktreeId,
+        folder: &Dir,
+    ) -> Result<Changing, Failed> {
+        if self
+            .can_remove_merged_worktree(worktree, folder)
+            .map_err(Failed::NotKept)?
+            != MergedRow::Ready
+        {
+            return Ok(Changing::Done(Outcome::Done));
+        }
+        match std::fs::symlink_metadata(folder) {
+            Ok(_) => return Ok(Changing::Done(Outcome::Done)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failed::Refused(format!("cannot inspect {folder}: {error}"))),
+        }
+        let (project, shown) = self
+            .kept()
+            .map_err(Failed::NotKept)?
+            .find(worktree)
+            .expect("the matched row is still held");
+        let seen = shown
+            .layout()
+            .terminals()
+            .map(|terminal| terminal.id().view())
+            .collect();
+        match project.holds() {
+            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Folder(_) => {
+                self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
+            }
+        }
     }
 
     fn close_worktree(
@@ -7864,6 +7960,20 @@ fn laid(
     }
 }
 
+fn idle_for_cleanup(listed: Option<&server::Terminal>, saved: &Runs, shell: &Shell) -> bool {
+    let Some(listed) = listed else {
+        return matches!(saved, Runs::Shell);
+    };
+    match &listed.is {
+        Is::Ended { .. } => true,
+        Is::Running { viewers, .. } => {
+            *viewers == 0
+                && !runs_in_front(&listed.is)
+                && matches!(runs_of(listed, saved, shell), Runs::Shell)
+        }
+    }
+}
+
 fn runs_of(listed: &server::Terminal, before: &Runs, shell: &Shell) -> Runs {
     let Is::Running {
         root, front, doing, ..
@@ -8011,6 +8121,17 @@ mod tests {
         fs::write(&path, "").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let shell = Shell::of(path.into_os_string()).unwrap();
+        let idle = |listed: &server::Terminal| idle_for_cleanup(Some(listed), &Runs::Shell, &shell);
+        let mut prompt = running(Some((10, &["-xonsh"])), Some(Doing::Ready));
+        assert!(idle(&prompt));
+        let Is::Running { viewers, .. } = &mut prompt.is else {
+            unreachable!()
+        };
+        *viewers = 1;
+        assert!(!idle(&prompt));
+        assert!(!idle(&running(Some((10, &["nvim"])), None)));
+        assert!(!idle(&running(Some((20, &["bash"])), None)));
+        assert!(!idle(&running(None, Some(going(None)))));
         let before = command("htop");
         let of = |listed: &server::Terminal| runs_of(listed, &before, &shell);
         let claude = running(Some((20, &["claude"])), Some(going(Some("claude"))));

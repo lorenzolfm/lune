@@ -1,18 +1,19 @@
 use std::time::SystemTime;
 
+use lune_domain::agent::Harness;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
-use crate::moonlight;
 use crate::statusbar;
+use crate::{icons, moonlight};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, PullItem,
-    QuietFlowStatus, Reach, UsageView,
+    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
+    PullItem, QuietFlowStatus, Reach, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -82,6 +83,7 @@ impl RowKind {
 #[derive(Clone, Debug)]
 pub(super) struct RenderedRow {
     pub segs: Vec<Seg>,
+    harness: Option<Harness>,
     pub kind: RowKind,
 }
 
@@ -89,6 +91,7 @@ impl RenderedRow {
     fn decorative(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Decorative,
         }
     }
@@ -96,18 +99,24 @@ impl RenderedRow {
     fn passive(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Passive,
         }
     }
 
     fn jumpable(segs: Vec<Seg>, jump: Option<Jump>) -> RenderedRow {
         let kind = jump.map_or(RowKind::Passive, RowKind::Jump);
-        RenderedRow { segs, kind }
+        RenderedRow {
+            segs,
+            kind,
+            harness: None,
+        }
     }
 
     fn unfold(segs: Vec<Seg>, section: Section) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Unfold(section),
         }
     }
@@ -116,7 +125,7 @@ impl RenderedRow {
 #[derive(Clone, Debug)]
 pub(super) enum SectionBody {
     Rows(Vec<RenderedRow>),
-    Collapsed(String),
+    Collapsed(Line<'static>),
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +142,7 @@ impl SectionPlan {
         }
     }
 
-    fn collapsed(summary: String, viewport_rows: usize) -> SectionPlan {
+    fn collapsed(summary: Line<'static>, viewport_rows: usize) -> SectionPlan {
         SectionPlan {
             body: SectionBody::Collapsed(summary),
             viewport_rows,
@@ -149,10 +158,10 @@ impl SectionPlan {
     }
 
     #[must_use]
-    pub(super) fn collapsed_summary(&self) -> Option<&str> {
+    pub(super) fn collapsed_summary(&self) -> Option<&Line<'static>> {
         match &self.body {
             SectionBody::Rows(_) => None,
-            SectionBody::Collapsed(summary) => Some(summary.as_str()),
+            SectionBody::Collapsed(summary) => Some(summary),
         }
     }
 }
@@ -526,8 +535,8 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
     caps
 }
 
-fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
-    match section {
+fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
+    let summary = match section {
         Section::NeedsYou => {
             if view.needs.is_empty() {
                 "Nothing needs you".to_owned()
@@ -535,17 +544,22 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
                 format!("{} waiting", view.needs.len())
             }
         }
+        Section::Flows if view.flows.is_empty() => "no flows".to_owned(),
         Section::Flows => {
-            if view.flows.is_empty() {
-                "no flows".to_owned()
-            } else {
-                view.flows
-                    .iter()
-                    .take(3)
-                    .map(|item| format!("{} {}", item.flow.place.named(), item.flow.step))
-                    .collect::<Vec<_>>()
-                    .join(" · ")
+            let mut line = Line::default();
+            for (at, item) in view.flows.iter().take(3).enumerate() {
+                line.push_span(" ");
+                let separator = match item.flow.harness {
+                    Some(harness) => Span::styled(icons::harness(harness), text()),
+                    None => Span::styled(if at == 0 { " " } else { "·" }, mute()),
+                };
+                line.push_span(separator);
+                line.push_span(Span::styled(
+                    format!(" {} {}", item.flow.place.named(), item.flow.step),
+                    mute(),
+                ));
             }
+            return line;
         }
         Section::Agents => {
             if view.agents.is_empty() {
@@ -616,7 +630,8 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
                     .join(" · ")
             }
         }
-    }
+    };
+    Span::styled(format!("   {summary}"), mute()).into()
 }
 
 pub(super) fn draw_frame(
@@ -854,7 +869,7 @@ fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, bo
 enum NarrowLine<'a> {
     Heading {
         section: Section,
-        summary: Option<&'a str>,
+        summary: Option<&'a Line<'static>>,
     },
     Row {
         row: &'a RenderedRow,
@@ -948,7 +963,7 @@ fn draw_heading_rule(
     width: u16,
     title: &str,
     count: &str,
-    summary: Option<&str>,
+    summary: Option<&Line<'static>>,
     rule_style: Style,
 ) {
     let total_w = usize::from(width);
@@ -962,8 +977,8 @@ fn draw_heading_rule(
         used += 1 + count.width();
     }
     if let Some(summary) = summary {
-        spans.push(Span::styled(format!("   {summary}"), mute()));
-        used += 3 + summary.width();
+        spans.extend(summary.spans.iter().cloned());
+        used += summary.width();
     }
     if used < total_w {
         spans.push(Span::styled(" ", rule_style));
@@ -985,20 +1000,22 @@ fn draw_content_row(
     active: bool,
     pane_focused: bool,
 ) {
-    let marker = if active {
-        Span::styled(
-            "▸ ",
-            if pane_focused {
-                text().add_modifier(Modifier::BOLD)
-            } else {
-                mute()
-            },
-        )
+    let mut spans = Vec::with_capacity(row.segs.len() + 2);
+    let cursor = if active {
+        let style = if pane_focused {
+            text().add_modifier(Modifier::BOLD)
+        } else {
+            mute()
+        };
+        Span::styled("▸", style)
     } else {
-        Span::raw("  ")
+        Span::raw(" ")
     };
-    let mut spans = Vec::with_capacity(row.segs.len() + 1);
-    spans.push(marker);
+    if let Some(harness) = row.harness {
+        spans.extend([Span::styled(icons::harness(harness), text()), cursor]);
+    } else {
+        spans.extend([cursor, Span::raw(" ")]);
+    }
     for seg in &row.segs {
         spans.push(Span::styled(seg.text.clone(), seg.style));
     }
@@ -1290,7 +1307,11 @@ fn format_needs_row(
     if show_machine {
         segs.push(Seg::new(format!("  {}", item.machine), mute()));
     }
-    RenderedRow::jumpable(segs, item.jump.clone())
+    let mut row = RenderedRow::jumpable(segs, item.jump.clone());
+    if let NeedsKind::Flow(harness) = item.kind {
+        row.harness = harness;
+    }
+    row
 }
 
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
@@ -1383,7 +1404,9 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
-        out.push(RenderedRow::jumpable(segs, Some(item.flow.jump.clone())));
+        let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
+        row.harness = item.flow.harness;
+        out.push(row);
     }
     if hidden > 0 {
         out.push(fold_row(Section::Flows, format!("+ {hidden} more")));

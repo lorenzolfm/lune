@@ -81,6 +81,8 @@ impl<'a> Vars<'a> {
             "CLAUDE_CONFIG_DIR",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
+            "CODEX_EXEC_SERVER_URL",
+            "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
             "DBUS_SESSION_BUS_ADDRESS",
             "SSH_CONNECTION",
             "SSH_TTY",
@@ -376,7 +378,7 @@ if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$
     fi
     branch=$(git symbolic-ref --quiet HEAD) || exit 1
     branch=${branch#refs/heads/}
-elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ] && [ "$5" = -- ] && [ -n "$6" ]; then
+elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && { [ "$4" = "$viewed" ] || [ "$4" = state,url,headRefOid ]; } && [ "$5" = -- ] && [ -n "$6" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
         rm "$pulls/switch"
@@ -388,9 +390,13 @@ else
 fi
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
+finish_pr_view() {
+    echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
+    exit "$1"
+}
 if [ -f "$pulls/$branch.fails" ]; then
     echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2
-    exit 1
+    finish_pr_view 1
 fi
 said="$pulls/${GH_REPO:+$GH_REPO/}$branch.json"
 if [ ! -f "$said" ]; then
@@ -399,13 +405,14 @@ if [ ! -f "$said" ]; then
     refs/pull/*/head)
         number=${merge#refs/pull/}
         echo "GraphQL: Could not resolve to a PullRequest with the number of ${number%/head}." >&2
-        exit 1
+        finish_pr_view 1
         ;;
     esac
     echo "no pull requests found for branch \"$branch\"" >&2
-    exit 1
+    finish_pr_view 1
 fi
-exec cat "$said"
+cat "$said"
+finish_pr_view "$?"
 "#;
         shared_script(&bin.join("gh"), text);
         gh
@@ -436,6 +443,14 @@ exec cat "$said"
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn answered(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("answered")) {
+            Ok(answered) => answered.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh answered does not read: {error}"),
         }
     }
 
