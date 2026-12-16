@@ -301,6 +301,9 @@ enum RetryableGitHub {
         riders: Vec<StackedMember>,
     },
     PollPr,
+    PushIfAhead {
+        mark_ready: Option<PullPage>,
+    },
 }
 
 struct PendingGitHubRetry {
@@ -3020,6 +3023,10 @@ impl Actor {
                 self.dispatch_pr_poll(worktree, worker_tx, Some(github::client().pr_cache_ttl()));
                 return;
             }
+            RetryableGitHub::PushIfAhead { mark_ready } => FlowEffect::PushIfAhead {
+                worktree,
+                mark_ready,
+            },
         };
         if self
             .registry
@@ -3467,7 +3474,9 @@ impl Actor {
                                 Err(lune_domain::flows::StageGateFailure::Failed(why))
                             }
                         };
-                        FlowEvent::StagePostConditionsChecked(result)
+                        FlowEvent::StagePostConditionsChecked(
+                            result.map(|()| lune_domain::flows::StageGatePass::Clean),
+                        )
                     },
                 )
             }
@@ -3491,7 +3500,9 @@ impl Actor {
                                 Err(lune_domain::flows::StageGateFailure::Failed(why))
                             }
                         };
-                        FlowEvent::StagePostConditionsChecked(result)
+                        FlowEvent::StagePostConditionsChecked(
+                            result.map(|()| lune_domain::flows::StageGatePass::Clean),
+                        )
                     },
                 )
             }
@@ -3524,7 +3535,10 @@ impl Actor {
                 }
                 Vec::new()
             }
-            FlowEffect::PushIfAhead { worktree } => {
+            FlowEffect::PushIfAhead {
+                worktree,
+                mark_ready,
+            } => {
                 let generation = self.current_generation(worktree);
                 let dir = self.worktree_dir(worktree);
                 let replacing = self
@@ -3536,34 +3550,48 @@ impl Actor {
                     .registry
                     .get(worktree)
                     .is_some_and(FlowRun::is_waiting_for_network);
-                self.spawn_worker(
+                self.spawn_github_worker(
                     worktree,
                     generation,
-                    WorkerReport::Operation,
+                    RetryableGitHub::PushIfAhead {
+                        mark_ready: mark_ready.clone(),
+                    },
                     worker_tx,
                     move || {
-                        let result = dir.and_then(|dir| {
-                            let pushed = ops::retried_while_transient(
-                                || {
-                                    ops::push_if_ahead_replacing(
-                                        &dir,
-                                        replacing.as_ref(),
-                                        check_arrived,
-                                    )
-                                },
-                                thread::sleep,
-                            );
-                            if pushed.is_ok()
-                                && let Some(repo) = github::local_repository(&dir)
-                            {
-                                github::client().invalidate_repo(&repo);
+                        let dir = match dir {
+                            Ok(dir) => dir,
+                            Err(why) => {
+                                return Ok(FlowEvent::PushFinished {
+                                    result: Err(why),
+                                    now_secs: unix_now_secs(),
+                                });
                             }
-                            pushed
-                        });
-                        FlowEvent::PushFinished {
+                        };
+                        let mut result = ops::retried_while_transient(
+                            || {
+                                ops::push_if_ahead_replacing(
+                                    &dir,
+                                    replacing.as_ref(),
+                                    check_arrived,
+                                )
+                            },
+                            thread::sleep,
+                        );
+                        if result.is_ok()
+                            && let Some(page) = mark_ready.as_ref()
+                            && let Err(why) = ops::mark_pr_ready_checked(&dir, page)?
+                        {
+                            result = Err(why);
+                        }
+                        if result.is_ok()
+                            && let Some(repo) = github::local_repository(&dir)
+                        {
+                            github::client().invalidate_repo(&repo);
+                        }
+                        Ok(FlowEvent::PushFinished {
                             result,
                             now_secs: unix_now_secs(),
-                        }
+                        })
                     },
                 )
             }
@@ -5205,8 +5233,8 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use lune_domain::flows::{
-        FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageKind,
-        StageSpec,
+        FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageGatePass,
+        StageKind, StageSpec,
     };
     use lune_domain::projects::ProjectId;
 
@@ -5628,6 +5656,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::Implement {
                         prompt: "build it".to_owned(),
+                        pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
                     &h.worker_tx,
@@ -5770,6 +5799,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::Implement {
                         prompt: "build it".to_owned(),
+                        pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
                     &h.worker_tx,
@@ -6459,7 +6489,10 @@ mod tests {
             &h.worker_tx,
         );
         let _checked_in_a_folder_with_no_git = h.next_worker_event();
-        let passed = worker_done(&h, FlowEvent::StagePostConditionsChecked(Ok(())));
+        let passed = worker_done(
+            &h,
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+        );
         h.actor.handle_worker_done(passed, &h.worker_tx);
         assert_eq!(h.open_the_step(), view(502));
         assert_eq!(
@@ -6810,7 +6843,9 @@ mod tests {
         let checked = h.next_worker_done();
         assert_eq!(h.actor.workers_active.load(Ordering::SeqCst), WORKERS_MAX);
         let passed = WorkerDone {
-            report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(()))),
+            report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                StageGatePass::Clean,
+            ))),
             ..checked
         };
         h.actor.handle_worker_done(passed, &h.worker_tx);
@@ -7774,6 +7809,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "Implement the widget".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
                 &h.worker_tx,
@@ -7808,7 +7844,10 @@ mod tests {
             &h.worker_tx,
         );
         let _ = h.next_worker_done();
-        let checked = worker_done(&h, FlowEvent::StagePostConditionsChecked(Ok(())));
+        let checked = worker_done(
+            &h,
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+        );
         h.actor.handle_worker_done(checked, &h.worker_tx);
         let review_view = h.open_the_step();
         let review_argv = lune_waits::heard("review skill step opens", &h.opened_argv);
@@ -7948,6 +7987,7 @@ mod tests {
 
         let implement = AgentStage::Implement {
             prompt: lune_domain::flows::ImplementPrompt::parse("add feature".to_owned()).unwrap(),
+            pr: lune_domain::flows::PrOpening::Draft,
         };
         for harness in FlowHarness::ALL {
             let steps = [
@@ -8445,6 +8485,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
                 &h.worker_tx,
@@ -8559,7 +8600,9 @@ mod tests {
             WorkerDone {
                 worktree: wt(1),
                 generation: retry_gen,
-                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(()))),
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                    StageGatePass::Clean,
+                ))),
                 slot: None,
             },
             t0 + 6,
@@ -8596,6 +8639,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
                 &h.worker_tx,
