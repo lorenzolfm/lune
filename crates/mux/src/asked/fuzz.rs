@@ -143,6 +143,7 @@ fn corpus() -> Vec<Vec<u8>> {
     for new_terminal in [
         api::NewTerminalRequest {
             opens: Some(api::Opens {
+                codex_worktree: None,
                 cwd: "/tmp".to_owned(),
                 launch: Some(api::opens::Launch::Direct(api::opens::Direct {
                     program: Some(api::Program {
@@ -160,6 +161,7 @@ fn corpus() -> Vec<Vec<u8>> {
         },
         api::NewTerminalRequest {
             opens: Some(api::Opens {
+                codex_worktree: None,
                 cwd: "/tmp".to_owned(),
                 launch: Some(api::opens::Launch::ResumeInShell(
                     api::opens::ResumeInShell {

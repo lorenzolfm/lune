@@ -232,7 +232,11 @@ pub(crate) const MOVES: [(Label, &str); 14] = [
     (Label::code(KeyCode::Esc), "Cancel pending"),
 ];
 
-pub(crate) const SECTION_KEYS: [(Label, &str); 7] = [
+pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
+    (
+        Label::char(FILTER_PROJECT),
+        "Filter by project or clear filter",
+    ),
     (Label::char(Section::Work.key()), "Work"),
     (Label::char(Section::Flows.key()), "Flows"),
     (Label::char(Section::Reviews.key()), "Reviews"),
@@ -335,6 +339,8 @@ const TACKLE: &str = "Tackle";
 
 pub const NO_LINK: &str = "no pull request or issue on this row";
 
+const FILTER_PROJECT: char = 'p';
+
 const GO_LEAD: char = SidebarChord::Go.lead().get();
 const FOLD_LEAD: char = SidebarChord::Fold.lead().get();
 const CLOSE_LEAD: char = SidebarChord::Close.lead().get();
@@ -351,6 +357,7 @@ pub enum Top {
     Insert,
     Menu,
     AllKeys,
+    FilterProject,
     Section(Section),
     Command(Command),
 }
@@ -361,6 +368,7 @@ impl Top {
             return Some(Top::Section(section));
         }
         match key {
+            FILTER_PROJECT => Some(Top::FilterProject),
             'j' => Some(Top::Move(1)),
             'k' => Some(Top::Move(-1)),
             GO_LEAD => Some(Top::Chord(SidebarChord::Go)),
@@ -2924,8 +2932,14 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
-            Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
+            Action::ReadAloud
+            | Action::PauseAloud
+            | Action::StopAloud
+            | Action::ReadFaster
+            | Action::ReadSlower
+            | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
             Action::ShowTabs => {
                 if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
@@ -6097,6 +6111,7 @@ const fn mode_chord_covered(action: Action) -> bool {
             | Action::Grow
             | Action::Shrink
             | Action::ReadAloud
+            | Action::PauseAloud
             | Action::StopAloud
             | Action::Dictate
     )
@@ -6186,6 +6201,7 @@ impl AllKeys {
             chord_row(actions::GROW, "Layout: Grow (Normal)"),
             chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
+            chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),

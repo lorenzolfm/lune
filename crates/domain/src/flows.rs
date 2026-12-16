@@ -10,7 +10,8 @@ use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::FlowHarness;
-use crate::projects::{ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
+use crate::git::{OsDir, ShortBranch};
+use crate::projects::{Dir, ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
 use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
 
 pub const STAGES_MAX: usize = 16;
@@ -59,6 +60,16 @@ pub const PR_UNKNOWN_GAP_SECS_MAX: u64 = PR_INDEX_SECS_MAX / PR_UNKNOWN_SNAPSHOT
 
 pub const CHECKS_WAIT_SECS_MAX: u64 = STEP_TIMEOUT_SECS_MAX;
 
+pub const NETWORK_WAIT_INITIAL_SECS: u64 = 5;
+
+pub const NETWORK_WAIT_STEP_MAX_SECS: u64 = 60;
+
+pub const NETWORK_WAIT_MAX_SECS: u64 = 15 * 60;
+
+pub const NETWORK_RETRY_ATTEMPTS_MAX: u32 = 64;
+
+pub const DAEMON_RESTART_RESUMES_MAX: u32 = 3;
+
 pub const NAME_BYTES_MAX: usize = 64;
 
 pub const PROMPT_BYTES_MAX: usize = 64 * 1024;
@@ -74,6 +85,8 @@ pub const STEP_SAID_BYTES_MAX: usize = REASON_BYTES_MAX;
 pub const STEP_FAILURE_BYTES_MAX: usize = 8 * STEP_SAID_BYTES_MAX;
 
 pub const STEP_SAID_NOTHING: &str = "it gave no reason";
+
+pub const STEP_SUBJECT_ENV: &str = "LUNE_FLOW_STEP_SUBJECT";
 
 pub const STEP_STAMP_ENV: &str = "LUNE_FLOW_STEP_STAMP";
 
@@ -94,6 +107,8 @@ const ADVICE_LEAD: &str = "; ";
 const PAGE_LEAD: &str = " · ";
 
 const CONTINUE_ADVICE: &str = "resume to continue the same session, or retry to start over";
+
+const RESOLVE_REBASE_ADVICE: &str = "once the rebase is complete, resume to verify and push it";
 
 const REPEATED_ADVICE: &str = "resuming changed nothing; retry the step or take over";
 
@@ -140,6 +155,11 @@ const _: () = assert!(PR_INDEX_SECS_MAX < CHECKS_WAIT_SECS_MAX);
 const _: () = assert!(PR_UNKNOWN_SNAPSHOTS_MIN > 1);
 const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX > 0);
 const _: () = assert!(PR_UNKNOWN_GAP_SECS_MAX < PR_INDEX_SECS_MAX);
+const _: () = assert!(NETWORK_WAIT_INITIAL_SECS > 0);
+const _: () = assert!(NETWORK_WAIT_INITIAL_SECS <= NETWORK_WAIT_STEP_MAX_SECS);
+const _: () = assert!(NETWORK_WAIT_STEP_MAX_SECS < NETWORK_WAIT_MAX_SECS);
+const _: () = assert!(NETWORK_RETRY_ATTEMPTS_MAX > 0);
+const _: () = assert!(DAEMON_RESTART_RESUMES_MAX >= 1);
 const _: () = assert!(NAME_BYTES_MAX > 0);
 const _: () = assert!(PROMPT_BYTES_MAX > 0);
 const _: () = assert!(STEP_PROMPT_BYTES_MAX >= PROMPT_BYTES_MAX);
@@ -148,6 +168,7 @@ const _: () = assert!(SESSION_ID_BYTES_MAX > 0);
 const _: () = assert!(STEP_SAID_BYTES_MAX > ELLIPSIS.len());
 const _: () = assert!(STEP_SAID_BYTES_MAX >= STEP_SAID_NOTHING.len());
 const _: () = assert!(STEP_FAILURE_BYTES_MAX >= 6 * STEP_SAID_BYTES_MAX + 64);
+const _: () = assert!(STEP_SUBJECT_ENV.len() <= lune_protocol::MUX_ENV_NAME_BYTES_MAX);
 const _: () = assert!(STEP_STAMP_ENV.len() <= lune_protocol::MUX_ENV_NAME_BYTES_MAX);
 const _: () = assert!(STEP_STAMP_BYTES_MAX >= 10 + 1 + 20 + 1 + 20);
 const _: () = assert!(BADGE_BYTES_MAX > NAME_BYTES_MAX);
@@ -183,6 +204,7 @@ const _: () = {
     }
 };
 const _: () = assert!(CONTINUE_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(RESOLVE_REBASE_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
@@ -1335,6 +1357,12 @@ pub enum RunStageKind {
     Land,
 }
 
+impl RunStageKind {
+    fn can_skip(&self) -> bool {
+        matches!(self, Self::Agent(_) | Self::Review(ReviewStage::Audit(_)))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum AgentStage {
@@ -2330,6 +2358,7 @@ pub enum Blocker {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrSnapshot {
+    pub location: CheckoutLocation,
     pub url: PullPage,
     pub state: PrState,
     pub head_oid: GitOid,
@@ -2337,6 +2366,12 @@ pub struct PrSnapshot {
     pub mergeable: Mergeable,
     pub merge_state: MergeStateStatus,
     pub checks: Option<Checks>,
+}
+
+impl PrSnapshot {
+    fn matches_checkout(&self, checkout: &LandingCheckout) -> bool {
+        self.location == checkout.location && self.head_oid == checkout.head
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2380,11 +2415,58 @@ pub enum MergeOutcome {
     Failed(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmittedMerge {
+    #[serde(with = "pull_page")]
+    pub pr: PullPage,
+    #[serde(with = "git_oid")]
+    pub head: GitOid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutLocation {
+    #[serde(with = "checkout_folder")]
+    pub folder: Dir,
+    pub common_dir: OsDir,
+    pub branch: ShortBranch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingCheckout {
+    pub location: CheckoutLocation,
+    #[serde(with = "git_oid")]
+    pub head: GitOid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergedCleanup {
+    Confirm {
+        checkout: LandingCheckout,
+        submitted: SubmittedMerge,
+    },
+    Remove(LandingCheckout),
+    DeleteBranch(LandingCheckout),
+    CloseRow(#[serde(with = "checkout_folder")] Dir),
+}
+
+impl MergedCleanup {
+    #[must_use]
+    pub fn folder(&self) -> &Dir {
+        match self {
+            Self::Confirm { checkout, .. }
+            | Self::Remove(checkout)
+            | Self::DeleteBranch(checkout) => &checkout.location.folder,
+            Self::CloseRow(folder) => folder,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BatchStackOutcome {
     Stacked {
         stack_head: GitOid,
-        included: Vec<StackedMember>,
+        leader_checkout: LandingCheckout,
+        included: Vec<(StackedMember, LandingCheckout)>,
         excluded: Vec<WorktreeId>,
     },
     LeaderConflict,
@@ -2433,11 +2515,11 @@ pub enum FlowEvent {
     },
     StagePostConditionsChecked(Result<(), StageGateFailure>),
     PushFinished {
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
     },
     LeasePushFinished {
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
     },
     RemoteHeadReconciled {
@@ -3245,6 +3327,8 @@ pub enum LandState {
         settle_skipped: bool,
         #[serde(default)]
         unknown_streak: Option<UnknownStreak>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_name: Option<String>,
         turn: PushTurn,
     },
     WaitingTurn {
@@ -3534,12 +3618,244 @@ const GITHUB_RATE_LIMIT_MARKERS: [&str; 4] = [
     "abuse detection mechanism",
 ];
 
+const NETWORK_FAILURE_EXCLUSIONS: [&str; 28] = [
+    "permission denied",
+    "publickey",
+    "authentication failed",
+    "bad credentials",
+    "not logged in",
+    "gh auth login",
+    "host key verification failed",
+    "could not read username",
+    "terminal prompts disabled",
+    "repository not found",
+    "without `workflow` scope",
+    "without workflow scope",
+    "http 401",
+    "http 403",
+    "returned error: 401",
+    "returned error: 403",
+    "401 unauthorized",
+    "403 forbidden",
+    "! [rejected]",
+    "! [remote rejected]",
+    "(stale info)",
+    "(fetch first)",
+    "(non-fast-forward)",
+    "no pull requests found",
+    "could not resolve to a pullrequest",
+    "no such pull request",
+    "git status ",
+    "git rev-parse ",
+];
+
+const LOCAL_GIT_EXCLUSIONS: [&str; 8] = [
+    "git merge-tree ",
+    "git merge-base ",
+    "git diff-tree ",
+    "git update-ref ",
+    "git commit-tree ",
+    "git config ",
+    "git branch ",
+    "git rebase ",
+];
+
+const NETWORK_FAILURE_MARKERS: [&str; 35] = [
+    "did not answer in time",
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "operation timed out",
+    "connection closed",
+    "connection aborted",
+    "network is unreachable",
+    "network is down",
+    "no route to host",
+    "host is unreachable",
+    "host is down",
+    "failed to connect to ",
+    "couldn't connect to server",
+    "could not connect to server",
+    "error connecting to ",
+    "could not resolve host",
+    "temporary failure in name resolution",
+    "no such host",
+    "name or service not known",
+    "nodename nor servname provided",
+    "no address associated with hostname",
+    "could not resolve proxy",
+    "server misbehaving",
+    "tls handshake timeout",
+    "i/o timeout",
+    "context deadline exceeded",
+    "client.timeout",
+    "broken pipe",
+    "unexpected disconnect",
+    "the remote end hung up unexpectedly",
+    "unexpected eof",
+    "early eof",
+    "ssl_connect",
+    "ssl_read",
+];
+
+fn has_transport_eof(lower: &str) -> bool {
+    lower.ends_with(": eof")
+        || lower.contains(": eof\n")
+        || lower.contains(": eof;")
+        || lower.contains(": eof)")
+}
+
 #[must_use]
 pub fn is_github_rate_limit(said: &str) -> bool {
     let said = said.to_ascii_lowercase();
     GITHUB_RATE_LIMIT_MARKERS
         .iter()
         .any(|marker| said.contains(marker))
+}
+
+#[must_use]
+pub fn is_network_failure(said: &str) -> bool {
+    if is_github_rate_limit(said) {
+        return false;
+    }
+    let lower = said.to_ascii_lowercase();
+    if NETWORK_FAILURE_EXCLUSIONS
+        .iter()
+        .chain(LOCAL_GIT_EXCLUSIONS.iter())
+        .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    if lower.contains("gnutls recv error") || has_transport_eof(&lower) {
+        return true;
+    }
+    NETWORK_FAILURE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+#[must_use]
+pub const fn network_wait_delay_secs(attempts: u32) -> u64 {
+    assert!(attempts >= 1, "network wait counts from its first failure");
+    let shift = attempts.saturating_sub(1);
+    let capped_shift = if shift > 6 { 6 } else { shift };
+    let doubled = NETWORK_WAIT_INITIAL_SECS.saturating_mul(1u64 << capped_shift);
+    let delay = if doubled > NETWORK_WAIT_STEP_MAX_SECS {
+        NETWORK_WAIT_STEP_MAX_SECS
+    } else {
+        doubled
+    };
+    assert!(delay >= NETWORK_WAIT_INITIAL_SECS);
+    assert!(delay <= NETWORK_WAIT_STEP_MAX_SECS);
+    delay
+}
+
+#[must_use]
+pub fn format_wait_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "NetworkWaitOnDisk")]
+pub struct NetworkWait {
+    started_at_secs: u64,
+    retry_at_secs: u64,
+    attempts: u32,
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkWaitOnDisk {
+    started_at_secs: u64,
+    retry_at_secs: u64,
+    attempts: u32,
+    why: String,
+}
+
+impl TryFrom<NetworkWaitOnDisk> for NetworkWait {
+    type Error = String;
+
+    fn try_from(said: NetworkWaitOnDisk) -> Result<NetworkWait, String> {
+        if said.attempts == 0 || said.attempts > NETWORK_RETRY_ATTEMPTS_MAX {
+            return Err(format!(
+                "a network wait counts {} attempts, outside 1..={NETWORK_RETRY_ATTEMPTS_MAX}",
+                said.attempts
+            ));
+        }
+        if said.retry_at_secs < said.started_at_secs {
+            return Err(format!(
+                "a network wait retries at {}s, before it started at {}s",
+                said.retry_at_secs, said.started_at_secs
+            ));
+        }
+        if said.retry_at_secs - said.started_at_secs > NETWORK_WAIT_MAX_SECS {
+            return Err(format!(
+                "a network wait retries {}s after it started, exceeding {NETWORK_WAIT_MAX_SECS}s",
+                said.retry_at_secs - said.started_at_secs
+            ));
+        }
+        if said.why.trim().is_empty() {
+            return Err("a network wait gives no reason".to_owned());
+        }
+        if said.why.len() > REASON_BYTES_MAX {
+            return Err(format!(
+                "a network wait reason is {} bytes, exceeding {REASON_BYTES_MAX}",
+                said.why.len()
+            ));
+        }
+        Ok(NetworkWait {
+            started_at_secs: said.started_at_secs,
+            retry_at_secs: said.retry_at_secs,
+            attempts: said.attempts,
+            why: said.why,
+        })
+    }
+}
+
+impl NetworkWait {
+    #[must_use]
+    pub const fn started_at_secs(&self) -> u64 {
+        self.started_at_secs
+    }
+
+    #[must_use]
+    pub const fn retry_at_secs(&self) -> u64 {
+        self.retry_at_secs
+    }
+
+    #[must_use]
+    pub const fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    #[must_use]
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    #[must_use]
+    pub const fn is_due(&self, now_secs: u64) -> bool {
+        now_secs >= self.retry_at_secs
+    }
 }
 
 #[must_use]
@@ -3577,10 +3893,12 @@ pub enum PauseReason {
     MergeFailed,
     GitHubRateLimited,
     TrustPrompt,
+    NetworkFailed,
+    DaemonRestartAttemptsExhausted,
 }
 
 impl PauseReason {
-    pub const ALL: [PauseReason; 24] = [
+    pub const ALL: [PauseReason; 26] = [
         PauseReason::UserPaused,
         PauseReason::DaemonRestarted,
         PauseReason::StepFailed,
@@ -3605,6 +3923,8 @@ impl PauseReason {
         PauseReason::MergeFailed,
         PauseReason::GitHubRateLimited,
         PauseReason::TrustPrompt,
+        PauseReason::NetworkFailed,
+        PauseReason::DaemonRestartAttemptsExhausted,
     ];
 
     #[must_use]
@@ -3634,6 +3954,8 @@ impl PauseReason {
             PauseReason::MergeFailed => "merge failed",
             PauseReason::GitHubRateLimited => "GitHub rate limit",
             PauseReason::TrustPrompt => "trust prompt",
+            PauseReason::NetworkFailed => "network failed",
+            PauseReason::DaemonRestartAttemptsExhausted => "restart limit reached",
         }
     }
 
@@ -3712,6 +4034,10 @@ impl PauseReason {
                 Remedy::TakeOver,
                 "take over to answer the trust prompt, or retry",
             ),
+            PauseReason::NetworkFailed => (Remedy::Resume, "resume once the network is back"),
+            PauseReason::DaemonRestartAttemptsExhausted => {
+                (Remedy::Resume, "resume to allow more tries")
+            }
         }
     }
 
@@ -3792,6 +4118,10 @@ impl PauseReason {
             PauseReason::MergeFailed => api::FlowPauseReason::MergeFailed,
             PauseReason::GitHubRateLimited => api::FlowPauseReason::GithubRateLimited,
             PauseReason::TrustPrompt => api::FlowPauseReason::TrustPrompt,
+            PauseReason::NetworkFailed => api::FlowPauseReason::NetworkFailed,
+            PauseReason::DaemonRestartAttemptsExhausted => {
+                api::FlowPauseReason::DaemonRestartAttemptsExhausted
+            }
         }
     }
 
@@ -3837,7 +4167,9 @@ impl PauseReason {
             | PauseReason::FixChecksAttemptsExhausted
             | PauseReason::PushFailed
             | PauseReason::MergeFailed
-            | PauseReason::TrustPrompt => true,
+            | PauseReason::TrustPrompt
+            | PauseReason::NetworkFailed
+            | PauseReason::DaemonRestartAttemptsExhausted => true,
         }
     }
 }
@@ -4153,6 +4485,10 @@ impl PauseState {
             {
                 (Remedy::Resume, TAKEN_OVER_LIMIT_ADVICE)
             }
+            PauseBody::Stopped {
+                resumes: StoppedResumes::ResolveRebase { .. },
+                ..
+            } if self.reason == PauseReason::StepFailed => (Remedy::Resume, RESOLVE_REBASE_ADVICE),
             PauseBody::Stopped { .. } => self.reason.remedy(),
         }
     }
@@ -4215,6 +4551,8 @@ impl PauseState {
                 | PauseReason::AuthFailed
                 | PauseReason::TrustPrompt
                 | PauseReason::GitHubRateLimited
+                | PauseReason::NetworkFailed
+                | PauseReason::DaemonRestartAttemptsExhausted
         );
         !bidden && !self.holds_paused_view() && is_github_rate_limit(text)
     }
@@ -5488,6 +5826,20 @@ impl FlowSummary {
         self.detail = Some(clamp_reason(detail));
         self
     }
+
+    #[must_use]
+    pub fn waiting_for_network(mut self, detail: &str) -> FlowSummary {
+        let badge = format!("{} waiting for network", self.step);
+        assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+        let clamped = clamp_reason(detail);
+        assert!(
+            clamped.len() <= REASON_BYTES_MAX,
+            "a summary detail fits its bound"
+        );
+        self.badge = badge;
+        self.detail = Some(clamped);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5569,6 +5921,22 @@ pub struct FlowRun {
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
     batch_pushed_head: Option<GitOid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_checkout: Option<LandingCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_cleanup: Option<MergedCleanup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_wait: Option<NetworkWait>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    daemon_restart_attempts: u32,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes a reference"
+)]
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Deserialize)]
@@ -5601,6 +5969,16 @@ struct FlowRunOnDisk {
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt")]
     batch_pushed_head: Option<GitOid>,
+    #[serde(default)]
+    local_checkout: Option<LandingCheckout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_cleanup: Option<MergedCleanup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_wait: Option<NetworkWait>,
+    #[serde(default)]
+    daemon_restart_attempts: u32,
+    #[serde(default, rename = "landing_checkout")]
+    _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
 
 impl TryFrom<FlowRunOnDisk> for FlowRun {
@@ -5666,6 +6044,10 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             heals: said.heals,
             resumed: said.resumed,
             batch_pushed_head: said.batch_pushed_head,
+            local_checkout: said.local_checkout,
+            merged_cleanup: said.merged_cleanup,
+            network_wait: said.network_wait,
+            daemon_restart_attempts: said.daemon_restart_attempts,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -5807,6 +6189,10 @@ impl FlowRun {
             heals: Heals::default(),
             resumed: None,
             batch_pushed_head: None,
+            local_checkout: None,
+            merged_cleanup: None,
+            network_wait: None,
+            daemon_restart_attempts: 0,
         };
         run.assert_invariants();
         run
@@ -5970,6 +6356,124 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn network_wait(&self) -> Option<&NetworkWait> {
+        self.network_wait.as_ref()
+    }
+
+    #[must_use]
+    pub fn is_waiting_for_network(&self) -> bool {
+        self.network_wait.is_some()
+    }
+
+    fn phase_can_wait_for_network(&self) -> bool {
+        match &self.phase {
+            FlowPhase::CheckingStage(_) => matches!(
+                self.current_stage().kind,
+                RunStageKind::Agent(AgentStage::Implement { .. })
+            ),
+            FlowPhase::Landing(
+                LandState::Pushing { .. }
+                | LandState::PushingRebase { .. }
+                | LandState::Rebasing { .. }
+                | LandState::StackingBatch { .. }
+                | LandState::CheckingFixChecks { .. }
+                | LandState::Merging { .. }
+                | LandState::MergingBatch {
+                    riders: BatchMergeRiders::Intact(_),
+                    ..
+                },
+            ) => true,
+            FlowPhase::Landing(LandState::ReconcilingRemoteHead { base_name, .. }) => base_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty()),
+            FlowPhase::Landing(LandState::FetchingChecks { .. }) => self.last_pr_url.is_some(),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn network_retry_effect(&self, now_secs: u64) -> Option<FlowEffect> {
+        let wait = self.network_wait.as_ref()?;
+        if !wait.is_due(now_secs) {
+            return None;
+        }
+        Some(match &self.phase {
+            FlowPhase::CheckingStage(_) => FlowEffect::CheckStagePostConditions {
+                worktree: self.worktree,
+                require_open_pr: matches!(
+                    self.current_stage().kind,
+                    RunStageKind::Agent(AgentStage::Implement { .. })
+                ),
+            },
+            FlowPhase::Landing(LandState::Pushing { .. }) => FlowEffect::PushIfAhead {
+                worktree: self.worktree,
+            },
+            FlowPhase::Landing(LandState::PushingRebase { expected_head, .. }) => {
+                FlowEffect::PushForceWithLease {
+                    worktree: self.worktree,
+                    expected_head: expected_head.clone(),
+                }
+            }
+            FlowPhase::Landing(LandState::ReconcilingRemoteHead {
+                expected_head,
+                base_name,
+                ..
+            }) => FlowEffect::ReconcileRemoteHead {
+                worktree: self.worktree,
+                expected_head: expected_head.clone(),
+                base_name: base_name
+                    .clone()
+                    .expect("a reconciling network wait keeps its base branch"),
+            },
+            FlowPhase::Landing(LandState::Rebasing { .. }) => FlowEffect::RunRebase {
+                worktree: self.worktree,
+            },
+            FlowPhase::Landing(LandState::StackingBatch { turn, riders }) => {
+                FlowEffect::StackBatch {
+                    worktree: self.worktree,
+                    pr_url: turn.pr.clone(),
+                    riders: riders.clone(),
+                    replacing_head: self.batch_pushed_head.clone(),
+                }
+            }
+            FlowPhase::Landing(LandState::FetchingChecks { .. }) => FlowEffect::KeepChecks {
+                worktree: self.worktree,
+                pr_url: self
+                    .last_pr_url
+                    .clone()
+                    .expect("a check-fetch network wait knows its pull request"),
+            },
+            FlowPhase::Landing(LandState::CheckingFixChecks { expected_head, .. }) => {
+                FlowEffect::CheckFixChecksPostConditions {
+                    worktree: self.worktree,
+                    previous_head: expected_head.clone(),
+                }
+            }
+            FlowPhase::Landing(LandState::Merging {
+                expected_head,
+                turn,
+            }) => FlowEffect::MergePr {
+                worktree: self.worktree,
+                pr_url: turn.pr.clone(),
+                merge_method: self.policy.merge_method,
+                expected_head: expected_head.clone(),
+            },
+            FlowPhase::Landing(LandState::MergingBatch {
+                expected_head,
+                turn,
+                riders,
+            }) => FlowEffect::MergeBatch {
+                worktree: self.worktree,
+                pr_url: turn.pr.clone(),
+                merge_method: self.policy.merge_method,
+                expected_head: expected_head.clone(),
+                riders: riders.as_slice().to_vec(),
+            },
+            _ => unreachable!("only a network-retryable phase holds a network wait"),
+        })
+    }
+
+    #[must_use]
     pub fn last_pr_url(&self) -> Option<&PullPage> {
         self.phase
             .turn_ticket()
@@ -6087,6 +6591,24 @@ impl FlowRun {
                 self.merge_race_repolls
             ));
         }
+        if self.daemon_restart_attempts > DAEMON_RESTART_RESUMES_MAX {
+            return Err(format!(
+                "flow daemon_restart_attempts {} exceeds {DAEMON_RESTART_RESUMES_MAX}",
+                self.daemon_restart_attempts
+            ));
+        }
+        if self.merged_cleanup.is_some() && (!self.landing() || self.last_pr_url.is_none()) {
+            return Err(
+                "merged cleanup requires a landing stage and a known pull request".to_owned(),
+            );
+        }
+        if matches!(self.phase, FlowPhase::Done(FlowDone::Merged)) {
+            if self.local_checkout.is_some() {
+                return Err("a merged flow still holds a pre-merge checkout".to_owned());
+            }
+        } else if self.merged_cleanup.is_some() {
+            return Err("only a merged flow can remove a checkout or close its row".to_owned());
+        }
         self.validate_phase()
     }
 
@@ -6098,6 +6620,19 @@ impl FlowRun {
     #[must_use]
     pub fn holds_turn(&self) -> bool {
         self.phase.held_turn().is_some()
+    }
+
+    #[must_use]
+    pub fn merged_cleanup(&self) -> Option<&MergedCleanup> {
+        self.merged_cleanup.as_ref()
+    }
+
+    #[must_use]
+    pub fn recovers_missing_worktree(&self) -> bool {
+        matches!(
+            self.merged_cleanup,
+            Some(MergedCleanup::Remove(_) | MergedCleanup::DeleteBranch(_))
+        )
     }
 
     #[must_use]
@@ -6176,6 +6711,9 @@ impl FlowRun {
         let interactive = self.mode == FlowMode::Interactive;
         if let Some(step) = self.held_step() {
             validate_label("step name", step.view_name)?;
+        }
+        if self.network_wait.is_some() && !self.phase_can_wait_for_network() {
+            return Err("only a network operation phase can wait for the network".to_owned());
         }
         match &self.phase {
             FlowPhase::Queued { .. } => self.validate_queued(),
@@ -6260,14 +6798,18 @@ impl FlowRun {
         if self.rebase_attempts != 0
             || self.fix_checks_attempts != 0
             || self.merge_race_repolls != 0
+            || self.daemon_restart_attempts != 0
         {
-            return Err("a queued flow has not tried to land yet".to_owned());
+            return Err("a queued flow has not tried to land or restart yet".to_owned());
         }
         if self.heals != Heals::default() {
             return Err("a queued flow has not been healed yet".to_owned());
         }
         if self.batch_pushed_head.is_some() {
             return Err("a queued flow has not pushed a batch yet".to_owned());
+        }
+        if self.network_wait.is_some() {
+            return Err("a queued flow has not waited for the network yet".to_owned());
         }
         Ok(())
     }
@@ -6323,12 +6865,24 @@ impl FlowRun {
             LandState::ReconcilingRemoteHead {
                 expected_head,
                 observed_head,
+                base_name,
                 ..
             } => {
                 if expected_head == observed_head {
                     return Err(
                         "remote head reconciliation requires a differing observed head".to_owned(),
                     );
+                }
+                if base_name
+                    .as_deref()
+                    .is_some_and(|name| name.trim().is_empty())
+                {
+                    return Err(
+                        "a remote head reconciliation names an empty base branch".to_owned()
+                    );
+                }
+                if self.network_wait.is_some() && base_name.is_none() {
+                    return Err("a reconciling network wait must record its base branch".to_owned());
                 }
                 Ok(())
             }
@@ -6412,6 +6966,11 @@ impl FlowRun {
                         self.validate_stacked_riders(turn, riders)
                     }
                     BatchMergeRiders::Detached { remaining } => {
+                        if self.network_wait.is_some() {
+                            return Err(
+                                "a detached batch merge cannot wait for the network".to_owned()
+                            );
+                        }
                         if remaining.len() >= LAND_BATCH_MAX - 1 {
                             return Err(format!(
                                 "a detached batch merge must carry fewer than {} riders, not {}",
@@ -6453,9 +7012,17 @@ impl FlowRun {
                 validate_onto(onto)?;
                 self.validate_rebase_attempted()
             }
-            LandState::FetchingChecks { .. }
-            | LandState::FixingChecks { .. }
-            | LandState::CheckingFixChecks { .. } => self.validate_fix_checks_attempted(),
+            LandState::FetchingChecks { .. } => {
+                if self.network_wait.is_some() && self.last_pr_url.is_none() {
+                    return Err(
+                        "a check-fetch network wait must record its pull request".to_owned()
+                    );
+                }
+                self.validate_fix_checks_attempted()
+            }
+            LandState::FixingChecks { .. } | LandState::CheckingFixChecks { .. } => {
+                self.validate_fix_checks_attempted()
+            }
         }
     }
 
@@ -6551,6 +7118,7 @@ impl FlowRun {
         assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
         assert!(self.fix_checks_attempts <= self.policy.fix_checks_attempts_max);
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
+        assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         match &self.context {
             FlowContext::Ship => {}
@@ -6835,17 +7403,16 @@ impl FlowRun {
             FlowPhase::Paused(paused) => {
                 let (remedy, _) = paused.remedy();
                 let interactive = self.mode == FlowMode::Interactive;
-                let can_skip = !matches!(
-                    self.current_stage().kind,
-                    RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
-                );
                 let resumes = !paused.repeated;
                 let mut controls = vec![remedy.control()];
                 let rest = [
                     resumes.then_some(FlowControl::Resume),
                     (interactive && resumes).then_some(FlowControl::AutoRest),
                     Some(FlowControl::RetryStep),
-                    can_skip.then_some(FlowControl::SkipStep),
+                    self.current_stage()
+                        .kind
+                        .can_skip()
+                        .then_some(FlowControl::SkipStep),
                     Some(FlowControl::TakeOver),
                     (!paused.notice_dismissed).then_some(FlowControl::DismissNotice),
                     Some(FlowControl::Abort),
@@ -6879,6 +7446,33 @@ impl FlowRun {
         let stage = self.current_stage();
         let stage_label = stage.label.clone();
         let stage_skills = stage.skills();
+        if let Some(wait) = &self.network_wait {
+            let badge = format!("{step} waiting for network");
+            assert!(badge.len() <= BADGE_BYTES_MAX, "a badge fits its bound");
+            let detail = clamp_reason(&format!("waiting for network: {}", wait.why));
+            assert!(
+                detail.len() <= REASON_BYTES_MAX,
+                "a summary detail fits its bound"
+            );
+            return FlowSummary {
+                worktree: self.worktree,
+                flow_name: self.flow_name.clone(),
+                mode: self.mode,
+                harness: self.harness,
+                step,
+                stage_label,
+                stage_skills,
+                badge,
+                status: FlowStatus::Running,
+                detail: Some(detail),
+                active_view: self.active_view(),
+                resume_session: self.resume_session().cloned(),
+                controls: self.available_controls(),
+                past_steps: self.past_steps.clone(),
+                step_limits: self.policy.step_limits(),
+                landing: matches!(self.phase, FlowPhase::Landing(_)),
+            };
+        }
         let (badge, status, detail) = match &self.phase {
             FlowPhase::Queued { .. } => ("queued".to_owned(), FlowStatus::Queued, None),
             FlowPhase::Done(FlowDone::Merged) => ("merged".to_owned(), FlowStatus::Merged, None),
@@ -7007,10 +7601,29 @@ impl FlowRun {
     }
 
     fn handle(&mut self, event: FlowEvent) -> Vec<FlowEffect> {
-        self.handle_in_line(event, TurnAccess::Free)
+        let now_secs = match &event {
+            FlowEvent::PushFinished { now_secs, .. }
+            | FlowEvent::LeasePushFinished { now_secs, .. }
+            | FlowEvent::RemoteHeadReconciled { now_secs, .. }
+            | FlowEvent::PrSnapshot { now_secs, .. }
+            | FlowEvent::BatchStacked { now_secs, .. }
+            | FlowEvent::MergeFinished { now_secs, .. } => *now_secs,
+            _ => 0,
+        };
+        self.handle_in_line(event, now_secs, TurnAccess::Free)
     }
 
-    fn handle_in_line(&mut self, event: FlowEvent, turn_access: TurnAccess) -> Vec<FlowEffect> {
+    #[cfg(test)]
+    fn handle_at(&mut self, event: FlowEvent, now_secs: u64) -> Vec<FlowEffect> {
+        self.handle_in_line(event, now_secs, TurnAccess::Free)
+    }
+
+    fn handle_in_line(
+        &mut self,
+        event: FlowEvent,
+        now_secs: u64,
+        turn_access: TurnAccess,
+    ) -> Vec<FlowEffect> {
         self.assert_invariants();
         let shown = self.shown_step();
         let mut effects = Vec::new();
@@ -7032,31 +7645,50 @@ impl FlowRun {
                 self.on_terminal_exited(view, exit, failure.as_ref(), &mut effects);
             }
             FlowEvent::StagePostConditionsChecked(result) => {
-                self.on_stage_post_conditions(result, &mut effects);
+                self.on_stage_post_conditions(result, now_secs, &mut effects);
             }
-            FlowEvent::PushFinished { result, now_secs } => {
-                self.on_push_finished(result, now_secs, &mut effects);
+            FlowEvent::PushFinished {
+                result,
+                now_secs: pushed_at,
+            } => {
+                self.on_push_finished(result, pushed_at, &mut effects);
             }
-            FlowEvent::LeasePushFinished { result, now_secs } => {
-                self.on_lease_push_finished(result, now_secs, &mut effects);
+            FlowEvent::LeasePushFinished {
+                result,
+                now_secs: pushed_at,
+            } => {
+                self.on_lease_push_finished(result, pushed_at, &mut effects);
             }
-            FlowEvent::RemoteHeadReconciled { outcome, now_secs } => {
-                self.on_remote_head_reconciled(outcome, now_secs, &mut effects);
+            FlowEvent::RemoteHeadReconciled {
+                outcome,
+                now_secs: reconciled_at,
+            } => {
+                self.on_remote_head_reconciled(outcome, reconciled_at, &mut effects);
             }
-            FlowEvent::PrSnapshot { snapshot, now_secs } => {
-                self.on_pr_snapshot(snapshot, now_secs, turn_access, &mut effects);
+            FlowEvent::PrSnapshot {
+                snapshot,
+                now_secs: snap_at,
+            } => {
+                self.on_pr_snapshot(snapshot, snap_at, turn_access, &mut effects);
             }
-            FlowEvent::RebaseFinished(outcome) => self.on_rebase_finished(outcome, &mut effects),
+            FlowEvent::RebaseFinished(outcome) => {
+                self.on_rebase_finished(outcome, now_secs, &mut effects);
+            }
             FlowEvent::RebasePostConditionsChecked(result) => {
                 self.on_rebase_post_conditions(result, &mut effects);
             }
             FlowEvent::BatchStacked { .. } => {}
-            FlowEvent::ChecksFetched(result) => self.on_checks_fetched(result, &mut effects),
-            FlowEvent::FixChecksPostConditionsChecked(result) => {
-                self.on_fix_checks_post_conditions(result, &mut effects);
+            FlowEvent::ChecksFetched(result) => {
+                self.on_checks_fetched(result, now_secs, &mut effects);
             }
-            FlowEvent::MergeFinished { outcome, now_secs } => {
-                self.on_merge_finished(outcome, now_secs, &mut effects);
+            FlowEvent::FixChecksPostConditionsChecked(result) => {
+                self.on_fix_checks_post_conditions(result, now_secs, &mut effects);
+            }
+            FlowEvent::MergeFinished {
+                outcome,
+                now_secs: merged_at,
+            } => {
+                self.on_merge_finished(outcome, merged_at, &mut effects);
             }
             FlowEvent::PrMissing => self.on_pr_missing(&mut effects),
             FlowEvent::TakeOverOpened(confirmed) => self.on_take_over_opened(confirmed),
@@ -7260,8 +7892,10 @@ impl FlowRun {
     }
 
     fn enter_stage(&mut self, index: u32, effects: &mut Vec<FlowEffect>) {
+        self.network_wait = None;
         let offset = usize::try_from(index).expect("STAGES_MAX fits usize");
         if offset >= self.stages.len() {
+            self.daemon_restart_attempts = 0;
             match self.context {
                 FlowContext::Review(_) => {
                     self.phase = FlowPhase::Done(FlowDone::Reviewed);
@@ -7305,6 +7939,9 @@ impl FlowRun {
         if matches!(self.stages[offset].kind, RunStageKind::Land) {
             self.merge_race_repolls = 0;
         }
+        if index != self.stage_index {
+            self.daemon_restart_attempts = 0;
+        }
         let phase = self.entering().phase(offset, effects);
         self.stage_index = index;
         self.phase = phase;
@@ -7317,6 +7954,7 @@ impl FlowRun {
         expected_head: GitOid,
         effects: &mut Vec<FlowEffect>,
     ) {
+        self.network_wait = None;
         let pr_url = turn.pr.clone();
         self.phase = FlowPhase::Landing(LandState::Merging {
             expected_head: expected_head.clone(),
@@ -7331,6 +7969,7 @@ impl FlowRun {
     }
 
     fn pause(&mut self, paused: PauseState, effects: &mut Vec<FlowEffect>, urgent: bool) {
+        self.network_wait = None;
         let (paused, title, urgent) = if paused.hits_github_limit() {
             let title = "Flow waits for GitHub's rate limit".to_owned();
             (paused.into_github_limit_wait(), title, false)
@@ -7868,9 +8507,65 @@ impl FlowRun {
         }
     }
 
+    fn record_network_failure(&mut self, why: &str, now_secs: u64) -> Option<String> {
+        assert!(
+            self.phase_can_wait_for_network(),
+            "only a network-retryable phase records a network wait"
+        );
+        assert!(
+            is_network_failure(why),
+            "only a passing network failure waits for the network"
+        );
+        let clamped_why = clamp_reason(why);
+        match &mut self.network_wait {
+            None => {
+                let delay = network_wait_delay_secs(1).min(NETWORK_WAIT_MAX_SECS);
+                let retry_at_secs = now_secs.saturating_add(delay);
+                assert!(retry_at_secs >= now_secs);
+                assert!(retry_at_secs - now_secs <= NETWORK_WAIT_MAX_SECS);
+                self.network_wait = Some(NetworkWait {
+                    started_at_secs: now_secs,
+                    retry_at_secs,
+                    attempts: 1,
+                    why: clamped_why,
+                });
+                None
+            }
+            Some(wait) => {
+                let elapsed = now_secs.saturating_sub(wait.started_at_secs);
+                if elapsed >= NETWORK_WAIT_MAX_SECS || wait.attempts >= NETWORK_RETRY_ATTEMPTS_MAX {
+                    let tried = format_wait_duration(elapsed);
+                    let attempts = wait.attempts;
+                    self.network_wait = None;
+                    let detail = if elapsed > 0 {
+                        format!("network unavailable after trying for {tried}: {why}")
+                    } else {
+                        format!("network unavailable after {attempts} attempts: {why}")
+                    };
+                    return Some(detail);
+                }
+                let next_attempts = wait.attempts + 1;
+                let remaining = NETWORK_WAIT_MAX_SECS - elapsed;
+                let delay = network_wait_delay_secs(next_attempts).min(remaining).max(1);
+                let base = now_secs.max(wait.started_at_secs);
+                let deadline = wait.started_at_secs.saturating_add(NETWORK_WAIT_MAX_SECS);
+                let retry_at_secs = base.saturating_add(delay).min(deadline);
+                assert!(next_attempts >= 1);
+                assert!(next_attempts <= NETWORK_RETRY_ATTEMPTS_MAX);
+                assert!(retry_at_secs >= wait.started_at_secs);
+                assert!(retry_at_secs - wait.started_at_secs <= NETWORK_WAIT_MAX_SECS);
+                wait.attempts = next_attempts;
+                wait.retry_at_secs = retry_at_secs;
+                wait.why = clamped_why;
+                None
+            }
+        }
+    }
+
     fn on_stage_post_conditions(
         &mut self,
         result: Result<(), StageGateFailure>,
+        now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
         let FlowPhase::CheckingStage(step) = &self.phase else {
@@ -7879,6 +8574,7 @@ impl FlowRun {
         let step = step.clone();
         let (reason, detail) = match result {
             Ok(()) => {
+                self.network_wait = None;
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
                     &self.current_stage().kind
                 {
@@ -7903,6 +8599,7 @@ impl FlowRun {
                     && let Some(continuing) = step.clone().into_continuing()
                 {
                     if self.heals_once(Heal::NoPullRequest, &detail, effects) {
+                        self.network_wait = None;
                         self.continue_stage(
                             continuing.session_id,
                             Heal::NoPullRequest.nudge(),
@@ -7921,7 +8618,16 @@ impl FlowRun {
                 }
                 (PauseReason::NoPullRequest, detail)
             }
-            Err(StageGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
+            Err(StageGateFailure::Failed(why)) => {
+                if self.phase_can_wait_for_network() && is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::StepFailed, why)
+                }
+            }
         };
         let paused = step.paused_check_stage(reason, detail);
         self.pause(paused, effects, true);
@@ -7934,6 +8640,7 @@ impl FlowRun {
         turn: WaitTurn,
         effects: &mut Vec<FlowEffect>,
     ) {
+        self.network_wait = None;
         self.phase = FlowPhase::Landing(LandState::WaitingPr {
             expected_head,
             pushed_at_secs: now_secs,
@@ -7950,7 +8657,7 @@ impl FlowRun {
 
     fn on_push_finished(
         &mut self,
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -7959,12 +8666,22 @@ impl FlowRun {
         };
         let turn = turn.clone();
         match result {
-            Ok(head) => {
+            Ok(checkout) => {
+                let head = checkout.head.clone();
+                self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
                 self.wait_for_pr(head, now_secs, turn.into_wait(), effects);
             }
             Err(why) => {
-                let paused = PauseState::bare_restart(PauseReason::PushFailed, why);
+                let (reason, detail) = if is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::PushFailed, why)
+                };
+                let paused = PauseState::bare_restart(reason, detail);
                 self.pause(paused, effects, true);
             }
         }
@@ -7972,7 +8689,7 @@ impl FlowRun {
 
     fn on_lease_push_finished(
         &mut self,
-        result: Result<GitOid, String>,
+        result: Result<LandingCheckout, String>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -7985,13 +8702,23 @@ impl FlowRun {
         };
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match result {
-            Ok(head) => {
+            Ok(checkout) => {
+                let head = checkout.head.clone();
+                self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
                 self.wait_for_pr(head, now_secs, WaitTurn::Held(turn), effects);
             }
             Err(why) => {
+                let (reason, detail) = if is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::PushFailed, why)
+                };
                 let resumes = StoppedResumes::PushRebase { expected_head };
-                let paused = PauseState::stopped(PauseReason::PushFailed, why, resumes);
+                let paused = PauseState::stopped(reason, detail, resumes);
                 self.pause(paused, effects, true);
             }
         }
@@ -8009,21 +8736,32 @@ impl FlowRun {
             pushed_at_secs,
             settle_skipped,
             unknown_streak,
+            base_name,
             turn,
         }) = &self.phase
         else {
             return;
         };
-        let (expected_head, observed_head, pushed_at_secs, settle_skipped, unknown_streak, turn) = (
+        let (
+            expected_head,
+            observed_head,
+            pushed_at_secs,
+            settle_skipped,
+            unknown_streak,
+            has_base_name,
+            turn,
+        ) = (
             expected_head.clone(),
             observed_head.clone(),
             *pushed_at_secs,
             *settle_skipped,
             *unknown_streak,
+            base_name.is_some(),
             turn.clone(),
         );
         match outcome {
             RemoteHeadOutcome::MatchesLocal => {
+                self.network_wait = None;
                 let waited_secs = now_secs.saturating_sub(pushed_at_secs);
                 if waited_secs >= PR_INDEX_SECS_MAX {
                     let detail = format!(
@@ -8053,6 +8791,9 @@ impl FlowRun {
                 );
                 self.batch_pushed_head = None;
                 self.merge_race_repolls = 0;
+                if let Some(checkout) = &mut self.local_checkout {
+                    checkout.head = new_head.clone();
+                }
                 self.wait_for_pr(new_head, now_secs, turn.into_wait(), effects);
             }
             RemoteHeadOutcome::Diverged { remote_head } => {
@@ -8069,6 +8810,17 @@ impl FlowRun {
                 );
             }
             RemoteHeadOutcome::Failed(why) => {
+                if has_base_name && is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    self.pause(
+                        PauseState::bare_restart(PauseReason::NetworkFailed, exhausted),
+                        effects,
+                        true,
+                    );
+                    return;
+                }
                 let detail = format!(
                     "remote head {observed_head} differs from local head {expected_head}: {why}"
                 );
@@ -8131,6 +8883,31 @@ impl FlowRun {
         self.enter_stage(self.stage_index, effects);
     }
 
+    fn merged(
+        &mut self,
+        detail: String,
+        submitted: Option<&SubmittedMerge>,
+        effects: &mut Vec<FlowEffect>,
+    ) {
+        self.network_wait = None;
+        self.merged_cleanup = self.local_checkout.take().map(|checkout| match submitted {
+            Some(submitted) => MergedCleanup::Confirm {
+                checkout,
+                submitted: submitted.clone(),
+            },
+            None => MergedCleanup::Remove(checkout),
+        });
+        self.batch_pushed_head = None;
+        self.phase = FlowPhase::Done(FlowDone::Merged);
+        effects.push(FlowEffect::Alert {
+            worktree: self.worktree,
+            title: "Pull request merged".to_owned(),
+            detail,
+            urgent: false,
+            about: Alerted::Done(FlowDone::Merged),
+        });
+    }
+
     fn on_pr_ended_on_github(
         &mut self,
         snapshot: &PrSnapshot,
@@ -8140,21 +8917,32 @@ impl FlowRun {
             self.expects_pr_snapshots(),
             "only a flow awaiting its PR acts on a GitHub snapshot"
         );
-        assert!(
-            self.last_pr_url.is_some(),
-            "a flow records its pull request before handling a snapshot"
-        );
+        if !matches!(snapshot.state, PrState::Merged | PrState::Closed) {
+            return false;
+        }
+        let known = self
+            .phase
+            .turn_ticket()
+            .map(|turn| &turn.pr)
+            .or(self.last_pr_url.as_ref());
+        if known.is_some_and(|pr| {
+            !pr.same_repository(&snapshot.url) || pr.number() != snapshot.url.number()
+        }) {
+            self.pause_land_wait(
+                PauseReason::PullRequestHeadMismatch,
+                "the worktree now names a different pull request".to_owned(),
+                effects,
+            );
+            return true;
+        }
+        self.last_pr_url = Some(snapshot.url.clone());
         match snapshot.state {
             PrState::Merged => {
-                self.batch_pushed_head = None;
-                self.phase = FlowPhase::Done(FlowDone::Merged);
-                effects.push(FlowEffect::Alert {
-                    worktree: self.worktree,
-                    title: "Pull request merged".to_owned(),
-                    detail: snapshot.url.url().to_owned(),
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
+                self.local_checkout = self
+                    .local_checkout
+                    .take()
+                    .filter(|tip| snapshot.matches_checkout(tip));
+                self.merged(snapshot.url.url().to_owned(), None, effects);
                 true
             }
             PrState::Closed => {
@@ -8214,6 +9002,9 @@ impl FlowRun {
         if !self.expects_pr_snapshots() {
             return;
         }
+        if self.on_pr_ended_on_github(&snapshot, effects) {
+            return;
+        }
         if let FlowPhase::ConfirmingMerge {
             turn,
             expected_head,
@@ -8222,10 +9013,16 @@ impl FlowRun {
             let (turn, expected_head) = (turn.clone(), expected_head.clone());
             let same_repository = turn.pr.same_repository(&snapshot.url);
             let same_number = turn.pr.number() == snapshot.url.number();
-            self.last_pr_url = Some(snapshot.url.clone());
-            if self.on_pr_ended_on_github(&snapshot, effects) {
-                return;
+            if !same_repository
+                || !same_number
+                || self
+                    .local_checkout
+                    .as_ref()
+                    .is_some_and(|checkout| !snapshot.matches_checkout(checkout))
+            {
+                self.local_checkout = None;
             }
+            self.last_pr_url = Some(snapshot.url.clone());
             if same_repository && same_number {
                 self.phase = FlowPhase::ConfirmingMerge {
                     turn: TurnTicket {
@@ -8304,9 +9101,6 @@ impl FlowRun {
                 resumes: resumes.clone(),
                 turn: ticket.clone(),
             });
-            if self.on_pr_ended_on_github(&snapshot, effects) {
-                return;
-            }
             if turn_access == TurnAccess::Free {
                 self.start_rebase_resume(resumes, ticket, effects);
             }
@@ -8369,10 +9163,6 @@ impl FlowRun {
         self.set_waiting_turn(turn.clone());
         let url = snapshot.url.url().to_owned();
 
-        if self.on_pr_ended_on_github(&snapshot, effects) {
-            return;
-        }
-
         if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
             self.pause_land_wait(
                 PauseReason::PullRequestDraft,
@@ -8401,6 +9191,7 @@ impl FlowRun {
                 pushed_at_secs,
                 settle_skipped,
                 unknown_streak: unknown_streak_stored,
+                base_name: Some(snapshot.base_name.clone()),
                 turn: push_turn,
             });
             effects.push(FlowEffect::ReconcileRemoteHead {
@@ -8541,6 +9332,10 @@ impl FlowRun {
             }
             MergeStateStatus::Clean | MergeStateStatus::HasHooks => {
                 if may_take_turn {
+                    self.local_checkout = self
+                        .local_checkout
+                        .take()
+                        .filter(|tip| snapshot.matches_checkout(tip));
                     if !held_already {
                         self.rebase_attempts = 0;
                     }
@@ -8574,7 +9369,12 @@ impl FlowRun {
         }
     }
 
-    fn on_rebase_finished(&mut self, outcome: RebaseOutcome, effects: &mut Vec<FlowEffect>) {
+    fn on_rebase_finished(
+        &mut self,
+        outcome: RebaseOutcome,
+        now_secs: u64,
+        effects: &mut Vec<FlowEffect>,
+    ) {
         let FlowPhase::Landing(LandState::Rebasing { turn }) = &self.phase else {
             return;
         };
@@ -8583,6 +9383,7 @@ impl FlowRun {
         assert!(self.rebase_attempts <= self.policy.rebase_attempts_max);
         match outcome {
             RebaseOutcome::Already => {
+                self.network_wait = None;
                 self.phase = FlowPhase::Landing(LandState::Pushing {
                     turn: PushTurn::Held(turn),
                 });
@@ -8592,6 +9393,7 @@ impl FlowRun {
             }
             RebaseOutcome::Clean { new_head } => self.push_rebase(new_head, turn, effects),
             RebaseOutcome::Stopped { onto, prompt } => {
+                self.network_wait = None;
                 let view_name = rebase_view_name(self.rebase_attempts);
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
@@ -8609,6 +9411,18 @@ impl FlowRun {
                 });
             }
             RebaseOutcome::Failed(why) => {
+                if is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    let paused = PauseState::stopped(
+                        PauseReason::NetworkFailed,
+                        exhausted,
+                        StoppedResumes::Rebase,
+                    );
+                    self.pause(paused, effects, true);
+                    return;
+                }
                 let paused = PauseState::bare_restart(PauseReason::RebaseFailed, why);
                 self.pause(paused, effects, true);
             }
@@ -8625,7 +9439,10 @@ impl FlowRun {
         };
         let (onto, step, turn) = (onto.clone(), step.clone(), turn.clone());
         match result {
-            Ok(new_head) => self.push_rebase(new_head, turn, effects),
+            Ok(new_head) => {
+                self.daemon_restart_attempts = 0;
+                self.push_rebase(new_head, turn, effects);
+            }
             Err(why) => {
                 let paused =
                     step.paused_resolve_rebase(PauseReason::RebasePostConditionFailed, why, onto);
@@ -8636,6 +9453,7 @@ impl FlowRun {
 
     fn push_rebase(&mut self, new_head: GitOid, turn: TurnTicket, effects: &mut Vec<FlowEffect>) {
         assert!(self.rebase_attempts >= 1, "a rebase push follows a rebase");
+        self.network_wait = None;
         self.merge_race_repolls = 0;
         self.phase = FlowPhase::Landing(LandState::PushingRebase {
             expected_head: new_head.clone(),
@@ -8650,6 +9468,7 @@ impl FlowRun {
     fn on_checks_fetched(
         &mut self,
         result: Result<FetchedChecks, String>,
+        now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
         let FlowPhase::Landing(LandState::FetchingChecks {
@@ -8671,6 +9490,7 @@ impl FlowRun {
                 self.pause(paused, effects, true);
             }
             Ok(FetchedChecks::Fixable { prompt }) => {
+                self.network_wait = None;
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
@@ -8688,7 +9508,15 @@ impl FlowRun {
                 });
             }
             Err(why) => {
-                let paused = PauseState::bare_restart(PauseReason::ChecksFetchFailed, why);
+                let (reason, detail) = if self.last_pr_url.is_some() && is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::ChecksFetchFailed, why)
+                };
+                let paused = PauseState::bare_restart(reason, detail);
                 self.pause(paused, effects, true);
             }
         }
@@ -8697,6 +9525,7 @@ impl FlowRun {
     fn on_fix_checks_post_conditions(
         &mut self,
         result: Result<FixedChecks, FixChecksGateFailure>,
+        now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
         let FlowPhase::Landing(LandState::CheckingFixChecks {
@@ -8710,6 +9539,8 @@ impl FlowRun {
         let (step, previous_head, place) = (step.clone(), expected_head.clone(), place.clone());
         let (reason, detail) = match result {
             Ok(fixed) => {
+                self.network_wait = None;
+                self.daemon_restart_attempts = 0;
                 if let FixedChecks::Committed { new_head } = fixed {
                     assert_ne!(new_head, previous_head, "a committed CI fix moved the head");
                 }
@@ -8730,7 +9561,16 @@ impl FlowRun {
                 PauseReason::ChecksUnchangedHead,
                 format!("{} ended without a new commit", step.view_name),
             ),
-            Err(FixChecksGateFailure::Failed(why)) => (PauseReason::StepFailed, why),
+            Err(FixChecksGateFailure::Failed(why)) => {
+                if is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::StepFailed, why)
+                }
+            }
         };
         let paused = step.paused_restart(reason, detail);
         self.pause(paused, effects, true);
@@ -8752,17 +9592,23 @@ impl FlowRun {
         let (expected_head, turn) = (expected_head.clone(), turn.clone());
         match outcome {
             MergeOutcome::Merged => {
-                self.phase = FlowPhase::Done(FlowDone::Merged);
+                self.daemon_restart_attempts = 0;
+                self.local_checkout = self
+                    .local_checkout
+                    .take()
+                    .filter(|tip| tip.head == expected_head);
                 let detail = turn.pr.url().to_owned();
-                effects.push(FlowEffect::Alert {
-                    worktree: self.worktree,
-                    title: "Pull request merged".to_owned(),
+                self.merged(
                     detail,
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
+                    Some(&SubmittedMerge {
+                        pr: turn.pr,
+                        head: expected_head,
+                    }),
+                    effects,
+                );
             }
             MergeOutcome::BaseUpdatedRace if self.merge_race_repolls < MERGE_RACE_REPOLL_MAX => {
+                self.network_wait = None;
                 self.merge_race_repolls += 1;
                 assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
                 self.phase = FlowPhase::Landing(LandState::WaitingPr {
@@ -8784,7 +9630,15 @@ impl FlowRun {
                 self.pause(paused, effects, true);
             }
             MergeOutcome::Failed(why) => {
-                let paused = PauseState::bare_restart(PauseReason::MergeFailed, why);
+                let (reason, detail) = if is_network_failure(&why) {
+                    let Some(exhausted) = self.record_network_failure(&why, now_secs) else {
+                        return;
+                    };
+                    (PauseReason::NetworkFailed, exhausted)
+                } else {
+                    (PauseReason::MergeFailed, why)
+                };
+                let paused = PauseState::bare_restart(reason, detail);
                 self.pause(paused, effects, true);
             }
         }
@@ -8830,6 +9684,7 @@ impl FlowRun {
                 }
             }
             FlowControl::RetryStep => {
+                self.daemon_restart_attempts = 0;
                 if self.landing() {
                     self.rebase_attempts = 0;
                     self.fix_checks_attempts = 0;
@@ -8846,11 +9701,8 @@ impl FlowRun {
             }
             FlowControl::SkipStep => {
                 assert!(
-                    !matches!(
-                        self.current_stage().kind,
-                        RunStageKind::Review(ReviewStage::Triage) | RunStageKind::ReviewFix
-                    ),
-                    "triage or review fix stage cannot be skipped"
+                    self.current_stage().kind.can_skip(),
+                    "only an agent or audit stage can be skipped"
                 );
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
                     &self.current_stage().kind
@@ -8892,6 +9744,7 @@ impl FlowRun {
     }
 
     fn check_stage(&mut self, step: ActiveStep, effects: &mut Vec<FlowEffect>) {
+        self.network_wait = None;
         let effect = match &self.current_stage().kind {
             RunStageKind::Review(stage) => {
                 let FlowContext::Review(review) = &self.context else {
@@ -9109,6 +9962,7 @@ impl FlowRun {
         turn: TurnTicket,
         effects: &mut Vec<FlowEffect>,
     ) {
+        self.network_wait = None;
         match resumes {
             RebaseResume::ResolveRebase { onto, step } => {
                 assert!(
@@ -9282,6 +10136,9 @@ impl FlowRun {
         effects: &mut Vec<FlowEffect>,
     ) {
         let reason = paused.reason;
+        if reason != PauseReason::DaemonRestarted {
+            self.daemon_restart_attempts = 0;
+        }
         match paused.body {
             PauseBody::Continuing {
                 detail,
@@ -9367,10 +10224,68 @@ impl FlowRun {
         }
     }
 
+    #[must_use]
+    pub const fn daemon_restart_attempts(&self) -> u32 {
+        self.daemon_restart_attempts
+    }
+
+    #[must_use]
+    pub fn paused_for_daemon_restart(&self) -> bool {
+        matches!(
+            &self.phase,
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::DaemonRestarted
+        )
+    }
+
+    #[must_use]
+    pub fn paused_for_daemon_restart_limit(&self) -> bool {
+        matches!(
+            &self.phase,
+            FlowPhase::Paused(paused)
+                if paused.reason() == PauseReason::DaemonRestartAttemptsExhausted
+        )
+    }
+
+    #[must_use]
+    fn running_unattended_view(&self) -> Option<ViewId> {
+        match &self.phase {
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
+                LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
+            ) => step.view,
+            _ => None,
+        }
+    }
+
+    fn pause_for_auto_resume(&mut self, paused: PauseState) {
+        assert_eq!(paused.reason, PauseReason::DaemonRestarted);
+        self.network_wait = None;
+        self.phase = FlowPhase::Paused(paused.clamp_detail());
+    }
+
     fn on_daemon_restarted(&mut self, effects: &mut Vec<FlowEffect>) {
-        let reason = PauseReason::DaemonRestarted;
-        let land_detail = "luned restarted while the flow was landing".to_owned();
-        let paused = match &self.phase {
+        if self.network_wait.is_some() {
+            return;
+        }
+        if let FlowPhase::StoppingForTakeOver { step, target } = &self.phase {
+            let detail = format!(
+                "luned restarted while stopping {} for take-over",
+                step.view_name
+            );
+            let paused = match target {
+                TakeOverTarget::Stage | TakeOverTarget::FixChecks => {
+                    step.clone().paused_restart(PauseReason::UserPaused, detail)
+                }
+                TakeOverTarget::Rebase { onto } => step.clone().paused_resolve_rebase(
+                    PauseReason::UserPaused,
+                    detail,
+                    onto.clone(),
+                ),
+            };
+            self.pause(paused, effects, true);
+            return;
+        }
+        let step_reported = match &self.phase {
             FlowPhase::Queued { .. }
             | FlowPhase::WaitingInteractive { .. }
             | FlowPhase::ConfirmingMerge { .. }
@@ -9378,40 +10293,85 @@ impl FlowRun {
             | FlowPhase::Done(_) => {
                 return;
             }
+            FlowPhase::StoppingForTakeOver { .. } => {
+                unreachable!("StoppingForTakeOver returned above")
+            }
+            FlowPhase::RunningStage(step)
+            | FlowPhase::Landing(
+                LandState::ResolvingRebase { step, .. } | LandState::FixingChecks { step, .. },
+            ) => step.reported().is_some(),
+            _ => false,
+        };
+        let (reason, exhausted) = if step_reported {
+            (PauseReason::DaemonRestarted, false)
+        } else if self.daemon_restart_attempts < DAEMON_RESTART_RESUMES_MAX {
+            self.daemon_restart_attempts += 1;
+            assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
+            (PauseReason::DaemonRestarted, false)
+        } else {
+            (PauseReason::DaemonRestartAttemptsExhausted, true)
+        };
+        let suffix = if exhausted {
+            format!(", {DAEMON_RESTART_RESUMES_MAX} times in a row")
+        } else {
+            String::new()
+        };
+        let land_detail = format!("luned restarted while the flow was landing{suffix}");
+        let paused = match &self.phase {
+            FlowPhase::Queued { .. }
+            | FlowPhase::WaitingInteractive { .. }
+            | FlowPhase::ConfirmingMerge { .. }
+            | FlowPhase::Paused(_)
+            | FlowPhase::Done(_) => {
+                unreachable!("inactive phases returned above")
+            }
             FlowPhase::OpeningInteractive { view_name } => {
-                let detail = format!("luned restarted while {view_name} ran");
+                let detail = format!("luned restarted while {view_name} ran{suffix}");
                 ActiveStep::fresh(view_name.as_str().to_owned()).paused_restart(reason, detail)
             }
             FlowPhase::RunningStage(step) => {
-                let detail = format!("luned restarted while {} ran", step.view_name);
-                step.clone().paused_restart_or_reported(reason, detail)
+                let detail = format!("luned restarted while {} ran{suffix}", step.view_name);
+                if step.reported().is_some() {
+                    step.clone().paused_restart_or_reported(reason, detail)
+                } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                    PauseState::continuing(reason, detail, continuing, PauseContinuation::Stage)
+                } else {
+                    step.clone().paused_restart_or_reported(reason, detail)
+                }
             }
             FlowPhase::CheckingStage(step) => {
-                let detail = format!("luned restarted while checking {}", step.view_name);
+                let detail = format!("luned restarted while checking {}{suffix}", step.view_name);
                 step.clone().paused_check_stage(reason, detail)
             }
-            FlowPhase::StoppingForTakeOver { step, target } => {
-                let detail = format!(
-                    "luned restarted while stopping {} for take-over",
-                    step.view_name
-                );
-                match target {
-                    TakeOverTarget::Stage | TakeOverTarget::FixChecks => {
-                        step.clone().paused_restart(reason, detail)
-                    }
-                    TakeOverTarget::Rebase { onto } => {
-                        step.clone()
-                            .paused_resolve_rebase(reason, detail, onto.clone())
-                    }
-                }
+            FlowPhase::StoppingForTakeOver { .. } => {
+                unreachable!("StoppingForTakeOver returned above")
             }
             FlowPhase::Landing(land) => match land {
                 LandState::WaitingTurn { resumes, .. } => {
                     resumes.clone().into_pause(reason, land_detail)
                 }
-                LandState::ResolvingRebase { onto, step, .. } => step
-                    .clone()
-                    .paused_resolve_rebase_or_reported(reason, land_detail, onto.clone()),
+                LandState::ResolvingRebase { onto, step, .. } => {
+                    if step.reported().is_some() {
+                        step.clone().paused_resolve_rebase_or_reported(
+                            reason,
+                            land_detail,
+                            onto.clone(),
+                        )
+                    } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                        PauseState::continuing(
+                            reason,
+                            land_detail,
+                            continuing,
+                            PauseContinuation::Rebase { onto: onto.clone() },
+                        )
+                    } else {
+                        step.clone().paused_resolve_rebase_or_reported(
+                            reason,
+                            land_detail,
+                            onto.clone(),
+                        )
+                    }
+                }
                 LandState::CheckingRebase { onto, step, .. } => {
                     step.clone()
                         .paused_resolve_rebase(reason, land_detail, onto.clone())
@@ -9426,8 +10386,25 @@ impl FlowRun {
                         expected_head: expected_head.clone(),
                     },
                 ),
-                LandState::FixingChecks { step, .. } => {
-                    step.clone().paused_restart_or_reported(reason, land_detail)
+                LandState::FixingChecks {
+                    expected_head,
+                    step,
+                    ..
+                } => {
+                    if step.reported().is_some() {
+                        step.clone().paused_restart_or_reported(reason, land_detail)
+                    } else if let Some(continuing) = step.clone().into_continuing_unreported() {
+                        PauseState::continuing(
+                            reason,
+                            land_detail,
+                            continuing,
+                            PauseContinuation::FixChecks {
+                                expected_head: expected_head.clone(),
+                            },
+                        )
+                    } else {
+                        step.clone().paused_restart_or_reported(reason, land_detail)
+                    }
                 }
                 LandState::CheckingFixChecks { step, .. } => {
                     step.clone().paused_restart(reason, land_detail)
@@ -9444,7 +10421,11 @@ impl FlowRun {
                 | LandState::Merging { .. } => PauseState::bare_restart(reason, land_detail),
             },
         };
-        self.pause(paused, effects, true);
+        if paused.reason == PauseReason::DaemonRestarted {
+            self.pause_for_auto_resume(paused);
+        } else {
+            self.pause(paused, effects, true);
+        }
     }
 }
 
@@ -9537,6 +10518,15 @@ impl Running {
             max: slots.project,
         })
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonRestartOutcome {
+    pub effects: Vec<FlowEffect>,
+    pub to_resume: Vec<WorktreeId>,
+    pub limit_reached: Vec<WorktreeId>,
+    pub interrupted: Vec<WorktreeId>,
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -9862,10 +10852,15 @@ impl FlowRegistry {
         effects: &mut Vec<FlowEffect>,
     ) {
         let can_defer = matches!(
-            self.flows.get(&worktree).map(|run| &run.phase),
-            Some(FlowPhase::Landing(LandState::Pushing {
-                turn: PushTurn::Unasked | PushTurn::Placed(_),
-            }))
+            self.flows.get(&worktree),
+            Some(run)
+                if !run.is_waiting_for_network()
+                    && matches!(
+                        run.phase,
+                        FlowPhase::Landing(LandState::Pushing {
+                            turn: PushTurn::Unasked | PushTurn::Placed(_),
+                        })
+                    )
         );
         if !can_defer || !self.push_turn_taken_for(worktree) {
             return;
@@ -10357,6 +11352,45 @@ impl FlowRegistry {
         self.flows.get(&worktree)
     }
 
+    pub fn merge_confirmed(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::Confirm { checkout, .. }) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::Remove(checkout.clone()));
+        true
+    }
+
+    pub fn worktree_removed(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::Remove(checkout)) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::DeleteBranch(checkout.clone()));
+        true
+    }
+
+    pub fn branch_settled(&mut self, worktree: WorktreeId) -> bool {
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return false;
+        };
+        let Some(MergedCleanup::DeleteBranch(checkout)) = &run.merged_cleanup else {
+            return false;
+        };
+        run.merged_cleanup = Some(MergedCleanup::CloseRow(checkout.location.folder.clone()));
+        true
+    }
+
+    pub fn settle_merged_checkout(&mut self, worktree: WorktreeId) -> bool {
+        self.flows
+            .get_mut(&worktree)
+            .is_some_and(|run| run.merged_cleanup.take().is_some())
+    }
+
     #[must_use]
     pub fn remove(&mut self, worktree: WorktreeId) -> (Option<FlowRun>, Vec<FlowEffect>) {
         let removed = self.flows.remove(&worktree);
@@ -10461,6 +11495,7 @@ impl FlowRegistry {
                 if riders.len() == before {
                     return;
                 }
+                leader.network_wait = None;
                 effects.retain(|effect| effect.worktree() != leader_wt);
                 let turn = turn.clone();
                 if riders.is_empty() {
@@ -10489,9 +11524,18 @@ impl FlowRegistry {
                 let remaining: Vec<WorktreeId> = riders.iter().map(|m| m.worktree).collect();
                 self.restack_batch_riders(leader_wt, turn, &remaining, effects);
             }
-            FlowPhase::Landing(LandState::MergingBatch { riders, .. }) => {
+            FlowPhase::Landing(LandState::MergingBatch { turn, riders, .. }) => {
                 if riders.detach(rider_wt) {
-                    leader.assert_invariants();
+                    if leader.network_wait.is_some() {
+                        leader.network_wait = None;
+                        let turn = turn.clone();
+                        let remaining: Vec<WorktreeId> =
+                            riders.as_slice().iter().map(|m| m.worktree).collect();
+                        effects.retain(|effect| effect.worktree() != leader_wt);
+                        self.restack_batch_riders(leader_wt, turn, &remaining, effects);
+                    } else {
+                        leader.assert_invariants();
+                    }
                 }
             }
             _ => {}
@@ -10530,6 +11574,7 @@ impl FlowRegistry {
         }
         let pr_url = turn.pr.clone();
         let replacing_head = leader.batch_pushed_head.clone();
+        leader.network_wait = None;
         leader.phase = FlowPhase::Landing(LandState::StackingBatch {
             turn,
             riders: remaining_members.clone(),
@@ -10548,6 +11593,7 @@ impl FlowRegistry {
         turn: TurnTicket,
         effects: &mut Vec<FlowEffect>,
     ) {
+        leader.network_wait = None;
         let worktree = leader.worktree;
         if leader.policy.rebase_attempts_max == 0 {
             leader.phase = FlowPhase::Landing(LandState::Pushing {
@@ -10687,6 +11733,7 @@ impl FlowRegistry {
         leader.merge_race_repolls = 0;
         let pr_url = turn.pr.clone();
         let replacing_head = leader.batch_pushed_head.clone();
+        leader.network_wait = None;
         leader.phase = FlowPhase::Landing(LandState::StackingBatch {
             turn,
             riders: riders.clone(),
@@ -10785,6 +11832,16 @@ impl FlowRegistry {
                 .flows
                 .get_mut(&worktree)
                 .expect("waiting push flow exists");
+            if run.on_pr_ended_on_github(snapshot, &mut effects) {
+                run.assert_invariants();
+                return effects;
+            }
+            if run.local_checkout.is_none() && Self::known_pr(run).is_none() {
+                run.local_checkout = Some(LandingCheckout {
+                    location: snapshot.location.clone(),
+                    head: snapshot.head_oid.clone(),
+                });
+            }
             let FlowPhase::Landing(LandState::WaitingPush { order, place }) = &run.phase else {
                 unreachable!("handle_waiting_push_snapshot called only for WaitingPush");
             };
@@ -10804,10 +11861,6 @@ impl FlowRegistry {
                 order,
                 place: PushPlace::Placed(ticket.clone()),
             });
-            if run.on_pr_ended_on_github(snapshot, &mut effects) {
-                run.assert_invariants();
-                return effects;
-            }
             if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
                 run.pause_land_wait(
                     PauseReason::PullRequestDraft,
@@ -10893,6 +11946,7 @@ impl FlowRegistry {
         match outcome {
             BatchStackOutcome::Stacked {
                 stack_head,
+                leader_checkout,
                 included,
                 excluded,
             } => {
@@ -10904,7 +11958,7 @@ impl FlowRegistry {
                 let mut seen_prs = BTreeSet::new();
                 let mut contaminated = false;
                 seen_prs.insert(turn.pr.number());
-                for member in included {
+                for (member, checkout) in included {
                     let is_expected = expected_ids.contains(&member.worktree);
                     let in_batch = self
                         .flows
@@ -10917,7 +11971,7 @@ impl FlowRegistry {
                         && seen_prs.insert(member.pr.number())
                         && valid_included.len() < LAND_BATCH_MAX - 1
                     {
-                        valid_included.push(member);
+                        valid_included.push((member, checkout));
                     } else {
                         contaminated = true;
                     }
@@ -10931,8 +11985,10 @@ impl FlowRegistry {
                     self.restack_batch_riders(worktree, turn, &expected_ids, &mut effects);
                     return effects;
                 }
-                for member in &valid_included {
+                let mut riders = Vec::with_capacity(valid_included.len());
+                for (member, checkout) in valid_included {
                     if let Some(rider) = self.flows.get_mut(&member.worktree) {
+                        rider.local_checkout = Some(checkout);
                         rider.last_pr_url = Some(member.pr.clone());
                         match &mut rider.phase {
                             FlowPhase::Landing(LandState::InBatch {
@@ -10955,23 +12011,26 @@ impl FlowRegistry {
                         }
                         rider.assert_invariants();
                     }
+                    riders.push(member);
                 }
                 for rider_wt in expected_ids {
                     if !seen_worktrees.contains(&rider_wt) {
                         self.release_rider(rider_wt, worktree);
                     }
                 }
-                assert!(valid_included.len() < LAND_BATCH_MAX);
+                assert!(riders.len() < LAND_BATCH_MAX);
                 let leader = self
                     .flows
                     .get_mut(&worktree)
                     .expect("batch leader exists after stacking");
                 leader.batch_pushed_head = Some(stack_head.clone());
-                if valid_included.is_empty() {
+                leader.local_checkout = Some(leader_checkout);
+                if riders.is_empty() {
                     Self::fallback_leader_to_solo(leader, turn, &mut effects);
                     leader.assert_invariants();
                     return effects;
                 }
+                leader.network_wait = None;
                 leader.merge_race_repolls = 0;
                 leader.phase = FlowPhase::Landing(LandState::WaitingBatchPr {
                     expected_head: stack_head,
@@ -10979,7 +12038,7 @@ impl FlowRegistry {
                     settle_skipped: false,
                     unknown_streak: None,
                     turn,
-                    riders: valid_included,
+                    riders,
                 });
                 leader.assert_invariants();
                 effects.push(FlowEffect::PollPr { worktree });
@@ -10994,6 +12053,25 @@ impl FlowRegistry {
                 leader.assert_invariants();
             }
             BatchStackOutcome::Failed(why) => {
+                if is_network_failure(&why) {
+                    let leader = self
+                        .flows
+                        .get_mut(&worktree)
+                        .expect("batch leader exists on stack failure");
+                    let Some(exhausted) = leader.record_network_failure(&why, now_secs) else {
+                        leader.assert_invariants();
+                        return effects;
+                    };
+                    self.release_batch_riders(worktree, &expected_ids);
+                    let leader = self
+                        .flows
+                        .get_mut(&worktree)
+                        .expect("batch leader exists on stack failure");
+                    let paused = PauseState::bare_restart(PauseReason::NetworkFailed, exhausted);
+                    leader.pause(paused, &mut effects, true);
+                    leader.assert_invariants();
+                    return effects;
+                }
                 self.release_batch_riders(worktree, &expected_ids);
                 let leader = self
                     .flows
@@ -11012,41 +12090,29 @@ impl FlowRegistry {
         leader_wt: WorktreeId,
         leader_pr: &PullPage,
         riders: &[StackedMember],
+        submitted_head: Option<GitOid>,
         effects: &mut Vec<FlowEffect>,
     ) {
-        {
-            let leader = self
-                .flows
-                .get_mut(&leader_wt)
-                .expect("batch leader exists on merge");
-            leader.last_pr_url = Some(leader_pr.clone());
-            leader.batch_pushed_head = None;
-            leader.phase = FlowPhase::Done(FlowDone::Merged);
-            leader.assert_invariants();
-            effects.push(FlowEffect::Alert {
-                worktree: leader_wt,
-                title: "Pull request merged".to_owned(),
-                detail: leader_pr.url().to_owned(),
-                urgent: false,
-                about: Alerted::Done(FlowDone::Merged),
-            });
-        }
+        let submitted = submitted_head.map(|head| SubmittedMerge {
+            pr: leader_pr.clone(),
+            head,
+        });
+        let leader = self
+            .flows
+            .get_mut(&leader_wt)
+            .expect("batch leader exists on merge");
+        leader.last_pr_url = Some(leader_pr.clone());
+        leader.merged(leader_pr.url().to_owned(), submitted.as_ref(), effects);
+        leader.assert_invariants();
         for member in riders {
             if let Some(rider) = self.flows.get_mut(&member.worktree) {
-                rider.batch_pushed_head = None;
-                rider.phase = FlowPhase::Done(FlowDone::Merged);
+                let detail = clamp_reason(&format!(
+                    "{} (landed in batch via {})",
+                    member.pr.url(),
+                    leader_pr.number()
+                ));
+                rider.merged(detail, submitted.as_ref(), effects);
                 rider.assert_invariants();
-                effects.push(FlowEffect::Alert {
-                    worktree: member.worktree,
-                    title: "Pull request merged".to_owned(),
-                    detail: clamp_reason(&format!(
-                        "{} (landed in batch via {})",
-                        member.pr.url(),
-                        leader_pr.number()
-                    )),
-                    urgent: false,
-                    about: Alerted::Done(FlowDone::Merged),
-                });
             }
         }
     }
@@ -11086,9 +12152,21 @@ impl FlowRegistry {
         let rider_ids: Vec<WorktreeId> = riders.iter().map(|m| m.worktree).collect();
         let waited_secs = now_secs.saturating_sub(pushed_at_secs);
 
+        if !turn.pr.same_repository(&snapshot.url) || turn.pr.number() != snapshot.url.number() {
+            self.release_batch_riders(worktree, &rider_ids);
+            let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+            leader.last_pr_url = Some(snapshot.url);
+            leader.pause_land_wait(
+                PauseReason::PullRequestHeadMismatch,
+                "the batch leader's pull request changed while waiting on CI".to_owned(),
+                &mut effects,
+            );
+            leader.assert_invariants();
+            return effects;
+        }
         if snapshot.state == PrState::Merged {
             if snapshot.head_oid == expected_head {
-                self.complete_batch_merged(worktree, &snapshot.url, &riders, &mut effects);
+                self.complete_batch_merged(worktree, &snapshot.url, &riders, None, &mut effects);
             } else {
                 self.release_batch_riders(worktree, &rider_ids);
                 let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
@@ -11116,18 +12194,6 @@ impl FlowRegistry {
             leader.pause_land_wait(
                 PauseReason::PullRequestDraft,
                 "the pull request is still a draft".to_owned(),
-                &mut effects,
-            );
-            leader.assert_invariants();
-            return effects;
-        }
-        if !turn.pr.same_repository(&snapshot.url) || turn.pr.number() != snapshot.url.number() {
-            self.release_batch_riders(worktree, &rider_ids);
-            let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
-            leader.last_pr_url = Some(snapshot.url);
-            leader.pause_land_wait(
-                PauseReason::PullRequestHeadMismatch,
-                "the batch leader's pull request changed while waiting on CI".to_owned(),
                 &mut effects,
             );
             leader.assert_invariants();
@@ -11356,7 +12422,13 @@ impl FlowRegistry {
         let rider_ids: Vec<WorktreeId> = riders.as_slice().iter().map(|m| m.worktree).collect();
         match outcome {
             MergeOutcome::Merged => {
-                self.complete_batch_merged(worktree, &turn.pr, riders.as_slice(), &mut effects);
+                self.complete_batch_merged(
+                    worktree,
+                    &turn.pr,
+                    riders.as_slice(),
+                    Some(expected_head),
+                    &mut effects,
+                );
             }
             MergeOutcome::BaseUpdatedRace => match riders {
                 BatchMergeRiders::Intact(riders) => {
@@ -11366,6 +12438,7 @@ impl FlowRegistry {
                     };
                     if can_repoll {
                         let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        leader.network_wait = None;
                         leader.merge_race_repolls += 1;
                         assert!(leader.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
                         leader.phase = FlowPhase::Landing(LandState::WaitingBatchPr {
@@ -11394,6 +12467,30 @@ impl FlowRegistry {
                 }
             },
             MergeOutcome::Failed(why) => {
+                if is_network_failure(&why) {
+                    let can_wait = matches!(riders, BatchMergeRiders::Intact(_));
+                    if can_wait {
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        let Some(exhausted) = leader.record_network_failure(&why, now_secs) else {
+                            leader.assert_invariants();
+                            return effects;
+                        };
+                        self.release_batch_riders(worktree, &rider_ids);
+                        let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
+                        let paused =
+                            PauseState::bare_restart(PauseReason::NetworkFailed, exhausted);
+                        leader.pause(paused, &mut effects, true);
+                        leader.assert_invariants();
+                        return effects;
+                    }
+                    let remaining_ids: Vec<WorktreeId> = riders
+                        .as_slice()
+                        .iter()
+                        .map(|member| member.worktree)
+                        .collect();
+                    self.restack_batch_riders(worktree, turn, &remaining_ids, &mut effects);
+                    return effects;
+                }
                 self.release_batch_riders(worktree, &rider_ids);
                 let leader = self.flows.get_mut(&worktree).expect("batch leader exists");
                 let paused = PauseState::bare_restart(PauseReason::MergeFailed, why);
@@ -11525,7 +12622,7 @@ impl FlowRegistry {
             let Some(run) = self.flows.get_mut(&worktree) else {
                 return Vec::new();
             };
-            let mut effects = run.handle_in_line(event, turn_access);
+            let mut effects = run.handle_in_line(event, now_secs, turn_access);
             run.mark_repeated(now_secs, &mut effects);
             effects
         };
@@ -11654,24 +12751,118 @@ impl FlowRegistry {
         Ok(effects)
     }
 
+    #[must_use]
+    pub fn network_retry_effect(&self, worktree: WorktreeId, now_secs: u64) -> Option<FlowEffect> {
+        self.flows.get(&worktree)?.network_retry_effect(now_secs)
+    }
+
     pub fn on_daemon_restarted(&mut self) -> Vec<FlowEffect> {
+        self.on_daemon_restarted_detailed().effects
+    }
+
+    pub fn on_daemon_restarted_detailed(&mut self) -> DaemonRestartOutcome {
         assert!(self.flows.len() <= FLOWS_MAX);
+        let waiting_batch_leaders: BTreeSet<WorktreeId> = self
+            .flows
+            .iter()
+            .filter_map(|(&id, run)| {
+                (run.is_waiting_for_network()
+                    && !Self::batch_riders_of_phase(&run.phase).is_empty())
+                .then_some(id)
+            })
+            .collect();
         let mut effects = Vec::new();
-        for run in self.flows.values_mut() {
+        let mut to_resume = Vec::new();
+        let mut limit_reached = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut changed = false;
+        for (&id, run) in &mut self.flows {
+            if let Some(leader) = run.phase.batch_leader()
+                && waiting_batch_leaders.contains(&leader)
+            {
+                continue;
+            }
+            let was_paused_for_restart = run.paused_for_daemon_restart();
+            let was_limit_reached = run.paused_for_daemon_restart_limit();
+            let before = run.phase.clone();
             effects.extend(run.handle(FlowEvent::DaemonRestarted));
+            if run.phase != before {
+                changed = true;
+                interrupted.push(id);
+            }
+            if run.paused_for_daemon_restart() {
+                to_resume.push(id);
+            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
+                limit_reached.push(id);
+            } else if was_paused_for_restart {
+                unreachable!("a flow already paused for daemon restart stays paused for it");
+            }
         }
         self.assert_turns();
-        effects
+        assert!(to_resume.len() <= FLOWS_MAX);
+        assert!(limit_reached.len() <= FLOWS_MAX);
+        assert!(interrupted.len() <= FLOWS_MAX);
+        DaemonRestartOutcome {
+            effects,
+            to_resume,
+            limit_reached,
+            interrupted,
+            changed,
+        }
+    }
+
+    pub fn on_mux_replaced(&mut self, lost_views: &BTreeSet<ViewId>) -> DaemonRestartOutcome {
+        assert!(self.flows.len() <= FLOWS_MAX);
+        if lost_views.is_empty() {
+            return DaemonRestartOutcome::default();
+        }
+        let mut effects = Vec::new();
+        let mut to_resume = Vec::new();
+        let mut limit_reached = Vec::new();
+        let mut interrupted = Vec::new();
+        let mut changed = false;
+        for (&id, run) in &mut self.flows {
+            let Some(view) = run.running_unattended_view() else {
+                continue;
+            };
+            if !lost_views.contains(&view) {
+                continue;
+            }
+            let was_limit_reached = run.paused_for_daemon_restart_limit();
+            let before = run.phase.clone();
+            effects.extend(run.handle(FlowEvent::DaemonRestarted));
+            if run.phase != before {
+                changed = true;
+                interrupted.push(id);
+            }
+            if run.paused_for_daemon_restart() {
+                to_resume.push(id);
+            } else if !was_limit_reached && run.paused_for_daemon_restart_limit() {
+                limit_reached.push(id);
+            }
+        }
+        self.assert_turns();
+        assert!(to_resume.len() <= FLOWS_MAX);
+        assert!(limit_reached.len() <= FLOWS_MAX);
+        assert!(interrupted.len() <= FLOWS_MAX);
+        DaemonRestartOutcome {
+            effects,
+            to_resume,
+            limit_reached,
+            interrupted,
+            changed,
+        }
     }
 
     pub fn retain_worktrees(&mut self, keep: impl Fn(WorktreeId) -> bool) -> Vec<FlowEffect> {
         let removed: Vec<(WorktreeId, FlowPhase)> = self
             .flows
             .iter()
-            .filter(|&(&id, _)| !keep(id))
+            .filter(|&(&id, run)| !keep(id) && !run.recovers_missing_worktree())
             .map(|(&id, run)| (id, run.phase.clone()))
             .collect();
-        self.flows.retain(|&id, _| keep(id));
+        self.flows
+            .retain(|&id, run| keep(id) || run.recovers_missing_worktree());
         let mut effects = Vec::new();
         for (id, phase) in removed {
             self.cleanup_removed_from_batch(id, &phase, &mut effects);
@@ -11746,6 +12937,20 @@ fn clamp_bytes(detail: &str, max: usize) -> String {
     let clamped = format!("{}{ELLIPSIS}", &trimmed[..end]);
     assert!(clamped.len() <= max);
     clamped
+}
+
+mod checkout_folder {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::projects::Dir;
+
+    pub fn serialize<S: Serializer>(folder: &Dir, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(folder.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Dir, D::Error> {
+        Dir::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 mod pull_page {
@@ -11901,6 +13106,38 @@ mod tests {
         ViewId::of(id).unwrap()
     }
 
+    fn stacked(id: u64, pr: PullPage) -> (StackedMember, LandingCheckout) {
+        (
+            StackedMember {
+                worktree: wt(id),
+                pr,
+            },
+            checkout(id),
+        )
+    }
+
+    fn checkout(id: u64) -> LandingCheckout {
+        LandingCheckout {
+            location: location(&format!("feature-{id}")),
+            head: oid(char::from(b'a' + (id % 6) as u8)),
+        }
+    }
+
+    fn location(branch: &str) -> CheckoutLocation {
+        CheckoutLocation {
+            folder: Dir::parse(&format!("/repo/{branch}")).unwrap(),
+            common_dir: OsDir::parse("/repo/.git").unwrap(),
+            branch: ShortBranch::parse(branch).unwrap(),
+        }
+    }
+
+    fn pushed(head: GitOid) -> LandingCheckout {
+        LandingCheckout {
+            location: location("feature"),
+            head,
+        }
+    }
+
     fn oid(digit: char) -> GitOid {
         GitOid::parse(&digit.to_string().repeat(40)).unwrap()
     }
@@ -11923,6 +13160,7 @@ mod tests {
         passed: u32,
     ) -> PrSnapshot {
         PrSnapshot {
+            location: location("feature"),
             url: page(),
             state,
             head_oid: oid(head),
@@ -12034,7 +13272,7 @@ mod tests {
         assert_eq!(run.summary().badge, "2/2 CI");
 
         let effects = run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 100,
         });
         assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(1) }]);
@@ -12471,7 +13709,7 @@ mod tests {
     fn a_flow_saved_waiting_on_its_pull_request_before_unknown_was_timed_still_loads() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let mut saved = serde_json::to_value(&run).unwrap();
@@ -12711,7 +13949,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -12765,7 +14003,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
 
@@ -12895,7 +14133,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('2')),
+            result: Ok(pushed(oid('2'))),
             now_secs: 200,
         });
 
@@ -12952,7 +14190,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('3')),
+            result: Ok(pushed(oid('3'))),
             now_secs: 300,
         });
 
@@ -13046,7 +14284,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -13099,7 +14337,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -13118,7 +14356,7 @@ mod tests {
             new_head: oid('2'),
         }));
         run.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('2')),
+            result: Ok(pushed(oid('2'))),
             now_secs: 50,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -13174,17 +14412,200 @@ mod tests {
         );
         let serialized = serde_json::to_string(&registry).unwrap();
         let mut restored: FlowRegistry = serde_json::from_str(&serialized).unwrap();
-        let effects = restored.on_daemon_restarted();
-        assert!(matches!(
-            effects.as_slice(),
-            [FlowEffect::Alert { urgent: true, .. }]
-        ));
+        let restart = restored.on_daemon_restarted_detailed();
+        assert_eq!(restart.effects, Vec::new());
+        assert_eq!(restart.to_resume, vec![wt(8)]);
+        assert_eq!(restart.limit_reached, Vec::new());
         let summary = restored.get(wt(8)).unwrap().summary();
         assert_eq!(
             summary.status.pause_reason(),
             Some(PauseReason::DaemonRestarted)
         );
         assert_eq!(summary.resume_session, Some(session("sess-80")));
+        let resumed_effects = restored.control(wt(8), FlowControl::Resume, 10).unwrap();
+        assert!(resumed_effects.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(StageResume { session: id, .. }),
+                ..
+            } if id.as_str() == "sess-80"
+        )));
+    }
+
+    #[test]
+    fn daemon_restart_caps_repeated_restarts_keeps_session_and_respects_user_pause() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
+        registry.handle(
+            wt(1),
+            FlowEvent::SessionCaptured {
+                view: view(10),
+                session_id: "sess-10".to_owned(),
+            },
+            0,
+        );
+        registry
+            .start(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 0);
+        registry.control(wt(2), FlowControl::Pause, 1).unwrap();
+        assert_eq!(
+            registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+
+        for attempt in 1..=DAEMON_RESTART_RESUMES_MAX {
+            let restart = registry.on_daemon_restarted_detailed();
+            assert_eq!(restart.effects, Vec::new());
+            assert_eq!(restart.to_resume, vec![wt(1)]);
+            assert_eq!(restart.limit_reached, Vec::new());
+            assert_eq!(
+                registry.get(wt(1)).unwrap().daemon_restart_attempts(),
+                attempt
+            );
+            assert_eq!(
+                registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+                Some(PauseReason::UserPaused)
+            );
+            let effects = registry
+                .control(wt(1), FlowControl::Resume, 10 + u64::from(attempt))
+                .unwrap();
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                FlowEffect::OpenUnattendedStage {
+                    resume: Some(StageResume { session: id, .. }),
+                    ..
+                } if id.as_str() == "sess-10"
+            )));
+            registry.handle(
+                wt(1),
+                FlowEvent::ViewOpened {
+                    view: view(10 + u64::from(attempt)),
+                },
+                10 + u64::from(attempt),
+            );
+        }
+
+        let capped = registry.on_daemon_restarted_detailed();
+        assert_eq!(capped.to_resume, Vec::new());
+        assert_eq!(capped.limit_reached, vec![wt(1)]);
+        assert!(matches!(
+            capped.effects.as_slice(),
+            [FlowEffect::Alert {
+                urgent: true,
+                about: Alerted::Paused(PauseReason::DaemonRestartAttemptsExhausted),
+                ..
+            }]
+        ));
+        let summary = registry.get(wt(1)).unwrap().summary();
+        assert_eq!(
+            summary.status.pause_reason(),
+            Some(PauseReason::DaemonRestartAttemptsExhausted)
+        );
+        assert_eq!(summary.resume_session, Some(session("sess-10")));
+
+        let manual = registry.control(wt(1), FlowControl::Resume, 100).unwrap();
+        assert!(manual.iter().any(|effect| matches!(
+            effect,
+            FlowEffect::OpenUnattendedStage {
+                resume: Some(StageResume { session: id, .. }),
+                ..
+            } if id.as_str() == "sess-10"
+        )));
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 0);
+
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(99) }, 101);
+        let mux = registry.on_mux_replaced(&BTreeSet::from([view(99)]));
+        assert_eq!(mux.to_resume, vec![wt(1)]);
+        assert_eq!(mux.limit_reached, Vec::new());
+        assert_eq!(mux.interrupted, vec![wt(1)]);
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 1);
+    }
+
+    #[test]
+    fn daemon_restart_keeps_stopping_takeover_paused_and_reports_already_reported_mux_interrupt() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(1), FlowEvent::ViewOpened { view: view(10) }, 0);
+        registry.control(wt(1), FlowControl::TakeOver, 1).unwrap();
+        let restart = registry.on_daemon_restarted_detailed();
+        assert_eq!(restart.to_resume, Vec::new());
+        assert_eq!(restart.limit_reached, Vec::new());
+        assert_eq!(restart.interrupted, vec![wt(1)]);
+        assert_eq!(
+            registry.get(wt(1)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::UserPaused)
+        );
+        assert_eq!(registry.get(wt(1)).unwrap().daemon_restart_attempts(), 0);
+
+        registry
+            .start(
+                wt(2),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 2);
+        registry
+            .report_step(wt(2), StepSaid::parse("blocked on creds").unwrap())
+            .unwrap();
+        let mux = registry.on_mux_replaced(&BTreeSet::from([view(20)]));
+        assert!(mux.changed);
+        assert_eq!(mux.to_resume, Vec::new());
+        assert_eq!(mux.limit_reached, Vec::new());
+        assert_eq!(mux.interrupted, vec![wt(2)]);
+        assert_eq!(
+            registry.get(wt(2)).unwrap().summary().status.pause_reason(),
+            Some(PauseReason::StepFailed)
+        );
+
+        let queued = FlowRun::queued(
+            wt(4),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "queued".to_owned(),
+            },
+            0,
+        )
+        .unwrap();
+        let mut on_disk: serde_json::Value = serde_json::to_value(&queued).unwrap();
+        on_disk["daemon_restart_attempts"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<FlowRun>(on_disk).is_err());
     }
 
     #[test]
@@ -13203,7 +14624,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let clean = pr(
@@ -13313,7 +14734,7 @@ mod tests {
         )
         .unwrap();
         merging.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         merging.handle(FlowEvent::PrSnapshot {
@@ -13357,7 +14778,7 @@ mod tests {
         )
         .unwrap();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 10,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -13631,7 +15052,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::PushFinished {
-                result: Ok(oid(head)),
+                result: Ok(pushed(oid(head))),
                 now_secs: 1000,
             },
             0,
@@ -13675,7 +15096,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::LeasePushFinished {
-                result: Ok(new_head_oid.clone()),
+                result: Ok(pushed(new_head_oid.clone())),
                 now_secs: 2000,
             },
             0,
@@ -13747,7 +15168,7 @@ mod tests {
         registry.handle(
             wt(worktree),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: at_secs + 1,
             },
             at_secs + 1,
@@ -13826,7 +15247,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1000,
             },
             1000,
@@ -14760,7 +16181,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -14791,7 +16212,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -14843,7 +16264,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('b')),
+                result: Ok(pushed(oid('b'))),
                 now_secs: 1400,
             },
             0,
@@ -14982,6 +16403,78 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_push_keeps_a_checkout_first_seen_after_its_pr_merged() {
+        let mut registry = FlowRegistry::default();
+        let project = ProjectId::of(1).unwrap();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        assert_eq!(
+            started(&mut registry, 1, true),
+            [FlowEffect::PushIfAhead { worktree: wt(1) }]
+        );
+        assert_eq!(started(&mut registry, 2, true), []);
+        assert!(registry.get(wt(2)).unwrap().phase.awaits_push());
+        let mut snapshot = green('b', MergeStateStatus::Clean);
+        snapshot.state = PrState::Merged;
+        polled(&mut registry, 2, snapshot, 1200);
+        let run = registry.get(wt(2)).unwrap();
+        assert_eq!(run.phase, FlowPhase::Done(FlowDone::Merged));
+        assert!(run.merged_cleanup().is_none());
+    }
+
+    #[test]
+    fn an_external_merge_can_only_clean_the_checkout_that_contributed() {
+        let mut waiting = FlowRegistry::default();
+        landing_in(&mut waiting, 1, FlowMode::Interactive, 'a');
+        let snapshot = green('a', MergeStateStatus::Clean);
+        polled(&mut waiting, 1, snapshot.clone(), 1100);
+        let mut merged = snapshot;
+        merged.state = PrState::Merged;
+        let mut other_branch = merged.clone();
+        other_branch.location.branch = ShortBranch::parse("other").unwrap();
+        let mut other_pr = merged.clone();
+        other_pr.url = PullPage::parse("https://github.com/owner/other/pull/42").unwrap();
+        let mut other_head = merged.clone();
+        other_head.head_oid = oid('b');
+        let mut other_folder = merged.clone();
+        other_folder.location.folder = Dir::parse("/repo/other-folder").unwrap();
+        for changed in [other_branch, other_pr, other_head, other_folder] {
+            let mut run = waiting.clone();
+            polled(&mut run, 1, changed, 1200);
+            assert!(run.get(wt(1)).unwrap().merged_cleanup().is_none());
+        }
+        polled(&mut waiting, 1, merged, 1200);
+        assert_eq!(
+            waiting.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::Remove(pushed(oid('a'))))
+        );
+        assert_eq!(waiting.retain_worktrees(|_| false), []);
+        assert!(waiting.worktree_removed(wt(1)));
+        let encoded = serde_json::to_string(&waiting).unwrap();
+        let mut waiting: FlowRegistry = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(waiting.retain_worktrees(|_| false), []);
+        assert_eq!(
+            waiting.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::DeleteBranch(pushed(oid('a'))))
+        );
+        assert!(waiting.branch_settled(wt(1)));
+        let saved = serde_json::to_string(&waiting).unwrap();
+        let mut restored: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        let mut without_pull = restored.clone();
+        without_pull.flows.get_mut(&wt(1)).unwrap().last_pr_url = None;
+        let invalid = serde_json::to_string(&without_pull).unwrap();
+        assert!(serde_json::from_str::<FlowRegistry>(&invalid).is_err());
+        assert_eq!(
+            restored.get(wt(1)).unwrap().merged_cleanup(),
+            Some(&MergedCleanup::CloseRow(location("feature").folder))
+        );
+        assert!(!restored.merge_confirmed(wt(1)));
+        assert!(!restored.worktree_removed(wt(1)));
+        assert!(restored.settle_merged_checkout(wt(1)));
+        assert!(!restored.settle_merged_checkout(wt(1)));
+    }
+
+    #[test]
     fn an_asking_holder_whose_pull_request_is_merged_on_github_lets_the_turn_go() {
         let mut registry = FlowRegistry::default();
         landing_in(&mut registry, 1, FlowMode::Interactive, 'a');
@@ -15031,7 +16524,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1200,
             },
             0,
@@ -15177,7 +16670,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1150,
             },
             0,
@@ -15463,7 +16956,7 @@ mod tests {
     fn fixing_failed_checks() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let failed = pr(
@@ -15543,7 +17036,7 @@ mod tests {
             ]
         );
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1300,
         });
         assert!(run.expects_pr_snapshots());
@@ -15565,7 +17058,7 @@ mod tests {
     fn resolving_rebase() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         let effects = run.handle(FlowEvent::PrSnapshot {
@@ -15707,7 +17200,7 @@ mod tests {
     fn a_restart_mid_rebase_resumes_the_rebase_and_not_a_plain_push() {
         let mut rebasing = land_only(FlowMode::Unattended);
         rebasing.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         rebasing.handle(FlowEvent::PrSnapshot {
@@ -15740,7 +17233,7 @@ mod tests {
     fn a_block_waits_for_a_required_check_to_report_unless_a_review_is_due() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let open = |merge_state, pending, passed| {
@@ -15787,7 +17280,7 @@ mod tests {
     fn waiting_on_unknown_merge_state() -> (FlowRun, PrSnapshot) {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let unknown = pr(
@@ -15898,7 +17391,7 @@ mod tests {
     fn reconciling_remote_head_adopts_new_head_or_pauses_with_both_heads_on_divergence() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1000,
         });
 
@@ -15984,7 +17477,7 @@ mod tests {
             new_head: oid('c'),
         }));
         let effects = rebasing.handle(FlowEvent::LeasePushFinished {
-            result: Ok(oid('e')),
+            result: Ok(pushed(oid('e'))),
             now_secs: 1120,
         });
         assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(9) }]);
@@ -16004,7 +17497,7 @@ mod tests {
 
         let mut reconciling = land_only(FlowMode::Unattended);
         reconciling.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1000,
         });
         reconciling.handle(FlowEvent::PrSnapshot {
@@ -16038,7 +17531,7 @@ mod tests {
     fn waiting_for_the_pull_request_times_out_into_a_pause() {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('c')),
+            result: Ok(pushed(oid('c'))),
             now_secs: 1000,
         });
         let open = |head: char, mergeable, merge_state, pending| {
@@ -16264,7 +17757,7 @@ mod tests {
     fn paused_after_retrying_a_rebase_whose_view_was_opening() -> FlowRun {
         let mut run = land_only(FlowMode::Unattended);
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -16300,7 +17793,7 @@ mod tests {
 
         let mut run = paused_after_retrying_a_rebase_whose_view_was_opening();
         run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 102,
         });
         run.handle(FlowEvent::PrSnapshot {
@@ -16893,7 +18386,7 @@ mod tests {
 
         let mut fix = land_only(FlowMode::Unattended);
         fix.handle(FlowEvent::PushFinished {
-            result: Ok(oid('1')),
+            result: Ok(pushed(oid('1'))),
             now_secs: 100,
         });
         fix.handle(FlowEvent::PrSnapshot {
@@ -17706,11 +19199,12 @@ mod tests {
 
         let mut rebase_run = land_only(FlowMode::Unattended);
         rebase_run.handle(FlowEvent::PushFinished {
-            result: Ok(oid('a')),
+            result: Ok(pushed(oid('a'))),
             now_secs: 1,
         });
         rebase_run.handle(FlowEvent::PrSnapshot {
             snapshot: PrSnapshot {
+                location: location("feature"),
                 url: page(),
                 state: PrState::Open,
                 head_oid: oid('a'),
@@ -17754,6 +19248,15 @@ mod tests {
             rebase_run.summary().status.pause_reason(),
             Some(PauseReason::StepFailed)
         );
+        let controls = rebase_run.summary().controls;
+        assert_eq!(controls[0], FlowControl::Resume);
+        assert!(detail.contains(RESOLVE_REBASE_ADVICE), "{detail}");
+        assert!(!controls.contains(&FlowControl::SkipStep));
+        assert!(rebase_run.control(FlowControl::SkipStep).is_err());
+        assert!(matches!(
+            rebase_run.control(FlowControl::Resume).unwrap().as_slice(),
+            [FlowEffect::CheckRebasePostConditions { onto, .. }] if onto == "origin/main"
+        ));
 
         let report_payload = StepReport::new(StepSaid::parse("missing tool").unwrap());
         assert_eq!(
@@ -18213,6 +19716,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18286,13 +19790,11 @@ mod tests {
                 wt(leader_id),
                 FlowEvent::BatchStacked {
                     outcome: BatchStackOutcome::Stacked {
+                        leader_checkout: checkout(leader_id),
                         stack_head: stack_head.clone(),
                         included: rider_ids
                             .into_iter()
-                            .map(|id| StackedMember {
-                                worktree: wt(id),
-                                pr: pr_url(id),
-                            })
+                            .map(|id| stacked(id, pr_url(id)))
                             .collect(),
                         excluded: Vec::new(),
                     },
@@ -18309,8 +19811,14 @@ mod tests {
             ci_cycles += 1;
 
             let saved = serde_json::to_value(&registry).unwrap();
-            let reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
+            let mut reloaded: FlowRegistry = serde_json::from_value(saved).unwrap();
             assert_eq!(reloaded, registry);
+            let mut other_pr = snap(99, stack_head.clone(), MergeStateStatus::Clean);
+            other_pr.state = PrState::Merged;
+            polled(&mut reloaded, leader_id, other_pr, t_base + 90);
+            for id in [leader_id].into_iter().chain(rider_ids) {
+                assert!(reloaded.get(wt(id)).unwrap().merged_cleanup().is_none());
+            }
             assert_eq!(
                 registry
                     .summary(wt(rider_ids[0]))
@@ -18351,8 +19859,17 @@ mod tests {
             );
             assert_eq!(done_effects.len(), 4, "all 4 flows alert merged");
             assert!(!registry.get(wt(leader_id)).unwrap().is_active());
-            for id in rider_ids {
-                assert!(!registry.get(wt(id)).unwrap().is_active());
+            for id in [leader_id].into_iter().chain(rider_ids) {
+                assert_eq!(
+                    registry.get(wt(id)).unwrap().merged_cleanup(),
+                    Some(&MergedCleanup::Confirm {
+                        submitted: SubmittedMerge {
+                            pr: pr_url(leader_id),
+                            head: stack_head.clone()
+                        },
+                        checkout: checkout(id)
+                    })
+                );
             }
         }
 
@@ -18368,6 +19885,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus, failed: u32| PrSnapshot {
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18415,13 +19933,11 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: stack_4.clone(),
                     included: [2, 3, 4]
                         .into_iter()
-                        .map(|id| StackedMember {
-                            worktree: wt(id),
-                            pr: pr_url(id),
-                        })
+                        .map(|id| stacked(id, pr_url(id)))
                         .collect(),
                     excluded: Vec::new(),
                 },
@@ -18461,11 +19977,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: stack_2.clone(),
-                    included: vec![StackedMember {
-                        worktree: wt(2),
-                        pr: pr_url(2),
-                    }],
+                    included: vec![stacked(2, pr_url(2))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1320,
@@ -18494,7 +20008,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::LeasePushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1420,
             },
             1420,
@@ -18581,7 +20095,7 @@ mod tests {
         registry.handle(
             wt(1),
             FlowEvent::PushFinished {
-                result: Ok(oid('a')),
+                result: Ok(pushed(oid('a'))),
                 now_secs: 1060,
             },
             1060,
@@ -18659,6 +20173,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |id: u64, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            location: location("feature"),
             url: pr_url(id),
             state: PrState::Open,
             head_oid: head,
@@ -18717,11 +20232,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![StackedMember {
-                        worktree: wt(3),
-                        pr: pr_url(3),
-                    }],
+                    included: vec![stacked(3, pr_url(3))],
                     excluded: vec![wt(2)],
                 },
                 now_secs: 1220,
@@ -18756,6 +20269,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/widget/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            location: location("feature"),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -18802,17 +20316,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: upper_pr2.clone(),
-                        },
-                        StackedMember {
-                            worktree: wt(3),
-                            pr: pr_url(3),
-                        },
-                    ],
+                    included: vec![stacked(2, upper_pr2.clone()), stacked(3, pr_url(3))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1220,
@@ -18853,17 +20359,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url(2),
-                        },
-                        StackedMember {
-                            worktree: wt(3),
-                            pr: pr_url(3),
-                        },
-                    ],
+                    included: vec![stacked(2, pr_url(2)), stacked(3, pr_url(3))],
                     excluded: Vec::new(),
                 },
                 now_secs: 1220,
@@ -18907,6 +20405,7 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('d'),
                     included: Vec::new(),
                     excluded: vec![wt(3)],
@@ -18986,6 +20485,7 @@ mod tests {
             PullPage::parse(&format!("https://github.com/acme/{repo}/pull/{id}")).unwrap()
         };
         let snap = |url: PullPage, head: GitOid, merge_state: MergeStateStatus| PrSnapshot {
+            location: location("feature"),
             url,
             state: PrState::Open,
             head_oid: head,
@@ -19018,7 +20518,7 @@ mod tests {
         cross_reg.handle(
             wt(1),
             FlowEvent::LeasePushFinished {
-                result: Ok(oid('b')),
+                result: Ok(pushed(oid('b'))),
                 now_secs: 1010,
             },
             1010,
@@ -19091,16 +20591,11 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
                     included: vec![
-                        StackedMember {
-                            worktree: wt(2),
-                            pr: pr_url("widget", 2),
-                        },
-                        StackedMember {
-                            worktree: wt(77),
-                            pr: pr_url("widget", 77),
-                        },
+                        stacked(2, pr_url("widget", 2)),
+                        stacked(77, pr_url("widget", 77)),
                     ],
                     excluded: vec![wt(3)],
                 },
@@ -19208,11 +20703,9 @@ mod tests {
             wt(1),
             FlowEvent::BatchStacked {
                 outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
                     stack_head: oid('e'),
-                    included: vec![StackedMember {
-                        worktree: wt(2),
-                        pr: pr_url("widget", 2),
-                    }],
+                    included: vec![stacked(2, pr_url("widget", 2))],
                     excluded: Vec::new(),
                 },
                 now_secs: 3040,
@@ -19389,5 +20882,743 @@ mod tests {
         .unwrap();
         pi.handle(FlowEvent::ViewOpened { view: view(41) });
         assert_eq!(pi.active_trust_check_view(), None);
+    }
+
+    #[test]
+    fn network_failures_are_told_from_auth_refusals_and_push_rejections() {
+        for passing in [
+            "gh pr view in /repo/feat: it did not answer in time",
+            "git push --force-with-lease in /repo/feat: it did not answer in time",
+            "git push --force-with-lease in /repo/feat: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.",
+            "git push in /repo/feat: ssh: connect to host github.com port 22: Connection refused; fatal: Could not read from remote repository.",
+            "git push in /repo/feat: kex_exchange_identification: read: Connection reset by peer; fatal: Could not read from remote repository.",
+            "git fetch: ssh: Could not resolve hostname github.com: Temporary failure in name resolution; fatal: Could not read from remote repository.",
+            "gh pr view: Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host",
+            "gh pr merge: Post \"https://api.github.com/graphql\": dial tcp 140.82.121.6:443: i/o timeout",
+            "gh pr view: error connecting to api.github.com",
+            "fatal: unable to access 'https://github.com/o/r.git/': Failed to connect to github.com:443 after 21000 ms: Could not connect to server",
+            "fatal: the remote end hung up unexpectedly",
+            "gh pr view: Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout",
+            "gh pr view: Post \"https://api.github.com/graphql\": EOF",
+        ] {
+            assert!(
+                is_network_failure(passing),
+                "expected network failure: {passing}"
+            );
+        }
+
+        for real in [
+            "git push --force-with-lease in /repo/feat: git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository.",
+            "git push --force-with-lease in /repo/feat: fatal: Could not read from remote repository.",
+            "git push --force-with-lease in /repo/feat: ! [rejected]        feat -> feat (stale info)",
+            "git push in /repo/feat: ! [remote rejected] feat -> feat (protected branch hook declined)",
+            "git push in /repo/feat: ! [rejected]        feat -> feat (non-fast-forward)",
+            "git push in /repo/feat: Host key verification failed.; fatal: Could not read from remote repository.",
+            "git push in /repo/feat: remote: Permission to owner/repo.git denied to user.",
+            "gh pr view: no pull requests found for branch \"feat\"",
+            "gh pr view: GraphQL: Could not resolve to a PullRequest with the number of 999.",
+            "gh pr merge: HTTP 401: Bad credentials",
+            "gh pr merge: HTTP 403: Resource not accessible by integration",
+            "gh pr merge: GraphQL: API rate limit already exceeded for user ID 1.",
+            "gh pr merge: You have exceeded a secondary rate limit.",
+            "gh pr merge: refusing to allow an OAuth App to create or update workflow without `workflow` scope",
+            "gh pr view 42 of owner/repo: EOF while parsing a value at line 1 column 0",
+            "git status in /repo/feat did not answer in time",
+            "git rev-parse in /repo/feat did not answer in time",
+            "git merge-base in /repo/feat: it did not answer in time",
+            "git branch in /repo/feat: it did not answer in time",
+        ] {
+            assert!(!is_network_failure(real), "must pause at once: {real}");
+        }
+    }
+
+    #[test]
+    fn implement_stage_waits_out_gh_timeouts_and_advances_to_review_without_rerunning_agent() {
+        let (mut run, effects) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "fix issue".to_owned(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            effects.as_slice(),
+            [FlowEffect::OpenUnattendedStage { .. }]
+        ));
+        let v = view(10);
+        run.handle_at(FlowEvent::ViewOpened { view: v }, 1000);
+        let check_effects = run.handle_at(
+            FlowEvent::TerminalExited {
+                view: v,
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            1000,
+        );
+        assert_eq!(
+            check_effects,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: true,
+            }]
+        );
+        assert!(matches!(run.phase(), FlowPhase::CheckingStage(_)));
+
+        let unanswered = || {
+            FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
+                "gh pr view in /repo/feat: it did not answer in time".to_owned(),
+            )))
+        };
+
+        let effects1 = run.handle_at(unanswered(), 1000);
+        assert!(
+            effects1.is_empty(),
+            "passing timeout must not pause or alert"
+        );
+        assert!(matches!(run.phase(), FlowPhase::CheckingStage(_)));
+        let wait1 = run.network_wait().unwrap();
+        assert_eq!(wait1.started_at_secs(), 1000);
+        assert_eq!(wait1.retry_at_secs(), 1005);
+        assert_eq!(wait1.attempts(), 1);
+        let summary = run.summary();
+        assert_eq!(summary.status, FlowStatus::Running);
+        assert_eq!(summary.badge, "1/3 waiting for network");
+        assert!(
+            summary
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("waiting for network")),
+            "{:?}",
+            summary.detail
+        );
+        assert_eq!(run.network_retry_effect(1004), None);
+        assert_eq!(
+            run.network_retry_effect(1005),
+            Some(FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: true,
+            })
+        );
+
+        let effects2 = run.handle_at(unanswered(), 1005);
+        assert_eq!(effects2, []);
+        let wait2 = run.network_wait().unwrap();
+        assert_eq!(wait2.attempts(), 2);
+        assert_eq!(wait2.retry_at_secs(), 1015);
+        assert_eq!(run.network_retry_effect(1014), None);
+        assert_eq!(
+            run.network_retry_effect(1015),
+            Some(FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: true,
+            })
+        );
+
+        let effects3 = run.handle_at(unanswered(), 1015);
+        assert_eq!(effects3, []);
+        let wait3 = run.network_wait().unwrap();
+        assert_eq!(wait3.attempts(), 3);
+        assert_eq!(wait3.retry_at_secs(), 1035);
+
+        let advance_effects = run.handle_at(FlowEvent::StagePostConditionsChecked(Ok(())), 1035);
+        assert_eq!(run.network_wait(), None);
+        assert_eq!(run.current_step().number(), 2);
+        assert_eq!(run.current_stage().label.as_str(), "review");
+        assert!(
+            advance_effects.iter().any(|effect| matches!(
+                effect,
+                FlowEffect::OpenUnattendedStage { view_name, .. } if view_name == "review"
+            )),
+            "must advance to review: {advance_effects:?}"
+        );
+        assert!(
+            !advance_effects
+                .iter()
+                .any(|effect| matches!(effect, FlowEffect::Alert { .. })),
+            "must not emit any pause alert: {advance_effects:?}"
+        );
+    }
+
+    #[test]
+    fn push_and_lease_push_wait_out_connection_failures_and_land_with_no_pause() {
+        let mut spec = FlowSpec::default_spec();
+        spec.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        let (mut run, start_effects) = FlowRun::start(
+            wt(2),
+            spec,
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        assert_eq!(
+            start_effects,
+            vec![FlowEffect::PushIfAhead { worktree: wt(2) }]
+        );
+
+        let push_drop = "git push in /repo/feat: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.";
+        let effects = run.handle_at(
+            FlowEvent::PushFinished {
+                result: Err(push_drop.to_owned()),
+                now_secs: 2000,
+            },
+            2000,
+        );
+        assert_eq!(effects, []);
+        assert!(matches!(
+            run.phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+        assert_eq!(run.summary().badge, "1/1 waiting for network");
+        assert_eq!(
+            run.network_retry_effect(2005),
+            Some(FlowEffect::PushIfAhead { worktree: wt(2) })
+        );
+
+        let after_push = run.handle_at(
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 2005,
+            },
+            2005,
+        );
+        assert_eq!(run.network_wait(), None);
+        assert_eq!(after_push, vec![FlowEffect::PollPr { worktree: wt(2) }]);
+
+        let rebase_effects = run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: pr(
+                    'a',
+                    PrState::Open,
+                    Mergeable::Mergeable,
+                    MergeStateStatus::Behind,
+                    0,
+                    0,
+                    1,
+                ),
+                now_secs: 2010,
+            },
+            2010,
+        );
+        assert_eq!(
+            rebase_effects,
+            vec![FlowEffect::RunRebase { worktree: wt(2) }]
+        );
+
+        let lease_effects = run.handle_at(
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('b') }),
+            2015,
+        );
+        assert_eq!(
+            lease_effects,
+            vec![FlowEffect::PushForceWithLease {
+                worktree: wt(2),
+                expected_head: oid('b'),
+            }]
+        );
+
+        let lease_drop = "git push --force-with-lease in /repo/feat: kex_exchange_identification: read: Connection reset by peer; fatal: Could not read from remote repository.";
+        let wait_effects = run.handle_at(
+            FlowEvent::LeasePushFinished {
+                result: Err(lease_drop.to_owned()),
+                now_secs: 2020,
+            },
+            2020,
+        );
+        assert_eq!(wait_effects, []);
+        assert!(matches!(
+            run.phase(),
+            FlowPhase::Landing(LandState::PushingRebase { expected_head, .. }) if *expected_head == oid('b')
+        ));
+        assert_eq!(run.summary().badge, "1/1 waiting for network");
+        assert_eq!(
+            run.network_retry_effect(2025),
+            Some(FlowEffect::PushForceWithLease {
+                worktree: wt(2),
+                expected_head: oid('b'),
+            })
+        );
+
+        let after_lease = run.handle_at(
+            FlowEvent::LeasePushFinished {
+                result: Ok(pushed(oid('b'))),
+                now_secs: 2025,
+            },
+            2025,
+        );
+        assert_eq!(run.network_wait(), None);
+        assert_eq!(after_lease, vec![FlowEffect::PollPr { worktree: wt(2) }]);
+
+        let merge_effects = run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: pr(
+                    'b',
+                    PrState::Open,
+                    Mergeable::Mergeable,
+                    MergeStateStatus::Clean,
+                    0,
+                    0,
+                    1,
+                ),
+                now_secs: 2030,
+            },
+            2030,
+        );
+        assert!(matches!(
+            merge_effects.as_slice(),
+            [FlowEffect::MergePr { expected_head, .. }] if *expected_head == oid('b')
+        ));
+
+        let done_effects = run.handle_at(
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Merged,
+                now_secs: 2035,
+            },
+            2035,
+        );
+        assert_eq!(run.phase(), &FlowPhase::Done(FlowDone::Merged));
+        assert!(matches!(
+            done_effects.as_slice(),
+            [FlowEffect::Alert {
+                about: Alerted::Done(FlowDone::Merged),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn refused_key_stale_lease_and_rejected_push_pause_at_once() {
+        let mut spec = FlowSpec::default_spec();
+        spec.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        for real_error in [
+            "git push --force-with-lease in /repo/feat: git@github.com: Permission denied (publickey).; fatal: Could not read from remote repository.",
+            "git push --force-with-lease in /repo/feat: fatal: Could not read from remote repository.",
+            "git push --force-with-lease in /repo/feat: ! [rejected]        feat -> feat (stale info)",
+            "git push in /repo/feat: ! [remote rejected] feat -> feat (protected branch hook declined)",
+        ] {
+            let (mut run, _) = FlowRun::start(
+                wt(3),
+                spec.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            let effects = run.handle_at(
+                FlowEvent::PushFinished {
+                    result: Err(real_error.to_owned()),
+                    now_secs: 3000,
+                },
+                3000,
+            );
+            assert_eq!(run.network_wait(), None, "must not wait on: {real_error}");
+            let FlowPhase::Paused(paused) = run.phase() else {
+                panic!(
+                    "expected immediate pause for {real_error}, got {:?}",
+                    run.phase()
+                );
+            };
+            assert_eq!(paused.reason(), PauseReason::PushFailed);
+            assert!(matches!(
+                effects.as_slice(),
+                [FlowEffect::Alert {
+                    urgent: true,
+                    about: Alerted::Paused(PauseReason::PushFailed),
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn network_down_past_bound_pauses_with_elapsed_time_and_resume_retries_only_the_op() {
+        let (mut run, _) = FlowRun::start(
+            wt(4),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "fix issue".to_owned(),
+            },
+        )
+        .unwrap();
+        let v = view(14);
+        run.handle_at(FlowEvent::ViewOpened { view: v }, 10_000);
+        run.handle_at(
+            FlowEvent::TerminalExited {
+                view: v,
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            10_000,
+        );
+
+        let mut now = 10_000u64;
+        let mut delays = Vec::new();
+        let mut paused_on_exhaustion = false;
+        for _ in 0..=NETWORK_RETRY_ATTEMPTS_MAX {
+            let effects = run.handle_at(
+                FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
+                    "gh pr view in /repo/feat: it did not answer in time".to_owned(),
+                ))),
+                now,
+            );
+            if let Some(wait) = run.network_wait() {
+                assert_eq!(effects, []);
+                assert!(wait.retry_at_secs() > now);
+                delays.push(wait.retry_at_secs() - now);
+                now = wait.retry_at_secs();
+            } else {
+                assert!(matches!(
+                    effects.as_slice(),
+                    [FlowEffect::Alert {
+                        urgent: true,
+                        about: Alerted::Paused(PauseReason::NetworkFailed),
+                        ..
+                    }]
+                ));
+                paused_on_exhaustion = true;
+                break;
+            }
+        }
+        assert!(paused_on_exhaustion);
+        assert_eq!(&delays[..5], &[5, 10, 20, 40, 60]);
+        assert_eq!(now - 10_000, NETWORK_WAIT_MAX_SECS);
+        let FlowPhase::Paused(paused) = run.phase() else {
+            panic!("expected NetworkFailed pause, got {:?}", run.phase());
+        };
+        assert_eq!(paused.reason(), PauseReason::NetworkFailed);
+        assert_eq!(run.summary().badge, "network failed");
+        let detail = run.summary().detail.unwrap();
+        assert!(
+            detail.contains("15m"),
+            "detail must say how long it tried: {detail}"
+        );
+        assert!(detail.contains("did not answer in time"), "{detail}");
+        assert_eq!(run.summary().controls.first(), Some(&FlowControl::Resume));
+
+        let resumed = run
+            .control_at(FlowControl::Resume, now + 5, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            resumed,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(4),
+                require_open_pr: true,
+            }]
+        );
+        assert!(matches!(run.phase(), FlowPhase::CheckingStage(_)));
+        let advanced = run.handle_at(FlowEvent::StagePostConditionsChecked(Ok(())), now + 10);
+        assert_eq!(run.current_stage().label.as_str(), "review");
+        assert!(matches!(
+            advanced.as_slice(),
+            [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "review"
+        ));
+    }
+
+    #[test]
+    fn daemon_restart_keeps_network_wait_persisted_and_rejects_corrupt_network_waits() {
+        let mut registry = FlowRegistry::default();
+        registry
+            .start_at(
+                wt(5),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix issue".to_owned(),
+                },
+                5000,
+            )
+            .unwrap();
+        let v = view(50);
+        registry.handle(wt(5), FlowEvent::ViewOpened { view: v }, 5000);
+        registry.handle(
+            wt(5),
+            FlowEvent::TerminalExited {
+                view: v,
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            5000,
+        );
+        registry.handle(
+            wt(5),
+            FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
+                "gh pr view in /repo/feat: it did not answer in time".to_owned(),
+            ))),
+            5000,
+        );
+        let saved = serde_json::to_string(&registry).unwrap();
+        let mut reloaded: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        reloaded.validate().unwrap();
+
+        let restart_effects = reloaded.on_daemon_restarted();
+        assert!(
+            restart_effects.is_empty(),
+            "restart during network wait must not pause the flow: {restart_effects:?}"
+        );
+        let run = reloaded.get(wt(5)).unwrap();
+        assert!(matches!(run.phase(), FlowPhase::CheckingStage(_)));
+        assert_eq!(run.network_wait().unwrap().retry_at_secs(), 5005);
+        assert_eq!(run.summary().badge, "1/3 waiting for network");
+        assert_eq!(reloaded.network_retry_effect(wt(5), 5004), None);
+        assert_eq!(
+            reloaded.network_retry_effect(wt(5), 5005),
+            Some(FlowEffect::CheckStagePostConditions {
+                worktree: wt(5),
+                require_open_pr: true,
+            })
+        );
+
+        let mut bad_attempts: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        bad_attempts["flows"][0]["network_wait"]["attempts"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<FlowRegistry>(bad_attempts).is_err());
+
+        let mut bad_window: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        bad_window["flows"][0]["network_wait"]["retry_at_secs"] =
+            serde_json::json!(5000 + NETWORK_WAIT_MAX_SECS + 1);
+        assert!(serde_json::from_value::<FlowRegistry>(bad_window).is_err());
+
+        let mut bad_phase: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        bad_phase["flows"][0]["phase"] = serde_json::json!({ "Queued": { "order": 1 } });
+        assert!(serde_json::from_value::<FlowRegistry>(bad_phase).is_err());
+    }
+
+    #[test]
+    fn pushing_flow_in_network_wait_is_not_deferred_behind_waiting_push_peer() {
+        let project = ProjectId::of(7).unwrap();
+        let mut land_only = FlowSpec::default_spec();
+        land_only.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        let first = registry
+            .start_at(
+                wt(1),
+                land_only.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        assert_eq!(first, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
+
+        let second = registry
+            .start_at(
+                wt(2),
+                land_only,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1001,
+            )
+            .unwrap();
+        assert_eq!(second, []);
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPush { .. })
+        ));
+
+        let wait_effects = registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Err(
+                    "git push in /repo/feat: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+                        .to_owned(),
+                ),
+                now_secs: 1002,
+            },
+            1002,
+        );
+        assert_eq!(wait_effects, []);
+        assert!(matches!(
+            registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::Pushing { .. })
+        ));
+        assert!(registry.get(wt(1)).unwrap().is_waiting_for_network());
+        assert_eq!(
+            registry.network_retry_effect(wt(1), 1007),
+            Some(FlowEffect::PushIfAhead { worktree: wt(1) })
+        );
+    }
+
+    #[test]
+    fn daemon_restart_preserves_batch_riders_when_leader_waits_for_network() {
+        let project = ProjectId::of(9).unwrap();
+        let mut land_only = FlowSpec::default_spec();
+        land_only.stages = vec![StageSpec {
+            label: "land".to_owned(),
+            kind: StageKind::Land,
+        }];
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        registry
+            .start_at(
+                wt(1),
+                land_only.clone(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1000,
+            )
+            .unwrap();
+        registry.handle(
+            wt(1),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 1001,
+            },
+            1001,
+        );
+        registry
+            .start_at(
+                wt(2),
+                land_only,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                1002,
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPush { .. })
+        ));
+
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/owner/widget/pull/{id}")).unwrap()
+        };
+        let mut leader_snap = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Behind,
+            0,
+            0,
+            1,
+        );
+        leader_snap.url = pr_url(1);
+        let batch_effects = registry.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: leader_snap,
+                now_secs: 1010,
+            },
+            1010,
+        );
+        assert!(matches!(
+            batch_effects.as_slice(),
+            [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(1)
+        ));
+        assert!(matches!(
+            registry.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+
+        let wait_effects = registry.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Failed(
+                    "git fetch: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository."
+                        .to_owned(),
+                ),
+                now_secs: 1020,
+            },
+            1020,
+        );
+        assert_eq!(wait_effects, []);
+        assert!(registry.get(wt(1)).unwrap().is_waiting_for_network());
+
+        let saved = serde_json::to_string(&registry).unwrap();
+        let mut reloaded: FlowRegistry = serde_json::from_str(&saved).unwrap();
+        reloaded.validate().unwrap();
+        let restart_effects = reloaded.on_daemon_restarted();
+        assert!(restart_effects.is_empty(), "{restart_effects:?}");
+        assert!(matches!(
+            reloaded.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::StackingBatch { .. })
+        ));
+        assert!(matches!(
+            reloaded.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+        assert!(reloaded.network_retry_effect(wt(1), 1025).is_some());
+
+        reloaded.handle(
+            wt(1),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: checkout(1),
+                    stack_head: oid('e'),
+                    included: vec![stacked(2, pr_url(2))],
+                    excluded: Vec::new(),
+                },
+                now_secs: 1030,
+            },
+            1030,
+        );
+        let mut clean_batch = pr(
+            'e',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        clean_batch.url = pr_url(1);
+        reloaded.handle(
+            wt(1),
+            FlowEvent::PrSnapshot {
+                snapshot: clean_batch,
+                now_secs: 1035,
+            },
+            1035,
+        );
+        reloaded.handle(
+            wt(1),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(
+                    "gh pr merge: Post \"https://api.github.com/graphql\": dial tcp: i/o timeout"
+                        .to_owned(),
+                ),
+                now_secs: 1040,
+            },
+            1040,
+        );
+        assert!(reloaded.get(wt(1)).unwrap().is_waiting_for_network());
+        let saved_merge = serde_json::to_string(&reloaded).unwrap();
+        let mut reloaded_merge: FlowRegistry = serde_json::from_str(&saved_merge).unwrap();
+        let merge_restart = reloaded_merge.on_daemon_restarted();
+        assert!(merge_restart.is_empty(), "{merge_restart:?}");
+        assert!(matches!(
+            reloaded_merge.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::MergingBatch { .. })
+        ));
+        assert!(matches!(
+            reloaded_merge.get(wt(2)).unwrap().phase(),
+            FlowPhase::Landing(LandState::InBatch { leader, .. }) if *leader == wt(1)
+        ));
+
+        let mut bad_detached: serde_json::Value = serde_json::from_str(&saved_merge).unwrap();
+        let riders_val =
+            bad_detached["flows"][0]["phase"]["Landing"]["MergingBatch"]["riders"]["Intact"]
+                .clone();
+        bad_detached["flows"][0]["phase"]["Landing"]["MergingBatch"]["riders"] =
+            serde_json::json!({ "Detached": { "remaining": riders_val } });
+        assert!(serde_json::from_value::<FlowRegistry>(bad_detached).is_err());
     }
 }

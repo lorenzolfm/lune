@@ -742,6 +742,71 @@ fn find(
     Ok(Some(pulled))
 }
 
+pub(crate) enum MergeConfirmation {
+    Merged,
+    Pending,
+    NotMerged,
+}
+
+pub(crate) fn confirm_merge(
+    page: &PullPage,
+    head: &GitOid,
+) -> Result<MergeConfirmation, GitHubError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct MergeStatus {
+        state: Stands,
+        url: String,
+        #[serde(with = "lune_domain::flows::git_oid")]
+        head_ref_oid: GitOid,
+    }
+
+    let repo = RepositoryName::of_page(page);
+    let number = page.number().get().to_string();
+    let asked = format!("gh pr view {number} of {repo}");
+    let mut gh = Command::new("gh");
+    git::local(gh.args([
+        "pr",
+        "view",
+        "--json",
+        "state,url,headRefOid",
+        "--",
+        &number,
+    ]))
+    .env("GH_REPO", repo.to_string());
+    let said = match client().run_gh(
+        Resource::GraphQl,
+        "flows::confirm_merge",
+        &mut gh,
+        &asked,
+        LIMIT,
+    ) {
+        Ok(said) => said,
+        Err(GitHubError::Failed(why))
+            if why
+                .strip_prefix(&format!("{asked}: "))
+                .is_some_and(|message| NONE.iter().any(|none| message.starts_with(none))) =>
+        {
+            return Ok(MergeConfirmation::NotMerged);
+        }
+        Err(error) => return Err(error),
+    };
+    let status: MergeStatus = serde_json::from_slice(&said)
+        .map_err(|why| GitHubError::Failed(format!("{asked}: {why}")))?;
+    let found = PullPage::parse(&status.url).map_err(GitHubError::Failed)?;
+    if !page.same_repository(&found)
+        || page.number() != found.number()
+        || status.head_ref_oid != *head
+    {
+        return Ok(MergeConfirmation::NotMerged);
+    }
+    Ok(match status.state {
+        Stands::Open => MergeConfirmation::Pending,
+        Stands::Closed => MergeConfirmation::NotMerged,
+        Stands::Merged => MergeConfirmation::Merged,
+    })
+}
+
 fn suites_may_pend(pulled: &Pulled) -> bool {
     match pulled.pull_request.state {
         State::Open {
@@ -2213,12 +2278,12 @@ pub fn follow(
             let mut nudged: HashMap<Branch, Instant> = HashMap::new();
             let forks = Arc::new(Forks::default());
             let mut troubles = Troubles::default();
-            let mut seen = None;
-            let mut on = BTreeMap::new();
+            let mut locations = Locations::new(rests.settled());
             loop {
                 let Some(branches) = core::ask(&core, core::Command::Branches) else {
                     return;
                 };
+                let on = &locations.on;
                 while let Ok(heard) = answers.try_recv() {
                     match heard {
                         Answered::Pull { branch, said } => {
@@ -2238,7 +2303,7 @@ pub fn follow(
                                 was.as_ref().and_then(Asked::found).map(|pr| pr.is_open());
                             let was_known = was.as_ref().and_then(Asked::known);
                             let next = answered(was, said, rests);
-                            let dir = on.get(&branch).and_then(|dirs: &Vec<Dir>| dirs.first());
+                            let dir = on.get(&branch).and_then(|dirs| dirs.first());
                             for change in pull_changes(was_known.as_ref(), next.known().as_ref()) {
                                 change.say(&branch, dir);
                             }
@@ -2262,7 +2327,7 @@ pub fn follow(
                         Answered::Stream { id, heard } => {
                             let now = Instant::now();
                             if let Some(page) = streams.heard(id, heard, now) {
-                                nudge(&mut nudged, &on, &asked, &page, now + streams::GATHER);
+                                nudge(&mut nudged, on, &asked, &page, now + streams::GATHER);
                                 if let Some(watch) = &review_watch {
                                     watch.event_on(&page);
                                 }
@@ -2274,18 +2339,15 @@ pub fn follow(
                     }
                 }
                 let now = Instant::now();
-                let due = |asked: &HashMap<Branch, Ask>, branch: &Branch, plan: &Plan<'_>| {
-                    asked
-                        .get(branch)
-                        .is_none_or(|ask| plan.next(branch, ask).is_some_and(|next| next <= now))
-                };
                 let plan = Plan::of(&streams, &nudged, rests);
-                if seen.as_ref() != Some(&branches)
-                    || on.keys().any(|branch| due(&asked, branch, &plan))
-                {
-                    on = located(&branches);
-                    seen = Some(branches);
-                }
+                let due = locations.polls(
+                    branches,
+                    &asked,
+                    now,
+                    |branch, ask| plan.next(branch, ask),
+                    git::common,
+                );
+                let on = &locations.on;
                 let asking = |ask: &Ask| matches!(ask, Ask::Asking(_));
                 asked.retain(|branch, ask| on.contains_key(branch) || asking(ask));
                 issues.retain(|branch, ask| on.contains_key(branch) || ask.asking);
@@ -2297,24 +2359,17 @@ pub fn follow(
                 let flow_watched = flow_wake
                     .as_ref()
                     .map_or_else(Vec::new, flows::Wake::watched_pulls);
-                streams.want(&streamed(&on, &asked, &extra_watched, &flow_watched), now);
-                if !tell(&core, &on, &asked, &issues) {
+                streams.want(&streamed(on, &asked, &extra_watched, &flow_watched), now);
+                if !tell(&core, on, &asked, &issues) {
                     return;
                 }
-                let plan = Plan::of(&streams, &nudged, rests);
-                let mut due: Vec<&Branch> = on
-                    .keys()
-                    .filter(|branch| due(&asked, branch, &plan))
-                    .collect();
-                due.sort_by_key(|branch| asked.get(*branch).and_then(|ask| plan.next(branch, ask)));
                 let free = |asked: &HashMap<Branch, Ask>| {
                     ASKS_AT_ONCE.saturating_sub(asked.values().filter(|ask| asking(ask)).count())
                 };
                 if client().backoff_remaining(Resource::GraphQl).is_none() {
-                    let due_all: Vec<Branch> = due.into_iter().cloned().collect();
                     let batched = dispatch_follow_batches(
-                        &due_all,
-                        &on,
+                        &due,
+                        on,
                         &mut asked,
                         &mut nudged,
                         &forks,
@@ -2323,7 +2378,7 @@ pub fn follow(
                         rests,
                     );
                     let remaining_slots = free(&asked);
-                    let singles: Vec<Branch> = due_all
+                    let singles: Vec<Branch> = due
                         .into_iter()
                         .filter(|branch| !batched.contains(branch))
                         .take(remaining_slots)
@@ -2384,7 +2439,7 @@ pub fn follow(
                         };
                         asked.insert(branch, ask);
                     }
-                    ask_issues(&mut issues, &on, (&answer, &wake), rests);
+                    ask_issues(&mut issues, on, (&answer, &wake), rests);
                 }
                 let pulls = asked
                     .values()
@@ -2417,10 +2472,13 @@ pub fn follow(
                 } else {
                     None
                 };
-                let next = match (polls_wait, streams_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                let lookup_wait = locations
+                    .retry_at
+                    .map(|at| at.saturating_duration_since(now));
+                let next = [polls_wait, streams_wait, lookup_wait]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 match woken.recv_timeout(next.unwrap_or(rests.settled())) {
                     Ok(()) | Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -2781,16 +2839,94 @@ fn ask_issues(
     }
 }
 
-fn located(branches: &BTreeMap<Dir, said::Said>) -> BTreeMap<Branch, Vec<Dir>> {
-    let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
-    for (dir, branch) in branches {
-        if let git::Common::Of(repository) = git::common(dir) {
-            on.entry((repository, branch.clone()))
-                .or_default()
-                .push(dir.clone());
+struct Locations {
+    retry_after: Duration,
+    seen: BTreeMap<Dir, said::Said>,
+    on: BTreeMap<Branch, Vec<Dir>>,
+    retry_at: Option<Instant>,
+}
+
+impl Locations {
+    fn new(retry_after: Duration) -> Self {
+        Self {
+            retry_after,
+            seen: BTreeMap::new(),
+            on: BTreeMap::new(),
+            retry_at: None,
         }
     }
-    on
+
+    fn polls(
+        &mut self,
+        branches: BTreeMap<Dir, said::Said>,
+        asked: &HashMap<Branch, Ask>,
+        now: Instant,
+        next: impl Fn(&Branch, &Ask) -> Option<Instant>,
+        common: impl FnMut(&Dir) -> git::Common,
+    ) -> Vec<Branch> {
+        let due_at: HashMap<_, _> = asked
+            .iter()
+            .filter_map(|(branch, ask)| {
+                let at = next(branch, ask)?;
+                (at <= now).then_some((branch, at))
+            })
+            .collect();
+        let due = |branch: &Branch| !asked.contains_key(branch) || due_at.contains_key(branch);
+        self.update(branches, due, now, common);
+        let mut polls: Vec<_> = self
+            .on
+            .keys()
+            .filter(|branch| due(branch))
+            .cloned()
+            .collect();
+        polls.sort_by_key(|branch| due_at.get(branch));
+        polls
+    }
+
+    fn update(
+        &mut self,
+        branches: BTreeMap<Dir, said::Said>,
+        due: impl Fn(&Branch) -> bool,
+        now: Instant,
+        mut common: impl FnMut(&Dir) -> git::Common,
+    ) {
+        assert!(branches.len() <= core::FOLLOW_DIRS_MAX);
+        let groups = self.on.len();
+        self.on.retain(|branch, _| !due(branch));
+        if self.on.len() == groups
+            && branches == self.seen
+            && self.retry_at.is_none_or(|at| now < at)
+        {
+            return;
+        }
+
+        let cached: HashMap<_, _> = self
+            .on
+            .iter()
+            .flat_map(|(branch, dirs)| dirs.iter().map(move |dir| (dir, branch)))
+            .collect();
+        let mut on: BTreeMap<Branch, Vec<Dir>> = BTreeMap::new();
+        let mut missing = false;
+        for (dir, name) in &branches {
+            let branch = match cached.get(dir) {
+                Some(&branch) if &branch.1 == name => branch.clone(),
+                _ => match common(dir) {
+                    git::Common::Of(repository) => (repository, name.clone()),
+                    git::Common::NoRepository
+                    | git::Common::BareUnread(_)
+                    | git::Common::Gone
+                    | git::Common::Unsaid(_) => {
+                        missing = true;
+                        continue;
+                    }
+                },
+            };
+            on.entry(branch).or_default().push(dir.clone());
+        }
+        self.retry_at = missing.then(|| Instant::now() + self.retry_after);
+        self.on = on;
+        self.seen = branches;
+    }
 }
 
 fn tell(
@@ -2816,6 +2952,7 @@ fn tell(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::panic;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -2833,15 +2970,15 @@ mod tests {
     use super::{
         Answer, Asked, BRANCH_NAME_BYTES_MAX, BatchOutcome, CLOSES_MAX, CacheLookup, Closes,
         GitHubClient, GitHubHeard, GitHubKept, HEAD_SETTLES, Heads, IssueAsking, IssueHeard,
-        IssueStep, Known, Lineage, Others, PullRequestAt, Pulled, RepositoryName, Rests, Said,
-        SelectorError, ViewSelector, ViewedRepository, answered, cached_find_with, checks_changed,
-        client, closes_of, closes_wanted, fork_of, head_said, issue_step, issue_viewed,
-        issued_local, moved_past_tracking, next_of, parse, pull_changes, remember_issue,
-        resolve_batch_pull_with, shown, standing, stored_issue, suites_may_pend, unpoisoned,
-        with_unfinished_suites,
+        IssueStep, Known, Lineage, Locations, Others, PullRequestAt, Pulled, RepositoryName, Rests,
+        Said, SelectorError, ViewSelector, ViewedRepository, answered, cached_find_with,
+        checks_changed, client, closes_of, closes_wanted, fork_of, head_said, issue_step,
+        issue_viewed, issued_local, moved_past_tracking, next_of, parse, pull_changes,
+        remember_issue, resolve_batch_pull_with, shown, standing, stored_issue, suites_may_pend,
+        unpoisoned, with_unfinished_suites,
     };
     use crate::checks;
-    use crate::git;
+    use crate::git::{self, OsDir};
     use crate::journal::Kind;
 
     #[test]
@@ -4189,6 +4326,327 @@ mod tests {
             IssueHeard::None,
             "local-only check clears a repaired config error when changed to GitHub"
         );
+    }
+
+    #[test]
+    fn located_caches_repositories_and_refreshes_only_due_directories() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let dirs: Vec<Dir> = (0..32)
+            .map(|i| Dir::parse(&format!("/tmp/worktree-{i:02}")).unwrap())
+            .collect();
+        let branches: BTreeMap<Dir, said::Said> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| {
+                (
+                    dir.clone(),
+                    said::Said::new(format!("feature-{i:02}")).unwrap(),
+                )
+            })
+            .collect();
+
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        let mut lookups = 0usize;
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| {
+                lookups += 1;
+                git::Common::Of(repo.clone())
+            },
+        );
+        assert_eq!(lookups, dirs.len());
+        assert_eq!(locations.on.len(), dirs.len());
+        let initial = locations.on.clone();
+
+        let mut cycle_lookups = 0usize;
+        for dir in &dirs {
+            let name = &branches[dir];
+            let mut touched = Vec::new();
+            locations.update(
+                branches.clone(),
+                |(_, branch)| branch == name,
+                now,
+                |target| {
+                    cycle_lookups += 1;
+                    touched.push(target.clone());
+                    git::Common::Of(repo.clone())
+                },
+            );
+            assert_eq!(touched, vec![dir.clone()]);
+            assert_eq!(locations.on, initial);
+        }
+        assert_eq!(cycle_lookups, dirs.len());
+    }
+
+    #[test]
+    fn located_refreshes_branch_changes_and_evicts_removed_directories() {
+        let repo_a = OsDir::parse("/tmp/repo-a/.git").unwrap();
+        let repo_b = OsDir::parse("/tmp/repo-b/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/wt-a").unwrap();
+        let dir_b = Dir::parse("/tmp/wt-b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let feat = said::Said::new("feat".to_owned()).unwrap();
+
+        let initial =
+            BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        locations.update(
+            initial,
+            |_| false,
+            now,
+            |dir| {
+                if dir == &dir_a {
+                    git::Common::Of(repo_a.clone())
+                } else {
+                    git::Common::Of(repo_b.clone())
+                }
+            },
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((repo_a.clone(), main.clone()), vec![dir_a.clone()]),
+                ((repo_b.clone(), main.clone()), vec![dir_b.clone()]),
+            ])
+        );
+
+        let moved = BTreeMap::from([(dir_a.clone(), feat.clone()), (dir_b.clone(), main.clone())]);
+        let mut looked_up = Vec::new();
+        locations.update(
+            moved.clone(),
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_a.clone())
+            },
+        );
+        assert_eq!(looked_up, vec![dir_a.clone()]);
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((repo_a.clone(), feat.clone()), vec![dir_a.clone()]),
+                ((repo_b.clone(), main.clone()), vec![dir_b.clone()]),
+            ])
+        );
+
+        let shrunk = BTreeMap::from([(dir_a.clone(), feat.clone())]);
+        let mut looked_up = Vec::new();
+        locations.update(
+            shrunk,
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_a.clone())
+            },
+        );
+        assert_eq!(looked_up, Vec::<Dir>::new());
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([((repo_a.clone(), feat.clone()), vec![dir_a.clone()])])
+        );
+
+        let mut looked_up = Vec::new();
+        locations.update(
+            moved,
+            |_| false,
+            now,
+            |dir| {
+                looked_up.push(dir.clone());
+                git::Common::Of(repo_b.clone())
+            },
+        );
+        assert_eq!(looked_up, vec![dir_b.clone()]);
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([((repo_a, feat), vec![dir_a]), ((repo_b, main), vec![dir_b]),])
+        );
+    }
+
+    #[test]
+    fn located_detects_repository_replacement_on_due_directory() {
+        let old_repo = OsDir::parse("/tmp/old/.git").unwrap();
+        let new_repo = OsDir::parse("/tmp/new/.git").unwrap();
+        let dir_a = Dir::parse("/tmp/wt-a").unwrap();
+        let dir_b = Dir::parse("/tmp/wt-b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+
+        let branches =
+            BTreeMap::from([(dir_a.clone(), main.clone()), (dir_b.clone(), main.clone())]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        let now = Instant::now();
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| git::Common::Of(old_repo.clone()),
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([(
+                (old_repo.clone(), main.clone()),
+                vec![dir_a.clone(), dir_b.clone()],
+            )])
+        );
+
+        locations.update(
+            branches,
+            |(repo, name)| repo == &old_repo && name == &main,
+            now,
+            |dir| {
+                if dir == &dir_a {
+                    git::Common::Of(new_repo.clone())
+                } else {
+                    git::Common::Of(old_repo.clone())
+                }
+            },
+        );
+        assert_eq!(
+            locations.on,
+            BTreeMap::from([
+                ((new_repo, main.clone()), vec![dir_a]),
+                ((old_repo, main), vec![dir_b]),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_failed_repository_lookup_retries_even_when_no_branch_is_due() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let bare = OsDir::parse("/tmp/bare.git").unwrap();
+        let dir = Dir::parse("/tmp/wt").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let branches = BTreeMap::from([(dir.clone(), main.clone())]);
+        let now = Instant::now();
+        let rest = Duration::from_secs(120);
+
+        for failure in [
+            git::Common::NoRepository,
+            git::Common::BareUnread(bare),
+            git::Common::Gone,
+            git::Common::Unsaid("failed".to_owned()),
+        ] {
+            let mut locations = Locations::new(rest);
+            locations.update(
+                branches.clone(),
+                |_| false,
+                now,
+                |_| git::Common::Of(repo.clone()),
+            );
+            locations.update(branches.clone(), |_| true, now, |_| failure.clone());
+            assert!(locations.on.is_empty());
+            let retry_at = locations.retry_at.unwrap();
+            assert!(retry_at >= now + rest);
+
+            locations.update(
+                branches.clone(),
+                |_| false,
+                retry_at.checked_sub(Duration::from_nanos(1)).unwrap(),
+                |_| panic!("unrelated wake retried Git early"),
+            );
+            assert!(locations.on.is_empty());
+            assert_eq!(locations.retry_at, Some(retry_at));
+
+            locations.update(
+                branches.clone(),
+                |_| false,
+                retry_at,
+                |_| git::Common::Of(repo.clone()),
+            );
+            assert_eq!(
+                locations.on,
+                BTreeMap::from([((repo.clone(), main.clone()), vec![dir.clone()])])
+            );
+            assert_eq!(locations.retry_at, None);
+        }
+    }
+
+    #[test]
+    fn a_lookup_retry_probes_only_missing_worktrees() {
+        let repo = OsDir::parse("/tmp/repo/.git").unwrap();
+        let first = Dir::parse("/tmp/a").unwrap();
+        let second = Dir::parse("/tmp/b").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let branches = BTreeMap::from([
+            (first.clone(), main.clone()),
+            (second.clone(), main.clone()),
+        ]);
+        let mut locations = Locations::new(Duration::from_mins(2));
+        locations.update(
+            branches.clone(),
+            |_| false,
+            Instant::now(),
+            |dir| {
+                if dir == &first {
+                    git::Common::Gone
+                } else {
+                    git::Common::Of(repo.clone())
+                }
+            },
+        );
+        let key = (repo.clone(), main);
+        assert_eq!(locations.on[&key].as_slice(), std::slice::from_ref(&second));
+
+        locations.update(
+            branches,
+            |_| false,
+            locations.retry_at.unwrap(),
+            |dir| {
+                assert_eq!(dir, &first);
+                git::Common::Of(repo.clone())
+            },
+        );
+        assert_eq!(locations.on[&key], [first, second]);
+        assert_eq!(locations.retry_at, None);
+    }
+
+    #[test]
+    fn a_branch_that_becomes_due_during_lookup_is_relocated_before_dispatch() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+
+        let dir = Dir::parse("/tmp/worktree").unwrap();
+        let added = Dir::parse("/tmp/added").unwrap();
+        let main = said::Said::new("main".to_owned()).unwrap();
+        let feature = said::Said::new("feature".to_owned()).unwrap();
+        let old_repo = OsDir::parse("/tmp/old/.git").unwrap();
+        let new_repo = OsDir::parse("/tmp/new/.git").unwrap();
+        let mut branches = BTreeMap::from([(dir.clone(), main.clone())]);
+        let now = Instant::now();
+        let mut locations = Locations::new(Duration::from_mins(2));
+        locations.update(
+            branches.clone(),
+            |_| false,
+            now,
+            |_| git::Common::Of(old_repo.clone()),
+        );
+        let resting = super::Ask::Resting(answered(None, Ok(Answer::Stayed(None)), issue_rests()));
+        let mut asked = HashMap::from([((old_repo.clone(), main.clone()), resting)]);
+        let deadline = Cell::new(now + Duration::from_secs(60));
+        let next = |_: &super::Branch, ask: &super::Ask| match ask {
+            super::Ask::Resting(_) => Some(deadline.get()),
+            super::Ask::Asking(_) => None,
+        };
+        branches.insert(added.clone(), feature.clone());
+
+        let polls = locations.polls(branches.clone(), &asked, now, next, |lookup| {
+            assert_eq!(lookup, &added);
+            deadline.set(now);
+            git::Common::Of(old_repo.clone())
+        });
+        let added_branch = (old_repo, feature);
+        assert_eq!(polls.as_slice(), std::slice::from_ref(&added_branch));
+        asked.insert(added_branch, super::Ask::Asking(None));
+        let polls = locations.polls(branches, &asked, now, next, |lookup| {
+            assert_eq!(lookup, &dir);
+            git::Common::Of(new_repo.clone())
+        });
+        assert_eq!(polls, [(new_repo, main)]);
     }
 
     struct RecordingBatchTransport {
