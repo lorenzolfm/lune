@@ -258,6 +258,7 @@ private struct ViewRow: View {
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .accessibilityLabel("Actions for \(view.title)")
+                        .touchTarget()
                 }
                 .buttonStyle(.borderless)
             }
