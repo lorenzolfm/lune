@@ -3,6 +3,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::Harness;
@@ -1060,7 +1061,8 @@ pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntr
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewEntry {
-    pub saved: SavedReview,
+    pub saved: Arc<SavedReview>,
+    pub worktree: Option<(Machine, WorktreeId)>,
 }
 
 impl ReviewEntry {
@@ -1138,25 +1140,24 @@ impl Entry for ReviewEntry {
 }
 
 #[must_use]
-pub fn sorted_reviews(saved: Vec<SavedReview>) -> Vec<ReviewEntry> {
-    let mut entries: Vec<ReviewEntry> = Vec::with_capacity(saved.len());
+pub fn sorted_reviews(saved: Vec<SavedReview>) -> Vec<Arc<SavedReview>> {
+    let mut entries: Vec<SavedReview> = Vec::with_capacity(saved.len());
     for saved in saved {
-        let newer = entries.iter_mut().find(|it| it.saved.pr == saved.pr);
+        let newer = entries.iter_mut().find(|it| it.pr == saved.pr);
         match newer {
-            Some(kept) if kept.saved.modified >= saved.modified => {}
-            Some(kept) => kept.saved = saved,
-            None => entries.push(ReviewEntry { saved }),
+            Some(kept) if kept.modified >= saved.modified => {}
+            Some(kept) => *kept = saved,
+            None => entries.push(saved),
         }
     }
     entries.sort_by(|a, b| {
-        a.saved
-            .stage
-            .cmp(&b.saved.stage)
-            .then_with(|| b.saved.modified.cmp(&a.saved.modified))
-            .then_with(|| a.saved.pr.url().cmp(b.saved.pr.url()))
+        a.stage
+            .cmp(&b.stage)
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| a.pr.url().cmp(b.pr.url()))
     });
     entries.truncate(ENTRIES_MAX);
-    entries
+    entries.into_iter().map(Arc::new).collect()
 }
 
 #[cfg(test)]
@@ -1439,7 +1440,13 @@ mod tests {
             review(9, ReviewStage::Acked, 70),
             review(10, ReviewStage::Findings, 80),
         ];
-        let entries = sorted_reviews(saved);
+        let entries: Vec<_> = sorted_reviews(saved)
+            .into_iter()
+            .map(|saved| ReviewEntry {
+                saved,
+                worktree: None,
+            })
+            .collect();
         let listed: Vec<(u64, ReviewStage)> = entries
             .iter()
             .map(|it| (u64::from(it.saved.pr.number().get().get()), it.saved.stage))

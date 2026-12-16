@@ -2,26 +2,19 @@ import LunePhone
 import SwiftUI
 
 struct InboxView: View {
-    @Environment(Luned.self) private var luned
+    let model: Model
     @State private var naming = false
     @State private var only: String?
 
     var body: some View {
         NavigationStack {
-            Group {
-                if let model = luned.model {
-                    InboxList(model: model, only: shown(in: model))
-                } else {
-                    MachineView()
-                }
-            }
-            .moonlit()
-            .navigationTitle("Inbox")
-            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-            .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-            .toolbar {
-                if let model = luned.model {
+            InboxList(model: model, only: shown(in: model))
+                .moonlit()
+                .navigationTitle("Inbox")
+                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
+                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
+                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+                .toolbar {
                     if model.machines.count > 1 {
                         let machine = shown(in: model)
                         Menu {
@@ -43,17 +36,16 @@ struct InboxView: View {
                     }
                     Button("Machines", systemImage: "desktopcomputer") { naming = true }
                 }
-            }
-            .sheet(isPresented: $naming) {
-                NavigationStack {
-                    MachineView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { naming = false }
+                .sheet(isPresented: $naming) {
+                    NavigationStack {
+                        MachineView()
+                            .toolbar {
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Done") { naming = false }
+                                }
                             }
-                        }
+                    }
                 }
-            }
         }
     }
 
