@@ -147,7 +147,7 @@ impl OverTailnet {
             .await
             .map_err(|_| denied())?
             .into_local();
-        let api::projects::Held::Kept(kept) = &local.projects else {
+        let api::projects::Held::Kept(kept) = local.projects.as_ref() else {
             return Err(denied());
         };
         let registered = project_dirs(&kept.projects).ok_or_else(denied)?;
