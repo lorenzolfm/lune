@@ -11980,11 +11980,21 @@ impl FlowRegistry {
                 place: PushPlace::Placed(ticket.clone()),
             });
             if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
-                run.pause_land_wait(
-                    PauseReason::PullRequestDraft,
-                    "the pull request is still a draft".to_owned(),
-                    &mut effects,
-                );
+                if run.opened_draft.as_ref() != Some(&snapshot.url) {
+                    run.pause_land_wait(
+                        PauseReason::PullRequestDraft,
+                        "the pull request is still a draft".to_owned(),
+                        &mut effects,
+                    );
+                    run.assert_invariants();
+                    return effects;
+                }
+                if turn_access == TurnAccess::Free {
+                    run.phase = FlowPhase::Landing(LandState::Pushing {
+                        turn: PushTurn::Held(ticket),
+                    });
+                    effects.push(run.push_if_ahead());
+                }
                 run.assert_invariants();
                 return effects;
             }
@@ -16843,6 +16853,98 @@ mod tests {
         let run = registry.get(wt(2)).unwrap();
         assert_eq!(run.phase, FlowPhase::Done(FlowDone::Merged));
         assert!(run.merged_cleanup().is_none());
+    }
+
+    #[test]
+    fn a_draft_the_flow_opened_is_marked_ready_when_its_push_waits_in_line() {
+        let mut registry = FlowRegistry::default();
+        let project = ProjectId::of(1).unwrap();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        started(&mut registry, 1, true);
+        let mut spec = FlowSpec::default_spec();
+        spec.stages
+            .retain(|stage| matches!(stage.kind, StageKind::Implement | StageKind::Land));
+        registry
+            .start(
+                wt(2),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "Tackle #1346".to_owned(),
+                    pr: PrOpening::Draft,
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 1000);
+        registry.handle(
+            wt(2),
+            FlowEvent::SessionCaptured {
+                view: view(20),
+                session_id: "s-20".to_owned(),
+            },
+            1000,
+        );
+        registry.handle(
+            wt(2),
+            FlowEvent::TerminalExited {
+                view: view(20),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            1000,
+        );
+        let draft = PullPage::parse("https://github.com/owner/repo/pull/43").unwrap();
+        let effects = registry.handle(
+            wt(2),
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::DraftPullRequest(
+                draft.clone(),
+            ))),
+            1000,
+        );
+        assert!(
+            registry.get(wt(2)).unwrap().phase.awaits_push(),
+            "{effects:?}"
+        );
+        let mut snapshot = green('b', MergeStateStatus::Draft);
+        snapshot.state = PrState::Draft;
+        snapshot.url = draft.clone();
+        assert_eq!(polled(&mut registry, 2, snapshot.clone(), 1100), []);
+        assert!(
+            registry.get(wt(2)).unwrap().phase.awaits_push(),
+            "the draft the flow opened waits in line instead of pausing land"
+        );
+
+        registry.control(wt(1), FlowControl::Abort, 1150).unwrap();
+        assert_eq!(
+            polled(&mut registry, 2, snapshot, 1200),
+            [FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: Some(draft.clone()),
+            }],
+            "its turn pushes and marks the draft ready"
+        );
+        let effects = registry.handle(
+            wt(2),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('b'))),
+                now_secs: 1210,
+            },
+            1210,
+        );
+        assert_eq!(effects, [FlowEffect::PollPr { worktree: wt(2) }]);
+        assert_eq!(registry.get(wt(2)).unwrap().opened_draft(), None);
+
+        let mut drafted_again = green('b', MergeStateStatus::Draft);
+        drafted_again.state = PrState::Draft;
+        drafted_again.url = draft;
+        polled(&mut registry, 2, drafted_again, 1300);
+        assert_eq!(
+            registry.summary(wt(2)).unwrap().status.pause_reason(),
+            Some(PauseReason::PullRequestDraft),
+            "a draft made again after land began still pauses land"
+        );
     }
 
     #[test]

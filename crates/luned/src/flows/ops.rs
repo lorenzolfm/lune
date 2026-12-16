@@ -318,7 +318,7 @@ pub fn mark_pr_ready_checked(
 ) -> Result<Result<(), String>, RateLimitHit> {
     let mut ready = Command::new("gh");
     git::local(ready.args(["pr", "ready", page.url()]).current_dir(dir));
-    match github::client().run_gh(
+    let why = match github::client().run_gh(
         Resource::GraphQl,
         "flows::mark_pr_ready",
         &mut ready,
@@ -327,14 +327,29 @@ pub fn mark_pr_ready_checked(
     ) {
         Ok(_) => {
             github::client().invalidate_pull(page);
-            Ok(Ok(()))
+            return Ok(Ok(()));
         }
-        Err(GitHubError::RateLimited(hit)) => Err(hit),
-        Err(GitHubError::Failed(why)) => Ok(Err(format!(
-            "could not mark {} ready for review: {why}",
-            page.url()
-        ))),
-    }
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Err(GitHubError::Failed(why)) => why,
+    };
+    let failed = Err(format!(
+        "could not mark {} ready for review: {why}",
+        page.url()
+    ));
+    Ok(match poll_pr_checked(dir, "flows::mark_pr_ready", None) {
+        Ok(PrPoll::Found(pr)) => {
+            let same_pull = pr.url.same_repository(page) && pr.url.number() == page.number();
+            if same_pull && pr.state == PrState::Draft {
+                failed
+            } else {
+                Ok(())
+            }
+        }
+        Ok(PrPoll::NoPullRequest) => Ok(()),
+        Err(GitHubError::RateLimited(hit)) => return Err(hit),
+        Ok(PrPoll::Detached | PrPoll::Moved | PrPoll::UnreadableSelector { .. })
+        | Err(GitHubError::Failed(_)) => failed,
+    })
 }
 
 pub fn check_start(dir: &Dir, entry: FlowEntry) -> Result<FlowEntry, String> {
@@ -344,14 +359,15 @@ pub fn check_start(dir: &Dir, entry: FlowEntry) -> Result<FlowEntry, String> {
         pr: PrOpening::Draft,
     } = entry
     {
-        let found_open = matches!(
-            poll_pr_checked(dir, "flows::check_start", None),
-            Ok(PrPoll::Found(pr)) if matches!(pr.state, PrState::Open | PrState::Draft)
-        );
-        let pr = if found_open {
-            PrOpening::Ready
-        } else {
-            PrOpening::Draft
+        let pr = match poll_pr_checked(dir, "flows::check_start", None) {
+            Ok(PrPoll::NoPullRequest) => PrOpening::Draft,
+            Ok(PrPoll::Found(found)) => match found.state {
+                PrState::Merged | PrState::Closed => PrOpening::Draft,
+                PrState::Open | PrState::Draft => PrOpening::Ready,
+            },
+            Ok(PrPoll::Detached | PrPoll::Moved | PrPoll::UnreadableSelector { .. }) | Err(_) => {
+                PrOpening::Ready
+            }
         };
         return Ok(FlowEntry::Implement { prompt, pr });
     }
@@ -4045,6 +4061,11 @@ mod tests {
                 check_stage_post_conditions(&work_dir, true).unwrap(),
                 StageGatePass::Clean
             );
+            assert_eq!(
+                mark_pr_ready_checked(&work_dir, &expected_url).unwrap(),
+                Ok(()),
+                "a pull request that is no longer a draft leaves nothing to mark ready"
+            );
 
             let PrPoll::Found(before) = poll_pr(&work_dir).unwrap() else {
                 panic!("expected PR snapshot while checked out");
@@ -4099,6 +4120,7 @@ mod tests {
             assert_eq!(
                 recorded.lines().collect::<Vec<_>>(),
                 [
+                    "checked-out feat",
                     "checked-out feat",
                     "checked-out feat",
                     "checked-out feat",

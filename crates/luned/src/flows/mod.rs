@@ -3578,15 +3578,15 @@ impl Actor {
                             thread::sleep,
                         );
                         if result.is_ok()
+                            && let Some(repo) = github::local_repository(&dir)
+                        {
+                            github::client().invalidate_repo(&repo);
+                        }
+                        if result.is_ok()
                             && let Some(page) = mark_ready.as_ref()
                             && let Err(why) = ops::mark_pr_ready_checked(&dir, page)?
                         {
                             result = Err(why);
-                        }
-                        if result.is_ok()
-                            && let Some(repo) = github::local_repository(&dir)
-                        {
-                            github::client().invalidate_repo(&repo);
                         }
                         Ok(FlowEvent::PushFinished {
                             result,
