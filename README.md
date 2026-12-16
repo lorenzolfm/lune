@@ -75,8 +75,10 @@ and on the others you watch, and what the agent in each terminal is doing.
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
   After a merge, luned removes the linked worktree, its local branch and its
-  sidebar row. It keeps changed or occupied worktrees, including those with
-  ignored local files or a terminal running a command.
+  sidebar row, clearing ignored build caches such as `target/` with
+  `CACHEDIR.TAG`, `node_modules`, `.direnv` and Nix `result` links. It keeps
+  changed or occupied worktrees, including those with other ignored local files
+  or a terminal running a command.
   Flows run on `claude`, `pi`, `agy` and `codex`. `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
   and in one project (`project_max`); flows past a cap wait, `queued`, and
