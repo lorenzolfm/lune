@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use lune_domain::flows::{GitOid, LandingCheckout};
-use lune_domain::projects::{Dir, VIEWS_MAX, WorktreeId};
+use lune_domain::projects::{Dir, PATH_BYTES_MAX, VIEWS_MAX, WorktreeId};
 use lune_protocol::github::PullNumber;
 #[cfg(test)]
 use lune_protocol::github::State;
@@ -74,8 +74,13 @@ const GIT_METADATA_DIRS: &[&str] = &[
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 const CACHEDIR_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 const CACHEDIR_PROBE_BYTES: usize = CACHEDIR_SIGNATURE.len() + 2;
+const CACHEDIR_READ_ATTEMPTS_MAX: usize = CACHEDIR_PROBE_BYTES * 2;
+const IGNORED_PATH_COMPONENTS_MAX: usize = PATH_BYTES_MAX / 2 + 1;
 const KEPT_FILES_LOGGED_MAX: usize = 8;
 
+const _: () = assert!(CACHEDIR_PROBE_BYTES == CACHEDIR_SIGNATURE.len() + 2);
+const _: () = assert!(CACHEDIR_READ_ATTEMPTS_MAX >= CACHEDIR_PROBE_BYTES);
+const _: () = assert!(IGNORED_PATH_COMPONENTS_MAX > 0);
 const _: () = assert!(KEPT_FILES_LOGGED_MAX > 0);
 
 const DISPOSABLE_DIRS: &[&str] = &[
@@ -92,6 +97,24 @@ const DISPOSABLE_DIRS: &[&str] = &[
     "__pycache__",
     "node_modules",
 ];
+
+#[expect(clippy::assert_is_empty, reason = "assert_ne! is not const")]
+const _: () = {
+    let mut index = 0;
+    while index < DISPOSABLE_DIRS.len() {
+        let name = DISPOSABLE_DIRS[index].as_bytes();
+        assert!(!name.is_empty());
+        assert!(!(name.len() == 1 && name[0] == b'.'));
+        assert!(!(name.len() == 2 && name[0] == b'.' && name[1] == b'.'));
+        let mut byte = 0;
+        while byte < name.len() {
+            assert!(name[byte] != b'/');
+            assert!(name[byte] != 0);
+            byte += 1;
+        }
+        index += 1;
+    }
+};
 
 pub use crate::git::{RemoteName, ShortBranch};
 
@@ -601,33 +624,40 @@ fn worktrees(common: &OsDir) -> Result<Vec<Listed>, String> {
 #[derive(Default)]
 struct KeptFiles {
     shown: Vec<String>,
-    total: usize,
+    extra: usize,
 }
 
 impl KeptFiles {
     fn push(&mut self, raw_path: &[u8]) {
-        self.total += 1;
+        assert_ne!(raw_path, b"");
+        assert!(!raw_path.contains(&0));
+        assert!(self.shown.len() <= KEPT_FILES_LOGGED_MAX);
         if self.shown.len() < KEPT_FILES_LOGGED_MAX {
             self.shown.push(display_path(raw_path));
+        } else {
+            self.extra += 1;
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.total == 0
-    }
-
-    fn summary(&self) -> String {
-        assert!(!self.is_empty());
-        let extra = self.total - self.shown.len();
-        if extra == 0 {
-            self.shown.join(", ")
+    fn summary(&self) -> Option<String> {
+        assert!(self.shown.len() <= KEPT_FILES_LOGGED_MAX);
+        if self.extra > 0 {
+            assert_eq!(self.shown.len(), KEPT_FILES_LOGGED_MAX);
+        }
+        if self.shown.is_empty() {
+            return None;
+        }
+        let joined = self.shown.join(", ");
+        if self.extra == 0 {
+            Some(joined)
         } else {
-            format!("{}, and {extra} more", self.shown.join(", "))
+            Some(format!("{joined}, and {} more", self.extra))
         }
     }
 }
 
 fn display_path(raw: &[u8]) -> String {
+    assert_ne!(raw, b"");
     let text = String::from_utf8_lossy(raw);
     let mut clean = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -637,10 +667,13 @@ fn display_path(raw: &[u8]) -> String {
             clean.push(ch);
         }
     }
+    assert!(!clean.chars().any(char::is_control));
     clean
 }
 
 fn is_nix_result_link(name: &OsStr) -> bool {
+    assert!(!name.is_empty());
+    assert!(!name.as_bytes().contains(&b'/'));
     let Some(name) = name.to_str() else {
         return false;
     };
@@ -651,6 +684,7 @@ fn is_nix_result_link(name: &OsStr) -> bool {
 }
 
 fn has_valid_cachedir_signature(bytes: &[u8]) -> bool {
+    assert!(bytes.len() <= CACHEDIR_PROBE_BYTES);
     let Some(rest) = bytes.strip_prefix(CACHEDIR_SIGNATURE.as_slice()) else {
         return false;
     };
@@ -658,6 +692,8 @@ fn has_valid_cachedir_signature(bytes: &[u8]) -> bool {
 }
 
 fn dir_has_cachedir_tag(parent: &OwnedFd, leaf: &OsStr) -> bool {
+    assert!(!leaf.is_empty());
+    assert!(!leaf.as_bytes().contains(&b'/'));
     let Ok(dir_fd) = rustix::fs::openat(
         parent,
         leaf,
@@ -683,18 +719,35 @@ fn dir_has_cachedir_tag(parent: &OwnedFd, leaf: &OsStr) -> bool {
     let mut file = fs::File::from(tag_fd);
     let mut probe = [0u8; CACHEDIR_PROBE_BYTES];
     let mut filled = 0;
-    while filled < probe.len() {
+    let mut finished = false;
+    for _ in 0..CACHEDIR_READ_ATTEMPTS_MAX {
         match file.read(&mut probe[filled..]) {
-            Ok(0) => break,
-            Ok(read) => filled += read,
+            Ok(0) => {
+                finished = true;
+                break;
+            }
+            Ok(read) => {
+                assert!(read <= probe.len() - filled);
+                filled += read;
+                if filled == probe.len() {
+                    finished = true;
+                    break;
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return false,
         }
     }
+    if !finished {
+        return false;
+    }
+    assert!(filled <= probe.len());
     has_valid_cachedir_signature(&probe[..filled])
 }
 
 fn is_disposable_ignored(root: &OwnedFd, raw_path: &[u8]) -> bool {
+    assert_ne!(raw_path, b"");
+    assert!(!raw_path.contains(&0));
     let trimmed = raw_path.strip_suffix(b"/").unwrap_or(raw_path);
     if trimmed.is_empty() {
         return false;
@@ -704,7 +757,10 @@ fn is_disposable_ignored(root: &OwnedFd, raw_path: &[u8]) -> bool {
         return false;
     };
     let mut held: Option<OwnedFd> = None;
-    for next in parts {
+    for (components, next) in (1usize..).zip(parts) {
+        if components >= IGNORED_PATH_COMPONENTS_MAX {
+            return false;
+        }
         if current.is_empty() || current == b"." || current == b".." {
             return false;
         }
@@ -739,64 +795,122 @@ fn is_disposable_ignored(root: &OwnedFd, raw_path: &[u8]) -> bool {
     }
 }
 
-fn unclean_reason(folder: &Dir, include_ignored: bool) -> Result<Option<String>, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusEntry<'a> {
+    Changed(&'a [u8]),
+    Ignored(&'a [u8]),
+}
+
+fn parse_status_z(said: &[u8]) -> Result<Vec<StatusEntry<'_>>, String> {
+    if said.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = said.strip_suffix(b"\0") else {
+        return Err("git status gave an unreadable status entry".to_owned());
+    };
+    let mut parsed = Vec::new();
+    let mut entries = body.split(|&byte| byte == 0);
+    while let Some(entry) = entries.next() {
+        let [x, y, b' ', path @ ..] = entry else {
+            return Err("git status gave an unreadable status entry".to_owned());
+        };
+        if path.is_empty() {
+            return Err("git status gave an unreadable status entry".to_owned());
+        }
+        if matches!(*x, b'R' | b'C') || matches!(*y, b'R' | b'C') {
+            let Some(origin) = entries.next() else {
+                return Err("git status gave an unreadable status entry".to_owned());
+            };
+            if origin.is_empty() {
+                return Err("git status gave an unreadable status entry".to_owned());
+            }
+        }
+        if *x == b'!' && *y == b'!' {
+            parsed.push(StatusEntry::Ignored(path));
+        } else {
+            parsed.push(StatusEntry::Changed(path));
+        }
+    }
+    assert_ne!(parsed.len(), 0);
+    Ok(parsed)
+}
+
+fn parse_ls_files_z(tracked: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
+    if tracked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = tracked.strip_suffix(b"\0") else {
+        return Err("git ls-files gave an unreadable index entry".to_owned());
+    };
+    let mut parsed = Vec::new();
+    for entry in body.split(|&byte| byte == 0) {
+        let [flag, b' ', name @ ..] = entry else {
+            return Err("git ls-files gave an unreadable index entry".to_owned());
+        };
+        if name.is_empty() {
+            return Err("git ls-files gave an unreadable index entry".to_owned());
+        }
+        parsed.push((*flag, name));
+    }
+    assert_ne!(parsed.len(), 0);
+    Ok(parsed)
+}
+
+#[derive(Clone, Copy)]
+enum CleanCheck {
+    WorkingTree,
+    PreserveIgnored,
+}
+
+fn unclean_reason(folder: &Dir, check: CleanCheck) -> Result<Option<String>, String> {
     let mut git = Git::at(folder, "status");
     git.args(["--porcelain", "-z", "--untracked-files=normal"]);
-    if include_ignored {
-        git.arg("--ignored=matching");
+    match check {
+        CleanCheck::WorkingTree => {}
+        CleanCheck::PreserveIgnored => {
+            git.arg("--ignored=matching");
+        }
     }
     let said = says(git.run(GIT_SAYS), "status")?;
-    if !include_ignored {
-        return Ok((!said.is_empty()).then(|| CHANGED.to_owned()));
+    match check {
+        CleanCheck::WorkingTree => {
+            return Ok((!said.is_empty()).then(|| CHANGED.to_owned()));
+        }
+        CleanCheck::PreserveIgnored => {}
     }
     let mut changed = KeptFiles::default();
     let mut ignored = KeptFiles::default();
     let mut root: Option<OwnedFd> = None;
-    let mut entries = said.split(|&byte| byte == 0);
-    while let Some(entry) = entries.next() {
-        if entry.is_empty() {
-            continue;
-        }
-        let [x, y, b' ', path @ ..] = entry else {
-            return Err("git status gave an unreadable status entry".to_owned());
-        };
-        if matches!(*x, b'R' | b'C') || matches!(*y, b'R' | b'C') {
-            let _ = entries.next();
-        }
-        if *x == b'!' && *y == b'!' {
-            let root = if let Some(fd) = &root {
-                fd
-            } else {
-                let fd = rustix::fs::open(
-                    folder.as_path(),
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|error| format!("worktree {folder} could not be opened: {error}"))?;
-                root.insert(fd)
-            };
-            if !is_disposable_ignored(root, path) {
-                ignored.push(path);
+    for entry in parse_status_z(&said)? {
+        match entry {
+            StatusEntry::Ignored(path) => {
+                let root = if let Some(fd) = &root {
+                    fd
+                } else {
+                    let fd = rustix::fs::open(
+                        folder.as_path(),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|error| format!("worktree {folder} could not be opened: {error}"))?;
+                    root.insert(fd)
+                };
+                if !is_disposable_ignored(root, path) {
+                    ignored.push(path);
+                }
             }
-        } else {
-            changed.push(path);
+            StatusEntry::Changed(path) => changed.push(path),
         }
     }
     let mut git = Git::at(folder, "ls-files");
     git.args(["-v", "-z"]);
     let tracked = says(git.run(GIT_SAYS), "ls-files")?;
-    for entry in tracked
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
-    {
-        let [flag, b' ', name @ ..] = entry else {
-            return Err("git ls-files gave an unreadable index entry".to_owned());
-        };
+    for (flag, name) in parse_ls_files_z(&tracked)? {
         if flag.is_ascii_lowercase() {
             changed.push(name);
             continue;
         }
-        if *flag == b'S' {
+        if flag == b'S' {
             let path = folder.as_path().join(OsStr::from_bytes(name));
             match fs::symlink_metadata(path) {
                 Ok(_) => changed.push(name),
@@ -805,14 +919,12 @@ fn unclean_reason(folder: &Dir, include_ignored: bool) -> Result<Option<String>,
             }
         }
     }
-    match (changed.is_empty(), ignored.is_empty()) {
-        (true, true) => Ok(None),
-        (false, true) => Ok(Some(format!("{CHANGED}: {}", changed.summary()))),
-        (true, false) => Ok(Some(format!("it has ignored files: {}", ignored.summary()))),
-        (false, false) => Ok(Some(format!(
-            "{CHANGED}: {}; ignored files: {}",
-            changed.summary(),
-            ignored.summary()
+    match (changed.summary(), ignored.summary()) {
+        (None, None) => Ok(None),
+        (Some(changed), None) => Ok(Some(format!("{CHANGED}: {changed}"))),
+        (None, Some(ignored)) => Ok(Some(format!("it has ignored files: {ignored}"))),
+        (Some(changed), Some(ignored)) => Ok(Some(format!(
+            "{CHANGED}: {changed}; ignored files: {ignored}"
         ))),
     }
 }
@@ -860,7 +972,11 @@ fn stays(
         Err(PathRefusal::Unsafe(_)) => return Ok(Some(UNSAFE_PATH.to_owned())),
         Err(PathRefusal::Io(why)) => return Err(why),
     };
-    if let Some(why) = unclean_reason(folder, matches!(removal, Removal::AfterMerge(_)))? {
+    let clean_check = match removal {
+        Removal::Prune(_) => CleanCheck::WorkingTree,
+        Removal::AfterMerge(_) => CleanCheck::PreserveIgnored,
+    };
+    if let Some(why) = unclean_reason(folder, clean_check)? {
         return Ok(Some(why));
     }
     let (Removal::Prune(occupied) | Removal::AfterMerge(occupied)) = removal;
@@ -2636,7 +2752,10 @@ mod tests {
         let admin = root.join(".git/worktrees/feature");
         let merging = admin.join("MERGE_HEAD");
         fs::write(&merging, checkout.head.as_str()).unwrap();
-        assert_eq!(unclean_reason(&folder, true).unwrap(), None);
+        assert_eq!(
+            unclean_reason(&folder, CleanCheck::PreserveIgnored).unwrap(),
+            None
+        );
         assert_eq!(
             remove_landed(&checkout, &occupied),
             Err("git merge is in progress".to_owned())
@@ -2689,20 +2808,29 @@ mod tests {
         let folder = dir(root.to_str().unwrap());
         fs::write(root.join("tracked"), "local edit").unwrap();
         ran(&root, &["update-index", "--assume-unchanged", "tracked"]);
-        assert_eq!(unclean_reason(&folder, false).unwrap(), None);
         assert_eq!(
-            unclean_reason(&folder, true).unwrap(),
+            unclean_reason(&folder, CleanCheck::WorkingTree).unwrap(),
+            None
+        );
+        assert_eq!(
+            unclean_reason(&folder, CleanCheck::PreserveIgnored).unwrap(),
             Some(format!("{CHANGED}: tracked"))
         );
         ran(&root, &["update-index", "--no-assume-unchanged", "tracked"]);
         ran(&root, &["update-index", "--skip-worktree", "tracked"]);
-        assert_eq!(unclean_reason(&folder, false).unwrap(), None);
         assert_eq!(
-            unclean_reason(&folder, true).unwrap(),
+            unclean_reason(&folder, CleanCheck::WorkingTree).unwrap(),
+            None
+        );
+        assert_eq!(
+            unclean_reason(&folder, CleanCheck::PreserveIgnored).unwrap(),
             Some(format!("{CHANGED}: tracked"))
         );
         fs::remove_file(root.join("tracked")).unwrap();
-        assert_eq!(unclean_reason(&folder, true).unwrap(), None);
+        assert_eq!(
+            unclean_reason(&folder, CleanCheck::PreserveIgnored).unwrap(),
+            None
+        );
     }
 
     fn landed_checkout_for(root: &Path, name: &str) -> (PathBuf, LandingCheckout) {
@@ -2916,7 +3044,7 @@ mod tests {
         ran(&root, &["init", "-q", "-b", "main"]);
         fs::write(
             root.join(".gitignore"),
-            "/target\n/node_modules\n/.direnv\n/sub\n",
+            "/target\n/node_modules\n/.direnv\n/sub\n/result-\n",
         )
         .unwrap();
         ran(&root, &["add", ".gitignore"]);
@@ -2934,7 +3062,7 @@ mod tests {
         let (wt, checkout) = landed_checkout_for(&root, "feature");
         let occupied = Occupied::of(&empty_local(), Lunes::none()).unwrap();
 
-        for name in ["target", "node_modules", ".direnv", "sub"] {
+        for name in ["target", "node_modules", ".direnv", "sub", "result-"] {
             symlink(&outside, wt.join(name)).unwrap();
             assert_eq!(
                 remove_landed(&checkout, &occupied),
@@ -2946,6 +3074,49 @@ mod tests {
                 b"precious"
             );
             fs::remove_file(wt.join(name)).unwrap();
+        }
+    }
+
+    #[test]
+    fn status_and_ls_files_parsers_reject_malformed_and_truncated_streams() {
+        assert_eq!(parse_status_z(b""), Ok(Vec::new()));
+        assert_eq!(
+            parse_status_z(b"R  new.txt\0old.txt\0!! target/\0"),
+            Ok(vec![
+                StatusEntry::Changed(b"new.txt"),
+                StatusEntry::Ignored(b"target/"),
+            ])
+        );
+        for malformed in [
+            b"\0".as_slice(),
+            b"!! .env",
+            b"!! \0",
+            b"M  \0",
+            b"M  a\0\0M  b\0",
+            b"R  new.txt\0",
+            b"R  new.txt\0\0",
+            b"C  copy.txt\0",
+            b"bad\0",
+        ] {
+            assert!(parse_status_z(malformed).is_err(), "{malformed:?}");
+        }
+
+        assert_eq!(parse_ls_files_z(b""), Ok(Vec::new()));
+        assert_eq!(
+            parse_ls_files_z(b"H tracked\0h hidden\0"),
+            Ok(vec![
+                (b'H', b"tracked".as_slice()),
+                (b'h', b"hidden".as_slice()),
+            ])
+        );
+        for malformed in [
+            b"\0".as_slice(),
+            b"H tracked",
+            b"S \0",
+            b"H a\0\0H b\0",
+            b"bad\0",
+        ] {
+            assert!(parse_ls_files_z(malformed).is_err(), "{malformed:?}");
         }
     }
 
