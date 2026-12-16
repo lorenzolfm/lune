@@ -24,9 +24,35 @@ pub struct Quiet {
 
 #[derive(Debug, Default)]
 pub(crate) struct Feed {
-    pub(crate) samples: Mutex<VecDeque<f32>>,
-    pub(crate) taken: AtomicU64,
+    samples: Mutex<VecDeque<f32>>,
+    taken: AtomicU64,
     pub(crate) failed: Mutex<Option<String>>,
+}
+
+impl Feed {
+    pub(crate) fn render<T: SizedSample + FromSample<f32>>(
+        &self,
+        quiet: &Quiet,
+        samples: &mut [T],
+    ) -> f32 {
+        let silent = quiet.cut.load(Ordering::Relaxed) || quiet.held.load(Ordering::Relaxed);
+        let mut waiting = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = 0;
+        let mut sum_sq = 0.0f32;
+        for sample in samples.iter_mut() {
+            let next = if silent { None } else { waiting.pop_front() };
+            taken += u64::from(next.is_some());
+            let value = next.unwrap_or(0.0);
+            sum_sq += value * value;
+            *sample = value.to_sample::<T>();
+        }
+        self.taken.fetch_add(taken, Ordering::Relaxed);
+        if samples.is_empty() {
+            0.0
+        } else {
+            (sum_sq / samples.len() as f32).sqrt()
+        }
+    }
 }
 
 enum SpeakerStream {
@@ -137,11 +163,12 @@ impl Speaker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .len();
-            if left as u64 <= most {
+            let held = self.quiet.held.load(Ordering::Relaxed);
+            if !held && left as u64 <= most {
                 return Ok(true);
             }
             let taken = self.feed.taken.load(Ordering::Relaxed);
-            if taken != last || self.quiet.held.load(Ordering::Relaxed) {
+            if taken != last || held {
                 (last, moved) = (taken, Instant::now());
             } else if moved.elapsed() >= STALLED {
                 return Err("the speakers have stopped taking sound".to_owned());
@@ -198,26 +225,7 @@ where
     let stream = device.build_output_stream(
         config.config(),
         move |samples: &mut [T], _: &_| {
-            let silent = quiet.cut.load(Ordering::Relaxed) || quiet.held.load(Ordering::Relaxed);
-            let mut waiting = playing
-                .samples
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut taken = 0;
-            let mut sum_sq = 0.0f32;
-            for sample in samples.iter_mut() {
-                let next = if silent { None } else { waiting.pop_front() };
-                taken += u64::from(next.is_some());
-                let value = next.unwrap_or(0.0);
-                sum_sq += value * value;
-                *sample = value.to_sample::<T>();
-            }
-            playing.taken.fetch_add(taken, Ordering::Relaxed);
-            let rms = if samples.is_empty() {
-                0.0
-            } else {
-                (sum_sq / samples.len() as f32).sqrt()
-            };
+            let rms = playing.render(&quiet, samples);
             meter.record_rms(rms);
         },
         move |error| {
@@ -270,6 +278,29 @@ impl Up {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_outputs_silence_and_resumes_on_the_very_next_sample() {
+        let feed = Feed::default();
+        let quiet = Quiet::default();
+        feed.samples
+            .lock()
+            .unwrap()
+            .extend([0.5, 0.25, -0.5, -0.25]);
+        let mut out = [0.0_f32; 2];
+        let _ = feed.render(&quiet, &mut out);
+        assert_eq!(out, [0.5, 0.25]);
+        quiet.held.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_eq!(feed.render(&quiet, &mut out).to_bits(), 0);
+            assert_eq!(out, [0.0; 2]);
+            assert_eq!(feed.taken.load(Ordering::Relaxed), 2);
+        }
+        quiet.held.store(false, Ordering::Relaxed);
+        let _ = feed.render(&quiet, &mut out);
+        assert_eq!(out, [-0.5, -0.25]);
+        assert_eq!(feed.taken.load(Ordering::Relaxed), 4);
+    }
 
     fn up(from: u32, to: u32, channels: u16, samples: &[f32]) -> Vec<f32> {
         let mut taken = VecDeque::new();

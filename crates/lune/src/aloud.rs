@@ -24,6 +24,19 @@ use crate::spots::Spots;
 use crate::voice::{self, Reading, Voice};
 use crate::voiced::{Echo, Voiced};
 
+mod speed;
+
+pub use speed::{Change, Speed};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Control {
+    Toggle,
+    Stop,
+    Speed(Change),
+}
+
+pub const TOGGLE: (KeyCode, KeyModifiers) = (KeyCode::Char('p'), KeyModifiers::ALT);
+
 pub const KEY: (KeyCode, KeyModifiers) = (KeyCode::Char('u'), KeyModifiers::ALT);
 
 pub const STOPS: (KeyCode, KeyModifiers) = (
@@ -588,6 +601,7 @@ fn within(spoken: &str, bytes_max: usize) -> &str {
 pub struct Aloud {
     voiced: Voiced,
     queue: Queue,
+    pub speed: Speed,
     voice: Option<Voice>,
     model: VoiceModel,
     dictating: bool,
@@ -612,6 +626,7 @@ impl Aloud {
         Aloud {
             voiced,
             queue: Queue::default(),
+            speed: Speed::default(),
             voice: None,
             model: VoiceModel::Unfetched,
             dictating: false,
@@ -633,11 +648,7 @@ impl Aloud {
 
     pub fn key(&mut self, selected: Option<&str>) -> Result<(), Unread> {
         if self.queue.busy() {
-            self.press(if self.queue.paused {
-                Button::GoOn
-            } else {
-                Button::Pause
-            });
+            self.toggle();
             return Ok(());
         }
         let selected = selected.map(plain).filter(|text| !text.is_empty());
@@ -670,6 +681,18 @@ impl Aloud {
             return Err(Unread::Refused(why));
         }
         Ok(())
+    }
+
+    pub fn toggle(&mut self) {
+        self.press(if self.queue.paused {
+            Button::GoOn
+        } else {
+            Button::Pause
+        });
+    }
+
+    pub fn paused(&self) -> bool {
+        self.queue.paused
     }
 
     pub fn press(&mut self, button: Button) {
@@ -766,7 +789,7 @@ impl Aloud {
             .get_or_insert_with(|| Voice::start(voiced, Arc::clone(held), echo.clone()));
         self.queue.numbered += 1;
         let number = self.queue.numbered;
-        let reading = voice.read(number, spoken, &self.events);
+        let reading = voice.read(number, spoken, self.speed.clone(), &self.events);
         let text = one_line(&text, SHOWN_CHARS);
         self.queue.now = Some(Now {
             number,
@@ -775,6 +798,19 @@ impl Aloud {
             _reading: reading,
         });
         None
+    }
+
+    #[cfg(all(test, feature = "voice"))]
+    pub fn test_reading(&mut self) -> crate::voiced::Quiet {
+        let (reading, quiet) = Reading::new(Arc::clone(&self.held));
+        let whose = Whose::Selection;
+        self.queue.now = Some(Now {
+            number: 1,
+            whose,
+            text: String::new(),
+            _reading: reading,
+        });
+        quiet
     }
 
     pub fn shown(&self) -> Option<Shown> {
@@ -1071,14 +1107,7 @@ mod tests {
     #[cfg(feature = "voice")]
     fn aloud_reading() -> (Aloud, Quiet) {
         let mut aloud = Aloud::new(voiced(), Echo::default(), crate::host::events().0);
-        let (reading, quiet) = Reading::new(Arc::clone(&aloud.held));
-        let whose = Whose::Selection;
-        aloud.queue.now = Some(Now {
-            number: 1,
-            whose,
-            text: String::new(),
-            _reading: reading,
-        });
+        let quiet = aloud.test_reading();
         (aloud, quiet)
     }
 
@@ -1116,6 +1145,27 @@ mod tests {
         assert!(held(), "you still dictate");
         aloud.hold(false);
         assert!(!held());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn stopping_a_paused_reading_cuts_it_and_only_new_text_can_follow() {
+        let (mut aloud, quiet) = aloud_reading();
+        aloud.queue.hear(here(Vec::new()), true, at(0));
+        aloud.toggle();
+        aloud
+            .queue
+            .hear(here(vec![in_turn(1, "waiting")]), true, at(1));
+        assert!(aloud.queue.waits());
+        assert!(quiet.held.load(Ordering::Relaxed));
+        aloud.press(Button::Stop);
+        assert!(quiet.cut.load(Ordering::Relaxed));
+        assert!(!aloud.paused());
+        assert!(!aloud.queue.busy());
+        aloud.toggle();
+        aloud.queue.hear(here(vec![in_turn(2, "new")]), true, at(2));
+        assert!(!aloud.paused());
+        assert_eq!(spoken(&mut aloud.queue, at(2)), ["new"]);
     }
 
     #[cfg(feature = "voice")]
