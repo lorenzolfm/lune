@@ -64,7 +64,7 @@ use crate::actions::{
 };
 use crate::agents::{self, Kept};
 use crate::alerts::{self, Alerts};
-use crate::aloud::{self, Aloud};
+use crate::aloud::{self, Aloud, Control};
 use crate::answers::{self, Answer, Colours, DisableThemeChange, EnableThemeChange};
 use crate::ask::{self, Ask, AskId, Keyed};
 use crate::attached;
@@ -423,7 +423,11 @@ pub enum Event {
         from: u64,
         brief: String,
     },
-    StopAloud(Voiced),
+    ControlAloud {
+        voiced: Voiced,
+        from: u64,
+        control: Control,
+    },
     Folds,
     News,
     Agent,
@@ -877,13 +881,16 @@ fn super_chord(chord: Chord) -> Option<SuperChord> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NormalAlwaysChord {
-    StopAloud,
+    ControlAloud(Control),
     Super(SuperChord),
 }
 
 fn normal_always_chord(chord: Chord) -> Option<NormalAlwaysChord> {
+    if chord == aloud::TOGGLE {
+        return Some(NormalAlwaysChord::ControlAloud(Control::Toggle));
+    }
     if aloud::stops(chord) {
-        return Some(NormalAlwaysChord::StopAloud);
+        return Some(NormalAlwaysChord::ControlAloud(Control::Stop));
     }
     if let Some(action) = super_chord(chord) {
         return Some(NormalAlwaysChord::Super(action));
@@ -1365,11 +1372,23 @@ enum HandsTurn {
     Off,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HandsFree {
     talk: hands_free::Loop,
     ear: Option<Ear>,
     looked: Option<Instant>,
+    interrupts: bool,
+}
+
+impl Default for HandsFree {
+    fn default() -> Self {
+        Self {
+            talk: hands_free::Loop::default(),
+            ear: None,
+            looked: None,
+            interrupts: voiced::ECHO_CANCELLATION,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -2568,6 +2587,7 @@ enum Effect {
         root: PathBuf,
         turn: HandsTurn,
     },
+    TalkInterrupt(PathBuf),
     TalkSend {
         key: TerminalKey,
         said: String,
@@ -2861,8 +2881,10 @@ pub struct App {
     image: images::Going,
     repeats: dictation::Repeats,
     aloud_repeats: dictation::Repeats,
+    toggle_repeats: dictation::Repeats,
     left_insert: Option<LeftInsert>,
     aloud: Option<Aloud>,
+    echo: voiced::Echo,
     copies: Copies,
     speech: Option<Speech>,
     fetching: Option<Fetch>,
@@ -2880,6 +2902,7 @@ pub struct App {
     reviving: Reviving,
     alerts: Alerts,
     desktop: Desktop,
+    seen_restart_notices: HashMap<Machine, (u32, u64)>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -3212,6 +3235,15 @@ struct Parts {
     now: Moment,
 }
 
+fn is_user_activity(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.kind != KeyEventKind::Release,
+        Input::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+        Input::Paste(_) => true,
+        Input::FocusGained | Input::FocusLost | Input::Resize(..) => false,
+    }
+}
+
 struct Runner {
     luned: Option<RuntimeFolder>,
     events: Events,
@@ -3234,6 +3266,7 @@ struct Runner {
     watch: Option<AbortOnDrop<()>>,
     _watching: Vec<notify::RecommendedWatcher>,
     diff_panel_watch: Option<WorktreeWatch>,
+    last_input_noted: Option<Instant>,
 }
 
 impl Runner {
@@ -3258,6 +3291,7 @@ impl Runner {
             watch,
             _watching: watching,
             diff_panel_watch: None,
+            last_input_noted: None,
         }
     }
 
@@ -3270,6 +3304,9 @@ impl Runner {
 
     fn on_event(&mut self, event: &Event) {
         match event {
+            Event::Input(input) if is_user_activity(input) => {
+                self.note_input();
+            }
             Event::Briefed { number, .. } => {
                 if self.brief.as_ref().is_some_and(|(held, _)| held == number) {
                     self.brief = None;
@@ -3311,6 +3348,28 @@ impl Runner {
             }
             _ => {}
         }
+    }
+
+    fn note_input(&mut self) {
+        const INPUT_NOTE_GAP: Duration = Duration::from_secs(30);
+        let now = Instant::now();
+        if self
+            .last_input_noted
+            .is_some_and(|prev| now.saturating_duration_since(prev) < INPUT_NOTE_GAP)
+        {
+            return;
+        }
+        let Some(path) = self.luned.as_ref().map(|f| f.as_path().to_path_buf()) else {
+            return;
+        };
+        self.last_input_noted = Some(now);
+        luned::tasks::shared().spawn(async move {
+            if let Ok(Some(folder)) = luned::folder::open(&path)
+                && let Some(daemon) = luned::kept(&folder)
+            {
+                let _ = daemon.note_input(luned::ANSWER).await;
+            }
+        });
     }
 
     fn keep_change(&mut self, change: Job) {
@@ -4170,6 +4229,11 @@ impl Runner {
                 };
                 app.hands_free_turned(&folder, turn, freed, now);
             }
+            Effect::TalkInterrupt(root) => {
+                let folder = talk::Folder::at(root);
+                let turned = folder.interrupt_otherwise(voiced::ECHO_CANCELLATION);
+                app.talk_interrupt_turned(&folder, turned, now);
+            }
             Effect::TalkSend { key, said } => {
                 let sent = self
                     .luned()
@@ -4960,6 +5024,7 @@ impl App {
         sidebar.focus(pane.keys(over.as_ref(), PanelOverlay::None), now.system);
         let reported = Reported::Unfocused;
         let focused = true;
+        let echo = voiced::Echo::default();
         App {
             pane,
             window_move: WindowMove::Idle,
@@ -5018,10 +5083,12 @@ impl App {
             image: images::Going::default(),
             repeats: dictation::Repeats::of(dictation::KEY),
             aloud_repeats: dictation::Repeats::of(aloud::KEY),
+            toggle_repeats: dictation::Repeats::of(aloud::TOGGLE),
             left_insert: None,
             aloud: voiced::VOICE
                 .ok()
-                .map(|voiced| Aloud::new(voiced, events.clone())),
+                .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
+            echo,
             copies: Copies::default(),
             speech: None,
             fetching: None,
@@ -5039,6 +5106,7 @@ impl App {
             reviving: Reviving::Idle,
             alerts: Alerts::new(focused),
             desktop,
+            seen_restart_notices: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -5462,7 +5530,7 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } => {
+            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } | Effect::TalkInterrupt(_) => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
             }
             Effect::TalkSend { .. } => {
@@ -6268,8 +6336,10 @@ impl App {
                 self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
+                let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                changed |= self.hear_restart_notices(restart_notices);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -6405,6 +6475,13 @@ impl App {
                 let mut dirty = false;
                 match self.desktop.heard_voice(heard) {
                     desktop::VoiceTaken::Holding { peers } => {
+                        if let (Some(aloud), Some(folder)) = (&self.aloud, &self.state_folder)
+                            && let Err(why) = aloud.speed.load(folder)
+                        {
+                            self.sidebar
+                                .notify(Level::Warn, format!("Reading at normal speed: {why}"));
+                            dirty = true;
+                        }
                         if let Err(lost) = peers {
                             self.sidebar.notify(
                                 Level::Warn,
@@ -6971,19 +7048,25 @@ impl App {
                 from,
                 brief,
             } => self.read_for(voiced, from, |aloud| aloud.brief(&brief)),
-            Event::StopAloud(voiced) => {
+            Event::ControlAloud {
+                voiced,
+                from,
+                control,
+            } => {
                 assert!(
                     self.desktop.reads_aloud(),
-                    "only the lune that holds the voice lock stops reading for another window"
+                    "only the reader takes voice commands"
                 );
-                self.aloud(voiced).press(aloud::Button::Stop);
-                false
+                self.control_reader(voiced, control, Some(from))
             }
             Event::News => self.sidebar.reread(now.system) && self.sidebar_changed(),
             Event::Agent => self.sidebar.reagent(),
         };
         if relists {
             self.relist();
+        }
+        if self.aloud.as_ref().is_some_and(Aloud::paused) {
+            self.hands_free.ear = None;
         }
         dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
@@ -7867,7 +7950,7 @@ impl App {
                         PastReviewsOutcome::Close => self.give(self.pane.side(), None, now.system),
                         PastReviewsOutcome::Open(saved) => {
                             self.give(self.pane.side(), None, now.system);
-                            self.open_saved_review(*saved, now.system);
+                            self.open_saved_review(&saved, None, now.system);
                         }
                     }
                     return true;
@@ -8006,7 +8089,12 @@ impl App {
             return true;
         }
         match normal_always_chord(chord) {
-            Some(NormalAlwaysChord::StopAloud) => return self.stop_aloud() | dirty,
+            Some(NormalAlwaysChord::ControlAloud(control)) => {
+                if self.toggle_repeats.read(*key, now.steady).kind == KeyEventKind::Repeat {
+                    return dirty;
+                }
+                return self.control_aloud(control) | dirty;
+            }
             Some(NormalAlwaysChord::Super(action)) => {
                 return self.run_super_chord(action, press_kind, now.system) | dirty;
             }
@@ -8436,8 +8524,8 @@ impl App {
             Shortcut::ReadAloud => {
                 let _ = self.read_aloud();
             }
-            Shortcut::StopAloud => {
-                let _ = self.stop_aloud();
+            Shortcut::ControlAloud(control) => {
+                let _ = self.control_aloud(control);
             }
             Shortcut::Collapse => self.toggle_collapse(wall),
             Shortcut::Swap => self.swap_focus(wall),
@@ -9877,6 +9965,16 @@ impl App {
                     self.sidebar.notify(Level::Error, why);
                 }
             },
+            Asked::TalkInterrupt => match self.sidebar.talk() {
+                Ok(at) => {
+                    let root = PathBuf::from(at.as_str());
+                    self.queue_effect(Effect::TalkInterrupt(root));
+                }
+                Err(why) => {
+                    let why = format!("talk: {why}");
+                    self.sidebar.notify(Level::Error, why);
+                }
+            },
             Asked::TalkSpeaks => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -10130,7 +10228,9 @@ impl App {
             Asked::PastReviews => {
                 self.open_past_reviews(wall);
             }
-            Asked::OpenReview(saved) => self.open_saved_review(*saved, wall),
+            Asked::OpenReview(review) => {
+                self.open_saved_review(&review.saved, review.worktree, wall);
+            }
             Asked::Section(showing) => {
                 self.effects.keep_section = true;
                 if showing == Showing::Reviews {
@@ -10232,6 +10332,53 @@ impl App {
             worktree,
             control,
         });
+    }
+
+    fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
+        let current_machines: HashSet<Machine> =
+            notices.iter().map(|(machine, _)| machine.clone()).collect();
+        let mut changed = false;
+        for (machine, notice) in notices {
+            if notice.pid == 0 || notice.number == 0 || notice.text.trim().is_empty() {
+                continue;
+            }
+            let key = (notice.pid, notice.number);
+            if self.seen_restart_notices.get(&machine) == Some(&key) {
+                continue;
+            }
+            if !self.seen_restart_notices.contains_key(&machine)
+                && self.seen_restart_notices.len() > luned::HOSTS_MAX
+                && let Some(evict) = self
+                    .seen_restart_notices
+                    .keys()
+                    .find(|candidate| {
+                        **candidate != Machine::Local && !current_machines.contains(*candidate)
+                    })
+                    .or_else(|| {
+                        self.seen_restart_notices
+                            .keys()
+                            .find(|candidate| **candidate != Machine::Local)
+                    })
+                    .or_else(|| self.seen_restart_notices.keys().next())
+                    .cloned()
+            {
+                self.seen_restart_notices.remove(&evict);
+            }
+            let text = match machine.destination() {
+                Some(destination) => format!("{destination}: {}", notice.text),
+                None => notice.text,
+            };
+            let level = if notice.warn {
+                Level::Warn
+            } else {
+                Level::Info
+            };
+            self.seen_restart_notices.insert(machine, key);
+            self.sidebar.notify(level, text);
+            changed = true;
+        }
+        assert!(self.seen_restart_notices.len() <= luned::HOSTS_MAX + 1);
+        changed
     }
 
     fn check_flow_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
@@ -11166,45 +11313,41 @@ impl App {
 
     fn open_saved_review(
         &mut self,
-        saved: luned::flows::review_store::SavedReview,
+        saved: &SavedReview,
+        worktree: Option<(Machine, WorktreeId)>,
         wall: SystemTime,
     ) {
-        let matching_worktree = self
-            .projected
-            .projects(&Machine::Local)
-            .iter()
-            .flat_map(lune_domain::rows::Project::worktrees)
-            .find_map(|wt| {
-                let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
-                let page = GitHubPullPage::from_pull_page(pr).ok()?;
-                (page == saved.pr).then_some(wt.id)
-            });
-        if let Some(worktree) = matching_worktree {
-            self.pending_pinned_review = Some((
-                Machine::Local,
-                worktree,
-                saved.pr,
-                saved.dir,
-                saved.head_sha,
-            ));
-            self.go_worktree(&Machine::Local, worktree, None, wall);
-            self.with_shown(Viewed::findings);
-            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-            let _ = self.sync_review_findings(true);
-        } else if let Some((on, worktree)) = self
-            .viewed()
-            .map(|right| (right.machine().clone(), right.worktree()))
-        {
-            self.pending_pinned_review = Some((on, worktree, saved.pr, saved.dir, saved.head_sha));
-            self.with_shown(Viewed::findings);
-            self.give(self.pane.side().session(ViewMode::Normal), None, wall);
-            let _ = self.sync_review_findings(true);
-        } else {
+        let matching_worktree = worktree.or_else(|| {
+            self.projected
+                .projects(&Machine::Local)
+                .iter()
+                .flat_map(lune_domain::rows::Project::worktrees)
+                .find_map(|wt| {
+                    let pr = self.sidebar.pull_request_for(&Machine::Local, &wt.folder)?;
+                    let page = GitHubPullPage::from_pull_page(pr).ok()?;
+                    (page == saved.pr).then_some((Machine::Local, wt.id))
+                })
+        });
+        if let Some((on, worktree)) = matching_worktree {
+            self.go_worktree(&on, worktree, None, wall);
+        }
+        let Some(right) = self.viewed() else {
             self.sidebar.notify(
                 Level::Warn,
                 "Open a worktree first to view this saved review".to_owned(),
             );
-        }
+            return;
+        };
+        self.pending_pinned_review = Some((
+            right.machine().clone(),
+            right.worktree(),
+            saved.pr.clone(),
+            saved.dir.clone(),
+            saved.head_sha.clone(),
+        ));
+        self.with_shown(Viewed::findings);
+        self.give(self.pane.side().session(ViewMode::Normal), None, wall);
+        let _ = self.sync_review_findings(true);
     }
 
     fn start_fix_for_findings(
@@ -11689,6 +11832,14 @@ impl App {
             Picked::Nothing => {}
             Picked::Close => self.give(self.pane.side(), None, wall),
             Picked::KeepAgent(harness) => self.sidebar.keep_agent(harness),
+            Picked::FilterProject { on, project } => {
+                self.give(
+                    SplitSide::Sidebar(self.pane.side().sidebar_browsing()),
+                    None,
+                    wall,
+                );
+                self.sidebar.filter_project(on, project, wall);
+            }
             Picked::Go { on, place } => match self.go(&on, &place, wall) {
                 Navigated::Shown => {
                     self.give(self.pane.side().session(ViewMode::Insert), None, wall);
@@ -11975,7 +12126,10 @@ impl App {
                 if let Skills::Failed(why) = &skills {
                     self.sidebar.notify(Level::Error, why.clone());
                 }
-                let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
+                let echo = &self.echo;
+                let speech = self
+                    .speech
+                    .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
                 let listening = speech.listen(number, voiced::Ends::Asked, &self.events);
                 Dictation::hearing(
                     number,
@@ -12021,9 +12175,10 @@ impl App {
     }
 
     fn aloud(&mut self, voiced: Voiced) -> &mut Aloud {
+        let echo = &self.echo;
         let events = &self.events;
         self.aloud
-            .get_or_insert_with(|| Aloud::new(voiced, events.clone()))
+            .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), events.clone()))
     }
 
     fn aloud_shown(&self) -> Option<aloud::Shown> {
@@ -12076,9 +12231,10 @@ impl App {
             }
         };
         if let Some(voiced) = voiced {
+            let echo = &self.echo;
             let aloud = self
                 .aloud
-                .get_or_insert_with(|| Aloud::new(voiced, self.events.clone()));
+                .get_or_insert_with(|| Aloud::new(voiced, echo.clone(), self.events.clone()));
             match aloud.key(self.copies.excerpt()) {
                 Ok(()) => {}
                 Err(aloud::Unread::Nothing(nothing)) => {
@@ -12108,7 +12264,8 @@ impl App {
         match read(self.aloud(voiced)) {
             Ok(()) => false,
             Err(aloud::Unread::Nothing(_)) => {
-                self.desktop.nothing_to_read(from);
+                self.desktop
+                    .voice_reply(from, peers::FromVoiceHolder::NothingToRead);
                 false
             }
             Err(aloud::Unread::Refused(why)) => {
@@ -12143,17 +12300,53 @@ impl App {
     }
 
     #[must_use]
-    fn stop_aloud(&mut self) -> bool {
-        let mut dirty = false;
+    fn control_aloud(&mut self, control: Control) -> bool {
         match self.desktop.reader() {
-            Reader::This(voiced) => self.aloud(voiced).press(aloud::Button::Stop),
-            Reader::Another(holder) => holder.stopped(),
+            Reader::This(voiced) => self.control_reader(voiced, control, None),
+            Reader::Another(holder) => {
+                holder.control(control);
+                false
+            }
             Reader::Nobody(nobody) => {
                 self.say_nobody(nobody);
-                dirty = true;
+                true
             }
         }
-        dirty
+    }
+
+    #[must_use]
+    fn control_reader(&mut self, voiced: Voiced, control: Control, from: Option<u64>) -> bool {
+        let aloud = self.aloud(voiced);
+        match control {
+            Control::Toggle => aloud.toggle(),
+            Control::Stop => aloud.press(aloud::Button::Stop),
+            Control::Speed(change) => {
+                let percent = aloud.speed.change(change);
+                let saved = self.state_folder.as_ref().map_or_else(
+                    || Err(state::Unset.to_string()),
+                    |folder| percent.keep(folder),
+                );
+                if let Some(from) = from {
+                    let reply = match saved {
+                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                    };
+                    self.desktop.voice_reply(from, reply);
+                }
+                if let Err(why) = saved {
+                    self.sidebar.notify(
+                        Level::Warn,
+                        format!("{}, could not save: {why}", percent.notice()),
+                    );
+                    return true;
+                }
+                if from.is_none() {
+                    self.sidebar.notify(Level::Info, percent.notice());
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn hush(&mut self) {
@@ -12165,9 +12358,14 @@ impl App {
                     aloud.press(aloud::Button::Stop);
                 }
             }
-            Reader::Another(holder) => holder.stopped(),
+            Reader::Another(holder) => holder.control(Control::Stop),
             Reader::Nobody(_) => {}
         }
+    }
+
+    fn sync_echo(&self) {
+        self.echo
+            .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
     }
 
     fn hands_free_turned(
@@ -12181,6 +12379,7 @@ impl App {
             Ok(true) => {
                 let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
                     (Err(voiced::NoVoice), _) => format!(
                         "talk: hands-free is on, for a lune with a voice: {}",
@@ -12200,6 +12399,7 @@ impl App {
                 let _ = self.hands_free.talk.turn(false);
                 self.hands_free.ear = None;
                 self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
                 if turn == HandsTurn::Off {
                     return;
                 }
@@ -12216,6 +12416,41 @@ impl App {
         self.notice_at(level, said, now);
     }
 
+    fn talk_interrupt_turned(
+        &mut self,
+        folder: &talk::Folder,
+        turned: io::Result<bool>,
+        now: Moment,
+    ) {
+        let (level, said) = match turned {
+            Ok(on) => {
+                self.hands_free.interrupts = on;
+                self.hands_free.looked = Some(now.steady);
+                self.sync_echo();
+                let said = if on {
+                    if voiced::ECHO_CANCELLATION {
+                        "talk: interrupt reading is on: speak over a reading to stop it and \
+                         send your next turn (using echo cancellation)"
+                    } else {
+                        "talk: interrupt reading is on: speak louder than playback to stop a \
+                         reading and send your next turn (no echo cancellation on this machine)"
+                    }
+                } else {
+                    "talk: interrupt reading is off: say \"stop\" or \"quiet\" to stop a reading"
+                };
+                (Level::Info, said.to_owned())
+            }
+            Err(error) => (
+                Level::Error,
+                format!(
+                    "talk: interrupt reading stays as it was: {}: {error}",
+                    folder.root().display()
+                ),
+            ),
+        };
+        self.notice_at(level, said, now);
+    }
+
     fn hears_hands_free(&self, number: NonZeroU64) -> bool {
         self.hands_free
             .ear
@@ -12225,6 +12460,20 @@ impl App {
 
     #[must_use]
     fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
+        if matches!(spoken, Spoken::CutIn) {
+            let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
+                if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
+                    ear.mic = Mic::Turn;
+                    true
+                } else {
+                    false
+                }
+            });
+            if promoted {
+                self.hush();
+            }
+            return promoted;
+        }
         let Spoken::Ended(ended) = spoken else {
             return false;
         };
@@ -12268,6 +12517,7 @@ impl App {
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.sync_echo();
         if let Ok(at) = self.sidebar.talk() {
             let root = PathBuf::from(at.as_str());
             self.queue_effect(Effect::TalkHandsFree {
@@ -12287,23 +12537,32 @@ impl App {
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let free = self.sidebar.talk().is_ok_and(|at| {
-                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                folder.hands_free().unwrap_or(false)
-            });
+            let (free, interrupts) =
+                self.sidebar
+                    .talk()
+                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
+                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                        let free = folder.hands_free().unwrap_or(false);
+                        let interrupts = folder
+                            .interrupts(voiced::ECHO_CANCELLATION)
+                            .unwrap_or(voiced::ECHO_CANCELLATION);
+                        (free, interrupts)
+                    });
+            self.hands_free.interrupts = interrupts;
             dirty |= self.hands_free.talk.turn(holds && free);
         } else if !holds {
             dirty |= self.hands_free.talk.turn(false);
         }
+        self.sync_echo();
         let reading = self.aloud_shown().is_some();
         let status = self.sidebar.talk_agent().map(|(_, status)| status);
         let talking = Talking::of(status.as_ref());
         dirty |= self.hands_free.talk.seen(reading, talking, now.steady);
         let dictating = matches!(self.over, Some(Over::Dictation(..)));
-        let wanted = if dictating {
+        let wanted = if dictating || self.aloud.as_ref().is_some_and(Aloud::paused) {
             Mic::Closed
         } else {
-            self.hands_free.talk.mic()
+            self.hands_free.talk.mic(self.hands_free.interrupts)
         };
         if self.hands_free.ear.as_ref().map(|ear| ear.mic) != Some(wanted) {
             self.hands_free.ear = None;
@@ -12343,8 +12602,16 @@ impl App {
             return None;
         }
         let number = self.next_dictation();
-        let speech = self.speech.get_or_insert_with(|| Speech::start(voiced));
-        let listening = speech.listen(number, voiced::Ends::Paused, &self.events);
+        let echo = &self.echo;
+        let speech = self
+            .speech
+            .get_or_insert_with(|| Speech::start(voiced, echo.clone()));
+        let ends = if mic == Mic::Over {
+            voiced::Ends::Over
+        } else {
+            voiced::Ends::Paused
+        };
+        let listening = speech.listen(number, ends, &self.events);
         Some(Ear {
             number,
             mic,
@@ -14009,6 +14276,30 @@ fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
             ),
         ),
     }
+}
+
+fn collect_restart_notices(host: &luned::api::Host) -> Vec<(Machine, luned::api::RestartNotice)> {
+    use luned::api::remote::Reached;
+
+    let mut out = Vec::new();
+    if let Some(notice) = &host.restart_notice {
+        out.push((Machine::Local, notice.clone()));
+    }
+    let named = crate::machines::named_once(&host.remotes);
+    for (remote, destination) in host.remotes.iter().zip(named) {
+        let Some(destination) = destination else {
+            continue;
+        };
+        if let Some(Reached::Host(remote_host)) = &remote.reached
+            && let Some(notice) = &remote_host.restart_notice
+        {
+            out.push((Machine::Remote(destination), notice.clone()));
+        }
+        if out.len() > luned::HOSTS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -17588,10 +17879,38 @@ mod tests {
         );
 
         let latest = Duration::from_secs(2);
-        app.handle_at(Event::Daemon(Ok(make_host(true, true))), at(latest));
+        let mut host = make_host(true, true);
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("expected kept projects");
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("expected a clone");
+        };
+        let worktree = &mut clone.worktrees[0];
+        worktree.flow = Some(api::FlowSummary {
+            worktree: worktree.id,
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Interactive.into(),
+            harness: Harness::Antigravity.into(),
+            step_number: 1,
+            step_total: 2,
+            stage_label: "implement".to_owned(),
+            badge: "1/2 implement".to_owned(),
+            status: Some(api::flow_summary::Status::WaitingInteractive(())),
+            active_view: Some(1),
+            ..api::FlowSummary::default()
+        });
+        app.handle_at(Event::Daemon(Ok(host)), at(latest));
         let wall = at(latest).system;
         let bar = bar_on(&app, &on_agent, wall);
-        let own = bar.view.as_ref().unwrap().telemetry.as_ref().unwrap();
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(view.harness, Some(agents::Harness::ClaudeCode));
+        let own = view.telemetry.as_ref().unwrap();
         assert_eq!(own.usage().unwrap().windows()[0].label.as_str(), "7d");
         assert_eq!(
             subscriptions_shown(&bar),
@@ -17602,6 +17921,19 @@ mod tests {
             subscriptions_shown(&bar_on(&app, &on_welcome, wall)),
             [claude(), agy()]
         );
+
+        let sleeping_before_host_update = on_view(viewed::FocusedView::Sleeping {
+            id: ViewId::of(1).unwrap(),
+            harness: agents::Harness::ClaudeCode,
+        });
+        let bar = bar_on(&app, &sleeping_before_host_update, wall);
+        let view = bar.view.as_ref().unwrap();
+        assert_eq!(view.label, "claude");
+        assert_eq!(
+            view.icon,
+            Some(crate::icons::harness(agents::Harness::Antigravity))
+        );
+        assert_eq!(subscriptions_shown(&bar), [claude(), agy()]);
     }
 
     #[test]
@@ -17946,7 +18278,7 @@ mod tests {
         assert!(!app.desktop.reads());
         assert_eq!(app.aloud_shown(), None);
         assert!(app.read_aloud());
-        assert!(app.stop_aloud());
+        assert!(app.control_aloud(Control::Stop));
     }
 
     fn painted_text(buffer: &Buffer) -> Vec<String> {
@@ -18299,6 +18631,7 @@ mod tests {
     #[test]
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),
@@ -18497,6 +18830,96 @@ mod tests {
             }),
             ..Host::default()
         }
+    }
+
+    #[test]
+    fn projects_picker_changes_the_sidebar_filter_and_p_clears_it() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        for (choose, hidden) in [("mux", "lune"), ("lune", "mux")] {
+            let (code, modifiers) = crate::actions::PROJECTS;
+            assert!(app.key(&KeyEvent::new(code, modifiers), now));
+            for c in choose.chars() {
+                assert!(app.key(&KeyEvent::from(KeyCode::Char(c)), now));
+            }
+            assert!(app.key(
+                &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+                now
+            ));
+            assert!(app.over.is_none());
+            assert!(app.pane.is_sidebar());
+            let shown = sidebar_text(&mut app, now);
+            assert!(shown.contains(&format!("Filter · {choose}")), "{shown}");
+            assert!(
+                shown.contains(&format!("{} {choose}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+            assert!(
+                !shown.contains(&format!("{} {hidden}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+        }
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('p')), now));
+        let shown = sidebar_text(&mut app, now);
+        assert!(!shown.contains("Filter ·"), "{shown}");
+        for name in ["lune", "mux"] {
+            assert!(
+                shown.contains(&format!("{} {name}", crate::icons::PROJECT)),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_a_filtered_review_uses_its_matching_remote_worktree() {
+        use luned::api::{Remote, WatchedReview, WatchedReviewState, remote};
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        let mut host = two_project_host();
+        let url = "https://github.com/o/r/pull/7";
+        let head = "a".repeat(40);
+        let local_pr = lune_protocol::github::PullRequest {
+            page: PullPage::parse(url).unwrap(),
+            state: lune_protocol::github::State::Merged,
+            stale: false,
+        };
+        host.pull_requests.push(local_pr.to_api("/w/lune"));
+        let on = Machine::Remote("nixos".parse().unwrap());
+        host.remotes.push(Remote {
+            destination: "nixos".to_owned(),
+            reached: Some(remote::Reached::Host(remote::Host {
+                projects: host.projects.clone(),
+                watched_reviews: vec![WatchedReview {
+                    pr_url: "https://github.com/O/R/pull/7".to_owned(),
+                    worktree_dir: Some("/w/mux".to_owned()),
+                    last_reviewed_head: head.clone(),
+                    state: WatchedReviewState::Quiet.into(),
+                    ready_step: None,
+                }],
+                ..remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.sidebar.reviews_listed(vec![SavedReview {
+            pr: GitHubPullPage::parse(url).unwrap(),
+            head_sha: flows::GitOid::parse(&head).unwrap(),
+            dir: PathBuf::from("/state/reviews/o/r/7").join(head),
+            mode: lune_domain::reviews::ReviewMode::OthersPr,
+            summary: None,
+            modified: now.system,
+            counts: luned::flows::review_store::SavedReviewCounts::default(),
+            stage: lune_domain::reviews::ReviewStage::Findings,
+        }]);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        app.sidebar
+            .filter_project(on.clone(), ProjectId::of(2).unwrap(), now.system);
+        for code in [KeyCode::Char('3'), KeyCode::Enter] {
+            assert!(app.key(&KeyEvent::from(code), now));
+        }
+        let right = app.viewed().unwrap();
+        assert_eq!(right.machine(), &on);
+        assert_eq!(right.worktree(), WorktreeId::of(200).unwrap());
     }
 
     #[test]
@@ -21667,6 +22090,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
             (KeyCode::Char('l'), KeyModifiers::CONTROL),
             (KeyCode::Char('q'), KeyModifiers::CONTROL),
             (KeyCode::Char('a'), KeyModifiers::ALT),
+            aloud::TOGGLE,
+            aloud::TOGGLE,
             (KeyCode::Char('='), KeyModifiers::ALT),
             (KeyCode::Char('-'), KeyModifiers::ALT),
         ];
@@ -21747,6 +22172,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
             (KeyCode::Char(' '), KeyModifiers::CONTROL),
             dictation::KEY,
             aloud::KEY,
+            aloud::TOGGLE,
+            aloud::TOGGLE,
             aloud::STOPS,
             (KeyCode::Char('a'), KeyModifiers::ALT),
             GROW,
@@ -21766,10 +22193,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
             assert!(app.over.is_none());
             assert!(app.sidebar.floating().is_none());
-            let keys = app.shown().take_unsent_keys();
+            let expected = crate::attached::key_said(&KeyEvent::new(code, modifiers)).unwrap();
             assert_eq!(
-                keys.len(),
-                1,
+                app.shown().take_unsent_keys(),
+                [expected],
                 "{code:?} {modifiers:?} reaches the locked terminal"
             );
         }
@@ -23637,16 +24064,177 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.sidebar.talk_agent(), None);
     }
 
+    #[cfg(feature = "voice")]
+    fn take_voice(app: &mut App, state: &Path, now: Moment) {
+        let runtime = luned::folder::make(&state.join("runtime")).unwrap();
+        let lock = std::fs::File::create(runtime.path().join("voice.lock")).unwrap();
+        let held = peers::Held::Folder(lock, runtime);
+        let voiced = voiced::VOICE.expect("the voice is built");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Holding(voiced, held)),
+            now,
+        );
+        assert!(app.desktop.reads_aloud());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn the_voice_menu_changes_speed_and_the_next_reader_restores_it() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let speed = app.aloud.as_ref().unwrap().speed.clone();
+        for (key, expected) in [
+            ('f', 1.25),
+            ('l', 1.0),
+            ('l', 0.75),
+            ('n', 1.0),
+            ('f', 1.25),
+        ] {
+            for c in [' ', 'v', key] {
+                let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+                app.handle_at(Event::Input(Input::Key(key)), now);
+            }
+            assert!(
+                (speed.factor() - expected).abs() < f32::EPSILON,
+                "Space v {key}"
+            );
+            assert_eq!(
+                app.sidebar.notices().newest(),
+                Some(format!("Reading speed {expected}x").as_str())
+            );
+        }
+        drop(app);
+        let (mut next, _inbox, _other) = test_app(120, 30);
+        next.state_folder = Some(state::Folder::at(state.path().to_owned()));
+        take_voice(&mut next, state.path(), now);
+        assert!((next.aloud.as_ref().unwrap().speed.factor() - 1.25).abs() < f32::EPSILON);
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_when_its_speed_only_applies_to_this_session() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        std::fs::create_dir(state.path().join("reading-speed")).unwrap();
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Faster),
+            },
+            now,
+        );
+        assert!((app.aloud.as_ref().unwrap().speed.factor() - 1.25).abs() < f32::EPSILON);
+        assert!(
+            app.sidebar
+                .notices()
+                .newest()
+                .unwrap()
+                .contains("could not save")
+        );
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "speed-unsaved 125\n");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn resuming_before_the_next_tick_discards_events_from_the_old_mic() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let quiet = app.aloud.as_mut().unwrap().test_reading();
+        let number = hands_free_listening(&mut app, Mic::Over);
+        for chord in [aloud::TOGGLE, aloud::KEY] {
+            let key = KeyEvent::new(chord.0, chord.1);
+            app.handle_at(Event::Input(Input::Key(key)), now);
+        }
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        assert!(!quiet.cut.load(Ordering::Relaxed));
+        assert!(app.hands_free.ear.is_none());
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn manual_pause_closes_both_hands_free_mics_and_resuming_allows_interruptions() {
+        for mic in [Mic::Over, Mic::Controls] {
+            let (mut app, _inbox, state) = test_app(120, 30);
+            let now = Moment::now();
+            take_voice(&mut app, state.path(), now);
+            let quiet = app.aloud.as_mut().unwrap().test_reading();
+            let number = hands_free_listening(&mut app, mic);
+            app.hands_free.looked = Some(now.steady);
+            let toggle = KeyEvent::new(aloud::TOGGLE.0, aloud::TOGGLE.1);
+            app.handle_at(Event::Input(Input::Key(toggle)), now);
+            app.handle_at(Event::Input(Input::Key(toggle)), now);
+            assert!(
+                quiet.held.load(Ordering::Relaxed),
+                "a repeat does not resume"
+            );
+            app.handle_at(
+                Event::Spoken {
+                    number,
+                    spoken: Spoken::CutIn,
+                },
+                now,
+            );
+            let _ = app.sync_hands_free(now);
+            assert!(app.hands_free.ear.is_none());
+            assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Speaking));
+            assert!(!quiet.cut.load(Ordering::Relaxed));
+            app.handle_at(
+                Event::Input(Input::Key(toggle)),
+                now + Duration::from_secs(1),
+            );
+            assert!(!quiet.held.load(Ordering::Relaxed));
+            let number = hands_free_listening_again(&mut app, mic);
+            let _ = app.sync_hands_free(now);
+            assert!(app.hears_hands_free(number));
+            let spoken = if mic == Mic::Over {
+                Spoken::CutIn
+            } else {
+                Spoken::Ended(Ok("stop".to_owned()))
+            };
+            app.handle_at(Event::Spoken { number, spoken }, now);
+            assert!(quiet.cut.load(Ordering::Relaxed));
+            assert!(app.aloud_shown().is_none());
+        }
+    }
+
     fn hands_free_listening(app: &mut App, mic: Mic) -> NonZeroU64 {
         assert!(app.hands_free.talk.turn(true));
-        if mic == Mic::Controls {
+        app.hands_free.interrupts = mic == Mic::Over;
+        if matches!(mic, Mic::Controls | Mic::Over) {
             assert!(
                 app.hands_free
                     .talk
                     .seen(true, Talking::Ended, Instant::now())
             );
         }
-        assert_eq!(app.hands_free.talk.mic(), mic);
+        assert_eq!(app.hands_free.talk.mic(app.hands_free.interrupts), mic);
         let number = app.next_dictation();
         let (listening, _stop) = Listening::new();
         app.hands_free.ear = Some(Ear {
@@ -23700,7 +24288,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Thinking));
         app.handle_at(Event::TalkSent(Ok(())), now);
-        assert_eq!(app.hands_free.talk.mic(), Mic::Closed);
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Closed);
         assert_eq!(
             app.status_bar_snapshot(now.system).talk,
             Some(hands_free::Mark::Thinking)
@@ -23724,7 +24312,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert!(app.take_effects().is_empty());
         let told = app.sidebar.notices().newest().unwrap_or_default();
         assert!(told.contains("open Talk"), "{told}");
-        assert_eq!(app.hands_free.talk.mic(), Mic::Turn);
+        assert_eq!(app.hands_free.talk.mic(false), Mic::Turn);
     }
 
     #[test]
@@ -23823,6 +24411,137 @@ diff --git a/src/two.rs b/src/two.rs\n\
         number
     }
 
+    #[test]
+    fn talk_interrupt_toggles_from_the_menu_and_keeps_the_choice() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let root = state.path().join("Talk");
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let default = voiced::ECHO_CANCELLATION;
+        for expected in [!default, default] {
+            let context = app.sidebar.worktree_context();
+            let agent = app.sidebar.agent_for(&context);
+            let asked = app
+                .sidebar
+                .act_in_menu(&context, Action::TalkInterrupt, agent, now.system);
+            assert_eq!(asked, Asked::TalkInterrupt);
+            app.follow(asked, now);
+            runner.perform(&mut app, &mut out, now).unwrap();
+            let folder = talk::Folder::at(root.clone());
+            assert_eq!(folder.interrupts(default).unwrap(), expected);
+            assert_eq!(app.hands_free.interrupts, expected);
+            let told = app.sidebar.notices().newest().unwrap_or_default();
+            let want = if expected {
+                "interrupt reading is on"
+            } else {
+                "interrupt reading is off"
+            };
+            assert!(told.contains(want), "{told}");
+        }
+    }
+
+    #[test]
+    fn speaking_over_a_reading_keeps_the_ear_and_sends_the_next_turn() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        assert_eq!(app.hands_free.talk.mark(), Some(hands_free::Mark::Speaking));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        assert_eq!(
+            app.hands_free.talk.mark(),
+            Some(hands_free::Mark::Listening),
+            "cutting in moves from speaking to listening"
+        );
+        let ear = app
+            .hands_free
+            .ear
+            .as_ref()
+            .expect("the same ear stays open to capture the rest of the turn");
+        assert_eq!((ear.number, ear.mic), (number, Mic::Turn));
+
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::Ended(Ok("Wait, merge 1201 first.".to_owned())),
+            },
+            now,
+        );
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::TalkSend { key, said }] if key.id.get() == 30 && said == "Wait, merge 1201 first."
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn speaking_over_a_reading_stops_the_voice_holder() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let socket = state.path().join(peers::VOICE_SOCKET);
+        let (holder_events, holder_heard) = events();
+        peers::listening_voice(voiced, &socket, &holder_events).expect("voice holder listens");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peering(voiced, socket)),
+            now,
+        );
+        let mut peers = peers::VoicePeers::default();
+        let stopped = |peers: &mut peers::VoicePeers| {
+            let mut stopped = false;
+            while let Ok(event) = holder_heard.try_recv() {
+                match event {
+                    Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) => {
+                        peers.heard(number, peered);
+                    }
+                    Event::ControlAloud {
+                        control: Control::Stop,
+                        ..
+                    } => stopped = true,
+                    _ => {}
+                }
+            }
+            stopped
+        };
+        lune_waits::eventually("the peer reaches the voice holder", || {
+            let _ = stopped(&mut peers);
+            matches!(app.desktop.reader(), Reader::Another(_)).then_some(())
+        });
+
+        let number = hands_free_listening(&mut app, Mic::Over);
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        lune_waits::eventually("cutting in stops the reading", || {
+            stopped(&mut peers).then_some(())
+        });
+    }
+
     #[cfg(feature = "voice")]
     #[test]
     fn a_key_in_talk_stops_the_reading_and_a_key_elsewhere_does_not() {
@@ -23844,7 +24563,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
                     Event::VoicePeers(peers::VoiceHeard::Peer(_, number, peered)) => {
                         peers.heard(number, peered);
                     }
-                    Event::StopAloud(_) => stopped = true,
+                    Event::ControlAloud {
+                        control: Control::Stop,
+                        ..
+                    } => stopped = true,
                     _ => {}
                 }
             }
@@ -28379,5 +29101,79 @@ diff --git a/src/lib.rs b/src/lib.rs
             app.pane.is_sidebar(),
             "Shortcut::Swap continues to swap focus to the sidebar"
         );
+    }
+
+    #[test]
+    fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
+        let mut app = App::new(120, 30);
+        let now = Moment::now();
+        let first = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 1 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 1,
+                text: "Resumed 3 flows and 1 agent after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(first.clone())), now);
+        let toasts: Vec<(Level, &str)> = app
+            .sidebar
+            .notices()
+            .toasts()
+            .map(|notice| (notice.level(), notice.text()))
+            .collect();
+        assert_eq!(
+            toasts,
+            vec![(Level::Info, "Resumed 3 flows and 1 agent after restart")]
+        );
+
+        app.handle_at(Event::Daemon(Ok(first)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 1);
+
+        let second = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 2 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 2,
+                text: "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)".to_owned(),
+                warn: true,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(second)), now);
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Warn);
+        assert_eq!(
+            newest.text(),
+            "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)"
+        );
+
+        let zero_pid = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 3 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 0,
+                number: 3,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_pid)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
+
+        let zero_number = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 4 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 0,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_number)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
     }
 }

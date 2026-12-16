@@ -434,6 +434,9 @@ impl TranscriptEnd {
         let lines = TailLines::new(said.lines)?;
         let harness = match api::Harness::try_from(said.harness) {
             Ok(api::Harness::Unspecified) => return Err("it names no harness".to_owned()),
+            Ok(api::Harness::Custom) => {
+                return Err("custom agents have no transcript reader".to_owned());
+            }
             Ok(_) => Harness::said(Some(said.harness))?,
             Err(_) => {
                 return Err(format!(
@@ -1437,6 +1440,110 @@ pub fn claude_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
     Ok(window.map_or(LastTurn::Unasked, |window| last_turn_in(&window, chars_max)))
 }
 
+#[must_use]
+pub fn find_codex(codex: &Folder, session: &SessionId) -> Option<PathBuf> {
+    let mut cache = crate::codex_rollout::DayCache::in_codex(codex);
+    cache.rollout_of(session.as_str()).ok().flatten()
+}
+
+pub fn codex_last_said(path: &Path, chars_max: usize) -> io::Result<Option<String>> {
+    Ok(codex_last_said_in(
+        end(path, TAILS_BYTES, &CODEX_KINDS)?.as_str(),
+        chars_max,
+    ))
+}
+
+pub fn codex_said_after(path: &Path, from: u64, chars_max: usize) -> io::Result<Option<String>> {
+    let window = window_after(path, from)?;
+    Ok(window.and_then(|window| codex_last_said_in(&window, chars_max)))
+}
+
+pub fn codex_turn_ended_after(path: &Path, from: u64) -> io::Result<bool> {
+    let window = window_after(path, from)?;
+    Ok(window.is_some_and(|window| {
+        window.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|record| codex_record(&record))
+                .is_some_and(|parsed| {
+                    matches!(
+                        parsed,
+                        CodexRecord::TaskComplete { .. } | CodexRecord::TurnAborted
+                    )
+                })
+        })
+    }))
+}
+
+pub fn codex_last_turn(path: &Path, chars_max: usize) -> io::Result<LastTurn> {
+    let window = window_after(path, 0)?;
+    Ok(window.map_or(LastTurn::Unasked, |window| {
+        codex_last_turn_in(&window, chars_max)
+    }))
+}
+
+fn codex_last_said_in(window: &str, chars_max: usize) -> Option<String> {
+    assert!(chars_max > 0, "something of what was said is kept");
+    for line in window.lines().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match codex_record(&record) {
+            Some(CodexRecord::AssistantTexts(texts)) => {
+                if let Some(last) = texts.last() {
+                    return Some(cut(last.as_str(), chars_max));
+                }
+            }
+            Some(CodexRecord::TaskComplete {
+                last_message: Some(last),
+            }) => {
+                return Some(cut(last.as_str(), chars_max));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnClose {
+    Ended,
+    Interrupted,
+}
+
+fn codex_last_turn_in(window: &str, chars_max: usize) -> LastTurn {
+    let lines: Vec<&str> = window.lines().collect();
+    let mut close: Option<TurnClose> = None;
+    for (at, line) in lines.iter().enumerate().rev() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match codex_record(&record) {
+            Some(CodexRecord::TaskComplete { .. }) => {
+                close.get_or_insert(TurnClose::Ended);
+            }
+            Some(CodexRecord::TurnAborted) => {
+                close.get_or_insert(TurnClose::Interrupted);
+            }
+            Some(CodexRecord::UserPrompt(_)) => {
+                return match close {
+                    Some(TurnClose::Interrupted) => LastTurn::Interrupted,
+                    None => LastTurn::Open,
+                    Some(TurnClose::Ended) => {
+                        LastTurn::Ended(codex_last_said_in(&lines[at + 1..].join("\n"), chars_max))
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    match close {
+        Some(TurnClose::Interrupted) => LastTurn::Interrupted,
+        Some(TurnClose::Ended) => LastTurn::Ended(codex_last_said_in(window, chars_max)),
+        None => LastTurn::Unasked,
+    }
+}
+
 fn last_turn_in(window: &str, chars_max: usize) -> LastTurn {
     let lines: Vec<&str> = window.lines().collect();
     let mut ended = false;
@@ -1925,6 +2032,11 @@ fn note_codex(record: &Value) -> Note {
 
 fn codex_assistant_phase_shown(phase: &Value) -> bool {
     phase.is_null() || matches!(phase.as_str(), Some("commentary" | "final_answer"))
+}
+
+#[must_use]
+pub(crate) fn codex_has_user_prompt(content: &Value) -> bool {
+    codex_typed(content).is_some()
 }
 
 fn codex_typed(content: &Value) -> Option<String> {
@@ -3969,5 +4081,40 @@ mod tests {
         added(&path, &format!("\n{}", said("after")));
         assert_eq!(steps(&mut tail), ["said: after"]);
         assert!(matches!(tail.state, TailState::Aligned { .. }));
+    }
+
+    #[test]
+    fn codex_last_turn_tracks_latest_terminator_order() {
+        let prompt = json!({
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "check status"}],
+            },
+        });
+        let done = json!({
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": "all good"},
+        });
+        let aborted = json!({
+            "type": "event_msg",
+            "payload": {"type": "turn_aborted"},
+        });
+
+        let ended_then_aborted = format!("{prompt}\n{done}\n{aborted}\n");
+        assert_eq!(
+            codex_last_turn_in(&ended_then_aborted, 80),
+            LastTurn::Interrupted
+        );
+
+        let aborted_then_ended = format!("{prompt}\n{aborted}\n{done}\n");
+        assert_eq!(
+            codex_last_turn_in(&aborted_then_ended, 80),
+            LastTurn::Ended(Some("all good".to_owned()))
+        );
+
+        let still_open = format!("{prompt}\n");
+        assert_eq!(codex_last_turn_in(&still_open, 80), LastTurn::Open);
     }
 }

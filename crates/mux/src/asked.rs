@@ -247,6 +247,7 @@ pub enum Launch {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opens {
+    pub codex_worktree: Option<lune_domain::projects::Dir>,
     pub cwd: AbsoluteCwd,
     pub launch: Launch,
 }
@@ -294,7 +295,29 @@ impl Opens {
             }
             None => return Err(refused(&format!("{field}.launch"), "is missing")),
         };
-        Ok(Opens { cwd, launch })
+        let codex_worktree = opens
+            .codex_worktree
+            .as_deref()
+            .map(lune_domain::projects::Dir::parse)
+            .transpose()
+            .map_err(|why| refused(&format!("{field}.codex_worktree"), &why))?;
+        if let Some(root) = &codex_worktree {
+            let program = match &launch {
+                Launch::Direct { program, .. } => program.program(),
+                Launch::ResumeInShell { resume, .. } => resume.program(),
+            };
+            if !Path::new(program).ends_with("codex") || !cwd.as_ref().starts_with(root.as_path()) {
+                return Err(refused(
+                    &format!("{field}.codex_worktree"),
+                    "requires Codex launched inside this worktree",
+                ));
+            }
+        }
+        Ok(Opens {
+            codex_worktree,
+            cwd,
+            launch,
+        })
     }
 }
 
@@ -830,6 +853,7 @@ mod tests {
             Opens::parse(
                 "opens",
                 Some(api::Opens {
+                    codex_worktree: None,
                     cwd: cwd.to_owned(),
                     launch: Some(api::opens::Launch::Direct(api::opens::Direct {
                         program,
@@ -863,6 +887,7 @@ mod tests {
                 Opens::parse(
                     "opens",
                     Some(api::Opens {
+                        codex_worktree: None,
                         cwd: "/".to_owned(),
                         launch: None,
                     }),
@@ -902,6 +927,7 @@ mod tests {
             Opens::parse(
                 "opens",
                 Some(api::Opens {
+                    codex_worktree: None,
                     cwd: "/".to_owned(),
                     launch: Some(api::opens::Launch::ResumeInShell(
                         api::opens::ResumeInShell {
@@ -934,6 +960,7 @@ mod tests {
             Opens::parse(
                 "opens",
                 Some(api::Opens {
+                    codex_worktree: None,
                     cwd: "/".to_owned(),
                     launch: Some(api::opens::Launch::Direct(api::opens::Direct {
                         program: Some(api::Program {

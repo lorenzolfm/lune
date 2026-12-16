@@ -356,7 +356,6 @@ impl Mode {
         matches!(self, Mode::Browse { .. })
     }
 
-    #[cfg(test)]
     fn list(&self) -> List {
         match self {
             Mode::Commands { .. } => List::Actions,
@@ -379,6 +378,10 @@ impl Mode {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Picked {
     Nothing,
+    FilterProject {
+        on: Machine,
+        project: ProjectId,
+    },
     Close,
     KeepAgent(agents::Harness),
     Go {
@@ -4198,6 +4201,12 @@ impl Picker {
                 self.switch_browse(BrowseKind::Projects);
                 Picked::Nothing
             }
+            KeyCode::Char('f') if control && self.mode.list() == List::Projects => self
+                .selected_open_project()
+                .map_or(Picked::Nothing, |(on, project)| Picked::FilterProject {
+                    on: on.clone(),
+                    project: project.id(),
+                }),
             KeyCode::Char('r') if control => {
                 if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
@@ -4294,6 +4303,13 @@ impl Picker {
             }),
         }
         Picked::Nothing
+    }
+
+    fn selected_open_project(&self) -> Option<(&Machine, &ProjectRow)> {
+        match &self.projects.selected()?.key {
+            ProjectKey::Housed { on, goes, .. } => Some((on, goes.project())),
+            _ => None,
+        }
     }
 
     fn enter_project(&self) -> Picked {
@@ -4844,17 +4860,9 @@ impl Picker {
             Mode::Browse {
                 browse: Browse::Projects,
                 ..
-            } => match self.projects.selected().map(|row| &row.key) {
-                Some(ProjectKey::Housed { on, goes, .. }) => {
-                    Some(RenameRow::Project(on, goes.project()))
-                }
-                Some(
-                    ProjectKey::Repository { .. }
-                    | ProjectKey::Folder { .. }
-                    | ProjectKey::GitHub { .. },
-                )
-                | None => None,
-            },
+            } => self
+                .selected_open_project()
+                .map(|(on, project)| RenameRow::Project(on, project)),
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
                 ..
@@ -6502,7 +6510,8 @@ impl Picker {
                             (Hint::Enter, "Open"),
                             (Hint::Tab, BrowseKind::Projects.next().title()),
                         ];
-                        if self.rename_row().is_some() {
+                        if self.selected_open_project().is_some() {
+                            hints.push((Hint::Ctrl('f'), "Filter sidebar"));
                             hints.push((Hint::Ctrl('r'), "Rename"));
                         }
                         hints.push((Hint::Esc, "Close"));
@@ -10382,6 +10391,27 @@ mod tests {
                     action: expected,
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn the_voice_palette_runs_playback_controls() {
+        for (word, action) in [
+            ("pause", Action::PauseAloud),
+            ("resume", Action::PauseAloud),
+            ("faster", Action::ReadFaster),
+            ("slower", Action::ReadSlower),
+            ("normal", Action::NormalSpeed),
+        ] {
+            let mut picker = palette(Origin::Views);
+            typed(&mut picker, "voice");
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            assert_eq!(picker.active_domain(), Some(Domain::Voice));
+            typed(&mut picker, word);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Shortcut(action.shortcut().unwrap())
             );
         }
     }

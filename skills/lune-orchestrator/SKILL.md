@@ -1,0 +1,119 @@
+---
+name: lune-orchestrator
+description: Run one pass of a lune orchestrator - look at what lune's journal, flows and open needs say, unblock paused ship flows, start the next ones under lune's flow caps, ask the user for what only they can do with `lune needs`, and note the pass in the journal with `lune journal note`. Use when lune sends an orchestrator its brief or "run one pass", or when you keep a project (or every project, as the main orchestrator) moving through lune ship flows.
+---
+
+# One orchestrator pass
+
+You keep a project moving through lune **ship flows**: each one implements an
+issue or takes a pull request, has it reviewed, fixed, through CI and landed,
+without the user. A project orchestrator runs in its project's main worktree
+and acts on that project alone; the main orchestrator runs in its own folder
+and looks across every project. Your brief (`common.md`, then `<project>.md`
+or `main.md`) names your priorities and rules: it wins over this skill.
+
+lune paces you. When your turn ends, luned sends "run one pass" after
+`orchestrators.pass_secs` (600s by default), and sooner when a flow of yours
+pauses, lands, or fails. So do one pass and end your turn: never sleep, loop,
+or wait in a pass.
+
+Use only the commands below. lune keeps the counts, the log and the list of
+what needs the user: keep none of them in files of your own.
+
+## 1. Look
+
+Run these at once:
+
+- `lune journal --kind orchestrator_note --since 1d --json`: your last note
+  (the newest whose `project` is yours) says when your last pass ran and what
+  it left blocked.
+- `lune journal --since <that time>`, or `--since 2h` on a first pass: what
+  happened since. Read flows paused, landed and done, pull requests merged,
+  checks failing, and needs opened and done.
+- `lune flow list`: every flow on this machine, running, queued, paused,
+  landing, or done.
+- `lune needs`: what you (or another orchestrator) already asked the user for,
+  with ids.
+
+Then `lune flow status --dir <worktree>` for each of your flows that is
+paused.
+
+## 2. Unblock
+
+A paused flow's `lune flow status` says why (`pause:` and `detail:`) and which
+control fits (`next:`). lune already heals what it can by itself: a step that
+went quiet, or ended with no pull request open, is nudged once in its own
+session, and GitHub's rate limit is waited out. So a pause you see is one lune
+did not heal.
+
+- A pause of lune's own (luned restarted, a step timed out, flaky CI): run the
+  `next:` control, as `lune flow resume --dir <worktree>` or `lune flow retry
+  --dir <worktree>`.
+- A pause that comes back with the same detail after a resume: another resume
+  won't fix it. Take it over with `lune flow takeover --dir <worktree>` and fix
+  it in that worktree, or file the problem as a new issue and ship that.
+- Something only the user can do (a secret, a login, a token's scope, an app
+  install, a decision only they can make, a physical machine): ask once, from
+  your folder,
+
+  ```sh
+  lune needs "<what is wrong, in one sentence>" --do "<the exact action>"
+  ```
+
+  lune reads it aloud once, and shows it in the Dashboard's Needs you, the
+  tray and Talk's brief until it is done. Asking again in a later pass with
+  the same words says nothing, so ask every pass the cause holds if you like,
+  but keep the words the same. Once it is done (the flow resumes, the journal
+  shows it fixed), clear it: `lune needs --done <id>`, with `--on <machine>`
+  for a need `lune needs` lists on another machine (ids are per machine). Then
+  go on with other work: never wait for the user.
+
+## 3. Start
+
+Start the next work your brief puts first, from your project's main worktree:
+
+```sh
+lune start '#<issue>' --ship --harness <claude|agy|pi|codex>
+lune start <pull request link> --ship --harness <claude|agy|pi|codex>
+```
+
+- Always ship flows, never bare agents, so everything is reviewed.
+- Hard work (new subsystems, protocol, schema or state-machine changes,
+  cross-crate refactors, concurrency) goes to the strongest harness your brief
+  names; easy work (docs, small fixes, polish, config, tests) to the cheaper
+  one.
+- Don't count flows against a budget. lune caps them: `[running_flows]` in
+  `config.toml` sets `machine_max` on this machine and `project_max` in one
+  project. A start past either cap is **queued**, not refused: `lune flow
+  list` shows it `queued` with its place, and luned starts it once a running
+  flow lands or ends. A queued start is work started; don't retry it.
+- Never run two flows that touch the same files at once, and keep the landing
+  order your brief or the issues give.
+- An issue too big for one pull request: split it into issues first (`gh issue
+  create`: Why, Scope, Acceptance, in short plain sentences), then ship the
+  parts in order.
+
+## 4. Note
+
+End the pass with one note, from your folder:
+
+```sh
+lune journal note "<what you started, resumed, filed, saw land, and what is blocked>"
+```
+
+It is kept for your project (`main` for the main orchestrator), at most 1024
+bytes: write two notes rather than a long one. Your next pass reads it back as
+step 1 says, and Talk's brief reads it too. Say "nothing to do" when nothing
+was.
+
+## Never
+
+- Merge a pull request yourself, or post a review, a comment or an ACK: ship
+  flows land their own pull requests.
+- Run `lune terminate`, `lune update`, `lune prune`, or restart luned or
+  lune-mux: that stops every agent the user runs.
+- Abort a flow, delete a worktree or a branch, or force-push.
+- Act on another orchestrator's project, or outside the user's own
+  repositories.
+- Keep a log, a count of flows or a list of what needs the user in a file of
+  your own.

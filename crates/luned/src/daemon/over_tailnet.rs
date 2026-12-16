@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lune_domain::projects::Opens;
 use lune_protocol::said::Said;
@@ -19,14 +20,14 @@ use crate::api::{
     ListFlowsRequest, ListFlowsResponse, ListForwardsRequest, ListForwardsResponse,
     ListGithubRepositoriesRequest, ListListeningPortsRequest, ListListeningPortsResponse,
     ListRepositoriesRequest, ListRepositoriesResponse, ListResumeRequest, ListResumeResponse,
-    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest,
+    ListSkillsRequest, ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, NoteInputRequest,
     OpenForwardRequest, OpenForwardResponse, PasteRequest, PostPullAckRequest,
     PostReviewCommentsRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
     ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest, ReportFlowStepResponse,
     SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest, StartFlowRequest,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest, UnwatchReviewResponse,
-    WaitingRequest, WaitingResponse, WatchReviewRequest,
+    StartReviewFixFlowRequest, StartReviewFlowRequest, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest,
+    UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::mux::own::api::FromViewer;
 
@@ -221,6 +222,66 @@ impl Daemon for OverTailnet {
         Err(unserved("UnwatchReview").into())
     }
 
+    async fn start_orchestrator(
+        &self,
+        _: Request<api::StartOrchestratorRequest>,
+    ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+        Err(unserved("StartOrchestrator").into())
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        _: Request<api::StopOrchestratorRequest>,
+    ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+        Err(unserved("StopOrchestrator").into())
+    }
+
+    async fn list_orchestrators(
+        &self,
+        _: Request<api::ListOrchestratorsRequest>,
+    ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+        Err(unserved("ListOrchestrators").into())
+    }
+
+    async fn note_journal(
+        &self,
+        _: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        Err(unserved("NoteJournal").into())
+    }
+
+    async fn need_you(
+        &self,
+        _: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        Err(unserved("NeedYou").into())
+    }
+
+    async fn need_done(
+        &self,
+        _: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        Err(unserved("NeedDone").into())
+    }
+
+    async fn list_needs(
+        &self,
+        _: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        Err(unserved("ListNeeds").into())
+    }
+
+    async fn talk_brief(
+        &self,
+        request: Request<TalkBriefRequest>,
+    ) -> Result<Response<TalkBriefResponse>, Status> {
+        Daemon::talk_brief(&*self.0, request).await
+    }
+
+    async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("NoteInput").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -279,6 +340,9 @@ impl Daemon for OverTailnet {
         if request.get_ref().kept.is_some() {
             return Err(unserved("Watch as a daemon").into());
         }
+        if request.get_ref().after.is_none() {
+            self.0.talk.phone_opened(SystemTime::now());
+        }
         Daemon::watch(&*self.0, request).await
     }
 
@@ -286,6 +350,9 @@ impl Daemon for OverTailnet {
         &self,
         request: Request<api::WatchChangesRequest>,
     ) -> Result<Response<api::WatchResponse>, Status> {
+        if request.get_ref().after.is_none() {
+            self.0.talk.phone_opened(SystemTime::now());
+        }
         Daemon::watch_changes(&*self.0, request).await
     }
 
@@ -701,6 +768,7 @@ mod tests {
             let (layouts, laid) = mpsc::sync_channel(1);
             let (flows, _flows) = mpsc::sync_channel(1);
             let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
             let git_refresher = crate::git::Refresher::disconnected();
             let bridges = Arc::default();
             let forwards = Arc::new(crate::forwards::Forwards::new(
@@ -718,6 +786,8 @@ mod tests {
                 layouts,
                 flows,
                 review_watch,
+                orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
                 listings: Arc::default(),
                 git_refresher,
                 ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
@@ -949,6 +1019,13 @@ mod tests {
                     "WatchLocalChanges",
                     device
                         .watch_local_changes(api::WatchLocalChangesRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "NoteInput",
+                    device
+                        .note_input(api::NoteInputRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1283,6 +1360,60 @@ mod tests {
             ) -> Result<Response<api::UnwatchReviewResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn start_orchestrator(
+                &self,
+                _: Request<api::StartOrchestratorRequest>,
+            ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn stop_orchestrator(
+                &self,
+                _: Request<api::StopOrchestratorRequest>,
+            ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_orchestrators(
+                &self,
+                _: Request<api::ListOrchestratorsRequest>,
+            ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn note_journal(
+                &self,
+                _: Request<api::NoteJournalRequest>,
+            ) -> Result<Response<api::NoteJournalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn need_you(
+                &self,
+                _: Request<api::NeedYouRequest>,
+            ) -> Result<Response<api::NeedYouResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn need_done(
+                &self,
+                _: Request<api::NeedDoneRequest>,
+            ) -> Result<Response<api::NeedDoneResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn list_needs(
+                &self,
+                _: Request<api::ListNeedsRequest>,
+            ) -> Result<Response<api::ListNeedsResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn talk_brief(
+                &self,
+                _: Request<api::TalkBriefRequest>,
+            ) -> Result<Response<api::TalkBriefResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn note_input(
+                &self,
+                _: Request<api::NoteInputRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -1569,6 +1700,7 @@ mod tests {
                 let (layouts, _laid) = mpsc::sync_channel(1);
                 let (flows, _flows) = mpsc::sync_channel(1);
                 let (review_watch, _review_watch) = mpsc::sync_channel(1);
+                let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
                 let forwards = Arc::new(crate::forwards::Forwards::new(
                     Arc::clone(&bridges),
                     core.clone(),
@@ -1584,6 +1716,8 @@ mod tests {
                     layouts,
                     flows,
                     review_watch,
+                    orchestrators,
+                    talk: crate::talk::TalkHandle::disconnected(),
                     listings: Arc::default(),
                     git_refresher: crate::git::Refresher::disconnected(),
                     ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),

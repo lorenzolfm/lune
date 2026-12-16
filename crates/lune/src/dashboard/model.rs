@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, StepAt};
@@ -104,6 +104,7 @@ pub struct Spot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
+    pub harness: Option<Harness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
@@ -154,6 +155,29 @@ pub struct ReviewLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AskLine {
+    pub id: String,
+    pub project: String,
+    pub what: String,
+    pub action: String,
+    pub since: Option<SystemTime>,
+}
+
+impl AskLine {
+    fn of(need: &api::Need) -> AskLine {
+        AskLine {
+            id: format!("need {}", need.id),
+            project: sanitize_inline(&need.project),
+            what: sanitize_inline(&need.what),
+            action: sanitize_inline(&need.action),
+            since: need
+                .since
+                .and_then(|since| SystemTime::try_from(since).ok()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reach {
     Here,
     Reached,
@@ -170,6 +194,7 @@ pub struct MachineWork {
     pub flows: Vec<FlowLine>,
     pub pulls: Vec<PullLine>,
     pub reviews: Vec<ReviewLine>,
+    pub asks: Vec<AskLine>,
 }
 
 impl MachineWork {
@@ -182,15 +207,79 @@ impl MachineWork {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GitHubQuotaView {
+    pub limit: u32,
+    pub remaining: u32,
+    pub resets_at: SystemTime,
+}
+
+impl GitHubQuotaView {
+    fn of(quota: &api::GitHubQuota) -> Option<GitHubQuotaView> {
+        if quota.limit == 0 {
+            return None;
+        }
+        let resets_at = UNIX_EPOCH.checked_add(Duration::from_secs(quota.reset_secs))?;
+        Some(GitHubQuotaView {
+            limit: quota.limit,
+            remaining: quota.remaining.min(quota.limit),
+            resets_at,
+        })
+    }
+
+    #[must_use]
+    pub fn used_permille(self) -> UsedPermille {
+        let used = self.limit.saturating_sub(self.remaining);
+        let permille = u64::from(used)
+            .saturating_mul(1000)
+            .div_euclid(u64::from(self.limit.max(1)))
+            .min(1000) as u16;
+        UsedPermille::try_new(permille).expect("github used permille is bounded to 0..=1000")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHubBudgetView {
+    pub rest: Option<GitHubQuotaView>,
+    pub graphql: Option<GitHubQuotaView>,
+    pub backoff_until: Option<SystemTime>,
+    pub rate_limit_hits: u64,
+}
+
+impl GitHubBudgetView {
+    fn of(budget: &api::GitHubBudget) -> Option<GitHubBudgetView> {
+        let rest = budget.rest.as_ref().and_then(GitHubQuotaView::of);
+        let graphql = budget.graphql.as_ref().and_then(GitHubQuotaView::of);
+        let backoff_until = budget
+            .backoff_until_secs
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        if rest.is_none()
+            && graphql.is_none()
+            && backoff_until.is_none()
+            && budget.rate_limit_hits == 0
+        {
+            return None;
+        }
+        Some(GitHubBudgetView {
+            rest,
+            graphql,
+            backoff_until,
+            rate_limit_hits: budget.rate_limit_hits,
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Work {
     pub machines: Vec<MachineWork>,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 struct Held<'a> {
     agents: &'a [api::Agent],
     pulls: &'a [api::PullRequest],
     watched: &'a [api::WatchedReview],
+    needs: &'a [api::Need],
 }
 
 impl Work {
@@ -222,6 +311,7 @@ impl Work {
                 agents: &host.agents,
                 pulls: &host.pull_requests,
                 watched: &host.watched_reviews,
+                needs: &host.needs,
             },
             projected,
         )];
@@ -239,6 +329,7 @@ impl Work {
                 agents: &[],
                 pulls: &[],
                 watched: &[],
+                needs: &[],
             };
             let work = match &remote.reached {
                 Some(api::remote::Reached::Here(())) => continue,
@@ -247,6 +338,7 @@ impl Work {
                         agents: &far.agents,
                         pulls: &far.pull_requests,
                         watched: &far.watched_reviews,
+                        needs: &far.needs,
                     };
                     machine_work(&on, name, Reach::Reached, &held, projected)
                 }
@@ -276,7 +368,11 @@ impl Work {
             machines.len() <= hardware::MACHINES_MAX,
             "machines stay within hardware polling bound"
         );
-        Work { machines }
+        let github_budget = host.github_budget.as_ref().and_then(GitHubBudgetView::of);
+        Work {
+            machines,
+            github_budget,
+        }
     }
 
     #[must_use]
@@ -351,6 +447,7 @@ fn machine_work(
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
         })
         .collect();
+    let asks = held.needs.iter().map(AskLine::of).collect();
     MachineWork {
         on: on.clone(),
         name,
@@ -359,6 +456,7 @@ fn machine_work(
         flows,
         pulls,
         reviews,
+        asks,
     }
 }
 
@@ -448,7 +546,10 @@ fn agent_name(agent: &api::Agent, harness: Option<Harness>) -> String {
     let given = named.and_then(|name| name.given());
     let auto = named.and_then(|name| name.auto());
     let topic = agent.live_topic();
-    let program = harness.map_or("agent", Harness::program);
+    let program = harness
+        .map(Harness::program)
+        .or_else(|| agent.custom_harness_name())
+        .unwrap_or("agent");
     let raw = given.or(topic).or(auto).unwrap_or(program);
     let clean = sanitize_inline(raw);
     let trimmed = clean.trim();
@@ -488,6 +589,7 @@ fn flow_line(
         },
     };
     FlowLine {
+        harness: flow.harness,
         name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,
@@ -552,14 +654,18 @@ pub struct Gauges {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Board {
     pub(super) machines: Vec<(MachineWork, Gauges)>,
+    pub(super) github_budget: Option<GitHubBudgetView>,
     pub(super) wall: SystemTime,
 }
 
 impl Board {
     #[must_use]
     pub fn new(work: Work, poll: &hardware::Poll, wall: SystemTime) -> Board {
-        let machines = work
-            .machines
+        let Work {
+            machines,
+            github_budget,
+        } = work;
+        let machines = machines
             .into_iter()
             .map(|machine| {
                 let gauges = Gauges {
@@ -569,7 +675,11 @@ impl Board {
                 (machine, gauges)
             })
             .collect();
-        Board { machines, wall }
+        Board {
+            machines,
+            github_budget,
+            wall,
+        }
     }
 
     #[must_use]
@@ -640,13 +750,15 @@ pub(super) struct UsageView {
     pub total_spend: Spend,
     pub project_spend: Vec<ProjectSpend>,
     pub has_agents: bool,
+    pub github_budget: Option<GitHubBudgetView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NeedsKind {
+    Asked,
     AgentError,
     Pull,
-    Flow,
+    Flow(Option<Harness>),
     AgentBlocked,
     Review,
 }
@@ -657,8 +769,9 @@ impl NeedsKind {
         match self {
             NeedsKind::AgentError | NeedsKind::AgentBlocked => "agent",
             NeedsKind::Pull => "PR",
-            NeedsKind::Flow => "flow",
+            NeedsKind::Flow(_) => "flow",
             NeedsKind::Review => "review",
+            NeedsKind::Asked => "asked",
         }
     }
 
@@ -670,8 +783,8 @@ impl NeedsKind {
     #[must_use]
     const fn sort_rank(self) -> u8 {
         match self {
-            NeedsKind::AgentError | NeedsKind::Pull => 0,
-            NeedsKind::Flow => 1,
+            NeedsKind::Asked | NeedsKind::AgentError | NeedsKind::Pull => 0,
+            NeedsKind::Flow(_) => 1,
             NeedsKind::AgentBlocked => 2,
             NeedsKind::Review => 3,
         }
@@ -889,7 +1002,7 @@ impl<'a> BoardView<'a> {
                         };
                         let wide_reason = detail.unwrap_or(short);
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!(
@@ -911,7 +1024,7 @@ impl<'a> BoardView<'a> {
                             None => format!("waiting at {} {}", flow.step, flow.stage),
                         };
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: wide,
@@ -924,7 +1037,7 @@ impl<'a> BoardView<'a> {
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),
@@ -1004,6 +1117,19 @@ impl<'a> BoardView<'a> {
                     jump: review.spot.as_ref().map(|spot| spot.jump.clone()),
                 });
             }
+
+            for ask in &machine.asks {
+                needs.push(NeedsItem {
+                    kind: NeedsKind::Asked,
+                    name: ask.project.as_str(),
+                    place: ask.id.clone(),
+                    why_wide: format!("{} — do: {}", ask.what, ask.action),
+                    why_narrow: ask.what.clone(),
+                    since: ask.since,
+                    machine: machine_name,
+                    jump: None,
+                });
+            }
         }
 
         assert_eq!(
@@ -1060,7 +1186,8 @@ impl<'a> BoardView<'a> {
                 .then_with(|| left.machine.cmp(right.machine))
         });
 
-        let usage = build_usage(&all_agents, board.wall);
+        let mut usage = build_usage(&all_agents, board.wall);
+        usage.github_budget.clone_from(&board.github_budget);
         let header_windows = usage
             .quotas
             .iter()
@@ -1224,5 +1351,6 @@ fn build_usage(agents: &[&AgentLine], wall: SystemTime) -> UsageView {
         total_spend,
         project_spend: ranked,
         has_agents: !agents.is_empty(),
+        github_budget: None,
     }
 }
