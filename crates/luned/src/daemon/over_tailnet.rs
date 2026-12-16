@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use lune_domain::projects::Opens;
+use lune_domain::projects::{Dir, Opens, PROJECTS_MAX, WORKTREES_MAX};
 use lune_protocol::said::Said;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::Host;
-use super::status::{InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
+use super::status::{BridgeError, InvalidRequest, RequestField, TailnetOpensError, UnservedCall};
 use crate::api::change_projects_request::Change;
 use crate::api::daemon_server::Daemon;
 use crate::api::{
@@ -30,6 +30,7 @@ use crate::api::{
     UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::mux::own::api::FromViewer;
+use crate::remote::Destination;
 
 pub(super) struct OverTailnet(pub(super) Arc<Host>);
 
@@ -71,6 +72,89 @@ fn served_make_target(folder: Option<&str>) -> Result<(), UnservedCall> {
         return Err(unserved("MakeWorktree in a folder"));
     }
     Ok(())
+}
+
+fn project_dirs(projects: &[api::Project]) -> Option<Vec<Dir>> {
+    if projects.len() > PROJECTS_MAX {
+        return None;
+    }
+    let mut dirs = Vec::with_capacity(projects.len());
+    let mut remaining = WORKTREES_MAX;
+    for project in projects {
+        if project.missing {
+            continue;
+        }
+        let root = Dir::parse(&project.dir).ok()?;
+        let worktrees = match project.holds.as_ref()? {
+            api::project::Holds::Folder(own) => {
+                if own.folder != project.dir {
+                    return None;
+                }
+                if matches!(own.seen, Some(api::worktree::Seen::Missing(()))) {
+                    continue;
+                }
+                remaining = remaining.checked_sub(1)?;
+                dirs.push(root);
+                continue;
+            }
+            api::project::Holds::Clone(clone) => clone.worktrees.as_slice(),
+        };
+        remaining = remaining.checked_sub(worktrees.len())?;
+        for worktree in worktrees {
+            if matches!(worktree.seen, Some(api::worktree::Seen::Missing(()))) {
+                continue;
+            }
+            let folder = Dir::parse(&worktree.folder).ok()?;
+            if folder != root {
+                dirs.push(folder);
+            }
+        }
+        dirs.push(root);
+    }
+    assert!(dirs.len() <= PROJECTS_MAX + WORKTREES_MAX);
+    Some(dirs)
+}
+
+fn local_dir_served(requested: &Dir, registered: &[Dir]) -> Option<Dir> {
+    let resolved = crate::projects::found(requested.as_str()).ok()?;
+    registered
+        .iter()
+        .any(|root| resolved.as_path().starts_with(root.as_path()))
+        .then_some(resolved)
+}
+
+impl OverTailnet {
+    async fn served_dir(&self, call: &str, on: Option<&api::On>, dir: &str) -> Result<Dir, Status> {
+        let requested = super::directory(dir)?;
+        let denied = || Status::from(unserved(&format!("{call} outside a registered project")));
+        if let Some(api::On { destination }) = on {
+            let destination: Destination = destination
+                .parse()
+                .map_err(BridgeError::InvalidDestination)?;
+            let snapshot = self.0.host_all().await.map_err(|_| denied())?;
+            let registered = snapshot
+                .remote_projects(&destination)
+                .and_then(project_dirs)
+                .ok_or_else(denied)?;
+            return registered
+                .contains(&requested)
+                .then_some(requested)
+                .ok_or_else(denied);
+        }
+        let local = self
+            .0
+            .host_local()
+            .await
+            .map_err(|_| denied())?
+            .into_local();
+        let api::projects::Held::Kept(kept) = &local.projects else {
+            return Err(denied());
+        };
+        let registered = project_dirs(&kept.projects).ok_or_else(denied)?;
+        super::blocking(move || local_dir_served(&requested, &registered))
+            .await?
+            .ok_or_else(denied)
+    }
 }
 
 fn served_opens(opens: Option<&api::Opens>) -> Result<(), TailnetOpensError> {
@@ -157,8 +241,13 @@ impl Daemon for OverTailnet {
 
     async fn file_issue(
         &self,
-        request: Request<FileIssueRequest>,
+        mut request: Request<FileIssueRequest>,
     ) -> Result<Response<Self::FileIssueStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("FileIssue", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::file_issue(&*self.0, request).await
     }
 
@@ -178,8 +267,13 @@ impl Daemon for OverTailnet {
 
     async fn issue_repositories(
         &self,
-        request: Request<IssueRepositoriesRequest>,
+        mut request: Request<IssueRepositoriesRequest>,
     ) -> Result<Response<IssueRepositoriesResponse>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("IssueRepositories", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::issue_repositories(&*self.0, request).await
     }
 
@@ -307,22 +401,37 @@ impl Daemon for OverTailnet {
 
     async fn prune(
         &self,
-        request: Request<PruneRequest>,
+        mut request: Request<PruneRequest>,
     ) -> Result<Response<Self::PruneStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Prune", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::prune(&*self.0, request).await
     }
 
     async fn prunes(
         &self,
-        request: Request<PrunesRequest>,
+        mut request: Request<PrunesRequest>,
     ) -> Result<Response<Self::PrunesStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Prunes", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::prunes(&*self.0, request).await
     }
 
     async fn rebase(
         &self,
-        request: Request<RebaseRequest>,
+        mut request: Request<RebaseRequest>,
     ) -> Result<Response<Self::RebaseStream>, Status> {
+        let req = request.get_mut();
+        req.dir = self
+            .served_dir("Rebase", req.on.as_ref(), &req.dir)
+            .await?
+            .into();
         Daemon::rebase(&*self.0, request).await
     }
 
@@ -1191,16 +1300,16 @@ mod tests {
         });
     }
 
-    #[test]
-    fn over_tailnet_frames_drops_copied_events_while_host_frames_forwards_them() {
+    mod upstream {
         use std::pin::Pin;
-        use std::time::Duration;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use tokio_stream::{Stream, StreamExt as _};
+        use tokio_stream::Stream;
         use tonic::{Request, Response, Status, Streaming};
 
+        use super::{FramesRequest, Host, KeepImageRequest, ShowRequest, api};
         use crate::api::daemon_server::Daemon;
-        use crate::api::frames_request::{Event as RequestEvent, Hello};
         use crate::api::{
             AnswerRequest, AskRequest, AskReviewRequest, ChangeProjectsRequest,
             ChangeProjectsResponse, CloneRepositoryRequest, ControlFlowRequest, CreateIssueRequest,
@@ -1210,30 +1319,31 @@ mod tests {
             ListAgentsResponse, ListContentsRequest, ListContentsResponse, ListFlowsRequest,
             ListFlowsResponse, ListGithubRepositoriesRequest, ListRepositoriesRequest,
             ListRepositoriesResponse, ListResumeRequest, ListResumeResponse, ListSkillsRequest,
-            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, On, PasteRequest,
+            ListSkillsResponse, ListWorkRequest, MakeWorktreeRequest, PasteRequest,
             PostPullAckRequest, PruneRequest, PrunesRequest, ReadDiffRequest, RebaseRequest,
             ReloadResumeRequest, ReloadResumeResponse, SayRequest, SetFlowLimitsRequest,
             SetFlowLimitsResponse, StartFlowRequest, StartReviewFixFlowRequest,
             StartReviewFlowRequest, TranscriptEndsRequest, TranscriptEndsResponse, WaitingRequest,
             WaitingResponse,
         };
-        use crate::client::{Older, Within};
         use crate::mux::own::api::{self as mux, ToViewer, to_viewer};
-        use crate::remote::{Bridges, Destination, TestBridge};
 
-        struct UpstreamFrames;
+        #[derive(Default)]
+        pub(super) struct Upstream {
+            pub(super) calls: Arc<AtomicUsize>,
+        }
 
-        type NeverStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+        type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
         #[tonic::async_trait]
-        impl Daemon for UpstreamFrames {
+        impl Daemon for Upstream {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
-            type FileIssueStream = <Host as Daemon>::FileIssueStream;
-            type FramesStream = NeverStream<ToViewer>;
+            type FileIssueStream = BoxStream<api::FileIssueResponse>;
+            type FramesStream = BoxStream<ToViewer>;
             type HoldSizeStream = <Host as Daemon>::HoldSizeStream;
             type InspectPullAckStream = <Host as Daemon>::InspectPullAckStream;
             type InspectReviewPostStream = <Host as Daemon>::InspectReviewPostStream;
@@ -1245,10 +1355,10 @@ mod tests {
             type PasteStream = <Host as Daemon>::PasteStream;
             type PostPullAckStream = <Host as Daemon>::PostPullAckStream;
             type PostReviewCommentsStream = <Host as Daemon>::PostReviewCommentsStream;
-            type PruneStream = <Host as Daemon>::PruneStream;
-            type PrunesStream = <Host as Daemon>::PrunesStream;
+            type PruneStream = BoxStream<api::PruneResponse>;
+            type PrunesStream = BoxStream<api::PrunesResponse>;
             type ReadDiffStream = <Host as Daemon>::ReadDiffStream;
-            type RebaseStream = <Host as Daemon>::RebaseStream;
+            type RebaseStream = BoxStream<api::RebaseResponse>;
             type ShowStream = <Host as Daemon>::ShowStream;
             type TunnelStream = <Host as Daemon>::TunnelStream;
 
@@ -1304,7 +1414,10 @@ mod tests {
                 &self,
                 _: Request<FileIssueRequest>,
             ) -> Result<Response<Self::FileIssueStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::FileIssueResponse::default(),
+                )))))
             }
             async fn draft_issue(
                 &self,
@@ -1322,7 +1435,8 @@ mod tests {
                 &self,
                 _: Request<IssueRepositoriesRequest>,
             ) -> Result<Response<IssueRepositoriesResponse>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(IssueRepositoriesResponse::default()))
             }
             async fn inspect_pull_ack(
                 &self,
@@ -1436,19 +1550,28 @@ mod tests {
                 &self,
                 _: Request<PruneRequest>,
             ) -> Result<Response<Self::PruneStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::PruneResponse::default(),
+                )))))
             }
             async fn prunes(
                 &self,
                 _: Request<PrunesRequest>,
             ) -> Result<Response<Self::PrunesStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::PrunesResponse::default(),
+                )))))
             }
             async fn rebase(
                 &self,
                 _: Request<RebaseRequest>,
             ) -> Result<Response<Self::RebaseStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::once(Ok(
+                    api::RebaseResponse::default(),
+                )))))
             }
             async fn waiting(
                 &self,
@@ -1661,6 +1784,19 @@ mod tests {
                 Err(Status::unimplemented("unused"))
             }
         }
+    }
+
+    #[test]
+    fn over_tailnet_frames_drops_copied_events_while_host_frames_forwards_them() {
+        use std::time::Duration;
+
+        use tokio_stream::StreamExt as _;
+
+        use crate::api::On;
+        use crate::api::frames_request::{Event as RequestEvent, Hello};
+        use crate::client::{Older, Within};
+        use crate::mux::own::api::{self as mux, to_viewer};
+        use crate::remote::{Bridges, Destination, TestBridge};
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1673,7 +1809,7 @@ mod tests {
                 UnixListenerStream::new(UnixListener::bind(&upstream_socket).unwrap());
             tokio::spawn(
                 Server::builder()
-                    .add_service(DaemonServer::new(UpstreamFrames))
+                    .add_service(DaemonServer::new(upstream::Upstream::default()))
                     .serve_with_incoming(upstream_incoming),
             );
             let upstream_channel = Endpoint::from_static("http://upstream")
@@ -1798,6 +1934,771 @@ mod tests {
                 local_events[1].event,
                 Some(to_viewer::Event::Closed(_))
             ));
+            drop(bridge);
+        });
+    }
+
+    #[test]
+    fn project_scope_rejects_incomplete_and_oversized_snapshots_and_skips_missing_paths() {
+        use super::{PROJECTS_MAX, WORKTREES_MAX, project_dirs};
+
+        let mut project = api::Project {
+            dir: "/app".to_owned(),
+            ..Default::default()
+        };
+        let scope = |project: &api::Project| project_dirs(std::slice::from_ref(project));
+        assert!(scope(&project).is_none());
+        project.holds = Some(api::project::Holds::Folder(api::Worktree {
+            folder: project.dir.clone(),
+            ..Default::default()
+        }));
+        assert_eq!(scope(&project).unwrap().len(), 1);
+        assert!(project_dirs(&vec![project.clone(); PROJECTS_MAX]).is_some());
+        assert!(project_dirs(&vec![project.clone(); PROJECTS_MAX + 1]).is_none());
+        project.missing = true;
+        assert_eq!(scope(&project), Some(Vec::new()));
+        project.missing = false;
+        project.holds = Some(api::project::Holds::Folder(api::Worktree {
+            folder: "/unrelated".to_owned(),
+            ..Default::default()
+        }));
+        assert!(scope(&project).is_none());
+        let missing = api::Worktree {
+            folder: "/gone".to_owned(),
+            seen: Some(api::worktree::Seen::Missing(())),
+            ..Default::default()
+        };
+        let clone = |count| {
+            api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![missing.clone(); count],
+                listing: None,
+            })
+        };
+        project.holds = Some(clone(WORKTREES_MAX));
+        let dirs = scope(&project).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].as_str(), "/app");
+        project.holds = Some(clone(WORKTREES_MAX + 1));
+        assert!(scope(&project).is_none());
+        project.dir = "/".to_owned();
+        project.holds = Some(clone(0));
+        assert!(scope(&project).is_none());
+    }
+
+    #[test]
+    fn local_scope_uses_registered_paths_and_returns_the_resolved_directory() {
+        use std::os::unix::fs::symlink;
+
+        use lune_domain::projects::Dir;
+
+        use super::{local_dir_served, project_dirs};
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let proj = base.join("proj");
+        let proj_sub = proj.join("nested");
+        let worktree = base.join("wt-outside");
+        let sibling = base.join("proj-evil");
+        let unreg = base.join("unregistered");
+        std::fs::create_dir_all(&proj_sub).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&unreg).unwrap();
+        let escape = proj.join("escape");
+        symlink(&unreg, &escape).unwrap();
+
+        let dir_of = |path: &std::path::Path| Dir::parse(path.to_str().unwrap()).unwrap();
+        let projects = vec![api::Project {
+            id: 1,
+            name: "proj".to_owned(),
+            dir: proj.to_str().unwrap().to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 2,
+                    name: "wt".to_owned(),
+                    folder: worktree.to_str().unwrap().to_owned(),
+                    ..Default::default()
+                }],
+                listing: None,
+            })),
+        }];
+        let registered = project_dirs(&projects).unwrap();
+
+        for path in [&proj, &proj_sub, &worktree] {
+            assert_eq!(
+                local_dir_served(&dir_of(path), &registered),
+                Some(dir_of(path))
+            );
+        }
+        let alias = proj.join("alias");
+        symlink(&proj_sub, &alias).unwrap();
+        assert_eq!(
+            local_dir_served(&dir_of(&alias), &registered),
+            Some(dir_of(&proj_sub))
+        );
+        let file = proj.join("file");
+        std::fs::write(&file, "").unwrap();
+        for path in [&sibling, &unreg, &escape, &file, &proj.join("absent")] {
+            assert_eq!(local_dir_served(&dir_of(path), &registered), None);
+        }
+
+        std::fs::remove_dir(&worktree).unwrap();
+        symlink(&unreg, &worktree).unwrap();
+        assert_eq!(local_dir_served(&dir_of(&worktree), &registered), None);
+        assert_eq!(local_dir_served(&dir_of(&unreg), &registered), None);
+    }
+
+    #[test]
+    fn a_tailnet_device_cannot_target_unregistered_local_dirs_and_can_use_registered_projects() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command as Process;
+
+        use lune_domain::projects::{Change as ProjectChange, Dir, Id, Projects, Spot};
+
+        use crate::core::{self, Command, Wakes};
+        use crate::projects::Revision;
+
+        fn init_git_repo(path: &std::path::Path, remote_url: &str) {
+            std::fs::create_dir_all(path).unwrap();
+            let run = |args: &[&str]| {
+                let status = Process::new("git")
+                    .args(args)
+                    .current_dir(path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            run(&["init", "--quiet", "--initial-branch=main"]);
+            run(&["remote", "add", "origin", remote_url]);
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let unreg_path = folder.path().join("unregistered");
+            let reg_path = folder.path().canonicalize().unwrap().join("registered");
+            init_git_repo(
+                &unreg_path,
+                "https://github.com/example-owner/unregistered-sentinel-repo.git",
+            );
+            init_git_repo(
+                &reg_path,
+                "https://github.com/example-owner/registered-repo.git",
+            );
+            let escape_path = reg_path.join("escape");
+            symlink(&unreg_path, &escape_path).unwrap();
+
+            let unreg_repo = unreg_path.to_str().unwrap().to_owned();
+            let reg_repo = reg_path.to_str().unwrap().to_owned();
+            let escape_repo = escape_path.to_str().unwrap().to_owned();
+
+            let wake = || mpsc::sync_channel(1).0;
+            let core = core::start(Wakes {
+                git: wake(),
+                github: wake(),
+                projects: wake(),
+            })
+            .unwrap();
+
+            let make_host = || {
+                let (layouts, _laid) = mpsc::sync_channel(1);
+                let (flows, _flows) = mpsc::sync_channel(1);
+                let (review_watch, _review_watch) = mpsc::sync_channel(1);
+                let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
+                let bridges = Arc::default();
+                let forwards = Arc::new(crate::forwards::Forwards::new(
+                    Arc::clone(&bridges),
+                    core.clone(),
+                    Arc::default(),
+                ));
+                Host {
+                    started: SystemTime::now(),
+                    machine: None,
+                    folders: crate::transcripts::Folders::default(),
+                    core: core.clone(),
+                    watchers: Arc::default(),
+                    bridges,
+                    layouts,
+                    flows,
+                    review_watch,
+                    orchestrators,
+                    talk: crate::talk::TalkHandle::disconnected(),
+                    listings: Arc::default(),
+                    git_refresher: crate::git::Refresher::disconnected(),
+                    ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+                    hardware: Arc::default(),
+                    cloning: Arc::default(),
+                    ack_posts: Arc::default(),
+                    forwards,
+                }
+            };
+
+            let tailnet_socket = folder.path().join("tailnet.sock");
+            let tailnet_incoming =
+                UnixListenerStream::new(UnixListener::bind(&tailnet_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(OverTailnet(Arc::new(make_host()))))
+                    .serve_with_incoming(tailnet_incoming),
+            );
+            let local_socket = folder.path().join("local.sock");
+            let local_incoming =
+                UnixListenerStream::new(UnixListener::bind(&local_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(make_host()))
+                    .serve_with_incoming(local_incoming),
+            );
+
+            let connect = |socket: std::path::PathBuf| async move {
+                let channel = Endpoint::from_static("http://luned")
+                    .connect_with_connector(service_fn(move |_: Uri| {
+                        let socket = socket.clone();
+                        async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                    }))
+                    .await
+                    .unwrap();
+                DaemonClient::new(channel)
+            };
+
+            let mut device = connect(tailnet_socket).await;
+            let mut local_client = connect(local_socket).await;
+
+            let make_err = device
+                .make_worktree(api::MakeWorktreeRequest {
+                    folder: Some(unreg_repo.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(make_err.code(), Code::PermissionDenied);
+            assert_eq!(
+                device
+                    .issue_repositories(api::IssueRepositoriesRequest {
+                        on: None,
+                        dir: unreg_repo.clone(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                device
+                    .prunes(api::PrunesRequest {
+                        on: None,
+                        dir: unreg_repo.clone(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                device
+                    .prune(api::PruneRequest {
+                        on: None,
+                        dir: unreg_repo.clone(),
+                        agreed: vec![],
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                device
+                    .rebase(api::RebaseRequest {
+                        on: None,
+                        dir: unreg_repo.clone(),
+                        branch: None,
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                device
+                    .file_issue(api::FileIssueRequest {
+                        on: None,
+                        dir: unreg_repo.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+
+            let local_repos = local_client
+                .issue_repositories(api::IssueRepositoriesRequest {
+                    on: None,
+                    dir: unreg_repo.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(local_repos.repositories.len(), 1);
+            assert_eq!(
+                local_repos.repositories[0].repository,
+                "example-owner/unregistered-sentinel-repo"
+            );
+
+            let mut next = 0u64;
+            let mut fresh = || {
+                next += 1;
+                Ok(Id::of(next).unwrap())
+            };
+            let (projects, _) = Projects::default()
+                .changed(
+                    ProjectChange::AddProject {
+                        spot: Spot::in_folder(Dir::parse(&reg_repo).unwrap(), None),
+                        name: None,
+                    },
+                    None,
+                    &mut fresh,
+                )
+                .unwrap();
+            core.send(Command::Projects {
+                projects: Ok(projects),
+                revision: Revision::default(),
+            })
+            .unwrap();
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            core.send(Command::HostLocal(answer)).unwrap();
+            answered.await.unwrap();
+
+            for denied_dir in [&unreg_repo, &escape_repo] {
+                assert_eq!(
+                    device
+                        .issue_repositories(api::IssueRepositoriesRequest {
+                            on: None,
+                            dir: denied_dir.clone(),
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "issue_repositories for {denied_dir}"
+                );
+                assert_eq!(
+                    device
+                        .prunes(api::PrunesRequest {
+                            on: None,
+                            dir: denied_dir.clone(),
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "prunes for {denied_dir}"
+                );
+                assert_eq!(
+                    device
+                        .prune(api::PruneRequest {
+                            on: None,
+                            dir: denied_dir.clone(),
+                            agreed: vec![],
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "prune for {denied_dir}"
+                );
+                assert_eq!(
+                    device
+                        .rebase(api::RebaseRequest {
+                            on: None,
+                            dir: denied_dir.clone(),
+                            branch: None,
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "rebase for {denied_dir}"
+                );
+                assert_eq!(
+                    device
+                        .file_issue(api::FileIssueRequest {
+                            on: None,
+                            dir: denied_dir.clone(),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied,
+                    "file_issue for {denied_dir}"
+                );
+            }
+
+            let repos = device
+                .issue_repositories(api::IssueRepositoriesRequest {
+                    on: None,
+                    dir: reg_repo.clone(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(repos.repositories.len(), 1);
+            assert_eq!(
+                repos.repositories[0].repository,
+                "example-owner/registered-repo"
+            );
+
+            let prunes = device
+                .prunes(api::PrunesRequest {
+                    on: None,
+                    dir: reg_repo.clone(),
+                })
+                .await;
+            assert!(prunes.is_ok(), "prunes should pass guard: {prunes:?}");
+
+            let prune = device
+                .prune(api::PruneRequest {
+                    on: None,
+                    dir: reg_repo.clone(),
+                    agreed: vec![],
+                })
+                .await;
+            assert!(prune.is_ok(), "prune should pass guard: {prune:?}");
+
+            let rebase = device
+                .rebase(api::RebaseRequest {
+                    on: None,
+                    dir: reg_repo.clone(),
+                    branch: None,
+                })
+                .await;
+            assert!(rebase.is_ok(), "rebase should pass guard: {rebase:?}");
+
+            let file_issue = device
+                .file_issue(api::FileIssueRequest {
+                    on: None,
+                    dir: reg_repo.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(file_issue.code(), Code::InvalidArgument);
+
+            core.send(Command::Projects {
+                projects: Err("projects unavailable".to_owned()),
+                revision: Revision::default(),
+            })
+            .unwrap();
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            core.send(Command::HostLocal(answer)).unwrap();
+            answered.await.unwrap();
+            assert_eq!(
+                device
+                    .issue_repositories(api::IssueRepositoriesRequest {
+                        on: None,
+                        dir: reg_repo,
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+        });
+    }
+
+    #[test]
+    fn a_tailnet_device_scopes_bridged_dirs_to_remote_registered_projects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use crate::api::{
+            FileIssueRequest, IssueRepositoriesRequest, On, PruneRequest, PrunesRequest,
+            RebaseRequest,
+        };
+        use crate::client::{Older, Within};
+        use crate::core::{self, Command, Wakes};
+        use crate::remote::{Bridges, Destination, Line, Named, Reached, TestBridge};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let upstream_socket = folder.path().join("upstream.sock");
+            let upstream_incoming =
+                UnixListenerStream::new(UnixListener::bind(&upstream_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(upstream::Upstream {
+                        calls: Arc::clone(&calls),
+                    }))
+                    .serve_with_incoming(upstream_incoming),
+            );
+            let upstream_channel = Endpoint::from_static("http://upstream")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = upstream_socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let upstream = DaemonClient::new(Older::new(
+                Within::new(upstream_channel, Duration::from_secs(5), |_| {
+                    Status::deadline_exceeded("upstream timed out")
+                }),
+                "luned",
+            ));
+
+            let bridges = Arc::new(Bridges::default());
+            let far: Destination = "far".parse().unwrap();
+            let bridge = TestBridge::new(Arc::clone(&bridges), far.clone());
+            bridge.connected(upstream);
+
+            let wake = || mpsc::sync_channel(1).0;
+            let core = core::start(Wakes {
+                git: wake(),
+                github: wake(),
+                projects: wake(),
+            })
+            .unwrap();
+            core.send(Command::Hosts(
+                Named::new(vec![Line::Far(far.clone())], 0).unwrap(),
+            ))
+            .unwrap();
+            let remote_host = api::remote::Host {
+                projects: Some(api::Projects {
+                    held: Some(api::projects::Held::Kept(api::projects::Kept {
+                        projects: vec![api::Project {
+                            id: 1,
+                            name: "app".to_owned(),
+                            dir: "/remote/app".to_owned(),
+                            missing: false,
+                            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                                worktrees: vec![api::Worktree {
+                                    id: 2,
+                                    name: "wt1".to_owned(),
+                                    folder: "/remote/wt1".to_owned(),
+                                    ..Default::default()
+                                }],
+                                listing: None,
+                            })),
+                        }],
+                        version: None,
+                    })),
+                }),
+                ..Default::default()
+            };
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            core.send(Command::Remote {
+                destination: far.clone(),
+                reached: Reached::Host(remote_host),
+                answer,
+            })
+            .unwrap();
+            answered.await.unwrap();
+
+            let (layouts, _laid) = mpsc::sync_channel(1);
+            let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
+            let host = Host {
+                started: SystemTime::now(),
+                machine: None,
+                folders: crate::transcripts::Folders::default(),
+                core: core.clone(),
+                watchers: Arc::default(),
+                bridges: Arc::clone(&bridges),
+                layouts,
+                flows,
+                review_watch,
+                orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
+                listings: Arc::default(),
+                git_refresher: crate::git::Refresher::disconnected(),
+                ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+                hardware: Arc::default(),
+                cloning: Arc::default(),
+                ack_posts: Arc::default(),
+                forwards,
+            };
+
+            let tailnet_socket = folder.path().join("tailnet.sock");
+            let tailnet_incoming =
+                UnixListenerStream::new(UnixListener::bind(&tailnet_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(OverTailnet(Arc::new(host))))
+                    .serve_with_incoming(tailnet_incoming),
+            );
+            let channel = Endpoint::from_static("http://luned")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = tailnet_socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let mut device = DaemonClient::new(channel);
+            let on_far = || {
+                Some(On {
+                    destination: "far".to_owned(),
+                })
+            };
+
+            for denied_dir in [
+                "/remote/secret",
+                "/remote/app-secret",
+                "/remote/app/unlisted",
+            ] {
+                assert_eq!(
+                    device
+                        .issue_repositories(IssueRepositoriesRequest {
+                            on: on_far(),
+                            dir: denied_dir.to_owned(),
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied
+                );
+                assert_eq!(
+                    device
+                        .prunes(PrunesRequest {
+                            on: on_far(),
+                            dir: denied_dir.to_owned(),
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied
+                );
+                assert_eq!(
+                    device
+                        .prune(PruneRequest {
+                            on: on_far(),
+                            dir: denied_dir.to_owned(),
+                            agreed: vec![],
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied
+                );
+                assert_eq!(
+                    device
+                        .rebase(RebaseRequest {
+                            on: on_far(),
+                            dir: denied_dir.to_owned(),
+                            branch: None,
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied
+                );
+                assert_eq!(
+                    device
+                        .file_issue(FileIssueRequest {
+                            on: on_far(),
+                            dir: denied_dir.to_owned(),
+                            words: "bug".to_owned(),
+                            repository: "owner/repo".to_owned(),
+                            harness: None,
+                        })
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    Code::PermissionDenied
+                );
+            }
+            assert_eq!(
+                device
+                    .issue_repositories(IssueRepositoriesRequest {
+                        on: Some(On {
+                            destination: "unknown".to_owned(),
+                        }),
+                        dir: "/remote/app".to_owned(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            for allowed_dir in ["/remote/app", "/remote/wt1"] {
+                device
+                    .issue_repositories(IssueRepositoriesRequest {
+                        on: on_far(),
+                        dir: allowed_dir.to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                device
+                    .prunes(PrunesRequest {
+                        on: on_far(),
+                        dir: allowed_dir.to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                device
+                    .prune(PruneRequest {
+                        on: on_far(),
+                        dir: allowed_dir.to_owned(),
+                        agreed: vec![],
+                    })
+                    .await
+                    .unwrap();
+                device
+                    .rebase(RebaseRequest {
+                        on: on_far(),
+                        dir: allowed_dir.to_owned(),
+                        branch: None,
+                    })
+                    .await
+                    .unwrap();
+                device
+                    .file_issue(FileIssueRequest {
+                        on: on_far(),
+                        dir: allowed_dir.to_owned(),
+                        words: "bug".to_owned(),
+                        repository: "owner/repo".to_owned(),
+                        harness: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            core.send(Command::Remote {
+                destination: far,
+                reached: Reached::Reaching,
+                answer,
+            })
+            .unwrap();
+            answered.await.unwrap();
+            assert_eq!(
+                device
+                    .issue_repositories(IssueRepositoriesRequest {
+                        on: on_far(),
+                        dir: "/remote/app".to_owned(),
+                    })
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::PermissionDenied
+            );
             drop(bridge);
         });
     }

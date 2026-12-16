@@ -118,7 +118,10 @@ lune update [--mux]
   (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
-  the branch's pull request open. `[running_flows]` in `config.toml` caps the
+  the branch's pull request open. An unattended `--prompt` flow on a branch
+  with no pull request yet asks for it as a draft (`gh pr create --draft`) and
+  marks it ready for review once its review stages pass and land begins; land
+  still pauses on a draft the flow did not open. `[running_flows]` in `config.toml` caps the
   flows that run at once: `machine_max` on this machine and `project_max` in
   one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
   shows as `queued` with its place in the queue and runs no agent; luned starts
