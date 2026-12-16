@@ -390,10 +390,13 @@ else
 fi
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
-echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
+finish_pr_view() {
+    echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
+    exit "$1"
+}
 if [ -f "$pulls/$branch.fails" ]; then
     echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2
-    exit 1
+    finish_pr_view 1
 fi
 said="$pulls/${GH_REPO:+$GH_REPO/}$branch.json"
 if [ ! -f "$said" ]; then
@@ -402,13 +405,14 @@ if [ ! -f "$said" ]; then
     refs/pull/*/head)
         number=${merge#refs/pull/}
         echo "GraphQL: Could not resolve to a PullRequest with the number of ${number%/head}." >&2
-        exit 1
+        finish_pr_view 1
         ;;
     esac
     echo "no pull requests found for branch \"$branch\"" >&2
-    exit 1
+    finish_pr_view 1
 fi
-exec cat "$said"
+cat "$said"
+finish_pr_view "$?"
 "#;
         shared_script(&bin.join("gh"), text);
         gh
