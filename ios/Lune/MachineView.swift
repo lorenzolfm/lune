@@ -11,10 +11,30 @@ struct MachineView: View {
             if !luned.reaches.isEmpty {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(reach.host)
-                            ReachWords(reached: reach.reached)
-                                .font(.caption)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reach.host)
+                                ReachWords(reached: reach.reached)
+                                    .font(.caption)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("Move up", systemImage: "arrow.up") {
+                                    move(reach.host, .upward)
+                                }
+                                .disabled(luned.reaches.first?.id == reach.id)
+                                Button("Move down", systemImage: "arrow.down") {
+                                    move(reach.host, .downward)
+                                }
+                                .disabled(luned.reaches.last?.id == reach.id)
+                                Button("Remove", systemImage: "trash", role: .destructive) {
+                                    luned.remove(reach.host)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .accessibilityLabel("Actions for \(reach.host)")
+                                    .touchTarget()
+                            }
                         }
                     }
                     .onDelete { offsets in
@@ -49,10 +69,26 @@ struct MachineView: View {
         }
         .navigationTitle("Machines")
         .toolbar {
-            if luned.reaches.count > 1 {
+            if !luned.reaches.isEmpty {
                 EditButton()
             }
         }
+    }
+
+    private enum MoveDirection: Int {
+        case upward = -1
+        case downward = 1
+    }
+
+    private func move(_ host: String, _ direction: MoveDirection) {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return }
+        let target = index + direction.rawValue
+        guard hosts.indices.contains(target) else { return }
+        assert(hosts[index] != hosts[target])
+        hosts.swapAt(index, target)
+        luned.order(hosts)
+        assert(luned.hosts == hosts)
     }
 
     private func add() {
