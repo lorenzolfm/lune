@@ -261,6 +261,7 @@ impl Streams {
                     live.page.clone()
                 })?;
                 super::client::shared().set_stream_listening(page.url(), true);
+                super::client::shared().invalidate_pull(&page);
                 self.retries.remove(page.url());
                 self.off = None;
                 Some(page)

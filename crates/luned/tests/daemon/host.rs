@@ -390,6 +390,7 @@ else
 fi
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
+echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
 if [ -f "$pulls/$branch.fails" ]; then
     echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2
     exit 1
@@ -438,6 +439,14 @@ exec cat "$said"
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn answered(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("answered")) {
+            Ok(answered) => answered.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh answered does not read: {error}"),
         }
     }
 
