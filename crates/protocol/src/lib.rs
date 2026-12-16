@@ -21,6 +21,7 @@ pub mod program_status;
 pub mod project_colour;
 pub mod release;
 pub mod said;
+pub mod sha256;
 pub mod shell;
 pub mod socket;
 pub mod status;

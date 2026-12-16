@@ -5,13 +5,15 @@ use std::time::Duration;
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
+use lune_protocol::program_status::ProgramPhase;
+use lune_protocol::shell::Doing;
 
 use crate::api::{WaitingResponse, answer_request, waiting_response};
 use crate::choices::{CHOICES_MAX, Choices, Moves, PromptStyle, SCREEN_LINES_MAX, Seen};
 use crate::log;
 use crate::mux::Failure;
 use crate::mux::own::api::{self as mux, Named, pressed};
-use crate::mux::own::server::{Looked, PRESSES_MAX, Pressed, Shown, Terminals};
+use crate::mux::own::server::{Foreground, Is, Looked, PRESSES_MAX, Pressed, Shown, Terminals};
 use crate::transcripts;
 
 pub const ANSWER_BYTES_MAX: usize = 64 * 1024;
@@ -202,6 +204,177 @@ const DELIVER_TRIES_MAX: u32 = 8;
 const DELIVER_PAUSE: Duration = Duration::from_millis(250);
 
 const _: () = assert!(DELIVER_TRIES_MAX > 0);
+
+pub const CONTINUE_AFTER_RESTART: &str =
+    "lune restarted while you were working; background commands may have stopped. Please continue.";
+
+const SHELL_NAMES: [&str; 12] = [
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "csh", "tcsh", "nu", "elvish", "xonsh",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContinueSkip {
+    PlainShell,
+    UserTyped,
+    WaitingForUser(String),
+    AlreadyWorking,
+    TerminalGone,
+    Failed(String),
+}
+
+impl fmt::Display for ContinueSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ContinueSkip::PlainShell => f.write_str("returned to shell"),
+            ContinueSkip::UserTyped => f.write_str("user started typing"),
+            ContinueSkip::WaitingForUser(why) | ContinueSkip::Failed(why) => f.write_str(why),
+            ContinueSkip::AlreadyWorking => f.write_str("already working"),
+            ContinueSkip::TerminalGone => f.write_str("terminal ended"),
+        }
+    }
+}
+
+#[must_use]
+pub fn is_shell_doing(doing: Option<&Doing>) -> bool {
+    matches!(
+        doing,
+        Some(Doing::Ready | Doing::Ended { .. } | Doing::Stopped { .. })
+    )
+}
+
+#[must_use]
+pub fn is_shell_foreground(front: Option<&Foreground>, shell_name: &str) -> bool {
+    let Some(front) = front else {
+        return true;
+    };
+    let Some(first) = front.argv.first() else {
+        return true;
+    };
+    let stripped = first.trim_start_matches('-');
+    let base = Path::new(stripped)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(stripped);
+    base == shell_name || SHELL_NAMES.contains(&base)
+}
+
+pub fn deliver_continue(
+    key: TerminalKey,
+    agent_id: &crate::process::AgentId,
+    harness: Option<Harness>,
+    shell_name: &str,
+) -> Result<(), ContinueSkip> {
+    let style = match harness {
+        Some(Harness::ClaudeCode) => Some(PromptStyle::Claude),
+        Some(Harness::Codex) => Some(PromptStyle::Codex),
+        Some(Harness::Pi | Harness::Antigravity) | None => None,
+    };
+    for attempt in 0..DELIVER_TRIES_MAX {
+        let terminal = Terminals
+            .terminal(key)
+            .map_err(|failure| ContinueSkip::Failed(failure.to_string()))?;
+        let Some(terminal) = terminal else {
+            return Err(ContinueSkip::TerminalGone);
+        };
+        let Is::Running {
+            root,
+            front,
+            doing,
+            last_input_at,
+            statuses,
+            ..
+        } = &terminal.is
+        else {
+            return Err(ContinueSkip::TerminalGone);
+        };
+        if last_input_at.is_some() {
+            return Err(ContinueSkip::UserTyped);
+        }
+        if is_shell_doing(doing.as_ref()) {
+            return Err(ContinueSkip::PlainShell);
+        }
+        let agent_alive = crate::process::start(agent_id.pid().get())
+            .is_some_and(|start| start == *agent_id.start());
+        if !agent_alive {
+            return Err(ContinueSkip::PlainShell);
+        }
+        let front_pid = front.as_ref().map(|f| f.pid.get());
+        let shell_hosted_in_front_group = front_pid == Some(root.get())
+            && crate::process::pgid(agent_id.pid().get()) == Some(root.get());
+        if is_shell_foreground(front.as_ref(), shell_name) && !shell_hosted_in_front_group {
+            return Err(ContinueSkip::PlainShell);
+        }
+        let mut parent_cache = std::collections::HashMap::new();
+        if !crate::resume::synthesize::agent_owns_foreground(
+            agent_id.pid().get(),
+            root.get(),
+            front_pid,
+            &mut parent_cache,
+        ) {
+            return Err(ContinueSkip::Failed(
+                "agent is not in the foreground".to_owned(),
+            ));
+        }
+        if statuses
+            .children()
+            .iter()
+            .any(|child| matches!(child.status.phase, ProgramPhase::Blocked { .. }))
+            || matches!(
+                statuses.root.as_ref().map(|root| &root.phase),
+                Some(ProgramPhase::Blocked { .. })
+            )
+        {
+            return Err(ContinueSkip::WaitingForUser(
+                "agent waiting for input".to_owned(),
+            ));
+        }
+        if matches!(
+            statuses.root.as_ref().map(|root| &root.phase),
+            Some(ProgramPhase::Working { .. })
+        ) {
+            return Err(ContinueSkip::AlreadyWorking);
+        }
+        let looked = Terminals
+            .looked(key)
+            .map_err(|failure| ContinueSkip::Failed(failure.to_string()))?;
+        if let Some(style) = style {
+            match Seen::of_style(&tail(&looked.text, SCREEN_LINES_MAX), style) {
+                Seen::Words => {}
+                Seen::Menu(_) => {
+                    return Err(ContinueSkip::WaitingForUser(
+                        "agent showing a choice menu".to_owned(),
+                    ));
+                }
+                Seen::TooMany(_) | Seen::Alone(_) => {
+                    return Err(ContinueSkip::WaitingForUser(
+                        "agent showing a prompt dialog".to_owned(),
+                    ));
+                }
+            }
+        }
+        let pasted = pressed::Event::Paste(mux::Paste {
+            text: CONTINUE_AFTER_RESTART.to_owned(),
+        });
+        match press(key, looked.shown, vec![pasted]) {
+            Ok(()) => {
+                let sent = match style {
+                    Some(style) => entered_after_paste(key, style),
+                    None => enter_after_raw_paste(key),
+                };
+                return sent.map_err(|err| ContinueSkip::Failed(err.to_string()));
+            }
+            Err(Unanswered::Changed) => {
+                if attempt + 1 < DELIVER_TRIES_MAX {
+                    thread::sleep(DELIVER_PAUSE);
+                }
+            }
+            Err(other) => return Err(ContinueSkip::Failed(other.to_string())),
+        }
+    }
+    Err(ContinueSkip::Failed(
+        "terminal screen kept changing".to_owned(),
+    ))
+}
 
 pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<(), Unanswered> {
     if text.trim().is_empty() {

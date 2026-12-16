@@ -2364,6 +2364,7 @@ mod tests {
             held_views: Ok(Vec::new()),
             watched_reviews: Vec::new(),
             needs: Vec::new(),
+            restart_notice: None,
         }
     }
 
