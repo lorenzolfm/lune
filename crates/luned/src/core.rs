@@ -512,6 +512,22 @@ impl AllSnapshot {
     }
 
     #[must_use]
+    pub(crate) fn remote_projects(&self, destination: &Destination) -> Option<&[api::Project]> {
+        let remote = self
+            .remotes
+            .list()
+            .iter()
+            .find(|remote| remote.destination == destination.as_str())?;
+        let api::remote::Reached::Host(host) = remote.reached.as_ref()? else {
+            return None;
+        };
+        let api::projects::Held::Kept(kept) = host.projects.as_ref()?.held.as_ref()? else {
+            return None;
+        };
+        Some(&kept.projects)
+    }
+
+    #[must_use]
     pub fn to_api(&self, machine: Option<MachineId>) -> api::Host {
         let (remotes, unread_hosts) = self.remotes.to_api();
         let forwards = self
@@ -612,7 +628,6 @@ mod known_remotes {
     }
 
     impl Remotes {
-        #[cfg(test)]
         #[must_use]
         pub(super) fn list(&self) -> &[Arc<api::Remote>] {
             &self.list
