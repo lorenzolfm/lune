@@ -342,7 +342,10 @@ struct WorkerDone {
 enum WorkerReport {
     PrPoll(Option<FlowEvent>),
     TrustCheck(Option<FlowEvent>),
-    SelectorCheck(Option<String>),
+    SelectorCheck {
+        dir: Dir,
+        result: Result<Option<github::LocalWorktreeIssue>, String>,
+    },
     Operation(FlowEvent),
     GitHubRateLimited {
         effect: RetryableGitHub,
@@ -2516,7 +2519,7 @@ impl Actor {
             }
             | WorkerReport::PrPoll(_)
             | WorkerReport::TrustCheck(_)
-            | WorkerReport::SelectorCheck(_)
+            | WorkerReport::SelectorCheck { .. }
             | WorkerReport::Operation(_)
             | WorkerReport::GitHubRateLimited { .. }
             | WorkerReport::StepEnded(_)
@@ -2544,11 +2547,6 @@ impl Actor {
             && self.trust_check_in_flight.get(&worktree) == Some(&generation)
         {
             self.trust_check_in_flight.remove(&worktree);
-        }
-        if matches!(report, WorkerReport::SelectorCheck(_))
-            && self.selector_check_in_flight.get(&worktree) == Some(&generation)
-        {
-            self.selector_check_in_flight.remove(&worktree);
         }
         let clears_network_retry = matches!(
             report,
@@ -2594,24 +2592,36 @@ impl Actor {
         if matches!(report, WorkerReport::TrustCheck(None)) {
             return;
         }
-        if let WorkerReport::SelectorCheck(issue) = report {
-            let Some(why) = issue else {
-                return;
-            };
-            if !self.registry.awaits_turn_behind_another(worktree, now_secs) {
-                return;
+        let report = match report {
+            WorkerReport::SelectorCheck { dir, result } => {
+                if self.selector_check_in_flight.get(&worktree) != Some(&generation) {
+                    return;
+                }
+                self.selector_check_in_flight.remove(&worktree);
+                if self.worktrees.folder(worktree) != Some(&dir)
+                    || !self.registry.awaits_turn_behind_another(worktree, now_secs)
+                {
+                    return;
+                }
+                let why = match result {
+                    Ok(None) => return,
+                    Err(error) => {
+                        self.say(worktree, &format!("in-line selector check failed: {error}"));
+                        return;
+                    }
+                    Ok(Some(github::LocalWorktreeIssue::Detached)) => {
+                        "the worktree is on no branch".to_owned()
+                    }
+                    Ok(Some(github::LocalWorktreeIssue::UnreadableSelector { branch })) => format!(
+                        "gh pr view cannot read rebasing branch {:?} as a branch",
+                        branch.as_str()
+                    ),
+                };
+                self.say(worktree, &format!("in-line wait stopped: {why}"));
+                WorkerReport::Operation(FlowEvent::WorkerFailed { why })
             }
-            self.github_waits.remove(&worktree);
-            self.say(worktree, &format!("in-line wait stopped: {why}"));
-            let effects = self
-                .registry
-                .handle(worktree, FlowEvent::WorkerFailed { why }, now_secs);
-            self.dirty = true;
-            self.bump_for_cross_worktree_effects(Some(worktree), &effects);
-            self.settle_ended(worktree);
-            self.dispatch(effects, worker_tx);
-            return;
-        }
+            other => other,
+        };
         if matches!(report, WorkerReport::PrPoll(None)) {
             if matches!(
                 self.github_waits.get(&worktree),
@@ -2649,7 +2659,7 @@ impl Actor {
             }
             WorkerReport::PrPoll(None)
             | WorkerReport::TrustCheck(None)
-            | WorkerReport::SelectorCheck(_)
+            | WorkerReport::SelectorCheck { .. }
             | WorkerReport::GitHubRateLimited { .. } => return,
             WorkerReport::PrPoll(Some(event))
             | WorkerReport::TrustCheck(Some(event))
@@ -2753,7 +2763,7 @@ impl Actor {
             WorkerReport::OpenStep { .. }
             | WorkerReport::PrPoll(_)
             | WorkerReport::TrustCheck(_)
-            | WorkerReport::SelectorCheck(_)
+            | WorkerReport::SelectorCheck { .. }
             | WorkerReport::Operation(_)
             | WorkerReport::GitHubRateLimited { .. } => {
                 return;
@@ -2965,32 +2975,17 @@ impl Actor {
                     .get(&worktree)
                     .is_none_or(|at| at.elapsed() >= interval)
             {
-                due_polls.push((worktree, interval));
+                let max_age = github::client()
+                    .pr_cache_ttl()
+                    .min(interval.saturating_sub(Duration::from_secs(1)));
+                due_polls.push((worktree, max_age));
             }
         }
         for (worktree, view, harness) in due_trust_checks {
             self.dispatch_trust_check(worktree, view, harness, worker_tx);
         }
-        if !due_selector_checks.is_empty() {
-            self.dispatch_selector_checks(due_selector_checks, worker_tx);
-        }
-        if due_polls.is_empty() {
-            return;
-        }
-        let ttl = github::client().pr_cache_ttl();
-        let due_with_max_age: Vec<(WorktreeId, Duration)> = due_polls
-            .iter()
-            .map(|&(worktree, interval)| {
-                let max_age = ttl.min(interval.saturating_sub(Duration::from_secs(1)));
-                (worktree, max_age)
-            })
-            .collect();
-        let batched = self.dispatch_batch_pr_polls(&due_with_max_age, worker_tx);
-        for (worktree, max_age) in due_with_max_age {
-            if !batched.contains(&worktree) {
-                self.dispatch_pr_poll(worktree, worker_tx, Some(max_age));
-            }
-        }
+        self.dispatch_selector_checks(due_selector_checks, worker_tx);
+        self.dispatch_due_pr_polls(&due_polls, worker_tx);
     }
 
     fn retry_github_wait(
@@ -3924,11 +3919,13 @@ impl Actor {
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
             return;
         };
+        assert!(due.len() <= FLOWS_MAX);
         let mut tasks = Vec::with_capacity(due.len());
         let mut dispatched = Vec::with_capacity(due.len());
         for (worktree, dir) in due {
             let generation = self.current_generation(worktree);
-            self.selector_check_in_flight.insert(worktree, generation);
+            let previous = self.selector_check_in_flight.insert(worktree, generation);
+            assert!(previous.is_none());
             dispatched.push(worktree);
             tasks.push((worktree, generation, dir));
         }
@@ -3938,29 +3935,13 @@ impl Actor {
             .spawn(move || {
                 let _slot = slot;
                 for (worktree, generation, dir) in tasks {
-                    let issue = panics::contained(|| {
-                        github::check_local_worktree_selector(&dir)
-                            .ok()
-                            .flatten()
-                            .map(|issue| match issue {
-                                github::LocalWorktreeIssue::Detached => {
-                                    "the worktree is on no branch".to_owned()
-                                }
-                                github::LocalWorktreeIssue::UnreadableSelector { branch } => {
-                                    format!(
-                                        "gh pr view cannot read rebasing branch {:?} as a branch",
-                                        branch.as_str()
-                                    )
-                                }
-                            })
-                    })
-                    .ok()
-                    .flatten();
+                    let result = panics::contained(|| github::check_local_worktree_selector(&dir))
+                        .unwrap_or_else(|Panicked| Err("selector check panicked".to_owned()));
                     if tx
                         .send(WorkerDone {
                             worktree,
                             generation,
-                            report: WorkerReport::SelectorCheck(issue),
+                            report: WorkerReport::SelectorCheck { dir, result },
                             slot: None,
                         })
                         .is_err()
@@ -3977,188 +3958,64 @@ impl Actor {
         }
     }
 
-    fn dispatch_batch_pr_polls(
+    fn dispatch_due_pr_polls(
         &mut self,
         due: &[(WorktreeId, Duration)],
         worker_tx: &SyncSender<WorkerDone>,
-    ) -> std::collections::BTreeSet<WorktreeId> {
-        struct BatchPollTask {
-            worktree: WorktreeId,
-            generation: NonZeroU64,
-            dir: Dir,
-            max_age: Duration,
-        }
-
-        let mut handled = std::collections::BTreeSet::new();
-        if due.len() < 2 {
-            return handled;
-        }
-        let mut resolvable = Vec::with_capacity(due.len());
-        for &(worktree, max_age) in due {
-            let Ok(dir) = self.worktree_dir(worktree) else {
-                continue;
-            };
-            resolvable.push((worktree, dir, max_age));
-        }
-        if resolvable.len() < 2 {
-            return handled;
+    ) {
+        assert!(due.len() <= FLOWS_MAX);
+        match due {
+            [] => return,
+            &[(worktree, max_age)] => {
+                return self.dispatch_pr_poll(worktree, worker_tx, Some(max_age));
+            }
+            _ => {}
         }
         let Some(slot) = try_acquire_worker(&self.workers_active) else {
-            return handled;
+            return;
         };
-        let mut tasks = Vec::with_capacity(resolvable.len());
-        let mut batch_worktrees = Vec::with_capacity(resolvable.len());
-        let now = Instant::now();
-        for (worktree, dir, max_age) in resolvable {
-            let generation = self.current_generation(worktree);
-            self.pr_poll_in_flight.insert(worktree, generation);
-            self.last_pr_poll.insert(worktree, now);
-            batch_worktrees.push(worktree);
-            tasks.push(BatchPollTask {
-                worktree,
-                generation,
-                dir,
-                max_age,
-            });
+        let mut tasks = Vec::with_capacity(due.len());
+        for &(worktree, max_age) in due {
+            if let Ok(dir) = self.worktree_dir(worktree) {
+                tasks.push(BatchPollTask {
+                    worktree,
+                    generation: self.current_generation(worktree),
+                    dir,
+                    max_age,
+                });
+            }
         }
+        if tasks.len() < 2 {
+            drop(slot);
+            if let Some(task) = tasks.pop() {
+                self.dispatch_pr_poll(task.worktree, worker_tx, Some(task.max_age));
+            }
+            return;
+        }
+        let dispatched: Vec<_> = tasks
+            .iter()
+            .map(|task| (task.worktree, task.generation))
+            .collect();
         let tx = worker_tx.clone();
         let spawned = thread::Builder::new()
             .name("flow-pr-batch".to_owned())
             .spawn(move || {
-                let _slot = slot;
-                let ttl = github::client().pr_cache_ttl();
-                let mut by_repo: BTreeMap<String, (github::RepositoryName, Vec<BatchPollTask>)> =
-                    BTreeMap::new();
-                let mut individual = Vec::new();
-                for task in tasks {
-                    let repo = panics::contained(|| github::local_repository(&task.dir))
-                        .ok()
-                        .flatten();
-                    if let Some(repo) = repo {
-                        let key = github::client::repo_name_key(&repo);
-                        by_repo
-                            .entry(key)
-                            .or_insert_with(|| (repo, Vec::new()))
-                            .1
-                            .push(task);
-                    } else {
-                        individual.push(task);
-                    }
-                }
-                for (_, (repo, items)) in by_repo {
-                    if items.len() < 2 || github::client().batch_is_fresh(&repo, ttl) {
-                        individual.extend(items);
-                        continue;
-                    }
-                    let batch = panics::contained(|| {
-                        github::client().batch_open_pulls(&repo, "flows::batch_poll", github::LIMIT)
-                    })
-                    .unwrap_or_else(|Panicked| {
-                        Err(github::GitHubError::Failed(
-                            "PR batch poll panicked".to_owned(),
-                        ))
-                    });
-                    match batch {
-                        Ok(outcome) => {
-                            let cache_max_age = match outcome {
-                                github::BatchOutcome::Fetched { .. } => Some(ttl),
-                                github::BatchOutcome::Unsupported => None,
-                            };
-                            for task in items {
-                                let polled = panics::contained(|| {
-                                    ops::poll_pr_checked(
-                                        &task.dir,
-                                        "flows::batch_poll",
-                                        cache_max_age,
-                                    )
-                                })
-                                .unwrap_or_else(|Panicked| {
-                                    Err(github::GitHubError::Failed("PR poll panicked".to_owned()))
-                                });
-                                let report = pr_poll_report(&task.dir, polled);
-                                if tx
-                                    .send(WorkerDone {
-                                        worktree: task.worktree,
-                                        generation: task.generation,
-                                        report,
-                                        slot: None,
-                                    })
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(github::GitHubError::RateLimited(hit)) => {
-                            for task in items {
-                                if tx
-                                    .send(WorkerDone {
-                                        worktree: task.worktree,
-                                        generation: task.generation,
-                                        report: WorkerReport::GitHubRateLimited {
-                                            effect: RetryableGitHub::PollPr,
-                                            hit: hit.clone(),
-                                        },
-                                        slot: None,
-                                    })
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                        Err(github::GitHubError::Failed(why)) => {
-                            for task in items {
-                                flow_said(
-                                    task.dir.as_str(),
-                                    &format!("PR batch poll failed: {why}"),
-                                );
-                                if tx
-                                    .send(WorkerDone {
-                                        worktree: task.worktree,
-                                        generation: task.generation,
-                                        report: WorkerReport::PrPoll(None),
-                                        slot: None,
-                                    })
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                }
-                for task in individual {
-                    let polled = panics::contained(|| {
-                        ops::poll_pr_checked(&task.dir, "flows::poll_pr", Some(task.max_age))
-                    })
-                    .unwrap_or_else(|Panicked| {
-                        Err(github::GitHubError::Failed("PR poll panicked".to_owned()))
-                    });
-                    let report = pr_poll_report(&task.dir, polled);
-                    if tx
-                        .send(WorkerDone {
-                            worktree: task.worktree,
-                            generation: task.generation,
-                            report,
-                            slot: None,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
+                let jobs = pr_poll_jobs(tasks);
+                run_poll_jobs(&slot, jobs.len(), |index| jobs[index].run(&tx));
             });
-        match spawned {
-            Ok(_) => handled.extend(batch_worktrees),
-            Err(error) => {
-                log::say(&format!("could not spawn PR batch poll worker: {error}"));
-                for worktree in batch_worktrees {
-                    self.pr_poll_in_flight.remove(&worktree);
-                }
+        if let Err(error) = spawned {
+            log::say(&format!("could not spawn PR batch poll worker: {error}"));
+            for &(worktree, max_age) in due {
+                self.dispatch_pr_poll(worktree, worker_tx, Some(max_age));
             }
+            return;
         }
-        handled
+        let now = Instant::now();
+        for (worktree, generation) in dispatched {
+            let previous = self.pr_poll_in_flight.insert(worktree, generation);
+            assert!(previous.is_none());
+            self.last_pr_poll.insert(worktree, now);
+        }
     }
 
     fn resume_after_github_limit(
@@ -4590,7 +4447,6 @@ impl Actor {
         };
         let generation = self.current_generation(worktree);
         self.pr_poll_in_flight.insert(worktree, generation);
-        self.last_pr_poll.insert(worktree, Instant::now());
         let tx = worker_tx.clone();
         let spawned = thread::Builder::new()
             .name("flow-pr".to_owned())
@@ -4620,6 +4476,8 @@ impl Actor {
                 worktree,
                 &format!("could not spawn PR poll worker: {error}"),
             );
+        } else {
+            self.last_pr_poll.insert(worktree, Instant::now());
         }
     }
 
@@ -5255,6 +5113,144 @@ impl Actor {
     }
 }
 
+struct BatchPollTask {
+    worktree: WorktreeId,
+    generation: NonZeroU64,
+    dir: Dir,
+    max_age: Duration,
+}
+
+enum PollJob {
+    Individual(BatchPollTask),
+    Batch(github::RepositoryName, Vec<BatchPollTask>),
+}
+
+fn pr_poll_jobs(tasks: Vec<BatchPollTask>) -> Vec<PollJob> {
+    let count = tasks.len();
+    assert!((2..=FLOWS_MAX).contains(&count));
+    let ttl = github::client().pr_cache_ttl();
+    let mut by_repo = BTreeMap::new();
+    let mut jobs = Vec::with_capacity(count);
+    for task in tasks {
+        match panics::contained(|| github::local_repository(&task.dir)) {
+            Ok(Some(repo)) => {
+                let key = github::client::repo_name_key(&repo);
+                by_repo
+                    .entry(key)
+                    .or_insert_with(|| (repo, Vec::new()))
+                    .1
+                    .push(task);
+            }
+            Ok(None) | Err(Panicked) => jobs.push(PollJob::Individual(task)),
+        }
+    }
+    for (repo, items) in by_repo.into_values() {
+        if items.len() < 2 || github::client().batch_is_fresh(&repo, ttl) {
+            jobs.extend(items.into_iter().map(PollJob::Individual));
+        } else {
+            jobs.push(PollJob::Batch(repo, items));
+        }
+    }
+    assert!((1..=count).contains(&jobs.len()));
+    jobs
+}
+
+fn run_poll_jobs(slot: &WorkerSlot, count: usize, run: impl Fn(usize) -> bool + Sync) {
+    assert!((1..=FLOWS_MAX).contains(&count));
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        for _ in 0..count {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count || !run(index) {
+                break;
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..count.min(github::client::CONCURRENT_MAX) {
+            let Some(extra) = try_acquire_worker(&slot.active) else {
+                break;
+            };
+            let spawned = thread::Builder::new()
+                .name("flow-pr".to_owned())
+                .spawn_scoped(scope, move || {
+                    let _slot = extra;
+                    drain();
+                });
+            if let Err(error) = spawned {
+                log::say(&format!("could not spawn parallel PR poll worker: {error}"));
+                break;
+            }
+        }
+        drain();
+    });
+}
+
+impl PollJob {
+    fn run(&self, tx: &SyncSender<WorkerDone>) -> bool {
+        let (repo, tasks) = match self {
+            Self::Individual(task) => {
+                return task.send(tx, task.poll("flows::poll_pr", Some(task.max_age)));
+            }
+            Self::Batch(repo, tasks) => (repo, tasks),
+        };
+        assert!((2..=FLOWS_MAX).contains(&tasks.len()));
+        let batch = panics::contained(|| {
+            github::client().batch_open_pulls(repo, "flows::batch_poll", github::LIMIT)
+        })
+        .unwrap_or_else(|Panicked| {
+            Err(github::GitHubError::Failed(
+                "PR batch poll panicked".to_owned(),
+            ))
+        });
+        for task in tasks {
+            let report = match &batch {
+                Ok(outcome) => {
+                    let max_age = match outcome {
+                        github::BatchOutcome::Fetched { .. } => {
+                            Some(github::client().pr_cache_ttl())
+                        }
+                        github::BatchOutcome::Unsupported => None,
+                    };
+                    task.poll("flows::batch_poll", max_age)
+                }
+                Err(github::GitHubError::RateLimited(hit)) => WorkerReport::GitHubRateLimited {
+                    effect: RetryableGitHub::PollPr,
+                    hit: hit.clone(),
+                },
+                Err(github::GitHubError::Failed(why)) => {
+                    flow_said(task.dir.as_str(), &format!("PR batch poll failed: {why}"));
+                    WorkerReport::PrPoll(None)
+                }
+            };
+            if !task.send(tx, report) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl BatchPollTask {
+    fn poll(&self, caller: &str, max_age: Option<Duration>) -> WorkerReport {
+        let polled = panics::contained(|| ops::poll_pr_checked(&self.dir, caller, max_age))
+            .unwrap_or_else(|Panicked| {
+                Err(github::GitHubError::Failed("PR poll panicked".to_owned()))
+            });
+        pr_poll_report(&self.dir, polled)
+    }
+
+    fn send(&self, tx: &SyncSender<WorkerDone>, report: WorkerReport) -> bool {
+        tx.send(WorkerDone {
+            worktree: self.worktree,
+            generation: self.generation,
+            report,
+            slot: None,
+        })
+        .is_ok()
+    }
+}
+
 fn pr_poll_report(dir: &Dir, polled: Result<ops::PrPoll, github::GitHubError>) -> WorkerReport {
     match polled {
         Ok(ops::PrPoll::Found(snapshot)) => WorkerReport::PrPoll(Some(FlowEvent::PrSnapshot {
@@ -5629,7 +5625,7 @@ mod tests {
                 WorkerReport::Operation(event) | WorkerReport::OpenStep { event, .. } => event,
                 WorkerReport::PrPoll(_)
                 | WorkerReport::TrustCheck(_)
-                | WorkerReport::SelectorCheck(_)
+                | WorkerReport::SelectorCheck { .. }
                 | WorkerReport::GitHubRateLimited { .. }
                 | WorkerReport::StepEnded(_)
                 | WorkerReport::TakeOverFailed { .. } => {
@@ -5695,7 +5691,7 @@ mod tests {
                 | WorkerReport::OpenStep { .. }
                 | WorkerReport::PrPoll(_)
                 | WorkerReport::TrustCheck(_)
-                | WorkerReport::SelectorCheck(_)
+                | WorkerReport::SelectorCheck { .. }
                 | WorkerReport::GitHubRateLimited { .. }
                 | WorkerReport::StepEnded(_)
                 | WorkerReport::TakeOverFailed { .. } => panic!("the step's view opens"),
@@ -8935,6 +8931,15 @@ mod tests {
 
         let now = Instant::now();
         h.actor.last_pr_poll.insert(wt(1), now);
+        let held_slots: Vec<_> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        h.actor.sweep_at(now, t0 + 100, &h.worker_tx);
+        assert!(
+            h.actor.selector_check_in_flight.is_empty(),
+            "exhausted WORKERS_MAX must leave selector_check_in_flight empty for next sweep"
+        );
+        drop(held_slots);
         h.actor.sweep_at(now, t0 + 100, &h.worker_tx);
 
         assert!(!h.actor.selector_check_in_flight.contains_key(&wt(1)));
@@ -8951,7 +8956,7 @@ mod tests {
         let patience = lune_waits::Patience::begun();
         for _ in 2..=count {
             let done = patience.heard("selector check worker replies", &h.worker_rx);
-            assert!(matches!(done.report, WorkerReport::SelectorCheck(_)));
+            assert!(matches!(done.report, WorkerReport::SelectorCheck { .. }));
             received.push(done);
         }
         assert!(
@@ -8986,7 +8991,10 @@ mod tests {
             WorkerDone {
                 worktree: wt(2),
                 generation: wt2_gen,
-                report: WorkerReport::SelectorCheck(None),
+                report: WorkerReport::SelectorCheck {
+                    dir: Dir::parse(&dir_str).unwrap(),
+                    result: Ok(None),
+                },
                 slot: None,
             },
             t0 + 103,
@@ -9010,9 +9018,10 @@ mod tests {
             WorkerDone {
                 worktree: wt(2),
                 generation: stale_gen,
-                report: WorkerReport::SelectorCheck(Some(
-                    "the worktree is on no branch".to_owned(),
-                )),
+                report: WorkerReport::SelectorCheck {
+                    dir: Dir::parse(&dir_str).unwrap(),
+                    result: Ok(Some(github::LocalWorktreeIssue::Detached)),
+                },
                 slot: None,
             },
             t0 + 104,
@@ -9027,13 +9036,15 @@ mod tests {
         );
 
         let wt1_gen = h.actor.current_generation(wt(1));
+        h.actor.selector_check_in_flight.insert(wt(1), wt1_gen);
         h.actor.handle_worker_done_at(
             WorkerDone {
                 worktree: wt(1),
                 generation: wt1_gen,
-                report: WorkerReport::SelectorCheck(Some(
-                    "the worktree is on no branch".to_owned(),
-                )),
+                report: WorkerReport::SelectorCheck {
+                    dir: Dir::parse(&dir_str).unwrap(),
+                    result: Ok(Some(github::LocalWorktreeIssue::Detached)),
+                },
                 slot: None,
             },
             t0 + 105,
@@ -9052,9 +9063,27 @@ mod tests {
             WorkerDone {
                 worktree: wt(2),
                 generation: fresh_gen,
-                report: WorkerReport::SelectorCheck(Some(
-                    "the worktree is on no branch".to_owned(),
-                )),
+                report: WorkerReport::SelectorCheck {
+                    dir: Dir::parse("/previous/checkout").unwrap(),
+                    result: Ok(Some(github::LocalWorktreeIssue::Detached)),
+                },
+                slot: None,
+            },
+            t0 + 105,
+            &h.worker_tx,
+        );
+        assert!(h.actor.registry.awaits_turn_behind_another(wt(2), t0 + 105));
+        assert!(!h.actor.selector_check_in_flight.contains_key(&wt(2)));
+
+        h.actor.selector_check_in_flight.insert(wt(2), fresh_gen);
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(2),
+                generation: fresh_gen,
+                report: WorkerReport::SelectorCheck {
+                    dir: Dir::parse(&dir_str).unwrap(),
+                    result: Ok(Some(github::LocalWorktreeIssue::Detached)),
+                },
                 slot: None,
             },
             t0 + 106,
@@ -9065,17 +9094,61 @@ mod tests {
             h.actor.registry.get(wt(2)).unwrap().phase(),
             FlowPhase::Paused(_)
         ));
+    }
 
-        let mut held_slots = Vec::new();
-        while let Some(slot) = try_acquire_worker(&h.actor.workers_active) {
-            held_slots.push(slot);
+    #[test]
+    fn poll_jobs_batch_only_worktrees_with_a_shared_repository() {
+        let shared = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for (folder, origin) in [
+            (&shared, "https://github.com/example/sweep-shared.git"),
+            (&other, "https://github.com/example/sweep-other.git"),
+        ] {
+            crate::git::scratch(folder.path(), &["init", "-q", "-b", "main"]).unwrap();
+            crate::git::scratch(folder.path(), &["remote", "add", "origin", origin]).unwrap();
         }
-        h.actor.sweep_at(now, t0 + 107, &h.worker_tx);
-        assert!(
-            h.actor.selector_check_in_flight.is_empty(),
-            "exhausted WORKERS_MAX must leave selector_check_in_flight empty for next sweep"
-        );
-        drop(held_slots);
+        let task = |id, folder: &tempfile::TempDir| BatchPollTask {
+            worktree: wt(id),
+            generation: NonZeroU64::new(id).unwrap(),
+            dir: Dir::parse(folder.path().to_str().unwrap()).unwrap(),
+            max_age: Duration::from_secs(id),
+        };
+        let jobs = pr_poll_jobs(vec![task(1, &shared), task(2, &other), task(3, &shared)]);
+        assert_eq!(jobs.len(), 2);
+        for job in jobs {
+            match job {
+                PollJob::Individual(task) => {
+                    assert_eq!(task.worktree, wt(2));
+                    assert_eq!(task.max_age, Duration::from_secs(2));
+                }
+                PollJob::Batch(_, tasks) => {
+                    assert_eq!(tasks.len(), 2);
+                    assert_eq!(tasks[0].worktree, wt(1));
+                    assert_eq!(tasks[1].worktree, wt(3));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_polls_make_progress_within_the_worker_budget() {
+        let active = Arc::new(AtomicUsize::new(WORKERS_MAX - 2));
+        let slot = try_acquire_worker(&active).unwrap();
+        let (release, blocked) = mpsc::sync_channel(1);
+        let blocked = Mutex::new(blocked);
+        let seen = std::array::from_fn::<_, 5, _>(|_| AtomicBool::new(false));
+        let patience = lune_waits::Patience::begun();
+        run_poll_jobs(&slot, seen.len(), |index| {
+            assert!(!seen[index].swap(true, Ordering::Relaxed));
+            match index {
+                0 => patience.heard("another poll finished", &blocked.lock().unwrap()),
+                1 => release.send(()).unwrap(),
+                _ => {}
+            }
+            true
+        });
+        assert!(seen.iter().all(|done| done.load(Ordering::Relaxed)));
+        assert_eq!(active.load(Ordering::Acquire), WORKERS_MAX - 1);
     }
 
     #[test]
@@ -9134,6 +9207,15 @@ mod tests {
         }
 
         let now = Instant::now();
+        let held_slots: Vec<_> = (0..WORKERS_MAX)
+            .map(|_| try_acquire_worker(&h.actor.workers_active).unwrap())
+            .collect();
+        h.actor.sweep_at(now, t0 + 100, &h.worker_tx);
+        assert!(
+            h.actor.pr_poll_in_flight.is_empty(),
+            "exhausted WORKERS_MAX must leave pr_poll_in_flight empty for next sweep"
+        );
+        drop(held_slots);
         h.actor.sweep_at(now, t0 + 100, &h.worker_tx);
 
         for id in 1..=count {
@@ -9160,17 +9242,5 @@ mod tests {
             h.actor.pr_poll_in_flight.is_empty(),
             "every worktree in batch PR poll must report WorkerDone and clear pr_poll_in_flight"
         );
-
-        let mut held_slots = Vec::new();
-        while let Some(slot) = try_acquire_worker(&h.actor.workers_active) {
-            held_slots.push(slot);
-        }
-        h.actor.last_pr_poll.clear();
-        h.actor.sweep_at(now, t0 + 200, &h.worker_tx);
-        assert!(
-            h.actor.pr_poll_in_flight.is_empty(),
-            "exhausted WORKERS_MAX must leave pr_poll_in_flight empty for next sweep"
-        );
-        drop(held_slots);
     }
 }
