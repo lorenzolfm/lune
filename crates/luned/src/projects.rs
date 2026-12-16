@@ -206,9 +206,9 @@ const _: () = assert!(WATCHED_PATHS_MAX == 2 * PROJECTS_MAX);
 const _: () = assert!(!SAFETY_RESYNC.is_zero());
 
 struct TrackedClone {
-    listing: core::Listing,
-    sent: Option<(Listed, BTreeSet<WorktreeId>)>,
-    synced_at: Duration,
+    listed: Listed,
+    seen: BTreeSet<WorktreeId>,
+    sent_at: Duration,
 }
 
 #[derive(Default)]
@@ -236,99 +236,66 @@ impl CloneCache {
             clones.len() <= PROJECTS_MAX,
             "clones never exceed kept projects"
         );
-        self.clones.retain(|root, _| clones.contains_key(root));
+        self.clones
+            .retain(|root, _| clones.contains_key(root) && !missing.contains(root));
+        let changed_folders: Vec<_> = missing.symmetric_difference(&self.missing).collect();
         let mut listings = BTreeMap::new();
-        let mut worktrees = Vec::new();
+        let mut worktrees = Vec::with_capacity(clones.len());
         for (root, seen) in clones {
             if missing.contains(root) {
                 let gone = format!("{} is missing", root.as_str());
-                let listing = core::Listing::Unlisted(gone);
-                listings.insert(root.clone(), listing.clone());
-                self.clones.insert(
-                    root.clone(),
-                    TrackedClone {
-                        listing,
-                        sent: None,
-                        synced_at: now,
-                    },
-                );
+                listings.insert(root.clone(), core::Listing::Unlisted(gone));
                 continue;
             }
             let cached = self.clones.get(root);
-            let safety_resync =
-                cached.is_some_and(|entry| now.saturating_sub(entry.synced_at) >= SAFETY_RESYNC);
-            let missing_changed = missing
-                .symmetric_difference(&self.missing)
-                .any(|folder| root.below(folder).is_some());
-            let needs_scan = cached.is_none()
-                || watch.all
-                || watch.dirty.contains(root)
-                || missing_changed
-                || !watch.watched.contains(root)
-                || safety_resync;
-            if !needs_scan && let Some(entry) = self.clones.get_mut(root) {
-                match &entry.listing {
-                    core::Listing::Listed(listed) => {
-                        let same = entry.sent.as_ref().is_some_and(|(last_listed, last_seen)| {
-                            last_listed == listed && last_seen == seen
-                        });
-                        if !same {
-                            worktrees.push((root.clone(), listed.clone(), seen.clone()));
-                            entry.sent = Some((listed.clone(), seen.clone()));
-                        }
-                    }
-                    core::Listing::Unlisted(why) => {
-                        let at = root.as_str();
-                        troubles.say(format!("{at}: its worktrees are not listed: {why}"));
-                    }
-                }
-                listings.insert(root.clone(), entry.listing.clone());
+            let resync = cached.is_some_and(|entry| {
+                assert!(now >= entry.sent_at, "sweep time is monotonic");
+                now.saturating_sub(entry.sent_at) >= SAFETY_RESYNC
+            });
+            if let Some(entry) = cached
+                && !resync
+                && entry.seen == *seen
+                && watch.watched.contains(root)
+                && !watch.all
+                && !watch.dirty.contains(root)
+                && changed_folders
+                    .iter()
+                    .all(|folder| root.below(folder).is_none())
+            {
+                listings.insert(root.clone(), core::Listing::Listed(entry.listed.clone()));
                 continue;
             }
-            match list(root) {
-                Ok(listed) => {
-                    let previous_sent = self.clones.get(root).and_then(|entry| entry.sent.as_ref());
-                    let changed = !previous_sent.is_some_and(|(last_listed, last_seen)| {
-                        last_listed == &listed && last_seen == seen
-                    });
-                    let sent = if changed || safety_resync {
-                        worktrees.push((root.clone(), listed.clone(), seen.clone()));
-                        Some((listed.clone(), seen.clone()))
-                    } else {
-                        previous_sent.cloned()
-                    };
-                    let listing = core::Listing::Listed(listed);
-                    listings.insert(root.clone(), listing.clone());
-                    self.clones.insert(
-                        root.clone(),
-                        TrackedClone {
-                            listing,
-                            sent,
-                            synced_at: now,
-                        },
-                    );
-                }
+            let listed = match list(root) {
+                Ok(listed) => listed,
                 Err(why) => {
+                    self.clones.remove(root);
                     let at = root.as_str();
                     troubles.say(format!("{at}: its worktrees are not listed: {why}"));
-                    let listing = core::Listing::Unlisted(why);
-                    let previous_sent = self.clones.get(root).and_then(|entry| entry.sent.clone());
-                    listings.insert(root.clone(), listing.clone());
-                    self.clones.insert(
-                        root.clone(),
-                        TrackedClone {
-                            listing,
-                            sent: previous_sent,
-                            synced_at: now,
-                        },
-                    );
+                    listings.insert(root.clone(), core::Listing::Unlisted(why));
+                    continue;
                 }
+            };
+            let changed = cached.is_none_or(|entry| entry.listed != listed || entry.seen != *seen);
+            if changed || resync {
+                worktrees.push((root.clone(), listed.clone(), seen.clone()));
+                self.clones.insert(
+                    root.clone(),
+                    TrackedClone {
+                        listed: listed.clone(),
+                        seen: seen.clone(),
+                        sent_at: now,
+                    },
+                );
             }
+            listings.insert(root.clone(), core::Listing::Listed(listed));
         }
-        assert!(
-            self.clones.len() <= PROJECTS_MAX,
-            "cached clones stay within kept projects"
+        assert_eq!(
+            listings.len(),
+            clones.len(),
+            "every clone has a listing outcome"
         );
+        assert!(worktrees.len() <= self.clones.len());
+        assert!(self.clones.len() <= clones.len());
         self.missing.clone_from(missing);
         SweepResult {
             listings,
@@ -337,57 +304,15 @@ impl CloneCache {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
 struct WatchedFolders {
-    bare: BTreeMap<PathBuf, Dir>,
-    worktrees: BTreeMap<PathBuf, Dir>,
+    bare: BTreeSet<PathBuf>,
+    worktrees: BTreeMap<PathBuf, BTreeSet<Dir>>,
 }
 
 enum PathState {
     Watched,
     Failed(String),
-}
-
-#[derive(Default)]
-struct WatchEvents {
-    rebuild: bool,
-    all: bool,
-    dirty: BTreeSet<Dir>,
-}
-
-impl WatchEvents {
-    fn mark_all(&mut self) {
-        self.all = true;
-        self.dirty.clear();
-    }
-
-    fn mark_clones(&mut self, roots: BTreeSet<Dir>) {
-        if self.all {
-            return;
-        }
-        for root in roots {
-            if self.dirty.len() < PROJECTS_MAX {
-                self.dirty.insert(root);
-            } else {
-                self.mark_all();
-                return;
-            }
-        }
-    }
-
-    fn take(&mut self) -> TakenEvents {
-        TakenEvents {
-            rebuild: std::mem::take(&mut self.rebuild),
-            all: std::mem::take(&mut self.all),
-            dirty: std::mem::take(&mut self.dirty),
-        }
-    }
-}
-
-#[derive(Default)]
-struct TakenEvents {
-    rebuild: bool,
-    all: bool,
-    dirty: BTreeSet<Dir>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -403,7 +328,8 @@ enum WorktreeWatches {
     Idle,
     Watching {
         _watcher: RecommendedWatcher,
-        events: Arc<Mutex<WatchEvents>>,
+        events: Arc<Mutex<WorktreeWord>>,
+        folders: Arc<WatchedFolders>,
         paths: BTreeMap<PathBuf, PathState>,
     },
     Unwatched {
@@ -415,6 +341,8 @@ fn fully_watched(
     clone_paths: &[(Dir, PathBuf, Option<PathBuf>)],
     paths: &BTreeMap<PathBuf, PathState>,
 ) -> BTreeSet<Dir> {
+    assert!(clone_paths.len() <= PROJECTS_MAX);
+    assert!(paths.len() <= WATCHED_PATHS_MAX);
     let is_watched = |path: &PathBuf| matches!(paths.get(path), Some(PathState::Watched));
     clone_paths
         .iter()
@@ -441,10 +369,7 @@ impl WorktreeWatches {
         wake: &SyncSender<()>,
         troubles: &mut Troubles,
     ) -> WatchSync {
-        let mut folders = WatchedFolders {
-            bare: BTreeMap::new(),
-            worktrees: BTreeMap::new(),
-        };
+        let mut folders = WatchedFolders::default();
         let mut desired = BTreeSet::new();
         let mut clone_paths = Vec::new();
         let mut clones_seen = 0_usize;
@@ -467,27 +392,28 @@ impl WorktreeWatches {
                 }
             };
             let worktrees_at = bare.join(WORKTREES_FOLDER);
-            let (worktrees, worktrees_ok) = match fs::canonicalize(&worktrees_at) {
-                Ok(worktrees) => (worktrees, true),
-                Err(error) if error.kind() == ErrorKind::NotFound => (worktrees_at, true),
+            let worktrees = match fs::canonicalize(&worktrees_at) {
+                Ok(worktrees) => Some(worktrees),
+                Err(error) if error.kind() == ErrorKind::NotFound => None,
                 Err(error) => {
                     troubles.say(format!(
                         "{} is read on the sweep alone: {error}",
                         worktrees_at.display()
                     ));
-                    (worktrees_at, false)
+                    continue;
                 }
             };
-            folders.bare.insert(bare.clone(), root.clone());
-            folders.worktrees.insert(worktrees.clone(), root.clone());
+            folders.bare.insert(bare.clone());
+            folders
+                .worktrees
+                .entry(worktrees.clone().unwrap_or(worktrees_at))
+                .or_default()
+                .insert(root.clone());
             desired.insert(bare.clone());
-            let wanted_worktrees = worktrees.is_dir().then(|| {
-                desired.insert(worktrees.clone());
-                worktrees
-            });
-            if worktrees_ok {
-                clone_paths.push((root.clone(), bare, wanted_worktrees));
+            if let Some(path) = &worktrees {
+                desired.insert(path.clone());
             }
+            clone_paths.push((root.clone(), bare, worktrees));
         }
         assert!(
             desired.len() <= WATCHED_PATHS_MAX,
@@ -497,13 +423,20 @@ impl WorktreeWatches {
             *self = WorktreeWatches::Idle;
             return WatchSync::default();
         }
-        let mut taken = TakenEvents::default();
-        let mut rebuilt = false;
         match self {
             WorktreeWatches::Idle => {}
-            WorktreeWatches::Watching { events, paths, .. } => {
-                taken = events.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if !taken.rebuild && paths.keys().eq(desired.iter()) {
+            WorktreeWatches::Watching {
+                events,
+                paths,
+                folders: active,
+                ..
+            } => {
+                let taken =
+                    std::mem::take(&mut *events.lock().unwrap_or_else(PoisonError::into_inner));
+                if taken != WorktreeWord::Rescan
+                    && paths.keys().eq(desired.iter())
+                    && **active == folders
+                {
                     for state in paths.values() {
                         if let PathState::Failed(trouble) = state {
                             troubles.say(trouble.clone());
@@ -511,12 +444,14 @@ impl WorktreeWatches {
                     }
                     let watched = fully_watched(&clone_paths, paths);
                     return WatchSync {
-                        all: taken.all,
-                        dirty: taken.dirty,
+                        all: taken == WorktreeWord::All,
+                        dirty: match taken {
+                            WorktreeWord::Changed(roots) => roots,
+                            _ => BTreeSet::new(),
+                        },
                         watched,
                     };
                 }
-                rebuilt = true;
             }
             WorktreeWatches::Unwatched { failed } => {
                 if failed.keys().eq(desired.iter()) {
@@ -525,40 +460,23 @@ impl WorktreeWatches {
                     }
                     return WatchSync::default();
                 }
-                rebuilt = true;
             }
-        }
-        if rebuilt {
-            taken.all = true;
-            taken.dirty.clear();
         }
         *self = WorktreeWatches::Idle;
-        let events = Arc::new(Mutex::new(WatchEvents::default()));
+        let events = Arc::new(Mutex::new(WorktreeWord::Quiet));
         let handler_events = Arc::clone(&events);
+        let folders = Arc::new(folders);
+        let handler_folders = Arc::clone(&folders);
         let wake = wake.clone();
         let handler = move |event: notify::Result<Event>| {
-            match worktree_word(&event, &folders) {
-                WorktreeWord::Quiet => return,
-                WorktreeWord::Changed(roots) => {
-                    handler_events
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .mark_clones(roots);
-                }
-                WorktreeWord::All => {
-                    handler_events
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .mark_all();
-                }
-                WorktreeWord::Rescan => {
-                    let mut state = handler_events
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    state.rebuild = true;
-                    state.mark_all();
-                }
+            let word = worktree_word(&event, &handler_folders);
+            if word == WorktreeWord::Quiet {
+                return;
             }
+            handler_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .merge(word);
             match wake.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
             }
@@ -568,11 +486,7 @@ impl WorktreeWatches {
             Ok(watcher) => watcher,
             Err(error) => {
                 troubles.say(format!("worktrees are read on the sweep alone: {error}"));
-                return WatchSync {
-                    all: taken.all,
-                    dirty: taken.dirty,
-                    watched: BTreeSet::new(),
-                };
+                return WatchSync::default();
             }
         };
         let mut paths = BTreeMap::new();
@@ -593,11 +507,7 @@ impl WorktreeWatches {
         }
         if let Err(error) = adding.commit() {
             troubles.say(format!("worktrees are read on the sweep alone: {error}"));
-            return WatchSync {
-                all: taken.all,
-                dirty: taken.dirty,
-                watched: BTreeSet::new(),
-            };
+            return WatchSync::default();
         }
         assert!(
             paths.len() <= WATCHED_PATHS_MAX,
@@ -612,6 +522,7 @@ impl WorktreeWatches {
             let covered = fully_watched(&clone_paths, &paths);
             *self = WorktreeWatches::Watching {
                 _watcher: watcher,
+                folders,
                 events,
                 paths,
             };
@@ -631,27 +542,50 @@ impl WorktreeWatches {
             BTreeSet::new()
         };
         WatchSync {
-            all: taken.all,
-            dirty: taken.dirty,
+            all: true,
+            dirty: BTreeSet::new(),
             watched: covered,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum WorktreeWord {
+    #[default]
     Quiet,
     Changed(BTreeSet<Dir>),
     All,
     Rescan,
 }
 
+impl WorktreeWord {
+    fn merge(&mut self, next: Self) {
+        assert_ne!(next, Self::Quiet);
+        match (&mut *self, next) {
+            (Self::Rescan, _) => {}
+            (_, Self::Rescan) => *self = Self::Rescan,
+            (Self::All, _) => {}
+            (Self::Changed(dirty), Self::Changed(roots)) => {
+                dirty.extend(roots);
+                assert!(
+                    dirty.len() <= PROJECTS_MAX,
+                    "one watcher covers only kept clones"
+                );
+            }
+            (_, word) => *self = word,
+        }
+    }
+}
+
 fn worktree_word(event: &notify::Result<Event>, folders: &WatchedFolders) -> WorktreeWord {
     let Ok(event) = event else {
         return WorktreeWord::Rescan;
     };
-    if event.need_rescan() {
+    if event.need_rescan() || event.paths.len() > WATCHED_PATHS_MAX {
         return WorktreeWord::Rescan;
+    }
+    if event.paths.is_empty() {
+        return WorktreeWord::All;
     }
     if matches!(
         event.kind,
@@ -659,25 +593,23 @@ fn worktree_word(event: &notify::Result<Event>, folders: &WatchedFolders) -> Wor
     ) {
         return WorktreeWord::Quiet;
     }
-    if event.paths.is_empty() {
-        return WorktreeWord::All;
-    }
     let structural = matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
     let mut dirty = BTreeSet::new();
     for path in &event.paths {
-        if folders.worktrees.contains_key(path) || (structural && folders.bare.contains_key(path)) {
+        if folders.worktrees.contains_key(path) || (structural && folders.bare.contains(path)) {
             return WorktreeWord::Rescan;
         }
-        if let Some(root) = path
+        if let Some(roots) = path
             .parent()
             .and_then(|parent| folders.worktrees.get(parent))
         {
-            dirty.insert(root.clone());
+            dirty.extend(roots.iter().cloned());
         }
     }
+    assert!(dirty.len() <= PROJECTS_MAX);
     if dirty.is_empty() {
         WorktreeWord::Quiet
     } else {
@@ -780,10 +712,10 @@ mod tests {
         let worktrees = bare.join(WORKTREES_FOLDER);
         let other_worktrees = other_bare.join(WORKTREES_FOLDER);
         let folders = WatchedFolders {
-            bare: BTreeMap::from([(bare.clone(), root.clone()), (other_bare, other.clone())]),
+            bare: BTreeSet::from([bare.clone(), other_bare]),
             worktrees: BTreeMap::from([
-                (worktrees.clone(), root.clone()),
-                (other_worktrees, other),
+                (worktrees.clone(), BTreeSet::from([root.clone()])),
+                (other_worktrees, BTreeSet::from([other])),
             ]),
         };
         let read = |kind, path: PathBuf| {
@@ -975,6 +907,89 @@ mod tests {
         assert!(after.dirty.is_empty());
     }
 
+    #[test]
+    fn changes_accumulate_until_a_full_scan_or_rebuild_supersedes_them() {
+        let alpha = dir("/w/alpha");
+        let beta = dir("/w/beta");
+        let changed = |root| WorktreeWord::Changed(BTreeSet::from([root]));
+        let mut pending = WorktreeWord::Quiet;
+        pending.merge(changed(alpha.clone()));
+        pending.merge(changed(beta.clone()));
+        assert_eq!(
+            pending,
+            WorktreeWord::Changed(BTreeSet::from([alpha.clone(), beta.clone()]))
+        );
+        pending.merge(WorktreeWord::All);
+        pending.merge(changed(alpha));
+        assert_eq!(pending, WorktreeWord::All);
+        pending.merge(WorktreeWord::Rescan);
+        pending.merge(WorktreeWord::All);
+        pending.merge(changed(beta));
+        assert_eq!(std::mem::take(&mut pending), WorktreeWord::Rescan);
+        assert_eq!(pending, WorktreeWord::Quiet);
+    }
+
+    #[test]
+    fn a_shared_watch_tracks_all_current_roots_even_when_paths_stay_the_same() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(scratch.path()).unwrap();
+        let worktrees = base.join(BARE).join(WORKTREES_FOLDER);
+        fs::create_dir_all(&worktrees).unwrap();
+        let alias = base.join("alias");
+        symlink(&base, &alias).unwrap();
+        let alpha = dir(base.to_str().unwrap());
+        let beta = dir(alias.to_str().unwrap());
+        let (wake, woken) = std::sync::mpsc::sync_channel(1);
+        let mut watches = WorktreeWatches::default();
+        let mut troubles = Troubles::default();
+        assert!(watches.sync([&alpha, &beta], &wake, &mut troubles).all);
+        fs::create_dir(worktrees.join("first")).unwrap();
+        let () = lune_waits::heard("both roots share a watch", &woken);
+        let both = watches.sync([&alpha, &beta], &wake, &mut troubles);
+        assert_eq!(both.dirty, BTreeSet::from([alpha.clone(), beta]));
+        assert!(watches.sync([&alpha], &wake, &mut troubles).all);
+        fs::create_dir(worktrees.join("second")).unwrap();
+        lune_waits::eventually("the remaining root hears changes", || {
+            let changed = watches.sync([&alpha], &wake, &mut troubles);
+            (changed.dirty == BTreeSet::from([alpha.clone()])).then_some(())
+        });
+    }
+
+    #[test]
+    fn a_failed_listing_is_retried_on_the_next_quiet_sweep() {
+        let alpha = dir("/w/alpha");
+        let clones = BTreeMap::from([(alpha.clone(), BTreeSet::new())]);
+        let mut cache = CloneCache::default();
+        let mut troubles = Troubles::default();
+        let watch = WatchSync {
+            watched: BTreeSet::from([alpha.clone()]),
+            ..WatchSync::default()
+        };
+        let mut sweep = |seconds, result: Result<Listed, String>| {
+            cache.sweep(
+                &clones,
+                &BTreeSet::new(),
+                &watch,
+                Duration::from_secs(seconds),
+                &mut troubles,
+                |_| result.clone(),
+            )
+        };
+        let failed = sweep(0, Err("timed out".to_owned()));
+        assert_eq!(failed.worktrees, Vec::new());
+        assert_eq!(
+            failed.listings[&alpha],
+            core::Listing::Unlisted("timed out".to_owned())
+        );
+        let recovered = sweep(2, Ok(listed(&["main"])));
+        assert_eq!(
+            recovered.worktrees,
+            vec![(alpha, listed(&["main"]), BTreeSet::new())]
+        );
+    }
+
     fn listed(names: &[&str]) -> Listed {
         use lune_domain::projects::Subfolder;
 
@@ -1055,6 +1070,7 @@ mod tests {
 
         clones.insert(alpha.clone(), seen_two.clone());
         scanned.clear();
+        let with_new_worktree = listed(&["main", "feat"]);
         let seen_changed = cache.sweep(
             &clones,
             &missing,
@@ -1067,13 +1083,13 @@ mod tests {
             &mut troubles,
             |root| {
                 scanned.push(root.clone());
-                Ok(alpha_listed.clone())
+                Ok(with_new_worktree.clone())
             },
         );
-        assert_eq!(scanned, Vec::new());
+        assert_eq!(scanned, vec![alpha.clone()]);
         assert_eq!(
             seen_changed.worktrees,
-            vec![(alpha.clone(), alpha_listed.clone(), seen_two.clone())]
+            vec![(alpha.clone(), with_new_worktree.clone(), seen_two.clone())]
         );
 
         let alpha_updated = listed(&["main", "new"]);
@@ -1261,17 +1277,20 @@ mod tests {
                 dirty: BTreeSet::new(),
                 watched: watched.clone(),
             },
-            Duration::from_secs(8) + SAFETY_RESYNC,
+            SAFETY_RESYNC,
             &mut troubles,
             |root| {
                 scanned.push(root.clone());
                 Ok(main.clone())
             },
         );
-        assert_eq!(scanned, vec![alpha.clone()]);
+        assert_eq!(scanned, vec![alpha.clone(), beta.clone()]);
         assert_eq!(
             on_safety_resync.worktrees,
-            vec![(alpha.clone(), main.clone(), BTreeSet::new())]
+            vec![
+                (alpha.clone(), main.clone(), BTreeSet::new()),
+                (beta.clone(), main.clone(), BTreeSet::new())
+            ]
         );
 
         scanned.clear();
@@ -1290,7 +1309,7 @@ mod tests {
                 Ok(main.clone())
             },
         );
-        assert_eq!(scanned, vec![beta.clone()]);
-        assert_eq!(after_resync.worktrees, vec![(beta, main, BTreeSet::new())]);
+        assert_eq!(scanned, Vec::new());
+        assert_eq!(after_resync.worktrees, Vec::new());
     }
 }
