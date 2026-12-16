@@ -944,13 +944,11 @@ struct Known {
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     flows_owed: bool,
-    watched_reviews: Vec<api::WatchedReview>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
     orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
-    needs: Vec<api::Need>,
 }
 
 impl Known {
@@ -1008,13 +1006,11 @@ impl Known {
             flows: BTreeMap::new(),
             flows_sink: None,
             flows_owed: false,
-            watched_reviews: Vec::new(),
             forwards: Arc::new(Vec::new()),
             forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
             orchestrators: BTreeMap::new(),
-            needs: Vec::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -1166,11 +1162,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     wake(&wakes.github);
                 }
             }
-            Command::OnGitHub(now) if now == known.on_github => known.retry_flows_if_owed(),
-            Command::OnGitHub(now) => {
-                known.on_github = now;
-                known.update_github();
-            }
+            Command::OnGitHub(now) => known.update_github(now),
             Command::Topics(now) => {
                 assert!(
                     now.len() <= crate::statuses::AGENTS_MAX,
@@ -1236,7 +1228,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::Say { said, at, answer } => {
                 known.sayings.take(said, at);
                 let _ = answer.send(());
-                known.update_sayings(SystemTime::now());
+                known.retry_flows_if_owed();
+                known.refresh_timed();
             }
             Command::Dirs(answer) => {
                 let _ = answer.send(known.dirs());
@@ -1327,13 +1320,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.told_sessions.clear();
                 known.notify_flows();
             }
-            Command::WatchedReviews(now) if now == known.watched_reviews => {
-                known.retry_flows_if_owed();
-            }
-            Command::WatchedReviews(now) => {
-                known.watched_reviews = now;
-                known.update_watched_reviews();
-            }
+            Command::WatchedReviews(now) => known.update_watched_reviews(now),
             Command::OrchestratorFacts(answer) => {
                 let _ = answer.send(known.orchestrator_facts());
             }
@@ -1348,13 +1335,14 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(needs.len() <= crate::needs::OPEN_MAX);
                 if let Some(said) = said {
                     known.sayings.take(said, at);
-                    known.needs = needs;
-                    known.update_needs(Some(SystemTime::now()));
-                } else if needs == known.needs {
-                    known.retry_flows_if_owed();
+                }
+                known.retry_flows_if_owed();
+                if needs == *known.local.needs {
+                    known.refresh_timed();
                 } else {
-                    known.needs = needs;
-                    known.update_needs(None);
+                    let mut next = (*known.local).clone();
+                    next.needs = Arc::new(needs);
+                    known.publish_local(next);
                 }
             }
             Command::TalkView { dir, answer } => {
@@ -1370,7 +1358,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         &notice.text,
                         Noted::of(Kind::RestartResumed).detail(&notice.text),
                     );
-                    known.update_restart_notice(now);
+                    known.retry_flows_if_owed();
+                    known.finish_local(None, now);
                 }
             }
             Command::RestartAgentsPending => {
@@ -1383,7 +1372,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         &notice.text,
                         Noted::of(Kind::RestartResumed).detail(&notice.text),
                     );
-                    known.update_restart_notice(now);
+                    known.retry_flows_if_owed();
+                    known.finish_local(None, now);
                 }
             }
             Command::WorktreeForPull {
@@ -1416,10 +1406,12 @@ fn wake(thread: &SyncSender<()>) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Forgotten {
-    statuses: bool,
-    on_github: bool,
+fn replace_if_changed<T: PartialEq>(slice: &mut Arc<T>, value: T) -> bool {
+    if **slice == value {
+        return false;
+    }
+    *slice = Arc::new(value);
+    true
 }
 
 impl Known {
@@ -1460,16 +1452,23 @@ impl Known {
         FollowDirs::new(listed.chain(folders).collect())
     }
 
-    fn forget_dirs(&mut self) -> Forgotten {
+    fn forget_dirs(&mut self, next: &mut Local) -> bool {
         let dirs = self.dirs();
-        let statuses_before = self.statuses.len();
-        let on_github_before = self.on_github.len();
+        let before = self.statuses.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
-        self.on_github.retain(|dir, _| dirs.contains(dir));
-        Forgotten {
-            statuses: self.statuses.len() != statuses_before,
-            on_github: self.on_github.len() != on_github_before,
+        if before == self.statuses.len() {
+            return false;
         }
+        assert!(self.statuses.len() < before);
+        next.git_statuses = Arc::new(self.built_git_statuses());
+        assert_eq!(next.git_statuses.len(), self.statuses.len());
+        let github_before = self.on_github.len();
+        self.on_github
+            .retain(|dir, _| self.statuses.contains_key(dir));
+        if github_before != self.on_github.len() {
+            self.refresh_github(next);
+        }
+        true
     }
 
     fn branch(&self, dir: &Dir) -> Option<&str> {
@@ -2116,8 +2115,8 @@ impl Known {
             sayings: Arc::new(self.sayings.fresh(now)),
             projects: Arc::new(self.built_projects()),
             held_views: Arc::new(self.built_held_views()),
-            watched_reviews: Arc::new(self.watched_reviews.clone()),
-            needs: Arc::new(self.needs.clone()),
+            watched_reviews: Arc::clone(&self.local.watched_reviews),
+            needs: Arc::clone(&self.local.needs),
             restart_notice: self.restart_tracker.fresh(now),
         }
     }
@@ -2476,28 +2475,10 @@ impl Known {
         }
     }
 
-    fn apply_forgotten(&self, next: &mut Local, forgotten: Forgotten) -> bool {
-        let mut changed = false;
-        if forgotten.statuses {
-            let git_statuses = self.built_git_statuses();
-            if git_statuses != *self.local.git_statuses {
-                next.git_statuses = Arc::new(git_statuses);
-                changed = true;
-            }
-        }
-        if forgotten.statuses || forgotten.on_github {
-            let pull_requests = self.built_pull_requests();
-            if pull_requests != *self.local.pull_requests {
-                next.pull_requests = Arc::new(pull_requests);
-                changed = true;
-            }
-            let issues = self.built_issues();
-            if issues != *self.local.issues {
-                next.issues = Arc::new(issues);
-                changed = true;
-            }
-        }
-        changed
+    fn refresh_github(&self, next: &mut Local) -> bool {
+        let pulls = replace_if_changed(&mut next.pull_requests, self.built_pull_requests());
+        let issues = replace_if_changed(&mut next.issues, self.built_issues());
+        pulls || issues
     }
 
     fn update_agents_and_unread(&mut self) {
@@ -2539,90 +2520,49 @@ impl Known {
     fn update_git_status(&mut self, was_absent: bool, branch_changed: bool) {
         self.retry_flows_if_owed();
         let mut next = (*self.local).clone();
-        let mut changed = false;
-        let git_statuses = self.built_git_statuses();
-        if git_statuses != *self.local.git_statuses {
-            next.git_statuses = Arc::new(git_statuses);
-            changed = true;
-        }
+        let mut changed = replace_if_changed(&mut next.git_statuses, self.built_git_statuses());
         if branch_changed {
-            let pull_requests = self.built_pull_requests();
-            if pull_requests != *self.local.pull_requests {
-                next.pull_requests = Arc::new(pull_requests);
-                changed = true;
-            }
-            let issues = self.built_issues();
-            if issues != *self.local.issues {
-                next.issues = Arc::new(issues);
-                changed = true;
-            }
+            changed |= self.refresh_github(&mut next);
         }
         if was_absent || branch_changed {
-            let projects = self.built_projects();
-            if projects != *self.local.projects {
-                next.projects = Arc::new(projects);
-                changed = true;
-            }
+            changed |= replace_if_changed(&mut next.projects, self.built_projects());
         }
         if changed {
             self.publish_local(next);
         }
     }
 
-    fn update_github(&mut self) {
+    fn update_github(&mut self, mut found: BTreeMap<Dir, Found>) {
         self.retry_flows_if_owed();
+        found.retain(|dir, _| self.statuses.contains_key(dir));
+        if found == self.on_github {
+            return;
+        }
+        self.on_github = found;
         let mut next = (*self.local).clone();
-        let mut changed = false;
-        let pull_requests = self.built_pull_requests();
-        if pull_requests != *self.local.pull_requests {
-            next.pull_requests = Arc::new(pull_requests);
-            changed = true;
-        }
-        let issues = self.built_issues();
-        if issues != *self.local.issues {
-            next.issues = Arc::new(issues);
-            changed = true;
-        }
-        let projects = self.built_projects();
-        if projects != *self.local.projects {
-            next.projects = Arc::new(projects);
-            changed = true;
-        }
+        let mut changed = self.refresh_github(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
         if changed {
             self.publish_local(next);
         }
     }
 
     fn update_projects_and_views(&mut self) {
-        let forgotten = self.forget_dirs();
         self.notify_flows();
         let mut next = (*self.local).clone();
-        let mut changed = self.apply_forgotten(&mut next, forgotten);
-        let projects = self.built_projects();
-        if projects != *self.local.projects {
-            next.projects = Arc::new(projects);
-            changed = true;
-        }
-        let held_views = self.built_held_views();
-        if held_views != *self.local.held_views {
-            next.held_views = Arc::new(held_views);
-            changed = true;
-        }
+        let mut changed = self.forget_dirs(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
+        changed |= replace_if_changed(&mut next.held_views, self.built_held_views());
         if changed {
             self.publish_local(next);
         }
     }
 
     fn update_missing(&mut self) {
-        let forgotten = self.forget_dirs();
         self.retry_flows_if_owed();
         let mut next = (*self.local).clone();
-        let mut changed = self.apply_forgotten(&mut next, forgotten);
-        let projects = self.built_projects();
-        if projects != *self.local.projects {
-            next.projects = Arc::new(projects);
-            changed = true;
-        }
+        let mut changed = self.forget_dirs(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
         if changed {
             self.publish_local(next);
         }
@@ -2639,57 +2579,13 @@ impl Known {
         self.publish_local(next);
     }
 
-    fn update_sayings(&mut self, now: SystemTime) {
+    fn update_watched_reviews(&mut self, reviews: Vec<api::WatchedReview>) {
         self.retry_flows_if_owed();
-        self.sayings.prune(now);
-        let fresh = self.sayings.fresh(now);
-        if fresh == *self.local.sayings {
+        if reviews == *self.local.watched_reviews {
             return;
         }
         let mut next = (*self.local).clone();
-        next.sayings = Arc::new(fresh);
-        self.publish_local(next);
-    }
-
-    fn update_watched_reviews(&mut self) {
-        self.retry_flows_if_owed();
-        if self.watched_reviews == *self.local.watched_reviews {
-            return;
-        }
-        let mut next = (*self.local).clone();
-        next.watched_reviews = Arc::new(self.watched_reviews.clone());
-        self.publish_local(next);
-    }
-
-    fn update_needs(&mut self, sayings_at: Option<SystemTime>) {
-        self.retry_flows_if_owed();
-        let fresh_sayings = sayings_at.and_then(|now| {
-            self.sayings.prune(now);
-            let fresh = self.sayings.fresh(now);
-            (fresh != *self.local.sayings).then_some(fresh)
-        });
-        let needs_changed = self.needs != *self.local.needs;
-        if !needs_changed && fresh_sayings.is_none() {
-            return;
-        }
-        let mut next = (*self.local).clone();
-        if needs_changed {
-            next.needs = Arc::new(self.needs.clone());
-        }
-        if let Some(fresh) = fresh_sayings {
-            next.sayings = Arc::new(fresh);
-        }
-        self.publish_local(next);
-    }
-
-    fn update_restart_notice(&mut self, now: SystemTime) {
-        self.retry_flows_if_owed();
-        let fresh = self.restart_tracker.fresh(now);
-        if fresh == self.local.restart_notice {
-            return;
-        }
-        let mut next = (*self.local).clone();
-        next.restart_notice = fresh;
+        next.watched_reviews = Arc::new(reviews);
         self.publish_local(next);
     }
 
@@ -2767,37 +2663,36 @@ impl Known {
         self.flows_owed = owed;
     }
 
-    fn refresh_sayings(&mut self) {
-        self.refresh_sayings_at(SystemTime::now());
+    fn refresh_timed(&mut self) {
+        self.finish_local(None, SystemTime::now());
     }
 
-    fn refresh_sayings_at(&mut self, now: SystemTime) {
-        if self.sayings.is_empty() && self.restart_tracker.is_idle() {
-            assert_eq!(self.local.sayings.as_slice(), []);
-            assert_eq!(self.local.restart_notice, None);
-            return;
-        }
+    fn publish_local(&mut self, next: Local) {
+        self.finish_local(Some(next), SystemTime::now());
+    }
+
+    fn finish_local(&mut self, mut next: Option<Local>, now: SystemTime) {
         self.sayings.prune(now);
-        let fresh = self.sayings.fresh(now);
+        if !self.sayings.matches(&self.local.sayings) {
+            next.get_or_insert_with(|| (*self.local).clone()).sayings =
+                Arc::new(self.sayings.fresh(now));
+        }
         if let Some(notice) = self.restart_tracker.tick(now) {
             journal::say(
                 &notice.text,
                 Noted::of(Kind::RestartResumed).detail(&notice.text),
             );
         }
-        let fresh_restart = self.restart_tracker.fresh(now);
-        if fresh == *self.local.sayings && fresh_restart == self.local.restart_notice {
+        let restart = self.restart_tracker.fresh(now);
+        if restart != self.local.restart_notice {
+            next.get_or_insert_with(|| (*self.local).clone())
+                .restart_notice = restart;
+        }
+        let Some(local) = next else {
             return;
-        }
-        let mut next = (*self.local).clone();
-        if fresh != *self.local.sayings {
-            next.sayings = Arc::new(fresh);
-        }
-        next.restart_notice = fresh_restart;
-        self.publish_local(next);
-    }
-
-    fn publish_local(&mut self, local: Local) {
+        };
+        assert!(self.sayings.matches(&local.sayings));
+        assert_eq!(local.unread as usize, local.unread_files.len());
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
             for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
                 journal::say(&said, noted);
@@ -2817,12 +2712,12 @@ impl Known {
     }
 
     fn now_all(&mut self) -> AllSnapshot {
-        self.refresh_sayings();
+        self.refresh_timed();
         self.all_snapshot()
     }
 
     fn now_local(&mut self) -> LocalSnapshot {
-        self.refresh_sayings();
+        self.refresh_timed();
         self.local_snapshot()
     }
 
@@ -2831,7 +2726,7 @@ impl Known {
         asked: HostVersion,
         decision: oneshot::Sender<WatchDecision<AllSnapshot>>,
     ) {
-        self.refresh_sayings();
+        self.refresh_timed();
         if asked != self.versions.all() {
             let _ = decision.send(WatchDecision::Now(self.all_snapshot()));
             return;
@@ -2856,7 +2751,7 @@ impl Known {
         asked: LocalVersion,
         decision: oneshot::Sender<WatchDecision<LocalSnapshot>>,
     ) {
-        self.refresh_sayings();
+        self.refresh_timed();
         if asked != self.versions.local() {
             let _ = decision.send(WatchDecision::Now(self.local_snapshot()));
             return;
@@ -4803,6 +4698,33 @@ osc_7501_app = "opencode"
     }
 
     #[test]
+    fn an_unrelated_update_expires_sayings_and_restart_notices_before_waking_watchers() {
+        let mut known = Known::new();
+        let at = UNIX_EPOCH + Duration::from_hours(1);
+        known.sayings.take(ToSay::Stop, at);
+        let outcome = crate::restart::SideOutcome {
+            resumed: 1,
+            failed: Vec::new(),
+        };
+        assert!(known.restart_tracker.agents_done(outcome, at).is_some());
+        known.finish_local(None, at);
+        assert_eq!(known.local.sayings.len(), 1);
+        assert!(known.local.restart_notice.is_some());
+
+        let before = known.versions.local();
+        let (watch, mut woken) = oneshot::channel();
+        known.waiters.push_local(watch);
+        known.update_watched_reviews(vec![api::WatchedReview::default()]);
+
+        let snapshot = woken.try_recv().unwrap();
+        assert_eq!(snapshot.version.seq(), before.seq() + 1);
+        assert_eq!(snapshot.local.watched_reviews.len(), 1);
+        assert!(snapshot.local.sayings.is_empty());
+        assert!(snapshot.local.restart_notice.is_none());
+        assert_eq!(*snapshot.local, known.built_local(SystemTime::now()));
+    }
+
+    #[test]
     fn stale_sayings_expire_on_refresh_pruning_storage_and_waking_local_watchers() {
         use crate::remote::Line;
 
@@ -4822,8 +4744,7 @@ osc_7501_app = "opencode"
         }))
         .unwrap();
         known.sayings.take(said, at);
-        let local = known.built_local(at);
-        known.publish_local(local);
+        known.finish_local(None, at);
         assert_eq!(known.local.sayings.len(), 1);
         assert!(!known.sayings.is_empty());
 
@@ -4832,7 +4753,7 @@ osc_7501_app = "opencode"
         known.waiters.push_local(watch_tx);
 
         let expired_at = at + crate::sayings::STALE + Duration::from_secs(1);
-        known.refresh_sayings_at(expired_at);
+        known.finish_local(None, expired_at);
 
         assert!(known.sayings.is_empty());
         assert_eq!(known.local.sayings.as_slice(), []);
@@ -4842,7 +4763,7 @@ osc_7501_app = "opencode"
         assert_eq!(woken.local.sayings.as_slice(), []);
 
         let seq_after = known.versions.all().seq();
-        known.refresh_sayings_at(expired_at + Duration::from_secs(5));
+        known.finish_local(None, expired_at + Duration::from_secs(5));
         assert_eq!(known.versions.all().seq(), seq_after);
     }
 
@@ -5269,7 +5190,7 @@ osc_7501_app = "opencode"
         };
 
         let mut known = Known::new();
-        let now = UNIX_EPOCH + Duration::from_hours(2);
+        let now = SystemTime::now();
         let check = |known: &Known| {
             assert_eq!(*known.local, known.built_local(now));
         };
@@ -5398,8 +5319,8 @@ osc_7501_app = "opencode"
         );
         let found = Found::of("feat-1".to_owned(), Some(pr), Some(issue)).unwrap();
         let before_github = Arc::clone(&known.local);
-        known.on_github = BTreeMap::from([(wt_a.clone(), found)]);
-        known.update_github();
+        let github = BTreeMap::from([(wt_a.clone(), found)]);
+        known.update_github(github.clone());
         check(&known);
         assert_eq!(known.local.pull_requests.len(), 1);
         assert_eq!(known.local.issues.len(), 1);
@@ -5554,17 +5475,17 @@ osc_7501_app = "opencode"
         }))
         .unwrap();
         known.sayings.take(said, now);
-        known.update_sayings(now);
+        known.finish_local(None, now);
         check(&known);
         assert!(Arc::ptr_eq(&before_say.projects, &known.local.projects));
         assert!(Arc::ptr_eq(&before_say.agents, &known.local.agents));
 
         let before_watched = Arc::clone(&known.local);
-        known.watched_reviews = vec![api::WatchedReview {
+        known.update_watched_reviews(vec![api::WatchedReview {
             pr_url: "https://github.com/owner/lune/pull/42".to_owned(),
             ..api::WatchedReview::default()
-        }];
-        known.update_watched_reviews();
+        }]);
+        assert_eq!(known.local.watched_reviews.len(), 1);
         check(&known);
         assert!(Arc::ptr_eq(&before_watched.projects, &known.local.projects));
         assert!(Arc::ptr_eq(&before_watched.sayings, &known.local.sayings));
@@ -5582,6 +5503,16 @@ osc_7501_app = "opencode"
         known.update_missing();
         check(&known);
         assert!(!known.statuses.contains_key(&wt_a));
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.update_github(github);
+        assert!(!known.on_github.contains_key(&wt_a));
+        known.missing.clear();
+        known.update_missing();
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 0));
+        known.update_git_status(true, true);
+        check(&known);
         assert!(known.local.pull_requests.is_empty());
         assert!(known.local.issues.is_empty());
 
