@@ -106,8 +106,11 @@ fn read(
     };
     let failed = |error: ptts::Error| format!("the voice failed: {error}");
     let rate = synth.sample_rate();
-    let mut speaker = Speaker::open(rate, quiet.clone(), echo)?;
     let mut tempo = Tempo::new(rate)?;
+    if !quiet.ready() {
+        return Ok(());
+    }
+    let mut speaker = Speaker::open(rate, quiet.clone(), echo)?;
     for samples in synth.stream(text).map_err(failed)? {
         for block in samples
             .map_err(failed)?
@@ -134,6 +137,7 @@ struct Tempo {
 impl Tempo {
     fn new(rate: u32) -> Result<Self, String> {
         let stream = SonicStream::new(rate, 1).map_err(|error| error.to_string())?;
+        assert!(rate >= BLOCKS_PER_SECOND);
         Ok(Self {
             stream,
             started: false,
@@ -141,6 +145,8 @@ impl Tempo {
     }
 
     fn push(&mut self, samples: &[f32], speed: f32, play: impl FnOnce(&[f32])) {
+        assert!(speed.is_finite());
+        assert!(speed > 0.0);
         if !self.started && (speed - 1.0).abs() < f32::EPSILON {
             play(samples);
             return;

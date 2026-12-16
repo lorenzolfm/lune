@@ -18,7 +18,7 @@ use luned::{FolderNames, folder};
 use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
-use crate::aloud::{Change, Control, NothingToRead, Speed};
+use crate::aloud::{Change, Control, NothingToRead, Percent};
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 use crate::notices::{Level, Standing};
@@ -158,7 +158,8 @@ enum FromHolder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FromVoiceHolder {
     NothingToRead,
-    Speed(u8),
+    Speed(Percent),
+    SpeedUnsaved(Percent),
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -262,7 +263,8 @@ impl FromVoiceHolder {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "nothing-to-read" => FromVoiceHolder::NothingToRead,
-            "speed" => FromVoiceHolder::Speed(Speed::parse(words.next()?)?),
+            "speed" => FromVoiceHolder::Speed(Percent::parse(words.next()?)?),
+            "speed-unsaved" => FromVoiceHolder::SpeedUnsaved(Percent::parse(words.next()?)?),
             _ => return None,
         };
         words.next().is_none().then_some(line)
@@ -271,7 +273,10 @@ impl FromVoiceHolder {
     fn said(self) -> String {
         match self {
             FromVoiceHolder::NothingToRead => "nothing-to-read\n".to_owned(),
-            FromVoiceHolder::Speed(percent) => format!("speed {percent}\n"),
+            FromVoiceHolder::Speed(percent) => format!("speed {}\n", percent.value()),
+            FromVoiceHolder::SpeedUnsaved(percent) => {
+                format!("speed-unsaved {}\n", percent.value())
+            }
         }
     }
 }
@@ -927,12 +932,16 @@ fn talk_voice(
         let (gone, events) = (Arc::clone(&gone), events.clone());
         thread::spawn(move || {
             for line in lines(reads, FromVoiceHolder::parse) {
-                let message = match line {
-                    FromVoiceHolder::NothingToRead => NothingToRead.to_string(),
-                    FromVoiceHolder::Speed(percent) => Speed::notice(percent),
+                let (level, message) = match line {
+                    FromVoiceHolder::NothingToRead => (Level::Info, NothingToRead.to_string()),
+                    FromVoiceHolder::Speed(percent) => (Level::Info, percent.notice()),
+                    FromVoiceHolder::SpeedUnsaved(percent) => (
+                        Level::Warn,
+                        format!("{}, could not save it for next time", percent.notice()),
+                    ),
                 };
                 let event = Event::Notice(
-                    Level::Info,
+                    level,
                     Said::new(message).expect("a voice reply is non-empty"),
                 );
                 if events.send(event).is_err() {
@@ -1126,6 +1135,7 @@ mod tests {
             "nothing-to-read x",
             "speed 42",
             "speed 100 125",
+            "speed-unsaved 0",
             "voiceless",
         ] {
             assert_eq!(FromVoiceHolder::parse(text), None, "{text:?}");
@@ -1324,8 +1334,18 @@ mod tests {
             });
             assert_eq!(received, (number, control));
         }
-        peers.reply(number, FromVoiceHolder::Speed(125));
+        let percent = Percent::parse("125").unwrap();
+        peers.reply(number, FromVoiceHolder::Speed(percent));
         assert_eq!(note(&clicked), "Reading speed 1.25x");
+        peers.reply(number, FromVoiceHolder::SpeedUnsaved(percent));
+        let warning = clicked.wait_first(patience, "speed warning", |event| match event {
+            Event::Notice(Level::Warn, note) => Some(String::from(note)),
+            _ => None,
+        });
+        assert_eq!(
+            warning,
+            "Reading speed 1.25x, could not save it for next time"
+        );
     }
 
     #[cfg(feature = "voice")]

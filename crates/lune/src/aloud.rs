@@ -26,7 +26,7 @@ use crate::voiced::{Echo, Voiced};
 
 mod speed;
 
-pub use speed::{Change, Speed};
+pub use speed::{Change, Percent, Speed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Control {
@@ -711,7 +711,7 @@ impl Aloud {
 
     fn keep_held(&self) {
         self.held
-            .store(self.dictating || self.queue.paused, Ordering::Relaxed);
+            .store(self.dictating || self.queue.paused, Ordering::Release);
     }
 
     #[must_use]

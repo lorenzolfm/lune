@@ -127,14 +127,20 @@ what it heard into Talk's terminal through luned's Answer, keeps the mic closed
 while Talk's agent works, listens for "stop" or (when `interrupt` is on, by
 default on macOS with echo cancellation) your voice cutting over the reading to
 stop it and take the next turn, and listens again once the reading ends.
-A manual pause closes the hands-free mic. The speaker outputs silence and
-keeps the queued samples until both the pause and any dictation have ended.
+A manual pause drops the hands-free listener immediately, so events from
+that listener cannot interrupt a resumed reading. Playback keeps the queued
+samples until both the pause and any dictation have ended. On macOS the
+speaker releases its share of VoiceProcessingIO during the hold so the
+shared audio unit can shut down when the listener closes.
 
 The window holding `voice.lock` keeps the reading speed as a percentage in
-`reading-speed` under the state directory. Its voice worker checks that speed
-every 20 ms of synthesized audio. Sonic adjusts the duration before the
-speaker converts to the device sample rate, so the interruption detector
-measures the sound that actually plays.
+`reading-speed` under the state directory. It replaces the file atomically
+and tells the requesting window if the change could only be applied for
+this session. The file and socket readers accept the same six percentages,
+75 through 200 in steps of 25. The voice worker checks the speed every
+20 ms of synthesized audio. Sonic adjusts the duration before the speaker
+converts to the device sample rate, so the interruption detector measures
+the sound that actually plays.
 
 ## Inside luned
 

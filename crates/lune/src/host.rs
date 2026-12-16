@@ -6977,6 +6977,9 @@ impl App {
         if relists {
             self.relist();
         }
+        if self.aloud.as_ref().is_some_and(Aloud::paused) {
+            self.hands_free.ear = None;
+        }
         dirty |= self.leave_gone_making(now.system);
         dirty |= self.settle();
         if dirty {
@@ -7757,8 +7760,7 @@ impl App {
             self.left_insert.take()
         };
         let key = self.repeats.read(*key, now.steady);
-        let key = self.aloud_repeats.read(key, now.steady);
-        let key = &self.toggle_repeats.read(key, now.steady);
+        let key = &self.aloud_repeats.read(key, now.steady);
         if let Some(Over::Dictation(dictation, _)) = &mut self.over {
             return match dictation.key(key, now.steady) {
                 dictation::Keyed::Nothing => false,
@@ -7993,7 +7995,7 @@ impl App {
         }
         match normal_always_chord(chord) {
             Some(NormalAlwaysChord::ControlAloud(control)) => {
-                if press_kind == PressKind::Repeat {
+                if self.toggle_repeats.read(*key, now.steady).kind == KeyEventKind::Repeat {
                     return dirty;
                 }
                 return self.control_aloud(control) | dirty;
@@ -12121,22 +12123,26 @@ impl App {
             Control::Stop => aloud.press(aloud::Button::Stop),
             Control::Speed(change) => {
                 let percent = aloud.speed.change(change);
+                let saved = self.state_folder.as_ref().map_or_else(
+                    || Err(state::Unset.to_string()),
+                    |folder| percent.keep(folder),
+                );
                 if let Some(from) = from {
-                    self.desktop
-                        .voice_reply(from, peers::FromVoiceHolder::Speed(percent));
+                    let reply = match saved {
+                        Ok(()) => peers::FromVoiceHolder::Speed(percent),
+                        Err(_) => peers::FromVoiceHolder::SpeedUnsaved(percent),
+                    };
+                    self.desktop.voice_reply(from, reply);
                 }
-                if let Some(folder) = &self.state_folder
-                    && let Err(why) = aloud::Speed::keep(folder, percent)
-                {
+                if let Err(why) = saved {
                     self.sidebar.notify(
                         Level::Warn,
-                        format!("{}, could not save: {why}", aloud::Speed::notice(percent)),
+                        format!("{}, could not save: {why}", percent.notice()),
                     );
                     return true;
                 }
                 if from.is_none() {
-                    self.sidebar
-                        .notify(Level::Info, aloud::Speed::notice(percent));
+                    self.sidebar.notify(Level::Info, percent.notice());
                     return true;
                 }
             }
@@ -12247,12 +12253,10 @@ impl App {
     }
 
     fn hears_hands_free(&self, number: NonZeroU64) -> bool {
-        !self.aloud.as_ref().is_some_and(Aloud::paused)
-            && self
-                .hands_free
-                .ear
-                .as_ref()
-                .is_some_and(|ear| ear.number == number)
+        self.hands_free
+            .ear
+            .as_ref()
+            .is_some_and(|ear| ear.number == number)
     }
 
     #[must_use]
@@ -21863,6 +21867,8 @@ diff --git a/src/two.rs b/src/two.rs\n\
             (KeyCode::Char('l'), KeyModifiers::CONTROL),
             (KeyCode::Char('q'), KeyModifiers::CONTROL),
             (KeyCode::Char('a'), KeyModifiers::ALT),
+            aloud::TOGGLE,
+            aloud::TOGGLE,
             (KeyCode::Char('='), KeyModifiers::ALT),
             (KeyCode::Char('-'), KeyModifiers::ALT),
         ];
@@ -21944,6 +21950,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             dictation::KEY,
             aloud::KEY,
             aloud::TOGGLE,
+            aloud::TOGGLE,
             aloud::STOPS,
             (KeyCode::Char('a'), KeyModifiers::ALT),
             GROW,
@@ -21963,10 +21970,10 @@ diff --git a/src/two.rs b/src/two.rs\n\
             );
             assert!(app.over.is_none());
             assert!(app.sidebar.floating().is_none());
-            let keys = app.shown().take_unsent_keys();
+            let expected = crate::attached::key_said(&KeyEvent::new(code, modifiers)).unwrap();
             assert_eq!(
-                keys.len(),
-                1,
+                app.shown().take_unsent_keys(),
+                [expected],
                 "{code:?} {modifiers:?} reaches the locked terminal"
             );
         }
@@ -23879,6 +23886,72 @@ diff --git a/src/two.rs b/src/two.rs\n\
         next.state_folder = Some(state::Folder::at(state.path().to_owned()));
         take_voice(&mut next, state.path(), now);
         assert!((next.aloud.as_ref().unwrap().speed.factor() - 1.25).abs() < f32::EPSILON);
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn a_peer_hears_when_its_speed_only_applies_to_this_session() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        std::fs::create_dir(state.path().join("reading-speed")).unwrap();
+        let (holder, mut peer) = UnixStream::pair().unwrap();
+        let voiced = voiced::VOICE.unwrap();
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Peer(
+                voiced,
+                1,
+                peers::VoicePeered::Came(holder),
+            )),
+            now,
+        );
+        app.handle_at(
+            Event::ControlAloud {
+                voiced,
+                from: 1,
+                control: Control::Speed(aloud::Change::Faster),
+            },
+            now,
+        );
+        assert!((app.aloud.as_ref().unwrap().speed.factor() - 1.25).abs() < f32::EPSILON);
+        assert!(
+            app.sidebar
+                .notices()
+                .newest()
+                .unwrap()
+                .contains("could not save")
+        );
+        drop(app);
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "speed-unsaved 125\n");
+    }
+
+    #[cfg(feature = "voice")]
+    #[test]
+    fn resuming_before_the_next_tick_discards_events_from_the_old_mic() {
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        take_voice(&mut app, state.path(), now);
+        let quiet = app.aloud.as_mut().unwrap().test_reading();
+        let number = hands_free_listening(&mut app, Mic::Over);
+        for chord in [aloud::TOGGLE, aloud::KEY] {
+            let key = KeyEvent::new(chord.0, chord.1);
+            app.handle_at(Event::Input(Input::Key(key)), now);
+        }
+        assert!(!quiet.held.load(Ordering::Relaxed));
+        app.handle_at(
+            Event::Spoken {
+                number,
+                spoken: Spoken::CutIn,
+            },
+            now,
+        );
+        assert!(!quiet.cut.load(Ordering::Relaxed));
+        assert!(app.hands_free.ear.is_none());
     }
 
     #[cfg(feature = "voice")]
