@@ -145,11 +145,14 @@ enum RacedOut {
 fn fetched(ran: Ran) -> Fetched {
     match locked_ref(&ran) {
         Some(why) => Fetched::Raced { why },
-        None => Fetched::Answered(
-            ran.answer()
-                .map(drop)
-                .map_err(|why| format!("git fetch: {why}")),
-        ),
+        None => Fetched::Answered(match ran {
+            Ran::Ended { status, .. } if status.success() => Ok(()),
+            Ran::Ended { status, stderr, .. } => Err(format!(
+                "git fetch: {}",
+                git::remote_failure(&stderr, status)
+            )),
+            Ran::Stuck => Err("git fetch: it did not answer in time".to_owned()),
+        }),
     }
 }
 
