@@ -40,6 +40,15 @@
     short() {
       printf '%.7s' "$1"
     }
+    report_run() {
+      local label="$1" status="$2" verdict="$3" url="$4"
+      line run "$verdict, on $label, $url"
+      if [ "$status" != completed ]; then
+        reasons+=("$label has not finished")
+      elif [ "$verdict" != success ]; then
+        reasons+=("$label ended in $verdict")
+      fi
+    }
 
     fields=number,state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository
     shape='[.number, .state, .headRefOid, .headRefName, .baseRefName, .mergeable, .isCrossRepository] | @tsv'
@@ -92,7 +101,7 @@
         reasons+=("the PR's head is not the local one")
       fi
       if [ "$state" = OPEN ] && [ "$mergeable" = CONFLICTING ]; then
-        line head "conflicts with $base, and GitHub starts no run on a conflict"
+        line head "conflicts with $base"
         reasons+=("it conflicts with $base")
       fi
     else
@@ -101,32 +110,41 @@
       line head "$(short "$head")"
     fi
 
-    run=""
-    if [ -z "$pr" ] || [ "$state" != OPEN ]; then
-      run="$(
-        gh run list --commit "$head" --workflow ci.yml --limit 1 \
-          --json databaseId,status,conclusion,event,url \
-          --jq '.[] | [(if .status == "completed" then .conclusion else .status end), .status, .event, .url, .databaseId] | @tsv'
+    garimpo=""
+    if [ -n "$pr" ] && [ "$fork" = false ]; then
+      garimpo="$(
+        PR_REF="refs/pull/$number/head" gh api -X GET "repos/{owner}/{repo}/commits/$head/check-runs" \
+          -F app_id=6198414 -f check_name='garimpo / all' -f filter=all -F per_page=100 --paginate \
+          --jq '.check_runs[] | select(((.output.summary // "") | split("`")[1]) == env.PR_REF)
+            | [.id, .status, (.conclusion // .status), (.details_url // .html_url), .html_url] | @tsv' |
+          sort -k1,1nr | sed -n '1p'
       )"
-    fi
-    if [ -n "$pr" ] && [ -z "$run" ] && [ "$fork" = false ]; then
-      run="$(
-        gh api -X GET "repos/{owner}/{repo}/commits/$head/check-runs" -f check_name='garimpo / all' \
-          --jq 'first(.check_runs[] | select(.app.slug == "garimpo-lorenzolfm") | [(.conclusion // .status), .status, .name, .details_url] | @tsv)'
-      )"
-    fi
-    id=""
-    if [ -z "$run" ]; then
-      line run "none for $(short "$head")"
-      reasons+=("no run exists for this head")
-    else
-      IFS=$'\t' read -r conclusion progress event url id <<<"$run"
-      line run "$conclusion, on $event, $url"
-      if [ "$progress" != completed ]; then
-        reasons+=("the run has not finished")
-      elif [ "$conclusion" != success ]; then
-        reasons+=("the run ended in $conclusion")
+      if [ -n "$garimpo" ]; then
+        IFS=$'\t' read -r _ progress conclusion url check_url <<<"$garimpo"
+        report_run "garimpo / all" "$progress" "$conclusion" "$url"
+        line jobs "$check_url"
       fi
+    fi
+
+    id=""
+    if [ -z "$pr" ] || [ "$state" != OPEN ]; then
+      filters=()
+      if [ -n "$pr" ]; then
+        filters=(--event pull_request --branch "$name")
+      fi
+      run="$(
+        gh run list --commit "$head" --workflow ci.yml --limit 1 "''${filters[@]}" \
+          --json databaseId,status,conclusion,event,url \
+          --jq '.[] | [.databaseId, .status, (if .status == "completed" then .conclusion else .status end), .event, .url] | @tsv'
+      )"
+      if [ -n "$run" ]; then
+        IFS=$'\t' read -r id progress conclusion event url <<<"$run"
+        report_run "$event" "$progress" "$conclusion" "$url"
+      fi
+    fi
+    if [ -z "$garimpo" ] && [ -z "$id" ]; then
+      line run "none for $(short "$head")"
+      reasons+=("no matching CI run for this head")
     fi
 
     if [ "$state" = OPEN ]; then

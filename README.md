@@ -265,6 +265,8 @@ commands, and is the best tour of what they do.
 Garimpo runs the pull request checks. For a contribution from a fork, a
 maintainer needs to review the changes, push them to a branch in this
 repository, and open a pull request from that branch so Garimpo can run.
+Garimpo skips drafts. If you mark a draft ready for review and the check
+is missing, push another commit or close and reopen the pull request.
 The merge requires a passing `garimpo / all`. GitHub Actions builds for ARM
 and macOS, checks the iOS app when its inputs change, and builds the release
 on pushes to `main`.
