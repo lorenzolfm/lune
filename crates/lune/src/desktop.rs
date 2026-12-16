@@ -499,12 +499,12 @@ impl Desktop {
         }
     }
 
-    pub fn nothing_to_read(&mut self, number: u64) {
+    pub fn voice_reply(&mut self, number: u64, reply: peers::FromVoiceHolder) {
         match &mut self.voice {
             Voice::Holder {
                 listening: Listening::Bound { peers, .. },
                 ..
-            } => peers.nothing_to_read(number),
+            } => peers.reply(number, reply),
             Voice::Holder {
                 listening: Listening::Unbound { .. },
                 ..

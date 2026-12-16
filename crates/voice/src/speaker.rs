@@ -22,11 +22,81 @@ pub struct Quiet {
     pub held: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Playback {
+    Playing,
+    Held,
+    Cut,
+}
+
+impl Quiet {
+    fn playback(&self) -> Playback {
+        let held = self.held.load(Ordering::Acquire);
+        if self.cut.load(Ordering::Relaxed) {
+            Playback::Cut
+        } else if held {
+            Playback::Held
+        } else {
+            Playback::Playing
+        }
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        loop {
+            match self.playback() {
+                Playback::Cut => return false,
+                Playback::Held => thread::sleep(LOOK),
+                Playback::Playing => return true,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Feed {
-    pub(crate) samples: Mutex<VecDeque<f32>>,
-    pub(crate) taken: AtomicU64,
+    samples: Mutex<VecDeque<f32>>,
+    taken: AtomicU64,
+    callback_samples_max: AtomicU64,
     pub(crate) failed: Mutex<Option<String>>,
+}
+
+impl Feed {
+    fn ahead_samples(&self, rate: u64, ahead: Duration) -> u64 {
+        if ahead.is_zero() {
+            return 0;
+        }
+        let target = rate * ahead.as_millis() as u64 / 1000;
+        target.max(self.callback_samples_max.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn render<T: SizedSample + FromSample<f32>>(
+        &self,
+        quiet: &Quiet,
+        samples: &mut [T],
+    ) -> f32 {
+        self.callback_samples_max
+            .fetch_max(samples.len() as u64, Ordering::Relaxed);
+        if quiet.playback() != Playback::Playing {
+            samples.fill(0.0_f32.to_sample::<T>());
+            return 0.0;
+        }
+        let mut waiting = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = waiting.len().min(samples.len());
+        let (playing, silence) = samples.split_at_mut(taken);
+        let mut sum_sq = 0.0f32;
+        for (sample, value) in playing.iter_mut().zip(waiting.drain(..taken)) {
+            sum_sq += value * value;
+            *sample = value.to_sample::<T>();
+        }
+        drop(waiting);
+        self.taken.fetch_add(taken as u64, Ordering::Relaxed);
+        silence.fill(0.0_f32.to_sample::<T>());
+        if samples.is_empty() {
+            0.0
+        } else {
+            (sum_sq / samples.len() as f32).sqrt()
+        }
+    }
 }
 
 enum SpeakerStream {
@@ -35,17 +105,18 @@ enum SpeakerStream {
         _guard: CpalGuard,
     },
     #[cfg(target_os = "macos")]
-    Vpio(
-        #[expect(
-            dead_code,
-            reason = "held to keep the voice processing output lease open"
-        )]
-        crate::echo::OutputLease,
-    ),
+    Vpio {
+        echo: Echo,
+        lease: Option<crate::echo::OutputLease>,
+    },
 }
 
 pub struct Speaker {
-    _stream: SpeakerStream,
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(dead_code, reason = "keeps the output stream open")
+    )]
+    stream: SpeakerStream,
     feed: Arc<Feed>,
     quiet: Quiet,
     up: Up,
@@ -61,11 +132,15 @@ impl Speaker {
         let feed = Arc::new(Feed::default());
         #[cfg(target_os = "macos")]
         if echo.wants_cancel()
-            && let Ok((lease, out_rate)) = echo.attach_vpio_output(Arc::clone(&feed), quiet.clone())
+            && let Ok((lease, out_rate)) =
+                echo.attach_vpio_output(Arc::clone(&feed), quiet.clone(), None)
         {
             let up = Up::new(rate, out_rate, 1);
             return Ok(Speaker {
-                _stream: SpeakerStream::Vpio(lease),
+                stream: SpeakerStream::Vpio {
+                    echo: echo.clone(),
+                    lease: Some(lease),
+                },
                 feed,
                 quiet,
                 up,
@@ -95,7 +170,7 @@ impl Speaker {
         let channels = u64::from(config.channels().max(1));
         let rate = u64::from(config.sample_rate()) * channels;
         Ok(Speaker {
-            _stream: SpeakerStream::Cpal {
+            stream: SpeakerStream::Cpal {
                 _stream: stream,
                 _guard: guard,
             },
@@ -115,13 +190,14 @@ impl Speaker {
         self.up.push(samples, &mut waiting);
     }
 
-    pub fn wait(&self, ahead: Duration) -> Result<bool, String> {
-        let most = self.rate * ahead.as_millis() as u64 / 1000;
+    pub fn wait(&mut self, ahead: Duration) -> Result<bool, String> {
         let (mut last, mut moved) = (self.feed.taken.load(Ordering::Relaxed), Instant::now());
         loop {
-            if self.quiet.cut.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
+            let held = match self.quiet.playback() {
+                Playback::Cut => return Ok(false),
+                Playback::Held => true,
+                Playback::Playing => false,
+            };
             let failed = self
                 .feed
                 .failed
@@ -131,17 +207,28 @@ impl Speaker {
             if let Some(why) = failed {
                 return Err(why);
             }
+            #[cfg(target_os = "macos")]
+            if let SpeakerStream::Vpio { echo, lease } = &mut self.stream {
+                sync_output(lease, held, || {
+                    echo.attach_vpio_output(
+                        Arc::clone(&self.feed),
+                        self.quiet.clone(),
+                        Some(self.rate),
+                    )
+                    .map(|(output, _)| output)
+                })?;
+            }
             let left = self
                 .feed
                 .samples
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .len();
-            if left as u64 <= most {
+            if !held && left as u64 <= self.feed.ahead_samples(self.rate, ahead) {
                 return Ok(true);
             }
             let taken = self.feed.taken.load(Ordering::Relaxed);
-            if taken != last || self.quiet.held.load(Ordering::Relaxed) {
+            if taken != last || held {
                 (last, moved) = (taken, Instant::now());
             } else if moved.elapsed() >= STALLED {
                 return Err("the speakers have stopped taking sound".to_owned());
@@ -149,6 +236,21 @@ impl Speaker {
             thread::sleep(LOOK);
         }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sync_output<L>(
+    lease: &mut Option<L>,
+    held: bool,
+    attach: impl FnOnce() -> Result<L, String>,
+) -> Result<(), String> {
+    if held {
+        *lease = None;
+    } else if lease.is_none() {
+        *lease = Some(attach()?);
+    }
+    assert_eq!(lease.is_none(), held);
+    Ok(())
 }
 
 fn default_output() -> Result<Device, String> {
@@ -198,26 +300,7 @@ where
     let stream = device.build_output_stream(
         config.config(),
         move |samples: &mut [T], _: &_| {
-            let silent = quiet.cut.load(Ordering::Relaxed) || quiet.held.load(Ordering::Relaxed);
-            let mut waiting = playing
-                .samples
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut taken = 0;
-            let mut sum_sq = 0.0f32;
-            for sample in samples.iter_mut() {
-                let next = if silent { None } else { waiting.pop_front() };
-                taken += u64::from(next.is_some());
-                let value = next.unwrap_or(0.0);
-                sum_sq += value * value;
-                *sample = value.to_sample::<T>();
-            }
-            playing.taken.fetch_add(taken, Ordering::Relaxed);
-            let rms = if samples.is_empty() {
-                0.0
-            } else {
-                (sum_sq / samples.len() as f32).sqrt()
-            };
+            let rms = playing.render(&quiet, samples);
             meter.record_rms(rms);
         },
         move |error| {
@@ -270,6 +353,77 @@ impl Up {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_releases_the_shared_audio_unit_until_resume() {
+        let output = Arc::new(());
+        let mut lease = Some(Arc::clone(&output));
+        sync_output(&mut lease, true, || unreachable!()).unwrap();
+        assert_eq!(Arc::strong_count(&output), 1);
+        sync_output(&mut lease, true, || unreachable!()).unwrap();
+        assert!(sync_output(&mut lease, false, || Err("unavailable".to_owned())).is_err());
+        assert!(lease.is_none());
+        sync_output(&mut lease, false, || Ok(Arc::clone(&output))).unwrap();
+        sync_output(&mut lease, false, || unreachable!()).unwrap();
+        assert_eq!(Arc::strong_count(&output), 2);
+    }
+
+    #[test]
+    fn the_queue_covers_a_large_device_callback_but_drains_to_zero_at_the_end() {
+        let feed = Feed::default();
+        let quiet = Quiet::default();
+        let ahead = Duration::from_millis(60);
+        assert_eq!(feed.ahead_samples(48_000, ahead), 2_880);
+        feed.samples.lock().unwrap().push_back(0.5);
+        let mut out = [0.5_f32; 4096];
+        let rms = feed.render(&quiet, &mut out);
+        assert_eq!(rms.to_bits(), (0.5_f32 / 64.0).to_bits());
+        assert_eq!(out[0], 0.5);
+        assert_eq!(out[1..], [0.0; 4095]);
+        assert_eq!(feed.taken.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.ahead_samples(48_000, ahead), 4096);
+        assert_eq!(feed.ahead_samples(48_000, Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn releasing_a_hold_cannot_restart_a_stopped_reading() {
+        let feed = Feed::default();
+        feed.samples.lock().unwrap().push_back(0.75);
+        let quiet = Quiet::default();
+        quiet.held.store(true, Ordering::Release);
+        assert_eq!(quiet.playback(), Playback::Held);
+        quiet.cut.store(true, Ordering::Relaxed);
+        assert!(!quiet.ready());
+        quiet.held.store(false, Ordering::Release);
+        assert_eq!(quiet.playback(), Playback::Cut);
+        let mut out = [0_u16; 1];
+        assert_eq!(feed.render(&quiet, &mut out).to_bits(), 0);
+        assert_eq!(out, [32_768]);
+        assert_eq!(feed.taken.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_hold_outputs_silence_and_resumes_on_the_very_next_sample() {
+        let feed = Feed::default();
+        let quiet = Quiet::default();
+        feed.samples
+            .lock()
+            .unwrap()
+            .extend([0.5, 0.25, -0.5, -0.25]);
+        let mut out = [0.0_f32; 2];
+        let _ = feed.render(&quiet, &mut out);
+        assert_eq!(out, [0.5, 0.25]);
+        quiet.held.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_eq!(feed.render(&quiet, &mut out).to_bits(), 0);
+            assert_eq!(out, [0.0; 2]);
+            assert_eq!(feed.taken.load(Ordering::Relaxed), 2);
+        }
+        quiet.held.store(false, Ordering::Relaxed);
+        let _ = feed.render(&quiet, &mut out);
+        assert_eq!(out, [-0.5, -0.25]);
+        assert_eq!(feed.taken.load(Ordering::Relaxed), 4);
+    }
 
     fn up(from: u32, to: u32, channels: u16, samples: &[f32]) -> Vec<f32> {
         let mut taken = VecDeque::new();

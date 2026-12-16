@@ -2932,8 +2932,14 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
-            Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
+            Action::ReadAloud
+            | Action::PauseAloud
+            | Action::StopAloud
+            | Action::ReadFaster
+            | Action::ReadSlower
+            | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
             Action::ShowTabs => {
                 if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
@@ -6105,6 +6111,7 @@ const fn mode_chord_covered(action: Action) -> bool {
             | Action::Grow
             | Action::Shrink
             | Action::ReadAloud
+            | Action::PauseAloud
             | Action::StopAloud
             | Action::Dictate
     )
@@ -6194,6 +6201,7 @@ impl AllKeys {
             chord_row(actions::GROW, "Layout: Grow (Normal)"),
             chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
+            chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),

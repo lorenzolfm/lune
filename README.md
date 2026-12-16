@@ -33,8 +33,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   `Talk` › `Speak answers` (`Space k s`) on, each answer is read aloud as it
   finishes, without its links and long ids. Talk's agent is told so on every
   turn and answers for listening: short, the most important thing first. A
-  long answer is read up to about 55 seconds, then "the rest is on screen". A
-  key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
+  long answer is cut off after about 55 seconds at normal speed with "the rest
+  is on screen". A key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
   (`Space k h`) talks back and forth with no keys, whatever view is on screen:
   the lune that reads aloud listens, sends what you said to Talk when you stop,
   closes the mic while Talk works, and listens again once its answer is read.
@@ -173,6 +173,26 @@ Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 (to interrupt Claude or leave vim's insert mode), press `Esc Esc` quickly: the
 second `Esc` within 300 ms goes to the view you just left and puts you back in
 Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
+
+### Reading aloud
+
+Use `Alt u` to read a selection or the brief. During a reading, `Alt u` pauses
+and resumes it. The **Voice** menu (`Space v`) and **Voice** in `Cmd+K` also
+control Talk answers and anything queued with `lune say`.
+
+| Command | Menu keys | Normal mode shortcut |
+| --- | --- | --- |
+| Read aloud | `Space v r` | `Alt u` (also in Insert) |
+| Pause or resume reading | `Space v p` | `Alt p` |
+| Stop reading | `Space v s` | `Alt Shift u` |
+| Read faster | `Space v f` | |
+| Read slower | `Space v l` | |
+| Normal reading speed | `Space v n` | |
+
+Pause keeps your place and closes the hands-free mic until you resume or
+stop. Stop clears the queue. Speed changes in steps of 0.25× from 0.75× to
+2× without changing pitch. The new speed applies during the current reading
+and lune remembers it after a restart.
 
 ### Navigation and selection
 
