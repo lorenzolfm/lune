@@ -3068,6 +3068,11 @@ impl Layouts {
             terminals.len() <= VIEWS_MAX,
             "at most {VIEWS_MAX} views are kept"
         );
+        if let Some(terminal) = terminals.iter().find(|&&id| self.awaiting.closes(id)) {
+            return Err(Failed::Stale(format!(
+                "terminal {terminal} is already closing"
+            )));
+        }
         let shuts = terminals.iter().map(|it| self.shut_of(*it)).collect();
         let call = self.calls.shut(shuts);
         call.ok_or_else(|| Failed::Unclosed(calls::UNCALLED.to_owned()))
@@ -9135,6 +9140,76 @@ mod tests {
                 "{how}: a step in the terminal made since runs on"
             );
         }
+    }
+
+    #[test]
+    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let wake = || mpsc::sync_channel(1).0;
+        let core = core::start(core::Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        let root = Dir::parse("/w").unwrap();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(root, listed, Some(branch));
+        let folder = spot.place();
+        let made = layouts
+            .store
+            .change(Change::Start { spot, name: None })
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("starting in a clone makes a worktree: {made:?}");
+        };
+        let original = layouts.layout(worktree).unwrap().last_focus().unwrap();
+        let flow = layouts.store.fresh_terminal().unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::new(flow, folder, Runs::Shell)),
+                placed: Placed::Tab,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+
+        layouts.heard(Command::CloseFlowView(flow.view()));
+        let (&flow_call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree,
+                seen: BTreeSet::from([original, flow.view()]),
+            },
+            answer,
+        });
+        let calls_sent = layouts.calls.out();
+        layouts.heard_answer(Answer::Closed(flow_call, Ok(true)));
+        if let Some((&call, closing)) = layouts.awaiting.shutting.first_key_value() {
+            let found = closing
+                .terminals()
+                .iter()
+                .map(|terminal| *terminal != flow)
+                .collect();
+            layouts.heard_answer(Answer::Shut(call, Closed::All(found)));
+        }
+        let refused = tonic::Status::from(result.try_recv().unwrap().unwrap_err());
+        assert_eq!(refused.code(), tonic::Code::Aborted, "{refused}");
+        assert_eq!(calls_sent, 1, "only the flow close went to the mux");
+        let remaining: Vec<_> = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .map(|terminal| terminal.id().view())
+            .collect();
+        assert_eq!(remaining, [original]);
     }
 
     #[test]
