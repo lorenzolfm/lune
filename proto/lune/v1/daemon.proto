@@ -1150,19 +1150,9 @@ message ChangeProjectsRequest {
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
-    PrepareShip prepare_ship = 23;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
-
-  message PrepareShip {
-    string folder = 1;
-    oneof target {
-      google.protobuf.Empty start = 2;
-      google.protobuf.Empty join = 3;
-      string pull = 4;
-    }
-  }
 
   message AddProject {
     string dir = 1;
@@ -1179,17 +1169,20 @@ message ChangeProjectsRequest {
   message Start {
     string folder = 1;
     optional string name = 2;
+    bool prepare_ship = 3;
   }
 
   message Join {
     string folder = 1;
     Opens opens = 2;
+    bool prepare_ship = 3;
   }
 
   message Pull {
     string folder = 1;
     string name = 2;
     Argv agent = 3;
+    bool prepare_ship = 4;
   }
 
   message RenameProject {

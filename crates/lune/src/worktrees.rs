@@ -13,13 +13,12 @@ use lune_domain::rows::{self, Holds, Project};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
-use luned::api::change_projects_request::prepare_ship::Target;
+use luned::api::change_projects_request::RenameProject;
 use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
 use luned::api::change_projects_request::{
     Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
 };
 use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
-use luned::api::change_projects_request::{PrepareShip, RenameProject};
 use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
@@ -405,6 +404,7 @@ fn unbranched(status: &Status) -> Unready {
 
 fn started_at(path: &Path, folder: &str) -> Result<Option<Landed>, String> {
     let start = Start {
+        prepare_ship: false,
         folder: folder.to_owned(),
         name: None,
     };
@@ -678,29 +678,29 @@ fn started(
 
 pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landing, String> {
     let start = Change::Start(Start {
+        prepare_ship: false,
         folder: folder.to_string(),
         name: None,
     });
     landing(path, machine, start)
 }
 
-fn prepare_ship(folder: &Dir, target: Target) -> Change {
-    Change::PrepareShip(PrepareShip {
-        folder: folder.to_string(),
-        target: Some(target),
-    })
-}
-
 pub fn ship_at(path: &Path, folder: &Dir) -> Result<Landing, String> {
-    landing(
-        path,
-        &Machine::Local,
-        prepare_ship(folder, Target::Start(())),
-    )
+    let start = Change::Start(Start {
+        folder: folder.to_string(),
+        name: None,
+        prepare_ship: true,
+    });
+    landing(path, &Machine::Local, start)
 }
 
 pub fn join_ship(path: &Path, folder: &Dir, tab: &str) -> Result<Landed, String> {
-    changed_on(path, None, prepare_ship(folder, Target::Join(())))
+    let join = Change::Join(Join {
+        folder: folder.to_string(),
+        opens: Some(Opens::Shell.to_api()),
+        prepare_ship: true,
+    });
+    changed_on(path, None, join)
         .and_then(landed)
         .map_err(|unchanged| said_unopened(unchanged, folder, tab))
 }
@@ -711,14 +711,16 @@ pub fn pull_ship(
     folder: &Dir,
     name: &str,
 ) -> Result<Pulled, String> {
-    changed_on(
-        path,
-        on(machine),
-        prepare_ship(folder, Target::Pull(name.to_owned())),
-    )
-    .and_then(landed)
-    .map(|landed| Pulled::Went(landed.worktree()))
-    .map_err(|unchanged| said_unopened(unchanged, folder, name))
+    let pull = Change::Pull(Pull {
+        folder: folder.to_string(),
+        name: name.to_owned(),
+        agent: None,
+        prepare_ship: true,
+    });
+    changed_on(path, on(machine), pull)
+        .and_then(landed)
+        .map(|landed| Pulled::Went(landed.worktree()))
+        .map_err(|unchanged| said_unopened(unchanged, folder, name))
 }
 
 fn landing(path: &Path, machine: &Machine, start: Change) -> Result<Landing, String> {
@@ -787,6 +789,7 @@ pub fn pulled(
     agent: Option<&Argv>,
 ) -> Result<Pulled, String> {
     let change = Change::Pull(Pull {
+        prepare_ship: false,
         folder: cwd.to_string(),
         name: name.to_owned(),
         agent: agent.map(Argv::to_api),
@@ -933,6 +936,7 @@ pub fn joined_as(path: &Path, folder: &Dir, tab: &str, opens: &Opens) -> Result<
 
 fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged> {
     let change = Change::Join(Join {
+        prepare_ship: false,
         folder: folder.as_str().to_owned(),
         opens: Some(opens.to_api()),
     });

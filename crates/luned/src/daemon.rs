@@ -2365,6 +2365,7 @@ impl Daemon for Host {
                     })
                 }
                 MakeFinish::Join => change_projects_request::Change::Join(Join {
+                    prepare_ship: false,
                     folder: folder.to_string(),
                     opens,
                 }),

@@ -3480,28 +3480,33 @@ impl Layouts {
             _ => None,
         };
         let view = terminal.view();
-        let (placed, inner) = match outgoing {
-            _ if welcome.is_some() => (Placed::Alone, layout::lone(size)),
-            Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
-                .or_else(|_| placement(found.layout(), None, BesideLaid::Tab, view, size))?,
-            None => placement(found.layout(), None, BesideLaid::Tab, view, size)?,
-        };
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
-        let change = match welcome {
-            Some(from) => Change::ReplaceOnly {
-                from,
-                with: View::Terminal(made),
-            },
-            None => Change::Open {
+        let (change, inner) = if let Some(welcome) = welcome {
+            (
+                Change::OpenStep {
+                    welcome,
+                    step: made,
+                },
+                layout::lone(size),
+            )
+        } else {
+            let tab = || placement(found.layout(), None, BesideLaid::Tab, view, size);
+            let (placed, inner) = match outgoing {
+                Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
+                    .or_else(|_| tab())?,
+                None => tab()?,
+            };
+            let open = Change::Open {
                 worktree,
                 view: View::Terminal(made),
                 placed,
                 size,
-            },
+            };
+            (open, inner)
         };
         self.changed(change)?;
         if let Some(parsed_name) = stage_view_name(name)
@@ -5630,9 +5635,11 @@ impl Layouts {
         let (change, heir) = if matches!(recalled, Recalled::Step) && held_in.layout().len() == 1 {
             let welcome = self.store.fresh()?;
             (
-                Change::ReplaceOnly {
-                    from: view,
-                    with: View::Welcome(welcome),
+                Change::FinishStep {
+                    step: terminal.ok_or_else(|| {
+                        Failed::Refused(format!("view {view} is not a flow terminal"))
+                    })?,
+                    welcome,
                 },
                 Some(welcome),
             )
@@ -9856,9 +9863,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
-        let scratch = tempfile::tempdir().unwrap();
+    fn flow_layouts(scratch: &std::path::Path) -> (Layouts, Spot) {
         let wake = || mpsc::sync_channel(1).0;
         let core = core::start(core::Wakes {
             git: wake(),
@@ -9868,13 +9873,63 @@ mod tests {
         .unwrap();
         let (follower, _woken) = mpsc::sync_channel(1);
         let mut layouts = unkept_layouts(core.clone(), follower);
-        let (calls, _mux) = Calls::dry();
-        layouts.calls = calls;
-        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
         let root = Dir::parse("/w").unwrap();
         let branch = Subfolder::parse("topic").unwrap();
         let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
         let spot = Spot::in_clone(root, listed, Some(branch));
+        (layouts, spot)
+    }
+
+    #[test]
+    fn a_failed_first_step_restores_the_welcome_without_undo_history() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let prepare = Change::PrepareShip {
+            spot,
+            target: lune_domain::projects::ShipAt::Join,
+        };
+        let Some(Made::Worktree(worktree)) = layouts.store.change(prepare).unwrap() else {
+            panic!("the ship makes a worktree");
+        };
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::OpenNamedTerminal {
+            worktree,
+            name: "implement".to_owned(),
+            argv: Argv::bare(Harness::ClaudeCode),
+            env: MuxEnv::new(),
+            replaces: None,
+            answer,
+        });
+        let (&terminal, making) = layouts.awaiting.making.first_key_value().unwrap();
+        let active = layouts.layout(worktree).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.last_focus(), Some(terminal.view()));
+        layouts.heard_answer(Answer::Made {
+            call: making.call,
+            terminal,
+            key: Err("spawn failed".to_owned()),
+            at: Instant::now(),
+        });
+        assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        let Some(View::Welcome(welcome)) = layout.views().next() else {
+            panic!("a failed step leaves a welcome view");
+        };
+        assert_eq!(layout.last_focus(), Some(*welcome));
+        assert_ne!(*welcome, terminal.view());
+        assert!(layouts.closed_views.is_empty());
+    }
+
+    #[test]
+    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
         let folder = spot.place();
         let made = layouts
             .store

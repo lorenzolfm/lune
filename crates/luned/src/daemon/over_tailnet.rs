@@ -56,7 +56,6 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         None => Err(unserved("ChangeProjects with no change")),
         Some(Change::AddProject(_)) => unserved_change("AddProject"),
         Some(Change::AddWorktree(_)) => unserved_change("AddWorktree"),
-        Some(Change::PrepareShip(_)) => unserved_change("PrepareShip"),
         Some(Change::Start(_)) => unserved_change("Start"),
         Some(Change::Join(_)) => unserved_change("Join"),
         Some(Change::Pull(_)) => unserved_change("Pull"),
@@ -646,6 +645,27 @@ mod tests {
             ("Start", Some(Change::Start(change::Start::default()))),
             ("Join", Some(Change::Join(change::Join::default()))),
             ("Pull", Some(Change::Pull(change::Pull::default()))),
+            (
+                "Start",
+                Some(Change::Start(change::Start {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Join",
+                Some(Change::Join(change::Join {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Pull",
+                Some(Change::Pull(change::Pull {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
             (
                 "ForgetProject",
                 Some(Change::ForgetProject(change::ForgetProject::default())),
