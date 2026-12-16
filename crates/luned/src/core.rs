@@ -38,6 +38,7 @@ use crate::mux::own::server::{self, Is};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
+use crate::restart::{RestartTracker, SideOutcome};
 use crate::sayings::{Sayings, ToSay};
 use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
 use crate::titles::{self, Titled};
@@ -366,6 +367,10 @@ pub enum Command {
         dir: Dir,
         answer: oneshot::Sender<Option<crate::talk::TalkViewFact>>,
     },
+    RestartFlowsPending,
+    RestartFlowsDone(SideOutcome),
+    RestartAgentsPending,
+    RestartAgentsDone(SideOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -435,6 +440,7 @@ pub struct Local {
     pub held_views: Result<Vec<HeldView>, String>,
     pub watched_reviews: Vec<api::WatchedReview>,
     pub needs: Vec<api::Need>,
+    pub restart_notice: Option<api::RestartNotice>,
 }
 
 impl Local {
@@ -466,6 +472,7 @@ impl Local {
             watched_reviews: self.watched_reviews.clone(),
             github_budget: Some(crate::github::client().snapshot().to_api()),
             needs: self.needs.clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 
@@ -485,6 +492,7 @@ impl Local {
             }),
             watched_reviews: self.watched_reviews.clone(),
             needs: self.needs.clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 }
@@ -917,6 +925,7 @@ struct Known {
     versions: Versions,
     waiters: Waiters,
     sayings: Sayings,
+    restart_tracker: RestartTracker,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     flows_owed: bool,
@@ -944,6 +953,7 @@ impl Known {
             held_views: Err(initial_projects.to_owned()),
             watched_reviews: Vec::new(),
             needs: Vec::new(),
+            restart_notice: None,
         };
         let known = Known {
             found: Scan {
@@ -979,6 +989,7 @@ impl Known {
             versions: Versions::new(),
             waiters: Waiters::new(),
             sayings: Sayings::default(),
+            restart_tracker: RestartTracker::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
             flows_owed: false,
@@ -1303,6 +1314,36 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::TalkView { dir, answer } => {
                 let _ = answer.send(known.talk_view(&dir));
                 continue;
+            }
+            Command::RestartFlowsPending => {
+                known.restart_tracker.flows_pending(SystemTime::now());
+                continue;
+            }
+            Command::RestartFlowsDone(outcome) => {
+                let Some(notice) = known.restart_tracker.flows_done(outcome, SystemTime::now())
+                else {
+                    continue;
+                };
+                journal::say(
+                    &notice.text,
+                    Noted::of(Kind::RestartResumed).detail(&notice.text),
+                );
+            }
+            Command::RestartAgentsPending => {
+                known.restart_tracker.agents_pending(SystemTime::now());
+                continue;
+            }
+            Command::RestartAgentsDone(outcome) => {
+                let Some(notice) = known
+                    .restart_tracker
+                    .agents_done(outcome, SystemTime::now())
+                else {
+                    continue;
+                };
+                journal::say(
+                    &notice.text,
+                    Noted::of(Kind::RestartResumed).detail(&notice.text),
+                );
             }
             Command::WorktreeForPull {
                 pr,
@@ -2011,6 +2052,7 @@ impl Known {
             held_views: self.built_held_views(),
             watched_reviews: self.watched_reviews.clone(),
             needs: self.needs.clone(),
+            restart_notice: self.restart_tracker.fresh(now),
         }
     }
 
@@ -2367,6 +2409,12 @@ impl Known {
         self.notify_flows();
         let now = SystemTime::now();
         self.sayings.prune(now);
+        if let Some(notice) = self.restart_tracker.tick(now) {
+            journal::say(
+                &notice.text,
+                Noted::of(Kind::RestartResumed).detail(&notice.text),
+            );
+        }
         let local = self.built_local(now);
         if local == *self.local {
             return;
@@ -2453,17 +2501,26 @@ impl Known {
     }
 
     fn refresh_sayings_at(&mut self, now: SystemTime) {
-        if self.sayings.is_empty() {
+        if self.sayings.is_empty() && self.restart_tracker.is_idle() {
             assert_eq!(self.local.sayings, []);
+            assert_eq!(self.local.restart_notice, None);
             return;
         }
         self.sayings.prune(now);
         let fresh = self.sayings.fresh(now);
-        if fresh == self.local.sayings {
+        if let Some(notice) = self.restart_tracker.tick(now) {
+            journal::say(
+                &notice.text,
+                Noted::of(Kind::RestartResumed).detail(&notice.text),
+            );
+        }
+        let fresh_restart = self.restart_tracker.fresh(now);
+        if fresh == self.local.sayings && fresh_restart == self.local.restart_notice {
             return;
         }
         let mut next = (*self.local).clone();
         next.sayings = fresh;
+        next.restart_notice = fresh_restart;
         self.publish_local(next);
     }
 

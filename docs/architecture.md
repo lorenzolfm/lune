@@ -235,6 +235,37 @@ luned (`UpdateMux`): luned starts the next lune-mux from the one installed, and
 the terminals it restores resume their agents. luned itself is restarted by the
 lune that asks, from the installed `luned`.
 
+When a restart of luned or lune-mux interrupts running work, luned brings it
+back on its own:
+
+- **Flows** (`luned/src/flows/mod.rs`, `domain/src/flows.rs`): on startup or
+  when lune-mux drops active step views, luned marks interrupted steps with
+  `PauseReason::DaemonRestarted` while keeping each captured agent session so
+  resuming continues that session where the harness supports it. Flows paused
+  by the user or for any other reason stay paused. Once worktrees are known and
+  lune-mux answers, luned closes any orphaned step view still running on a
+  surviving lune-mux and resumes interrupted flows a few at a time (at most 2
+  every 2s) through the same `Resume` path as `lune flow resume` (journaling
+  `flow_resumed`), so a concurrent manual Resume can never start the same step
+  twice. If restarts interrupt the same step more than 3 times in a row, luned
+  stops auto-resuming it and pauses with `PauseReason::DaemonRestartAttemptsExhausted`.
+- **Interactive agents** (`luned/src/layouts.rs`, `luned/src/answers.rs`,
+  `luned/src/resume/store.rs`): `layouts` records in `resume/records.json`
+  whether each resumable foreground agent is working (refreshed on sweeps and
+  synchronously right before `UpdateMux` stops lune-mux). Agents that were idle
+  or waiting on the user's answer or permission are not marked. After a
+  replacement lune-mux restores a terminal that was working, once the resumed
+  agent is running in the foreground and ready at its prompt, luned sends one
+  short message noting that lune restarted, background commands may have
+  stopped, and the agent should continue. It never sends into a plain shell, a
+  choice/permission prompt, or a terminal where the user has already started
+  typing (`last_input_at`).
+- **Summary** (`luned/src/restart.rs`, `luned/src/core.rs`, `lune/src/host.rs`):
+  once both flow and agent recovery settle, `core` formats one line with how
+  many flows and agents resumed and names each one that did not with its reason,
+  journals it as `restart_resumed`, and carries it on `Host.restart_notice` for
+  `lune` to show as a notice.
+
 ### Other machines
 
 `lune ssh <destination>` adds a line to the `hosts` file. luned runs

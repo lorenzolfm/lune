@@ -1356,6 +1356,18 @@ impl Terminals {
         tags_of(listed()?)
     }
 
+    pub fn ensure_answering(&self) -> Result<(), Failure> {
+        let _ = on_started(|server| {
+            server.ask(|mut client| async move { client.info(api::InfoRequest {}).await })
+        })?;
+        Ok(())
+    }
+
+    pub fn terminal(&self, wanted: TerminalKey) -> Result<Option<Terminal>, Failure> {
+        let (map, _, _) = terminals(listed()?);
+        Ok(map.get(&wanted).cloned())
+    }
+
     pub async fn typed(&self, pastes: &[(TerminalKey, &Line)]) -> Result<(), Failure> {
         use api::from_viewer::Event;
         assert!(!pastes.is_empty(), "a paste is asked for");

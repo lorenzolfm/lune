@@ -2819,6 +2819,7 @@ pub struct App {
     reviving: Reviving,
     alerts: Alerts,
     desktop: Desktop,
+    seen_restart_notices: HashMap<Machine, (u32, u64)>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -5022,6 +5023,7 @@ impl App {
             reviving: Reviving::Idle,
             alerts: Alerts::new(focused),
             desktop,
+            seen_restart_notices: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -6251,8 +6253,10 @@ impl App {
                 self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
+                let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                changed |= self.hear_restart_notices(restart_notices);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -10183,6 +10187,53 @@ impl App {
         });
     }
 
+    fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
+        let current_machines: HashSet<Machine> =
+            notices.iter().map(|(machine, _)| machine.clone()).collect();
+        let mut changed = false;
+        for (machine, notice) in notices {
+            if notice.pid == 0 || notice.number == 0 || notice.text.trim().is_empty() {
+                continue;
+            }
+            let key = (notice.pid, notice.number);
+            if self.seen_restart_notices.get(&machine) == Some(&key) {
+                continue;
+            }
+            if !self.seen_restart_notices.contains_key(&machine)
+                && self.seen_restart_notices.len() > luned::HOSTS_MAX
+                && let Some(evict) = self
+                    .seen_restart_notices
+                    .keys()
+                    .find(|candidate| {
+                        **candidate != Machine::Local && !current_machines.contains(*candidate)
+                    })
+                    .or_else(|| {
+                        self.seen_restart_notices
+                            .keys()
+                            .find(|candidate| **candidate != Machine::Local)
+                    })
+                    .or_else(|| self.seen_restart_notices.keys().next())
+                    .cloned()
+            {
+                self.seen_restart_notices.remove(&evict);
+            }
+            let text = match machine.destination() {
+                Some(destination) => format!("{destination}: {}", notice.text),
+                None => notice.text,
+            };
+            let level = if notice.warn {
+                Level::Warn
+            } else {
+                Level::Info
+            };
+            self.seen_restart_notices.insert(machine, key);
+            self.sidebar.notify(level, text);
+            changed = true;
+        }
+        assert!(self.seen_restart_notices.len() <= luned::HOSTS_MAX + 1);
+        changed
+    }
+
     fn check_flow_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
         let mut current = FlowStates::new();
         let mut transitions: Vec<((Machine, WorktreeId), FlowTransition)> = Vec::new();
@@ -14092,6 +14143,30 @@ fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
             ),
         ),
     }
+}
+
+fn collect_restart_notices(host: &luned::api::Host) -> Vec<(Machine, luned::api::RestartNotice)> {
+    use luned::api::remote::Reached;
+
+    let mut out = Vec::new();
+    if let Some(notice) = &host.restart_notice {
+        out.push((Machine::Local, notice.clone()));
+    }
+    let named = crate::machines::named_once(&host.remotes);
+    for (remote, destination) in host.remotes.iter().zip(named) {
+        let Some(destination) = destination else {
+            continue;
+        };
+        if let Some(Reached::Host(remote_host)) = &remote.reached
+            && let Some(notice) = &remote_host.restart_notice
+        {
+            out.push((Machine::Remote(destination), notice.clone()));
+        }
+        if out.len() > luned::HOSTS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -28807,5 +28882,79 @@ diff --git a/src/lib.rs b/src/lib.rs
             with_projects.contains("on a project's row opens one."),
             "{with_projects}"
         );
+    }
+
+    #[test]
+    fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
+        let mut app = App::new(120, 30);
+        let now = Moment::now();
+        let first = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 1 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 1,
+                text: "Resumed 3 flows and 1 agent after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(first.clone())), now);
+        let toasts: Vec<(Level, &str)> = app
+            .sidebar
+            .notices()
+            .toasts()
+            .map(|notice| (notice.level(), notice.text()))
+            .collect();
+        assert_eq!(
+            toasts,
+            vec![(Level::Info, "Resumed 3 flows and 1 agent after restart")]
+        );
+
+        app.handle_at(Event::Daemon(Ok(first)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 1);
+
+        let second = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 2 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 2,
+                text: "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)".to_owned(),
+                warn: true,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(second)), now);
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Warn);
+        assert_eq!(
+            newest.text(),
+            "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)"
+        );
+
+        let zero_pid = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 3 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 0,
+                number: 3,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_pid)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
+
+        let zero_number = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 4 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 0,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_number)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
     }
 }
