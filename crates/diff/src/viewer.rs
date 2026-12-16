@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -381,56 +381,31 @@ impl SelectionExcerpt {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SearchScanMeta {
-    scanned_rows: usize,
-    was_ascii: bool,
-}
-
-#[derive(Clone, Debug)]
-struct SearchSnapshot {
-    matches: Vec<SearchMatch>,
-    meta: SearchScanMeta,
-}
-
 #[derive(Clone, Debug, Default)]
-struct SearchEditState {
-    meta: Option<SearchScanMeta>,
-    history: VecDeque<SearchSnapshot>,
-    history_entries: usize,
+struct SearchHistory {
+    prefixes: VecDeque<Vec<SearchMatch>>,
+    match_count: usize,
 }
 
-impl SearchEditState {
-    fn clear(&mut self) {
-        self.meta = None;
-        self.history.clear();
-        self.history_entries = 0;
-    }
-
-    fn push_history(&mut self, snapshot: SearchSnapshot) {
-        let incoming = snapshot.matches.len();
-        assert!(
-            incoming <= SEARCH_MATCHES_MAX,
-            "search history snapshot stays within SEARCH_MATCHES_MAX"
-        );
-        while self.history_entries.saturating_add(incoming) > SEARCH_HISTORY_MATCHES_MAX {
-            let Some(oldest) = self.history.pop_front() else {
-                break;
-            };
-            self.history_entries = self.history_entries.saturating_sub(oldest.matches.len());
+impl SearchHistory {
+    fn push(&mut self, matches: Vec<SearchMatch>) {
+        assert!(matches.len() <= SEARCH_MATCHES_MAX);
+        assert!(self.prefixes.len() < SEARCH_QUERY_BYTES_MAX - 1);
+        while self.match_count + matches.len() > SEARCH_HISTORY_MATCHES_MAX {
+            let oldest = self.prefixes.pop_front().expect("history exceeds capacity");
+            self.match_count -= oldest.len();
         }
-        self.history_entries = self.history_entries.saturating_add(incoming);
-        self.history.push_back(snapshot);
-        assert!(
-            self.history_entries <= SEARCH_HISTORY_MATCHES_MAX,
-            "search history stays within SEARCH_HISTORY_MATCHES_MAX"
-        );
+        self.match_count += matches.len();
+        self.prefixes.push_back(matches);
+        assert!(self.match_count <= SEARCH_HISTORY_MATCHES_MAX);
     }
 
-    fn pop_history(&mut self) -> Option<SearchSnapshot> {
-        let snapshot = self.history.pop_back()?;
-        self.history_entries = self.history_entries.saturating_sub(snapshot.matches.len());
-        Some(snapshot)
+    fn pop(&mut self) -> Option<Vec<SearchMatch>> {
+        let matches = self.prefixes.pop_back()?;
+        assert!(matches.len() <= self.match_count);
+        self.match_count -= matches.len();
+        assert!(!self.prefixes.is_empty() || self.match_count == 0);
+        Some(matches)
     }
 }
 
@@ -450,7 +425,7 @@ pub struct Viewer {
     cursor: usize,
     tree_cursor: usize,
     committed_search: Option<CommittedSearch>,
-    search_edit: SearchEditState,
+    search_history: SearchHistory,
     viewed: BTreeSet<String>,
     folded: BTreeSet<String>,
 }
@@ -508,7 +483,7 @@ impl Viewer {
             cursor: 0,
             tree_cursor: 0,
             committed_search: None,
-            search_edit: SearchEditState::default(),
+            search_history: SearchHistory::default(),
             viewed: BTreeSet::new(),
             folded,
         }
@@ -612,6 +587,11 @@ impl Viewer {
     }
 
     #[must_use]
+    pub fn active_search_matcher(&self) -> Option<SearchMatcher> {
+        PreparedNeedle::new(self.active_search_query()?).map(SearchMatcher)
+    }
+
+    #[must_use]
     pub fn active_search_matches(&self) -> Option<&SearchMatches> {
         match &self.focus {
             ViewerFocus::SearchEditing { found, .. } => found.as_ref(),
@@ -661,7 +641,6 @@ impl Viewer {
         } else {
             self.clamp_cursor();
         }
-        self.search_edit.clear();
         self.recompute_search();
         if self.tree_cursor >= self.tree.entries.len() {
             self.tree_cursor = self.tree.entries.len().saturating_sub(1);
@@ -690,7 +669,6 @@ impl Viewer {
         } else {
             self.clamp_cursor();
         }
-        self.search_edit.clear();
         self.recompute_search();
     }
 
@@ -733,7 +711,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         } else {
-            self.search_edit.clear();
+            self.search_history = SearchHistory::default();
             self.sidebar_open = true;
             self.focus = ViewerFocus::Tree;
         }
@@ -1249,7 +1227,7 @@ impl Viewer {
 
     pub fn start_search(&mut self) {
         self.committed_search = None;
-        self.search_edit.clear();
+        self.search_history = SearchHistory::default();
         self.focus = ViewerFocus::SearchEditing {
             query: String::new(),
             found: None,
@@ -1257,78 +1235,59 @@ impl Viewer {
     }
 
     pub fn search_push(&mut self, ch: char, viewport: usize) {
-        let (prev_empty, prev_matches, needle) = {
-            let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
-                return;
-            };
-            if query.len().saturating_add(ch.len_utf8()) > SEARCH_QUERY_BYTES_MAX {
-                return;
-            }
-            let prev_empty = query.is_empty();
-            let prev_matches = found.take().map_or_else(Vec::new, |m| m.matches);
-            query.push(ch);
-            assert!(
-                query.len() <= SEARCH_QUERY_BYTES_MAX,
-                "search query stays within SEARCH_QUERY_BYTES_MAX"
-            );
-            (prev_empty, prev_matches, query.clone())
+        let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
+            return;
         };
-
-        let (built, next_meta) = if !prev_empty && let Some(prev_meta) = self.search_edit.meta {
-            let can_narrow = (ch.is_ascii() || !prev_meta.was_ascii) && ch != '\u{0307}';
-            let result = if can_narrow {
-                self.narrow_matches(&needle, &prev_matches, prev_meta)
-            } else {
-                self.compute_matches_with_meta(&needle)
-            };
-            self.search_edit.push_history(SearchSnapshot {
-                matches: prev_matches,
-                meta: prev_meta,
-            });
-            result
+        if query.len() + ch.len_utf8() > SEARCH_QUERY_BYTES_MAX {
+            return;
+        }
+        let has_prefix = !query.is_empty();
+        let can_narrow = ch.is_ascii() || (!query.is_ascii() && ch != '\u{0307}');
+        let previous = found
+            .take()
+            .map_or_else(Vec::new, |matches| matches.matches);
+        query.push(ch);
+        assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
+        let needle = self
+            .active_search_query()
+            .expect("push makes query non-empty");
+        let matches = if has_prefix && can_narrow {
+            self.narrow_matches(needle, &previous)
         } else {
-            self.compute_matches_with_meta(&needle)
+            self.compute_matches(needle)
         };
-
-        self.search_edit.meta = next_meta;
-        if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
-            *found = built;
+        if has_prefix {
+            self.search_history.push(previous);
         }
-        if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
-            self.jump_to_match(target, viewport);
-        }
+        self.set_edit_matches(matches, viewport);
     }
 
     pub fn search_pop(&mut self, viewport: usize) {
-        let needle = {
-            let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
-                return;
-            };
-            if query.pop().is_none() {
-                return;
-            }
-            if query.is_empty() {
-                *found = None;
-                self.search_edit.clear();
-                return;
-            }
-            query.clone()
+        let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
+            return;
         };
-
-        let (built, next_meta) = if let Some(snapshot) = self.search_edit.pop_history() {
-            (
-                SearchMatches::new(snapshot.matches, self.cursor),
-                Some(snapshot.meta),
-            )
-        } else {
-            self.compute_matches_with_meta(&needle)
-        };
-
-        self.search_edit.meta = next_meta;
-        if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
-            *found = built;
+        if query.pop().is_none() {
+            return;
         }
-        if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
+        if query.is_empty() {
+            *found = None;
+            assert!(self.search_history.prefixes.is_empty());
+            return;
+        }
+        let matches = match self.search_history.pop() {
+            Some(previous) => SearchMatches::new(previous, self.cursor),
+            None => self.compute_matches(self.active_search_query().expect("non-empty prefix")),
+        };
+        self.set_edit_matches(matches, viewport);
+    }
+
+    fn set_edit_matches(&mut self, matches: Option<SearchMatches>, viewport: usize) {
+        let ViewerFocus::SearchEditing { found, .. } = &mut self.focus else {
+            unreachable!("only search edits move to a new match");
+        };
+        *found = matches;
+        if let Some(target) = found.as_ref().map(SearchMatches::current) {
+            assert!(target.row < self.row_count());
             self.jump_to_match(target, viewport);
         }
     }
@@ -1342,7 +1301,7 @@ impl Viewer {
         );
         match previous {
             ViewerFocus::SearchEditing { query, found } => {
-                self.search_edit.clear();
+                self.search_history = SearchHistory::default();
                 self.committed_search =
                     SearchQuery::new(query).map(|query| CommittedSearch { query, found });
             }
@@ -1358,7 +1317,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         }
-        self.search_edit.clear();
+        self.search_history = SearchHistory::default();
         self.committed_search = None;
     }
 
@@ -1424,101 +1383,45 @@ impl Viewer {
         .map(|range| range.start)
     }
 
-    fn compute_matches_with_meta(
-        &self,
-        needle: &str,
-    ) -> (Option<SearchMatches>, Option<SearchScanMeta>) {
-        let Some(prepared) = PreparedNeedle::new(needle) else {
-            return (None, None);
-        };
-        let mut found_matches = Vec::new();
-        let count = self.row_count();
-        let mut scanned_rows = count;
-        for row_index in 0..count {
-            if found_matches.len() >= SEARCH_MATCHES_MAX {
-                scanned_rows = row_index;
-                break;
-            }
-            if let Some(column) = self.match_row(row_index, &prepared) {
-                found_matches.push(SearchMatch {
-                    row: row_index,
-                    column,
-                });
-            }
-        }
-        assert!(
-            found_matches.len() <= SEARCH_MATCHES_MAX,
-            "search matches stay within SEARCH_MATCHES_MAX"
-        );
-        let meta = SearchScanMeta {
-            scanned_rows,
-            was_ascii: needle.is_ascii(),
-        };
-        (SearchMatches::new(found_matches, self.cursor), Some(meta))
-    }
-
-    fn narrow_matches(
-        &self,
-        needle: &str,
-        prev_matches: &[SearchMatch],
-        prev_meta: SearchScanMeta,
-    ) -> (Option<SearchMatches>, Option<SearchScanMeta>) {
-        let count = self.row_count();
-        let was_ascii = needle.is_ascii();
-        if prev_matches.is_empty() && prev_meta.scanned_rows >= count {
-            return (
-                None,
-                Some(SearchScanMeta {
-                    scanned_rows: count,
-                    was_ascii,
-                }),
-            );
-        }
-        let Some(prepared) = PreparedNeedle::new(needle) else {
-            return (None, None);
-        };
-        let mut found_matches = Vec::new();
-        for entry in prev_matches {
-            if let Some(column) = self.match_row(entry.row, &prepared) {
-                found_matches.push(SearchMatch {
-                    row: entry.row,
-                    column,
-                });
-            }
-        }
-        let mut scanned_rows = count;
-        for row_index in prev_meta.scanned_rows..count {
-            if found_matches.len() >= SEARCH_MATCHES_MAX {
-                scanned_rows = row_index;
-                break;
-            }
-            if let Some(column) = self.match_row(row_index, &prepared) {
-                found_matches.push(SearchMatch {
-                    row: row_index,
-                    column,
-                });
-            }
-        }
-        assert!(
-            found_matches.len() <= SEARCH_MATCHES_MAX,
-            "search matches stay within SEARCH_MATCHES_MAX"
-        );
-        let meta = SearchScanMeta {
-            scanned_rows,
-            was_ascii,
-        };
-        (SearchMatches::new(found_matches, self.cursor), Some(meta))
-    }
-
     fn compute_matches(&self, needle: &str) -> Option<SearchMatches> {
-        self.compute_matches_with_meta(needle).0
+        self.scan_matches(needle, 0..self.row_count())
+    }
+
+    fn narrow_matches(&self, needle: &str, previous: &[SearchMatch]) -> Option<SearchMatches> {
+        let last = previous.last()?;
+        assert!(previous.len() <= SEARCH_MATCHES_MAX);
+        assert!(last.row < self.row_count());
+        let resume = if previous.len() == SEARCH_MATCHES_MAX {
+            last.row + 1
+        } else {
+            self.row_count()
+        };
+        let candidates = previous.iter().map(|entry| entry.row);
+        self.scan_matches(needle, candidates.chain(resume..self.row_count()))
+    }
+
+    fn scan_matches(
+        &self,
+        needle: &str,
+        rows: impl Iterator<Item = usize>,
+    ) -> Option<SearchMatches> {
+        let prepared = PreparedNeedle::new(needle)?;
+        let matches: Vec<_> = rows
+            .filter_map(|row| {
+                let column = self.match_row(row, &prepared)?;
+                Some(SearchMatch { row, column })
+            })
+            .take(SEARCH_MATCHES_MAX)
+            .collect();
+        assert!(matches.len() <= SEARCH_MATCHES_MAX);
+        debug_assert!(matches.windows(2).all(|pair| pair[0].row < pair[1].row));
+        SearchMatches::new(matches, self.cursor)
     }
 
     fn recompute_search(&mut self) {
+        self.search_history = SearchHistory::default();
         if let ViewerFocus::SearchEditing { query, .. } = &self.focus {
-            let needle = query.clone();
-            let (built, meta) = self.compute_matches_with_meta(&needle);
-            self.search_edit.meta = meta;
+            let built = self.compute_matches(query);
             if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
                 *found = built;
             }
@@ -1789,6 +1692,15 @@ fn push_excerpt_line(
     true
 }
 
+pub struct SearchMatcher(PreparedNeedle);
+
+impl SearchMatcher {
+    #[must_use]
+    pub fn find_in(&self, haystack: &str) -> Option<Range<usize>> {
+        self.0.find_in(haystack)
+    }
+}
+
 enum PreparedNeedle {
     AsciiSingle {
         lower: u8,
@@ -1796,7 +1708,7 @@ enum PreparedNeedle {
     },
     AsciiMulti {
         lower: Vec<u8>,
-        skip: Box<[u8; 256]>,
+        skip: Box<[NonZeroU8; 256]>,
     },
     Unicode {
         folded: Vec<char>,
@@ -1820,19 +1732,21 @@ impl PreparedNeedle {
             }
             let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
             let len = lower.len();
-            let default_shift = len.min(usize::from(u8::MAX)) as u8;
+            let shift_for = |distance| {
+                NonZeroU8::new(u8::try_from(distance).unwrap_or(u8::MAX))
+                    .expect("a mismatch always advances the search")
+            };
+            let default_shift = shift_for(len);
             let mut skip = Box::new([default_shift; 256]);
             for (index, &byte) in lower[..len - 1].iter().enumerate() {
-                let shift = (len - 1 - index).min(usize::from(u8::MAX)) as u8;
+                let shift = shift_for(len - 1 - index);
                 skip[usize::from(byte)] = shift;
                 skip[usize::from(byte.to_ascii_uppercase())] = shift;
             }
             return Some(PreparedNeedle::AsciiMulti { lower, skip });
         }
         let folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-        if folded.is_empty() {
-            return None;
-        }
+        assert!(!folded.is_empty(), "lowercasing preserves non-empty input");
         let has_non_ascii = folded.iter().any(|ch| !ch.is_ascii());
         Some(PreparedNeedle::Unicode {
             folded,
@@ -1883,7 +1797,7 @@ impl PreparedNeedle {
                         assert!(haystack.is_char_boundary(end), "ASCII match end aligned");
                         return Some(start..end);
                     }
-                    start += usize::from(skip[usize::from(tail)]);
+                    start += usize::from(skip[usize::from(tail)].get());
                 }
                 None
             }
@@ -2555,6 +2469,27 @@ diff --git a/src/shifted.rs b/src/shifted.rs
     }
 
     #[test]
+    fn backspace_reanchors_cached_matches_at_the_current_row() {
+        let patch = Patch::parse(SAMPLE.as_bytes());
+        let mut viewer = Viewer::new(patch, "main".to_owned(), "feat".to_owned());
+        viewer.start_search();
+        viewer.search_push('f', 20);
+        viewer.search_push('n', 20);
+        viewer.search_next(20);
+        assert_eq!(viewer.current_file(), Some(1));
+        let row = viewer.cursor();
+        viewer.search_pop(20);
+        assert_eq!(viewer.cursor(), row);
+        assert_matches_equal_full_scan(&viewer, "pop after navigation");
+        viewer.search_push('n', 20);
+        viewer.search_commit();
+        assert!(viewer.search_history.prefixes.is_empty());
+        assert_eq!(viewer.active_search_query(), Some("fn"));
+        viewer.search_cancel();
+        assert!(viewer.active_search_matcher().is_none());
+    }
+
+    #[test]
     fn incremental_search_push_and_pop_match_full_scan_for_ascii_unicode_and_kelvin() {
         let diff = "\
 diff --git a/src/search.rs b/src/search.rs
@@ -2589,7 +2524,7 @@ diff --git a/src/search.rs b/src/search.rs
             }
             assert!(viewer.active_search_matches().is_some());
 
-            while viewer.active_search_query().is_some() {
+            for _ in 0.."alpha_beta".len() {
                 viewer.search_pop(20);
                 assert_matches_equal_full_scan(&viewer, "ascii pop to empty");
             }
@@ -2636,10 +2571,10 @@ diff --git a/src/search.rs b/src/search.rs
 
         let mut content = String::new();
         for index in 0..(SEARCH_MATCHES_MAX + 50) {
-            let _ = writeln!(content, "let item_head_{index} = 1;");
+            writeln!(content, "let item_head_{index} = 1;").unwrap();
         }
         for index in 0..20 {
-            let _ = writeln!(content, "let item_tail_{index} = 2;");
+            writeln!(content, "let item_tail_{index} = 2;").unwrap();
         }
         let mut patch = Patch::parse(b"");
         patch.push_untracked(FilePath::parse("src/many.rs").unwrap(), &content);
@@ -2658,7 +2593,15 @@ diff --git a/src/search.rs b/src/search.rs
             Some(SEARCH_MATCHES_MAX)
         );
         assert!(
-            viewer.search_edit.meta.unwrap().scanned_rows < viewer.row_count(),
+            viewer
+                .active_search_matches()
+                .unwrap()
+                .matches()
+                .last()
+                .unwrap()
+                .row
+                + 1
+                < viewer.row_count(),
             "prefix scan should stop early at SEARCH_MATCHES_MAX"
         );
 
@@ -2681,7 +2624,7 @@ diff --git a/src/search.rs b/src/search.rs
         );
 
         viewer.sync_layout(60);
-        assert!(viewer.search_edit.history.is_empty());
+        assert!(viewer.search_history.prefixes.is_empty());
         assert_matches_equal_full_scan(&viewer, "after layout switch");
         viewer.search_pop(20);
         assert_matches_equal_full_scan(&viewer, "pop after layout switch");
@@ -2689,7 +2632,7 @@ diff --git a/src/search.rs b/src/search.rs
         assert_matches_equal_full_scan(&viewer, "push after layout switch");
 
         viewer.reload(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
-        assert!(viewer.search_edit.history.is_empty());
+        assert!(viewer.search_history.prefixes.is_empty());
         assert_matches_equal_full_scan(&viewer, "after reload");
         viewer.search_pop(20);
         assert_matches_equal_full_scan(&viewer, "pop after reload");
@@ -2697,12 +2640,14 @@ diff --git a/src/search.rs b/src/search.rs
         viewer.start_search();
         for ch in "let item_head_".chars() {
             viewer.search_push(ch, 20);
-            assert!(viewer.search_edit.history_entries <= SEARCH_HISTORY_MATCHES_MAX);
+            assert!(viewer.search_history.match_count <= SEARCH_HISTORY_MATCHES_MAX);
             assert_matches_equal_full_scan(&viewer, "bounded history push");
         }
-        while viewer.active_search_query().is_some() {
+        for _ in 0.."let item_head_".len() {
             viewer.search_pop(20);
             assert_matches_equal_full_scan(&viewer, "bounded history pop");
         }
+        assert_eq!(viewer.active_search_query(), None);
+        assert_eq!(viewer.search_history.match_count, 0);
     }
 }
