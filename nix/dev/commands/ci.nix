@@ -101,16 +101,26 @@
       line head "$(short "$head")"
     fi
 
-    run="$(
-      gh run list --commit "$head" --workflow ci.yml --limit 1 \
-        --json databaseId,status,conclusion,event,url \
-        --jq '.[] | [.databaseId, (if .status == "completed" then .conclusion else .status end), .status, .event, .url] | @tsv'
-    )"
+    run=""
+    if [ -z "$pr" ] || [ "$state" != OPEN ]; then
+      run="$(
+        gh run list --commit "$head" --workflow ci.yml --limit 1 \
+          --json databaseId,status,conclusion,event,url \
+          --jq '.[] | [(if .status == "completed" then .conclusion else .status end), .status, .event, .url, .databaseId] | @tsv'
+      )"
+    fi
+    if [ -n "$pr" ] && [ -z "$run" ] && [ "$fork" = false ]; then
+      run="$(
+        gh api -X GET "repos/{owner}/{repo}/commits/$head/check-runs" -f check_name='garimpo / all' \
+          --jq 'first(.check_runs[] | select(.app.slug == "garimpo-lorenzolfm") | [(.conclusion // .status), .status, .name, .details_url] | @tsv)'
+      )"
+    fi
+    id=""
     if [ -z "$run" ]; then
       line run "none for $(short "$head")"
       reasons+=("no run exists for this head")
     else
-      IFS=$'\t' read -r id conclusion progress event url <<<"$run"
+      IFS=$'\t' read -r conclusion progress event url id <<<"$run"
       line run "$conclusion, on $event, $url"
       if [ "$progress" != completed ]; then
         reasons+=("the run has not finished")
@@ -137,7 +147,7 @@
       fi
     fi
 
-    if [ -n "$run" ]; then
+    if [ -n "$id" ]; then
       jobs="$(
         gh run view "$id" --json jobs --jq '
           .jobs[]

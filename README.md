@@ -262,6 +262,13 @@ commands, and is the best tour of what they do.
 
 ## Develop
 
+Garimpo runs the pull request checks. For a contribution from a fork, a
+maintainer needs to review the changes, push them to a branch in this
+repository, and open a pull request from that branch so Garimpo can run.
+The merge requires a passing `garimpo / all`. GitHub Actions builds for ARM
+and macOS, checks the iOS app when its inputs change, and builds the release
+on pushes to `main`.
+
 ```sh
 nix develop          # the pinned toolchain, and `dev`
 dev help             # every recipe
