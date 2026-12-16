@@ -1761,7 +1761,9 @@ impl Layouts {
                 }
                 Err(why) => self.replace(replaces, Err(why), answer),
             },
-            Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::CloseFlowView(view) => {
+                self.close_automatically(view, Asker::Flow, Recall::Step);
+            }
             Command::CanRemoveMergedWorktree {
                 worktree,
                 folder,
@@ -2107,7 +2109,13 @@ impl Layouts {
         let view = terminal.view();
         let made = self.heard_made(terminal, inner, key, at, None);
         if made.is_err() {
-            self.unopened(terminal);
+            if matches!(opener, Opener::Flow { .. }) {
+                if let Err(why) = self.closed_as(view, Recalled::Step) {
+                    self.troubles.say(why.said());
+                }
+            } else {
+                self.unopened(terminal);
+            }
         }
         match opener {
             Opener::Client(client) => {
@@ -3407,11 +3415,11 @@ impl Layouts {
         })
     }
 
-    fn close_flow_view(&mut self, view: ViewId, asker: Asker) {
+    fn close_automatically(&mut self, view: ViewId, asker: Asker, recall: Recall) {
         let closes = match self.kept() {
             Err(why) => Err(Failed::NotKept(why)),
             Ok(projects) if projects.holding_view(view).is_none() => Ok(Closes::Now),
-            Ok(_) => self.close_as(view, Recall::Forgotten),
+            Ok(_) => self.close_as(view, recall),
         };
         match closes {
             Ok(Closes::Later(closing)) => {
@@ -3436,7 +3444,9 @@ impl Layouts {
         answer: oneshot::Sender<Result<ViewId, String>>,
     ) {
         match replaces {
-            Some(view) => self.close_flow_view(view, Asker::Replaced { opened, answer }),
+            Some(view) => {
+                self.close_automatically(view, Asker::Replaced { opened, answer }, Recall::Step);
+            }
             None => {
                 let _ = answer.send(opened);
             }
@@ -3451,6 +3461,9 @@ impl Layouts {
         env: MuxEnv,
         replaces: Option<ViewId>,
     ) -> Result<Pending<MakeCall, Opening>, String> {
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
         let (project, found) = projects
@@ -3462,8 +3475,13 @@ impl Layouts {
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
         let outgoing = replaces.filter(|view| found.layout().holds(*view));
+        let welcome = match found.layout().views().next() {
+            Some(View::Welcome(id)) if found.layout().len() == 1 => Some(*id),
+            _ => None,
+        };
         let view = terminal.view();
         let (placed, inner) = match outgoing {
+            _ if welcome.is_some() => (Placed::Alone, layout::lone(size)),
             Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
                 .or_else(|_| placement(found.layout(), None, BesideLaid::Tab, view, size))?,
             None => placement(found.layout(), None, BesideLaid::Tab, view, size)?,
@@ -3473,12 +3491,19 @@ impl Layouts {
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
         let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
-        self.changed(Change::Open {
-            worktree,
-            view: View::Terminal(made),
-            placed,
-            size,
-        })?;
+        let change = match welcome {
+            Some(from) => Change::ReplaceOnly {
+                from,
+                with: View::Terminal(made),
+            },
+            None => Change::Open {
+                worktree,
+                view: View::Terminal(made),
+                placed,
+                size,
+            },
+        };
+        self.changed(change)?;
         if let Some(parsed_name) = stage_view_name(name)
             && let Err(why) = self.changed(Change::RenameTerminal {
                 terminal: view,
@@ -3488,7 +3513,7 @@ impl Layouts {
             self.troubles
                 .say(format!("flow view {view} could not be renamed: {why}"));
         }
-        if outgoing.is_some() {
+        if outgoing.is_some() || welcome.is_some() {
             self.focus_on(None, view);
         }
         let runs = RunsOwned::Command {
@@ -3567,7 +3592,7 @@ impl Layouts {
                 terminal: view,
                 role: None,
             })?;
-            self.close_flow_view(view, Asker::Flow);
+            self.close_automatically(view, Asker::Flow, Recall::Forgotten);
             replaced = Some(view);
         }
         let dir = crate::orchestrators::config::main_folder()?;
@@ -3653,7 +3678,7 @@ impl Layouts {
                 terminal: view,
                 role: None,
             })?;
-            self.close_flow_view(view, Asker::Flow);
+            self.close_automatically(view, Asker::Flow, Recall::Forgotten);
             replaced = Some(view);
         }
         match self.resolve_main_worktree(project_id)? {
@@ -5578,6 +5603,7 @@ impl Layouts {
                 Ok(Recalled::Kept(Box::new(snapshot)))
             }
             Recall::Forgotten => Ok(Recalled::Forgotten),
+            Recall::Step => Ok(Recalled::Step),
         }
     }
 
@@ -5600,8 +5626,20 @@ impl Layouts {
         let heir = held_in.layout().heir(view);
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
-        let forgotten = matches!(recalled, Recalled::Forgotten);
-        if let Some(why) = self.store.followed(Change::Close { view })? {
+        let forgotten = !matches!(recalled, Recalled::Kept(_));
+        let (change, heir) = if matches!(recalled, Recalled::Step) && held_in.layout().len() == 1 {
+            let welcome = self.store.fresh()?;
+            (
+                Change::ReplaceOnly {
+                    from: view,
+                    with: View::Welcome(welcome),
+                },
+                Some(welcome),
+            )
+        } else {
+            (Change::Close { view }, heir)
+        };
+        if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         if let Recalled::Kept(snapshot) = recalled {
@@ -8200,6 +8238,7 @@ fn stage_view_name(raw: &str) -> Option<Name> {
 enum Recall {
     Kept,
     Forgotten,
+    Step,
 }
 
 enum Holding {
@@ -8211,6 +8250,7 @@ enum Holding {
 enum Recalled {
     Kept(Box<ClosedView>),
     Forgotten,
+    Step,
 }
 
 #[derive(Clone, Copy)]

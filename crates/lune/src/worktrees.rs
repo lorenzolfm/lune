@@ -13,12 +13,13 @@ use lune_domain::rows::{self, Holds, Project};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
-use luned::api::change_projects_request::RenameProject;
+use luned::api::change_projects_request::prepare_ship::Target;
 use luned::api::change_projects_request::{AddProject, AddWorktree, Change, CloseProject};
 use luned::api::change_projects_request::{
     Bring, Join, RenameTerminal, ReviveView, SleepView, WakeView,
 };
 use luned::api::change_projects_request::{CloseView, CloseWorktree, Pull, Start};
+use luned::api::change_projects_request::{PrepareShip, RenameProject};
 use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, ReorderWorktrees};
 use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
@@ -680,6 +681,47 @@ pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landin
         folder: folder.to_string(),
         name: None,
     });
+    landing(path, machine, start)
+}
+
+fn prepare_ship(folder: &Dir, target: Target) -> Change {
+    Change::PrepareShip(PrepareShip {
+        folder: folder.to_string(),
+        target: Some(target),
+    })
+}
+
+pub fn ship_at(path: &Path, folder: &Dir) -> Result<Landing, String> {
+    landing(
+        path,
+        &Machine::Local,
+        prepare_ship(folder, Target::Start(())),
+    )
+}
+
+pub fn join_ship(path: &Path, folder: &Dir, tab: &str) -> Result<Landed, String> {
+    changed_on(path, None, prepare_ship(folder, Target::Join(())))
+        .and_then(landed)
+        .map_err(|unchanged| said_unopened(unchanged, folder, tab))
+}
+
+pub fn pull_ship(
+    path: &Path,
+    machine: &Machine,
+    folder: &Dir,
+    name: &str,
+) -> Result<Pulled, String> {
+    changed_on(
+        path,
+        on(machine),
+        prepare_ship(folder, Target::Pull(name.to_owned())),
+    )
+    .and_then(landed)
+    .map(|landed| Pulled::Went(landed.worktree()))
+    .map_err(|unchanged| said_unopened(unchanged, folder, name))
+}
+
+fn landing(path: &Path, machine: &Machine, start: Change) -> Result<Landing, String> {
     let made = changed_on(path, on(machine), start).and_then(|made| match made {
         Some(Made::Project(_)) => project_of(made).map(Landing::Unopened),
         made => landed(made).map(Landing::Worktree),

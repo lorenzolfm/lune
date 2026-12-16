@@ -56,6 +56,7 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         None => Err(unserved("ChangeProjects with no change")),
         Some(Change::AddProject(_)) => unserved_change("AddProject"),
         Some(Change::AddWorktree(_)) => unserved_change("AddWorktree"),
+        Some(Change::PrepareShip(_)) => unserved_change("PrepareShip"),
         Some(Change::Start(_)) => unserved_change("Start"),
         Some(Change::Join(_)) => unserved_change("Join"),
         Some(Change::Pull(_)) => unserved_change("Pull"),

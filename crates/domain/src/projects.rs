@@ -1105,7 +1105,22 @@ pub struct Projects {
 }
 
 #[derive(Debug)]
+pub enum ShipAt {
+    Start,
+    Join,
+    Pull(Name),
+}
+
+#[derive(Debug)]
 pub enum Change {
+    PrepareShip {
+        spot: Spot,
+        target: ShipAt,
+    },
+    ReplaceOnly {
+        from: ViewId,
+        with: View,
+    },
     AddProject {
         spot: Spot,
         name: Option<ProjectName>,
@@ -1313,6 +1328,21 @@ impl Ask {
                 name: name(named).map_err(field("name"))?,
                 opens: Opens::of_api(opens).map_err(field("opens"))?,
             },
+            Asked::PrepareShip(asked::PrepareShip { folder, target }) => {
+                use asked::prepare_ship::Target;
+                let target = match target {
+                    Some(Target::Start(())) => ShipAt::Start,
+                    Some(Target::Join(())) => ShipAt::Join,
+                    Some(Target::Pull(name)) => {
+                        ShipAt::Pull(Name::parse(&name).map_err(field("name"))?)
+                    }
+                    None => return Err("no ship target".to_owned()),
+                };
+                Change::PrepareShip {
+                    spot: spot(&folder).map_err(field("folder"))?,
+                    target,
+                }
+            }
             Asked::Start(asked::Start {
                 folder,
                 name: named,
@@ -1478,6 +1508,8 @@ impl Change {
         match self {
             Change::AddProject { .. }
             | Change::AddWorktree { .. }
+            | Change::PrepareShip { .. }
+            | Change::ReplaceOnly { .. }
             | Change::Start { .. }
             | Change::Pull { .. }
             | Change::Join { .. }
@@ -1753,9 +1785,10 @@ impl Projects {
     fn added_at<'a>(&self, change: &'a Change) -> Option<&'a Dir> {
         match change {
             Change::AddProject { spot, .. } => Some(spot.dir()),
-            Change::Start { spot, .. } | Change::Pull { spot, .. } | Change::Join { spot, .. } => {
-                self.inside(spot).is_none().then_some(spot.dir())
-            }
+            Change::PrepareShip { spot, .. }
+            | Change::Start { spot, .. }
+            | Change::Pull { spot, .. }
+            | Change::Join { spot, .. } => self.inside(spot).is_none().then_some(spot.dir()),
             _ => None,
         }
     }
@@ -1818,8 +1851,51 @@ impl Projects {
         change: Change,
         mut draw: impl FnMut() -> io::Result<Id>,
     ) -> Result<(Projects, Option<Made>), String> {
+        if let Change::PrepareShip { spot, target } = change {
+            let landing = match target {
+                ShipAt::Start => Change::Start { spot, name: None },
+                ShipAt::Join => Change::Join {
+                    spot,
+                    opens: Opens::Shell,
+                },
+                ShipAt::Pull(name) => Change::Pull {
+                    spot,
+                    name,
+                    agent: None,
+                },
+            };
+            let (mut changed, made) = self.changed_by(landing, draw)?;
+            if let Some(Made::Worktree(id)) = made {
+                let (_, row) = changed.find(id).expect("a new worktree is held");
+                let first = row
+                    .layout()
+                    .last_focus()
+                    .expect("a new worktree has a view");
+                *changed.layout_of(first)? = Laid::first(View::Welcome(first));
+            }
+            return Ok((changed, made));
+        }
         let mut changed = self.clone();
         let made = match change {
+            Change::PrepareShip { .. } => unreachable!(),
+            Change::ReplaceOnly { from, with } => {
+                let id = layout::Leaf::id(&with);
+                if self.holds(id.0) {
+                    return Err(format!("the id {id} is taken"));
+                }
+                let layout = changed.layout_of(from)?;
+                if layout.len() != 1 {
+                    return Err(format!("view {from} is not alone"));
+                }
+                match (layout.get(from), &with) {
+                    (Some(View::Welcome(_)), View::Terminal(step))
+                    | (Some(View::Terminal(step)), View::Welcome(_))
+                        if step.role().is_none() => {}
+                    _ => return Err(format!("view {from} cannot be exchanged for a flow step")),
+                }
+                *layout = Laid::first(with);
+                None
+            }
             Change::AddProject { spot, name } => {
                 Some(Made::Project(changed.with_project(&spot, name, &mut draw)?))
             }
@@ -3668,6 +3744,44 @@ mod tests {
         );
         let around = refused(&projects, join("/w", "fix"));
         assert!(matches!(around, Err(Refused::Nests(_))), "{around:?}");
+    }
+
+    #[test]
+    fn preparing_a_ship_leaves_existing_views_and_needs_no_shell_on_a_new_worktree() {
+        let mut projects = Projects::default();
+        clone(&mut projects, "/w/lune", &["main"]);
+        let main = at(&projects, "/w/lune/main").unwrap();
+        let join = Change::PrepareShip {
+            spot: spot_at("/w/lune", "main"),
+            target: ShipAt::Join,
+        };
+        assert!(join.opens().is_none());
+        let (same, found) = change(&projects, join).unwrap();
+        assert_eq!(found, Some(Made::Found(main)));
+        assert_eq!(same, projects);
+
+        for (spot, target, expected_name) in [
+            (folder("/w/notes"), ShipAt::Start, None),
+            (spot_at("/w/lune", "feat"), ShipAt::Join, None),
+            (
+                spot_at("/w/lune", "issue-7"),
+                ShipAt::Pull(name("#7")),
+                Some(name("#7")),
+            ),
+        ] {
+            let prepare = Change::PrepareShip { spot, target };
+            assert!(prepare.opens().is_none());
+            let Made::Worktree(made) = add(&mut projects, prepare) else {
+                panic!("the ship makes a worktree");
+            };
+            let (_, row) = projects.find(made).unwrap();
+            assert_eq!(row.renamed(), expected_name.as_ref());
+            assert_eq!(row.layout().len(), 1);
+            assert!(matches!(
+                row.layout().views().next(),
+                Some(View::Welcome(_))
+            ));
+        }
     }
 
     #[test]
