@@ -27,7 +27,7 @@ use crate::machines::Machine;
 use crate::menu::{self, Hint};
 use crate::moonlight;
 use crate::reach::{self, Luned};
-use crate::sidebar::{ACCENT, ERROR, LIT, SpinnerFrame, WAITING};
+use crate::sidebar::{ACCENT, ERROR, SpinnerFrame, WAITING};
 
 const WIDTH_MAX: u16 = 106;
 
@@ -712,7 +712,7 @@ impl ForwardsModal {
         let y = over.y + (over.height.saturating_sub(height)) / 2;
         let box_rect = Rect::new(x, y, width, height);
 
-        let background = Style::new().bg(moonlight::RAISED).fg(moonlight::TEXT);
+        let background = Style::new().bg(moonlight::LIFTED).fg(moonlight::TEXT);
         buffer.set_style(box_rect, background);
         for row in box_rect.y..box_rect.y + box_rect.height {
             for col in box_rect.x..box_rect.x + box_rect.width {
@@ -744,7 +744,7 @@ impl ForwardsModal {
             &title,
             inner_width_usize,
             Style::new()
-                .bg(moonlight::RAISED)
+                .bg(moonlight::LIFTED)
                 .fg(moonlight::TEXT)
                 .add_modifier(Modifier::BOLD),
         );
@@ -752,16 +752,19 @@ impl ForwardsModal {
         let input_y = box_rect.y + 1;
         let prompt = if self.input.is_empty() {
             Line::from(vec![
-                Span::styled("> ", Style::new().fg(ACCENT)),
+                Span::styled("> ", moonlight::on(ACCENT, moonlight::LIFTED)),
                 Span::styled(
                     "filter or type port (e.g. 3000, 8080:3000)",
-                    Style::new().fg(moonlight::MUTE),
+                    moonlight::on(moonlight::MUTE, moonlight::LIFTED),
                 ),
             ])
         } else {
             Line::from(vec![
-                Span::styled("> ", Style::new().fg(ACCENT)),
-                Span::styled(self.input.as_str(), Style::new().fg(moonlight::TEXT)),
+                Span::styled("> ", moonlight::on(ACCENT, moonlight::LIFTED)),
+                Span::styled(
+                    self.input.as_str(),
+                    moonlight::on(moonlight::TEXT, moonlight::LIFTED),
+                ),
             ])
         };
         buffer.set_line(inner_x, input_y, &prompt, inner_width);
@@ -770,7 +773,7 @@ impl ForwardsModal {
         for col in box_rect.x + 1..box_rect.x + box_rect.width - 1 {
             if let Some(cell) = buffer.cell_mut((col, separator_y)) {
                 cell.set_symbol("─")
-                    .set_style(Style::new().bg(moonlight::RAISED).fg(menu::BOX_EDGE));
+                    .set_style(Style::new().bg(moonlight::LIFTED).fg(menu::BOX_EDGE));
             }
         }
 
@@ -787,7 +790,7 @@ impl ForwardsModal {
                     let spin = SpinnerFrame::at(wall).glyph();
                     let empty_line = Line::from(Span::styled(
                         format!("{spin} scanning listening ports on {}…", self.destination()),
-                        Style::new().fg(moonlight::MUTE),
+                        moonlight::on(moonlight::MUTE, moonlight::LIFTED),
                     ));
                     buffer.set_line(inner_x, list_top, &empty_line, inner_width);
                 }
@@ -798,7 +801,7 @@ impl ForwardsModal {
                     let wrapped = menu::wrap(
                         &message,
                         inner_width_usize,
-                        Style::new().bg(moonlight::RAISED).fg(ERROR),
+                        moonlight::on(ERROR, moonlight::LIFTED),
                     );
                     for (offset, line) in wrapped.into_iter().take(list_rows).enumerate() {
                         let row_y = list_top + u16::try_from(offset).expect("offset < HEIGHT_MAX");
@@ -808,7 +811,7 @@ impl ForwardsModal {
                 PortsState::Loaded(_) => {
                     let empty_line = Line::from(Span::styled(
                         "no listening ports detected — type a port number above (e.g. 3000)",
-                        Style::new().fg(moonlight::MUTE),
+                        moonlight::on(moonlight::MUTE, moonlight::LIFTED),
                     ));
                     buffer.set_line(inner_x, list_top, &empty_line, inner_width);
                 }
@@ -837,7 +840,7 @@ impl ForwardsModal {
                 let selected = index == self.cursor;
                 if selected {
                     let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
-                    buffer.set_style(highlight, Style::new().bg(LIT));
+                    buffer.set_style(highlight, Style::new().bg(menu::BOX_HIGHLIGHT));
                 }
                 let line = render_row(row, selected);
                 buffer.set_line(inner_x, row_y, &line, inner_width);
@@ -847,7 +850,7 @@ impl ForwardsModal {
                     list_top + u16::try_from(list_rows - 1).expect("list_rows < HEIGHT_MAX");
                 let notice = Line::from(Span::styled(
                     format!("! port scan failed: {why}"),
-                    Style::new().bg(moonlight::RAISED).fg(ERROR),
+                    moonlight::on(ERROR, moonlight::LIFTED),
                 ));
                 buffer.set_line(inner_x, notice_y, &notice, inner_width);
             }
@@ -875,7 +878,7 @@ impl ForwardsModal {
 fn draw_border(buffer: &mut Buffer, rect: Rect) {
     assert!(rect.width >= 2);
     assert!(rect.height >= 2);
-    let style = Style::new().bg(moonlight::RAISED).fg(menu::BOX_EDGE);
+    let style = Style::new().bg(moonlight::LIFTED).fg(menu::BOX_EDGE);
     let right = rect.x + rect.width - 1;
     let bottom = rect.y + rect.height - 1;
     for col in rect.x + 1..right {
@@ -907,13 +910,14 @@ fn draw_border(buffer: &mut Buffer, rect: Rect) {
 }
 
 fn render_row(row: &Row, selected: bool) -> Line<'static> {
-    let base = if selected {
-        Style::new().bg(LIT).fg(moonlight::TEXT)
+    let row_bg = if selected {
+        menu::BOX_HIGHLIGHT
     } else {
-        Style::new().bg(moonlight::RAISED).fg(moonlight::TEXT)
+        moonlight::LIFTED
     };
-    let mute = base.fg(moonlight::MUTE);
-    let accent = base.fg(ACCENT).add_modifier(Modifier::BOLD);
+    let base = moonlight::on(moonlight::TEXT, row_bg);
+    let mute = moonlight::on(moonlight::MUTE, row_bg);
+    let accent = moonlight::on(ACCENT, row_bg).add_modifier(Modifier::BOLD);
     match row {
         Row::Manual { label, .. } => Line::from(vec![
             Span::styled("+ ", accent),
@@ -929,20 +933,22 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
             let (glyph, glyph_style, status_span) = match &forward.health {
                 ForwardHealth::Healthy => ("⇄ ", accent, None),
                 ForwardHealth::Disconnected(reason) => {
-                    let warn = base.fg(WAITING).add_modifier(Modifier::BOLD);
+                    let warn_style = moonlight::on(WAITING, row_bg);
+                    let warn = warn_style.add_modifier(Modifier::BOLD);
                     let text = match reason {
                         Some(why) => format!("  disconnected: {why}"),
                         None => "  disconnected".to_owned(),
                     };
-                    ("⚠ ", warn, Some(Span::styled(text, base.fg(WAITING))))
+                    ("⚠ ", warn, Some(Span::styled(text, warn_style)))
                 }
                 ForwardHealth::Error(reason) => {
-                    let err = base.fg(ERROR).add_modifier(Modifier::BOLD);
+                    let err_style = moonlight::on(ERROR, row_bg);
+                    let err = err_style.add_modifier(Modifier::BOLD);
                     let text = match reason {
                         Some(why) => format!("  error: {why}"),
                         None => "  error".to_owned(),
                     };
-                    ("✕ ", err, Some(Span::styled(text, base.fg(ERROR))))
+                    ("✕ ", err, Some(Span::styled(text, err_style)))
                 }
             };
             let mut spans = vec![
@@ -1592,6 +1598,100 @@ mod tests {
                 ..
             } if remote_port.get() == 3000 && path.as_str() == "/admin"
         ));
+    }
+
+    #[test]
+    fn forwards_modal_keeps_readable_contrast_in_every_theme() {
+        let area = Rect::new(0, 0, 90, 24);
+        let wall = SystemTime::UNIX_EPOCH;
+
+        let (mut loading, token) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            Vec::new(),
+        )
+        .expect("modal opens");
+        let mut buffer = Buffer::empty(area);
+        loading.draw(&mut buffer, area, wall);
+        moonlight::assert_buffer_contrast(&buffer, "forwards modal loading");
+
+        loading.heard_ports(&destination("vps"), token, Err("ssh timeout".to_owned()));
+        let mut failed_buf = Buffer::empty(area);
+        loading.draw(&mut failed_buf, area, wall);
+        moonlight::assert_buffer_contrast(&failed_buf, "forwards modal failed");
+
+        let retry = loading.begin_fetch();
+        loading.heard_ports(&destination("vps"), retry, Ok(Vec::new()));
+        let mut empty_buf = Buffer::empty(area);
+        loading.draw(&mut empty_buf, area, wall);
+        assert!(
+            buffer_lines(&empty_buf, area)
+                .iter()
+                .any(|line| line.contains("no listening ports detected"))
+        );
+        moonlight::assert_buffer_contrast(&empty_buf, "forwards modal empty");
+
+        let (mut populated, pop_token) = ForwardsModal::open(
+            vec![destination("vps")],
+            Some(&destination("vps")),
+            None,
+            None,
+            vec![
+                ForwardEntry {
+                    id: ForwardId::new(1).expect("id"),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(3000).expect("port"),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(3000).expect("port"),
+                    process_name: SafeLabel::clean("node"),
+                    terminal: None,
+                    health: ForwardHealth::Healthy,
+                },
+                ForwardEntry {
+                    id: ForwardId::new(2).expect("id"),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(4000).expect("port"),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(4000).expect("port"),
+                    process_name: SafeLabel::clean("api"),
+                    terminal: None,
+                    health: ForwardHealth::Disconnected(ForwardReason::clean("ssh lost")),
+                },
+                ForwardEntry {
+                    id: ForwardId::new(3).expect("id"),
+                    destination: destination("vps"),
+                    bind_address: BindAddress::localhost(),
+                    local_port: Port::new(4001).expect("port"),
+                    remote_host: RemoteHost::localhost(),
+                    remote_port: Port::new(4001).expect("port"),
+                    process_name: SafeLabel::clean("web"),
+                    terminal: None,
+                    health: ForwardHealth::Error(ForwardReason::clean("connection refused")),
+                },
+            ],
+        )
+        .expect("modal opens");
+        populated.heard_ports(
+            &destination("vps"),
+            pop_token,
+            Ok(vec![ListeningPort {
+                port: Port::new(5173).expect("port"),
+                bind_address: "127.0.0.1".parse().expect("ip"),
+                pid: AgentPid::new(10).expect("pid"),
+                process_name: SafeLabel::clean("vite"),
+                terminal: terminal_key(1),
+                project_name: None,
+                worktree_name: None,
+                terminal_name: None,
+            }]),
+        );
+        let mut pop_buf = Buffer::empty(area);
+        populated.draw(&mut pop_buf, area, wall);
+        moonlight::assert_buffer_contrast(&pop_buf, "forwards modal populated");
     }
 
     fn buffer_lines(buffer: &Buffer, area: Rect) -> Vec<String> {

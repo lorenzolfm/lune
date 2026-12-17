@@ -12305,7 +12305,7 @@ impl SidebarState {
                 .take(shown.end - from);
             for mut drawn_line in on_screen {
                 if let Some(background) = background {
-                    drawn_line = drawn_line.patch_style(Style::new().bg(background));
+                    drawn_line = moonlight::line_on(drawn_line, background);
                 }
                 drawn.push(drawn_line);
             }
@@ -12356,7 +12356,7 @@ impl SidebarState {
                         if pad > 0 {
                             drawn_line.spans.push(Span::raw(" ".repeat(pad)));
                         }
-                        drawn_line.patch_style(Style::new().bg(background))
+                        moonlight::line_on(drawn_line, background)
                     })
                     .collect();
                 marks = sheet
@@ -30566,6 +30566,17 @@ mod tests {
             );
             assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
             assert_eq!(cell_of(watch, LABEL).0, "3");
+        }
+    }
+
+    #[test]
+    fn highlighted_sidebar_rows_keep_readable_contrast_in_every_theme() {
+        let mut sidebar = two_sessions();
+        for _ in 0..4 {
+            let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
+            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
+            type_in(&mut sidebar, "j");
         }
     }
 
