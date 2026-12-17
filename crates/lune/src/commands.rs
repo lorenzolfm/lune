@@ -163,6 +163,13 @@ pub enum Command {
         harness: Option<start::StartHarness>,
         #[arg(
             long,
+            value_name = "LEVEL",
+            requires = "ship",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
+        #[arg(
+            long,
             value_name = "SKILLS",
             requires = "ship",
             help = "Comma-separated review skills for `--ship` (replaces the review stage's \
@@ -315,6 +322,12 @@ pub enum Command {
         interactive: bool,
         #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -695,6 +708,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ship,
             flow,
             interactive,
+            effort,
             harness,
             skills,
         } => {
@@ -704,9 +718,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 } else {
                     lune_domain::flows::FlowMode::Unattended
                 };
-                start::Mode::ship(flow.clone(), flow_mode, *harness, skills.as_deref())
-            } else if flow.is_some() || *interactive || skills.is_some() {
-                Err("--flow, --interactive and --skills require --ship".to_owned())
+                start::Mode::ship(
+                    flow.clone(),
+                    flow_mode,
+                    *harness,
+                    skills.as_deref(),
+                    *effort,
+                )
+            } else if flow.is_some() || *interactive || skills.is_some() || effort.is_some() {
+                Err("--flow, --interactive, --skills and --effort require --ship".to_owned())
             } else {
                 Ok(start::Mode::open(*harness))
             };
@@ -756,6 +776,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             prompt,
             flow,
             interactive,
+            effort,
             harness,
             skills,
             timeout_secs,
@@ -768,6 +789,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 prompt: prompt.clone(),
                 flow: flow.clone(),
                 interactive: *interactive,
+                effort: *effort,
                 harness: *harness,
                 skills: skills.clone(),
                 timeout_secs: *timeout_secs,

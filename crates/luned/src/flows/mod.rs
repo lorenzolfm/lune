@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
-    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, FLOW_NAME_DEFAULT,
+    AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort, FLOW_NAME_DEFAULT,
     FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
     FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
     FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
@@ -189,6 +189,7 @@ pub enum Command {
         harness: FlowHarness,
         entry: FlowEntry,
         review_skills: ShipReviewSkills,
+        effort: Option<Effort>,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
     },
     StartReview {
@@ -1698,14 +1699,16 @@ impl Actor {
         harness: FlowHarness,
         entry: FlowEntry,
         review_skills: &ShipReviewSkills,
+        effort: Option<Effort>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
         let name = flow_name.unwrap_or(FLOW_NAME_DEFAULT);
-        let Some(base_spec) = self.config.get(name) else {
-            return Err(format!("unknown flow {name:?}"));
-        };
-        let spec = base_spec.with_review_skills(review_skills)?;
+        let mut spec = self
+            .config
+            .for_start(name)?
+            .with_review_skills(review_skills)?;
+        spec.effort_override = effort;
         let stage_labels: Vec<&str> = spec
             .stages
             .iter()
@@ -2319,6 +2322,7 @@ impl Actor {
                 harness,
                 entry,
                 review_skills,
+                effort,
                 answer,
             } => {
                 self.load_config();
@@ -2331,6 +2335,7 @@ impl Actor {
                     harness,
                     entry,
                     &review_skills,
+                    effort,
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -3298,8 +3303,10 @@ impl Actor {
                     }
                 };
                 let generation = self.current_generation(worktree);
-                let argv =
-                    move || ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref());
+                let effort = self.current_effort(worktree);
+                let argv = move || {
+                    ops::interactive_stage_argv(&dir, harness, &stage, pr_url.as_ref(), effort)
+                };
                 let reported_name = view_name.clone();
                 let report = move |event| WorkerReport::OpenStep {
                     view_name: reported_name,
@@ -3499,7 +3506,12 @@ impl Actor {
                         session_id,
                         after_stopping,
                         access,
-                    } => match ops::takeover_argv(harness, session_id.as_ref(), access) {
+                    } => match ops::takeover_argv(
+                        harness,
+                        session_id.as_ref(),
+                        access,
+                        self.current_effort(worktree),
+                    ) {
                         Ok(argv) => {
                             let terminal = TakeOverTerminal {
                                 view_name,
@@ -4623,6 +4635,12 @@ impl Actor {
         }
     }
 
+    fn current_effort(&self, worktree: WorktreeId) -> Option<Effort> {
+        self.registry
+            .get(worktree)
+            .and_then(|run| run.current_stage().effort)
+    }
+
     fn open_unattended_step(
         &mut self,
         worktree: WorktreeId,
@@ -4766,6 +4784,7 @@ impl Actor {
         let lune_bin = ops::lune_binary();
         let generation = self.current_generation(worktree);
         let stage_label = opening.view_name.clone();
+        let effort = self.current_effort(worktree);
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
             let prompt = prompt.text(harness, limits, SystemTime::now)?;
@@ -4779,6 +4798,7 @@ impl Actor {
                 wants_text_out,
                 limits,
                 access,
+                effort,
             )
         };
         let view_name = opening.view_name.clone();
@@ -5420,6 +5440,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         flow_name: summary.flow_name.as_str().to_owned(),
         mode: summary.mode.to_api().into(),
         harness: summary.harness.harness().to_api().into(),
+        effort: summary.effort.map(|level| level.as_str().to_owned()),
         step_number: summary.step.number(),
         step_total: summary.step.total(),
         stage_label: summary.stage_label.as_str().to_owned(),
@@ -5565,7 +5586,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = FlowStore::at(folder.path());
         let mut config = LoadedFlows::default();
-        config.specs.insert(spec.name.clone(), spec);
+        config.specs.insert(spec.name.clone(), Ok(spec));
         let (core, core_rx) = mpsc::sync_channel(1024);
         thread::spawn(move || for _ in core_rx {});
         let (wake_github, _) = mpsc::sync_channel(1);
@@ -5610,6 +5631,7 @@ mod tests {
     fn land_spec() -> FlowSpec {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -5660,6 +5682,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &self.worker_tx,
             )
         }
@@ -5915,6 +5938,7 @@ mod tests {
                         pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -6058,6 +6082,7 @@ mod tests {
                         pr: lune_domain::flows::PrOpening::Ready,
                     },
                     &ShipReviewSkills::default(),
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -6201,6 +6226,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -6723,14 +6749,17 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "illegal-states".to_owned(),
                 kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -7049,6 +7078,7 @@ mod tests {
                 FlowHarness::Pi,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7076,14 +7106,17 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "illegal-states".to_owned(),
                 kind: StageKind::ReviewSkill(skill("make-illegal-states-unrepresentable")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -7368,6 +7401,7 @@ mod tests {
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7398,6 +7432,7 @@ mod tests {
                 FlowHarness::Antigravity,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &paused_h.worker_tx,
             )
             .unwrap();
@@ -7738,6 +7773,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -7899,6 +7935,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::PullRequest,
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -8080,6 +8117,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -8289,7 +8327,8 @@ mod tests {
         }
 
         let interactive =
-            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None).unwrap();
+            ops::interactive_stage_argv(&dir, FlowHarness::ClaudeCode, &implement, None, None)
+                .unwrap();
         assert!(
             !interactive
                 .words()
@@ -8756,6 +8795,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -8820,7 +8860,7 @@ mod tests {
         let (wake_tx, _wake_rx) = mpsc::sync_channel(16);
         let (worker_tx, _worker_rx) = mpsc::sync_channel(16);
         let mut restarted_config = LoadedFlows::default();
-        restarted_config.specs.insert(spec.name.clone(), spec);
+        restarted_config.specs.insert(spec.name.clone(), Ok(spec));
         let mut restarted_actor = Actor::new(
             reloaded,
             FlowStore::at(h.folder.path()),
@@ -8914,6 +8954,7 @@ mod tests {
                     pr: lune_domain::flows::PrOpening::Draft,
                 },
                 &ShipReviewSkills::Default,
+                None,
                 &h.worker_tx,
             )
             .unwrap();
@@ -9410,6 +9451,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();
@@ -9515,6 +9557,7 @@ mod tests {
                     FlowHarness::ClaudeCode,
                     FlowEntry::PullRequest,
                     &ShipReviewSkills::Default,
+                    None,
                     &h.worker_tx,
                 )
                 .unwrap();

@@ -19279,6 +19279,7 @@ mod tests {
                         notice_dismissed: false,
                     },
                 )),
+                effort: None,
                 step_limits: None,
                 landing: false,
                 since_secs: None,
