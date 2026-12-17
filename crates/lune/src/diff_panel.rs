@@ -29,7 +29,9 @@ use crate::actions::DIFF_PANEL;
 use crate::host::{Event, ToLoop};
 use crate::moonlight;
 use crate::review::LoadedDiff;
-use crate::review_findings::{CommentDialog, CommentOutcome, LocalDraft, wrap_box_text};
+use crate::review_findings::{
+    CommentDialog, CommentOutcome, LocalDraft, sanitize_display, wrap_box_text,
+};
 use crate::sidebar::ACCENT;
 
 pub const PANEL_WIDTH_MAX: u16 = 96;
@@ -255,7 +257,7 @@ mod address {
 use address::{AddedAddress, ContextAddress, DeletedAddress};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PanelRow {
+enum FileRow {
     FileHeader {
         file_index: usize,
     },
@@ -270,21 +272,25 @@ enum PanelRow {
         file_index: usize,
         kind: NoticeKind,
     },
-    Truncated,
 }
 
-impl PanelRow {
-    const fn file_index(self) -> Option<usize> {
+impl FileRow {
+    const fn file_index(self) -> usize {
         match self {
-            PanelRow::FileHeader { file_index }
-            | PanelRow::HunkHeader { file_index, .. }
-            | PanelRow::Notice { file_index, .. } => Some(file_index),
-            PanelRow::Context(address) => Some(address.file()),
-            PanelRow::Deleted(address) => Some(address.file()),
-            PanelRow::Added(address) => Some(address.file()),
-            PanelRow::Truncated => None,
+            FileRow::FileHeader { file_index }
+            | FileRow::HunkHeader { file_index, .. }
+            | FileRow::Notice { file_index, .. } => file_index,
+            FileRow::Context(address) => address.file(),
+            FileRow::Deleted(address) => address.file(),
+            FileRow::Added(address) => address.file(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelRow {
+    File(FileRow),
+    Truncated,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,19 +351,17 @@ impl LineAnchor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileAnchor {
+    File,
+    Notice,
+    Hunk { old_start: u32, new_start: u32 },
+    Line(LineAnchor),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowAnchor {
-    File(FilePath),
-    FileNotice(FilePath),
-    Hunk {
-        path: FilePath,
-        old_start: u32,
-        new_start: u32,
-    },
-    Line {
-        path: FilePath,
-        line: LineAnchor,
-    },
+    InFile { path: FilePath, kind: FileAnchor },
     Truncated,
 }
 
@@ -370,7 +374,8 @@ mod populated {
     use ratatui::layout::Rect;
 
     use super::{
-        PanelRow, build_rows, resolve_anchor, row_anchor, row_at_body_offset, row_visual_height,
+        FileRow, PanelRow, build_rows, resolve_anchor, row_anchor, row_at_body_offset,
+        row_visual_height,
     };
 
     #[derive(Debug)]
@@ -451,7 +456,10 @@ mod populated {
             let range = self.selection_range().unwrap_or(self.cursor..=self.cursor);
             let start = (*range.start()).min(self.entries.len() - 1);
             let end = (*range.end()).min(self.entries.len() - 1);
-            let file_index = self.entries[start].file_index()?;
+            let PanelRow::File(first_row) = self.entries[start] else {
+                return None;
+            };
+            let file_index = first_row.file_index();
             let file = patch.files.get(file_index)?;
             let mut new_lines: Option<LineRange> = None;
             let mut old_lines: Option<LineRange> = None;
@@ -461,27 +469,28 @@ mod populated {
                 None => *lines = Some(LineRange::single(line)),
             };
             for row_index in start..=end {
-                let row = self.entries[row_index];
-                if row.file_index() != Some(file_index) {
+                let PanelRow::File(row) = self.entries[row_index] else {
+                    break;
+                };
+                if row.file_index() != file_index {
                     break;
                 }
                 let (prefix, text, lines, number) = match row {
-                    PanelRow::Added(address) => {
+                    FileRow::Added(address) => {
                         let line = address.get(file);
                         ('+', line.text.as_str(), &mut new_lines, line.line)
                     }
-                    PanelRow::Deleted(address) => {
+                    FileRow::Deleted(address) => {
                         let line = address.get(file);
                         ('-', line.text.as_str(), &mut old_lines, line.line)
                     }
-                    PanelRow::Context(address) => {
+                    FileRow::Context(address) => {
                         let line = address.get(file);
                         (' ', line.text.as_str(), &mut new_lines, line.new_line)
                     }
-                    PanelRow::FileHeader { .. }
-                    | PanelRow::HunkHeader { .. }
-                    | PanelRow::Notice { .. }
-                    | PanelRow::Truncated => continue,
+                    FileRow::FileHeader { .. }
+                    | FileRow::HunkHeader { .. }
+                    | FileRow::Notice { .. } => continue,
                 };
                 if !snippet.try_push_line(Some(prefix), text) {
                     break;
@@ -567,16 +576,16 @@ mod populated {
             comments: &CommentBuffer,
             body: Rect,
         ) {
-            let row = self.current_row();
-            let Some(file_index) = row.file_index() else {
+            let PanelRow::File(row) = self.current_row() else {
                 return;
             };
+            let file_index = row.file_index();
             assert!(
                 file_index < patch.files.len(),
                 "panel row references an existing file"
             );
             let file_path = patch.files[file_index].path().clone();
-            let on_header = matches!(row, PanelRow::FileHeader { .. });
+            let on_header = matches!(row, FileRow::FileHeader { .. });
             if on_header {
                 if !self.folded.remove(&file_path) {
                     self.folded.insert(file_path);
@@ -593,9 +602,9 @@ mod populated {
                 .position(|entry| {
                     matches!(
                         entry,
-                        PanelRow::FileHeader {
+                        PanelRow::File(FileRow::FileHeader {
                             file_index: entry_file_index
-                        } if *entry_file_index == file_index
+                        }) if *entry_file_index == file_index
                     )
                 })
                 .expect("folded file still has its header row");
@@ -617,8 +626,13 @@ mod populated {
             body: Rect,
         ) {
             let files_count = patch.files.len();
-            let file_index_target =
-                if let Some(file_index_current) = self.current_row().file_index() {
+            assert!(
+                files_count > 0,
+                "populated rows belong to a non-empty patch"
+            );
+            let file_index_target = match self.current_row() {
+                PanelRow::File(row) => {
+                    let file_index_current = row.file_index();
                     assert!(
                         file_index_current < files_count,
                         "current row references an existing file"
@@ -632,12 +646,14 @@ mod populated {
                     } else {
                         file_index_current.saturating_sub(1)
                     }
-                } else {
-                    if forward || files_count == 0 {
+                }
+                PanelRow::Truncated => {
+                    if forward {
                         return;
                     }
                     files_count - 1
-                };
+                }
+            };
             assert!(
                 file_index_target < files_count,
                 "target file index stays within files_count"
@@ -648,7 +664,7 @@ mod populated {
                 .position(|entry| {
                     matches!(
                         entry,
-                        PanelRow::FileHeader { file_index } if *file_index == file_index_target
+                        PanelRow::File(FileRow::FileHeader { file_index }) if *file_index == file_index_target
                     )
                 })
                 .expect("target file has its header row");
@@ -674,7 +690,10 @@ mod populated {
                 self.cursor = row_index;
                 self.scroll = self.scroll.min(self.cursor);
                 if already_selected
-                    && matches!(self.entries[row_index], PanelRow::FileHeader { .. })
+                    && matches!(
+                        self.entries[row_index],
+                        PanelRow::File(FileRow::FileHeader { .. })
+                    )
                 {
                     self.toggle_fold_at_cursor(patch, comments, body);
                     return;
@@ -920,7 +939,7 @@ impl DiffPanel {
             }
             return DiffPanelAction::Close;
         }
-        if key.code == KeyCode::Char('r') && bare {
+        if key.code == KeyCode::Char('r') && bare && key.kind == KeyEventKind::Press {
             return DiffPanelAction::Reload;
         }
         if key.code == KeyCode::Char('C') && (bare || shift) {
@@ -1101,24 +1120,21 @@ impl DiffPanel {
             Rect::default()
         };
         let body = body_rect(inner);
-        let footer_mode = match &self.state {
-            PanelState::Failed { .. } => FooterMode::Failed,
-            PanelState::Loaded(loaded) if loaded.stale.is_some() => FooterMode::Stale,
-            PanelState::Loading | PanelState::Loaded(_) => FooterMode::Normal,
-        };
-        let mut is_selecting = false;
-        match &mut self.state {
+        let has_comments = !self.comments.is_empty();
+        let footer_mode = match &mut self.state {
             PanelState::Loading => {
                 draw_loading_header(buffer, header, &self.label);
                 if !body.is_empty() {
                     draw_message(buffer, body, "reading changes…", moonlight::MUTE);
                 }
+                FooterMode::Normal { has_comments }
             }
             PanelState::Failed { why, .. } => {
                 draw_failed_header(buffer, header, &self.label);
                 if !body.is_empty() {
                     draw_message(buffer, body, why, moonlight::RED);
                 }
+                FooterMode::Failed
             }
             PanelState::Loaded(loaded) => {
                 draw_loaded_header(
@@ -1130,17 +1146,17 @@ impl DiffPanel {
                     self.comments.len(),
                 );
                 let (banner, content_body) = split_stale_banner(body, loaded.stale.as_deref());
-                if let (Some(banner_area), Some(why)) = (banner, loaded.stale.as_deref()) {
+                if let Some((banner_area, why)) = banner {
                     draw_stale_banner(buffer, banner_area, why);
                 }
-                match &mut loaded.content {
+                let is_selecting = match &mut loaded.content {
                     LoadedContent::Empty => {
                         if !content_body.is_empty() {
                             draw_empty_diff(buffer, content_body, &loaded.diff);
                         }
+                        false
                     }
                     LoadedContent::Populated(rows) => {
-                        is_selecting = rows.is_selecting();
                         rows.keep_visible(loaded.diff.patch(), &self.comments, content_body);
                         if !content_body.is_empty() {
                             draw_rows(
@@ -1151,18 +1167,20 @@ impl DiffPanel {
                                 &self.comments,
                             );
                         }
+                        rows.is_selecting()
                     }
+                };
+                if is_selecting {
+                    FooterMode::Selecting
+                } else if loaded.stale.is_some() {
+                    FooterMode::Stale { has_comments }
+                } else {
+                    FooterMode::Normal { has_comments }
                 }
             }
-        }
+        };
         if has_footer {
-            draw_footer(
-                buffer,
-                footer,
-                footer_mode,
-                is_selecting,
-                self.comments.len(),
-            );
+            draw_footer(buffer, footer, footer_mode);
         }
         if let Some(panel_editor) = &mut self.editor {
             panel_editor.draw(buffer, inner);
@@ -1193,28 +1211,28 @@ impl DiffPanel {
         let LoadedContent::Populated(rows) = &loaded.content else {
             return None;
         };
-        let row = rows.current_row();
-        let file_index = row.file_index()?;
+        let PanelRow::File(row) = rows.current_row() else {
+            return None;
+        };
         let diff_patch = loaded.diff.patch();
-        let file = &diff_patch.files[file_index];
+        let file = &diff_patch.files[row.file_index()];
         let file_path = file.path().as_str().to_owned();
         match row {
-            PanelRow::Context(address) => {
+            FileRow::Context(address) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.old_line), Some(line.new_line)))
             }
-            PanelRow::Deleted(address) => {
+            FileRow::Deleted(address) => {
                 let line = address.get(file);
                 Some((file_path, Some(line.line), None))
             }
-            PanelRow::Added(address) => {
+            FileRow::Added(address) => {
                 let line = address.get(file);
                 Some((file_path, None, Some(line.line)))
             }
-            PanelRow::FileHeader { .. } | PanelRow::HunkHeader { .. } | PanelRow::Notice { .. } => {
+            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
                 Some((file_path, None, None))
             }
-            PanelRow::Truncated => None,
         }
     }
 
@@ -1327,8 +1345,11 @@ fn body_rect(inner: Rect) -> Rect {
     body
 }
 
-fn split_stale_banner(body: Rect, stale: Option<&str>) -> (Option<Rect>, Rect) {
-    if stale.is_none() || body.is_empty() {
+fn split_stale_banner(body: Rect, stale: Option<&str>) -> (Option<(Rect, &str)>, Rect) {
+    let Some(why) = stale else {
+        return (None, body);
+    };
+    if body.is_empty() {
         return (None, body);
     }
     let banner = Rect::new(body.x, body.y, body.width, 1);
@@ -1337,7 +1358,20 @@ fn split_stale_banner(body: Rect, stale: Option<&str>) -> (Option<Rect>, Rect) {
     } else {
         Rect::default()
     };
-    (Some(banner), rest)
+    assert_eq!(banner.height, 1, "stale banner occupies one row");
+    assert_eq!(
+        banner.height + rest.height,
+        body.height,
+        "stale banner and content partition body height"
+    );
+    if !rest.is_empty() {
+        assert_eq!(
+            rest.y,
+            banner.bottom(),
+            "content body starts directly below stale banner"
+        );
+    }
+    (Some((banner, why)), rest)
 }
 
 fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
@@ -1347,57 +1381,61 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
     );
     let mut rows = Vec::new();
     for (file_index, file) in patch.files.iter().enumerate() {
-        rows.push(PanelRow::FileHeader { file_index });
+        rows.push(PanelRow::File(FileRow::FileHeader { file_index }));
         if folded.contains(file.path()) {
             continue;
         }
         match &file.body {
-            FileBody::Binary => rows.push(PanelRow::Notice {
+            FileBody::Binary => rows.push(PanelRow::File(FileRow::Notice {
                 file_index,
                 kind: NoticeKind::Binary,
-            }),
+            })),
             FileBody::Text(hunks) if hunks.is_empty() => {
                 let kind = match file.change {
                     FileChange::Renamed { .. } => NoticeKind::RenamedWithoutChanges,
                     FileChange::Added(_) | FileChange::Deleted(_) => NoticeKind::EmptyFile,
                     FileChange::Modified(_) => NoticeKind::NoLineChanges,
                 };
-                rows.push(PanelRow::Notice { file_index, kind });
+                rows.push(PanelRow::File(FileRow::Notice { file_index, kind }));
             }
             FileBody::Text(hunks) => {
                 for (hunk_index, hunk) in hunks.iter().enumerate() {
-                    rows.push(PanelRow::HunkHeader {
+                    rows.push(PanelRow::File(FileRow::HunkHeader {
                         file_index,
                         hunk_index,
-                    });
+                    }));
                     for (block_index, block) in hunk.blocks.iter().enumerate() {
                         match block {
                             Block::Context(lines) => {
                                 for line_index in 0..lines.len() {
-                                    rows.push(PanelRow::Context(ContextAddress::new(
-                                        file_index,
-                                        hunk_index,
-                                        block_index,
-                                        line_index,
+                                    rows.push(PanelRow::File(FileRow::Context(
+                                        ContextAddress::new(
+                                            file_index,
+                                            hunk_index,
+                                            block_index,
+                                            line_index,
+                                        ),
                                     )));
                                 }
                             }
                             Block::Changed(changed) => {
                                 for line_index in 0..changed.deleted().len() {
-                                    rows.push(PanelRow::Deleted(DeletedAddress::new(
-                                        file_index,
-                                        hunk_index,
-                                        block_index,
-                                        line_index,
+                                    rows.push(PanelRow::File(FileRow::Deleted(
+                                        DeletedAddress::new(
+                                            file_index,
+                                            hunk_index,
+                                            block_index,
+                                            line_index,
+                                        ),
                                     )));
                                 }
                                 for line_index in 0..changed.added().len() {
-                                    rows.push(PanelRow::Added(AddedAddress::new(
+                                    rows.push(PanelRow::File(FileRow::Added(AddedAddress::new(
                                         file_index,
                                         hunk_index,
                                         block_index,
                                         line_index,
-                                    )));
+                                    ))));
                                 }
                             }
                         }
@@ -1408,6 +1446,10 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
     }
     if !patch.files.is_empty() && patch.truncated {
         rows.push(PanelRow::Truncated);
+        assert!(
+            matches!(rows.last(), Some(PanelRow::Truncated)),
+            "truncated non-empty patch ends with truncated row"
+        );
     }
     assert_eq!(
         rows.is_empty(),
@@ -1418,78 +1460,66 @@ fn build_rows(patch: &Patch, folded: &BTreeSet<FilePath>) -> Vec<PanelRow> {
 }
 
 fn row_anchor(row: PanelRow, patch: &Patch) -> RowAnchor {
-    let Some(file_index) = row.file_index() else {
+    let PanelRow::File(row) = row else {
         return RowAnchor::Truncated;
     };
+    let file_index = row.file_index();
     assert!(
         file_index < patch.files.len(),
         "panel row references an existing file"
     );
     let file = &patch.files[file_index];
     let file_path = file.path().clone();
-    match row {
-        PanelRow::FileHeader { .. } => RowAnchor::File(file_path),
-        PanelRow::Notice { .. } => RowAnchor::FileNotice(file_path),
-        PanelRow::HunkHeader { hunk_index, .. } => {
+    let kind = match row {
+        FileRow::FileHeader { .. } => FileAnchor::File,
+        FileRow::Notice { .. } => FileAnchor::Notice,
+        FileRow::HunkHeader { hunk_index, .. } => {
             let hunks = file.hunks();
             assert!(
                 hunk_index < hunks.len(),
                 "hunk header row references an existing hunk"
             );
             let hunk = &hunks[hunk_index];
-            RowAnchor::Hunk {
-                path: file_path,
+            FileAnchor::Hunk {
                 old_start: hunk.old_start,
                 new_start: hunk.new_start,
             }
         }
-        PanelRow::Context(address) => {
+        FileRow::Context(address) => {
             let line = address.get(file);
-            RowAnchor::Line {
-                path: file_path,
-                line: LineAnchor::Context {
-                    old_line: line.old_line,
-                    new_line: line.new_line,
-                },
-            }
+            FileAnchor::Line(LineAnchor::Context {
+                old_line: line.old_line,
+                new_line: line.new_line,
+            })
         }
-        PanelRow::Deleted(address) => {
+        FileRow::Deleted(address) => {
             let line = address.get(file);
-            RowAnchor::Line {
-                path: file_path,
-                line: LineAnchor::Deleted {
-                    old_line: line.line,
-                },
-            }
+            FileAnchor::Line(LineAnchor::Deleted {
+                old_line: line.line,
+            })
         }
-        PanelRow::Added(address) => {
+        FileRow::Added(address) => {
             let line = address.get(file);
-            RowAnchor::Line {
-                path: file_path,
-                line: LineAnchor::Added {
-                    new_line: line.line,
-                },
-            }
+            FileAnchor::Line(LineAnchor::Added {
+                new_line: line.line,
+            })
         }
-        PanelRow::Truncated => RowAnchor::Truncated,
+    };
+    RowAnchor::InFile {
+        path: file_path,
+        kind,
     }
 }
 
 fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Option<usize> {
-    let anchor_path = match anchor {
-        RowAnchor::File(file_path)
-        | RowAnchor::FileNotice(file_path)
-        | RowAnchor::Hunk {
-            path: file_path, ..
-        }
-        | RowAnchor::Line {
-            path: file_path, ..
-        } => file_path,
-        RowAnchor::Truncated => {
-            return rows
-                .iter()
-                .position(|row| matches!(row, PanelRow::Truncated));
-        }
+    let RowAnchor::InFile {
+        path: anchor_path,
+        kind,
+    } = anchor
+    else {
+        return rows
+            .iter()
+            .position(|row| matches!(row, PanelRow::Truncated));
     };
     let file_index = patch
         .files
@@ -1499,35 +1529,34 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
     let file_header = rows.iter().position(|row| {
         matches!(
             row,
-            PanelRow::FileHeader {
+            PanelRow::File(FileRow::FileHeader {
                 file_index: row_file_index
-            } if *row_file_index == file_index
+            }) if *row_file_index == file_index
         )
     });
-    match anchor {
-        RowAnchor::File(_) => file_header,
-        RowAnchor::FileNotice(_) => rows
+    match kind {
+        FileAnchor::File => file_header,
+        FileAnchor::Notice => rows
             .iter()
             .position(|row| {
                 matches!(
                     row,
-                    PanelRow::Notice {
+                    PanelRow::File(FileRow::Notice {
                         file_index: row_file_index,
                         ..
-                    } if *row_file_index == file_index
+                    }) if *row_file_index == file_index
                 )
             })
             .or(file_header),
-        RowAnchor::Hunk {
+        FileAnchor::Hunk {
             old_start,
             new_start,
-            ..
         } => {
             let exact = rows.iter().position(|row| {
-                let PanelRow::HunkHeader {
+                let PanelRow::File(FileRow::HunkHeader {
                     file_index: row_file_index,
                     hunk_index,
-                } = *row
+                }) = *row
                 else {
                     return false;
                 };
@@ -1542,10 +1571,10 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
                     rows.iter()
                         .enumerate()
                         .filter_map(|(position, row)| {
-                            let PanelRow::HunkHeader {
+                            let PanelRow::File(FileRow::HunkHeader {
                                 file_index: row_file_index,
                                 hunk_index,
-                            } = *row
+                            }) = *row
                             else {
                                 return None;
                             };
@@ -1560,10 +1589,9 @@ fn resolve_anchor(anchor: &RowAnchor, patch: &Patch, rows: &[PanelRow]) -> Optio
                 })
                 .or(file_header)
         }
-        RowAnchor::Line { line, .. } => {
+        FileAnchor::Line(line) => {
             resolve_line_anchor(file_index, file, *line, rows).or(file_header)
         }
-        RowAnchor::Truncated => unreachable!("truncated anchor returns early above"),
     }
 }
 
@@ -1576,33 +1604,33 @@ fn resolve_line_anchor(
     let mut best_same_line: Option<usize> = None;
     let mut nearest: Option<(u32, usize)> = None;
     for (position, &row) in rows.iter().enumerate() {
-        if row.file_index() != Some(file_index) {
+        let PanelRow::File(file_row) = row else {
+            continue;
+        };
+        if file_row.file_index() != file_index {
             continue;
         }
-        let candidate = match row {
-            PanelRow::Context(address) => {
+        let candidate = match file_row {
+            FileRow::Context(address) => {
                 let line = address.get(file);
                 LineAnchor::Context {
                     old_line: line.old_line,
                     new_line: line.new_line,
                 }
             }
-            PanelRow::Deleted(address) => {
+            FileRow::Deleted(address) => {
                 let line = address.get(file);
                 LineAnchor::Deleted {
                     old_line: line.line,
                 }
             }
-            PanelRow::Added(address) => {
+            FileRow::Added(address) => {
                 let line = address.get(file);
                 LineAnchor::Added {
                     new_line: line.line,
                 }
             }
-            PanelRow::FileHeader { .. }
-            | PanelRow::HunkHeader { .. }
-            | PanelRow::Notice { .. }
-            | PanelRow::Truncated => {
+            FileRow::FileHeader { .. } | FileRow::HunkHeader { .. } | FileRow::Notice { .. } => {
                 continue;
             }
         };
@@ -1631,10 +1659,10 @@ fn comments_for_row<'a>(
     if comments.is_empty() {
         return Vec::new();
     }
-    let Some(file_index) = row.file_index() else {
+    let PanelRow::File(file_row) = row else {
         return Vec::new();
     };
-    let Some(file) = patch.files.get(file_index) else {
+    let Some(file) = patch.files.get(file_row.file_index()) else {
         return Vec::new();
     };
     let file_path = file.path();
@@ -1646,26 +1674,25 @@ fn comments_for_row<'a>(
             if anchor.path() != file_path {
                 return false;
             }
-            match row {
-                PanelRow::Added(address) => {
+            match file_row {
+                FileRow::Added(address) => {
                     anchor.side() == CommentSide::Right
                         && anchor.lines().end() == address.get(file).line
                 }
-                PanelRow::Deleted(address) => {
+                FileRow::Deleted(address) => {
                     anchor.side() == CommentSide::Left
                         && anchor.lines().end() == address.get(file).line
                 }
-                PanelRow::Context(address) => {
+                FileRow::Context(address) => {
                     let line = address.get(file);
                     match anchor.side() {
                         CommentSide::Right => anchor.lines().end() == line.new_line,
                         CommentSide::Left => anchor.lines().end() == line.old_line,
                     }
                 }
-                PanelRow::FileHeader { .. }
-                | PanelRow::HunkHeader { .. }
-                | PanelRow::Notice { .. }
-                | PanelRow::Truncated => false,
+                FileRow::FileHeader { .. }
+                | FileRow::HunkHeader { .. }
+                | FileRow::Notice { .. } => false,
             }
         })
         .collect()
@@ -1687,7 +1714,7 @@ fn row_visual_height(
     width: usize,
 ) -> usize {
     let base = match row {
-        PanelRow::FileHeader { file_index } => {
+        PanelRow::File(FileRow::FileHeader { file_index }) => {
             assert!(
                 file_index < patch.files.len(),
                 "file header row references an existing file"
@@ -1783,22 +1810,71 @@ fn draw_failed_header(buffer: &mut Buffer, area: Rect, label: &Said) {
 
 #[derive(Clone, Copy)]
 enum FooterMode {
-    Normal,
+    Selecting,
     Failed,
-    Stale,
+    Stale { has_comments: bool },
+    Normal { has_comments: bool },
 }
 
-fn status_tags(stale: bool, truncated: bool, compact: bool) -> Vec<(&'static str, Color)> {
-    let mut tags = Vec::new();
-    if stale {
-        let label = if compact { " stale" } else { " · stale" };
-        tags.push((label, moonlight::RED));
+#[derive(Clone, Copy)]
+struct StatusTags {
+    items: [(&'static str, Color); 2],
+    len: usize,
+}
+
+impl StatusTags {
+    fn new(stale: bool, truncated: bool, compact: bool) -> StatusTags {
+        let mut items = [("", Color::Reset); 2];
+        let mut len = 0usize;
+        if stale {
+            let label = if compact { " stale" } else { " · stale" };
+            items[len] = (label, moonlight::RED);
+            len += 1;
+        }
+        if truncated {
+            let label = if compact { " trunc" } else { " · truncated" };
+            items[len] = (label, moonlight::YELLOW);
+            len += 1;
+        }
+        assert!(len <= items.len(), "status tags stay bounded at two items");
+        StatusTags { items, len }
     }
-    if truncated {
-        let label = if compact { " trunc" } else { " · truncated" };
-        tags.push((label, moonlight::YELLOW));
+
+    fn as_slice(&self) -> &[(&'static str, Color)] {
+        &self.items[..self.len]
     }
-    tags
+
+    fn width(&self) -> usize {
+        self.as_slice().iter().map(|(tag, _)| tag.width()).sum()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HeaderLeading {
+    Prefix,
+    Space,
+    None,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderDetail {
+    StatsAndCount,
+    StatsOnly,
+    TitleOnly,
+}
+
+#[derive(Clone, Copy)]
+enum HeaderTags {
+    Full,
+    Compact,
+}
+
+struct HeaderLayout {
+    leading: HeaderLeading,
+    detail: HeaderDetail,
+    tags: HeaderTags,
+    show_notes: bool,
+    rendered_title: String,
 }
 
 fn draw_loaded_header(
@@ -1809,6 +1885,7 @@ fn draw_loaded_header(
     stale: bool,
     comment_count: usize,
 ) {
+    assert_eq!(area.height, 1, "loaded header draws into a single row");
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
@@ -1828,8 +1905,8 @@ fn draw_loaded_header(
         "files"
     };
     let count_text = format!(" · {} {files_word}", patch.files.len());
-    let full_tags = status_tags(stale, patch.truncated, false);
-    let compact_tags = status_tags(stale, patch.truncated, true);
+    let full_tags = StatusTags::new(stale, patch.truncated, false);
+    let compact_tags = StatusTags::new(stale, patch.truncated, true);
     let notes_text = if comment_count > 0 {
         let word = if comment_count == 1 { "note" } else { "notes" };
         Some(format!(" · {comment_count} {word}"))
@@ -1844,23 +1921,70 @@ fn draw_loaded_header(
     });
     let count_width = count_text.width();
     let notes_width = notes_text.as_ref().map_or(0, |text| text.width());
-    let full_tags_width: usize = full_tags.iter().map(|(tag, _)| tag.width()).sum();
-    let compact_tags_width: usize = compact_tags.iter().map(|(tag, _)| tag.width()).sum();
+    let full_tags_width = full_tags.width();
+    let compact_tags_width = compact_tags.width();
+    let has_notes = notes_text.is_some();
 
-    let (show_prefix, show_stats, show_count, use_compact_tags, rendered_title) =
+    let layout =
         if prefix_width + title_width + stats_width + count_width + full_tags_width + notes_width
             <= width
         {
-            (true, stats_text.is_some(), true, false, title.to_owned())
+            HeaderLayout {
+                leading: HeaderLeading::Prefix,
+                detail: HeaderDetail::StatsAndCount,
+                tags: HeaderTags::Full,
+                show_notes: has_notes,
+                rendered_title: title.to_owned(),
+            }
         } else if prefix_width + title_width + stats_width + full_tags_width + notes_width <= width
         {
-            (true, stats_text.is_some(), false, false, title.to_owned())
+            HeaderLayout {
+                leading: HeaderLeading::Prefix,
+                detail: HeaderDetail::StatsOnly,
+                tags: HeaderTags::Full,
+                show_notes: has_notes,
+                rendered_title: title.to_owned(),
+            }
         } else if prefix_width + title_width + full_tags_width + notes_width <= width {
-            (true, false, false, false, title.to_owned())
+            HeaderLayout {
+                leading: HeaderLeading::Prefix,
+                detail: HeaderDetail::TitleOnly,
+                tags: HeaderTags::Full,
+                show_notes: has_notes,
+                rendered_title: title.to_owned(),
+            }
         } else if 1 + title_width + full_tags_width + notes_width <= width {
-            (false, false, false, false, title.to_owned())
-        } else if 1 + title_width + compact_tags_width + notes_width <= width {
-            (false, false, false, true, title.to_owned())
+            HeaderLayout {
+                leading: HeaderLeading::Space,
+                detail: HeaderDetail::TitleOnly,
+                tags: HeaderTags::Full,
+                show_notes: has_notes,
+                rendered_title: title.to_owned(),
+            }
+        } else if compact_tags_width < full_tags_width
+            && 1 + title_width + compact_tags_width + notes_width <= width
+        {
+            HeaderLayout {
+                leading: HeaderLeading::Space,
+                detail: HeaderDetail::TitleOnly,
+                tags: HeaderTags::Compact,
+                show_notes: has_notes,
+                rendered_title: title.to_owned(),
+            }
+        } else if has_notes && 1 + 2 + compact_tags_width + notes_width <= width {
+            let title_budget = width - 1 - compact_tags_width - notes_width;
+            let fitted = truncate_with_ellipsis(title, title_budget);
+            HeaderLayout {
+                leading: HeaderLeading::Space,
+                detail: HeaderDetail::TitleOnly,
+                tags: if compact_tags_width > 0 {
+                    HeaderTags::Compact
+                } else {
+                    HeaderTags::Full
+                },
+                show_notes: true,
+                rendered_title: fitted,
+            }
         } else if compact_tags_width > 0 {
             let remaining = width.saturating_sub(compact_tags_width);
             let title_budget = remaining.saturating_sub(1);
@@ -1869,52 +1993,69 @@ fn draw_loaded_header(
             } else {
                 String::new()
             };
-            (false, false, false, true, fitted)
+            let leading = if fitted.is_empty() {
+                HeaderLeading::None
+            } else {
+                HeaderLeading::Space
+            };
+            HeaderLayout {
+                leading,
+                detail: HeaderDetail::TitleOnly,
+                tags: HeaderTags::Compact,
+                show_notes: false,
+                rendered_title: fitted,
+            }
         } else {
             let title_budget = width.saturating_sub(1).max(1);
-            (
-                false,
-                false,
-                false,
-                false,
-                truncate_with_ellipsis(title, title_budget),
-            )
+            let fitted = truncate_with_ellipsis(title, title_budget);
+            let leading = if fitted.width() < width {
+                HeaderLeading::Space
+            } else {
+                HeaderLeading::None
+            };
+            HeaderLayout {
+                leading,
+                detail: HeaderDetail::TitleOnly,
+                tags: HeaderTags::Full,
+                show_notes: false,
+                rendered_title: fitted,
+            }
         };
 
     let mut spans = Vec::new();
-    let chosen_tags = if use_compact_tags {
-        &compact_tags
-    } else {
-        &full_tags
+    let chosen_tags = match layout.tags {
+        HeaderTags::Full => full_tags.as_slice(),
+        HeaderTags::Compact => compact_tags.as_slice(),
     };
-    if show_prefix {
-        spans.push(Span::styled(
-            " diff: ",
-            Style::new()
-                .fg(ACCENT)
-                .bg(background)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else if !rendered_title.is_empty()
-        && 1 + rendered_title.width()
-            + chosen_tags
-                .iter()
-                .map(|(tag, _)| tag.width())
-                .sum::<usize>()
-            <= width
-    {
-        spans.push(Span::styled(" ", Style::new().bg(background)));
+    match layout.leading {
+        HeaderLeading::Prefix => {
+            spans.push(Span::styled(
+                " diff: ",
+                Style::new()
+                    .fg(ACCENT)
+                    .bg(background)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        HeaderLeading::Space => {
+            spans.push(Span::styled(" ", Style::new().bg(background)));
+        }
+        HeaderLeading::None => {}
     }
-    if !rendered_title.is_empty() {
+    if !layout.rendered_title.is_empty() {
         spans.push(Span::styled(
-            rendered_title,
+            layout.rendered_title,
             Style::new()
                 .fg(moonlight::TEXT)
                 .bg(background)
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if show_stats && let Some((added, deleted)) = stats_text {
+    if matches!(
+        layout.detail,
+        HeaderDetail::StatsAndCount | HeaderDetail::StatsOnly
+    ) && let Some((added, deleted)) = stats_text
+    {
         spans.push(Span::styled("  ", Style::new().bg(background)));
         spans.push(Span::styled(
             added,
@@ -1932,7 +2073,7 @@ fn draw_loaded_header(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if show_count {
+    if matches!(layout.detail, HeaderDetail::StatsAndCount) {
         spans.push(Span::styled(
             count_text,
             Style::new().fg(moonlight::MUTE).bg(background),
@@ -1949,7 +2090,9 @@ fn draw_loaded_header(
             Style::new().fg(color).bg(background),
         ));
     }
-    if let Some(notes) = notes_text {
+    if layout.show_notes
+        && let Some(notes) = notes_text
+    {
         spans.push(Span::styled(
             notes,
             Style::new()
@@ -1962,6 +2105,7 @@ fn draw_loaded_header(
 }
 
 fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
+    assert_eq!(area.height, 1, "stale banner draws into a single row");
     let background = DELETED_BACKGROUND;
     let style = Style::new().fg(moonlight::RED).bg(background);
     fill_row(buffer, area, style);
@@ -1969,97 +2113,106 @@ fn draw_stale_banner(buffer: &mut Buffer, area: Rect, why: &str) {
     if width == 0 {
         return;
     }
-    let clean: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
-    let prefix = " stale: ";
-    let suffix = " · r retry";
-    let full = format!("{prefix}{clean}{suffix}");
-    let text = if full.width() <= width {
-        full
-    } else if prefix.width() + 1 + suffix.width() <= width {
-        let budget = width - prefix.width() - suffix.width();
-        let trimmed = truncate_with_ellipsis(&clean, budget);
-        format!("{prefix}{trimmed}{suffix}")
-    } else if " stale · r retry".width() <= width {
-        " stale · r retry".to_owned()
+    let sanitized = sanitize_display(why);
+    let clean: String = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !clean.chars().any(char::is_control),
+        "sanitized stale banner reason contains no control characters"
+    );
+    let compact_retry = " stale · r retry";
+    let text = if clean.is_empty() {
+        if compact_retry.width() <= width {
+            compact_retry.to_owned()
+        } else {
+            " stale".to_owned()
+        }
     } else {
-        format!("{prefix}{clean}")
+        let prefix = " stale: ";
+        let suffix = " · r retry";
+        let full = format!("{prefix}{clean}{suffix}");
+        if full.width() <= width {
+            full
+        } else if prefix.width() + 1 + suffix.width() <= width {
+            let budget = width - prefix.width() - suffix.width();
+            let trimmed = truncate_with_ellipsis(&clean, budget);
+            format!("{prefix}{trimmed}{suffix}")
+        } else if compact_retry.width() <= width {
+            compact_retry.to_owned()
+        } else {
+            format!("{prefix}{clean}")
+        }
     };
     buffer.set_stringn(area.x, area.y, &text, width, style);
 }
 
-fn draw_footer(
-    buffer: &mut Buffer,
-    area: Rect,
-    mode: FooterMode,
-    is_selecting: bool,
-    comment_count: usize,
-) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, mode: FooterMode) {
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
-    let (tiers, fg): (&[&str], Color) = if is_selecting {
-        (
+    let (tiers, fg): (&[&str], Color) = match mode {
+        FooterMode::Selecting => (
             &[
                 " VISUAL · j/k extend · c comment · Esc clear",
                 " VISUAL · c comment · Esc",
                 " VISUAL",
             ],
             moonlight::MAUVE,
-        )
-    } else {
-        match mode {
-            FooterMode::Failed => (
-                &[
-                    " r retry · D/Esc close",
-                    " r retry · Esc",
-                    " r · Esc",
-                    " Esc",
-                ],
-                moonlight::MUTE,
-            ),
-            FooterMode::Stale if comment_count > 0 => (
-                &[
-                    " j/k move · v sel · c note · C list · S send · r retry · Esc close",
-                    " v sel · c note · C list · S send · r retry · Esc",
-                    " C list · S send · r retry · Esc",
-                    " r retry · Esc",
-                    " r · Esc",
-                    " Esc",
-                ],
-                moonlight::MUTE,
-            ),
-            FooterMode::Stale => (
-                &[
-                    " j/k move · v sel · c note · Enter fold · n/N file · r retry · D/Esc close",
-                    " j/k · Enter fold · n/N · r retry · Esc",
-                    " j/k · r retry · Esc",
-                    " r · Esc",
-                    " Esc",
-                ],
-                moonlight::MUTE,
-            ),
-            FooterMode::Normal if comment_count > 0 => (
-                &[
-                    " j/k move · v sel · c note · i edit · d del · C list · S send · r reload · Esc close",
-                    " v sel · c note · i/d · C list · S send · r reload · Esc",
-                    " C list · S send · r reload · Esc",
-                    " C list · S send · Esc",
-                    " Esc",
-                ],
-                moonlight::MUTE,
-            ),
-            FooterMode::Normal => (
-                &[
-                    " j/k move · v sel · c note · Enter fold · n/N file · r reload · D/Esc close",
-                    " j/k · v sel · c note · n/N · r reload · Esc",
-                    " j/k · c note · r reload · Esc",
-                    " j/k · r reload · Esc",
-                    " r · Esc",
-                    " Esc",
-                ],
-                moonlight::MUTE,
-            ),
-        }
+        ),
+        FooterMode::Failed => (
+            &[
+                " r retry · D/Esc close",
+                " r retry · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Stale { has_comments: true } => (
+            &[
+                " j/k move · v sel · c note · C list · S send · r retry · Esc close",
+                " v sel · c note · C list · S send · r retry · Esc",
+                " C list · S send · r retry · Esc",
+                " r retry · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Stale {
+            has_comments: false,
+        } => (
+            &[
+                " j/k move · v sel · c note · Enter fold · n/N file · r retry · D/Esc close",
+                " j/k · Enter fold · n/N · r retry · Esc",
+                " j/k · r retry · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Normal { has_comments: true } => (
+            &[
+                " j/k move · v sel · c note · i edit · d del · C list · S send · r reload · Esc close",
+                " v sel · c note · i/d · C list · S send · r reload · Esc",
+                " C list · S send · r reload · Esc",
+                " C list · S send · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
+        FooterMode::Normal {
+            has_comments: false,
+        } => (
+            &[
+                " j/k move · v sel · c note · Enter fold · n/N file · r reload · D/Esc close",
+                " j/k · v sel · c note · n/N · r reload · Esc",
+                " j/k · c note · r reload · Esc",
+                " j/k · r reload · Esc",
+                " r · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        ),
     };
     let text = tiers
         .iter()
@@ -2134,7 +2287,7 @@ fn draw_rows(
             .as_ref()
             .is_some_and(|range| range.contains(&row_index));
         match row {
-            PanelRow::FileHeader { file_index } => {
+            PanelRow::File(FileRow::FileHeader { file_index }) => {
                 assert!(
                     file_index < patch.files.len(),
                     "file header row references an existing file"
@@ -2161,10 +2314,10 @@ fn draw_rows(
                     y += 1;
                 }
             }
-            PanelRow::HunkHeader {
+            PanelRow::File(FileRow::HunkHeader {
                 file_index,
                 hunk_index,
-            } => {
+            }) => {
                 assert!(
                     file_index < patch.files.len(),
                     "hunk header row references an existing file"
@@ -2190,7 +2343,7 @@ fn draw_rows(
                 buffer.set_stringn(body.x, y, &text, width, style);
                 y += 1;
             }
-            PanelRow::Context(address) => {
+            PanelRow::File(FileRow::Context(address)) => {
                 let file_index = address.file();
                 assert!(
                     file_index < patch.files.len(),
@@ -2218,7 +2371,7 @@ fn draw_rows(
                 );
                 y += 1;
             }
-            PanelRow::Deleted(address) => {
+            PanelRow::File(FileRow::Deleted(address)) => {
                 let file_index = address.file();
                 assert!(
                     file_index < patch.files.len(),
@@ -2246,7 +2399,7 @@ fn draw_rows(
                 );
                 y += 1;
             }
-            PanelRow::Added(address) => {
+            PanelRow::File(FileRow::Added(address)) => {
                 let file_index = address.file();
                 assert!(
                     file_index < patch.files.len(),
@@ -2274,7 +2427,7 @@ fn draw_rows(
                 );
                 y += 1;
             }
-            PanelRow::Notice { file_index, kind } => {
+            PanelRow::File(FileRow::Notice { file_index, kind }) => {
                 assert!(
                     file_index < patch.files.len(),
                     "notice row references an existing file"
@@ -2336,10 +2489,18 @@ fn truncated_row_text(width: usize) -> &'static str {
         " diff truncated",
         " truncated",
     ];
-    tiers
+    let fallback = "truncated";
+    let chosen = tiers
         .into_iter()
         .find(|tier| tier.width() <= width)
-        .unwrap_or("truncated")
+        .unwrap_or(fallback);
+    if width >= fallback.width() {
+        assert!(
+            chosen.width() <= width,
+            "selected truncation message fits within width"
+        );
+    }
+    chosen
 }
 
 fn draw_compact_comments(
@@ -2745,12 +2906,13 @@ fn truncate_to_width(text: &str, max_width: usize) -> (String, usize) {
     let mut used = 0usize;
     for grapheme in text.graphemes(true) {
         let grapheme_width = grapheme.width();
-        if used + grapheme_width > max_width {
+        if used.saturating_add(grapheme_width) > max_width {
             break;
         }
         output.push_str(grapheme);
         used += grapheme_width;
     }
+    assert!(used <= max_width, "truncated text stays within max_width");
     (output, used)
 }
 
@@ -2764,8 +2926,16 @@ fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     if max_width == 1 {
         return "…".to_owned();
     }
-    let (mut prefix, _) = truncate_to_width(text, max_width - 1);
+    let (mut prefix, used) = truncate_to_width(text, max_width - 1);
+    assert!(
+        used < max_width,
+        "ellipsized prefix leaves room for trailing ellipsis"
+    );
     prefix.push('…');
+    assert!(
+        prefix.width() <= max_width,
+        "ellipsized text stays within max_width"
+    );
     prefix
 }
 
@@ -2777,6 +2947,7 @@ fn draw_code_row(
     text: &str,
     style: CodeRowStyle,
 ) {
+    assert_eq!(area.height, 1, "code row draws into a single row");
     fill_row(buffer, area, Style::new().bg(style.background));
     let width = usize::from(area.width);
     if width == 0 {
@@ -2817,6 +2988,11 @@ fn draw_code_row(
             ));
         }
         let pad = visible_budget.saturating_sub(used);
+        assert_eq!(
+            used + pad + 1,
+            code_budget,
+            "overflow code row fills code budget through ellipsis"
+        );
         if pad > 0 {
             spans.push(Span::styled(
                 " ".repeat(pad),
@@ -3737,6 +3913,14 @@ new mode 100755\n";
         panel.resize(Rect::new(0, 0, 60, 12));
         assert_eq!(panel.key(&key(KeyCode::Char('r'))), DiffPanelAction::Reload);
         assert_eq!(
+            panel.key(&KeyEvent::new_with_kind(
+                KeyCode::Char('r'),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            )),
+            DiffPanelAction::None
+        );
+        assert_eq!(
             panel.key(&shift_key(KeyCode::Char('R'))),
             DiffPanelAction::None
         );
@@ -3808,6 +3992,42 @@ new mode 100755\n";
     }
 
     #[test]
+    fn stale_banner_sanitizes_control_chars_and_handles_blank_reason() {
+        let mut panel = DiffPanel::loading(said("feat"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        let rev3 = NonZeroU64::new(3).unwrap();
+
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev1));
+        assert!(panel.loaded(Err("\x1b[31mrpc\x07\nfailed\x7f".to_owned()), rev2));
+        let (buf, lines) = render_lines(&mut panel, 60, 12);
+        assert!(
+            lines[1].contains("stale: [31mrpc failed · r retry"),
+            "control chars should be sanitized in stale banner: {}",
+            lines[1]
+        );
+        for x in 1..60u16 {
+            assert!(
+                !buf[(x, 1)].symbol().chars().any(char::is_control),
+                "stale banner cell must not contain control chars"
+            );
+        }
+
+        assert!(panel.loaded(Err(" \n\t\x1b ".to_owned()), rev3));
+        let (_, blank_lines) = render_lines(&mut panel, 60, 12);
+        assert!(
+            blank_lines[1].contains("stale · r retry"),
+            "blank stale reason should omit dangling colon: {}",
+            blank_lines[1]
+        );
+        assert!(
+            !blank_lines[1].contains("stale:"),
+            "blank stale reason should not show stale colon: {}",
+            blank_lines[1]
+        );
+    }
+
+    #[test]
     fn narrow_loaded_header_keeps_both_stale_and_truncated_badges() {
         let mut panel = DiffPanel::loading(said("very-long-worktree-feature-branch"));
         let rev1 = NonZeroU64::new(1).unwrap();
@@ -3849,6 +4069,46 @@ new mode 100755\n";
                 "width {width} header should style trunc in yellow"
             );
         }
+    }
+
+    #[test]
+    fn narrow_loaded_header_never_clips_notes_mid_word() {
+        let mut panel = DiffPanel::loading(said("short"));
+        let rev1 = NonZeroU64::new(1).unwrap();
+        let rev2 = NonZeroU64::new(2).unwrap();
+        assert!(panel.loaded(Ok(loaded_from(sample_patch())), rev1));
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+            KeyCode::Char('x'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert_eq!(
+            panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            DiffPanelAction::None
+        );
+
+        let (_, narrow_lines) = render_lines(&mut panel, 16, 10);
+        assert!(
+            narrow_lines[0].contains("· 1 note"),
+            "narrow header with notes should truncate title instead of clipping note word: {}",
+            narrow_lines[0]
+        );
+
+        assert!(panel.loaded(Err("daemon busy".to_owned()), rev2));
+        let (_, stale_with_notes) = render_lines(&mut panel, 20, 10);
+        assert!(
+            stale_with_notes[0].contains("stale"),
+            "stale header with notes keeps stale badge: {}",
+            stale_with_notes[0]
+        );
+        assert!(
+            stale_with_notes[0].contains("· 1 note"),
+            "stale header with notes keeps complete note suffix: {}",
+            stale_with_notes[0]
+        );
     }
 
     #[test]
