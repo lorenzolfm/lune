@@ -5,6 +5,7 @@ import UIKit
 @main
 struct LuneApp: App {
     @State private var luned = Luned()
+    @State private var sensory = SensoryBus()
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -15,7 +16,7 @@ struct LuneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
+            ZStack {
                 if let model = luned.model {
                     TabView {
                         Tab("Inbox", systemImage: "tray") {
@@ -42,6 +43,8 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
+            .environment(sensory)
+            .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
         }

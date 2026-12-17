@@ -36,6 +36,7 @@ struct KeyBar: View {
     @ScaledMetric(relativeTo: .body) private var scaledKeyPadding: CGFloat = KeyBar.keyPaddingMin
     @ScaledMetric(relativeTo: .body) private var scaledKeyboardWidth: CGFloat =
         KeyBar.keyboardWidthMin
+    @State private var sensory = SensoryCue()
 
     private var keyHeight: CGFloat {
         KeyBar.bounded(scaledKeyHeight, from: KeyBar.keyHeightMin, to: KeyBar.keyHeightMax)
@@ -75,6 +76,7 @@ struct KeyBar: View {
                     key(KeyBar.escapeKey) { press(.escape) }
                     key(KeyBar.tabKey) { press(.tab) }
                     Button {
+                        sensory.fire(.selection)
                         ctrl.toggle()
                     } label: {
                         keyFace(KeyBar.controlKey.face)
@@ -103,6 +105,7 @@ struct KeyBar: View {
                 typing ? "Hide the keyboard" : "Show the keyboard",
                 systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
             ) {
+                sensory.fire(.impact(weight: .light))
                 typing.toggle()
             }
             .labelStyle(.iconOnly)
@@ -112,19 +115,28 @@ struct KeyBar: View {
         .font(.system(.body, design: .monospaced))
         .padding(.vertical, 4)
         .background(Palette.surface)
+        .sensoryCue(sensory)
     }
 
     private func key(_ spec: KeySpec, action: @escaping () -> Void) -> some View {
-        Button(action: action) { keyFace(spec.face) }
-            .accessibilityLabel(spec.accessibilityLabel)
+        Button {
+            sensory.fire(.impact(weight: .light))
+            action()
+        } label: {
+            keyFace(spec.face)
+        }
+        .accessibilityLabel(spec.accessibilityLabel)
     }
 
     private func arrow(_ label: LocalizedStringKey, _ systemImage: String, _ key: KeyName)
         -> some View
     {
-        Button(label, systemImage: systemImage) { press(key) }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: keyWidth, minHeight: keyHeight)
+        Button(label, systemImage: systemImage) {
+            sensory.fire(.impact(weight: .light))
+            press(key)
+        }
+        .labelStyle(.iconOnly)
+        .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {
