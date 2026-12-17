@@ -3,6 +3,7 @@ import SwiftUI
 
 struct AgentView: View {
     let terminal: TerminalKey
+    let isActive: Bool
     @Environment(Luned.self) private var luned
     @State private var waiting: Waiting?
     @State private var unread: String?
@@ -11,7 +12,7 @@ struct AgentView: View {
     @State private var outbox = Outbox()
     @State private var sentOn: UInt64?
     @State private var answering = false
-    @State private var asking: AskPlace?
+    @FocusState private var typingWords: Bool
 
     var body: some View {
         let agent = luned.agent(at: terminal)
@@ -70,29 +71,11 @@ struct AgentView: View {
                 LabeledProgressView("Loading agent screen")
             }
         }
-        .navigationTitle(agent?.name ?? "Agent")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            NavigationLink(
-                value: TerminalPlace(terminal: terminal, title: agent?.name ?? "Agent")
-            ) {
-                Label("Terminal", systemImage: "terminal")
-            }
-            if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, on: agent.machine)
-            {
-                Button("Ask here", systemImage: "bubble.left") {
-                    asking = AskPlace(
-                        machine: agent.machine, target: .folder(worktree.folder),
-                        title: worktree.name)
-                }
+        .onChange(of: isActive) { _, active in
+            if !active {
+                typingWords = false
             }
         }
-        .sheet(item: $asking) { place in
-            NavigationStack { AskView(place: place, opening: nil) }
-        }
-        .onAppear { luned.saw(terminal) }
-        .onDisappear { luned.saw(terminal) }
         .refreshable { await load() }
         .task(id: agent) { await load() }
     }
@@ -119,6 +102,7 @@ struct AgentView: View {
         case .words:
             TextField("Your words", text: $outbox.typed, axis: .vertical)
                 .lineLimit(1...8)
+                .focused($typingWords)
                 .typed(into: outbox)
             SendButton(title: "Send", systemImage: "paperplane", outbox: outbox) {
                 send(on: waiting.at)

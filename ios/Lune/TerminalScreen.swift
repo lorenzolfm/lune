@@ -21,6 +21,7 @@ struct TerminalScreen: View {
     @Binding var typing: Bool
     @Binding var viewport: TerminalSize?
     let holdingSize: Bool
+    let isActive: Bool
     let input: TerminalInput?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
@@ -71,7 +72,7 @@ struct TerminalScreen: View {
                             from: textSize, columns: grid.width, in: outer.size.width,
                             holdingSize: holdingSize)
                     }
-                    .onTapGesture { typing = input != nil }
+                    .onTapGesture { typing = isActive && input != nil }
                     .accessibilityRepresentation {
                         accessibilityContent(cell)
                     }
@@ -137,8 +138,10 @@ struct TerminalScreen: View {
             }
             .overlay(alignment: .top) { scrolledBack }
             .toolbar {
-                TerminalControls(
-                    grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
+                if isActive {
+                    TerminalControls(
+                        grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
+                }
             }
             .background {
                 if let input {
