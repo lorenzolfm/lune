@@ -5,7 +5,13 @@ import Speech
 
 nonisolated private enum VoiceEvent: Sendable {
     case transcript(String, isFinal: Bool)
+    case interrupted(String)
     case failed(String)
+}
+
+nonisolated private enum SpeechAuthorization: Sendable {
+    case authorized
+    case denied(String)
 }
 
 nonisolated private enum VoiceStartError: Error {
@@ -25,11 +31,27 @@ nonisolated private enum VoiceStartError: Error {
     }
 }
 
+nonisolated private struct RunningCapture {
+    let engine: AVAudioEngine
+    let request: SFSpeechAudioBufferRecognitionRequest
+    let task: SFSpeechRecognitionTask
+    let observers: [any NSObjectProtocol]
+
+    func stop() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        request.endAudio()
+        task.cancel()
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: .notifyOthersOnDeactivation)
+    }
+}
+
 nonisolated private final class AudioCapture {
-    private var engine: AVAudioEngine?
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
-    private var active = false
+    private var running: RunningCapture?
 
     deinit {
         stop()
@@ -39,40 +61,77 @@ nonisolated private final class AudioCapture {
         onEvent: @escaping @Sendable @MainActor (VoiceEvent) -> Void
     ) throws {
         stop()
+        precondition(running == nil)
         let recognizer = try makeRecognizer()
         try activateSession()
-        let (engine, request) = try startEngine()
-        self.engine = engine
-        self.request = request
-        task = recognizer.recognitionTask(with: request) { result, error in
-            if let result {
-                let text = result.bestTranscription.formattedString
-                let isFinal = result.isFinal
-                Task { @MainActor in
-                    onEvent(.transcript(text, isFinal: isFinal))
-                }
-            }
-            if let error {
-                let message = error.localizedDescription
-                Task { @MainActor in
-                    onEvent(.failed(message))
-                }
-            }
+        do {
+            running = try startCapture(recognizer: recognizer, onEvent: onEvent)
+            precondition(running != nil)
+        } catch {
+            try? AVAudioSession.sharedInstance().setActive(
+                false, options: .notifyOthersOnDeactivation)
+            throw error
         }
     }
 
     func stop() {
-        engine?.stop()
-        engine?.inputNode.removeTap(onBus: 0)
-        request?.endAudio()
-        task?.cancel()
-        engine = nil
-        request = nil
-        task = nil
-        if active {
-            active = false
-            try? AVAudioSession.sharedInstance().setActive(
-                false, options: .notifyOthersOnDeactivation)
+        running?.stop()
+        running = nil
+        precondition(running == nil)
+    }
+
+    private func startCapture(
+        recognizer: SFSpeechRecognizer,
+        onEvent: @escaping @Sendable @MainActor (VoiceEvent) -> Void
+    ) throws -> RunningCapture {
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw VoiceStartError.invalidAudioFormat
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.requiresOnDeviceRecognition = true
+        let task = makeTask(recognizer: recognizer, request: request, onEvent: onEvent)
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            engine.stop()
+            inputNode.removeTap(onBus: 0)
+            request.endAudio()
+            task.cancel()
+            throw error
+        }
+        let observers = makeObservers(engine: engine, onEvent: onEvent)
+        return RunningCapture(engine: engine, request: request, task: task, observers: observers)
+    }
+
+    private func makeTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onEvent: @escaping @Sendable @MainActor (VoiceEvent) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let transcript = result.map {
+                (text: $0.bestTranscription.formattedString, isFinal: $0.isFinal)
+            }
+            let failure = error?.localizedDescription
+            guard transcript != nil || failure != nil else { return }
+            let isFinal = transcript?.isFinal ?? false
+            Task { @MainActor in
+                if let transcript {
+                    onEvent(.transcript(transcript.text, isFinal: transcript.isFinal))
+                }
+                if let failure, !isFinal {
+                    onEvent(.failed(failure))
+                }
+            }
         }
     }
 
@@ -90,116 +149,180 @@ nonisolated private final class AudioCapture {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: .duckOthers)
         try session.setActive(true, options: .notifyOthersOnDeactivation)
-        active = true
     }
 
-    private func startEngine() throws -> (AVAudioEngine, SFSpeechAudioBufferRecognitionRequest) {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            stop()
-            throw VoiceStartError.invalidAudioFormat
+    private func makeObservers(
+        engine: AVAudioEngine,
+        onEvent: @escaping @Sendable @MainActor (VoiceEvent) -> Void
+    ) -> [any NSObjectProtocol] {
+        let center = NotificationCenter.default
+        let interruption = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { notification in
+            guard
+                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                type == .began
+            else {
+                return
+            }
+            Task { @MainActor in
+                onEvent(.interrupted("Dictation stopped because audio was interrupted."))
+            }
         }
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = true
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+        let configuration = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { _ in
+            Task { @MainActor in
+                onEvent(.interrupted("Dictation stopped because the audio device changed."))
+            }
         }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            stop()
-            throw error
-        }
-        return (engine, request)
+        return [interruption, configuration]
     }
 }
 
 @Observable
 final class VoiceDictation {
-    private(set) var isListening = false
-    private(set) var notice: String?
-    private var capture: AudioCapture?
-    private var sessionID: UInt64 = 0
-    private var baseText = ""
+    private enum Phase {
+        case idle(notice: String?)
+        case starting(id: UInt64, task: Task<Void, Never>)
+        case listening(id: UInt64, capture: AudioCapture, baseText: String)
+    }
+
+    private var phase: Phase = .idle(notice: nil)
+    private var nextSessionID: UInt64 = 0
+
+    var isListening: Bool {
+        if case .listening = phase { true } else { false }
+    }
+
+    var isActive: Bool {
+        switch phase {
+        case .idle: false
+        case .starting, .listening: true
+        }
+    }
+
+    var notice: String? {
+        if case .idle(let notice) = phase { notice } else { nil }
+    }
 
     func toggle(into outbox: Outbox) {
-        if isListening {
+        switch phase {
+        case .idle:
+            start(into: outbox)
+        case .starting, .listening:
             stop()
-            return
         }
-        start(into: outbox)
     }
 
     func stop() {
-        sessionID += 1
-        isListening = false
-        capture?.stop()
-        capture = nil
+        switch phase {
+        case .idle:
+            return
+        case .starting(_, let task):
+            task.cancel()
+            phase = .idle(notice: nil)
+        case .listening(_, let capture, _):
+            capture.stop()
+            phase = .idle(notice: nil)
+        }
     }
 
     func clearNotice() {
-        notice = nil
+        if case .idle = phase {
+            phase = .idle(notice: nil)
+        }
+    }
+
+    private func isStarting(_ sessionID: UInt64) -> Bool {
+        if case .starting(let activeID, _) = phase, activeID == sessionID { true } else { false }
     }
 
     private func start(into outbox: Outbox) {
-        sessionID += 1
-        let requestID = sessionID
-        notice = nil
-        baseText = outbox.typed
-        Task {
-            let speechStatus = await Self.ensureSpeechAuthorization()
-            guard requestID == sessionID else { return }
-            guard speechStatus == .authorized else {
-                notice = Self.speechDeniedMessage(for: speechStatus)
+        precondition(!isActive)
+        precondition(!outbox.locked)
+        nextSessionID += 1
+        let sessionID = nextSessionID
+        let task = Task { [weak self] in
+            let speech = await Self.ensureSpeechAuthorization()
+            guard !Task.isCancelled, let self, self.isStarting(sessionID) else { return }
+            switch speech {
+            case .authorized:
+                break
+            case .denied(let message):
+                self.phase = .idle(notice: message)
                 return
             }
             let micAllowed = await Self.ensureMicrophonePermission()
-            guard requestID == sessionID else { return }
+            guard !Task.isCancelled, self.isStarting(sessionID) else { return }
             guard micAllowed else {
-                notice =
-                    "Microphone access is turned off. Enable it in Settings or type your reply."
+                self.phase = .idle(
+                    notice:
+                        "Microphone access is turned off. Enable it in Settings or type your reply."
+                )
                 return
             }
-            beginCapture(requestID: requestID, into: outbox)
+            self.beginCapture(sessionID: sessionID, into: outbox)
         }
+        phase = .starting(id: sessionID, task: task)
     }
 
-    private func beginCapture(requestID: UInt64, into outbox: Outbox) {
+    private func beginCapture(sessionID: UInt64, into outbox: Outbox) {
+        precondition(isStarting(sessionID))
+        guard !outbox.locked else {
+            phase = .idle(notice: nil)
+            return
+        }
         let capture = AudioCapture()
         do {
             try capture.start { [weak self] event in
-                guard let self, self.sessionID == requestID else { return }
-                self.handle(event, into: outbox)
+                self?.handle(event, sessionID: sessionID, into: outbox)
             }
-            self.capture = capture
-            isListening = true
+            phase = .listening(id: sessionID, capture: capture, baseText: outbox.typed)
+            precondition(isListening)
         } catch let error as VoiceStartError {
             capture.stop()
-            notice = error.message
+            phase = .idle(notice: error.message)
         } catch {
             capture.stop()
             let detail = error.localizedDescription
-            notice = "Dictation couldn't start (\(detail)). You can still type your reply."
+            phase = .idle(
+                notice: "Dictation couldn't start (\(detail)). You can still type your reply."
+            )
         }
     }
 
-    private func handle(_ event: VoiceEvent, into outbox: Outbox) {
+    private func handle(_ event: VoiceEvent, sessionID: UInt64, into outbox: Outbox) {
+        guard case .listening(let activeID, _, let baseText) = phase, activeID == sessionID else {
+            return
+        }
+        guard !outbox.locked else {
+            endCapture(notice: nil)
+            return
+        }
         switch event {
         case .transcript(let spoken, let isFinal):
             outbox.typed = Self.merged(base: baseText, spoken: spoken)
             if isFinal {
-                stop()
+                endCapture(notice: nil)
             }
+        case .interrupted(let message):
+            endCapture(notice: message)
         case .failed(let message):
-            stop()
-            notice = "Dictation stopped: \(message)"
+            endCapture(notice: "Dictation stopped: \(message)")
         }
+    }
+
+    private func endCapture(notice: String?) {
+        if case .listening(_, let capture, _) = phase {
+            capture.stop()
+        }
+        phase = .idle(notice: notice)
     }
 
     private static func merged(base: String, spoken: String) -> String {
@@ -215,29 +338,36 @@ final class VoiceDictation {
         return "\(base) \(spoken)"
     }
 
-    private static func speechDeniedMessage(for status: SFSpeechRecognizerAuthorizationStatus)
-        -> String
-    {
+    nonisolated private static func speechAuthorization(
+        for status: SFSpeechRecognizerAuthorizationStatus
+    ) -> SpeechAuthorization {
         switch status {
+        case .authorized:
+            .authorized
         case .restricted:
-            "Speech recognition is restricted on this device. You can still type your reply."
-        case .denied, .notDetermined, .authorized:
-            "Speech recognition is turned off. Enable it in Settings or type your reply."
+            .denied(
+                "Speech recognition is restricted on this device. You can still type your reply."
+            )
+        case .denied, .notDetermined:
+            .denied(
+                "Speech recognition is turned off. Enable it in Settings or type your reply."
+            )
         @unknown default:
-            "Speech recognition isn't available right now. You can still type your reply."
+            .denied(
+                "Speech recognition isn't available right now. You can still type your reply."
+            )
         }
     }
 
-    nonisolated private static func ensureSpeechAuthorization() async
-        -> SFSpeechRecognizerAuthorizationStatus
-    {
+    nonisolated private static func ensureSpeechAuthorization() async -> SpeechAuthorization {
         let current = SFSpeechRecognizer.authorizationStatus()
-        guard current == .notDetermined else { return current }
-        return await withCheckedContinuation { continuation in
+        guard current == .notDetermined else { return speechAuthorization(for: current) }
+        let requested = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
             }
         }
+        return speechAuthorization(for: requested)
     }
 
     nonisolated private static func ensureMicrophonePermission() async -> Bool {

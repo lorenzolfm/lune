@@ -2,9 +2,24 @@ import GameController
 import LunePhone
 import SwiftUI
 
+private enum ScreenDisclosure {
+    case automatic
+    case expanded
+    case collapsed
+
+    func isExpanded(hasMessage: Bool) -> Bool {
+        switch self {
+        case .automatic: !hasMessage
+        case .expanded: true
+        case .collapsed: false
+        }
+    }
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
     @Environment(Luned.self) private var luned
+    @Environment(\.scenePhase) private var scenePhase
     @State private var waiting: Waiting?
     @State private var unread: String?
     @State private var unanswered: String?
@@ -13,9 +28,9 @@ struct AgentView: View {
     @State private var sentOn: UInt64?
     @State private var answering = false
     @State private var asking: AskPlace?
-    @State private var screenExpanded = false
-    @State private var screenDisclosureTouched = false
+    @State private var screenDisclosure = ScreenDisclosure.automatic
     @State private var wrapScreen = true
+    @State private var isVisible = false
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
 
@@ -53,11 +68,29 @@ struct AgentView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
-        .onAppear { luned.saw(terminal) }
+        .onAppear {
+            isVisible = true
+            luned.saw(terminal)
+        }
         .onDisappear {
+            isVisible = false
             typing = false
             dictation.stop()
             luned.saw(terminal)
+        }
+        .onChange(of: typing) { _, focused in
+            if focused {
+                dictation.stop()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .inactive {
+                if dictation.isListening {
+                    dictation.stop()
+                }
+            } else if phase != .active {
+                dictation.stop()
+            }
         }
         .refreshable { await load() }
         .task(id: agent) { await load() }
@@ -75,7 +108,7 @@ struct AgentView: View {
             Section {
                 AgentScreenCard(
                     screen: waiting.screen,
-                    isExpanded: screenExpansionBinding,
+                    isExpanded: screenExpansionBinding(for: waiting),
                     wrapScreen: $wrapScreen
                 )
             }
@@ -126,7 +159,7 @@ struct AgentView: View {
         case .menu(let choices, let chosen):
             Section("Answer") {
                 AgentMenuChoices(choices: choices, chosen: chosen) { index, label in
-                    answer(.choice(index: UInt32(index), label: label), on: waiting.at)
+                    answer(.choice(index: index, label: label), on: waiting.at)
                 }
             }
             .disabled(answering || outbox.locked)
@@ -139,18 +172,17 @@ struct AgentView: View {
         }
     }
 
-    private var screenExpansionBinding: Binding<Bool> {
+    private func screenExpansionBinding(for waiting: Waiting) -> Binding<Bool> {
         Binding(
-            get: { screenExpanded },
-            set: { expanded in
-                screenDisclosureTouched = true
-                screenExpanded = expanded
-            }
+            get: { screenDisclosure.isExpanded(hasMessage: lastMessage(of: waiting) != nil) },
+            set: { screenDisclosure = $0 ? .expanded : .collapsed }
         )
     }
 
     private func lastMessage(of waiting: Waiting) -> String? {
-        guard let said = waiting.said, !said.isEmpty else { return nil }
+        guard let said = waiting.said, said.contains(where: { !$0.isWhitespace }) else {
+            return nil
+        }
         return said
     }
 
@@ -186,10 +218,8 @@ struct AgentView: View {
                 self.sentOn = nil
             }
             if !acceptsWords(read) {
+                typing = false
                 dictation.stop()
-            }
-            if !screenDisclosureTouched {
-                screenExpanded = lastMessage(of: read) == nil
             }
             waiting = read
             unread = nil
@@ -215,14 +245,15 @@ struct AgentView: View {
             if outbox.outgoing.clears() {
                 sentOn = waiting?.at.shown
             }
-            if keyboard {
+            if keyboard, isVisible, !answering, let waiting, acceptsWords(waiting) {
                 typing = true
             }
         }
     }
 
     private func answer(_ answer: Answer, on screen: Screen) {
-        precondition(!answering && !outbox.locked)
+        precondition(!answering)
+        precondition(!outbox.locked)
         dictation.stop()
         typing = false
         answering = true
@@ -310,29 +341,33 @@ private struct AgentScreenCard: View {
 private struct AgentMenuChoices: View {
     let choices: [String]
     let chosen: UInt32
-    let onChoose: (Int, String) -> Void
+    let onChoose: (UInt32, String) -> Void
 
     var body: some View {
         ForEach(Array(choices.enumerated()), id: \.offset) { index, label in
+            let isChosen = index == chosen
             Button {
-                onChoose(index, label)
+                guard let choiceIndex = UInt32(exactly: index) else {
+                    preconditionFailure("menu choice index exceeds UInt32")
+                }
+                onChoose(choiceIndex, label)
             } label: {
                 HStack(spacing: 12) {
                     Text("\(index + 1). \(label)")
                         .multilineTextAlignment(.leading)
-                        .fontWeight(index == chosen ? .semibold : .regular)
-                        .foregroundStyle(index == chosen ? Palette.accent : Palette.text)
+                        .fontWeight(isChosen ? .semibold : .regular)
+                        .foregroundStyle(isChosen ? Palette.accent : Palette.text)
                     Spacer()
                     Image(
-                        systemName: index == chosen ? "checkmark.circle.fill" : "circle"
+                        systemName: isChosen ? "checkmark.circle.fill" : "circle"
                     )
-                    .foregroundStyle(index == chosen ? Palette.accent : Palette.mute)
+                    .foregroundStyle(isChosen ? Palette.accent : Palette.mute)
                     .accessibilityHidden(true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .touchTarget()
             }
-            .accessibilitySelected(index == chosen)
+            .accessibilitySelected(isChosen)
         }
     }
 }

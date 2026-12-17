@@ -56,18 +56,18 @@ struct AgentComposer: View {
                 }
             }
             Button {
-                if !dictation.isListening {
+                if !dictation.isActive {
                     typing.wrappedValue = false
                 }
                 dictation.toggle(into: outbox)
             } label: {
                 Label(
-                    dictation.isListening ? "Stop dictation" : "Dictate",
-                    systemImage: dictation.isListening ? "stop.circle.fill" : "mic"
+                    dictation.isActive ? "Stop dictation" : "Dictate",
+                    systemImage: dictation.isActive ? "stop.circle.fill" : "mic"
                 )
                 .labelStyle(.iconOnly)
                 .font(.title3)
-                .foregroundStyle(dictation.isListening ? Palette.red : Palette.accent)
+                .foregroundStyle(dictation.isActive ? Palette.red : Palette.accent)
                 .touchTarget()
             }
             .disabled(disabled || outbox.locked)
