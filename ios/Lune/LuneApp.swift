@@ -30,6 +30,7 @@ struct LuneApp: App {
             .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
+            .symbolRenderingMode(.monochrome)
         }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active {
