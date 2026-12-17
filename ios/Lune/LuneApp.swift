@@ -32,7 +32,6 @@ struct LuneApp: App {
                                     place: AskPlace(machine: nil, target: .talk, title: "Ask"),
                                     opening: nil
                                 )
-                                .id(luned.reaches.first?.host)
                             }
                         }
                     }

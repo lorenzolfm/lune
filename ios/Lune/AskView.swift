@@ -51,7 +51,10 @@ struct AskView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [Turn] = []
     @State private var brief: TalkBrief?
+    @State private var briefError: String?
+    @State private var selectedHost: String?
     @State private var outbox = Outbox()
+    @State private var dictation = VoiceDictation()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
     @State private var listener = Listener()
@@ -59,16 +62,13 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if place.isTalk, let text = preparedBrief {
-                Section {
-                    Text(LocalizedStringKey(text)).textSelection(.enabled)
-                } header: {
-                    Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-                }
-            }
-            if place.isTalk, isPreparingBrief {
-                LabeledProgressView("Preparing brief…")
-                    .foregroundStyle(Palette.mute)
+            if place.isTalk {
+                TalkBriefContent(
+                    preparedBrief: preparedBrief,
+                    briefError: briefError,
+                    isPreparingBrief: isPreparingBrief,
+                    retry: { Task { await loadBriefUntilReady() } }
+                )
             }
             if showEmptyHint {
                 Text(
@@ -80,16 +80,7 @@ struct AskView: View {
                 .foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                Section {
-                    ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                        StepRow(step: step)
-                    }
-                    if let failed = turn.failed {
-                        ErrorNotice(failed)
-                    }
-                } header: {
-                    Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-                }
+                TurnSection(turn: turn)
             }
             if asking != nil {
                 LabeledProgressView("Waiting for Claude")
@@ -104,25 +95,52 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if place.isTalk, luned.hosts.count > 1 {
+                ToolbarItem(placement: .topBarTrailing) {
+                    TalkHostMenu(
+                        hosts: luned.hosts,
+                        current: activeMachine,
+                        select: { selectedHost = $0 }
+                    )
+                }
+            }
             if !place.isTalk || opening != nil {
                 Button("Done") { dismiss() }
             }
         }
         .safeAreaInset(edge: .bottom) {
-            VStack(alignment: .leading) {
-                OutboxNote(outbox: outbox, enabled: asking == nil, retry: send)
-                box
-            }
-            .padding()
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(TapGesture())
-                    .accessibilityHidden(true)
-            }
-            .background(Palette.surface)
+            AskComposer(
+                outbox: outbox,
+                dictation: dictation,
+                resumes: conversation?.resumes() == true,
+                enabled: asking == nil,
+                typing: $typing,
+                send: send,
+                toggleDictation: toggleDictation
+            )
         }
-        .onDisappear { typing = false }
+        .onDisappear {
+            typing = false
+            dictation.stop()
+        }
+        .onChange(of: typing) { _, focused in
+            if focused {
+                dictation.stop()
+            }
+        }
+        .onChange(of: scenePhase) { _, now in
+            if now == .inactive ? dictation.isListening : now != .active {
+                dictation.stop()
+            }
+        }
+        .onChange(of: outbox.locked) { _, locked in
+            if locked {
+                dictation.stop()
+            }
+        }
+        .onChange(of: activeMachine) { _, _ in
+            resetForHostChange()
+        }
         .refreshable {
             if place.isTalk {
                 await loadBrief()
@@ -135,10 +153,8 @@ struct AskView: View {
             await loadBriefUntilReady()
         }
         .task {
-            if place.isTalk {
-                return
-            }
-            guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
+            guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty
+            else {
                 return
             }
             do {
@@ -148,6 +164,14 @@ struct AskView: View {
                 turns.append(Turn(words: asked, failed: reason(error)))
             }
         }
+    }
+
+    private var activeMachine: String? {
+        guard place.isTalk else { return place.machine }
+        if let selectedHost, luned.hosts.contains(selectedHost) {
+            return selectedHost
+        }
+        return place.machine ?? luned.hosts.first
     }
 
     private var preparedBrief: String? {
@@ -160,48 +184,50 @@ struct AskView: View {
     }
 
     private var showEmptyHint: Bool {
-        turns.isEmpty && (!place.isTalk || (preparedBrief == nil && !isPreparingBrief))
-    }
-
-    private var box: some View {
-        HStack(alignment: .bottom) {
-            if typing {
-                Button {
-                    typing = false
-                } label: {
-                    Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
-                        .labelStyle(.iconOnly)
-                        .font(.title3)
-                        .touchTarget()
-                }
-            }
-            TextField(
-                conversation?.resumes() == true ? "Answer" : "Ask", text: $outbox.typed,
-                axis: .vertical
-            )
-            .focused($typing)
-            .lineLimit(1...6)
-            .textFieldStyle(.roundedBorder)
-            .typed(into: outbox)
-            SendButton(
-                title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                enabled: asking == nil, touchTarget: true, action: send
-            )
-            .labelStyle(.iconOnly)
-            .font(.title2)
-        }
+        turns.isEmpty
+            && (!place.isTalk || (preparedBrief == nil && !isPreparingBrief && briefError == nil))
     }
 
     private var talkPollKey: String {
         guard place.isTalk else { return "" }
-        let host = place.machine ?? luned.hosts.first ?? ""
+        let host = activeMachine ?? ""
         let reached = luned.model?.machines.first { $0.name == host }?.reached.isReached == true
         return "\(host)-\(scenePhase == .active)-\(reached)"
     }
 
+    private func resetForHostChange() {
+        guard place.isTalk else { return }
+        dictation.stop()
+        listener.listening?.cancel()
+        listener.listening = nil
+        asking = nil
+        outbox.movedOn()
+        brief = nil
+        briefError = nil
+        conversation = nil
+        turns = []
+    }
+
+    private func toggleDictation() {
+        guard !outbox.locked, asking == nil else { return }
+        if !dictation.isActive {
+            typing = false
+        }
+        dictation.toggle(into: outbox)
+    }
+
     private func loadBrief() async {
-        if let loaded = try? await luned.talkBrief(on: place.machine) {
+        let target = activeMachine
+        do {
+            let loaded = try await luned.talkBrief(on: target)
+            guard !Task.isCancelled, activeMachine == target else { return }
             brief = loaded
+            briefError = nil
+        } catch {
+            guard !Task.isCancelled, !(error is CancellationError), activeMachine == target else {
+                return
+            }
+            briefError = reason(error)
         }
     }
 
@@ -227,7 +253,7 @@ struct AskView: View {
         let started: Conversation =
             switch place.target {
             case .talk:
-                try luned.talk(on: place.machine)
+                try luned.talk(on: activeMachine)
             case .folder(let cwd):
                 try luned.converse(on: place.machine, in: cwd)
             }
@@ -237,6 +263,8 @@ struct AskView: View {
 
     private func send() {
         guard asking == nil else { return }
+        dictation.stop()
+        dictation.clearNotice()
         let keyboard = GCKeyboard.coalesced != nil
         let going: (String) async throws -> Void = { asked in
             let talk = try conversed().ask(words: asked)
@@ -262,15 +290,66 @@ struct AskView: View {
         listener.listening = Task {
             do {
                 while !Task.isCancelled, let step = try await talk.next() {
+                    guard turns.indices.contains(index) else { break }
                     outbox.movedOn()
                     turns[index].steps.append(step)
                 }
             } catch {
-                turns[index].failed = reason(error)
+                if !Task.isCancelled, turns.indices.contains(index) {
+                    turns[index].failed = reason(error)
+                }
             }
             outbox.movedOn()
-            precondition(asking === talk)
-            asking = nil
+            if asking === talk {
+                asking = nil
+            }
+        }
+    }
+}
+
+private struct TalkBriefContent: View {
+    let preparedBrief: String?
+    let briefError: String?
+    let isPreparingBrief: Bool
+    let retry: () -> Void
+
+    var body: some View {
+        if let text = preparedBrief {
+            Section {
+                Text(LocalizedStringKey(text)).textSelection(.enabled)
+            } header: {
+                Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+            }
+        }
+        if let briefError {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    ErrorNotice(briefError)
+                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                        .touchTarget()
+                }
+            }
+        }
+        if isPreparingBrief {
+            LabeledProgressView("Preparing brief…")
+                .foregroundStyle(Palette.mute)
+        }
+    }
+}
+
+private struct TurnSection: View {
+    let turn: Turn
+
+    var body: some View {
+        Section {
+            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
+                StepRow(step: step)
+            }
+            if let failed = turn.failed {
+                ErrorNotice(failed)
+            }
+        } header: {
+            Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
         }
     }
 }

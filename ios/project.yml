@@ -49,5 +49,5 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: true
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate replies to agents from your phone.
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Transcribe your voice into agent replies on device.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate prompts and replies from your phone.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Transcribe your voice into prompts and replies on device.
