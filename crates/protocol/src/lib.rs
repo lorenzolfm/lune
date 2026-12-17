@@ -26,6 +26,7 @@ pub mod shell;
 pub mod socket;
 pub mod status;
 pub mod tag;
+pub mod talk;
 pub mod telemetry;
 pub mod turn;
 pub mod unread;

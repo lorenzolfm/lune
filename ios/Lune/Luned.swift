@@ -88,17 +88,13 @@ final class Luned {
         precondition(!hosts.contains(host))
         reaches.append(reaching(host))
         keep()
-        if watching, let added = reaches.last {
-            start(added)
-        }
+        if watching, let added = reaches.last { start(added) }
         gather()
     }
 
     func remove(_ host: String) {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
-        if case .watching(let core, _) = reaches[index].wire {
-            core.stop()
-        }
+        if case .watching(let core, _) = reaches[index].wire { core.stop() }
         reaches.remove(at: index)
         lastReached[host] = nil
         ids[host] = nil
@@ -127,9 +123,7 @@ final class Luned {
 
     func reconnect(_ host: String) {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
-        if case .watching(let core, _) = reaches[index].wire {
-            core.stop()
-        }
+        if case .watching(let core, _) = reaches[index].wire { core.stop() }
         reaches[index] = reaching(host)
         if watching { start(reaches[index]) }
         gather()
@@ -141,9 +135,7 @@ final class Luned {
         for index in reaches.indices {
             guard case .watching(let core, let heard) = reaches[index].wire else { continue }
             core.stop()
-            if case .told = heard {
-                lastReached[reaches[index].host] = .now
-            }
+            if case .told = heard { lastReached[reaches[index].host] = .now }
             reaches[index].wire = .watching(core: core, heard: heard.unwatched)
         }
         keep()
@@ -171,12 +163,10 @@ final class Luned {
 
     private func route(to machine: String) throws -> (core: Core, far: String?) {
         guard let route = model?.machines.first(where: { $0.name == machine })?.at else {
-            throw Unanswered.Refused(
-                why: Explained("the phone no longer shows \(machine)"))
+            throw Unanswered.Refused(why: Explained("the phone no longer shows \(machine)"))
         }
         guard let reach = reaches.first(where: { $0.host == route.via }) else {
-            throw Unanswered.Refused(
-                why: Explained("the phone no longer watches \(route.via)"))
+            throw Unanswered.Refused(why: Explained("the phone no longer watches \(route.via)"))
         }
         switch reach.wire {
         case .refused(let why): throw Unanswered.Refused(why: why)
@@ -279,14 +269,22 @@ extension Luned {
         return core.converse(on: far, cwd: cwd)
     }
 
+    func send(_ words: String, to chat: LunePhone.Chat, on machine: String) throws -> Asking {
+        let (core, far) = try route(to: machine)
+        return try chat.ask(core: core, on: far, words: words)
+    }
+
     func talk(on machine: String?) throws -> Conversation {
         let (core, far) = try route(toOptional: machine)
         return core.talk(on: far)
     }
 
-    func talkBrief(on machine: String?) async throws -> TalkBrief {
+    func talkBrief(on machine: String?, request: BriefRequest) async throws -> TalkBrief {
         let (core, far) = try route(toOptional: machine)
-        return try await core.talkBrief(on: far)
+        switch request {
+        case .fetch: return try await core.talkBrief(on: far)
+        case .retryFailed: return try await core.retryTalkBrief(on: far)
+        }
     }
 
     func work(on machine: String, project: UInt64) async throws -> Listed {
@@ -294,11 +292,14 @@ extension Luned {
         return try await core.work(on: far, project: project)
     }
 
-    func newAgent(on machine: String, project: UInt64, branch: String, words: String)
+    func newAgent(
+        on machine: String, project: UInt64, branch: String, harness: Harness, words: String
+    )
         async throws -> Landed
     {
         let (core, far) = try route(to: machine)
-        return try await core.newAgent(on: far, project: project, branch: branch, words: words)
+        return try await core.newAgent(
+            on: far, project: project, branch: branch, harness: harness, words: words)
     }
 
     func close(_ view: TerminalKey) async throws {

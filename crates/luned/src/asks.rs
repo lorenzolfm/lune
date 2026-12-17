@@ -38,9 +38,9 @@ pub const SESSIONS_FILE: &str = "ask_sessions";
 
 const SESSIONS_PER_MODE_MAX: usize = 4096;
 
-const SESSION_LINE_BYTES_MAX: usize = "general ".len() + SESSION_ID_BYTES_MAX + 1;
+const SESSION_LINE_BYTES_MAX: usize = "chat-claude ".len() + SESSION_ID_BYTES_MAX + 1;
 
-const SESSIONS_BYTES_MAX: usize = 2 * 1024 * 1024;
+const SESSIONS_BYTES_MAX: usize = 3 * 1024 * 1024;
 
 const LINES_QUEUED_MAX: usize = 64;
 
@@ -62,7 +62,7 @@ const _: () = assert!(
 );
 const _: () = assert!(SESSIONS_PER_MODE_MAX > 0);
 const _: () = assert!(
-    SESSIONS_BYTES_MAX >= SESSIONS_PER_MODE_MAX * 3 * SESSION_LINE_BYTES_MAX,
+    SESSIONS_BYTES_MAX >= SESSIONS_PER_MODE_MAX * 4 * SESSION_LINE_BYTES_MAX,
     "serialized session ledger always fits within SESSIONS_BYTES_MAX"
 );
 const _: () = assert!(LINES_QUEUED_MAX > 0);
@@ -392,6 +392,7 @@ pub enum AskMode {
     General,
     Review,
     Talk,
+    Chat(Harness),
 }
 
 impl AskMode {
@@ -400,6 +401,10 @@ impl AskMode {
             AskMode::General => "general",
             AskMode::Review => "review",
             AskMode::Talk => "talk",
+            AskMode::Chat(Harness::ClaudeCode) => "chat-claude",
+            AskMode::Chat(Harness::Antigravity) => "chat-agy",
+            AskMode::Chat(Harness::Codex) => "chat-codex",
+            AskMode::Chat(Harness::Pi) => "chat-pi",
         }
     }
 
@@ -408,6 +413,10 @@ impl AskMode {
             "general" => Some(AskMode::General),
             "review" => Some(AskMode::Review),
             "talk" => Some(AskMode::Talk),
+            "chat-claude" => Some(AskMode::Chat(Harness::ClaudeCode)),
+            "chat-agy" => Some(AskMode::Chat(Harness::Antigravity)),
+            "chat-codex" => Some(AskMode::Chat(Harness::Codex)),
+            "chat-pi" => Some(AskMode::Chat(Harness::Pi)),
             _ => None,
         }
     }
@@ -431,6 +440,7 @@ struct SessionEntries {
     review: VecDeque<SessionId>,
     general: VecDeque<SessionId>,
     talk: VecDeque<SessionId>,
+    chat: VecDeque<SessionId>,
 }
 
 impl SessionEntries {
@@ -447,34 +457,25 @@ impl SessionEntries {
             session.as_str().len() <= SESSION_ID_BYTES_MAX,
             "session id stays within SESSION_ID_BYTES_MAX"
         );
-        self.modes.insert(session.clone(), mode);
         let queue = match mode {
             AskMode::Review => &mut self.review,
             AskMode::General => &mut self.general,
             AskMode::Talk => &mut self.talk,
+            AskMode::Chat(_) => &mut self.chat,
         };
-        queue.push_back(session);
-        while queue.len() > SESSIONS_PER_MODE_MAX {
-            if let Some(evicted) = queue.pop_front() {
-                self.modes.remove(&evicted);
-            }
+        if queue.len() == SESSIONS_PER_MODE_MAX {
+            let evicted = queue.pop_front().expect("a full queue holds a session");
+            let removed = self.modes.remove(&evicted);
+            assert!(removed.is_some());
         }
+        let previous = self.modes.insert(session.clone(), mode);
+        assert!(previous.is_none());
+        queue.push_back(session);
+        assert!(queue.len() <= SESSIONS_PER_MODE_MAX);
         assert_eq!(
             self.modes.len(),
-            self.review.len() + self.general.len() + self.talk.len(),
+            self.review.len() + self.general.len() + self.talk.len() + self.chat.len(),
             "session ledger map and queues stay in sync"
-        );
-        assert!(
-            self.review.len() <= SESSIONS_PER_MODE_MAX,
-            "review session ledger stays within SESSIONS_PER_MODE_MAX"
-        );
-        assert!(
-            self.general.len() <= SESSIONS_PER_MODE_MAX,
-            "general session ledger stays within SESSIONS_PER_MODE_MAX"
-        );
-        assert!(
-            self.talk.len() <= SESSIONS_PER_MODE_MAX,
-            "talk session ledger stays within SESSIONS_PER_MODE_MAX"
         );
     }
 
@@ -485,6 +486,7 @@ impl SessionEntries {
             .iter()
             .chain(self.general.iter())
             .chain(self.talk.iter())
+            .chain(self.chat.iter())
         {
             if let Some(mode) = self.modes.get(id) {
                 out.push_str(mode.label());
@@ -582,6 +584,9 @@ impl SessionModes {
                     ));
                     return Err(reason);
                 }
+                if matches!(mode, AskMode::Chat(_)) {
+                    return Err(format!("cannot resume an unknown {mode} session"));
+                }
                 if mode == AskMode::Review {
                     let why = format!(
                         "session {} is not a recorded review session and cannot be resumed in \
@@ -597,6 +602,18 @@ impl SessionModes {
     }
 
     pub fn record(&self, session: SessionId, mode: AskMode) {
+        self.insert(session, mode);
+    }
+
+    pub(crate) fn start_chat(&self, session: &SessionId, harness: Harness) -> Result<(), String> {
+        if self.insert(session.clone(), AskMode::Chat(harness)) {
+            Ok(())
+        } else {
+            Err("the agent reused an existing session for a new chat".to_owned())
+        }
+    }
+
+    fn insert(&self, session: SessionId, mode: AskMode) -> bool {
         let should_persist = {
             let mut ledger = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = ledger.entries.get(&session) {
@@ -606,7 +623,7 @@ impl SessionModes {
                         session.as_str()
                     ));
                 }
-                return;
+                return false;
             }
             ledger.entries.insert(session, mode);
             ledger.generation = ledger
@@ -616,7 +633,7 @@ impl SessionModes {
             matches!(ledger.storage, SessionStorage::Writable { .. })
         };
         if !should_persist {
-            return;
+            return true;
         }
         let _writing = self
             .write_lock
@@ -646,6 +663,7 @@ impl SessionModes {
                 }
             }
         }
+        true
     }
 }
 
@@ -712,6 +730,11 @@ pub struct ReviewAsk {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AskKind {
+    Chat {
+        words: Said,
+        resumed: Option<SessionId>,
+        harness: Harness,
+    },
     General {
         words: Said,
         resumed: Option<SessionId>,
@@ -1073,6 +1096,7 @@ impl Asked {
     pub const fn mode(&self) -> AskMode {
         match &self.kind {
             AskKind::General { .. } => AskMode::General,
+            AskKind::Chat { harness, .. } => AskMode::Chat(*harness),
             AskKind::Talk { .. } => AskMode::Talk,
             AskKind::Review { .. } | AskKind::LegacyReview { .. } => AskMode::Review,
         }
@@ -1088,16 +1112,18 @@ impl Asked {
         match &self.kind {
             AskKind::General { harness, .. } => harness.harness(),
             AskKind::Talk { .. } => Harness::ClaudeCode,
-            AskKind::Review { harness, .. } | AskKind::LegacyReview { harness, .. } => *harness,
+            AskKind::Chat { harness, .. }
+            | AskKind::Review { harness, .. }
+            | AskKind::LegacyReview { harness, .. } => *harness,
         }
     }
 
     #[must_use]
     pub fn resumed(&self) -> Option<&SessionId> {
         match &self.kind {
-            AskKind::General { resumed, .. } | AskKind::LegacyReview { resumed, .. } => {
-                resumed.as_ref()
-            }
+            AskKind::Chat { resumed, .. }
+            | AskKind::General { resumed, .. }
+            | AskKind::LegacyReview { resumed, .. } => resumed.as_ref(),
             AskKind::Talk { .. }
             | AskKind::Review {
                 turn: ReviewTurn::Start { .. },
@@ -1124,7 +1150,25 @@ impl Asked {
             review_only,
             harness,
             talk,
+            chat_words,
         } = request;
+        if chat_words.is_some()
+            && (talk
+                || review_only
+                || cwd.is_some()
+                || !words.is_empty()
+                || !highlighted.is_empty()
+                || !marked_issues.is_empty()
+                || !marked_pulls.is_empty()
+                || harness.is_none()
+                || turn != 0
+                || before.is_some())
+        {
+            return Err(
+                "chat requires an explicit agent and only chat words and an optional session"
+                    .to_owned(),
+            );
+        }
         if talk {
             if review_only {
                 return Err("talk: talk and review_only cannot both be set".to_owned());
@@ -1162,6 +1206,20 @@ impl Asked {
                     .ok_or_else(|| format!("resumed: {resumed:?} names no session"))?,
             ),
         };
+        if let Some(chat) = chat_words {
+            let words = parse_trimmed_said("chat_words", &chat, "nothing asked")?;
+            return Ok((
+                on,
+                Asked {
+                    cwd: None,
+                    kind: AskKind::Chat {
+                        words,
+                        resumed,
+                        harness,
+                    },
+                },
+            ));
+        }
         let cwd = cwd.map(PathBuf::from);
         if review_only {
             if !marked_issues.is_empty() || !marked_pulls.is_empty() {
@@ -1227,6 +1285,18 @@ impl Asked {
                 review_only: false,
                 harness: Some(harness.harness().to_api().into()),
                 talk: false,
+                chat_words: None,
+            }),
+            AskKind::Chat {
+                words,
+                resumed,
+                harness,
+            } => AskWire::General(AskRequest {
+                on,
+                chat_words: Some(words.as_str().to_owned()),
+                resumed: resumed.as_ref().map(|session| session.as_str().to_owned()),
+                harness: Some(harness.to_api().into()),
+                ..AskRequest::default()
             }),
             AskKind::Talk { words, turn } => AskWire::General(AskRequest {
                 on,
@@ -1241,6 +1311,7 @@ impl Asked {
                 review_only: false,
                 harness: Some(Harness::ClaudeCode.to_api().into()),
                 talk: true,
+                chat_words: None,
             }),
             AskKind::Review { turn, harness } => AskWire::Review(
                 ReviewAsk {
@@ -1267,6 +1338,7 @@ impl Asked {
                 review_only: true,
                 harness: Some(harness.to_api().into()),
                 talk: false,
+                chat_words: None,
             }),
         }
     }
@@ -1298,6 +1370,7 @@ impl Asked {
                     review_only: true,
                     harness: request.harness,
                     talk: false,
+                    chat_words: None,
                 }
             }
         }
@@ -1320,7 +1393,11 @@ impl Asked {
                 ..
             } => self.cwd.clone().map(AskTrustTarget::ClaudeWorktreeCwd),
             AskKind::Talk { .. } => Some(AskTrustTarget::TalkFolder),
-            AskKind::Review {
+            AskKind::Chat {
+                harness: Harness::Antigravity,
+                ..
+            }
+            | AskKind::Review {
                 harness: Harness::Antigravity,
                 ..
             }
@@ -1330,6 +1407,10 @@ impl Asked {
             } => Some(AskTrustTarget::AgyBareFolder),
             AskKind::General {
                 harness: CommandHarness::Pi,
+                ..
+            }
+            | AskKind::Chat {
+                harness: Harness::ClaudeCode | Harness::Pi | Harness::Codex,
                 ..
             }
             | AskKind::Review {
@@ -1436,6 +1517,16 @@ impl Asked {
                     gate: None,
                 })
             }
+            AskKind::Chat {
+                words,
+                resumed,
+                harness,
+            } => self.run_without_tools(
+                *harness,
+                resumed.as_ref(),
+                words.as_str().to_owned(),
+                headless::TOOLLESS,
+            ),
             AskKind::Review { turn, harness } => {
                 let (resumed, prompt) = match turn {
                     ReviewTurn::Start { context, words } => {
@@ -1445,34 +1536,45 @@ impl Asked {
                         (Some(resumed), words.as_str().to_owned())
                     }
                 };
-                self.run_review(*harness, resumed, prompt)
+                self.run_without_tools(*harness, resumed, prompt, REVIEW_SYSTEM)
             }
             AskKind::LegacyReview {
                 words,
                 resumed,
                 harness,
-            } => self.run_review(*harness, resumed.as_ref(), words.as_str().to_owned()),
+            } => self.run_without_tools(
+                *harness,
+                resumed.as_ref(),
+                words.as_str().to_owned(),
+                REVIEW_SYSTEM,
+            ),
         }
     }
 
-    fn run_review(
+    fn run_without_tools(
         &self,
         harness: Harness,
         resumed: Option<&SessionId>,
         prompt: String,
+        instruction: &str,
     ) -> Result<Run, String> {
         match harness {
             Harness::ClaudeCode => Ok(Run {
-                command: self.claude_review(resumed),
+                command: self.claude_without_tools(resumed, instruction)?,
                 reader: Reader::Claude,
                 stdin: prompt,
                 gate: None,
             }),
             Harness::Pi => {
-                let session_dir = pi_sessions_folder()?;
+                let session_dir = if matches!(self.kind, AskKind::Chat { .. }) {
+                    headless::runtime_subfolder("pi-chats")
+                        .map_err(|error| format!("pi's chat folder could not be made: {error}"))?
+                } else {
+                    pi_sessions_folder()?
+                };
                 let bare = bare_folder()?;
                 Ok(Run {
-                    command: self.pi_review(resumed, &session_dir, &bare),
+                    command: self.pi_without_tools(resumed, &session_dir, &bare, instruction),
                     reader: Reader::pi_review(),
                     stdin: prompt,
                     gate: None,
@@ -1483,7 +1585,7 @@ impl Asked {
                 Ok(Run {
                     command: self.agy_review(resumed, &bare),
                     reader: Reader::agy(),
-                    stdin: headless::agy_message(&format!("{REVIEW_SYSTEM}\n\n{prompt}")),
+                    stdin: headless::agy_message(&format!("{instruction}\n\n{prompt}")),
                     gate: None,
                 })
             }
@@ -1492,19 +1594,20 @@ impl Asked {
                 Ok(Run {
                     command: self.codex_review(resumed, &bare),
                     reader: Reader::codex(),
-                    stdin: format!("{REVIEW_SYSTEM}\n\n{prompt}"),
+                    stdin: format!("{instruction}\n\n{prompt}"),
                     gate: None,
                 })
             }
         }
     }
 
-    fn claude_base() -> Command {
+    fn claude_base(model: Option<NonEmpty<'static>>) -> Command {
         let mut claude = Command::new(Harness::ClaudeCode.program());
+        claude.arg("-p");
+        if let Some(model) = model {
+            claude.args(["--model", model.as_str()]);
+        }
         claude.args([
-            "-p",
-            "--model",
-            MODEL.as_str(),
             "--safe-mode",
             "--setting-sources",
             "user",
@@ -1520,7 +1623,7 @@ impl Asked {
         highlighted: Option<&PromptText>,
         turn: Turn,
     ) -> Command {
-        let mut claude = Self::claude_base();
+        let mut claude = Self::claude_base(Some(MODEL));
         claude.args([
             "--tools",
             "Bash",
@@ -1541,8 +1644,13 @@ impl Asked {
         claude
     }
 
-    fn claude_review(&self, resumed: Option<&SessionId>) -> Command {
-        let mut claude = Self::claude_base();
+    fn claude_without_tools(
+        &self,
+        resumed: Option<&SessionId>,
+        instruction: &str,
+    ) -> Result<Command, String> {
+        let chat = matches!(self.kind, AskKind::Chat { .. });
+        let mut claude = Self::claude_base((!chat).then_some(MODEL));
         claude.args([
             "--strict-mcp-config",
             "--tools",
@@ -1551,12 +1659,17 @@ impl Asked {
             "stream-json",
             "--verbose",
         ]);
-        claude.arg("--system-prompt").arg(REVIEW_SYSTEM);
+        claude.arg("--system-prompt").arg(instruction);
         if let Some(session) = resumed {
             claude.args(["--resume", session.as_str()]);
         }
-        self.placed(&mut claude);
-        claude
+        if chat {
+            claude.arg("--disable-slash-commands");
+            self.placed_in(&mut claude, &bare_folder()?);
+        } else {
+            self.placed(&mut claude);
+        }
+        Ok(claude)
     }
 
     fn pi_base(session_dir: &Path) -> Command {
@@ -1588,12 +1701,22 @@ impl Asked {
         pi
     }
 
-    fn pi_review(&self, resumed: Option<&SessionId>, session_dir: &Path, bare: &Path) -> Command {
+    fn pi_without_tools(
+        &self,
+        resumed: Option<&SessionId>,
+        session_dir: &Path,
+        bare: &Path,
+        instruction: &str,
+    ) -> Command {
         let mut pi = Self::pi_base(session_dir);
         pi.arg("--no-tools");
-        pi.arg("--system-prompt").arg(REVIEW_SYSTEM);
+        pi.arg("--system-prompt").arg(instruction);
         if let Some(session) = resumed {
-            pi.args(["--session-id", session.as_str()]);
+            let flag = match self.kind {
+                AskKind::Chat { .. } => "--session",
+                _ => "--session-id",
+            };
+            pi.args([flag, session.as_str()]);
         }
         self.placed_in(&mut pi, bare);
         pi
@@ -1690,7 +1813,7 @@ fn claude_talk(
     turn: Option<Turn>,
     tools_mode: TalkTools,
 ) -> Command {
-    let mut claude = Asked::claude_base();
+    let mut claude = Asked::claude_base(Some(MODEL));
     claude.args([
         "--tools",
         "Bash",
@@ -2930,7 +3053,7 @@ mod tests {
                 };
                 let other = match expected {
                     AskMode::Review => AskMode::General,
-                    AskMode::General | AskMode::Talk => AskMode::Review,
+                    AskMode::General | AskMode::Talk | AskMode::Chat(_) => AskMode::Review,
                 };
                 assert!(persisted.check_resume(&id, expected).is_ok());
                 assert!(
@@ -3069,10 +3192,11 @@ mod tests {
             }
         ));
         let resumed_id = session("7c22");
-        let review_command = resumed.pi_review(
+        let review_command = resumed.pi_without_tools(
             Some(&resumed_id),
             Path::new("/tmp/lune-pi-asks"),
             Path::new("/tmp/lune-bare"),
+            REVIEW_SYSTEM,
         );
         assert_eq!(
             review_command.get_current_dir(),
@@ -4179,6 +4303,7 @@ console.log(JSON.stringify({ entries, results }));
             review_only: true,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
+            chat_words: None,
         })
         .unwrap();
         assert_eq!(claude_review.trust_target(), None);
@@ -4196,6 +4321,7 @@ console.log(JSON.stringify({ entries, results }));
             review_only: false,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
+            chat_words: None,
         })
         .unwrap();
         assert_eq!(
@@ -4218,6 +4344,7 @@ console.log(JSON.stringify({ entries, results }));
             review_only: true,
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
+            chat_words: None,
         })
         .unwrap();
         assert_eq!(claude_review_no_cwd.trust_target(), None);
@@ -4235,12 +4362,77 @@ console.log(JSON.stringify({ entries, results }));
             review_only: true,
             harness: Some(crate::api::Harness::Antigravity.into()),
             talk: false,
+            chat_words: None,
         })
         .unwrap();
         assert_eq!(
             agy_review.trust_target(),
             Some(AskTrustTarget::AgyBareFolder)
         );
+    }
+
+    #[test]
+    fn chat_never_downgrades_or_resumes_another_agents_session() {
+        let request = AskRequest {
+            harness: Some(Harness::Codex.to_api().into()),
+            chat_words: Some("hello".into()),
+            ..AskRequest::default()
+        };
+        let (_, chat) = Asked::of(request.clone()).unwrap();
+        assert_eq!(chat.mode(), AskMode::Chat(Harness::Codex));
+        let mut legacy = chat.asked(None);
+        legacy.chat_words = None;
+        assert!(Asked::of(legacy).is_err());
+        for invalid in [
+            AskRequest {
+                harness: None,
+                ..request.clone()
+            },
+            AskRequest {
+                talk: true,
+                ..request.clone()
+            },
+            AskRequest {
+                review_only: true,
+                ..request.clone()
+            },
+            AskRequest {
+                cwd: Some("/tmp".into()),
+                ..request.clone()
+            },
+            AskRequest {
+                words: "mixed".into(),
+                ..request.clone()
+            },
+            AskRequest {
+                marked_issues: vec![1],
+                ..request.clone()
+            },
+            AskRequest {
+                chat_words: Some(" ".into()),
+                ..request
+            },
+        ] {
+            assert!(Asked::of(invalid).is_err());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSIONS_FILE);
+        let sessions = SessionModes::at(path.clone());
+        let id = session("1234");
+        assert!(sessions.check_resume(&id, chat.mode()).is_err());
+        assert!(sessions.start_chat(&id, Harness::Codex).is_ok());
+        assert!(sessions.start_chat(&id, Harness::Codex).is_err());
+        assert!(sessions.start_chat(&id, Harness::Pi).is_err());
+        let restored = SessionModes::at(path);
+        assert!(restored.check_resume(&id, chat.mode()).is_ok());
+        for mode in [
+            AskMode::General,
+            AskMode::Review,
+            AskMode::Talk,
+            AskMode::Chat(Harness::Pi),
+        ] {
+            assert!(restored.check_resume(&id, mode).is_err());
+        }
     }
 
     #[test]

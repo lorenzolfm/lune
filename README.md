@@ -107,7 +107,14 @@ and on the others you watch, and what the agent in each terminal is doing.
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
 - **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
-  agents), `Tree` and `Ask`, talking to luned over Tailscale.
+  agents), `Work` and `Chat`, talking to luned over Tailscale. Choose Claude,
+  agy, Codex or Pi for a chat or a new worktree agent. Chat uses the selected
+  CLI’s default model and has no project tools. Switch agents or machines
+  from the title, or use the history menu to return to a recent conversation
+  or open the shared Claude Talk brief. The phone keeps up to 24 recent chats
+  in memory alongside the current one. Each shows up to 100 recent turns,
+  with fewer for long replies. Update luned on the phone’s host and any
+  remote host before using Chat.
 
 ## Install
 
@@ -209,6 +216,10 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
 rows, `y y` yanks the row's link (its pull request's, else its issue's) over
 OSC52, and `?` lists every key.
+
+Press `d d` on a sidebar view or worktree to close it. You can also press
+`d d` in a sleeping agent’s pane to close it without waking the agent.
+Closing the last view of a Git worktree removes its row from the sidebar.
 
 A strip of tabs under the sidebar's title splits it into sections: **Work**
 (the tree of machines, projects, worktrees and views), **Flows** (every flow on

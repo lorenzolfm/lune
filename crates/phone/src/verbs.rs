@@ -8,6 +8,7 @@ use crate::api::{
 use lune_protocol::github::{
     IssueNumber as WireIssueNumber, Mergeability as WireMergeability, PullNumber as WirePullNumber,
 };
+use lune_protocol::talk::BriefError;
 use lune_protocol::work::{LABELS_MAX, LISTED_MAX, WorkField, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
@@ -378,6 +379,7 @@ pub struct TalkBrief {
     pub briefed_at: Option<SystemTime>,
     pub brief: Option<String>,
     pub preparing: bool,
+    pub error: Option<String>,
 }
 
 impl TalkBrief {
@@ -387,6 +389,11 @@ impl TalkBrief {
             briefed_at: said.briefed_at.and_then(|ts| SystemTime::try_from(ts).ok()),
             brief: said.brief,
             preparing: said.preparing,
+            error: said
+                .error
+                .as_deref()
+                .and_then(BriefError::from_message)
+                .map(String::from),
         }
     }
 }
@@ -520,5 +527,32 @@ mod tests {
             pulls: Vec::new(),
         };
         assert!(matches!(dup.validate(), Err(Unanswered::Refused { .. })));
+    }
+
+    #[test]
+    fn talk_brief_preserves_text_and_forwards_only_the_error_summary() {
+        let ok = TalkBrief::of(api::TalkBriefResponse {
+            session: Some("s1".to_owned()),
+            briefed_at: None,
+            brief: Some("All clear".to_owned()),
+            preparing: false,
+            error: None,
+        });
+        assert_eq!(ok.error, None);
+        assert_eq!(ok.brief.as_deref(), Some("All clear"));
+
+        let blank = TalkBrief::of(api::TalkBriefResponse {
+            error: Some("   \n\t ".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(blank.error, None);
+
+        let failed = TalkBrief::of(api::TalkBriefResponse {
+            error: Some("failure\rdetails".to_owned()),
+            brief: Some("previous brief".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(failed.error.as_deref(), Some("failure"));
+        assert_eq!(failed.brief.as_deref(), Some("previous brief"));
     }
 }
