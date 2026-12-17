@@ -315,7 +315,7 @@ extension Luned {
 
     func startFlow(
         on machine: String, worktree: UInt64, interactive: Bool, prompt: String? = nil
-    ) async throws -> Flow? {
+    ) async throws -> Flow {
         let (core, far) = try route(to: machine)
         return try await core.startFlow(
             on: far, worktree: worktree, interactive: interactive, prompt: prompt)

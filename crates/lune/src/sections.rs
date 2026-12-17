@@ -1034,14 +1034,21 @@ impl Entry for FlowEntry {
         };
         lines.extend(pieced(pieces, DOT, indent, width));
         if self.status == FlowStatus::Queued
-            && let Some(detail) = self.detail.as_deref().filter(|text| !text.is_empty())
+            && let Some(detail) = self.detail.as_deref()
         {
-            lines.extend(pieced(
-                vec![Piece::kept(detail.to_owned(), mute)],
-                DOT,
-                Line::raw(" ".repeat(DETAIL_INDENT)),
-                width,
-            ));
+            let clean: String = detail
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                lines.extend(pieced(
+                    vec![Piece::kept(clean.to_owned(), mute)],
+                    DOT,
+                    Line::raw(" ".repeat(DETAIL_INDENT)),
+                    width,
+                ));
+            }
         }
         lines
     }
@@ -1531,5 +1538,18 @@ mod tests {
             !running_text.contains("should not render"),
             "{running_text}"
         );
+
+        let mut blank = flow(3, "blank-wt", FlowStatus::Queued, 3540);
+        blank.detail = Some("  \n\t ".to_owned());
+        let blank_lines = blank.lines(48, wall);
+        let mut absent = flow(4, "absent-wt", FlowStatus::Queued, 3540);
+        absent.detail = None;
+        assert_eq!(blank_lines.len(), absent.lines(48, wall).len());
+
+        let mut control = flow(5, "ctrl-wt", FlowStatus::Queued, 3540);
+        control.detail = Some("#1\x1b[31m\nin queue".to_owned());
+        let control_text = text(&control.lines(48, wall)).join("\n");
+        assert!(!control_text.contains('\x1b'), "{control_text}");
+        assert!(control_text.contains("#1"), "{control_text}");
     }
 }

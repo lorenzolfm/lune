@@ -1869,4 +1869,16 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let narrow = screen(&mut pane, 80, 26).join("\n");
     assert!(narrow.contains("queued"), "{narrow}");
     assert!(!narrow.contains('…'), "{narrow}");
+
+    let tight = screen(&mut pane, 50, 26).join("\n");
+    let flow_line = tight
+        .lines()
+        .find(|line| line.contains("lune/fix-auth"))
+        .expect("flow row renders at 50 cols");
+    assert!(flow_line.contains("◦"), "{flow_line}");
+    assert!(!flow_line.ends_with("  q"), "{flow_line}");
+    assert!(!flow_line.ends_with("  qu"), "{flow_line}");
+    assert!(!flow_line.ends_with("  que"), "{flow_line}");
+    assert!(!flow_line.ends_with("  queu"), "{flow_line}");
+    assert!(!flow_line.ends_with("  queue"), "{flow_line}");
 }

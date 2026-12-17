@@ -1010,6 +1010,12 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         api::FlowMode::try_from(said.mode),
         Ok(api::FlowMode::Interactive)
     );
+    let detail = said
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
     Ok(Flow {
         harness: lune_domain::agent::Harness::said(Some(said.harness))
             .ok()
@@ -1017,7 +1023,7 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         flow_name: flow_name.as_str().to_owned(),
         badge: said.badge.clone(),
         state,
-        detail: said.detail.clone(),
+        detail,
         controls,
         interactive,
     })
@@ -2964,5 +2970,23 @@ mod tests {
         assert_eq!(projects[0].holds.worktrees()[0].views[0].id, 51);
         assert_eq!(projects[1].orchestrator.as_ref().unwrap().view.id, 21);
         assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
+    }
+
+    #[test]
+    fn flow_of_normalizes_whitespace_only_detail_to_none() {
+        let summary = api::FlowSummary {
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "queued".to_owned(),
+            status: Some(api::flow_summary::Status::Queued(())),
+            detail: Some("   \n\t ".to_owned()),
+            ..api::FlowSummary::default()
+        };
+        let parsed = flow_of(&summary).unwrap();
+        assert_eq!(parsed.state, FlowState::Queued);
+        assert_eq!(parsed.detail, None);
     }
 }

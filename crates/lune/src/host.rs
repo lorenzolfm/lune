@@ -2316,15 +2316,21 @@ impl Pacing {
 }
 
 fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
-    if !matches!(
-        flow.status,
-        Some(luned::api::flow_summary::Status::Queued(()))
-    ) {
+    if lune_domain::flows::FlowStatus::of_api_summary(flow)
+        != Ok(lune_domain::flows::FlowStatus::Queued)
+    {
         return None;
     }
-    let waits = flow
-        .detail
+    let clean = flow.detail.as_deref().map(|detail| {
+        detail
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+    });
+    let waits = clean
         .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
         .unwrap_or("it starts once a running flow ends");
     Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
 }
@@ -2334,6 +2340,7 @@ fn review_fix_notice(
     count: usize,
     harness: FlowHarness,
 ) -> Said {
+    assert!(count > 0);
     flow.and_then(queued_note).unwrap_or_else(|| {
         Said::new(format!(
             "fix started for {count} finding(s) on {}",
@@ -30679,6 +30686,17 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             started_msg.as_str(),
             "fix started for 2 finding(s) on claude"
+        );
+
+        let blank_queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("  \n\t ".to_owned()),
+            ..Default::default()
+        };
+        let blank_msg = review_fix_notice(Some(&blank_queued), 1, FlowHarness::ClaudeCode);
+        assert_eq!(
+            blank_msg.as_str(),
+            "flow queued, it starts once a running flow ends"
         );
     }
 }

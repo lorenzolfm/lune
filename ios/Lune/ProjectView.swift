@@ -10,8 +10,7 @@ struct ProjectView: View {
     @State private var closing: Worktree?
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
-    @State private var failed: String?
-    @State private var queuedNotice: String?
+    @State private var alert: ProjectAlert?
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -25,13 +24,13 @@ struct ProjectView: View {
                 }
                 if let orchestrator = project.orchestrator {
                     Section {
-                        ViewRow(view: orchestrator.view, failed: $failed)
+                        ViewRow(view: orchestrator.view, failed: failedBinding)
                     }
                 }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
                     Section {
                         ForEach(worktree.views, id: \.id) { view in
-                            ViewRow(view: view, failed: $failed)
+                            ViewRow(view: view, failed: failedBinding)
                         }
                         if worktree.views.isEmpty {
                             Text("No views").foregroundStyle(Palette.mute)
@@ -53,13 +52,13 @@ struct ProjectView: View {
                                         let flow = try await luned.startFlow(
                                             on: seat.machine, worktree: worktree.id,
                                             interactive: interactive)
-                                        if let flow, case .queued = flow.state {
-                                            queuedNotice =
+                                        if case .queued = flow.state {
+                                            alert = .queued(
                                                 flow.detail
-                                                ?? "Flow queued until a running flow ends."
+                                                    ?? "Flow queued until a running flow ends.")
                                         }
                                     } catch {
-                                        failed = reason(error)
+                                        alert = .failed(reason(error))
                                     }
                                     flowBusy.remove(worktree.id)
                                 }
@@ -73,7 +72,7 @@ struct ProjectView: View {
                                             on: seat.machine, worktree: worktree.id,
                                             control: control)
                                     } catch {
-                                        failed = reason(error)
+                                        alert = .failed(reason(error))
                                     }
                                     flowBusy.remove(worktree.id)
                                 }
@@ -119,21 +118,16 @@ struct ProjectView: View {
                     do {
                         try await luned.close(worktree, on: seat.machine)
                     } catch {
-                        failed = reason(error)
+                        alert = .failed(reason(error))
                     }
                     closings.remove(worktree.id)
                 }
             }
         }
-        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+        .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
             Button("OK") {}
-        } message: { why in
-            Text(why)
-        }
-        .alert("Flow queued", isPresented: queuedShown, presenting: queuedNotice) { _ in
-            Button("OK") {}
-        } message: { detail in
-            Text(detail)
+        } message: { shown in
+            Text(shown.message)
         }
     }
 
@@ -141,12 +135,42 @@ struct ProjectView: View {
         Binding(get: { closing != nil }, set: { if !$0 { closing = nil } })
     }
 
-    private var failedShown: Binding<Bool> {
-        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
+    private var failedBinding: Binding<String?> {
+        Binding(
+            get: {
+                if case .failed(let why) = alert { why } else { nil }
+            },
+            set: { why in
+                if let why {
+                    alert = .failed(why)
+                } else if case .failed = alert {
+                    alert = nil
+                }
+            }
+        )
     }
 
-    private var queuedShown: Binding<Bool> {
-        Binding(get: { queuedNotice != nil }, set: { if !$0 { queuedNotice = nil } })
+    private var alertShown: Binding<Bool> {
+        Binding(get: { alert != nil }, set: { if !$0 { alert = nil } })
+    }
+}
+
+private enum ProjectAlert {
+    case failed(String)
+    case queued(String)
+
+    var title: String {
+        switch self {
+        case .failed: "luned did not do it"
+        case .queued: "Flow queued"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .failed(let why): why
+        case .queued(let detail): detail
+        }
     }
 }
 

@@ -47,7 +47,7 @@ use crate::panics::{self, Panicked};
 use crate::projects::Revision;
 use crate::restart::{RestartFailure, SideOutcome};
 
-use self::config::LoadedFlows;
+use self::config::{LoadedFlows, StampedConfig};
 use self::store::FlowStore;
 use self::worktrees::{Seen, Snapshot, Worktrees};
 
@@ -482,8 +482,8 @@ pub fn start(
     if let Some(why) = store_warning {
         log::say(&why);
     }
-    let loaded_config = config::load();
-    log_config_warnings(&loaded_config.warnings);
+    let stamped_config = config::load_with_stamp();
+    log_config_warnings(&stamped_config.loaded.warnings);
     let Loaded {
         mut registry,
         warning: load_warning,
@@ -503,7 +503,7 @@ pub fn start(
         Err(why) => log::say(&format!("flows could not clear old pi sessions: {why}")),
     }
     let restarted = restart.changed;
-    let mut actor = Actor::new(registry, store, loaded_config, core, layouts, wake_github);
+    let mut actor = Actor::new(registry, store, stamped_config, core, layouts, wake_github);
     actor.watched_pulls = watched;
     actor.sync_watched_pulls();
     actor.hold_alerts(restart.effects);
@@ -572,17 +572,18 @@ impl Actor {
     fn new(
         mut registry: FlowRegistry,
         store: FlowStore,
-        config: LoadedFlows,
+        config: StampedConfig,
         core: SyncSender<core::Command>,
         layouts: SyncSender<layouts::Command>,
         wake_github: SyncSender<()>,
     ) -> Actor {
-        registry.set_slots(config.slots);
+        registry.set_slots(config.loaded.slots.effective());
         Actor {
             registry,
             store,
-            config,
-            config_stamp: config::stamp(),
+            config: config.loaded,
+            config_stamp: config.stamp,
+            #[cfg(test)]
             config_path: None,
             core,
             layouts,
@@ -765,6 +766,7 @@ struct Actor {
     store: FlowStore,
     config: LoadedFlows,
     config_stamp: Option<config::ConfigStamp>,
+    #[cfg(test)]
     config_path: Option<PathBuf>,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
@@ -1514,21 +1516,43 @@ impl Actor {
         self.last_push_generation.remove(&worktree);
     }
 
+    #[cfg(test)]
+    fn resolved_config_path(&self) -> Option<PathBuf> {
+        self.config_path.clone().or_else(config::config_path)
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "test builds read an injected config_path on Actor"
+    )]
+    fn resolved_config_path(&self) -> Option<PathBuf> {
+        config::config_path()
+    }
+
     fn load_config(&mut self) {
-        let path = self.config_path.clone().or_else(config::config_path);
-        self.config_stamp = path.as_deref().and_then(config::stamp_of);
-        self.config = path
-            .as_deref()
-            .map_or_else(LoadedFlows::default, config::load_from);
-        self.registry.set_slots(self.config.slots);
+        let previous_slots = self.registry.slots();
+        let stamped = self.resolved_config_path().map_or_else(
+            || StampedConfig {
+                loaded: LoadedFlows::default(),
+                stamp: None,
+            },
+            |path| config::load_from_with_stamp(&path),
+        );
+        let slots = stamped.loaded.slots.or_keep(previous_slots);
+        self.config_stamp = stamped.stamp;
+        self.config = stamped.loaded;
+        self.registry.set_slots(slots);
     }
 
     fn reload_config_if_changed(&mut self) {
         if self.registry.queued().is_empty() {
             return;
         }
-        let path = self.config_path.clone().or_else(config::config_path);
-        let stamp = path.as_deref().and_then(config::stamp_of);
+        let stamp = self
+            .resolved_config_path()
+            .as_deref()
+            .and_then(config::stamp_of);
         if stamp == self.config_stamp {
             return;
         }
@@ -5511,14 +5535,18 @@ mod tests {
             tell_opened,
             tell_argv,
         );
-        let actor = Actor::new(
+        let mut actor = Actor::new(
             FlowRegistry::default(),
             store,
-            config,
+            StampedConfig {
+                loaded: config,
+                stamp: None,
+            },
             core,
             layouts,
             wake_github,
         );
+        actor.config_path = Some(folder.path().join("config.toml"));
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_MAX);
         Harnessed {
             actor,
@@ -6083,8 +6111,8 @@ mod tests {
     fn flows_past_the_limit_queue_and_open_their_steps_oldest_first_as_slots_free() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
-        h.actor.config.slots = FlowSlots::of(1, 1).unwrap();
-        h.actor.registry.set_slots(h.actor.config.slots);
+        h.actor.config.slots = config::LoadedSlots::Resolved(FlowSlots::of(1, 1).unwrap());
+        h.actor.registry.set_slots(h.actor.config.slots.effective());
         let dirs: BTreeMap<WorktreeId, String> = (1..=3)
             .map(|id| {
                 let dir = h.folder.path().join(format!("worktree-{id}"));
@@ -8721,11 +8749,15 @@ mod tests {
         let mut restarted_actor = Actor::new(
             reloaded,
             FlowStore::at(h.folder.path()),
-            restarted_config,
+            StampedConfig {
+                loaded: restarted_config,
+                stamp: None,
+            },
             core_tx,
             layouts_tx,
             wake_tx,
         );
+        restarted_actor.config_path = Some(h.folder.path().join("config.toml"));
         let now = Instant::now();
         restarted_actor.sweep_at(now, t0 + 5, &worker_tx);
         assert!(
@@ -9326,8 +9358,26 @@ mod tests {
         h.actor.sweep(&h.worker_tx);
         h.actor.admit_queued(&h.worker_tx);
         assert_eq!(h.actor.registry.queued(), Vec::new());
-        let (_, admitted_done) = h.next_view_opened();
+        let mut admitted_done = None;
+        for _ in 0..WORKER_DRAIN_MAX {
+            let done = h.next_worker_done();
+            if matches!(done.report, WorkerReport::TrustCheck(_)) {
+                h.actor.handle_worker_done(done, &h.worker_tx);
+                continue;
+            }
+            admitted_done = Some(done);
+            break;
+        }
+        let admitted_done = admitted_done.expect("admitted flow opens its step");
         assert_eq!(admitted_done.worktree, wt(2));
+        assert!(matches!(
+            admitted_done.report,
+            WorkerReport::Operation(FlowEvent::ViewOpened { .. })
+                | WorkerReport::OpenStep {
+                    event: FlowEvent::ViewOpened { .. },
+                    ..
+                }
+        ));
         h.actor.handle_worker_done(admitted_done, &h.worker_tx);
     }
 
@@ -9343,7 +9393,7 @@ mod tests {
         .unwrap();
         h.actor.config_path = Some(config_file.clone());
         h.actor.load_config();
-        assert_eq!(h.actor.config.slots, FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
 
         fs::write(
             &config_file,
@@ -9351,6 +9401,88 @@ mod tests {
         )
         .unwrap();
         h.actor.sweep(&h.worker_tx);
-        assert_eq!(h.actor.config.slots, FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+    }
+
+    #[test]
+    fn sweep_keeps_previous_limits_on_invalid_config_and_admits_on_atomic_same_length_raise() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        let dirs: BTreeMap<WorktreeId, String> = (1..=2)
+            .map(|id| {
+                let dir = h.folder.path().join(format!("worktree-{id}"));
+                fs::create_dir(&dir).unwrap();
+                (wt(id), dir.to_string_lossy().into_owned())
+            })
+            .collect();
+        h.known(dirs.clone(), revision(1));
+        let start = |h: &mut Harnessed, id: u64| {
+            let rooted = Rooted {
+                dir: Dir::parse(&dirs[&wt(id)]).unwrap(),
+                project: project(1),
+                revision: revision(1),
+            };
+            let summary = h
+                .actor
+                .start_flow(
+                    wt(id),
+                    rooted,
+                    Some(&spec.name),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    &h.worker_tx,
+                )
+                .unwrap();
+            FlowStatus::of_api_summary(&summary).unwrap()
+        };
+
+        assert_eq!(start(&mut h, 1), FlowStatus::Running);
+        let (_, done) = h.next_view_opened();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(start(&mut h, 2), FlowStatus::Queued);
+
+        let broken = h.folder.path().join("config.toml.broken");
+        fs::write(&broken, "[running_flows\nmachine_max = 1\n").unwrap();
+        fs::rename(&broken, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+        assert_eq!(
+            h.actor.config.warnings.len(),
+            1,
+            "{:?}",
+            h.actor.config.warnings
+        );
+
+        let invalid_slots = h.folder.path().join("config.toml.zero");
+        fs::write(&invalid_slots, "[running_flows]\nmachine_max = 0\n").unwrap();
+        fs::rename(&invalid_slots, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+
+        let raised = h.folder.path().join("config.toml.raised");
+        fs::write(
+            &raised,
+            "[running_flows]\nmachine_max = 4\nproject_max = 4\n",
+        )
+        .unwrap();
+        fs::rename(&raised, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(4, 4).unwrap());
+        assert_eq!(h.actor.registry.queued(), Vec::new());
     }
 }

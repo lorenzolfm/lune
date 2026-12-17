@@ -1,7 +1,6 @@
 use std::time::SystemTime;
 
 use lune_domain::agent::Harness;
-use lune_domain::flows::FlowStatus;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -1417,25 +1416,29 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
-        if item.flow.status == FlowStatus::Queued {
+        if item.status == QuietFlowStatus::Queued {
+            const QUEUED_LABEL: &str = "queued";
+            const DETAIL_SEP_CELLS: usize = 3;
             let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
             let avail = inner.saturating_sub(used).saturating_sub(2);
-            if avail > 0 {
-                let label = clip_width("queued", avail);
-                let label_w = label.width();
-                if label_w > 0 {
-                    segs.push(Seg::new(
-                        format!("  {label}"),
-                        Style::new().fg(moonlight::YELLOW),
-                    ));
-                    let rest = avail.saturating_sub(label_w);
-                    if let Some(detail) = item.flow.detail.as_deref().filter(|d| !d.is_empty())
-                        && rest > 3
-                    {
-                        let clipped = clip_width(detail, rest - 3);
-                        if !clipped.is_empty() {
-                            segs.push(Seg::new(format!(" · {clipped}"), mute()));
-                        }
+            if avail >= QUEUED_LABEL.len() {
+                segs.push(Seg::new(
+                    format!("  {QUEUED_LABEL}"),
+                    Style::new().fg(moonlight::YELLOW),
+                ));
+                let rest = avail - QUEUED_LABEL.len();
+                if let Some(detail) = item
+                    .flow
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    && rest > DETAIL_SEP_CELLS
+                {
+                    let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                    let clipped = clipped.trim_end();
+                    if !clipped.is_empty() {
+                        segs.push(Seg::new(format!(" · {clipped}"), mute()));
                     }
                 }
             }
@@ -2247,15 +2250,16 @@ fn pad_left(value: &str, width: usize) -> String {
 
 fn clip_width(text: &str, max_cells: usize) -> String {
     let mut out = String::new();
-    let mut used = 0;
+    let mut used: usize = 0;
     for grapheme in text.graphemes(true) {
         let width = grapheme.width();
-        if used + width > max_cells {
+        if used.saturating_add(width) > max_cells {
             break;
         }
         out.push_str(grapheme);
         used += width;
     }
+    assert!(used <= max_cells);
     out
 }
 

@@ -752,7 +752,7 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
-    ) -> Result<Option<Flow>, Unanswered> {
+    ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
             api::FlowMode::Interactive
@@ -778,12 +778,11 @@ impl Core {
                     daemon.start_flow(request).await
                 })
                 .await?;
-            reply
+            let said = reply
                 .flow
                 .as_ref()
-                .map(flow_of)
-                .transpose()
-                .map_err(Unanswered::unread)
+                .ok_or_else(|| Unanswered::unread("luned started no flow"))?;
+            flow_of(said).map_err(Unanswered::unread)
         })
         .await
     }
