@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use lune_diff::viewer::CommentBuffer;
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -2195,15 +2196,18 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
             .bg(moonlight::ACCENT)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(moonlight::TEXT).bg(moonlight::LIFTED)
+        let background = match layout {
+            PhoneOverlayLayout::Card { .. } => menu::BOX_HIGHLIGHT,
+            PhoneOverlayLayout::Compact { .. } => moonlight::LIFTED,
+        };
+        moonlight::on(moonlight::TEXT, background)
     };
-    let title_style = Style::new()
-        .fg(if mine {
-            moonlight::ACCENT
-        } else {
-            moonlight::MUTE
-        })
-        .add_modifier(Modifier::BOLD);
+    let title = if mine {
+        moonlight::ACCENT
+    } else {
+        moonlight::MUTE
+    };
+    let title_style = Style::new().fg(title).add_modifier(Modifier::BOLD);
     let heading_style = Style::new()
         .fg(moonlight::TEXT)
         .add_modifier(Modifier::BOLD);
@@ -2226,7 +2230,10 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
         let stretch = inner_width.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
         let rule = Line::from(vec![
             Span::styled("─ ", dim),
-            Span::styled(PHONE_TITLE, title_style),
+            Span::styled(
+                PHONE_TITLE,
+                title_style.patch(moonlight::on(title, moonlight::LIFTED)),
+            ),
             Span::raw(" "),
             Span::styled("─".repeat(stretch), dim),
         ]);
@@ -2749,6 +2756,21 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn review_comments(&self) -> Option<&CommentBuffer> {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.reviews.get(&view))
+            .map(ReviewPane::local_comments)
+    }
+
+    pub fn set_review_comments(&mut self, comments: &CommentBuffer) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        for pane in self.layout.reviews.values_mut() {
+            pane.set_local_comments(comments.clone());
+        }
+    }
+
+    #[must_use]
     pub fn review_findings_context(&self) -> ReviewFindingsContext {
         let Some(view) = self.layout.focused() else {
             return ReviewFindingsContext::None;
@@ -3234,9 +3256,9 @@ impl Viewed {
         !self.layout.dashboards.is_empty()
     }
 
-    pub fn show_board(&mut self, board: &Board) {
+    pub fn show_board(&mut self, board: &Arc<Board>) {
         for pane in self.layout.dashboards.values_mut() {
-            pane.show(board.clone());
+            pane.show(Arc::clone(board));
         }
     }
 
@@ -3342,7 +3364,12 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn key(&mut self, key: &KeyEvent, input: u64) -> (Heeded, ReviewAction) {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        input: u64,
+        has_comment_capacity: bool,
+    ) -> (Heeded, ReviewAction) {
         let unselected = self.unselect();
         let plain = if unselected {
             Heeded::Changed
@@ -3475,7 +3502,9 @@ impl Viewed {
                 .layout
                 .reviews
                 .get_mut(&view)
-                .map_or(ReviewAction::None, |pane| pane.key(key));
+                .map_or(ReviewAction::None, |pane| {
+                    pane.key_with_capacity(key, has_comment_capacity)
+                });
             let heeded = if key.kind != KeyEventKind::Release || unselected {
                 Heeded::Changed
             } else {
@@ -4503,7 +4532,11 @@ mod tests {
             &crate::hardware::Poll::default(),
             std::time::SystemTime::UNIX_EPOCH,
         );
-        layout.dashboards.get_mut(&id).unwrap().show(board);
+        layout
+            .dashboards
+            .get_mut(&id)
+            .unwrap()
+            .show(Arc::new(board));
         let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 10));
         let _ = layout.draw(
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 30, 10)),
@@ -4794,9 +4827,33 @@ mod tests {
             Shows::Narrow(grapheme) | Shows::Wide(grapheme) => grapheme.as_str().as_ptr(),
             Shows::Blank => panic!("expected a grapheme"),
         };
+        let heap_line = |lead: &str, rest: &str| {
+            let mut glyphs = Vec::with_capacity(1 + rest.len());
+            glyphs.push(narrow(lead));
+            glyphs.extend(rest.chars().map(|it| narrow(&it.to_string())));
+            let columns = side(u16::try_from(glyphs.len()).unwrap());
+            Line::new(glyphs, Ending::Here, columns).unwrap()
+        };
+        let row0_lead = format!("a{}", "\u{0301}".repeat(12));
+        let row1_lead = format!("i{}", "\u{0301}".repeat(12));
+        let updated_lead = format!("Q{}", "\u{0301}".repeat(12));
         let mut layout = Layout::new(worktree(1), None);
         assert_eq!(layout.laid_out(laid(halves(), 11, false)), LaidOut::Shown);
-        let first = whole(1, &["abcdefgh", "ijklmnop"], None);
+        let size = frames::Size {
+            columns: side(8),
+            rows: side(2),
+        };
+        let first = Frame::new(
+            key(1),
+            size,
+            Rows::Whole(vec![
+                heap_line(&row0_lead, "bcdefgh"),
+                heap_line(&row1_lead, "jklmnop"),
+            ]),
+            None,
+            false,
+        )
+        .unwrap();
         let Rows::Whole(initial) = first.rows() else {
             unreachable!()
         };
@@ -4804,10 +4861,11 @@ mod tests {
         let row1_ptr = ptr_of(&initial[1].glyphs()[0].shows);
         layout.framed(first).unwrap();
         let screen = &layout.screens[&key(1)];
+        let row0_glyphs_ptr = screen.lines()[0].glyphs().as_ptr();
         assert_eq!(ptr_of(&screen.lines()[0].glyphs()[0].shows), row0_ptr);
         assert_eq!(ptr_of(&screen.lines()[1].glyphs()[0].shows), row1_ptr);
 
-        let updated = lines(&["QRSTUVWX"]).remove(0);
+        let updated = heap_line(&updated_lead, "RSTUVWX");
         let updated_ptr = ptr_of(&updated.glyphs()[0].shows);
         let cursor = Some(Cursor {
             row: 1,
@@ -4815,10 +4873,6 @@ mod tests {
             shape: frames::CursorShape::Bar,
             blinking: true,
         });
-        let size = frames::Size {
-            columns: side(8),
-            rows: side(2),
-        };
         let changed = Frame::new(
             key(1),
             size,
@@ -4828,6 +4882,11 @@ mod tests {
         );
         layout.framed(changed.unwrap()).unwrap();
         let screen = &layout.screens[&key(1)];
+        assert_eq!(
+            screen.lines()[0].glyphs().as_ptr(),
+            row0_glyphs_ptr,
+            "row 0 buffer stayed in place"
+        );
         assert_eq!(
             ptr_of(&screen.lines()[0].glyphs()[0].shows),
             row0_ptr,
@@ -4846,8 +4905,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(row(&buffer, 2, 1, 9), "abcdefgh");
-        assert_eq!(row(&buffer, 3, 1, 9), "QRSTUVWX");
+        assert_eq!(row(&buffer, 2, 1, 9), format!("{row0_lead}bcdefgh"));
+        assert_eq!(row(&buffer, 3, 1, 9), format!("{updated_lead}RSTUVWX"));
         assert_eq!(cursor_at, Some(Position::new(4, 3)));
     }
 
@@ -6116,6 +6175,19 @@ diff --git a/src/lib.rs b/src/lib.rs
             viewed.seen_copied(watcher + 1, copy(1, "stale watcher")),
             Heeded::Quiet
         ));
+    }
+
+    #[test]
+    fn unfocused_phone_card_keeps_its_title_readable_and_button_distinct() {
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buffer = Buffer::empty(area);
+        draw_phone_overlay(&mut buffer, area, Size::of(30, 15).unwrap(), false);
+        let button = phone_take_back_area(area).unwrap();
+        moonlight::assert_buffer_contrast(&buffer, "unfocused phone card");
+        assert_ne!(
+            buffer[(button.x, button.y)].bg,
+            buffer[(button.x - 1, button.y)].bg
+        );
     }
 
     #[test]

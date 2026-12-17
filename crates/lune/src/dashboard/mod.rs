@@ -4,16 +4,17 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
 pub use model::{Board, Jump, State, Work};
 
-use model::BoardView;
 use render::{
-    LayoutMode, Notch, RowKind, Scroll, SectionPlan, draw_frame, layout_mode, plan_frame,
-    plan_unbounded,
+    FramePlan, LayoutMode, Notch, RowKind, Scroll, SectionPlan, draw_frame, layout_mode,
+    plan_frame, plan_unbounded,
 };
 
 pub const TAB: &str = "Dashboard";
@@ -111,14 +112,113 @@ struct Nav {
     last_area: Option<Rect>,
 }
 
-impl Nav {
-    fn section_plans(&self, view: &BoardView<'_>) -> [SectionPlan; 6] {
-        match self.last_area {
-            Some(area) => plan_frame(view, area, self.focused, self.unfolded).sections,
-            None => plan_unbounded(view),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FramedPlanKey {
+    Wide {
+        area: Rect,
+        unfolded: [bool; 6],
+    },
+    Narrow {
+        width: u16,
+        height: u16,
+        focused: Section,
+        unfolded: [bool; 6],
+    },
+}
+
+impl FramedPlanKey {
+    const fn of(area: Rect, focused: Section, unfolded: [bool; 6]) -> FramedPlanKey {
+        match layout_mode(area) {
+            LayoutMode::Wide => FramedPlanKey::Wide { area, unfolded },
+            LayoutMode::Narrow => FramedPlanKey::Narrow {
+                width: area.width,
+                height: area.height,
+                focused,
+                unfolded,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CachedPlan {
+    Unbounded(Box<[SectionPlan; 6]>),
+    Framed {
+        key: FramedPlanKey,
+        plan: Box<FramePlan>,
+    },
+}
+
+impl CachedPlan {
+    fn build(board: &Board, nav: &Nav) -> CachedPlan {
+        let view = board.view();
+        match nav.last_area {
+            Some(area) => {
+                let key = FramedPlanKey::of(area, nav.focused, nav.unfolded);
+                let plan = plan_frame(&view, area, nav.focused, nav.unfolded);
+                assert_eq!(plan.mode, layout_mode(area));
+                CachedPlan::Framed {
+                    key,
+                    plan: Box::new(plan),
+                }
+            }
+            None => CachedPlan::Unbounded(Box::new(plan_unbounded(&view))),
         }
     }
 
+    fn sections(&self) -> &[SectionPlan; 6] {
+        match self {
+            CachedPlan::Unbounded(sections) => sections,
+            CachedPlan::Framed { plan, .. } => &plan.sections,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LoadedBoard {
+    board: Arc<Board>,
+    cached: CachedPlan,
+}
+
+impl LoadedBoard {
+    fn new(board: Arc<Board>, nav: &Nav) -> LoadedBoard {
+        let cached = CachedPlan::build(&board, nav);
+        LoadedBoard { board, cached }
+    }
+
+    fn sections(&mut self, nav: &Nav) -> &[SectionPlan; 6] {
+        if let Some(area) = nav.last_area {
+            &self.frame_plan(area, nav.focused, nav.unfolded).sections
+        } else {
+            if !matches!(self.cached, CachedPlan::Unbounded(_)) {
+                self.cached = CachedPlan::Unbounded(Box::new(plan_unbounded(&self.board.view())));
+            }
+            self.cached.sections()
+        }
+    }
+
+    fn frame_plan(&mut self, area: Rect, focused: Section, unfolded: [bool; 6]) -> &FramePlan {
+        let key = FramedPlanKey::of(area, focused, unfolded);
+        let hit = matches!(&self.cached, CachedPlan::Framed { key: cached, .. } if *cached == key);
+        if !hit {
+            let plan = plan_frame(&self.board.view(), area, focused, unfolded);
+            assert_eq!(plan.mode, layout_mode(area));
+            self.cached = CachedPlan::Framed {
+                key,
+                plan: Box::new(plan),
+            };
+        }
+        match &self.cached {
+            CachedPlan::Framed { plan, .. } => {
+                assert_eq!(plan.mode, layout_mode(area));
+                plan
+            }
+            CachedPlan::Unbounded(_) => unreachable!("framed plan populated above"),
+        }
+    }
+}
+
+impl Nav {
     fn sync_chosen_in(&mut self, plans: &[SectionPlan; 6]) {
         let idx = self.focused.index();
         let rows = plans[idx].rows();
@@ -126,9 +226,9 @@ impl Nav {
         self.chosen = chosen_at(self.focused, rows, self.rows[idx]);
     }
 
-    fn sync_chosen(&mut self, view: &BoardView<'_>) {
-        let plans = self.section_plans(view);
-        self.sync_chosen_in(&plans);
+    fn sync_chosen(&mut self, loaded: &mut LoadedBoard) {
+        let plans = loaded.sections(self);
+        self.sync_chosen_in(plans);
     }
 
     fn follow_focused(&mut self) -> bool {
@@ -139,12 +239,9 @@ impl Nav {
         held
     }
 
-    fn wheeled(&mut self, view: &BoardView<'_>, notch: Notch, at: Position) {
-        let Some(area) = self.last_area else {
-            return;
-        };
+    fn wheeled(&mut self, plan: &FramePlan, area: Rect, notch: Notch, at: Position) {
         assert!(area.contains(at));
-        let plan = plan_frame(view, area, self.focused, self.unfolded);
+        assert_eq!(plan.mode, layout_mode(area));
         match plan.mode {
             LayoutMode::Wide => {
                 let Some(section) = Section::ALL
@@ -165,12 +262,14 @@ impl Nav {
         }
     }
 
-    fn navigate(&mut self, key: &KeyEvent, view: &BoardView<'_>) -> DashboardAction {
-        let plans = self.section_plans(view);
+    fn navigate(&mut self, key: &KeyEvent, loaded: &mut LoadedBoard) -> DashboardAction {
         let mode = self.last_area.map_or(LayoutMode::Wide, layout_mode);
         let cur_sec = self.focused;
         let cur_idx = cur_sec.index();
-        let cur_len = plans[cur_idx].rows().len();
+        let (cur_len, cur_viewport) = {
+            let section = &loaded.sections(self)[cur_idx];
+            (section.rows().len(), section.viewport_rows)
+        };
         let cur_last = cur_len.saturating_sub(1);
         self.rows[cur_idx] = self.rows[cur_idx].min(cur_last);
 
@@ -182,24 +281,24 @@ impl Nav {
                     cur_sec.next()
                 };
                 self.rows[self.focused.index()] = 0;
-                self.sync_chosen(view);
+                self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
             KeyCode::BackTab => {
                 self.focused = cur_sec.prev();
                 self.rows[self.focused.index()] = 0;
-                self.sync_chosen(view);
+                self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.rows[cur_idx] < cur_last {
                     self.rows[cur_idx] += 1;
-                    self.sync_chosen_in(&plans);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else if cur_sec != Section::Machines {
                     self.focused = cur_sec.next();
                     self.rows[self.focused.index()] = 0;
-                    self.sync_chosen(view);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else {
                     DashboardAction::None
@@ -208,14 +307,14 @@ impl Nav {
             KeyCode::Char('k') | KeyCode::Up => {
                 if self.rows[cur_idx] > 0 {
                     self.rows[cur_idx] -= 1;
-                    self.sync_chosen_in(&plans);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else if cur_sec != Section::NeedsYou {
                     self.focused = cur_sec.prev();
-                    let next_plans = self.section_plans(view);
                     let prev_idx = self.focused.index();
-                    self.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
-                    self.sync_chosen_in(&next_plans);
+                    let plans = loaded.sections(self);
+                    self.rows[prev_idx] = plans[prev_idx].rows().len().saturating_sub(1);
+                    self.sync_chosen_in(plans);
                     DashboardAction::Redraw
                 } else {
                     DashboardAction::None
@@ -233,15 +332,15 @@ impl Nav {
                 self.rows[0] = 0;
                 self.box_scroll[0] = Scroll::default();
                 self.narrow_scroll = Scroll::default();
-                self.sync_chosen(view);
+                self.sync_chosen(loaded);
                 DashboardAction::Redraw
             }
             KeyCode::Char('G') | KeyCode::End => {
                 let prev_focus = self.focused;
                 let prev_row = self.rows[Section::Machines.index()];
                 self.focused = Section::Machines;
-                let next_plans = self.section_plans(view);
-                let last = next_plans[Section::Machines.index()]
+                let plans = loaded.sections(self);
+                let last = plans[Section::Machines.index()]
                     .rows()
                     .len()
                     .saturating_sub(1);
@@ -249,56 +348,72 @@ impl Nav {
                     return DashboardAction::None;
                 }
                 self.rows[Section::Machines.index()] = last;
-                self.sync_chosen_in(&next_plans);
+                self.sync_chosen_in(plans);
                 DashboardAction::Redraw
             }
             KeyCode::PageDown => {
-                let page = plans[cur_idx].viewport_rows.max(1);
+                let page = cur_viewport.max(1);
                 if self.rows[cur_idx] < cur_last {
                     self.rows[cur_idx] = (self.rows[cur_idx] + page).min(cur_last);
-                    self.sync_chosen_in(&plans);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else if mode == LayoutMode::Narrow && cur_sec != Section::Machines {
                     self.focused = cur_sec.next();
                     self.rows[self.focused.index()] = 0;
-                    self.sync_chosen(view);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else {
                     DashboardAction::None
                 }
             }
             KeyCode::PageUp => {
-                let page = plans[cur_idx].viewport_rows.max(1);
+                let page = cur_viewport.max(1);
                 if self.rows[cur_idx] > 0 {
                     self.rows[cur_idx] = self.rows[cur_idx].saturating_sub(page);
-                    self.sync_chosen_in(&plans);
+                    self.sync_chosen(loaded);
                     DashboardAction::Redraw
                 } else if mode == LayoutMode::Narrow && cur_sec != Section::NeedsYou {
                     self.focused = cur_sec.prev();
-                    let next_plans = self.section_plans(view);
                     let prev_idx = self.focused.index();
-                    self.rows[prev_idx] = next_plans[prev_idx].rows().len().saturating_sub(1);
-                    self.sync_chosen_in(&next_plans);
+                    let plans = loaded.sections(self);
+                    self.rows[prev_idx] = plans[prev_idx].rows().len().saturating_sub(1);
+                    self.sync_chosen_in(plans);
                     DashboardAction::Redraw
                 } else {
                     DashboardAction::None
                 }
             }
-            KeyCode::Enter => match plans[cur_idx]
-                .rows()
-                .get(self.rows[cur_idx])
-                .map(|row| &row.kind)
-            {
-                Some(RowKind::Unfold(section)) => {
-                    self.unfolded[section.index()] = true;
-                    self.sync_chosen(view);
-                    DashboardAction::Redraw
+            KeyCode::Enter => {
+                let kind = loaded.sections(self)[cur_idx]
+                    .rows()
+                    .get(self.rows[cur_idx])
+                    .map(|row| row.kind.clone());
+                match kind {
+                    Some(RowKind::Unfold(section)) => {
+                        self.unfolded[section.index()] = true;
+                        self.sync_chosen(loaded);
+                        DashboardAction::Redraw
+                    }
+                    Some(RowKind::Jump(jump)) => DashboardAction::Jump(jump),
+                    Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
-                Some(RowKind::Jump(jump)) => DashboardAction::Jump(jump.clone()),
-                Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
-            },
+            }
             _ => DashboardAction::None,
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DashboardPane {
+    nav: Nav,
+    loaded: Option<LoadedBoard>,
+}
+
+impl PartialEq for DashboardPane {
+    fn eq(&self, other: &Self) -> bool {
+        self.nav == other.nav
+            && self.loaded.as_ref().map(|loaded| &loaded.board)
+                == other.loaded.as_ref().map(|loaded| &loaded.board)
     }
 }
 
@@ -317,16 +432,19 @@ const fn navigates(code: KeyCode) -> bool {
     )
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DashboardPane {
-    nav: Nav,
-    board: Option<Board>,
-}
+impl Eq for DashboardPane {}
 
 impl DashboardPane {
-    pub fn show(&mut self, board: Board) {
-        let view = board.view();
-        let plans = self.nav.section_plans(&view);
+    pub fn show(&mut self, board: Arc<Board>) {
+        if self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| Arc::ptr_eq(&loaded.board, &board))
+        {
+            return;
+        }
+        let loaded = self.loaded.insert(LoadedBoard::new(board, &self.nav));
+        let plans = loaded.cached.sections();
         let focused_idx = self.nav.focused.index();
         let focused_rows = plans[focused_idx].rows();
 
@@ -353,8 +471,6 @@ impl DashboardPane {
             let last = plans[idx].rows().len().saturating_sub(1);
             self.nav.rows[idx] = self.nav.rows[idx].min(last);
         }
-
-        self.board = Some(board);
     }
 
     #[cfg(test)]
@@ -369,14 +485,15 @@ impl DashboardPane {
             MouseEventKind::ScrollDown => Notch::Down,
             _ => return,
         };
-        let (Some(board), Some(area)) = (self.board.as_ref(), self.nav.last_area) else {
+        let (Some(area), Some(loaded)) = (self.nav.last_area, &mut self.loaded) else {
             return;
         };
         if local.x >= area.width || local.y >= area.height {
             return;
         }
         let at = Position::new(area.x + local.x, area.y + local.y);
-        self.nav.wheeled(&board.view(), notch, at);
+        let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
+        self.nav.wheeled(plan, area, notch, at);
     }
 
     #[must_use]
@@ -387,10 +504,10 @@ impl DashboardPane {
         if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
             return DashboardAction::None;
         }
-        let Some(board) = self.board.as_ref() else {
+        let Some(loaded) = &mut self.loaded else {
             return DashboardAction::None;
         };
-        let action = self.nav.navigate(key, &board.view());
+        let action = self.nav.navigate(key, loaded);
         let follows = match action {
             DashboardAction::Redraw => true,
             DashboardAction::None => navigates(key.code),
@@ -405,21 +522,20 @@ impl DashboardPane {
         }
         action
     }
+
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
         if area.is_empty() {
             return;
         }
         self.nav.last_area = Some(area);
-        let Some(board) = &self.board else {
+        let Some(loaded) = &mut self.loaded else {
             let style = plots::mute();
             buffer.set_stringn(area.x, area.y, "reading…", usize::from(area.width), style);
             return;
         };
-        let view = board.view();
-        let plan = plan_frame(&view, area, self.nav.focused, self.nav.unfolded);
+        let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
         draw_frame(
-            &view,
-            &plan,
+            plan,
             self.nav.focused,
             &mut self.nav.rows,
             &mut self.nav.box_scroll,

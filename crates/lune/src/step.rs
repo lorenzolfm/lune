@@ -2577,6 +2577,16 @@ mod tests {
             }),
             "{review_args:?}"
         );
+        assert!(
+            review_args.contains(&OsStr::new("--strict-mcp-config")),
+            "{review_args:?}"
+        );
+        assert!(
+            review_args
+                .windows(2)
+                .any(|w| w == [OsStr::new("--setting-sources"), OsStr::new("user")]),
+            "{review_args:?}"
+        );
 
         let claude2 = build_command(
             StepTargetRef::Standard(StepHarness::Claude),

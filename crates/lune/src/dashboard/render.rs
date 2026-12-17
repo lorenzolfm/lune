@@ -5,6 +5,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::statusbar;
@@ -13,7 +14,7 @@ use crate::{icons, moonlight};
 use super::Section;
 use super::model::{
     ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
-    PullItem, QuietFlowStatus, Reach, UsageView,
+    PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -245,6 +246,8 @@ pub(super) struct FramePlan {
     pub boxes: [Rect; 6],
     pub sections: [SectionPlan; 6],
     pub body_height: usize,
+    pub summary: SummaryCounts,
+    pub titles: [(&'static str, String); 6],
 }
 
 impl FramePlan {
@@ -341,6 +344,8 @@ fn plan_wide(
         boxes,
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -464,6 +469,8 @@ fn plan_narrow(
         boxes: [Rect::default(); 6],
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -635,7 +642,6 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
 }
 
 pub(super) fn draw_frame(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -648,7 +654,17 @@ pub(super) fn draw_frame(
     if area.is_empty() {
         return;
     }
-    draw_header(view, buffer, area);
+    assert_eq!(plan.mode, layout_mode(area));
+    assert_eq!(plan.body_height, usize::from(area.height.saturating_sub(2)));
+    if plan.mode == LayoutMode::Wide {
+        for rect in plan.boxes {
+            assert!(rect.x >= area.x);
+            assert!(rect.y >= area.y);
+            assert!(rect.right() <= area.right());
+            assert!(rect.bottom() <= area.bottom());
+        }
+    }
+    draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
         return;
     }
@@ -658,9 +674,8 @@ pub(super) fn draw_frame(
     }
 
     match plan.mode {
-        LayoutMode::Wide => draw_wide(view, plan, focused, rows, box_scroll, buffer, pane_focused),
+        LayoutMode::Wide => draw_wide(plan, focused, rows, box_scroll, buffer, pane_focused),
         LayoutMode::Narrow => draw_narrow(
-            view,
             plan,
             focused,
             rows,
@@ -672,10 +687,9 @@ pub(super) fn draw_frame(
     }
 }
 
-fn draw_header(view: &BoardView<'_>, buffer: &mut Buffer, area: Rect) {
+fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     let width = usize::from(area.width);
     let wide = width >= 96;
-    let summary = &view.summary;
 
     let flows_word = plural(summary.running_flows, "flow", "flows");
     let prs_word = plural(summary.open_pulls, "PR", "PRs");
@@ -773,7 +787,6 @@ fn draw_footer(buffer: &mut Buffer, area: Rect) {
 }
 
 fn draw_wide(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -793,8 +806,8 @@ fn draw_wide(
         } else {
             lifted()
         };
-        let (title, count) = section_title(view, section);
-        draw_box_border(buffer, rect, title, &count, border);
+        let (title, count) = &plan.titles[idx];
+        draw_box_border(buffer, rect, title, count, border);
 
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = usize::from(rect.height.saturating_sub(2));
@@ -878,7 +891,6 @@ enum NarrowLine<'a> {
 }
 
 fn draw_narrow(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -944,9 +956,9 @@ fn draw_narrow(
                 } else {
                     lifted()
                 };
-                let (title, count) = section_title(view, *section);
+                let (title, count) = &plan.titles[section.index()];
                 draw_heading_rule(
-                    buffer, area.x, y, area.width, title, &count, *summary, rule_style,
+                    buffer, area.x, y, area.width, title, count, *summary, rule_style,
                 );
             }
             NarrowLine::Row { row, active } => {
@@ -1029,7 +1041,7 @@ fn draw_content_row(
 }
 
 #[must_use]
-pub(super) fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
+fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
     match section {
         Section::NeedsYou => ("Needs you", view.needs.len().to_string()),
         Section::Flows => ("Flows", flows_heading_count(&view.flows)),
@@ -1403,6 +1415,33 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         }
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
+        }
+        if item.status == QuietFlowStatus::Queued {
+            const QUEUED_LABEL: &str = "queued";
+            const DETAIL_SEP_CELLS: usize = 3;
+            let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+            let avail = inner.saturating_sub(used).saturating_sub(2);
+            if avail >= QUEUED_LABEL.len() {
+                segs.push(Seg::new(
+                    format!("  {QUEUED_LABEL}"),
+                    Style::new().fg(moonlight::YELLOW),
+                ));
+                let rest = avail - QUEUED_LABEL.len();
+                if let Some(detail) = item
+                    .flow
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    && rest > DETAIL_SEP_CELLS
+                {
+                    let clipped = clip_width(detail, rest - DETAIL_SEP_CELLS);
+                    let clipped = clipped.trim_end();
+                    if !clipped.is_empty() {
+                        segs.push(Seg::new(format!(" · {clipped}"), mute()));
+                    }
+                }
+            }
         }
         let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
         row.harness = item.flow.harness;
@@ -2207,6 +2246,21 @@ fn pad_left(value: &str, width: usize) -> String {
     } else {
         format!("{}{value}", " ".repeat(pad))
     }
+}
+
+fn clip_width(text: &str, max_cells: usize) -> String {
+    let mut out = String::new();
+    let mut used: usize = 0;
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if used.saturating_add(width) > max_cells {
+            break;
+        }
+        out.push_str(grapheme);
+        used += width;
+    }
+    assert!(used <= max_cells);
+    out
 }
 
 const fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {

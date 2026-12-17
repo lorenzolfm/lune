@@ -37,12 +37,12 @@ struct AgentView: View {
             }
             if let unanswered {
                 Section {
-                    Text(unanswered).foregroundStyle(Palette.red)
+                    ErrorNotice(unanswered)
                 }
             }
             if let unread {
                 Section {
-                    Text(unread).foregroundStyle(Palette.red)
+                    ErrorNotice(unread)
                 }
             }
             if let waiting {

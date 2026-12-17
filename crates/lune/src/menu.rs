@@ -48,8 +48,7 @@ use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
-    self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
-    WorktreePlace,
+    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey, WorktreePlace,
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
@@ -623,7 +622,7 @@ fn domain_tree(context: &Context) -> Vec<RootEntry> {
                     .expect("every non-leaf domain action has a sub-key");
                 SubEntry {
                     key,
-                    label: action.name(),
+                    label: context.action_label(action),
                     action,
                 }
             })
@@ -2084,6 +2083,7 @@ pub struct Context {
     origin: Origin,
     review_findings: ReviewFindingsContext,
     watched_pr: Option<GitHubPullPage>,
+    hands_free: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2358,6 +2358,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2369,6 +2370,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2388,6 +2390,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2409,6 +2412,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2430,6 +2434,7 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
         }
     }
 
@@ -2453,6 +2458,28 @@ impl Context {
             origin,
             review_findings: ReviewFindingsContext::None,
             watched_pr: None,
+            hands_free: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_hands_free(mut self, hands_free: bool) -> Context {
+        self.hands_free = hands_free;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn hands_free(&self) -> bool {
+        self.hands_free
+    }
+
+    #[must_use]
+    pub fn action_label(&self, action: Action) -> &'static str {
+        match action {
+            Action::TalkHandsFree if self.hands_free => "Hands-free (on)",
+            Action::TalkHandsFree => "Hands-free (off)",
+            _ => action.name(),
         }
     }
 
@@ -2932,8 +2959,14 @@ impl Context {
                 }
                 Focus::Machine | Focus::Project(_) => return None,
             },
-            Action::ReadAloud => Offer::Shortcut(Shortcut::ReadAloud),
-            Action::StopAloud => Offer::Shortcut(Shortcut::StopAloud),
+            Action::ReadAloud
+            | Action::PauseAloud
+            | Action::StopAloud
+            | Action::ReadFaster
+            | Action::ReadSlower
+            | Action::NormalSpeed => {
+                Offer::Shortcut(action.shortcut().expect("voice commands have shortcuts"))
+            }
             Action::ShowTabs => {
                 if self.arranged().is_none_or(|it| it.is(Arranged::Tabs)) {
                     return None;
@@ -2954,6 +2987,8 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
+            Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
+            Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),
@@ -3454,6 +3489,14 @@ impl Pulling {
     #[must_use]
     pub fn of(&self) -> &str {
         &self.of
+    }
+
+    #[must_use]
+    pub fn pulls(&self) -> &Pulls {
+        match &self.making.stage {
+            MakingStage::ResolvingIssue { pulls, .. } | MakingStage::Pulling { pulls, .. } => pulls,
+            MakingStage::OpeningPulled { .. } => unreachable!("a Pulling has not yet opened"),
+        }
     }
 
     #[must_use]
@@ -5687,7 +5730,7 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
         return;
     };
     let edge = Style::new().fg(BOX_EDGE);
-    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::RAISED);
+    let plain = Style::reset().fg(moonlight::TEXT).bg(moonlight::LIFTED);
     for row in area.rows() {
         buffer.set_string(row.x, row.y, " ".repeat(usize::from(row.width)), plain);
     }
@@ -5696,10 +5739,21 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     top.extend(rule.spans.iter().cloned());
     top.push(Span::styled(set.top_right, edge));
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
+    let right = area.right() - 1;
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
         buffer.set_string(area.x, y, set.vertical_left, edge);
-        buffer.set_line(area.x + 1, y, line, inner);
-        buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
+        let mut x = area.x + 1;
+        for span in line {
+            if x == right {
+                break;
+            }
+            let style = line.style.patch(span.style);
+            let ground = style.bg.unwrap_or(moonlight::LIFTED);
+            let foreground = style.fg.unwrap_or(moonlight::TEXT);
+            let safe = style.patch(moonlight::on(foreground, ground));
+            (x, _) = buffer.set_stringn(x, y, &span.content, usize::from(right - x), safe);
+        }
+        buffer.set_string(right, y, set.vertical_right, edge);
     }
     buffer.set_string(
         area.x,
@@ -6105,6 +6159,7 @@ const fn mode_chord_covered(action: Action) -> bool {
             | Action::Grow
             | Action::Shrink
             | Action::ReadAloud
+            | Action::PauseAloud
             | Action::StopAloud
             | Action::Dictate
     )
@@ -6194,6 +6249,7 @@ impl AllKeys {
             chord_row(actions::GROW, "Layout: Grow (Normal)"),
             chord_row(actions::SHRINK, "Layout: Shrink (Normal)"),
             chord_row(crate::aloud::KEY, "Voice: Read aloud (Normal, Insert)"),
+            chord_row(crate::aloud::TOGGLE, "Voice: Pause/resume reading (Normal)"),
             chord_row(crate::aloud::STOPS, "Voice: Stop reading (Normal)"),
             chord_row(crate::dictation::KEY, "Hold to dictate (Normal, Insert)"),
             chord_row(crate::images::KEY, "Paste image (Insert)"),
@@ -6314,6 +6370,7 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
+pub const BOX_HIGHLIGHT: Color = moonlight::SURFACE;
 pub const BOX_EDGE: Color = moonlight::MUTE;
 
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
@@ -6637,7 +6694,7 @@ fn skill_check_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -6688,7 +6745,7 @@ fn skill_line(
     }
     let line = Line::from(spans);
     if selected {
-        line.patch_style(Style::new().bg(LIT))
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -8733,7 +8790,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [Some(LIT), None]);
+        assert_eq!(lit, [Some(BOX_HIGHLIGHT), None]);
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
             " \u{ec82} claude  <TAB> another agent"
@@ -8976,7 +9033,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [None, Some(LIT)]);
+        assert_eq!(lit, [None, Some(BOX_HIGHLIGHT)]);
         let (menu, _) = stays(menu.key(&char('g')));
         let (menu, wants) = stays(menu.pick(&skill("code-review")));
         assert_eq!(wants, InteractiveWants::Nothing);
@@ -10964,5 +11021,75 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+    }
+
+    #[test]
+    fn boxed_skill_selection_stays_distinct_with_and_without_colour() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buffer = Buffer::empty(area);
+        let lines = [
+            skill_line("review", "", &[], true, 28),
+            skill_line("other", "", &[], false, 28),
+            skill_check_line("review", "", &[], true, true, 28),
+            skill_check_line("other", "", &[], true, false, 28),
+        ];
+        boxed(&mut buffer, area, &rule("Skills", "", 28), &lines);
+        for y in [1, 3] {
+            assert_ne!(buffer[(7, y)].bg, buffer[(7, y + 1)].bg);
+        }
+        moonlight::assert_buffer_contrast(&buffer, "skill selection");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        for y in [1, 3] {
+            assert_ne!(
+                buffer[(7, y)].modifier.contains(Modifier::REVERSED),
+                buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED)
+            );
+        }
+    }
+
+    #[test]
+    fn boxed_lines_keeps_readable_contrast_in_every_theme() {
+        let area = Rect::new(0, 0, 44, 7);
+        let mut buffer = Buffer::empty(area);
+        let title = rule("Commands", "Space", 42);
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(" r ", Style::new().fg(ACCENT)),
+                Span::styled("Review ", Style::new().fg(NAME)),
+                Span::styled("secondary", Style::new().fg(moonlight::MUTE)),
+            ]),
+            Line::from(vec![
+                Span::styled(" err ", Style::new().fg(moonlight::RED)),
+                Span::styled("link ", Style::new().fg(moonlight::BLUE)),
+                Span::styled("tag", Style::new().fg(TAG)),
+            ]),
+        ];
+        boxed(&mut buffer, area, &title, &lines);
+        moonlight::assert_buffer_contrast(&buffer, "menu boxed_lines");
+    }
+
+    #[test]
+    fn talk_hands_free_menu_label_shows_toggle_state() {
+        for (on, expected) in [(false, "Hands-free (off)"), (true, "Hands-free (on)")] {
+            let context = Context::of_machine(Machine::Local, Origin::Views).with_hands_free(on);
+            assert_eq!(context.hands_free(), on);
+            let tree = domain_tree(&context);
+            let entries = tree
+                .iter()
+                .find_map(|entry| match entry {
+                    RootEntry::Group {
+                        domain: Domain::Talk,
+                        entries,
+                        ..
+                    } => Some(entries),
+                    _ => None,
+                })
+                .expect("Talk domain group present");
+            let entry = entries
+                .iter()
+                .find(|entry| entry.action == Action::TalkHandsFree)
+                .expect("TalkHandsFree entry present");
+            assert_eq!(entry.label, expected);
+        }
     }
 }

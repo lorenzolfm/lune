@@ -169,8 +169,8 @@ extension Flow {
     var showsDetail: Bool {
         switch state {
         case .paused(let noticeDismissed): !noticeDismissed
-        case .confirmMerge: true
-        case .queued, .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
+        case .confirmMerge, .queued: true
+        case .running, .waitingInteractive, .merged, .readyToMerge, .reviewed: false
         }
     }
 }

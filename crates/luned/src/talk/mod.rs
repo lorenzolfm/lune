@@ -48,7 +48,6 @@ pub const BRIEF: &str = "brief me";
 const SESSION: &str = "session";
 const LAST_TALK: &str = "last-talk";
 const SPEAKS: &str = "speaks";
-const HANDS_FREE: &str = "hands-free";
 const INTERRUPTS: &str = "interrupt";
 
 const KEPT_BYTES_MAX: u64 = 128;
@@ -378,28 +377,6 @@ impl Folder {
         let speaks = !self.speaks()?;
         self.speak(speaks)?;
         Ok(speaks)
-    }
-
-    pub fn hands_free(&self) -> io::Result<bool> {
-        marked(&self.root.join(HANDS_FREE))
-    }
-
-    pub fn free_hands(&self, free: bool) -> io::Result<()> {
-        if free {
-            self.speak(true)?;
-        }
-        mark(&self.root, HANDS_FREE, free)?;
-        assert!(
-            !free || self.speaks()?,
-            "hands-free Talk speaks its answers"
-        );
-        Ok(())
-    }
-
-    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
-        let free = !self.hands_free()?;
-        self.free_hands(free)?;
-        Ok(free)
     }
 
     pub fn interrupts(&self, default: bool) -> io::Result<bool> {

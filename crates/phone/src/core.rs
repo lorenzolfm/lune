@@ -19,19 +19,13 @@ use tonic::transport::{Channel, Endpoint, Uri};
 use tonic::{Code, Response, Status, Streaming};
 use tower::service_fn;
 
-use crate::api::change_projects_request::{
-    Change, CloseView, CloseWorktree, RenameProject, RenameTerminal, RenameWorktree,
-    ReorderProjects, ReorderWorktrees,
-};
+use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{FlowControl, Telling, TerminalKey};
+use crate::model::{Flow, FlowControl, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
-use crate::verbs::{
-    Answer, Filed, Goes, Heard, IssueRepository, Landed, Listed, Marked, Order, Plan, Pruned,
-    Rebased, Screen, Step, TalkBrief, Waiting,
-};
+use crate::verbs::{Answer, Heard, Landed, Listed, Marked, Screen, Step, TalkBrief, Waiting};
 use crate::waits::{self, NonZeroDuration, positive};
 
 type Daemon = DaemonClient<Channel>;
@@ -768,7 +762,7 @@ impl Core {
         worktree: u64,
         interactive: bool,
         prompt: Option<String>,
-    ) -> Result<(), Unanswered> {
+    ) -> Result<Flow, Unanswered> {
         let rpc = self.rpc.clone();
         let mode = if interactive {
             api::FlowMode::Interactive
@@ -789,11 +783,16 @@ impl Core {
             review_skills: None,
         };
         self.on_runtime(async move {
-            rpc.unary(Refusals::Changes, |mut daemon| async move {
-                daemon.start_flow(request).await
-            })
-            .await
-            .map(drop)
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.start_flow(request).await
+                })
+                .await?;
+            let said = reply
+                .flow
+                .as_ref()
+                .ok_or_else(|| Unanswered::unread("luned started no flow"))?;
+            flow_of(said).map_err(Unanswered::unread)
         })
         .await
     }
@@ -816,195 +815,6 @@ impl Core {
             })
             .await
             .map(drop)
-        })
-        .await
-    }
-
-    pub async fn rename_project(
-        &self,
-        on: Option<String>,
-        project: u64,
-        to: String,
-    ) -> Result<(), Unanswered> {
-        self.changed(
-            self::on(on),
-            Change::RenameProject(RenameProject { project, to }),
-        )
-        .await
-    }
-
-    pub async fn rename_worktree(
-        &self,
-        on: Option<String>,
-        worktree: u64,
-        to: Option<String>,
-    ) -> Result<(), Unanswered> {
-        self.changed(
-            self::on(on),
-            Change::RenameWorktree(RenameWorktree { worktree, to }),
-        )
-        .await
-    }
-
-    pub async fn rename_view(
-        &self,
-        on: Option<String>,
-        view: u64,
-        to: Option<String>,
-    ) -> Result<(), Unanswered> {
-        let change = Change::RenameTerminal(RenameTerminal { terminal: view, to });
-        self.changed(self::on(on), change).await
-    }
-
-    pub async fn reorder_projects(
-        &self,
-        on: Option<String>,
-        order: Order,
-    ) -> Result<(), Unanswered> {
-        let Order { seen, wanted } = order;
-        let change = Change::ReorderProjects(ReorderProjects {
-            projects: wanted,
-            seen,
-        });
-        self.changed(self::on(on), change).await
-    }
-
-    pub async fn reorder_worktrees(
-        &self,
-        on: Option<String>,
-        project: u64,
-        order: Order,
-    ) -> Result<(), Unanswered> {
-        let Order { seen, wanted } = order;
-        let reorder = ReorderWorktrees {
-            project,
-            worktrees: wanted,
-            seen,
-        };
-        self.changed(self::on(on), Change::ReorderWorktrees(reorder))
-            .await
-    }
-
-    pub async fn prunes(&self, on: Option<String>, dir: String) -> Result<Plan, Unanswered> {
-        let rpc = self.rpc.clone();
-        let request = api::PrunesRequest {
-            on: self::on(on),
-            dir,
-        };
-        self.on_runtime(async move {
-            let said = rpc
-                .first(
-                    positive::PLANNING_WAIT,
-                    Refusals::Others,
-                    |mut daemon| async move { daemon.prunes(request).await },
-                )
-                .await?;
-            let said = said.ok_or_else(|| Unanswered::unread("it ended with no plan"))?;
-            Plan::of(said)
-        })
-        .await
-    }
-
-    pub async fn prune(
-        &self,
-        on: Option<String>,
-        dir: String,
-        agreed: Vec<Goes>,
-    ) -> Result<Pruned, Unanswered> {
-        let rpc = self.rpc.clone();
-        let agreed = agreed.into_iter().map(Goes::deleting).collect();
-        let request = api::PruneRequest {
-            on: self::on(on),
-            dir,
-            agreed,
-        };
-        self.on_runtime(async move {
-            let said = rpc
-                .first(
-                    positive::DELETING_WAIT,
-                    Refusals::Others,
-                    |mut daemon| async move { daemon.prune(request).await },
-                )
-                .await?;
-            Pruned::of(said)
-        })
-        .await
-    }
-
-    pub async fn rebase(
-        &self,
-        on: Option<String>,
-        dir: String,
-        branch: Option<String>,
-    ) -> Result<Rebased, Unanswered> {
-        let rpc = self.rpc.clone();
-        let request = api::RebaseRequest {
-            on: self::on(on),
-            dir,
-            branch,
-        };
-        self.on_runtime(async move {
-            let said = rpc
-                .first(
-                    positive::REBASING_WAIT,
-                    Refusals::Others,
-                    |mut daemon| async move { daemon.rebase(request).await },
-                )
-                .await?;
-            Rebased::of(said)
-        })
-        .await
-    }
-
-    pub async fn issue_repositories(
-        &self,
-        on: Option<String>,
-        dir: String,
-    ) -> Result<Vec<IssueRepository>, Unanswered> {
-        let rpc = self.rpc.clone();
-        let request = api::IssueRepositoriesRequest {
-            on: self::on(on),
-            dir,
-        };
-        self.on_runtime(async move {
-            let listed = rpc
-                .unary(Refusals::Others, |mut daemon| async move {
-                    daemon.issue_repositories(request).await
-                })
-                .await?;
-            let repository = |it: api::IssueRepository| IssueRepository {
-                remote: it.remote,
-                repository: it.repository,
-            };
-            Ok(listed.repositories.into_iter().map(repository).collect())
-        })
-        .await
-    }
-
-    pub async fn file_issue(
-        &self,
-        on: Option<String>,
-        dir: String,
-        repository: String,
-        words: String,
-    ) -> Result<Filed, Unanswered> {
-        let rpc = self.rpc.clone();
-        let request = api::FileIssueRequest {
-            on: self::on(on),
-            dir,
-            words,
-            repository,
-            harness: None,
-        };
-        self.on_runtime(async move {
-            let said = rpc
-                .first(
-                    positive::FILING_WAIT,
-                    Refusals::Filings,
-                    |mut daemon| async move { daemon.file_issue(request).await },
-                )
-                .await?;
-            Filed::of(said)
         })
         .await
     }
@@ -1792,16 +1602,16 @@ mod tests {
             assert!(woken.has_changed().unwrap(), "ok answers wake");
             woken.mark_unchanged();
 
-            let far_gone = rpc
-                .unary::<(), _>(Refusals::Filings, |_| async { Err(Status::not_found("far went")) })
+            let aborted = rpc
+                .unary::<(), _>(Refusals::Others, |_| async { Err(Status::aborted("far went")) })
                 .await;
             assert!(
-                matches!(far_gone, Err(Unanswered::InDoubt { .. })),
-                "NotFound under Filings is InDoubt to the caller",
+                matches!(aborted, Err(Unanswered::InDoubt { .. })),
+                "Aborted under Others is InDoubt to the caller",
             );
             assert!(
                 woken.has_changed().unwrap(),
-                "a gRPC NotFound from local luned still proves luned was reached and wakes the watch",
+                "a gRPC Aborted from local luned still proves luned was reached and wakes the watch",
             );
         });
     }

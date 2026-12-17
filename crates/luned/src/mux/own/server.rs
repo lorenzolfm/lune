@@ -89,6 +89,13 @@ const _: () = assert!(LISTEN_CHECKS_MAX as u128 > MAKING.as_millis() / AGAIN.as_
 
 pub const PRESSES_MAX: usize = crate::choices::CHOICES_MAX - 1;
 
+pub use lune_protocol::MUX_PRESSED_MAX as SEND_PRESSES_MAX;
+
+const _: () = assert!(
+    SEND_PRESSES_MAX >= PRESSES_MAX,
+    "general terminal input allows at least as many presses as an answer"
+);
+
 const _: () = assert!(
     PRESSES_MAX + 1 == crate::choices::CHOICES_MAX,
     "an answer presses at once at most the moves from a menu's first choice to its last"
@@ -1009,7 +1016,7 @@ fn mine(stream: UnixStream) -> io::Result<(UnixStream, Option<Pid>)> {
     Ok((stream, peer.pid().and_then(Pid::from_raw)))
 }
 
-fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
+fn opens(cwd: &Dir, runs: Runs<'_>, codex_worktree: Option<&Dir>) -> api::Opens {
     let cwd = cwd.as_str().to_owned();
     let launch = match runs {
         Runs::Shell(shell) => api::opens::Launch::Direct(api::opens::Direct {
@@ -1047,6 +1054,7 @@ fn opens(cwd: &Dir, runs: Runs<'_>) -> api::Opens {
     };
     api::Opens {
         cwd,
+        codex_worktree: codex_worktree.map(|dir| dir.as_str().to_owned()),
         launch: Some(launch),
     }
 }
@@ -1316,7 +1324,17 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        Self::made_in_worktree(cwd, runs, None, tag, size)
+    }
+
+    pub(crate) fn made_in_worktree(
+        cwd: &Dir,
+        runs: Runs<'_>,
+        codex_worktree: Option<&Dir>,
+        tag: Tag,
+        size: Size,
+    ) -> Result<TerminalKey, Failure> {
+        let opens = opens(cwd, runs, codex_worktree);
         let (columns, rows) = size.get();
         let size = Some(api::Size {
             columns: columns.into(),
@@ -1343,6 +1361,18 @@ impl Terminals {
 
     pub fn tags(&self) -> Result<Vec<(Tag, TerminalKey)>, Failure> {
         tags_of(listed()?)
+    }
+
+    pub fn ensure_answering(&self) -> Result<(), Failure> {
+        let _ = on_started(|server| {
+            server.ask(|mut client| async move { client.info(api::InfoRequest {}).await })
+        })?;
+        Ok(())
+    }
+
+    pub fn terminal(&self, wanted: TerminalKey) -> Result<Option<Terminal>, Failure> {
+        let (map, _, _) = terminals(listed()?);
+        Ok(map.get(&wanted).cloned())
     }
 
     pub async fn typed(&self, pastes: &[(TerminalKey, &Line)]) -> Result<(), Failure> {
@@ -1446,7 +1476,7 @@ impl Terminals {
         tag: Tag,
         size: Size,
     ) -> Result<TerminalKey, Failure> {
-        let opens = opens(cwd, runs);
+        let opens = opens(cwd, runs, None);
         let (columns, rows) = size.get();
         let request = api::NewTerminalRequest {
             opens: Some(opens),
@@ -1516,6 +1546,14 @@ impl Terminals {
         asked.map_err(|status| refused(&status))
     }
 
+    pub fn dumped(
+        &self,
+        key: TerminalKey,
+        dumped: api::Dumped,
+    ) -> Result<api::DumpResponse, Failure> {
+        Self::dump(key, dumped)
+    }
+
     pub fn looked(&self, key: TerminalKey) -> Result<Looked, Failure> {
         let request = api::LookRequest {
             terminal: Some(key.said()),
@@ -1538,6 +1576,20 @@ impl Terminals {
         assert!(
             pressed.len() <= PRESSES_MAX,
             "no more presses than an answer takes"
+        );
+        self.send_pressed(key, shown, pressed)
+    }
+
+    pub fn send_pressed(
+        &self,
+        key: TerminalKey,
+        shown: Shown,
+        pressed: Vec<api::pressed::Event>,
+    ) -> Result<Pressed, Failure> {
+        assert!(!pressed.is_empty(), "something is pressed");
+        assert!(
+            pressed.len() <= SEND_PRESSES_MAX,
+            "no more presses than lune-mux takes"
         );
         let pressed = pressed
             .into_iter()

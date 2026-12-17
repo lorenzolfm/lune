@@ -90,10 +90,11 @@ pub enum Kind {
     OrchestratorNote,
     NeedsYou,
     NeedsYouDone,
+    RestartResumed,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 25] = [
+    pub const ALL: [Kind; 26] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -119,6 +120,7 @@ impl Kind {
         Kind::OrchestratorNote,
         Kind::NeedsYou,
         Kind::NeedsYouDone,
+        Kind::RestartResumed,
     ];
 
     #[must_use]
@@ -149,6 +151,7 @@ impl Kind {
             Kind::OrchestratorNote => "orchestrator_note",
             Kind::NeedsYou => "needs_you",
             Kind::NeedsYouDone => "needs_you_done",
+            Kind::RestartResumed => "restart_resumed",
         }
     }
 }
