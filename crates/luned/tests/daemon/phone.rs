@@ -3,9 +3,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Core, Explained, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName,
-    Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step, Telling,
-    TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
+    At, Chat, Core, Explained, Found, Framed, Grid, Harness, Held, HoldEnd, HoldResize, HoldStart,
+    KeyName, Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step,
+    Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered,
+    waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -183,28 +184,78 @@ fn texts(grid: &Grid) -> Vec<String> {
     grid.rows.iter().map(line).collect()
 }
 
-fn shows(phone: &Phone, view: &TerminalView, what: &str, shown: impl Fn(&Grid) -> bool) -> Grid {
+struct ShownView {
+    view: Arc<TerminalView>,
+    grid: Option<Grid>,
+}
+
+impl ShownView {
+    fn new(view: Arc<TerminalView>) -> ShownView {
+        ShownView { view, grid: None }
+    }
+
+    fn apply(&mut self, framed: Framed) -> Result<&Grid, Framed> {
+        match framed {
+            Framed::Shown { grid } => Ok(self.grid.insert(grid)),
+            Framed::Changed { delta } => {
+                let grid = self
+                    .grid
+                    .as_mut()
+                    .expect("a delta arrives after a shown grid");
+                assert!(
+                    delta.scrolled_back <= delta.scrollback,
+                    "delta scrolled_back exceeds scrollback: {delta:?}"
+                );
+                if let Some(cursor) = delta.cursor {
+                    assert!(
+                        usize::from(cursor.row) < grid.rows.len(),
+                        "delta cursor row out of bounds: {cursor:?}"
+                    );
+                    assert!(
+                        cursor.column < grid.width,
+                        "delta cursor column out of bounds: {cursor:?}"
+                    );
+                }
+                for changed in delta.rows {
+                    let index = usize::from(changed.index);
+                    assert!(
+                        index < grid.rows.len(),
+                        "delta row index {index} out of bounds for {} rows",
+                        grid.rows.len()
+                    );
+                    grid.rows[index] = changed.row;
+                }
+                grid.cursor = delta.cursor;
+                grid.scrolled_back = delta.scrolled_back;
+                grid.scrollback = delta.scrollback;
+                Ok(grid)
+            }
+            ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => Err(ended),
+        }
+    }
+}
+
+fn shows(phone: &Phone, view: &mut ShownView, what: &str, shown: impl Fn(&Grid) -> bool) -> Grid {
     found(phone, view, what, |grid| shown(grid).then(|| grid.clone()))
 }
 
 fn found<T>(
     phone: &Phone,
-    view: &TerminalView,
+    view: &mut ShownView,
     what: &str,
     find: impl Fn(&Grid) -> Option<T>,
 ) -> T {
     let patience = Patience::begun();
-    let mut last = None;
     loop {
-        let waited = format!("{what}, not only {:?}", last.as_ref().map(texts));
-        match phone.block_on(patience.awaited(waited, view.next())) {
-            Framed::Shown { grid } => match find(&grid) {
-                Some(found) => return found,
-                None => last = Some(grid),
-            },
-            ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => {
-                panic!("the terminal is not shown: {ended:?}")
+        let waited = format!("{what}, not only {:?}", view.grid.as_ref().map(texts));
+        let framed = phone.block_on(patience.awaited(waited, view.view.next()));
+        match view.apply(framed) {
+            Ok(grid) => {
+                if let Some(found) = find(grid) {
+                    return found;
+                }
             }
+            Err(ended) => panic!("the terminal is not shown: {ended:?}"),
         }
     }
 }
@@ -218,13 +269,13 @@ fn screen_of(grid: &Grid) -> shell::Screen {
         .unwrap_or_else(|why| panic!("the terminal's screen is broken: {why}"))
 }
 
-fn prompted(phone: &Phone, view: &TerminalView) -> (Grid, shell::Prompted) {
+fn prompted(phone: &Phone, view: &mut ShownView) -> (Grid, shell::Prompted) {
     found(phone, view, "the shell's prompt", |grid| {
         shell::prompted(&screen_of(grid)).map(|it| (grid.clone(), it))
     })
 }
 
-fn said(phone: &Phone, view: &TerminalView, typed: &shell::Typed) -> Vec<String> {
+fn said(phone: &Phone, view: &mut ShownView, typed: &shell::Typed) -> Vec<String> {
     let what = format!("what {:?} says, then the shell's next prompt", typed.line());
     found(phone, view, &what, |grid| {
         typed.said(&screen_of(grid)).map(<[String]>::to_vec)
@@ -235,7 +286,7 @@ fn ends(phone: &Phone, view: &TerminalView, what: &str) -> Framed {
     let patience = Patience::begun();
     loop {
         match phone.block_on(patience.awaited(what, view.next())) {
-            Framed::Shown { .. } => {}
+            Framed::Shown { .. } | Framed::Changed { .. } => {}
             ended @ (Framed::Closed | Framed::Lost { .. } | Framed::Refused { .. }) => {
                 return ended;
             }
@@ -338,26 +389,26 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
     else {
         panic!("the shell's view has its terminal");
     };
-    let view = phone.core.terminal(None, &shell);
-    let (first, at_the_prompt) = prompted(&phone, &view);
+    let mut shown = ShownView::new(phone.core.terminal(None, &shell));
+    let (first, at_the_prompt) = prompted(&phone, &mut shown);
     assert_eq!(first.scrolled_back, 0);
 
-    view.typed("echo wr''ong", false).unwrap();
-    view.typed("u", true).unwrap();
+    shown.view.typed("echo wr''ong", false).unwrap();
+    shown.view.typed("u", true).unwrap();
     let right = at_the_prompt.typed("echo right-$((40 + 2))");
-    view.typed(right.line(), false).unwrap();
-    view.pressed(KeyName::Enter, false).unwrap();
+    shown.view.typed(right.line(), false).unwrap();
+    shown.view.pressed(KeyName::Enter, false).unwrap();
     assert_eq!(
-        said(&phone, &view, &right),
+        said(&phone, &mut shown, &right),
         ["right-42"],
         "ctrl-u let the first line go"
     );
 
-    view.typed("seq 1 200", false).unwrap();
-    view.pressed(KeyName::Enter, false).unwrap();
+    shown.view.typed("seq 1 200", false).unwrap();
+    shown.view.pressed(KeyName::Enter, false).unwrap();
     shows(
         &phone,
-        &view,
+        &mut shown,
         "the shell counts to 200, then prompts",
         |grid| {
             let screen = screen_of(grid);
@@ -366,36 +417,42 @@ fn the_phone_shows_a_terminal_types_into_it_scrolls_back_lets_it_go_and_hears_it
                 && above.map(|row| screen.rows()[row].as_str()) == Some("200")
         },
     );
-    view.scroll(5).unwrap();
-    let back = shows(&phone, &view, "the screen five rows back", |grid| {
+    shown.view.scroll(5).unwrap();
+    let back = shows(&phone, &mut shown, "the screen five rows back", |grid| {
         grid.scrolled_back == 5
     });
     assert!(back.scrollback >= 5, "{back:?}");
-    view.pressed(KeyName::Left, false).unwrap();
+    shown.view.pressed(KeyName::Left, false).unwrap();
     shows(
         &phone,
-        &view,
+        &mut shown,
         "a key brings the screen back to now",
         |grid| grid.scrolled_back == 0,
     );
 
-    let again = phone.core.terminal(None, &shell);
-    shows(&phone, &again, "the terminal's screen shown twice", |_| {
-        true
-    });
-    again.close();
-    assert!(matches!(phone.block_on(again.next()), Framed::Lost { .. }));
-    let gone = again.typed("x", false);
+    let mut again = ShownView::new(phone.core.terminal(None, &shell));
+    shows(
+        &phone,
+        &mut again,
+        "the terminal's screen shown twice",
+        |_| true,
+    );
+    again.view.close();
+    assert!(matches!(
+        phone.block_on(again.view.next()),
+        Framed::Lost { .. }
+    ));
+    let gone = again.view.typed("x", false);
     assert!(matches!(gone, Err(Unanswered::Refused { .. })), "{gone:?}");
 
     phone
         .block_on(phone.core.close_view(None, shell.clone()))
         .unwrap();
     assert_eq!(
-        ends(&phone, &view, "the shown terminal closes"),
+        ends(&phone, &shown.view, "the shown terminal closes"),
         Framed::Closed
     );
-    let closed = view.typed("x", false);
+    let closed = shown.view.typed("x", false);
     assert!(
         matches!(closed, Err(Unanswered::Refused { .. })),
         "{closed:?}"
@@ -431,9 +488,13 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     let phone = Phone::of(host);
 
     let words = "Make the button blue\nand say so".to_owned();
-    let landed = phone
-        .core
-        .new_agent(None, lune, "feat".to_owned(), words.clone());
+    let landed = phone.core.new_agent(
+        None,
+        lune,
+        "feat".to_owned(),
+        Harness::ClaudeCode,
+        words.clone(),
+    );
     let Landed::Started { worktree } = phone.block_on(landed).unwrap() else {
         panic!("a branch with no worktree gets one made");
     };
@@ -454,13 +515,21 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     );
 
     fs::remove_file(&asked).unwrap();
-    let again = phone
-        .core
-        .new_agent(None, lune, "feat".to_owned(), "Again".to_owned());
+    let again = phone.core.new_agent(
+        None,
+        lune,
+        "feat".to_owned(),
+        Harness::ClaudeCode,
+        "Again".to_owned(),
+    );
     assert_eq!(phone.block_on(again).unwrap(), Landed::Found { worktree });
-    let blank = phone
-        .core
-        .new_agent(None, lune, "other".to_owned(), "  ".to_owned());
+    let blank = phone.core.new_agent(
+        None,
+        lune,
+        "other".to_owned(),
+        Harness::ClaudeCode,
+        "  ".to_owned(),
+    );
     let blank = refused(phone.block_on(blank));
     assert!(blank.contains("no words"), "{blank}");
     assert!(
@@ -468,6 +537,30 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         "words refused make no worktree"
     );
     assert!(!asked.exists(), "a worktree found starts no second agent");
+    for (harness, program) in [
+        (Harness::Codex, "codex"),
+        (Harness::Antigravity, "agy"),
+        (Harness::Pi, "pi"),
+    ] {
+        let log = host.home.path().join(format!("{program}-asked"));
+        let launch = format!(
+            "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+            log.display()
+        );
+        script(&host.bin().join(program), &launch);
+        let request = phone
+            .core
+            .new_agent(None, lune, program.to_owned(), harness, words.clone());
+        assert!(matches!(
+            phone.block_on(request).unwrap(),
+            Landed::Started { .. }
+        ));
+        let args = eventually("the selected agent starts", || {
+            fs::read_to_string(&log).ok()
+        });
+        assert!(args.contains(&words), "{program}: {args}");
+        assert!(!asked.exists(), "{program} must not start Claude");
+    }
 }
 
 fn kept(held: &Held) -> Vec<&str> {
@@ -911,10 +1004,10 @@ fn a_call_that_gets_through_wakes_a_backed_off_watch() {
     owned.stop_daemon();
     phone.loses("luned ended before terminal");
     owned.start_daemon();
-    let view = phone.core.terminal(None, &key);
-    shows(&phone, &view, "the terminal opens", |_| true);
+    let mut view = ShownView::new(phone.core.terminal(None, &key));
+    shows(&phone, &mut view, "the terminal opens", |_| true);
     back(&phone);
-    view.close();
+    view.view.close();
 
     phone.core.stop();
     eventually("the stopped watch drops its observer", || {
@@ -1255,6 +1348,34 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             &self,
             _: Request<api::NoteInputRequest>,
         ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn open_terminal(
+            &self,
+            _: Request<api::OpenTerminalRequest>,
+        ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn focus_view(
+            &self,
+            _: Request<api::FocusViewRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn send_input(
+            &self,
+            _: Request<api::SendInputRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn dump_terminal(
+            &self,
+            _: Request<api::DumpTerminalRequest>,
+        ) -> Result<Response<api::DumpTerminalResponse>, Status> {
             Err(Status::unimplemented("unused"))
         }
 
@@ -1919,4 +2040,177 @@ fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown(
         "far terminal restores its previous desktop size after release",
         || (mux_size(&far, far_mux) == Some((98, 28))).then_some(()),
     );
+}
+
+#[test]
+fn phone_chat_keeps_each_agent_and_its_session_across_the_bridge() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let cases = [
+        (
+            Harness::ClaudeCode,
+            "claude",
+            "--resume",
+            "aa11",
+            r#"{"type":"system","subtype":"init","session_id":"aa11"}
+{"type":"result","subtype":"success","is_error":false,"result":"claude"}"#,
+        ),
+        (
+            Harness::Antigravity,
+            "agy",
+            "--conversation",
+            "bb22",
+            r#"{"event":"init","conversation_id":"bb22"}
+{"event":"result","result":{"conversation_id":"bb22","status":"SUCCESS","response":"agy"}}"#,
+        ),
+        (
+            Harness::Codex,
+            "codex",
+            "resume",
+            "cc33",
+            r#"{"type":"thread.started","thread_id":"cc33"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex"}}
+{"type":"turn.completed"}"#,
+        ),
+        (
+            Harness::Pi,
+            "pi",
+            "--session",
+            "dd44",
+            r#"{"type":"session","version":3,"id":"dd44"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi"}],"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}"#,
+        ),
+    ];
+    for (_, program, _, _, output) in cases {
+        let body = format!(
+            r#"cat > "$HOME/words"
+printf '%s\n' "$@" > "$HOME/told"
+echo '{output}'
+"#
+        );
+        script(&far.bin().join(program), &body);
+    }
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    let phone = Phone::of(&here);
+    let direct = Phone::of(&far);
+    for (harness, program, resume, id, _) in cases {
+        let chat = Chat::new(harness);
+        for (message, follows, route, on) in [
+            ("hello", false, &phone, Some("far".to_owned())),
+            ("continue", true, &phone, Some("far".to_owned())),
+            ("direct", true, &direct, None),
+        ] {
+            assert_eq!(chat.resumes(), follows);
+            let turn = chat
+                .ask(route.core.clone(), on, message.to_owned())
+                .unwrap();
+            assert!(
+                chat.ask(direct.core.clone(), None, "overlap".to_owned())
+                    .is_err()
+            );
+            assert_eq!(
+                route.steps(&turn).unwrap(),
+                [Step::Said {
+                    text: program.to_owned()
+                }]
+            );
+            let (args, words) = told(&far);
+            assert!(words.contains(message), "{program}: {words}");
+            assert!(!args.iter().any(|s| s == "--model"), "{args:?}");
+            match harness {
+                Harness::ClaudeCode => {
+                    assert!(args.iter().any(|s| s == "--disable-slash-commands"));
+                    assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
+                }
+                Harness::Pi => assert!(args.iter().any(|s| s == "--no-tools")),
+                Harness::Antigravity => {
+                    assert!(args.iter().any(|s| s == luned::headless::AGY_STRICT));
+                }
+                Harness::Codex => assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--sandbox", "read-only"])
+                ),
+            }
+            assert_eq!(
+                args.windows(2).any(|pair| pair == [resume, id]),
+                follows,
+                "{args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_does_not_fall_back_or_switch_sessions_on_a_bad_reply() {
+    let host = Host::new();
+    let claude = host.home.path().join("started-claude");
+    script(
+        &host.bin().join("claude"),
+        r#"touch "$HOME/started-claude""#,
+    );
+    let codex = host.bin().join("codex");
+    script(
+        &codex,
+        r"echo 'codex unavailable' >&2
+exit 1",
+    );
+    let _daemon = start(host.vars()).unwrap();
+    let phone = Phone::of(&host);
+    let chat = Chat::new(Harness::Codex);
+    let ask = || {
+        let turn = chat
+            .ask(phone.core.clone(), None, "hello".to_owned())
+            .unwrap();
+        phone.steps(&turn)
+    };
+    assert!(refused(ask()).contains("codex unavailable"));
+    assert!(!chat.resumes());
+    assert!(!claude.exists());
+
+    let reply = r#"{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}
+{"type":"turn.completed"}"#;
+    script(&codex, &format!("echo '{reply}'"));
+    assert!(ask().unwrap_err().why().contains("session"));
+    assert!(!chat.resumes());
+    let identify = |id: &str| {
+        script(
+            &codex,
+            &format!(
+                r#"printf '%s\n' "$@" > "$HOME/told"
+cat > "$HOME/words"
+echo '{{"type":"thread.started","thread_id":"{id}"}}
+{reply}'"#
+            ),
+        );
+    };
+    identify("1234");
+    assert!(ask().is_ok());
+    assert!(chat.resumes());
+    identify("5678");
+    assert!(ask().unwrap_err().why().contains("changed chat sessions"));
+    let fresh = Chat::new(Harness::Codex);
+    let turn = fresh
+        .ask(phone.core.clone(), None, "new".to_owned())
+        .unwrap();
+    assert!(
+        phone.steps(&turn).is_ok(),
+        "a rejected session was not recorded"
+    );
+    assert!(fresh.resumes());
+    identify("1234");
+    let collision = Chat::new(Harness::Codex);
+    let turn = collision
+        .ask(phone.core.clone(), None, "other".to_owned())
+        .unwrap();
+    assert!(refused(phone.steps(&turn)).contains("reused"));
+    assert!(!collision.resumes());
+    assert!(ask().is_ok());
+    let (args, _) = told(&host);
+    assert!(args.windows(2).any(|pair| pair == ["resume", "1234"]));
+    assert!(!claude.exists());
 }

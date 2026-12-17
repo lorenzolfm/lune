@@ -62,6 +62,7 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         Some(Change::Pull(_)) => unserved_change("Pull"),
         Some(Change::ForgetProject(_)) => unserved_change("ForgetProject"),
         Some(Change::CloseProject(_)) => unserved_change("CloseProject"),
+        Some(Change::RenameByKey(_)) => unserved_change("RenameByKey"),
         Some(Change::Bring(_)) => unserved_change("Bring"),
         Some(Change::ReviveView(_)) => unserved_change("ReviveView"),
     }
@@ -147,7 +148,7 @@ impl OverTailnet {
             .await
             .map_err(|_| denied())?
             .into_local();
-        let api::projects::Held::Kept(kept) = &local.projects else {
+        let api::projects::Held::Kept(kept) = local.projects.as_ref() else {
             return Err(denied());
         };
         let registered = project_dirs(&kept.projects).ok_or_else(denied)?;
@@ -373,6 +374,28 @@ impl Daemon for OverTailnet {
 
     async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
         Err(unserved("NoteInput").into())
+    }
+
+    async fn open_terminal(
+        &self,
+        _: Request<api::OpenTerminalRequest>,
+    ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+        Err(unserved("OpenTerminal").into())
+    }
+
+    async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("FocusView").into())
+    }
+
+    async fn send_input(&self, _: Request<api::SendInputRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("SendInput").into())
+    }
+
+    async fn dump_terminal(
+        &self,
+        _: Request<api::DumpTerminalRequest>,
+    ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+        Err(unserved("DumpTerminal").into())
     }
 
     async fn list_work(
@@ -743,6 +766,10 @@ mod tests {
         }
         let unserved = [
             (
+                "RenameByKey",
+                Some(Change::RenameByKey(change::RenameByKey::default())),
+            ),
+            (
                 "AddProject",
                 Some(Change::AddProject(change::AddProject::default())),
             ),
@@ -918,6 +945,34 @@ mod tests {
             let mut device = DaemonClient::new(channel);
             let refused = [
                 ("Info", device.info(()).await.map(drop)),
+                (
+                    "OpenTerminal",
+                    device
+                        .open_terminal(api::OpenTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "FocusView",
+                    device
+                        .focus_view(api::FocusViewRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "SendInput",
+                    device
+                        .send_input(api::SendInputRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "DumpTerminal",
+                    device
+                        .dump_terminal(api::DumpTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
                 ("ListAgents", device.list_agents(()).await.map(drop)),
                 (
                     "ListSkills",
@@ -1537,6 +1592,30 @@ mod tests {
                 &self,
                 _: Request<api::NoteInputRequest>,
             ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn open_terminal(
+                &self,
+                _: Request<api::OpenTerminalRequest>,
+            ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn focus_view(
+                &self,
+                _: Request<api::FocusViewRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn send_input(
+                &self,
+                _: Request<api::SendInputRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn dump_terminal(
+                &self,
+                _: Request<api::DumpTerminalRequest>,
+            ) -> Result<Response<api::DumpTerminalResponse>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_work(

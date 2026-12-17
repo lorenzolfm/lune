@@ -13,7 +13,7 @@ struct TreeView: View {
                 }
             }
             .moonlit()
-            .navigationTitle("Tree")
+            .navigationTitle("Work")
             .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
             .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
             .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
@@ -55,20 +55,18 @@ private struct MachineSection: View {
                     NavigationLink(
                         value: ProjectSeat(machine: machine.name, project: project.tag.id)
                     ) {
-                        HStack {
+                        AdaptiveRowHeader(alignment: .center) {
                             Label {
                                 VStack(alignment: .leading) {
                                     Text(project.tag.name)
                                     Text(project.missing ? "missing" : project.dir)
                                         .font(.caption)
                                         .foregroundStyle(Palette.mute)
-                                        .lineLimit(1)
-                                        .truncationMode(.head)
                                 }
                             } icon: {
                                 ProjectDot(colour: project.tag.colour)
                             }
-                            Spacer()
+                        } trailing: {
                             if let badge = badgeOf(tally: project.tally, folded: true) {
                                 BadgeMark(badge: badge)
                             }
@@ -83,9 +81,9 @@ private struct MachineSection: View {
                 }
             }
         } header: {
-            HStack {
+            AdaptiveRowHeader(alignment: .center) {
                 Label(machine.name, systemImage: "desktopcomputer")
-                Spacer()
+            } trailing: {
                 if let badge = badgeOf(tally: machine.tally, folded: false) {
                     BadgeMark(badge: badge)
                 }

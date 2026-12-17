@@ -2,8 +2,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+use luned::Growth;
+
 use crate::sidebar;
 use crate::state;
+
+pub const STEP: u16 = 4;
 
 pub struct Width {
     columns: u16,
@@ -69,6 +73,25 @@ impl Width {
             .saturating_add(1)
             .min(terminal / 2)
             .max(sidebar::NARROWEST);
+    }
+
+    pub fn step(&mut self, change: Growth, terminal: u16) -> bool {
+        let limit = terminal / 2;
+        if limit <= sidebar::NARROWEST {
+            return false;
+        }
+        let visible = self.columns.min(limit);
+        let next = match change {
+            Growth::Grow => visible.saturating_add(STEP).min(limit),
+            Growth::Shrink => visible.saturating_sub(STEP).max(sidebar::NARROWEST),
+        };
+        if next == visible {
+            return false;
+        }
+        assert!((sidebar::NARROWEST..=limit).contains(&next));
+        assert!(visible.abs_diff(next) <= STEP);
+        self.columns = next;
+        true
     }
 
     pub fn keep(&self) -> Result<(), String> {
@@ -142,5 +165,47 @@ mod tests {
             (sidebar::COLUMNS, true)
         );
         assert!(width.keep().is_err_and(|why| why.contains("not a folder")));
+    }
+
+    #[test]
+    fn steps_start_at_the_visible_width_and_only_save_visible_changes() {
+        let mut width = Width::default();
+        assert!(!width.step(Growth::Grow, 49));
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+        assert!(!width.step(Growth::Shrink, 24));
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+        assert!(width.step(Growth::Shrink, 49));
+        assert_eq!(width.columns(), 24 - STEP);
+        assert!(width.step(Growth::Grow, 49));
+        assert_eq!(width.columns(), 24);
+    }
+
+    #[test]
+    fn a_step_widens_narrows_and_clamps_within_bounds() {
+        let mut width = Width::default();
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+
+        assert!(width.step(Growth::Grow, 120));
+        assert_eq!(width.columns(), sidebar::COLUMNS + STEP);
+
+        assert!(width.step(Growth::Shrink, 120));
+        assert_eq!(width.columns(), sidebar::COLUMNS);
+
+        for _ in 0..20 {
+            let _ = width.step(Growth::Grow, 120);
+        }
+        assert_eq!(width.columns(), 60);
+        assert!(!width.step(Growth::Grow, 120));
+        assert_eq!(width.columns(), 60);
+
+        for _ in 0..20 {
+            let _ = width.step(Growth::Shrink, 120);
+        }
+        assert_eq!(width.columns(), sidebar::NARROWEST);
+        assert!(!width.step(Growth::Shrink, 120));
+        assert_eq!(width.columns(), sidebar::NARROWEST);
+
+        assert!(!width.step(Growth::Grow, 24));
+        assert_eq!(width.columns(), sidebar::NARROWEST);
     }
 }

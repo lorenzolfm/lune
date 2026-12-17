@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -17,7 +18,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
+    AskedFolder, CloneTarget, Dir, Holders, Name, Opens, OwnedFolder, ProjectName,
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
@@ -54,9 +55,10 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
     CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
-    DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse,
-    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse,
-    InfoResponse, InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    DraftIssueRequest, DraftIssueResponse, DumpTerminalRequest, DumpTerminalResponse,
+    FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest, FramesRequest,
+    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
+    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
     InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
     JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
     KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
@@ -66,17 +68,18 @@ use crate::api::{
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
     ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest,
-    PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
-    PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
+    OpenForwardRequest, OpenForwardResponse, OpenTerminalRequest, OpenTerminalResponse,
+    PasteRequest, PasteResponse, PostPullAckRequest, PostPullAckResponse,
+    PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest, PruneResponse,
+    PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
-    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    ReportFlowStepResponse, SayRequest, SendInputRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -1291,7 +1294,7 @@ impl Daemon for Host {
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
         self.trust_ask(asked.trust_target()).await;
-        let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
+        let steps = talked(sessions, AskMode::Review, None, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
         Ok(Response::new(self.counted(steps)))
@@ -1951,22 +1954,189 @@ impl Daemon for Host {
         &self,
         request: Request<TalkBriefRequest>,
     ) -> Result<Response<TalkBriefResponse>, Status> {
-        let TalkBriefRequest { on } = request.into_inner();
+        let TalkBriefRequest { on, retry_failed } = request.into_inner();
         if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon.talk_brief(TalkBriefRequest { on: None }).await;
+            return daemon
+                .talk_brief(TalkBriefRequest {
+                    on: None,
+                    retry_failed,
+                })
+                .await;
         }
-        let snapshot = self.talk.brief().await;
+        let snapshot = self.talk.get_brief(retry_failed).await;
         Ok(Response::new(TalkBriefResponse {
             session: snapshot.session,
             briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
             brief: snapshot.brief,
             preparing: snapshot.preparing,
+            error: snapshot.error.map(String::from),
         }))
     }
 
     async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
         self.talk.user_input(SystemTime::now());
         Ok(Response::new(()))
+    }
+
+    async fn open_terminal(
+        &self,
+        request: Request<OpenTerminalRequest>,
+    ) -> Result<Response<OpenTerminalResponse>, Status> {
+        let OpenTerminalRequest {
+            on,
+            worktree,
+            placement,
+            beside_terminal,
+            opens,
+            name,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .open_terminal(OpenTerminalRequest {
+                    on: None,
+                    worktree,
+                    placement,
+                    beside_terminal,
+                    opens,
+                    name,
+                })
+                .await;
+        }
+        let worktree = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let beside = beside_terminal
+            .as_ref()
+            .map(TerminalKey::of)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("beside_terminal: {why}")))?;
+        let placement = match api::open_terminal_request::Placement::try_from(placement) {
+            Ok(api::open_terminal_request::Placement::Tab) if beside.is_none() => {
+                layouts::TerminalPlacement::Tab
+            }
+            Ok(api::open_terminal_request::Placement::Tab) => {
+                return Err(InvalidRequest::new("a tab takes no split target").into());
+            }
+            Ok(api::open_terminal_request::Placement::SplitRight) => {
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Right,
+                }
+            }
+            Ok(api::open_terminal_request::Placement::SplitDown) => {
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Down,
+                }
+            }
+            Ok(api::open_terminal_request::Placement::Unspecified) | Err(_) => {
+                return Err(InvalidRequest::new(
+                    "placement: must be TAB, SPLIT_RIGHT, or SPLIT_DOWN",
+                )
+                .into());
+            }
+        };
+        let opens = match opens {
+            None => Opens::Shell,
+            some @ Some(_) => {
+                Opens::of_api(some).map_err(|why| InvalidRequest::new(format!("opens: {why}")))?
+            }
+        };
+        let name = name
+            .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
+            .transpose()?;
+        let layouts = self.layouts.clone();
+        let opened = blocking(move || -> Result<_, DaemonError> {
+            let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
+                worktree,
+                placement,
+                opens,
+                name,
+                answer,
+            })?;
+            opened.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(OpenTerminalResponse {
+            view: opened.view.get(),
+            terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn focus_view(&self, request: Request<FocusViewRequest>) -> Result<Response<()>, Status> {
+        let FocusViewRequest { on, terminal } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .focus_view(FocusViewRequest { on: None, terminal })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<_, DaemonError> {
+            let focused = ask_layouts(&layouts, |answer| layouts::Command::FocusTerminal {
+                key,
+                answer,
+            })?;
+            focused.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(()))
+    }
+
+    async fn send_input(&self, request: Request<SendInputRequest>) -> Result<Response<()>, Status> {
+        let SendInputRequest {
+            on,
+            terminal,
+            pressed,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .send_input(SendInputRequest {
+                    on: None,
+                    terminal,
+                    pressed,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
+        blocking(move || input.send(key)).await??;
+        Ok(Response::new(()))
+    }
+
+    async fn dump_terminal(
+        &self,
+        request: Request<DumpTerminalRequest>,
+    ) -> Result<Response<DumpTerminalResponse>, Status> {
+        let DumpTerminalRequest {
+            on,
+            terminal,
+            dumped,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .dump_terminal(DumpTerminalRequest {
+                    on: None,
+                    terminal,
+                    dumped,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let dumped = match crate::mux::own::api::Dumped::try_from(dumped) {
+            Ok(crate::mux::own::api::Dumped::Screen) => crate::mux::own::api::Dumped::Screen,
+            Ok(crate::mux::own::api::Dumped::Text) => crate::mux::own::api::Dumped::Text,
+            Ok(crate::mux::own::api::Dumped::Unspecified) | Err(_) => {
+                return Err(
+                    InvalidRequest::new("dumped: must be DUMPED_SCREEN or DUMPED_TEXT").into(),
+                );
+            }
+        };
+        let response = blocking(move || answers::dump_terminal(key, dumped)).await??;
+        Ok(Response::new(DumpTerminalResponse {
+            text: response.text,
+            size: response.size,
+        }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -3460,6 +3630,7 @@ fn tracked_ask_cwd(projects: &api::projects::Held, cwd: &std::path::Path) -> boo
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
+    resumed: Option<SessionId>,
     talk: T,
 ) -> ReceiverStream<Result<AskResponse, Status>>
 where
@@ -3486,11 +3657,31 @@ where
     });
     let failed = heard.clone();
     let talking = task::spawn_blocking(move || {
+        let first = Cell::new(true);
         let hear = |step: Step| {
-            if let Step::Session { id, .. } = &step {
-                sessions.record(id.clone(), mode);
-            }
-            match heard.blocking_send(Ok(step.answer())) {
+            let initial = first.replace(false);
+            let recorded = match (&step, mode) {
+                (Step::Session { id, runner }, AskMode::Chat(harness))
+                    if initial && *runner == harness =>
+                {
+                    match &resumed {
+                        None => sessions.start_chat(id, harness),
+                        Some(expected) if expected == id => Ok(()),
+                        Some(_) => Err("the agent changed chat sessions".to_owned()),
+                    }
+                }
+                (Step::Said(_), AskMode::Chat(_)) if !initial => Ok(()),
+                (_, AskMode::Chat(_)) => Err("unexpected reply for the chat session".to_owned()),
+                (Step::Session { id, .. }, _) => {
+                    sessions.record(id.clone(), mode);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            let answer = recorded
+                .map(|()| step.answer())
+                .map_err(|why| Status::from(PreconditionFailed::new(why)));
+            match heard.blocking_send(answer) {
                 Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
             }
         };
@@ -3711,7 +3902,7 @@ impl Host {
         if scope == AskScope::Tailnet {
             if let Some(cwd) = asked.cwd() {
                 let local = self.host_local().await?.into_local();
-                if !tracked_ask_cwd(&local.projects, cwd) {
+                if !tracked_ask_cwd(local.projects.as_ref(), cwd) {
                     return Err(unserved_over_tailnet("Ask outside tracked projects").into());
                 }
             }
@@ -3728,9 +3919,12 @@ impl Host {
         self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
         let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(sessions, mode, move |wanted, hear| {
-            asked.talk_with_gate(wanted, turn_gate.as_ref(), hear)
-        });
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
         Ok(Response::new(self.counted(steps)))
     }
 
@@ -4282,6 +4476,7 @@ mod tests {
             let steps = talked(
                 Arc::new(SessionModes::in_memory()),
                 AskMode::General,
+                None,
                 |_, hear| {
                     hear(Step::Said("Looking.".to_owned()));
                     panic!("the runner of the turn fails");

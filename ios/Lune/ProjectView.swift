@@ -10,7 +10,8 @@ struct ProjectView: View {
     @State private var closing: Worktree?
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
-    @State private var failed: String?
+    @State private var alert: ProjectAlert?
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -24,13 +25,13 @@ struct ProjectView: View {
                 }
                 if let orchestrator = project.orchestrator {
                     Section {
-                        ViewRow(view: orchestrator.view, failed: $failed)
+                        ViewRow(view: orchestrator.view, failed: failedBinding)
                     }
                 }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
                     Section {
                         ForEach(worktree.views, id: \.id) { view in
-                            ViewRow(view: view, failed: $failed)
+                            ViewRow(view: view, failed: failedBinding)
                         }
                         if worktree.views.isEmpty {
                             Text("No views").foregroundStyle(Palette.mute)
@@ -44,30 +45,19 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { interactive in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                Task {
-                                    do {
-                                        try await luned.startFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            interactive: interactive)
-                                    } catch {
-                                        failed = reason(error)
-                                    }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
+                            startFlow: { startFlow(in: worktree, interactive: $0) },
                             controlFlow: { control in
                                 let (inserted, _) = flowBusy.insert(worktree.id)
                                 precondition(inserted)
+                                sensory.fire(
+                                    control.isDestructive ? .warning : .impact(weight: .light))
                                 Task {
                                     do {
                                         try await luned.controlFlow(
                                             on: seat.machine, worktree: worktree.id,
                                             control: control)
                                     } catch {
-                                        failed = reason(error)
+                                        fail(reason(error))
                                     }
                                     flowBusy.remove(worktree.id)
                                 }
@@ -109,20 +99,43 @@ struct ProjectView: View {
             Button("Close the worktree and its views", role: .destructive) {
                 let (closed, _) = closings.insert(worktree.id)
                 precondition(closed)
+                sensory.fire(.warning)
                 Task {
                     do {
                         try await luned.close(worktree, on: seat.machine)
                     } catch {
-                        failed = reason(error)
+                        fail(reason(error))
                     }
                     closings.remove(worktree.id)
                 }
             }
         }
-        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+        .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
             Button("OK") {}
-        } message: { why in
-            Text(why)
+        } message: { shown in
+            Text(shown.message)
+        }
+        .sensoryCue(sensory)
+    }
+
+    private func startFlow(in worktree: Worktree, interactive: Bool) {
+        let (inserted, _) = flowBusy.insert(worktree.id)
+        precondition(inserted)
+        sensory.fire(.impact(weight: .light))
+        Task {
+            do {
+                let flow = try await luned.startFlow(
+                    on: seat.machine, worktree: worktree.id,
+                    interactive: interactive)
+                if case .queued = flow.state {
+                    alert = .queued(
+                        flow.detail
+                            ?? "Flow queued until a running flow ends.")
+                }
+            } catch {
+                fail(reason(error))
+            }
+            flowBusy.remove(worktree.id)
         }
     }
 
@@ -130,8 +143,47 @@ struct ProjectView: View {
         Binding(get: { closing != nil }, set: { if !$0 { closing = nil } })
     }
 
-    private var failedShown: Binding<Bool> {
-        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
+    private var failedBinding: Binding<String?> {
+        Binding(
+            get: {
+                if case .failed(let why) = alert { why } else { nil }
+            },
+            set: { why in
+                if let why {
+                    fail(why)
+                } else if case .failed = alert {
+                    alert = nil
+                }
+            }
+        )
+    }
+
+    private func fail(_ why: String) {
+        alert = .failed(why)
+        sensory.fire(.error)
+    }
+
+    private var alertShown: Binding<Bool> {
+        Binding(get: { alert != nil }, set: { if !$0 { alert = nil } })
+    }
+}
+
+private enum ProjectAlert {
+    case failed(String)
+    case queued(String)
+
+    var title: String {
+        switch self {
+        case .failed: "luned did not do it"
+        case .queued: "Flow queued"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .failed(let why): why
+        case .queued(let detail): detail
+        }
     }
 }
 
@@ -219,6 +271,7 @@ struct ViewRow: View {
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
     @State private var closing = false
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -258,10 +311,12 @@ struct ViewRow: View {
                 .disabled(closing)
             }
         }
+        .sensoryCue(sensory)
     }
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        sensory.fire(.warning)
         closing = true
         Task {
             do {
@@ -279,18 +334,19 @@ struct ViewRow: View {
         return HStack(alignment: .firstTextBaseline) {
             MarkColumns(mark: mark)
             VStack(alignment: .leading) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if view.orchestrator != nil {
-                        Image(systemName: "safari")
-                            .font(.caption)
-                            .foregroundStyle(waits ? Palette.accent : Palette.mute)
-                            .accessibilityHidden(true)
+                AdaptiveRowHeader {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if view.orchestrator != nil {
+                            Image(systemName: "safari")
+                                .font(.caption)
+                                .foregroundStyle(waits ? Palette.accent : Palette.mute)
+                                .accessibilityHidden(true)
+                        }
+                        Text(view.title)
+                            .fontWeight(waits ? .bold : .regular)
+                            .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
-                    Text(view.title)
-                        .fontWeight(waits ? .bold : .regular)
-                        .foregroundStyle(waits ? Palette.accent : Palette.text)
-                        .lineLimit(1)
-                    Spacer()
+                } trailing: {
                     if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(.caption)
@@ -302,7 +358,6 @@ struct ViewRow: View {
                     Text(status)
                         .font(.caption)
                         .foregroundStyle(Palette.status(waits: waits))
-                        .lineLimit(1)
                 }
             }
         }

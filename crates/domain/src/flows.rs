@@ -381,9 +381,74 @@ impl From<ImplementPrompt> for StepPromptText {
     }
 }
 
+pub const BUILTIN_CORRECTNESS_REVIEW: &str = "correctness-review";
+
+pub const BUILTIN_STATE_INVARIANTS_REVIEW: &str = "state-invariants-review";
+
+const BUILTIN_CORRECTNESS_REVIEW_MD: &str =
+    include_str!("../../../skills/correctness-review/SKILL.md");
+
+const BUILTIN_STATE_INVARIANTS_REVIEW_MD: &str =
+    include_str!("../../../skills/state-invariants-review/SKILL.md");
+
+const fn has_nul_byte(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    !BUILTIN_CORRECTNESS_REVIEW_MD.is_empty(),
+    "built-in correctness review prompt is non-empty"
+);
+const _: () = assert!(
+    !BUILTIN_STATE_INVARIANTS_REVIEW_MD.is_empty(),
+    "built-in state invariants review prompt is non-empty"
+);
+const _: () = assert!(!has_nul_byte(BUILTIN_CORRECTNESS_REVIEW_MD.as_bytes()));
+const _: () = assert!(!has_nul_byte(BUILTIN_STATE_INVARIANTS_REVIEW_MD.as_bytes()));
+const _: () = assert!(
+    BUILTIN_CORRECTNESS_REVIEW_MD.len() + BUILTIN_STATE_INVARIANTS_REVIEW_MD.len()
+        < STEP_PROMPT_BYTES_MAX
+);
+
+pub struct BuiltinReviewPrompt {
+    pub description: &'static str,
+    pub body: &'static str,
+}
+
+#[must_use]
+pub fn builtin_review_prompt(skill: &str) -> Option<BuiltinReviewPrompt> {
+    let raw = match skill {
+        BUILTIN_CORRECTNESS_REVIEW => BUILTIN_CORRECTNESS_REVIEW_MD,
+        BUILTIN_STATE_INVARIANTS_REVIEW => BUILTIN_STATE_INVARIANTS_REVIEW_MD,
+        _ => return None,
+    };
+    let (header, body) = raw
+        .split_once("\n---\n")
+        .or_else(|| raw.split_once("\r\n---\r\n"))
+        .expect("embedded skill has frontmatter");
+    let description = header
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .expect("embedded skill has a one-line description")
+        .trim();
+    let body = body.trim();
+    assert_ne!(description, "");
+    assert_ne!(body, "");
+    Some(BuiltinReviewPrompt { description, body })
+}
+
 #[must_use]
 pub fn default_skill_label(skill: &str) -> &str {
     match skill {
+        BUILTIN_CORRECTNESS_REVIEW => "correctness",
+        BUILTIN_STATE_INVARIANTS_REVIEW => "state-invariants",
         "make-illegal-states-unrepresentable" => "illegal-states",
         "thermo-nuclear-review" => "thermo-nuclear",
         other => other,
@@ -394,8 +459,8 @@ pub fn default_skill_label(skill: &str) -> &str {
 pub fn default_review_skills() -> ReviewSkills {
     let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
     ReviewSkills::parse(
-        skill("make-illegal-states-unrepresentable"),
-        vec![skill("thermo-nuclear-review")],
+        skill(BUILTIN_CORRECTNESS_REVIEW),
+        vec![skill(BUILTIN_STATE_INVARIANTS_REVIEW)],
     )
     .expect("built-in default review skills are unique and bounded")
 }
@@ -929,15 +994,6 @@ impl FlowPolicy {
 impl FlowSpec {
     #[must_use]
     pub fn default_spec() -> FlowSpec {
-        let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
-        let review_skills = ReviewSkills::parse(
-            skill("thermo-nuclear-review"),
-            vec![
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
-            ],
-        )
-        .expect("built-in default review skills are unique and bounded");
         FlowSpec {
             name: FLOW_NAME_DEFAULT.to_owned(),
             stages: vec![
@@ -947,7 +1003,7 @@ impl FlowSpec {
                 },
                 StageSpec {
                     label: "review".to_owned(),
-                    kind: StageKind::ReviewSkill(review_skills),
+                    kind: StageKind::ReviewSkill(default_review_skills()),
                 },
                 StageSpec {
                     label: "land".to_owned(),
@@ -5507,32 +5563,6 @@ impl FlowBadgeKind {
             | FlowBadgeKind::ReadyToMerge => false,
         }
     }
-
-    #[must_use]
-    pub const fn to_api(self) -> api::FlowBadgeKind {
-        match self {
-            FlowBadgeKind::Queued | FlowBadgeKind::Running => api::FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive => api::FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge => api::FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused => api::FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged => api::FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge => api::FlowBadgeKind::ReadyToMerge,
-        }
-    }
-
-    pub fn of_api(raw: i32) -> Result<FlowBadgeKind, String> {
-        match api::FlowBadgeKind::try_from(raw) {
-            Ok(api::FlowBadgeKind::Running) => Ok(FlowBadgeKind::Running),
-            Ok(api::FlowBadgeKind::WaitingInteractive) => Ok(FlowBadgeKind::WaitingInteractive),
-            Ok(api::FlowBadgeKind::ConfirmMerge) => Ok(FlowBadgeKind::ConfirmMerge),
-            Ok(api::FlowBadgeKind::Paused) => Ok(FlowBadgeKind::Paused),
-            Ok(api::FlowBadgeKind::Merged) => Ok(FlowBadgeKind::Merged),
-            Ok(api::FlowBadgeKind::ReadyToMerge) => Ok(FlowBadgeKind::ReadyToMerge),
-            Ok(api::FlowBadgeKind::Unspecified) | Err(_) => {
-                Err(format!("flow has unknown badge kind {raw}"))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5672,87 +5702,23 @@ impl FlowStatus {
     }
 
     pub fn of_api_summary(said: &api::FlowSummary) -> Result<FlowStatus, String> {
-        if let Some(status) = &said.status {
-            return match status {
-                api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
-                api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
-                api::flow_summary::Status::StoppingTakeOver(()) => {
-                    Ok(FlowStatus::StoppingForTakeOver)
-                }
-                api::flow_summary::Status::WaitingInteractive(()) => {
-                    Ok(FlowStatus::WaitingInteractive)
-                }
-                api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
-                api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
-                    reason: PauseReason::of_api(paused.reason)?,
-                    taken_over: paused.taken_over,
-                    notice_dismissed: paused.notice_dismissed,
-                }),
-                api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
-                api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
-                api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
-            };
-        }
-        let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
-        let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
-        FlowStatus::of_api(
-            badge_kind,
-            pause_reason,
-            said.taken_over,
-            said.notice_dismissed,
-            said.stopping_for_take_over,
-        )
-    }
-
-    pub fn of_api(
-        badge_kind: FlowBadgeKind,
-        pause_reason: Option<PauseReason>,
-        taken_over: bool,
-        notice_dismissed: bool,
-        stopping_for_take_over: bool,
-    ) -> Result<FlowStatus, String> {
-        match (
-            badge_kind,
-            pause_reason,
-            taken_over,
-            notice_dismissed,
-            stopping_for_take_over,
-        ) {
-            (FlowBadgeKind::Paused, Some(reason), taken_over, notice_dismissed, false) => {
-                Ok(FlowStatus::Paused {
-                    reason,
-                    taken_over,
-                    notice_dismissed,
-                })
-            }
-            (FlowBadgeKind::Paused, Some(_), _, _, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::Paused, None, _, _, _) | (_, Some(_), _, _, _) => {
-                Err("flow has a pause reason exactly when it is paused".to_owned())
-            }
-            (_, None, true, _, _) => Err("only a paused flow can be taken over".to_owned()),
-            (_, None, false, true, _) => {
-                Err("only a paused flow can have a dismissed notice".to_owned())
-            }
-            (FlowBadgeKind::Running, None, false, false, true) => {
-                Ok(FlowStatus::StoppingForTakeOver)
-            }
-            (FlowBadgeKind::Running, None, false, false, false) => Ok(FlowStatus::Running),
-            (FlowBadgeKind::Queued, None, false, false, false) => Ok(FlowStatus::Queued),
-            (_, None, false, false, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::WaitingInteractive, None, false, false, false) => {
-                Ok(FlowStatus::WaitingInteractive)
-            }
-            (FlowBadgeKind::ConfirmMerge, None, false, false, false) => {
-                Ok(FlowStatus::ConfirmMerge)
-            }
-            (FlowBadgeKind::Merged, None, false, false, false) => Ok(FlowStatus::Merged),
-            (FlowBadgeKind::ReadyToMerge, None, false, false, false) => {
-                Ok(FlowStatus::ReadyToMerge)
-            }
+        let Some(status) = &said.status else {
+            return Err("flow has no status".to_owned());
+        };
+        match status {
+            api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
+            api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
+            api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowStatus::StoppingForTakeOver),
+            api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowStatus::WaitingInteractive),
+            api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
+            api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
+                reason: PauseReason::of_api(paused.reason)?,
+                taken_over: paused.taken_over,
+                notice_dismissed: paused.notice_dismissed,
+            }),
+            api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
+            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
+            api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
         }
     }
 }
@@ -11276,6 +11242,11 @@ impl FlowRegistry {
         Some(clamp_reason(&format!("#{place} in the queue: {waits}")))
     }
 
+    #[must_use]
+    pub const fn slots(&self) -> FlowSlots {
+        self.slots
+    }
+
     pub fn set_slots(&mut self, slots: FlowSlots) {
         self.slots = slots;
     }
@@ -13356,7 +13327,7 @@ mod tests {
                 .as_ref()
                 .map(ReviewSkills::comma_separated)
                 .as_deref(),
-            Some("thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable")
+            Some("correctness-review, state-invariants-review")
         );
         assert!(matches!(
             effects.as_slice(),
@@ -15256,39 +15227,40 @@ mod tests {
     }
 
     #[test]
-    fn every_pause_reason_and_badge_kind_crosses_the_wire_and_back() {
+    fn every_pause_reason_and_status_crosses_the_wire_and_back() {
         for reason in PauseReason::ALL {
             let raw = i32::from(reason.to_api());
             assert_eq!(PauseReason::of_api(raw), Ok(reason));
         }
         assert!(PauseReason::of_api(api::FlowPauseReason::Unspecified.into()).is_err());
         assert!(PauseReason::of_api(999).is_err());
-        for kind in [
-            FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge,
+        for status in [
+            FlowStatus::Queued,
+            FlowStatus::Running,
+            FlowStatus::StoppingForTakeOver,
+            FlowStatus::WaitingInteractive,
+            FlowStatus::ConfirmMerge,
+            FlowStatus::Paused {
+                reason: PauseReason::DirtyTree,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            FlowStatus::Paused {
+                reason: PauseReason::StepFailed,
+                taken_over: true,
+                notice_dismissed: true,
+            },
+            FlowStatus::Merged,
+            FlowStatus::ReadyToMerge,
+            FlowStatus::Reviewed,
         ] {
-            assert_eq!(FlowBadgeKind::of_api(kind.to_api().into()), Ok(kind));
+            let wire = api::FlowSummary {
+                status: Some(status.to_api_status()),
+                ..api::FlowSummary::default()
+            };
+            assert_eq!(FlowStatus::of_api_summary(&wire), Ok(status));
         }
-        let mut reviewed_wire = api::FlowSummary {
-            badge_kind: FlowStatus::Reviewed.kind().to_api().into(),
-            status: Some(FlowStatus::Reviewed.to_api_status()),
-            ..api::FlowSummary::default()
-        };
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::Reviewed)
-        );
-        reviewed_wire.status = None;
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::ReadyToMerge),
-            "an older client without oneof field 28 falls back cleanly to legacy badge_kind"
-        );
-        assert!(FlowBadgeKind::of_api(api::FlowBadgeKind::Unspecified.into()).is_err());
+        assert!(FlowStatus::of_api_summary(&api::FlowSummary::default()).is_err());
     }
 
     #[test]
@@ -19136,9 +19108,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr.clone(), head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
 
         let (mut run, effects) = FlowRun::start_review(
             wt(1),
@@ -19161,9 +19134,9 @@ mod tests {
                     ..
                 },
                 ..
-            }] if view_name == "illegal-states" && *artifact == illegal
+            }] if view_name == "correctness" && *artifact == correctness
         ));
-        assert_eq!(run.summary().badge, "1/3 illegal-states");
+        assert_eq!(run.summary().badge, "1/3 correctness");
 
         run.handle(FlowEvent::ViewOpened { view: view(10) });
         let check1 = run.handle(FlowEvent::TerminalExited {
@@ -19176,7 +19149,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(illegal.clone()),
+                stage: ReviewStage::Audit(correctness.clone()),
             }]
         );
 
@@ -19194,12 +19167,12 @@ mod tests {
                 },
                 replaces: Some(replaced),
                 ..
-            }] if view_name == "thermo-nuclear"
-                && *artifact == thermo
+            }] if view_name == "state-invariants"
+                && *artifact == invariants
                 && *replaced == view(10)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Pending)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Pending)]
         ));
-        assert_eq!(run.summary().badge, "2/3 thermo-nuclear");
+        assert_eq!(run.summary().badge, "2/3 state-invariants");
 
         run.handle(FlowEvent::ViewOpened { view: view(11) });
         let check2 = run.handle(FlowEvent::TerminalExited {
@@ -19212,7 +19185,7 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(thermo.clone()),
+                stage: ReviewStage::Audit(invariants.clone()),
             }]
         );
 
@@ -19232,7 +19205,7 @@ mod tests {
                 ..
             }] if view_name == "triage"
                 && *replaced == view(11)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Produced)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Produced)]
         ));
         assert_eq!(run.summary().badge, "3/3 triage");
 
@@ -19301,9 +19274,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr, head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
         let (mut run, _) = FlowRun::start_review(
             wt(1),
             FlowPolicy::default_policy(),
@@ -19322,7 +19296,7 @@ mod tests {
                 review,
                 artifact,
                 ..
-            } if *review == ctx && *artifact == illegal
+            } if *review == ctx && *artifact == correctness
         )));
         assert!(skipped.iter().any(|effect| matches!(
             effect,
@@ -19333,8 +19307,8 @@ mod tests {
                     ..
                 },
                 ..
-            } if *artifact == thermo
-                && audits == &[(illegal.clone(), AuditOutcome::Skipped), (thermo.clone(), AuditOutcome::Pending)]
+            } if *artifact == invariants
+                && audits == &[(correctness.clone(), AuditOutcome::Skipped), (invariants.clone(), AuditOutcome::Pending)]
         )));
     }
 
@@ -19442,10 +19416,24 @@ mod tests {
         assert_eq!(
             default.default_review_skills(),
             vec![
-                skill("thermo-nuclear-review"),
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
+                skill(BUILTIN_CORRECTNESS_REVIEW),
+                skill(BUILTIN_STATE_INVARIANTS_REVIEW),
             ]
+        );
+        for name in [BUILTIN_CORRECTNESS_REVIEW, BUILTIN_STATE_INVARIANTS_REVIEW] {
+            let prompt = builtin_review_prompt(name).expect("built-in review prompt exists");
+            assert!(prompt.description.starts_with("Audit "));
+            assert!(prompt.body.starts_with("Audit "));
+            assert!(prompt.description.len() < prompt.body.len());
+        }
+        assert!(builtin_review_prompt("custom-review").is_none());
+        assert_eq!(
+            default_skill_label(BUILTIN_CORRECTNESS_REVIEW),
+            "correctness"
+        );
+        assert_eq!(
+            default_skill_label(BUILTIN_STATE_INVARIANTS_REVIEW),
+            "state-invariants"
         );
 
         let unchanged = default
@@ -19881,12 +19869,9 @@ mod tests {
             panic!("expected combined review stage: {:?}", stages[1].kind);
         };
         assert_eq!(skills, &summary_skills);
-        assert_eq!(skills.primary().as_str(), "thermo-nuclear-review");
+        assert_eq!(skills.primary().as_str(), BUILTIN_CORRECTNESS_REVIEW);
         let extras: Vec<&str> = skills.extra().iter().map(SkillName::as_str).collect();
-        assert_eq!(
-            extras,
-            ["tigerstyle", "make-illegal-states-unrepresentable"]
-        );
+        assert_eq!(extras, [BUILTIN_STATE_INVARIANTS_REVIEW]);
         assert_eq!(stages[2].label.as_str(), "land");
     }
 
@@ -19979,7 +19964,7 @@ mod tests {
         dup_disk["stages"][0]["kind"]["Agent"]["ReviewSkill"]["extra_skills"]
             .as_array_mut()
             .unwrap()
-            .push(serde_json::json!("tigerstyle"));
+            .push(serde_json::json!(BUILTIN_STATE_INVARIANTS_REVIEW));
         assert!(
             serde_json::from_value::<FlowRun>(dup_disk).is_err(),
             "duplicate extra skill on disk fails deserialization"

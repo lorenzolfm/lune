@@ -20,14 +20,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::FlowHarness;
 use lune_domain::flows::{
     AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, FLOW_NAME_DEFAULT,
-    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowControl, FlowEffect, FlowEntry, FlowEvent,
-    FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus, FlowSummary,
-    GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
+    FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
+    FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
+    FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
     SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
     StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
+    UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -47,7 +47,7 @@ use crate::panics::{self, Panicked};
 use crate::projects::Revision;
 use crate::restart::{RestartFailure, SideOutcome};
 
-use self::config::LoadedFlows;
+use self::config::{LoadedFlows, StampedConfig};
 use self::store::FlowStore;
 use self::worktrees::{Seen, Snapshot, Worktrees};
 
@@ -482,8 +482,8 @@ pub fn start(
     if let Some(why) = store_warning {
         log::say(&why);
     }
-    let loaded_config = config::load();
-    log_config_warnings(&loaded_config.warnings);
+    let stamped_config = config::load_with_stamp();
+    log_config_warnings(&stamped_config.loaded.warnings);
     let Loaded {
         mut registry,
         warning: load_warning,
@@ -503,7 +503,7 @@ pub fn start(
         Err(why) => log::say(&format!("flows could not clear old pi sessions: {why}")),
     }
     let restarted = restart.changed;
-    let mut actor = Actor::new(registry, store, loaded_config, core, layouts, wake_github);
+    let mut actor = Actor::new(registry, store, stamped_config, core, layouts, wake_github);
     actor.watched_pulls = watched;
     actor.sync_watched_pulls();
     actor.hold_alerts(restart.effects);
@@ -572,16 +572,19 @@ impl Actor {
     fn new(
         mut registry: FlowRegistry,
         store: FlowStore,
-        config: LoadedFlows,
+        config: StampedConfig,
         core: SyncSender<core::Command>,
         layouts: SyncSender<layouts::Command>,
         wake_github: SyncSender<()>,
     ) -> Actor {
-        registry.set_slots(config.slots);
+        registry.set_slots(config.loaded.slots.effective());
         Actor {
             registry,
             store,
-            config,
+            config: config.loaded,
+            config_stamp: config.stamp,
+            #[cfg(test)]
+            config_path: None,
             core,
             layouts,
             wake_github,
@@ -762,6 +765,9 @@ struct Actor {
     registry: FlowRegistry,
     store: FlowStore,
     config: LoadedFlows,
+    config_stamp: Option<config::ConfigStamp>,
+    #[cfg(test)]
+    config_path: Option<PathBuf>,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
@@ -943,15 +949,15 @@ impl RestartRecovery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BadgeSince {
     badge: String,
-    badge_kind: i32,
+    badge_kind: FlowBadgeKind,
     secs: u64,
 }
 
 impl BadgeSince {
-    fn of(said: &api::FlowSummary, now: u64) -> BadgeSince {
+    fn of(summary: &FlowSummary, now: u64) -> BadgeSince {
         BadgeSince {
-            badge: said.badge.clone(),
-            badge_kind: said.badge_kind,
+            badge: summary.badge.clone(),
+            badge_kind: summary.status.kind(),
             secs: now,
         }
     }
@@ -1510,9 +1516,51 @@ impl Actor {
         self.last_push_generation.remove(&worktree);
     }
 
+    #[cfg(test)]
+    fn resolved_config_path(&self) -> Option<PathBuf> {
+        self.config_path.clone().or_else(config::config_path)
+    }
+
+    #[cfg(not(test))]
+    #[expect(
+        clippy::unused_self,
+        reason = "test builds read an injected config_path on Actor"
+    )]
+    fn resolved_config_path(&self) -> Option<PathBuf> {
+        config::config_path()
+    }
+
     fn load_config(&mut self) {
-        self.config = config::load();
-        self.registry.set_slots(self.config.slots);
+        let previous_slots = self.registry.slots();
+        let stamped = self.resolved_config_path().map_or_else(
+            || StampedConfig {
+                loaded: LoadedFlows::default(),
+                stamp: None,
+            },
+            |path| config::load_from_with_stamp(&path),
+        );
+        let slots = stamped.loaded.slots.or_keep(previous_slots);
+        self.config_stamp = stamped.stamp;
+        self.config = stamped.loaded;
+        self.registry.set_slots(slots);
+    }
+
+    fn reload_config_if_changed(&mut self) {
+        if self.registry.queued().is_empty() {
+            return;
+        }
+        let stamp = self
+            .resolved_config_path()
+            .as_deref()
+            .and_then(config::stamp_of);
+        if stamp == self.config_stamp {
+            return;
+        }
+        let previous = self.config.clone();
+        self.load_config();
+        if self.config != previous {
+            log_config_warnings(&self.config.warnings);
+        }
     }
 
     fn admit_queued(&mut self, worker_tx: &SyncSender<WorkerDone>) {
@@ -1665,7 +1713,7 @@ impl Actor {
         folder: Rooted,
         harness: FlowHarness,
         review: ReviewContext,
-        review_skills: Option<ReviewSkills>,
+        review_skills: Option<&ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
@@ -1674,8 +1722,8 @@ impl Actor {
             .config
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
-        let skills = review_skills.unwrap_or_else(default_review_skills);
-        let stage_labels: Vec<String> = review_stages_for(&skills, review.has_new_commits())
+        let skills = review_skills.unwrap_or(&self.config.review.skills);
+        let stage_labels: Vec<String> = review_stages_for(skills, review.has_new_commits())
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
             .collect();
@@ -1692,7 +1740,7 @@ impl Actor {
         let queued = self.registry.queued();
         let effects = self
             .registry
-            .start_review(worktree, policy, harness, review, &skills)?;
+            .start_review(worktree, policy, harness, review, skills)?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
@@ -2196,7 +2244,7 @@ impl Actor {
             .iter()
             .map(|(id, summary)| {
                 let mut said = summary_to_api(summary);
-                let since = BadgeSince::of(&said, now);
+                let since = BadgeSince::of(summary, now);
                 let since = match self.badges_since.get(id) {
                     Some(kept) if kept.same(&since) => kept.secs,
                     Some(_) | None => {
@@ -2268,7 +2316,7 @@ impl Actor {
                     folder,
                     harness,
                     review,
-                    review_skills,
+                    review_skills.as_ref(),
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2356,7 +2404,12 @@ impl Actor {
                     flows,
                     defined_flows: self.config.names(),
                     config_warnings: self.warnings(),
-                    flow_defaults: Some(api::FlowDefaults { ship_review_skills }),
+                    flow_defaults: Some(api::FlowDefaults {
+                        ship_review_skills,
+                        review_skills: Some(api::ReviewSkillSelection {
+                            skills: self.config.review.skills.to_api(),
+                        }),
+                    }),
                     github_budget: Some(github::client().snapshot().to_api()),
                 };
                 let _ = answer.send(response);
@@ -2891,6 +2944,7 @@ impl Actor {
     }
 
     fn sweep_at(&mut self, now: Instant, now_secs: u64, worker_tx: &SyncSender<WorkerDone>) {
+        self.reload_config_if_changed();
         self.dirty |= self.cleaning.collect(&mut self.registry, &self.worktrees);
         if self
             .registry
@@ -5324,11 +5378,6 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         step_total: summary.step.total(),
         stage_label: summary.stage_label.as_str().to_owned(),
         badge: summary.badge.clone(),
-        badge_kind: summary.status.kind().to_api().into(),
-        pause_reason: summary
-            .status
-            .pause_reason()
-            .map(|reason| reason.to_api().into()),
         detail: summary.detail.clone(),
         active_view: summary.active_view.map(ViewId::get),
         resume_session: summary
@@ -5357,11 +5406,8 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .stage_skills
             .as_ref()
             .map_or_else(Vec::new, lune_domain::flows::ReviewSkills::to_api),
-        taken_over: summary.status.is_taken_over(),
-        notice_dismissed: summary.status.is_notice_dismissed(),
         status: Some(summary.status.to_api_status()),
         step_limits: Some(summary.step_limits.to_api()),
-        stopping_for_take_over: summary.status.is_stopping_for_take_over(),
         landing: summary.landing,
         since_secs: None,
     }
@@ -5489,14 +5535,18 @@ mod tests {
             tell_opened,
             tell_argv,
         );
-        let actor = Actor::new(
+        let mut actor = Actor::new(
             FlowRegistry::default(),
             store,
-            config,
+            StampedConfig {
+                loaded: config,
+                stamp: None,
+            },
             core,
             layouts,
             wake_github,
         );
+        actor.config_path = Some(folder.path().join("config.toml"));
         let (worker_tx, worker_rx) = mpsc::sync_channel(WORKER_QUEUE_MAX);
         Harnessed {
             actor,
@@ -6061,8 +6111,8 @@ mod tests {
     fn flows_past_the_limit_queue_and_open_their_steps_oldest_first_as_slots_free() {
         let spec = FlowSpec::default_spec();
         let mut h = harnessed(spec.clone());
-        h.actor.config.slots = FlowSlots::of(1, 1).unwrap();
-        h.actor.registry.set_slots(h.actor.config.slots);
+        h.actor.config.slots = config::LoadedSlots::Resolved(FlowSlots::of(1, 1).unwrap());
+        h.actor.registry.set_slots(h.actor.config.slots.effective());
         let dirs: BTreeMap<WorktreeId, String> = (1..=3)
             .map(|id| {
                 let dir = h.folder.path().join(format!("worktree-{id}"));
@@ -7024,8 +7074,9 @@ mod tests {
             .control_flow(wt(1), FlowControl::DismissNotice, &h.worker_tx)
             .unwrap()
             .expect("the paused flow stays present");
-        assert!(dismissed.notice_dismissed);
-        assert_eq!(dismissed.badge_kind, api::FlowBadgeKind::Paused as i32);
+        let dismissed_status = FlowStatus::of_api_summary(&dismissed).unwrap();
+        assert!(dismissed_status.is_notice_dismissed());
+        assert_eq!(dismissed_status.kind(), FlowBadgeKind::Paused);
         assert_eq!(
             h.actor.generation(wt(1)),
             generation,
@@ -8698,11 +8749,15 @@ mod tests {
         let mut restarted_actor = Actor::new(
             reloaded,
             FlowStore::at(h.folder.path()),
-            restarted_config,
+            StampedConfig {
+                loaded: restarted_config,
+                stamp: None,
+            },
             core_tx,
             layouts_tx,
             wake_tx,
         );
+        restarted_actor.config_path = Some(h.folder.path().join("config.toml"));
         let now = Instant::now();
         restarted_actor.sweep_at(now, t0 + 5, &worker_tx);
         assert!(
@@ -9242,5 +9297,192 @@ mod tests {
             h.actor.pr_poll_in_flight.is_empty(),
             "every worktree in batch PR poll must report WorkerDone and clear pr_poll_in_flight"
         );
+    }
+
+    #[test]
+    fn sweep_reloads_raised_limits_and_admits_queued_flows() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        let dirs: BTreeMap<WorktreeId, String> = (1..=2)
+            .map(|id| {
+                let dir = h.folder.path().join(format!("worktree-{id}"));
+                fs::create_dir(&dir).unwrap();
+                (wt(id), dir.to_string_lossy().into_owned())
+            })
+            .collect();
+        h.known(dirs.clone(), revision(1));
+        let start = |h: &mut Harnessed, id: u64| {
+            let rooted = Rooted {
+                dir: Dir::parse(&dirs[&wt(id)]).unwrap(),
+                project: project(1),
+                revision: revision(1),
+            };
+            let summary = h
+                .actor
+                .start_flow(
+                    wt(id),
+                    rooted,
+                    Some(&spec.name),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    &h.worker_tx,
+                )
+                .unwrap();
+            FlowStatus::of_api_summary(&summary).unwrap()
+        };
+
+        assert_eq!(start(&mut h, 1), FlowStatus::Running);
+        let (_, done) = h.next_view_opened();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(start(&mut h, 2), FlowStatus::Queued);
+
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 10\nproject_max = 10\n",
+        )
+        .unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.queued(), Vec::new());
+        let mut admitted_done = None;
+        for _ in 0..WORKER_DRAIN_MAX {
+            let done = h.next_worker_done();
+            if matches!(done.report, WorkerReport::TrustCheck(_)) {
+                h.actor.handle_worker_done(done, &h.worker_tx);
+                continue;
+            }
+            admitted_done = Some(done);
+            break;
+        }
+        let admitted_done = admitted_done.expect("admitted flow opens its step");
+        assert_eq!(admitted_done.worktree, wt(2));
+        assert!(matches!(
+            admitted_done.report,
+            WorkerReport::Operation(FlowEvent::ViewOpened { .. })
+                | WorkerReport::OpenStep {
+                    event: FlowEvent::ViewOpened { .. },
+                    ..
+                }
+        ));
+        h.actor.handle_worker_done(admitted_done, &h.worker_tx);
+    }
+
+    #[test]
+    fn sweep_skips_config_reload_when_no_flows_are_queued() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec);
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 10\nproject_max = 10\n",
+        )
+        .unwrap();
+        h.actor.sweep(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+    }
+
+    #[test]
+    fn sweep_keeps_previous_limits_on_invalid_config_and_admits_on_atomic_same_length_raise() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let config_file = h.folder.path().join("config.toml");
+        fs::write(
+            &config_file,
+            "[running_flows]\nmachine_max = 1\nproject_max = 1\n",
+        )
+        .unwrap();
+        h.actor.config_path = Some(config_file.clone());
+        h.actor.load_config();
+        let dirs: BTreeMap<WorktreeId, String> = (1..=2)
+            .map(|id| {
+                let dir = h.folder.path().join(format!("worktree-{id}"));
+                fs::create_dir(&dir).unwrap();
+                (wt(id), dir.to_string_lossy().into_owned())
+            })
+            .collect();
+        h.known(dirs.clone(), revision(1));
+        let start = |h: &mut Harnessed, id: u64| {
+            let rooted = Rooted {
+                dir: Dir::parse(&dirs[&wt(id)]).unwrap(),
+                project: project(1),
+                revision: revision(1),
+            };
+            let summary = h
+                .actor
+                .start_flow(
+                    wt(id),
+                    rooted,
+                    Some(&spec.name),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                    &ShipReviewSkills::Default,
+                    &h.worker_tx,
+                )
+                .unwrap();
+            FlowStatus::of_api_summary(&summary).unwrap()
+        };
+
+        assert_eq!(start(&mut h, 1), FlowStatus::Running);
+        let (_, done) = h.next_view_opened();
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert_eq!(start(&mut h, 2), FlowStatus::Queued);
+
+        let broken = h.folder.path().join("config.toml.broken");
+        fs::write(&broken, "[running_flows\nmachine_max = 1\n").unwrap();
+        fs::rename(&broken, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+        assert_eq!(
+            h.actor.config.warnings.len(),
+            1,
+            "{:?}",
+            h.actor.config.warnings
+        );
+
+        let invalid_slots = h.folder.path().join("config.toml.zero");
+        fs::write(&invalid_slots, "[running_flows]\nmachine_max = 0\n").unwrap();
+        fs::rename(&invalid_slots, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(1, 1).unwrap());
+        assert_eq!(h.actor.registry.queued(), vec![wt(2)]);
+
+        let raised = h.folder.path().join("config.toml.raised");
+        fs::write(
+            &raised,
+            "[running_flows]\nmachine_max = 4\nproject_max = 4\n",
+        )
+        .unwrap();
+        fs::rename(&raised, &config_file).unwrap();
+        h.actor.sweep(&h.worker_tx);
+        h.actor.admit_queued(&h.worker_tx);
+        assert_eq!(h.actor.registry.slots(), FlowSlots::of(4, 4).unwrap());
+        assert_eq!(h.actor.registry.queued(), Vec::new());
     }
 }

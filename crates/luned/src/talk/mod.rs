@@ -18,6 +18,7 @@ use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Argv, Dir};
 use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::talk::BriefError;
 use lune_protocol::telemetry::parse_rfc3339_utc;
 use tokio::sync::oneshot;
 
@@ -48,7 +49,6 @@ pub const BRIEF: &str = "brief me";
 const SESSION: &str = "session";
 const LAST_TALK: &str = "last-talk";
 const SPEAKS: &str = "speaks";
-const HANDS_FREE: &str = "hands-free";
 const INTERRUPTS: &str = "interrupt";
 
 const KEPT_BYTES_MAX: u64 = 128;
@@ -356,7 +356,19 @@ impl Folder {
     }
 
     pub fn last_talk(&self) -> io::Result<Option<SystemTime>> {
-        Ok(kept(&self.root.join(LAST_TALK))?.and_then(|text| parse_rfc3339_utc(&text)))
+        Ok(kept(&self.root.join(LAST_TALK))?.and_then(|text| {
+            let seconds = parse_rfc3339_utc(&text)?;
+            let Some((_, fraction)) = text.trim_end_matches(['Z', 'z']).split_once('.') else {
+                return Some(seconds);
+            };
+            let millis = fraction
+                .bytes()
+                .take(3)
+                .zip([100, 10, 1])
+                .map(|(digit, weight)| u64::from(digit - b'0') * weight)
+                .sum();
+            seconds.checked_add(Duration::from_millis(millis))
+        }))
     }
 
     pub fn briefed(&self, at: SystemTime) -> io::Result<String> {
@@ -378,28 +390,6 @@ impl Folder {
         let speaks = !self.speaks()?;
         self.speak(speaks)?;
         Ok(speaks)
-    }
-
-    pub fn hands_free(&self) -> io::Result<bool> {
-        marked(&self.root.join(HANDS_FREE))
-    }
-
-    pub fn free_hands(&self, free: bool) -> io::Result<()> {
-        if free {
-            self.speak(true)?;
-        }
-        mark(&self.root, HANDS_FREE, free)?;
-        assert!(
-            !free || self.speaks()?,
-            "hands-free Talk speaks its answers"
-        );
-        Ok(())
-    }
-
-    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
-        let free = !self.hands_free()?;
-        self.free_hands(free)?;
-        Ok(free)
     }
 
     pub fn interrupts(&self, default: bool) -> io::Result<bool> {
@@ -532,6 +522,7 @@ pub struct BriefSnapshot {
     pub briefed_at: Option<SystemTime>,
     pub brief: Option<String>,
     pub preparing: bool,
+    pub error: Option<BriefError>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,6 +605,7 @@ enum Command {
         result: Result<BriefOutcome, String>,
     },
     GetBrief {
+        retry_failed: bool,
         answer: oneshot::Sender<BriefSnapshot>,
     },
     Stop,
@@ -790,15 +782,32 @@ impl TalkHandle {
     }
 
     pub async fn brief(&self) -> BriefSnapshot {
+        self.get_brief(false).await
+    }
+
+    pub(crate) async fn get_brief(&self, retry_failed: bool) -> BriefSnapshot {
         let (tx, rx) = oneshot::channel();
         let fallback = || {
             let preparing = self.preparing.load(Ordering::Relaxed);
-            match self.talk_root.as_deref() {
+            let mut snapshot = match self.talk_root.as_deref() {
                 Some(root) => read_brief_snapshot_in(root, preparing),
                 None => read_brief_snapshot(preparing),
+            };
+            if !preparing {
+                snapshot.error = Some(BriefError::for_failure(
+                    "Talk is unavailable. Try again shortly.",
+                ));
             }
+            snapshot
         };
-        if self.tx.try_send(Command::GetBrief { answer: tx }).is_err() {
+        if self
+            .tx
+            .try_send(Command::GetBrief {
+                retry_failed,
+                answer: tx,
+            })
+            .is_err()
+        {
             return fallback();
         }
         rx.await.unwrap_or_else(|_| fallback())
@@ -916,7 +925,7 @@ impl Actor {
                             "talk proactive brief ({}) failed: {why}",
                             trigger.label()
                         ));
-                        BriefFinish::Failed
+                        BriefFinish::Failed(BriefError::for_failure(&why))
                     }
                 };
                 self.scheduler.on_brief_finished(trigger, at, finish);
@@ -924,12 +933,26 @@ impl Actor {
                     .store(self.scheduler.is_preparing(), Ordering::Relaxed);
                 self.persist();
             }
-            Command::GetBrief { answer } => {
+            Command::GetBrief {
+                retry_failed,
+                answer,
+            } => {
                 let preparing = self.scheduler.is_preparing();
-                let snapshot = match self.talk_root.as_deref() {
+                let mut snapshot = match self.talk_root.as_deref() {
                     Some(root) => read_brief_snapshot_in(root, preparing),
                     None => read_brief_snapshot(preparing),
                 };
+                if self.scheduler.brief_error().is_some() {
+                    self.sync_external_last_talk();
+                    if retry_failed
+                        && self.projects_kept
+                        && let Some(trigger) = self.scheduler.retry_failed()
+                    {
+                        self.start_brief(trigger);
+                        snapshot.preparing = true;
+                    }
+                    snapshot.error = self.scheduler.brief_error().cloned();
+                }
                 let _ = answer.send(snapshot);
             }
         }
@@ -1103,6 +1126,7 @@ pub fn read_brief_snapshot(preparing: bool) -> BriefSnapshot {
             briefed_at: None,
             brief: None,
             preparing,
+            error: None,
         };
     };
     read_brief_snapshot_in(&root, preparing)
@@ -1134,7 +1158,10 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
                 .and_then(transcript)
                 .and_then(|path| transcripts::last_said(&path, TRANSCRIPT_FALLBACK_CHARS_MAX).ok())
                 .flatten();
-            (Some(last), from_transcript.or(Some(saved.text)))
+            match from_transcript {
+                Some(text) => (Some(last), Some(text)),
+                None => (Some(saved.at), Some(saved.text)),
+            }
         }
         (Some(saved), _) => (Some(saved.at), Some(saved.text)),
         (None, Some(last)) => {
@@ -1153,6 +1180,7 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
         briefed_at,
         brief,
         preparing,
+        error: None,
     }
 }
 
@@ -1332,5 +1360,23 @@ mod tests {
         let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
         assert_eq!(warning, None);
         assert_eq!(reloaded.state().notified_causes.len(), 1);
+    }
+
+    #[test]
+    fn newer_stamp_without_a_transcript_does_not_redate_saved_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = PreparedBrief {
+            session: Session::of_bytes([0; 16]),
+            at: SystemTime::UNIX_EPOCH,
+            text: "Old brief".to_owned(),
+        };
+        save_brief(dir.path(), &saved).unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let later = saved.at + Duration::from_millis(125);
+        folder.briefed(later).unwrap();
+        assert_eq!(folder.last_talk().unwrap(), Some(later));
+        let snapshot = read_brief_snapshot_in(dir.path(), false);
+        assert_eq!(snapshot.brief, Some(saved.text));
+        assert_eq!(snapshot.briefed_at, Some(saved.at));
     }
 }

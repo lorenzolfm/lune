@@ -35,8 +35,8 @@ about the first 55 seconds of your answer, then says "the rest is on screen".
 - Links may still follow, at the very end, after all that is said: the screen
   shows them, and lune leaves them out aloud.
 
-When `lune talk` says `hands-free: yes`, the user talks to you with no keys:
-each message is what they said, sent when they stopped, and they hear your
+When the user enables hands-free Talk (`Space k h`), they talk to you with no
+keys: each message is what they said, sent when they stopped, and they hear your
 answer rather than read it. Answer each turn in a few short sentences, and ask
 before a long list.
 

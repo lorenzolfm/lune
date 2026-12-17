@@ -1217,33 +1217,32 @@ done
 head_sha=$(cat '{head_file}')
 review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
 case "$prompt" in
-  "/make-illegal-states-unrepresentable "*)
-    # Print findings without writing audit-make-illegal-states-unrepresentable.md directly to exercise --text-out fallback.
-    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-illegal"}}'
-    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"## Illegal states\n- retry.rs:1 make retry attempt bounded"}}]}}}}'
+  *"Audit the diff for correctness bugs:"*)
+    # Print findings without writing audit-correctness-review.md directly to exercise --text-out fallback.
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-correctness"}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"## Correctness\n- retry.rs:1 shift overflow when n >= 64\n- retry.rs:1 check n == 0"}}]}}}}'
     printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
     ;;
-  "/thermo-nuclear-review "*)
-    # Write audit-thermo-nuclear-review.md directly to the review folder.
+  *"Audit the diff for state and invariant flaws:"*)
+    # Write audit-state-invariants-review.md directly to the review folder.
     mkdir -p "$review_dir"
-    cat > "$review_dir/audit-thermo-nuclear-review.md" <<'MD'
-## Thermo nuclear
-- retry.rs:1 shift overflow when n >= 64
-- retry.rs:1 check n == 0
+    cat > "$review_dir/audit-state-invariants-review.md" <<'MD'
+## State invariants
+- retry.rs:1 make retry attempt bounded
 MD
-    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-thermo"}}'
-    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Wrote audit-thermo-nuclear-review.md"}}]}}}}'
+    printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-invariants"}}'
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"Wrote audit-state-invariants-review.md"}}]}}}}'
     printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
     ;;
-  "/my-voice "*)
+  "Triage the review findings for pull request "*)
     printf '%s' "$prompt" > '{triage_prompt}'
     mkdir -p "$review_dir"
     cat > "$review_dir/findings.incoming.md" <<'MD'
 Adds exponential backoff in `retry.rs`.
 
-- `retry.rs:1` (`thermo-nuclear`, `comment`): shift overflow on `n >= 64` -> `should we cap n or use checked_shl?`
-- `retry.rs:1` (`illegal-states`, `follow-up`): bound retry attempts in a newtype
-- `retry.rs:1` (`thermo-nuclear`, `drop`): already raised by @alice
+- `retry.rs:1` (`correctness-review`, `comment`): shift overflow on `n >= 64` -> `should we cap n or use checked_shl?`
+- `retry.rs:1` (`state-invariants-review`, `follow-up`): bound retry attempts in a newtype
+- `retry.rs:1` (`correctness-review`, `drop`): already raised by @alice
 MD
     cat > "$review_dir/review.incoming.json" <<JSON
 {{
@@ -1253,7 +1252,7 @@ MD
     {{
       "id": "f1",
       "tag": "comment",
-      "skill": "thermo-nuclear",
+      "skill": "correctness-review",
       "path": "retry.rs",
       "line": 1,
       "side": "RIGHT",
@@ -1263,7 +1262,7 @@ MD
     {{
       "id": "f2",
       "tag": "follow-up",
-      "skill": "illegal-states",
+      "skill": "state-invariants-review",
       "path": "retry.rs",
       "line": 1,
       "side": "RIGHT",
@@ -1273,7 +1272,7 @@ MD
     {{
       "id": "f3",
       "tag": "drop",
-      "skill": "thermo-nuclear",
+      "skill": "correctness-review",
       "path": "retry.rs",
       "line": 1,
       "side": "RIGHT",
@@ -1334,16 +1333,18 @@ esac
         .join("widget")
         .join("42")
         .join(&head1);
-    let illegal_md =
-        fs::read_to_string(review_dir_1.join("audit-make-illegal-states-unrepresentable.md"))
-            .unwrap();
+    let correctness_md =
+        fs::read_to_string(review_dir_1.join("audit-correctness-review.md")).unwrap();
     assert!(
-        illegal_md.contains("make retry attempt bounded"),
-        "{illegal_md}"
+        correctness_md.contains("shift overflow"),
+        "{correctness_md}"
     );
-    let thermo_md =
-        fs::read_to_string(review_dir_1.join("audit-thermo-nuclear-review.md")).unwrap();
-    assert!(thermo_md.contains("shift overflow"), "{thermo_md}");
+    let invariants_md =
+        fs::read_to_string(review_dir_1.join("audit-state-invariants-review.md")).unwrap();
+    assert!(
+        invariants_md.contains("make retry attempt bounded"),
+        "{invariants_md}"
+    );
     let findings_md = fs::read_to_string(review_dir_1.join("findings.md")).unwrap();
     assert!(
         findings_md.contains("should we cap n or use checked_shl?"),
@@ -1359,7 +1360,11 @@ esac
     );
 
     let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
-    assert!(triage_prompt.starts_with("/my-voice "), "{triage_prompt}");
+    assert!(
+        triage_prompt.starts_with("Triage the review findings for pull request "),
+        "{triage_prompt}"
+    );
+    assert!(!triage_prompt.contains("/my-voice"), "{triage_prompt}");
     assert!(
         triage_prompt.contains(&review_dir_1.join("context.md").display().to_string()),
         "{triage_prompt}"
@@ -1367,7 +1372,7 @@ esac
     assert!(
         triage_prompt.contains(
             &review_dir_1
-                .join("audit-make-illegal-states-unrepresentable.md")
+                .join("audit-correctness-review.md")
                 .display()
                 .to_string()
         ),
@@ -1376,7 +1381,7 @@ esac
     assert!(
         triage_prompt.contains(
             &review_dir_1
-                .join("audit-thermo-nuclear-review.md")
+                .join("audit-state-invariants-review.md")
                 .display()
                 .to_string()
         ),
@@ -1486,15 +1491,15 @@ head_sha=$(cat '{head_file}')
 review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
 mkdir -p "$review_dir"
 case "$prompt" in
-  "/make-illegal-states-unrepresentable "*)
-    printf '%s\n' '# Illegal states' > "$review_dir/audit-make-illegal-states-unrepresentable.md"
+  *"Audit the diff for correctness bugs:"*)
+    printf '%s\n' '# Correctness' > "$review_dir/audit-correctness-review.md"
     ;;
-  "/thermo-nuclear-review "*)
-    printf '%s\n' '# Thermo nuclear' > "$review_dir/audit-thermo-nuclear-review.md"
+  *"Audit the diff for state and invariant flaws:"*)
+    printf '%s\n' '# State invariants' > "$review_dir/audit-state-invariants-review.md"
     ;;
-  "/my-voice "*)
+  "Triage the review findings for pull request "*)
     printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
-    printf '{{"head_sha":"%s","findings":[{{"id":"f1","tag":"comment","skill":"thermo-nuclear","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}' "$head_sha" > "$review_dir/review.incoming.json"
+    printf '{{"head_sha":"%s","findings":[{{"id":"f1","tag":"comment","skill":"correctness-review","path":"retry.rs","line":1,"side":"RIGHT","summary":"bug"}}]}}' "$head_sha" > "$review_dir/review.incoming.json"
     ;;
 esac
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-bad"}}'
@@ -1603,7 +1608,7 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
          printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-report\"}}'\n\
          test -n \"$LUNE_FLOW_STEP_STAMP\" || exit 97\n\
          case \"$*\" in\n\
-           *tigerstyle*)\n\
+           *\"Audit the diff for correctness bugs\"*)\n\
              old_stamp=$(cat '{stamp_file}')\n\
              if LUNE_FLOW_STEP_STAMP=\"$old_stamp\" lune flow report \"stale report from stage 1\"; then\n\
                exit 98\n\
@@ -1698,7 +1703,7 @@ fn a_fake_agent_reporting_a_problem_stops_the_flow_with_its_report() {
     let recorded = fs::read_to_string(&calls).unwrap();
     let review_calls = recorded
         .lines()
-        .filter(|line| line.contains("tigerstyle"))
+        .filter(|line| line.contains("Audit the diff for correctness bugs"))
         .count();
     assert_eq!(
         review_calls, 1,
@@ -1935,9 +1940,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     );
     let def_log = logged(&owned.host);
     assert!(
-        def_log.contains(
-            "stage 2/3 review (skills thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable)"
-        ),
+        def_log.contains("stage 2/3 review (skills correctness-review, state-invariants-review)"),
         "default config review skills must stay intact:\n{def_log}"
     );
     said(&lune(&owned.host, &def, &["flow", "abort"]));
@@ -1976,8 +1979,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         .unwrap_or_else(|| panic!("missing review call for ship-one:\n{log}"));
     assert!(one_review.contains("tigerstyle"), "{one_review}");
     assert!(
-        !one_review.contains("thermo-nuclear-review")
-            && !one_review.contains("make-illegal-states-unrepresentable"),
+        !one_review.contains("Audit the diff for correctness bugs:")
+            && !one_review.contains("Audit the diff for state and invariant flaws:"),
         "ship-one review must only ask for tigerstyle:\n{one_review}"
     );
 
@@ -1992,7 +1995,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         );
     }
     assert!(
-        !three_review.contains("thermo-nuclear-review"),
+        !three_review.contains("Audit the diff for correctness bugs:"),
         "ship-three review must replace defaults:\n{three_review}"
     );
 
@@ -2171,7 +2174,7 @@ case "$prompt" in
   "/thermo-nuclear-review "*)
     printf '%s\n' '## Thermo nuclear' '- retry.rs:1 shift overflow' > "$review_dir/audit-thermo-nuclear-review.md"
     ;;
-  "/my-voice "*)
+  "Triage the review findings for pull request "*)
     printf '%s' "$prompt" > '{triage_prompt}'
     printf '%s\n' 'Triaged summary.' > "$review_dir/findings.incoming.md"
     if [ -f "$review_dir/audit-thermo-nuclear-review.md" ]; then
@@ -2452,13 +2455,13 @@ head_sha=$(cat '{head_file}')
 review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
 printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-own-pr"}}'
 case "$prompt" in
-  "/make-illegal-states-unrepresentable "*)
-    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"# Illegal states\n- bound attempt count"}}]}} }}'
+  *"Audit the diff for correctness bugs:"*)
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"# Correctness\n- shift overflow"}}]}} }}'
     ;;
-  "/thermo-nuclear-review "*)
+  *"Audit the diff for state and invariant flaws:"*)
     mkdir -p "$review_dir"
-    printf '%s\n' '# Thermo nuclear' > "$review_dir/audit-thermo-nuclear-review.md"
-    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"wrote audit-thermo-nuclear-review.md"}}]}} }}'
+    printf '%s\n' '# State invariants' > "$review_dir/audit-state-invariants-review.md"
+    printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"wrote audit-state-invariants-review.md"}}]}} }}'
     ;;
   *"fix-outcomes.incoming.json"*)
     printf '%s\n' "$prompt" >> '{fix_prompts_log}'
@@ -2780,6 +2783,115 @@ async fn followup_finding_files_issue_via_fake_gh_records_url_and_blocks_duplica
         .is_err(),
         "already-filed finding cannot be filed a second time"
     );
+}
+
+#[test]
+fn lune_review_respects_config_review_skills_and_voice_skill_overrides() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, _clone, main, head1) = setup_review_pr_repo(&scratch);
+    let state_dir = scratch.join("fake-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let head_file = state_dir.join("head.sha");
+    fs::write(&head_file, &head1).unwrap();
+    install_fake_review_gh(owned.host.bin(), &state_dir);
+
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[review]\nskills = [\"custom-audit\"]\nvoice_skill = \"initial-voice\"\n",
+    )
+    .unwrap();
+
+    let triage_prompts_log = state_dir.join("triage-prompt.txt");
+    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+head_sha=$(cat '{head_file}')
+review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
+mkdir -p "$review_dir"
+case "$prompt" in
+  "/custom-audit "*)
+    printf '%s\n' '[review]' 'voice_skill = "team-voice"' > '{config}'
+    printf '%s\n' '## Custom audit' '- retry.rs:1 check shift' > "$review_dir/audit-custom-audit.md"
+    ;;
+  "/team-voice "*)
+    printf '%s' "$prompt" > '{triage_prompt}'
+    printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
+    cat > "$review_dir/review.incoming.json" <<JSON
+{{
+  "head_sha": "$head_sha",
+  "summary": "Custom review.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "custom-audit",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "check shift",
+      "body": "mind capping n?"
+    }}
+  ]
+}}
+JSON
+    ;;
+  *)
+    echo "unexpected prompt: $prompt" >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-cfg"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        config = config_dir.join("config.toml").display(),
+        head_file = head_file.display(),
+        lune_state = lune_state_dir.display(),
+        triage_prompt = triage_prompts_log.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let out = said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+        ],
+    ));
+    let worktree = PathBuf::from(out.trim());
+    eventually("configured review flow finishes", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        status.contains("status: reviewed").then_some(status)
+    });
+
+    let review_dir = lune_state_dir
+        .join("reviews")
+        .join("acme")
+        .join("widget")
+        .join("42")
+        .join(&head1);
+    assert!(review_dir.join("audit-custom-audit.md").is_file());
+    assert!(!review_dir.join("audit-correctness-review.md").exists());
+    let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
+    assert!(triage_prompt.starts_with("/team-voice "), "{triage_prompt}");
+    assert!(triage_prompt.contains("`/team-voice`"), "{triage_prompt}");
+    assert!(!triage_prompt.contains("/my-voice"), "{triage_prompt}");
 }
 
 #[test]
