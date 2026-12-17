@@ -219,6 +219,8 @@
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
             ./skills/lune-orchestrator/SKILL.md
+            ./skills/correctness-review/SKILL.md
+            ./skills/state-invariants-review/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];

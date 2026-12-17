@@ -27,7 +27,7 @@ use lune_domain::flows::{
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
     SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
     StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
+    UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -1665,7 +1665,7 @@ impl Actor {
         folder: Rooted,
         harness: FlowHarness,
         review: ReviewContext,
-        review_skills: Option<ReviewSkills>,
+        review_skills: Option<&ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
@@ -1674,8 +1674,8 @@ impl Actor {
             .config
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
-        let skills = review_skills.unwrap_or_else(default_review_skills);
-        let stage_labels: Vec<String> = review_stages_for(&skills, review.has_new_commits())
+        let skills = review_skills.unwrap_or(&self.config.review.skills);
+        let stage_labels: Vec<String> = review_stages_for(skills, review.has_new_commits())
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
             .collect();
@@ -1692,7 +1692,7 @@ impl Actor {
         let queued = self.registry.queued();
         let effects = self
             .registry
-            .start_review(worktree, policy, harness, review, &skills)?;
+            .start_review(worktree, policy, harness, review, skills)?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
@@ -2268,7 +2268,7 @@ impl Actor {
                     folder,
                     harness,
                     review,
-                    review_skills,
+                    review_skills.as_ref(),
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2356,7 +2356,12 @@ impl Actor {
                     flows,
                     defined_flows: self.config.names(),
                     config_warnings: self.warnings(),
-                    flow_defaults: Some(api::FlowDefaults { ship_review_skills }),
+                    flow_defaults: Some(api::FlowDefaults {
+                        ship_review_skills,
+                        review_skills: Some(api::ReviewSkillSelection {
+                            skills: self.config.review.skills.to_api(),
+                        }),
+                    }),
                     github_budget: Some(github::client().snapshot().to_api()),
                 };
                 let _ = answer.send(response);

@@ -79,13 +79,16 @@ lune update [--mux]
   `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
 - `review` opens a pull request's worktree synced to its head, takes the user
   there, and runs one audit step per picked skill (defaulting to
-  `/make-illegal-states-unrepresentable` and `/thermo-nuclear-review`, or a
-  comma-separated list via `--skills`) followed by a triage pass unattended,
-  saving `audit-<skill>.md`, `findings.md`, and `review.json` under lune's
-  state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own
-  PRs, triage skips `/my-voice` and writes fix instructions tagged `fix`,
-  `follow-up`, or `drop`; on others' PRs, triage runs `/my-voice` and writes PR
-  comments tagged `comment`, `follow-up`, or `drop`. When the review finishes,
+  `[review].skills` in `config.toml` or the built-in `correctness-review` and
+  `state-invariants-review` rubrics, or a comma-separated list via `--skills`)
+  followed by a triage pass unattended, saving `audit-<skill>.md`,
+  `findings.md`, and `review.json` under lune's state directory
+  (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own PRs, triage
+  writes fix instructions tagged `fix`, `follow-up`, or `drop`; on others' PRs,
+  triage writes PR comments tagged `comment`, `follow-up`, or `drop` (using
+  `[review].voice_skill` from `config.toml` when set). Lune selects the audits
+  when the review starts and reads the voice setting when triage starts.
+  When the review finishes,
   lune opens a dedicated `Findings` view on that worktree (without stealing
   focus) and notifies you to press `o` to jump straight to it. It refuses an
   empty `--skills` list and never edits the worktree, commits, pushes, or posts
@@ -111,7 +114,8 @@ lune update [--mux]
   review on someone else's PR, luned watches it (stop with **Review => Unwatch**,
   `r u`) and runs follow-up review cycles after author activity: it checks each
   thread you started (`addressed`, `answered`, `ignored`, or `open`), drafts
-  `/my-voice` replies or an ACK, and surfaces them in the `Findings` view.
+  replies or an ACK (using `[review].voice_skill` when set), and surfaces them
+  in the `Findings` view.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
