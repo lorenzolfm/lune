@@ -9,7 +9,7 @@ struct TerminalInput {
     let keystrokes: UInt64
 }
 
-struct Pull: Equatable {
+private struct Overscroll: Equatable {
     let pastTop: CGFloat
     let pastBottom: CGFloat
 }
@@ -99,12 +99,12 @@ struct TerminalScreen: View {
                 } action: { _, updated in
                     visibleRows = updated
                 }
-                .onScrollGeometryChange(for: Pull.self) { geometry in
+                .onScrollGeometryChange(for: Overscroll.self) { geometry in
                     let insets = geometry.contentInsets
                     let down = geometry.contentOffset.y + insets.top
                     let visible = TerminalScreen.visibleHeight(geometry)
                     let lowest = max(geometry.contentSize.height - visible, 0)
-                    return Pull(pastTop: -down, pastBottom: down - lowest)
+                    return Overscroll(pastTop: -down, pastBottom: down - lowest)
                 } action: { _, pull in
                     if let input {
                         pulledTo(pull, scroll: input.scroll)
@@ -235,7 +235,7 @@ struct TerminalScreen: View {
         }
     }
 
-    private func pulledTo(_ pull: Pull, scroll: (Int32) -> Void) {
+    private func pulledTo(_ pull: Overscroll, scroll: (Int32) -> Void) {
         let far = TerminalScreen.pullFar
         if pull.pastTop < far / 2 && pull.pastBottom < far / 2 {
             pulled = false
