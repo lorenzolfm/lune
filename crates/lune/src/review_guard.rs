@@ -452,7 +452,13 @@ impl ReviewGuard {
         match &self.harness {
             HarnessGuard::Claude { disallowed_tools } => {
                 assert_ne!(disallowed_tools, "");
-                command.args(["--disallowedTools", disallowed_tools.as_str()]);
+                command.args([
+                    "--disallowedTools",
+                    disallowed_tools.as_str(),
+                    "--strict-mcp-config",
+                    "--setting-sources",
+                    "user",
+                ]);
             }
             HarnessGuard::Agy { settings_json } => {
                 assert_ne!(settings_json, "");

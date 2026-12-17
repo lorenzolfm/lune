@@ -74,6 +74,9 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
+  An unattended flow that implements a prompt on a branch without a pull
+  request opens it as a draft, so CI waits for the review, and marks it ready
+  for review once land starts. A draft the flow did not open still pauses land.
   After a merge, luned removes the linked worktree, its local branch and its
   sidebar row, clearing ignored build caches such as `target/` with
   `CACHEDIR.TAG`, `node_modules`, `.direnv` and Nix `result` links. It keeps

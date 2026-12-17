@@ -17,8 +17,9 @@ use lune_diff::ribbon::{
 };
 use lune_diff::tree::TreeNode;
 use lune_diff::viewer::{
-    ActiveLayout, LINE_NUMBER_COLS, SPLIT_HARD_MIN_WIDTH, SearchMatcher, SearchMatches,
-    SelectionExcerpt, Viewer, ViewerFocus,
+    ActiveLayout, COMMENT_BATCH_BYTES_MAX, CommentBatch, CommentBuffer, CommentId, CommentSide,
+    InlineComment, LINE_NUMBER_COLS, LOCAL_COMMENTS_MAX, SPLIT_HARD_MIN_WIDTH, SearchMatcher,
+    SearchMatches, SelectionExcerpt, Viewer, ViewerFocus,
 };
 use lune_diff::words::ByteSpan;
 use lune_domain::flows::GitOid;
@@ -35,9 +36,10 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::moonlight;
 use crate::review_findings::{
-    DraftEditor, DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome,
-    LoadedFindings, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp,
-    ReviewMutationOrigin, sanitize_display, short_sha, tag_color, wrap_box_text,
+    CommentDialog, CommentOutcome, DraftEditor, DraftPurpose, EditorOutcome,
+    FindingsUnavailableReason, LoadOutcome, LoadedFindings, LocalDraft, ReviewMutation,
+    ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin, sanitize_display, short_sha,
+    tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
 
@@ -50,6 +52,7 @@ const SIDEBAR_PANE_COLS_MIN: u16 = 74;
 const KITTY_CHUNK_BYTES: usize = 4096;
 
 const _: () = assert!(PATCH_BYTES_MAX == lune_protocol::PATCH_BYTES_MAX);
+const _: () = assert!(COMMENT_BATCH_BYTES_MAX == luned::ANSWER_BYTES_MAX);
 const _: () = assert!(SIDEBAR_WIDTH_COLS < SIDEBAR_PANE_COLS_MIN);
 const _: () = assert!(KITTY_CHUNK_BYTES > 0);
 const _: () = assert!(KITTY_CHUNK_BYTES.is_multiple_of(4));
@@ -175,6 +178,7 @@ pub enum ReviewAction {
         head_sha: GitOid,
         finding_id: FindingId,
     },
+    SendComments(CommentBatch),
     Jump(crate::dashboard::Jump),
 }
 
@@ -289,9 +293,15 @@ enum DisplayRow {
     CommentBox { box_index: usize, line_index: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoxContent {
+    Finding(usize),
+    LocalComment(usize),
+}
+
 #[derive(Clone, Debug)]
 struct RenderedBox {
-    finding_index: usize,
+    content: BoxContent,
     out_of_diff: bool,
     body_lines: Vec<String>,
 }
@@ -314,11 +324,13 @@ struct DisplayCacheKey {
     active_layout: ActiveLayout,
     diff_width: u16,
     findings_revision: u64,
+    comments_revision: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 struct DisplayPlan {
     anchors: Vec<FindingAnchor>,
+    comment_anchors: Vec<FindingAnchor>,
     rows: Vec<DisplayRow>,
     boxes: Vec<RenderedBox>,
     diff_to_display: Vec<usize>,
@@ -331,6 +343,8 @@ pub struct ReviewPane {
     head_oid: Option<GitOid>,
     findings: FindingsState,
     findings_revision: u64,
+    local_comments: CommentBuffer,
+    local_editor: Option<CommentDialog>,
     display_scroll: usize,
     last_area: Rect,
     tree_scroll: usize,
@@ -346,11 +360,28 @@ impl ReviewPane {
             head_oid: None,
             findings: FindingsState::Unavailable(FindingsUnavailableReason::NoReviewYet),
             findings_revision: 0,
+            local_comments: CommentBuffer::new(),
+            local_editor: None,
             display_scroll: 0,
             last_area: Rect::default(),
             tree_scroll: 0,
             cached_plan: None,
             cached_ribbon: None,
+        }
+    }
+
+    #[must_use]
+    pub fn local_comments(&self) -> &CommentBuffer {
+        &self.local_comments
+    }
+
+    pub fn set_local_comments(&mut self, comments: CommentBuffer) {
+        if !self.local_comments.same_snapshot(&comments) {
+            if matches!(self.local_editor, Some(CommentDialog::Browse { .. })) {
+                self.local_editor = None;
+            }
+            self.local_comments = comments;
+            self.invalidate_plan();
         }
     }
 
@@ -729,10 +760,11 @@ impl ReviewPane {
     }
 
     fn has_modal(&self) -> bool {
-        matches!(
-            &self.findings,
-            FindingsState::Loaded(state) if state.editor.is_some()
-        )
+        self.local_editor.is_some()
+            || matches!(
+                &self.findings,
+                FindingsState::Loaded(state) if state.editor.is_some()
+            )
     }
 
     #[must_use]
@@ -741,6 +773,9 @@ impl ReviewPane {
     }
 
     pub fn paste(&mut self, text: &str) -> bool {
+        if let Some(local) = &mut self.local_editor {
+            return local.paste(text);
+        }
         if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
         {
@@ -771,7 +806,12 @@ impl ReviewPane {
         }
     }
 
+    #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> ReviewAction {
+        self.key_with_capacity(key, true)
+    }
+
+    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> ReviewAction {
         if key.kind == KeyEventKind::Release {
             return ReviewAction::None;
         }
@@ -781,7 +821,7 @@ impl ReviewPane {
             self.sync_geometry(self.last_area)
         };
         if self.has_modal() {
-            return self.modal_key(key, body);
+            return self.modal_key(key, body, has_capacity);
         }
         if self.is_searching() {
             return self.search_key(key, body);
@@ -796,6 +836,10 @@ impl ReviewPane {
         let half_page = viewport.div_ceil(2);
         let last_area = self.last_area;
 
+        if key.code == KeyCode::Char('C') && (bare || shift) {
+            self.local_editor = CommentDialog::browse(&self.local_comments);
+            return ReviewAction::None;
+        }
         let in_diff = matches!(
             &self.state,
             PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused() && !viewer.is_selecting()
@@ -816,13 +860,39 @@ impl ReviewPane {
                     return ReviewAction::None;
                 }
                 KeyCode::Char('i') if bare => {
+                    if self.current_finding_id().is_some() {
+                        return self.open_edit_for_current();
+                    }
+                    if self.open_edit_local_comment_at_cursor() {
+                        return ReviewAction::None;
+                    }
                     return self.open_edit_for_current();
+                }
+                KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
+                    self.delete_local_comment_at_cursor(body);
+                    return ReviewAction::None;
                 }
                 KeyCode::Char('x') if bare => {
                     return self.toggle_pick_for_current();
                 }
                 KeyCode::Char('a') if bare => {
                     return self.act_on_picked();
+                }
+                _ => {}
+            }
+        }
+
+        let can_comment = matches!(
+            &self.state,
+            PaneState::Loaded { viewer, .. } if !viewer.is_tree_focused()
+        );
+        if can_comment {
+            match key.code {
+                KeyCode::Char('c') if bare => {
+                    return self.open_new_local_comment_editor();
+                }
+                KeyCode::Char('S') if (shift || bare) && key.kind == KeyEventKind::Press => {
+                    return self.send_local_comments();
                 }
                 _ => {}
             }
@@ -971,7 +1041,21 @@ impl ReviewPane {
         ReviewAction::None
     }
 
-    fn modal_key(&mut self, key: &KeyEvent, _body: Rect) -> ReviewAction {
+    fn modal_key(&mut self, key: &KeyEvent, body: Rect, has_capacity: bool) -> ReviewAction {
+        if let Some(local) = &mut self.local_editor {
+            match local.key(key, &mut self.local_comments, has_capacity) {
+                CommentOutcome::Continue => {}
+                CommentOutcome::Cancel => self.local_editor = None,
+                CommentOutcome::Changed => {
+                    self.local_editor = None;
+                    self.invalidate_plan();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
+                    }
+                }
+            }
+            return ReviewAction::None;
+        }
         let mut editor = {
             let FindingsState::Loaded(state) = &mut self.findings else {
                 return ReviewAction::None;
@@ -1150,28 +1234,115 @@ impl ReviewPane {
         }
     }
 
+    fn open_new_local_comment_editor(&mut self) -> ReviewAction {
+        if self.local_comments.len() >= LOCAL_COMMENTS_MAX {
+            return ReviewAction::Notice(format!(
+                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or Delete to delete"
+            ));
+        }
+        let PaneState::Loaded { viewer, .. } = &mut self.state else {
+            return ReviewAction::None;
+        };
+        let Some(anchor) = viewer.selected_comment_anchor() else {
+            return ReviewAction::Notice("select a diff line to add a comment".to_owned());
+        };
+        viewer.clear_select();
+        self.local_editor = Some(CommentDialog::draft(LocalDraft::Create(anchor)));
+        ReviewAction::None
+    }
+
+    fn current_local_comment_id(&self) -> Option<CommentId> {
+        let PaneState::Loaded { viewer, .. } = &self.state else {
+            return None;
+        };
+        if self.local_comments.is_empty() {
+            return None;
+        }
+        let cursor = viewer.cursor();
+        let anchors = self.current_local_anchors(viewer);
+        for (idx, anchor) in anchors.iter().enumerate() {
+            if anchor.diff_row() == Some(cursor) {
+                return self
+                    .local_comments
+                    .comments()
+                    .get(idx)
+                    .map(InlineComment::id);
+            }
+        }
+        None
+    }
+
+    fn current_local_anchors(&self, viewer: &Viewer) -> Vec<FindingAnchor> {
+        if let PaneState::Loaded { revision, .. } = &self.state
+            && let Some((key, plan)) = &self.cached_plan
+            && key.diff_revision == *revision
+            && key.active_layout == viewer.active_layout()
+            && key.comments_revision == self.local_comments.revision()
+        {
+            return plan.comment_anchors.clone();
+        }
+        anchor_local_comments(viewer, self.local_comments.comments())
+    }
+
+    fn open_edit_local_comment_at_cursor(&mut self) -> bool {
+        let Some(id) = self.current_local_comment_id() else {
+            return false;
+        };
+        let Some(comment) = self.local_comments.get(id) else {
+            return false;
+        };
+        self.local_editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
+        true
+    }
+
+    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> bool {
+        let Some(id) = self.current_local_comment_id() else {
+            return false;
+        };
+        if !self.local_comments.delete(id) {
+            return false;
+        }
+        self.invalidate_plan();
+        if !body.is_empty() {
+            self.keep_display_visible(body, None);
+        }
+        true
+    }
+
+    fn send_local_comments(&self) -> ReviewAction {
+        match self.local_comments.format_batch(luned::ANSWER_BYTES_MAX) {
+            Ok(batch) => ReviewAction::SendComments(batch),
+            Err(err) => ReviewAction::Notice(err.to_string()),
+        }
+    }
+
     fn ensure_display_plan(&mut self, diff_width: u16) -> Option<&DisplayPlan> {
-        let (
-            PaneState::Loaded {
-                viewer, revision, ..
-            },
-            FindingsState::Loaded(state),
-        ) = (&self.state, &self.findings)
+        let PaneState::Loaded {
+            viewer, revision, ..
+        } = &self.state
         else {
             return None;
         };
+        let loaded = match &self.findings {
+            FindingsState::Loaded(state) => Some(&state.loaded),
+            _ => None,
+        };
+        if loaded.is_none() && self.local_comments.is_empty() {
+            return None;
+        }
         let key = DisplayCacheKey {
             diff_revision: *revision,
             active_layout: viewer.active_layout(),
             diff_width,
             findings_revision: self.findings_revision,
+            comments_revision: self.local_comments.revision(),
         };
         let hit = self
             .cached_plan
             .as_ref()
             .is_some_and(|(cached_key, _)| *cached_key == key);
         if !hit {
-            let plan = build_display_plan(viewer, &state.loaded, diff_width);
+            let plan = build_display_plan(viewer, loaded, &self.local_comments, diff_width);
             self.cached_plan = Some((key, plan));
         }
         self.cached_plan.as_ref().map(|(_, plan)| plan)
@@ -1325,7 +1496,7 @@ impl ReviewPane {
             PaneState::Loaded { viewer, .. } => (viewer.cursor(), viewer.scroll()),
             PaneState::Loading | PaneState::Failed { .. } => return,
         };
-        if !matches!(self.findings, FindingsState::Loaded(_)) {
+        if !matches!(self.findings, FindingsState::Loaded(_)) && self.local_comments.is_empty() {
             self.display_scroll = viewer_scroll;
             return;
         }
@@ -1348,7 +1519,20 @@ impl ReviewPane {
                 .map_or(box_start, |d| d.min(box_start));
             (diff_start, box_end.saturating_sub(1).max(diff_start))
         } else if let Some(&disp) = plan.diff_to_display.get(cursor) {
-            (disp, disp)
+            let end = if plan
+                .comment_anchors
+                .iter()
+                .any(|anchor| anchor.diff_row() == Some(cursor))
+            {
+                plan.diff_to_display
+                    .get(cursor + 1)
+                    .copied()
+                    .unwrap_or(plan.rows.len())
+                    .saturating_sub(1)
+            } else {
+                disp
+            };
+            (disp, end)
         } else {
             (0, 0)
         };
@@ -1438,7 +1622,14 @@ impl ReviewPane {
                         match plan.rows.get(disp_index).copied() {
                             Some(DisplayRow::Diff(diff_row)) => Some(Ok(diff_row)),
                             Some(DisplayRow::CommentBox { box_index, .. }) => {
-                                Some(Err(plan.boxes[box_index].finding_index))
+                                match plan.boxes[box_index].content {
+                                    BoxContent::Finding(idx) => Some(Err(idx)),
+                                    BoxContent::LocalComment(idx) => plan
+                                        .comment_anchors
+                                        .get(idx)
+                                        .and_then(|a| a.diff_row())
+                                        .map(Ok),
+                                }
                             }
                             None => None,
                         }
@@ -1552,12 +1743,12 @@ impl ReviewPane {
         let banner = (area.height >= 3).then(|| self.findings_banner()).flatten();
         let has_selected_strip = self.selected_non_box_finding().is_some() && area.height >= 4;
         let (tree_area, diff_area, _) = self.sync_geometry(area);
-        let width_changed = self
-            .cached_plan
-            .as_ref()
-            .is_some_and(|(key, _)| key.diff_width != diff_area.width);
+        let needs_scroll_update = self.cached_plan.as_ref().map_or_else(
+            || !self.local_comments.is_empty(),
+            |(key, _)| key.diff_width != diff_area.width,
+        );
         let _ = self.ensure_display_plan(diff_area.width);
-        if width_changed {
+        if needs_scroll_update {
             self.keep_display_visible(diff_area, None);
         }
 
@@ -1615,7 +1806,14 @@ impl ReviewPane {
             } => {
                 let viewport = usize::from(diff_area.height).max(1);
                 viewer.keep_visible(viewport);
-                draw_header(buffer, header, viewer, stale.as_deref(), &self.findings);
+                draw_header(
+                    buffer,
+                    header,
+                    viewer,
+                    stale.as_deref(),
+                    &self.findings,
+                    self.local_comments.len(),
+                );
                 if !tree_area.is_empty() {
                     let tree_height = usize::from(tree_area.height).max(1);
                     if viewer.tree_cursor() < self.tree_scroll {
@@ -1651,20 +1849,24 @@ impl ReviewPane {
                         );
                     }
                     None
-                } else if has_boxes
-                    && let (Some(plan), FindingsState::Loaded(state)) =
-                        (cached_plan, &self.findings)
-                {
+                } else if has_boxes && let Some(plan) = cached_plan {
                     let scroll_max = plan.rows.len().saturating_sub(viewport);
                     self.display_scroll = self.display_scroll.min(scroll_max);
+                    let (loaded_findings, selected_finding) = match &self.findings {
+                        FindingsState::Loaded(state) => {
+                            (Some(&state.loaded), state.selected_finding.as_ref())
+                        }
+                        _ => (None, None),
+                    };
                     draw_with_comment_boxes(
                         buffer,
                         diff_area,
                         viewer,
-                        &state.loaded,
+                        loaded_findings,
+                        &self.local_comments,
                         plan,
                         self.display_scroll,
-                        state.selected_finding.as_ref(),
+                        selected_finding,
                         focused,
                     );
                     None
@@ -1703,7 +1905,9 @@ impl ReviewPane {
             draw_hints(buffer, footer, HintMode::of(&self.state, findings_context));
         }
 
-        if let FindingsState::Loaded(state) = &mut self.findings
+        if let Some(local) = &mut self.local_editor {
+            local.draw(buffer, area);
+        } else if let FindingsState::Loaded(state) = &mut self.findings
             && let Some(editor) = &mut state.editor
         {
             editor.draw(buffer, area);
@@ -1969,15 +2173,189 @@ fn shows_inline_box(finding: &ReviewFinding) -> bool {
         || finding.not_fixed_reason().is_some()
 }
 
-fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16) -> DisplayPlan {
-    let anchors = anchor_findings(viewer, loaded.report.findings());
-    assert_eq!(anchors.len(), loaded.report.findings().len());
+fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<FindingAnchor> {
+    let file_count = viewer.patch().files.len();
+    let path_to_file: HashMap<&str, usize> = viewer
+        .patch()
+        .files
+        .iter()
+        .enumerate()
+        .map(|(file_index, file)| (file.path().as_str(), file_index))
+        .collect();
+    let old_path_to_file: HashMap<&str, usize> = viewer
+        .patch()
+        .files
+        .iter()
+        .enumerate()
+        .filter_map(|(file_index, file)| {
+            file.change.old_path().map(|old| (old.as_str(), file_index))
+        })
+        .collect();
+
+    let mut comment_file: Vec<Option<usize>> = Vec::with_capacity(comments.len());
+    let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); file_count];
+    let mut line_rows: Vec<Option<usize>> = vec![None; comments.len()];
+    let mut file_headers: Vec<Option<usize>> = vec![None; file_count];
+
+    for (idx, comment) in comments.iter().enumerate() {
+        let anchor = comment.anchor();
+        let file_index = path_to_file
+            .get(anchor.path().as_str())
+            .copied()
+            .or_else(|| {
+                (anchor.side() == CommentSide::Left)
+                    .then(|| old_path_to_file.get(anchor.path().as_str()).copied())
+                    .flatten()
+            });
+        comment_file.push(file_index);
+        if let Some(file_index) = file_index {
+            by_file[file_index].push(idx);
+        }
+    }
+
+    match viewer.active_layout() {
+        ActiveLayout::Split => {
+            for (row_idx, row) in viewer.split().rows.iter().enumerate() {
+                match row {
+                    SplitLine::FileHeader { file } => {
+                        if let Some(slot) = file_headers.get_mut(*file) {
+                            slot.get_or_insert(row_idx);
+                        }
+                    }
+                    SplitLine::Pair(pair) => {
+                        if let Some(right) = pair.right()
+                            && let Some(line_num) = right.line_number()
+                            && let Some(indices) = by_file.get(right.file_index())
+                        {
+                            for &idx in indices {
+                                let anchor = comments[idx].anchor();
+                                if anchor.side() == CommentSide::Right
+                                    && line_num == anchor.lines().end()
+                                {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                            }
+                        }
+                        if let Some(left) = pair.left()
+                            && let Some(line_num) = left.line_number()
+                            && let Some(indices) = by_file.get(left.file_index())
+                        {
+                            for &idx in indices {
+                                let anchor = comments[idx].anchor();
+                                if anchor.side() == CommentSide::Left
+                                    && line_num == anchor.lines().end()
+                                {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                            }
+                        }
+                    }
+                    SplitLine::BinaryNotice { .. } => {}
+                }
+            }
+        }
+        ActiveLayout::Unified => {
+            for (row_idx, row) in viewer.unified().rows.iter().enumerate() {
+                match row {
+                    UnifiedRow::FileHeader { file } => {
+                        if let Some(slot) = file_headers.get_mut(*file) {
+                            slot.get_or_insert(row_idx);
+                        }
+                    }
+                    UnifiedRow::Added { new_line, at } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let anchor = comments[idx].anchor();
+                                if anchor.side() == CommentSide::Right
+                                    && *new_line == anchor.lines().end()
+                                {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                            }
+                        }
+                    }
+                    UnifiedRow::Deleted { old_line, at } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let anchor = comments[idx].anchor();
+                                if anchor.side() == CommentSide::Left
+                                    && *old_line == anchor.lines().end()
+                                {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                            }
+                        }
+                    }
+                    UnifiedRow::Context {
+                        old_line,
+                        new_line,
+                        at,
+                    } => {
+                        if let Some(indices) = by_file.get(at.file()) {
+                            for &idx in indices {
+                                let anchor = comments[idx].anchor();
+                                let line_num = match anchor.side() {
+                                    CommentSide::Right => *new_line,
+                                    CommentSide::Left => *old_line,
+                                };
+                                if line_num == anchor.lines().end() {
+                                    line_rows[idx].get_or_insert(row_idx);
+                                }
+                            }
+                        }
+                    }
+                    UnifiedRow::HunkHeader { .. } | UnifiedRow::BinaryNotice { .. } => {}
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(comments.len());
+    for idx in 0..comments.len() {
+        let anchor = match comment_file[idx] {
+            None => FindingAnchor::OffDiffUnattached,
+            Some(file_index) => match line_rows[idx] {
+                Some(diff_row) => FindingAnchor::InDiff {
+                    diff_row,
+                    start_in_diff: true,
+                },
+                None => match file_headers[file_index] {
+                    Some(diff_row) => FindingAnchor::OffDiffInFile { diff_row },
+                    None => FindingAnchor::OffDiffUnattached,
+                },
+            },
+        };
+        out.push(anchor);
+    }
+    assert_eq!(out.len(), comments.len());
+    out
+}
+
+fn build_display_plan(
+    viewer: &Viewer,
+    loaded: Option<&LoadedFindings>,
+    local_comments: &CommentBuffer,
+    diff_width: u16,
+) -> DisplayPlan {
+    let findings = loaded.map_or(&[][..], |it| it.report.findings());
+    let anchors = if findings.is_empty() {
+        Vec::new()
+    } else {
+        anchor_findings(viewer, findings)
+    };
+    assert_eq!(anchors.len(), findings.len());
+    let comment_anchors = if local_comments.is_empty() {
+        Vec::new()
+    } else {
+        anchor_local_comments(viewer, local_comments.comments())
+    };
+    assert_eq!(comment_anchors.len(), local_comments.len());
     let inner_cols = comment_box_text_cols(diff_width);
     let mut boxes = Vec::new();
     let mut unattached = Vec::new();
     let mut by_diff_row: Vec<Vec<usize>> = vec![Vec::new(); viewer.row_count()];
 
-    for (idx, finding) in loaded.report.findings().iter().enumerate() {
+    for (idx, finding) in findings.iter().enumerate() {
         if !shows_inline_box(finding) {
             continue;
         }
@@ -1985,7 +2363,7 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
         let body_lines = wrap_box_text(text, inner_cols);
         let box_index = boxes.len();
         boxes.push(RenderedBox {
-            finding_index: idx,
+            content: BoxContent::Finding(idx),
             out_of_diff: anchors[idx].is_out_of_diff(),
             body_lines,
         });
@@ -2001,9 +2379,29 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
         }
     }
 
+    for (idx, comment) in local_comments.comments().iter().enumerate() {
+        let body_lines = wrap_box_text(comment.body(), inner_cols);
+        let box_index = boxes.len();
+        boxes.push(RenderedBox {
+            content: BoxContent::LocalComment(idx),
+            out_of_diff: comment_anchors[idx].is_out_of_diff(),
+            body_lines,
+        });
+        match comment_anchors[idx] {
+            FindingAnchor::OffDiffUnattached => unattached.push(box_index),
+            FindingAnchor::InDiff { diff_row, .. } | FindingAnchor::OffDiffInFile { diff_row } => {
+                if let Some(slot) = by_diff_row.get_mut(diff_row) {
+                    slot.push(box_index);
+                } else {
+                    unattached.push(box_index);
+                }
+            }
+        }
+    }
+
     let mut rows = Vec::with_capacity(viewer.row_count() + boxes.len() * 4);
     let mut diff_to_display = vec![0usize; viewer.row_count()];
-    let mut finding_box_span = vec![None; loaded.report.findings().len()];
+    let mut finding_box_span = vec![None; findings.len()];
 
     for box_index in unattached {
         let start = rows.len();
@@ -2014,7 +2412,9 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
                 line_index,
             });
         }
-        finding_box_span[boxes[box_index].finding_index] = Some((start, rows.len()));
+        if let BoxContent::Finding(finding_index) = boxes[box_index].content {
+            finding_box_span[finding_index] = Some((start, rows.len()));
+        }
     }
 
     for (diff_row, attached) in by_diff_row.into_iter().enumerate() {
@@ -2029,15 +2429,18 @@ fn build_display_plan(viewer: &Viewer, loaded: &LoadedFindings, diff_width: u16)
                     line_index,
                 });
             }
-            finding_box_span[boxes[box_index].finding_index] = Some((start, rows.len()));
+            if let BoxContent::Finding(finding_index) = boxes[box_index].content {
+                finding_box_span[finding_index] = Some((start, rows.len()));
+            }
         }
     }
 
     assert_eq!(diff_to_display.len(), viewer.row_count());
-    assert_eq!(finding_box_span.len(), loaded.report.findings().len());
+    assert_eq!(finding_box_span.len(), findings.len());
     assert!(rows.len() >= viewer.row_count());
     DisplayPlan {
         anchors,
+        comment_anchors,
         rows,
         boxes,
         diff_to_display,
@@ -2058,6 +2461,7 @@ fn draw_header(
     viewer: &Viewer,
     stale: Option<&str>,
     findings: &FindingsState,
+    local_comment_count: usize,
 ) {
     let bg = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(bg));
@@ -2099,6 +2503,20 @@ fn draw_header(
         format!("  · {files} files · {seen}/{files} ✓ · [{mode}]"),
         Style::new().fg(moonlight::MUTE).bg(bg),
     ));
+    if local_comment_count > 0 {
+        let word = if local_comment_count == 1 {
+            "note"
+        } else {
+            "notes"
+        };
+        spans.push(Span::styled(
+            format!(" · {local_comment_count} {word} (C list · S send)"),
+            Style::new()
+                .fg(moonlight::CYAN)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     match findings {
         FindingsState::Loaded(findings_state) => {
             let counts = findings_state.loaded.counts();
@@ -2270,23 +2688,23 @@ fn draw_hints(buffer: &mut Buffer, area: Rect, mode: HintMode<'_>) {
             ACCENT,
         ),
         HintMode::Visual => (
-            " VISUAL · j/k extend · e explain · ? ask · Esc clear",
+            " VISUAL · j/k extend · c comment · e explain · ? ask · Esc clear",
             moonlight::MAUVE,
         ),
         HintMode::Normal(ReviewFindingsContext::OnFinding) => (
-            " )/( finding · F findings · x pick · i edit · a act · ]/[ hunk · }/{ file · e explain · ? ask · dd close",
+            " )/( finding · F findings · x pick · i edit · a act · c comment · S send · ]/[ hunk · }/{ file · e explain · ? ask · dd close",
             moonlight::MUTE,
         ),
         HintMode::Normal(ReviewFindingsContext::Findings) => (
-            " )/( finding · F findings · a act · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · dd close",
+            " )/( finding · F findings · a act · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · dd close",
             moonlight::MUTE,
         ),
         HintMode::Normal(ReviewFindingsContext::SummaryOnly) => (
-            " F findings · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · s split · f files · m viewed · dd close",
+            " F findings · c comment · S send · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · s split · f files · m viewed · dd close",
             moonlight::MUTE,
         ),
         HintMode::Normal(ReviewFindingsContext::None) => (
-            " F findings · j/k move · ]/[ hunk · }/{ file · v select · e explain · ? ask · s split · f files · m viewed · / search · dd close",
+            " c comment · i edit · Del delete · C list · S send · v select · j/k move · ]/[ hunk · }/{ file · e explain · ? ask · s split · f files · / search · dd close",
             moonlight::MUTE,
         ),
     };
@@ -2553,7 +2971,8 @@ fn draw_with_comment_boxes(
     buffer: &mut Buffer,
     area: Rect,
     viewer: &Viewer,
-    loaded: &LoadedFindings,
+    loaded: Option<&LoadedFindings>,
+    local_comments: &CommentBuffer,
     plan: &DisplayPlan,
     display_scroll: usize,
     selected_finding: Option<&FindingId>,
@@ -2637,17 +3056,42 @@ fn draw_with_comment_boxes(
             } => {
                 assert!(box_index < plan.boxes.len());
                 let rendered = &plan.boxes[box_index];
-                assert!(rendered.finding_index < loaded.report.findings().len());
-                let finding = &loaded.report.findings()[rendered.finding_index];
-                let is_selected = selected_finding.is_some_and(|id| id == finding.id());
-                draw_comment_box_line(
-                    buffer,
-                    Rect::new(area.x, y, area.width, 1),
-                    finding,
-                    rendered,
-                    line_index,
-                    is_selected && focused,
-                );
+                match rendered.content {
+                    BoxContent::Finding(finding_index) => {
+                        if let Some(loaded) = loaded
+                            && let Some(finding) = loaded.report.findings().get(finding_index)
+                        {
+                            let is_selected = selected_finding.is_some_and(|id| id == finding.id());
+                            draw_comment_box_line(
+                                buffer,
+                                Rect::new(area.x, y, area.width, 1),
+                                finding,
+                                rendered,
+                                line_index,
+                                is_selected && focused,
+                            );
+                        }
+                    }
+                    BoxContent::LocalComment(comment_index) => {
+                        if let Some(comment) = local_comments.comments().get(comment_index) {
+                            let active = focused
+                                && !viewer.is_tree_focused()
+                                && plan
+                                    .comment_anchors
+                                    .get(comment_index)
+                                    .and_then(|anchor| anchor.diff_row())
+                                    == Some(viewer.cursor());
+                            draw_local_comment_box_line(
+                                buffer,
+                                Rect::new(area.x, y, area.width, 1),
+                                comment,
+                                rendered,
+                                line_index,
+                                active,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -3033,6 +3477,125 @@ fn draw_comment_box_line(
         let line = Line::from(vec![
             Span::styled("│ ", border_style),
             Span::styled(shown, Style::new().fg(text_fg).bg(bg)),
+            Span::styled(" ".repeat(pad), Style::new().bg(bg)),
+            Span::styled(" │", border_style),
+        ]);
+        buffer.set_line(box_x, row_area.y, &line, box_w);
+    }
+}
+
+fn draw_local_comment_box_line(
+    buffer: &mut Buffer,
+    row_area: Rect,
+    comment: &InlineComment,
+    rendered: &RenderedBox,
+    line_index: usize,
+    active: bool,
+) {
+    assert!(line_index < rendered.height());
+    if row_area.width < 6 {
+        return;
+    }
+    let (box_x, box_w) = if row_area.width >= 8 {
+        (row_area.x + 1, row_area.width - 2)
+    } else {
+        (row_area.x, row_area.width)
+    };
+    let box_rect = Rect::new(box_x, row_area.y, box_w, 1);
+    let bg = moonlight::SURFACE;
+    let border_fg = if active {
+        ACCENT
+    } else if rendered.out_of_diff {
+        moonlight::YELLOW
+    } else {
+        moonlight::CYAN
+    };
+    let border_style = if active {
+        Style::new()
+            .fg(border_fg)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().fg(border_fg).bg(bg)
+    };
+    fill_row(buffer, box_rect, Style::new().bg(bg));
+    let inner_width = usize::from(box_w).saturating_sub(2);
+    let last_line = rendered.height().saturating_sub(1);
+
+    if line_index == 0 {
+        let title = format!(
+            " [note] {} · {}",
+            comment.id(),
+            comment.anchor().location_label()
+        );
+        let badge = if rendered.out_of_diff {
+            " ⚠ line not in diff"
+        } else {
+            ""
+        };
+        let badge_width = badge.width();
+        let title_room = inner_width.saturating_sub(badge_width + 3);
+        let shown_title = sidebar::cut(&title, title_room);
+        let used = 1 + shown_title.width() + badge_width + 1;
+        let fill_dashes = inner_width.saturating_sub(used);
+
+        let mut spans = vec![
+            Span::styled("╭─", border_style),
+            Span::styled(
+                shown_title,
+                Style::new()
+                    .fg(if active { ACCENT } else { moonlight::TEXT })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !badge.is_empty() {
+            spans.push(Span::styled(
+                badge,
+                Style::new()
+                    .fg(moonlight::YELLOW)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(" ", Style::new().bg(bg)));
+        if fill_dashes > 0 {
+            spans.push(Span::styled("─".repeat(fill_dashes), border_style));
+        }
+        spans.push(Span::styled("╮", border_style));
+        buffer.set_line(box_x, row_area.y, &Line::from(spans), box_w);
+    } else if line_index == last_line {
+        let hint = if active {
+            " i edit · Del delete · C list · S send "
+        } else {
+            ""
+        };
+        let line = if !hint.is_empty() && inner_width >= hint.width() + 2 {
+            let right_dashes = inner_width.saturating_sub(hint.width() + 1);
+            Line::from(vec![
+                Span::styled("╰─", border_style),
+                Span::styled(hint, Style::new().fg(moonlight::MUTE).bg(bg)),
+                Span::styled("─".repeat(right_dashes), border_style),
+                Span::styled("╯", border_style),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled("╰", border_style),
+                Span::styled("─".repeat(inner_width), border_style),
+                Span::styled("╯", border_style),
+            ])
+        };
+        buffer.set_line(box_x, row_area.y, &line, box_w);
+    } else {
+        let body_idx = line_index - 1;
+        let text = rendered.body_lines.get(body_idx).map_or("", String::as_str);
+        let text_room = inner_width.saturating_sub(2);
+        assert_eq!(text_room, comment_box_text_cols(row_area.width));
+        let shown = sidebar::cut(text, text_room);
+        let pad = text_room.saturating_sub(shown.width());
+        let line = Line::from(vec![
+            Span::styled("│ ", border_style),
+            Span::styled(shown, Style::new().fg(moonlight::TEXT).bg(bg)),
             Span::styled(" ".repeat(pad), Style::new().bg(bg)),
             Span::styled(" │", border_style),
         ]);
@@ -4345,13 +4908,15 @@ diff --git a/src/lib.rs b/src/lib.rs
         let columns = SplitColumns::of(diff_area);
         let mut non_empty_cells = 0usize;
 
+        let empty_comments = CommentBuffer::new();
         for display_scroll in 0..plan.rows.len() {
             let mut buf = Buffer::empty(diff_area);
             draw_with_comment_boxes(
                 &mut buf,
                 diff_area,
                 viewer,
-                &findings_state.loaded,
+                Some(&findings_state.loaded),
+                &empty_comments,
                 plan,
                 display_scroll,
                 None,
@@ -4429,7 +4994,8 @@ diff --git a/src/lib.rs b/src/lib.rs
             &mut comment_only_buf,
             comment_only_area,
             viewer,
-            &findings_state.loaded,
+            Some(&findings_state.loaded),
+            &empty_comments,
             plan,
             comment_scroll,
             None,
@@ -4440,5 +5006,88 @@ diff --git a/src/lib.rs b/src/lib.rs
             comment_screen.contains("╭─") && comment_screen.contains("f_off"),
             "comment-box-only viewport still draws the box:\n{comment_screen}"
         );
+    }
+
+    #[test]
+    fn local_inline_comments_author_render_edit_delete_and_send_batch() {
+        let raw = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1,3 +1,4 @@\n\
+ fn demo() {\n\
+-    old_call();\n\
++    new_call();\n\
++    second_call();\n\
+ }\n";
+        let read = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("feat".to_owned()).unwrap(),
+            raw.to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let mut pane = ReviewPane::loading();
+        let _ = pane.loaded(
+            Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            NonZeroU64::new(1).unwrap(),
+        );
+        let area = Rect::new(0, 0, 110, 22);
+        let mut buf = Buffer::empty(area);
+        let _ = pane.draw(&mut buf, area, true, None);
+
+        let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        let shift = |code: KeyCode| KeyEvent::new(code, KeyModifiers::SHIFT);
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+        assert!(matches!(
+            pane.key(&shift(KeyCode::Char('S'))),
+            ReviewAction::Notice(_)
+        ));
+
+        pane.key(&press(KeyCode::Char('j')));
+        pane.key(&press(KeyCode::Char('j')));
+        pane.key(&press(KeyCode::Char('j')));
+        pane.key(&press(KeyCode::Char('c')));
+        assert!(pane.is_capturing_keys());
+        assert!(pane.paste("Handle error path here"));
+        pane.key(&ctrl_s);
+        assert!(!pane.is_capturing_keys());
+        assert_eq!(pane.local_comments().len(), 1);
+
+        let mut buf = Buffer::empty(area);
+        let _ = pane.draw(&mut buf, area, true, None);
+        let screen = buffer_text(&buf, area);
+        assert!(screen.contains("╭─"), "expected rounded box:\n{screen}");
+        assert!(
+            screen.contains("[note] C1"),
+            "expected [note] C1 badge:\n{screen}"
+        );
+        assert!(
+            screen.contains("Handle error path here"),
+            "expected comment body:\n{screen}"
+        );
+
+        pane.key(&press(KeyCode::Char('i')));
+        assert!(pane.is_capturing_keys());
+        assert!(pane.paste(" please"));
+        pane.key(&ctrl_s);
+        assert_eq!(
+            pane.local_comments().comments()[0].body(),
+            "Handle error path here please"
+        );
+
+        let action = pane.key(&shift(KeyCode::Char('S')));
+        let ReviewAction::SendComments(batch) = action else {
+            panic!("expected ReviewAction::SendComments, got {action:?}");
+        };
+        assert_eq!(batch.snapshot().len(), 1);
+        assert!(batch.prompt().contains("src/lib.rs"));
+        assert!(batch.prompt().contains("Handle error path here please"));
+
+        pane.key(&press(KeyCode::Char('d')));
+        assert_eq!(pane.local_comments().len(), 1);
+        pane.key(&press(KeyCode::Delete));
+        assert!(pane.local_comments().is_empty());
     }
 }

@@ -7,7 +7,6 @@ use tonic::{Code, Status};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusals {
     Changes,
-    Filings,
     Others,
 }
 
@@ -16,7 +15,6 @@ impl Refusals {
     pub const fn scope(self) -> RefusalScope {
         match self {
             Refusals::Changes => RefusalScope::Changes,
-            Refusals::Filings => RefusalScope::Filings,
             Refusals::Others => RefusalScope::Others,
         }
     }
@@ -31,12 +29,6 @@ impl Refusals {
                 Code::Aborted,
                 Code::NotFound,
                 Code::AlreadyExists,
-                Code::Unimplemented,
-            ],
-            Refusals::Filings => &[
-                Code::InvalidArgument,
-                Code::FailedPrecondition,
-                Code::PermissionDenied,
                 Code::Unimplemented,
             ],
             Refusals::Others => &[
@@ -434,20 +426,13 @@ mod tests {
             matches!(stale, Unanswered::Refused { .. }),
             "a seen list that changed since"
         );
-        for refusals in [Refusals::Filings, Refusals::Others] {
-            let read = Unanswered::of(&aborted(), refusals);
-            assert!(matches!(read, Unanswered::InDoubt { .. }), "{refusals:?}");
-        }
-        let unfiled = Unanswered::of(&Status::not_found("far went"), Refusals::Filings);
-        assert!(
-            matches!(unfiled, Unanswered::InDoubt { .. }),
-            "the bridge may have filed it"
-        );
+        let read = Unanswered::of(&aborted(), Refusals::Others);
+        assert!(matches!(read, Unanswered::InDoubt { .. }));
     }
 
     #[test]
     fn codes_list_agrees_with_shared_refusal_scope_and_includes_permission_denied() {
-        for refusals in [Refusals::Changes, Refusals::Filings, Refusals::Others] {
+        for refusals in [Refusals::Changes, Refusals::Others] {
             for raw in 0..=16 {
                 let code = Code::from_i32(raw);
                 assert_eq!(

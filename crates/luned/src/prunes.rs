@@ -356,7 +356,7 @@ impl Occupied {
     ) -> Result<Occupied, String> {
         let unread = seats::unread(local.unread, &local.unread_files);
         let unread = unread.map_err(|unplaced| unplaced.to_string())?;
-        let held_views = local.held_views.as_ref().map_err(|why| {
+        let held_views = (*local.held_views).as_ref().map_err(|why| {
             format!("luned keeps no layouts, and may leave out a terminal: {why}")
         })?;
         assert!(
@@ -2196,6 +2196,7 @@ pub fn told(on: Option<On>, dir: &Dir, agreed: &BTreeSet<Deleting>) -> PruneRequ
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
 
     use lune_domain::agent::Harness;
     use lune_domain::flows::{GitOid, LandingCheckout};
@@ -2353,33 +2354,36 @@ mod tests {
 
     fn empty_local() -> core::Local {
         core::Local {
-            git_statuses: Vec::new(),
-            agents: Vec::new(),
+            git_statuses: Arc::new(Vec::new()),
+            agents: Arc::new(Vec::new()),
             unread: 0,
-            pull_requests: Vec::new(),
-            issues: Vec::new(),
-            unread_files: Vec::new(),
-            sayings: Vec::new(),
-            projects: crate::api::projects::Held::Kept(crate::api::projects::Kept::default()),
-            held_views: Ok(Vec::new()),
-            watched_reviews: Vec::new(),
-            needs: Vec::new(),
+            pull_requests: Arc::new(Vec::new()),
+            issues: Arc::new(Vec::new()),
+            unread_files: Arc::new(Vec::new()),
+            sayings: Arc::new(Vec::new()),
+            projects: Arc::new(crate::api::projects::Held::Kept(
+                crate::api::projects::Kept::default(),
+            )),
+            held_views: Arc::new(Ok(Vec::new())),
+            watched_reviews: Arc::new(Vec::new()),
+            needs: Arc::new(Vec::new()),
+            restart_notice: None,
         }
     }
 
     fn viewed(held_views: Result<Vec<core::HeldView>, String>) -> core::Local {
         core::Local {
-            held_views,
+            held_views: Arc::new(held_views),
             ..empty_local()
         }
     }
 
     #[test]
     fn an_agent_in_a_worktree_or_under_it_keeps_it() {
-        let agents = vec![crate::api::Agent {
+        let agents = Arc::new(vec![crate::api::Agent {
             cwd: "/w/c/src".to_owned(),
             ..crate::api::Agent::default()
-        }];
+        }]);
         let local = core::Local {
             agents,
             ..empty_local()
@@ -2475,7 +2479,7 @@ mod tests {
             };
             let local = |views| core::Local {
                 unread: 1,
-                unread_files: vec![file],
+                unread_files: Arc::new(vec![file]),
                 ..viewed(Ok(views))
             };
             let found = local(vec![held_view("/w/a", Some(4))]);
@@ -2497,7 +2501,7 @@ mod tests {
         assert!(Occupied::of(&empty_local(), Lunes::none()).is_ok());
         let files = |unread, unread_files| core::Local {
             unread,
-            unread_files,
+            unread_files: Arc::new(unread_files),
             ..empty_local()
         };
         let file = || crate::api::UnreadFile {

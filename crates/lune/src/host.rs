@@ -25,6 +25,7 @@ use crossterm::event::{
 };
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, SetTitle};
 use crossterm::{execute, queue};
+use lune_diff::viewer::{CommentBatch, CommentBuffer};
 use lune_domain::agent::FlowHarness;
 #[cfg(test)]
 use lune_domain::flows::FlowMode;
@@ -54,7 +55,8 @@ use luned::{Destination, Direction, Growth};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 
 use crate::ack::{self, Ack, AckId};
@@ -117,7 +119,7 @@ use crate::sections::{self, Showing};
 use crate::sidebar::{
     self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
     RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
-    Sitting, SpinnerFrame, ViewKey,
+    Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -403,6 +405,12 @@ pub enum Event {
         spoken: Spoken,
     },
     TalkSent(Result<(), String>),
+    DiffCommentsSent {
+        on: Machine,
+        worktree: WorktreeId,
+        label: String,
+        result: Result<(), String>,
+    },
     Nameable {
         number: NonZeroU64,
         skills: Result<Vec<Skill>, String>,
@@ -1221,6 +1229,7 @@ mod pane {
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
+                        | Over::CommentTargets(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1241,6 +1250,7 @@ mod pane {
                         | Over::Ack(_)
                         | Over::ReviewPost(_)
                         | Over::PastReviews(_)
+                        | Over::CommentTargets(_)
                         | Over::Picker(_)
                         | Over::Forwards(_)
                         | Over::Update(_)
@@ -1264,10 +1274,181 @@ enum Over {
     Ack(Ack),
     ReviewPost(ReviewPost),
     PastReviews(PastReviewsPicker),
+    CommentTargets(CommentTargetPicker),
     Picker(Box<Picker>),
     Forwards(ForwardsModal),
     Update(update::Modal),
     Dictation(Dictation, Where),
+}
+
+const WORKTREE_COMMENTS_MAX: usize = 64;
+
+#[derive(Default)]
+struct WorktreeComments {
+    current: CommentBuffer,
+    sending: Option<CommentBuffer>,
+}
+
+#[derive(Debug)]
+struct CommentTargetPicker {
+    on: Machine,
+    worktree: WorktreeId,
+    targets: Vec<WorktreeAgent>,
+    batch: CommentBatch,
+    cursor: usize,
+    scroll: usize,
+}
+
+enum CommentTargetOutcome {
+    Continue,
+    Cancel,
+    Selected {
+        on: Machine,
+        worktree: WorktreeId,
+        target: WorktreeAgent,
+        batch: CommentBatch,
+    },
+}
+
+impl CommentTargetPicker {
+    fn new(
+        on: Machine,
+        worktree: WorktreeId,
+        targets: Vec<WorktreeAgent>,
+        batch: CommentBatch,
+    ) -> Self {
+        Self {
+            on,
+            worktree,
+            targets,
+            batch,
+            cursor: 0,
+            scroll: 0,
+        }
+    }
+
+    fn key(&mut self, key: &KeyEvent) -> CommentTargetOutcome {
+        if key.kind == KeyEventKind::Release {
+            return CommentTargetOutcome::Continue;
+        }
+        let bare = key.modifiers.is_empty();
+        let shift = key.modifiers == KeyModifiers::SHIFT;
+        let len = self.targets.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') if bare => CommentTargetOutcome::Cancel,
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                if self.cursor + 1 < len {
+                    self.cursor += 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                self.cursor = self.cursor.saturating_sub(1);
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                self.cursor = 0;
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Char('G') if shift || bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::End if bare => {
+                if len > 0 {
+                    self.cursor = len - 1;
+                }
+                CommentTargetOutcome::Continue
+            }
+            KeyCode::Enter if bare => {
+                let Some(target) = self.targets.get(self.cursor).cloned() else {
+                    return CommentTargetOutcome::Cancel;
+                };
+                CommentTargetOutcome::Selected {
+                    on: self.on.clone(),
+                    worktree: self.worktree,
+                    target,
+                    batch: self.batch.clone(),
+                }
+            }
+            _ => CommentTargetOutcome::Continue,
+        }
+    }
+
+    fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        let Some(box_room) = brief::BoxRoom::of(area) else {
+            return;
+        };
+        let inner = box_room.inner();
+        let room = box_room.room();
+        if inner < 10 || room < 5 {
+            return;
+        }
+        let footer = [
+            Line::default(),
+            menu::keys_line(
+                inner,
+                &[(menu::Hint::Enter, "Send"), (menu::Hint::Esc, "Cancel")],
+            ),
+        ];
+        let body_room = room.saturating_sub(footer.len()).max(1);
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if self.targets.is_empty() {
+            lines.push(Line::styled(
+                " No running agents in this worktree.",
+                Style::new().fg(moonlight::MUTE),
+            ));
+        } else {
+            self.cursor = self.cursor.min(self.targets.len() - 1);
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+            } else if self.cursor >= self.scroll + body_room {
+                self.scroll = self.cursor + 1 - body_room;
+            }
+            let max_scroll = self.targets.len().saturating_sub(body_room);
+            self.scroll = self.scroll.min(max_scroll);
+            for (idx, target) in self
+                .targets
+                .iter()
+                .enumerate()
+                .skip(self.scroll)
+                .take(body_room)
+            {
+                let active = idx == self.cursor;
+                let bg = if active {
+                    moonlight::LIFTED
+                } else {
+                    Color::Reset
+                };
+                let marker = if active { " ▸ " } else { "   " };
+                let label_style = Style::new()
+                    .fg(if active {
+                        moonlight::CYAN
+                    } else {
+                        moonlight::BLUE
+                    })
+                    .bg(bg)
+                    .add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    });
+                let status_text = format!("  {}", target.status);
+                lines.push(Line::from(vec![
+                    Span::styled(marker, Style::new().fg(moonlight::CYAN).bg(bg)),
+                    Span::styled(format!("#{} {}", target.key.id, target.label), label_style),
+                    Span::styled(status_text, Style::new().fg(moonlight::MUTE).bg(bg)),
+                ]));
+            }
+        }
+        lines.extend(footer);
+        let count = self.batch.snapshot().len();
+        let noun = if count == 1 { "comment" } else { "comments" };
+        let right = format!("{count} {noun}");
+        let _ = box_room.draw(buffer, "Send comments to agent", &right, &lines);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2516,6 +2697,13 @@ enum Effect {
         key: TerminalKey,
         said: String,
     },
+    SendDiffComments {
+        on: Machine,
+        worktree: WorktreeId,
+        key: TerminalKey,
+        label: String,
+        batch: CommentBatch,
+    },
 }
 
 const EFFECTS_QUEUE_FULL: &str = "lune has too many pending effects already";
@@ -2826,6 +3014,7 @@ pub struct App {
     reviving: Reviving,
     alerts: Alerts,
     desktop: Desktop,
+    seen_restart_notices: HashMap<Machine, (u32, u64)>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -2841,6 +3030,7 @@ pub struct App {
     review_sync: ReviewSyncState,
     past_reviews_token: Option<NonZeroU64>,
     review_mutations: ReviewMutationQueues,
+    worktree_comments: HashMap<(Machine, WorktreeId), WorktreeComments>,
     quit_asked: bool,
     unheard_goes: Option<peers::Goes>,
     last_moment: Moment,
@@ -4166,6 +4356,36 @@ impl Runner {
                     app.apply_at(Event::TalkSent(Err(why)), now);
                 }
             }
+            Effect::SendDiffComments {
+                on,
+                worktree,
+                key,
+                label,
+                batch,
+            } => {
+                let sent = self.luned().map(Path::to_path_buf).and_then(|folder| {
+                    diff_comments_send(
+                        folder,
+                        on.clone(),
+                        worktree,
+                        key,
+                        label.clone(),
+                        batch,
+                        &self.events,
+                    )
+                });
+                if let Err(why) = sent {
+                    app.apply_at(
+                        Event::DiffCommentsSent {
+                            on,
+                            worktree,
+                            label,
+                            result: Err(why),
+                        },
+                        now,
+                    );
+                }
+            }
             Effect::ReadAlert(due) => {
                 let luned = self.luned.as_ref().map(RuntimeFolder::as_path);
                 if let Some(read) = alerts::read(due, luned, &self.events) {
@@ -5029,6 +5249,7 @@ impl App {
             reviving: Reviving::Idle,
             alerts: Alerts::new(focused),
             desktop,
+            seen_restart_notices: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -5038,6 +5259,7 @@ impl App {
             review_sync: ReviewSyncState::new(),
             past_reviews_token: None,
             review_mutations: ReviewMutationQueues::default(),
+            worktree_comments: HashMap::new(),
             quit_asked: false,
             unheard_goes: None,
             last_moment: now,
@@ -5458,6 +5680,16 @@ impl App {
             Effect::TalkSend { .. } => {
                 self.hands_free.talk.sent(false, now.steady);
                 let why = format!("talk: what you said was not sent: {why}");
+                self.notice_at(Level::Error, why, now);
+            }
+            Effect::SendDiffComments {
+                on,
+                worktree,
+                label,
+                ..
+            } => {
+                self.finish_comment_send(&on, worktree, false);
+                let why = format!("could not send comments to {label}: {why}");
                 self.notice_at(Level::Error, why, now);
             }
             Effect::Ssh(_)
@@ -6025,7 +6257,18 @@ impl App {
             Event::Shown(number, heard) => {
                 let laid = matches!(heard, luned::Heard::Laid { .. });
                 let heeded = self.pane.with_viewed_mut(|right| {
-                    (right.number() == number).then(|| right.heard(heard))
+                    (right.number() == number).then(|| {
+                        let heeded = right.heard(heard);
+                        if laid
+                            && right.has_review()
+                            && let Some(state) = self
+                                .worktree_comments
+                                .get(&(right.machine().clone(), right.worktree()))
+                        {
+                            right.set_review_comments(&state.current);
+                        }
+                        heeded
+                    })
                 });
                 let mut dirty = match heeded.flatten() {
                     Some(heeded) => self.heeded(heeded, now.system),
@@ -6258,8 +6501,10 @@ impl App {
                 self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
+                let restart_notices = collect_restart_notices(&host);
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
+                changed |= self.hear_restart_notices(restart_notices);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -6903,6 +7148,28 @@ impl App {
                 }
                 true
             }
+            Event::DiffCommentsSent {
+                on,
+                worktree,
+                label,
+                result,
+            } => {
+                let count = self.finish_comment_send(&on, worktree, result.is_ok());
+                match result {
+                    Ok(()) => {
+                        let noun = if count == 1 { "comment" } else { "comments" };
+                        self.notice_at(Level::Info, format!("sent {count} {noun} to {label}"), now);
+                    }
+                    Err(why) => {
+                        self.notice_at(
+                            Level::Error,
+                            format!("could not send comments to {label}: {why}"),
+                            now,
+                        );
+                    }
+                }
+                true
+            }
             Event::Spoken { number, spoken } => {
                 if let Some(Over::Dictation(dictation, _)) = &mut self.over
                     && dictation.number() == number
@@ -7087,6 +7354,7 @@ impl App {
                 | Over::Ack(_)
                 | Over::ReviewPost(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -7694,6 +7962,7 @@ impl App {
                     Over::Brief(_)
                     | Over::ReviewPost(_)
                     | Over::PastReviews(_)
+                    | Over::CommentTargets(_)
                     | Over::Forwards(_)
                     | Over::Update(_)
                     | Over::Dictation(..),
@@ -7745,9 +8014,14 @@ impl App {
                                 .unwrap_or(false);
                             pasted | left
                         }
-                        OpenHolder::Terminal(_) | OpenHolder::Log(_) | OpenHolder::DiffPanel(_) => {
-                            left
+                        OpenHolder::DiffPanel(_) => {
+                            let pasted = self
+                                .diff_panel
+                                .as_mut()
+                                .is_some_and(|open| open.panel.paste(&text));
+                            pasted | left
                         }
+                        OpenHolder::Terminal(_) | OpenHolder::Log(_) => left,
                     }
                 }
             },
@@ -7900,6 +8174,36 @@ impl App {
                         PastReviewsOutcome::Open(saved) => {
                             self.give(self.pane.side(), None, now.system);
                             self.open_saved_review(&saved, None, now.system);
+                        }
+                    }
+                    return true;
+                }
+                Some(Over::CommentTargets(picker)) => {
+                    match picker.key(key) {
+                        CommentTargetOutcome::Continue => {}
+                        CommentTargetOutcome::Cancel => {
+                            self.give(self.pane.side(), None, now.system);
+                        }
+                        CommentTargetOutcome::Selected {
+                            on,
+                            worktree,
+                            target,
+                            batch,
+                        } => {
+                            self.give(self.pane.side(), None, now.system);
+                            if self
+                                .sidebar
+                                .worktree_agents(&on, worktree)
+                                .iter()
+                                .any(|agent| agent.key == target.key && agent.pid == target.pid)
+                            {
+                                self.queue_comment_send(on, worktree, target, batch);
+                            } else {
+                                self.sidebar.notify(
+                                    Level::Warn,
+                                    "selected agent left this worktree — comments kept".to_owned(),
+                                );
+                            }
                         }
                     }
                     return true;
@@ -8106,19 +8410,41 @@ impl App {
                 true
             }
             OpenHolder::DiffPanel(_) => {
-                if chord == LEADER {
+                let capturing = self
+                    .diff_panel
+                    .as_ref()
+                    .is_some_and(|open| open.panel.is_capturing_keys());
+                if !capturing && chord == LEADER {
                     self.open_floating_menu();
                     return true;
                 }
-                let action = self
-                    .diff_panel
-                    .as_mut()
-                    .expect("the diff panel holds the keys")
-                    .panel
-                    .key(key);
+                let (on, worktree, action, changed) = {
+                    let open = self
+                        .diff_panel
+                        .as_mut()
+                        .expect("the diff panel holds the keys");
+                    let before = open.panel.comments().revision();
+                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                        || self
+                            .worktree_comments
+                            .contains_key(&(open.source.machine(), open.worktree));
+                    let action = open.panel.key_with_capacity(key, has_capacity);
+                    let changed = (open.panel.comments().revision() != before)
+                        .then(|| open.panel.comments().clone());
+                    (open.source.machine(), open.worktree, action, changed)
+                };
+                if let Some(comments) = changed {
+                    self.store_worktree_comments(&on, worktree, &comments);
+                }
                 match action {
                     DiffPanelAction::None => {}
                     DiffPanelAction::Close => self.close_diff_panel(now.system),
+                    DiffPanelAction::Notice(message) => {
+                        self.sidebar.notify(Level::Warn, message);
+                    }
+                    DiffPanelAction::SendComments(batch) => {
+                        self.send_diff_comments(on, worktree, batch, now.system);
+                    }
                 }
                 true
             }
@@ -8495,10 +8821,28 @@ impl App {
         let mut home_keyed = home::Keyed::Ignored;
         let inputs = self.inputs;
         let picked = self.sidebar.kept_harness();
+        let mut changed_comments = None;
         let (heeded, action) = self
             .pane
             .with_right_mut(|right| match right {
-                Right::Worktree(right) => right.key(key.event(), inputs),
+                Right::Worktree(right) => {
+                    if !right.reviews() {
+                        return right.key(key.event(), inputs, true);
+                    }
+                    let before = right.review_comments().map(CommentBuffer::revision);
+                    let has_capacity = self.worktree_comments.len() < WORKTREE_COMMENTS_MAX
+                        || self
+                            .worktree_comments
+                            .contains_key(&(right.machine().clone(), right.worktree()));
+                    let outcome = right.key(key.event(), inputs, has_capacity);
+                    if let Some(comments) = right.review_comments()
+                        && before != Some(comments.revision())
+                    {
+                        changed_comments =
+                            Some((right.machine().clone(), right.worktree(), comments.clone()));
+                    }
+                    outcome
+                }
                 Right::Home(shown) => {
                     home_keyed = self.homes.shown_mut(shown).key(
                         key,
@@ -8537,6 +8881,9 @@ impl App {
             self.leave_view(now);
             return true;
         }
+        if let Some((on, worktree, comments)) = changed_comments {
+            self.store_worktree_comments(&on, worktree, &comments);
+        }
         let mut dirty = home_dirty | self.heeded(heeded, now);
         dirty |= self.handle_review_action(action, now);
         dirty
@@ -8561,6 +8908,19 @@ impl App {
             }
             ReviewAction::Notice(message) => {
                 self.sidebar.notify(Level::Error, message);
+                true
+            }
+            ReviewAction::SendComments(batch) => {
+                if let Some(right) = self.viewed() {
+                    let on = right.machine().clone();
+                    let worktree = right.worktree();
+                    self.send_diff_comments(on, worktree, batch, now);
+                } else {
+                    self.sidebar.notify(
+                        Level::Warn,
+                        "no active worktree to send comments from".to_owned(),
+                    );
+                }
                 true
             }
             ReviewAction::MutateFindings(mutation) => {
@@ -9393,6 +9753,7 @@ impl App {
             Some(
                 Over::Ack(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Picker(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
@@ -10219,6 +10580,53 @@ impl App {
         });
     }
 
+    fn hear_restart_notices(&mut self, notices: Vec<(Machine, luned::api::RestartNotice)>) -> bool {
+        let current_machines: HashSet<Machine> =
+            notices.iter().map(|(machine, _)| machine.clone()).collect();
+        let mut changed = false;
+        for (machine, notice) in notices {
+            if notice.pid == 0 || notice.number == 0 || notice.text.trim().is_empty() {
+                continue;
+            }
+            let key = (notice.pid, notice.number);
+            if self.seen_restart_notices.get(&machine) == Some(&key) {
+                continue;
+            }
+            if !self.seen_restart_notices.contains_key(&machine)
+                && self.seen_restart_notices.len() > luned::HOSTS_MAX
+                && let Some(evict) = self
+                    .seen_restart_notices
+                    .keys()
+                    .find(|candidate| {
+                        **candidate != Machine::Local && !current_machines.contains(*candidate)
+                    })
+                    .or_else(|| {
+                        self.seen_restart_notices
+                            .keys()
+                            .find(|candidate| **candidate != Machine::Local)
+                    })
+                    .or_else(|| self.seen_restart_notices.keys().next())
+                    .cloned()
+            {
+                self.seen_restart_notices.remove(&evict);
+            }
+            let text = match machine.destination() {
+                Some(destination) => format!("{destination}: {}", notice.text),
+                None => notice.text,
+            };
+            let level = if notice.warn {
+                Level::Warn
+            } else {
+                Level::Info
+            };
+            self.seen_restart_notices.insert(machine, key);
+            self.sidebar.notify(level, text);
+            changed = true;
+        }
+        assert!(self.seen_restart_notices.len() <= luned::HOSTS_MAX + 1);
+        changed
+    }
+
     fn check_flow_transitions(&mut self) -> Vec<(Machine, WorktreeId)> {
         let mut current = FlowStates::new();
         let mut transitions: Vec<((Machine, WorktreeId), FlowTransition)> = Vec::new();
@@ -10460,7 +10868,10 @@ impl App {
                 PanelSource::Remote(destination)
             }
         };
-        let panel = DiffPanel::loading(label);
+        let mut panel = DiffPanel::loading(label);
+        if let Some(comments) = self.worktree_comments.get(&(source.machine(), worktree)) {
+            panel.set_comments(comments.current.clone());
+        }
         self.diff_panel = Some(OpenDiffPanel {
             source,
             worktree,
@@ -10503,6 +10914,129 @@ impl App {
             self.diff_panel.is_none(),
             "close_diff_panel leaves no panel open"
         );
+    }
+
+    fn store_worktree_comments(
+        &mut self,
+        on: &Machine,
+        worktree: WorktreeId,
+        comments: &CommentBuffer,
+    ) {
+        let key = (on.clone(), worktree);
+        if comments.is_empty()
+            && self
+                .worktree_comments
+                .get(&key)
+                .is_none_or(|state| state.sending.is_none())
+        {
+            self.worktree_comments.remove(&key);
+        } else {
+            self.worktree_comments.entry(key).or_default().current = comments.clone();
+        }
+        assert!(self.worktree_comments.len() <= WORKTREE_COMMENTS_MAX);
+        if let Some(open) = &mut self.diff_panel
+            && open.source.matches(on)
+            && open.worktree == worktree
+            && !open.panel.comments().same_snapshot(comments)
+        {
+            open.panel.set_comments(comments.clone());
+        }
+        let _ = self.pane.with_viewed_mut(|right| {
+            if right.machine() == on && right.worktree() == worktree {
+                right.set_review_comments(comments);
+            }
+        });
+    }
+
+    fn finish_comment_send(&mut self, on: &Machine, worktree: WorktreeId, success: bool) -> usize {
+        let state = self
+            .worktree_comments
+            .get_mut(&(on.clone(), worktree))
+            .expect("dispatch reserves its worktree");
+        let sent = state
+            .sending
+            .take()
+            .expect("one completion per comment dispatch");
+        if success {
+            state.current.remove_sent(&sent);
+        }
+        let current = state.current.clone();
+        self.store_worktree_comments(on, worktree, &current);
+        sent.len()
+    }
+
+    fn queue_comment_send(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        target: WorktreeAgent,
+        batch: CommentBatch,
+    ) {
+        let state = self.worktree_comments.get_mut(&(on.clone(), worktree));
+        let Some(state) = state.filter(|state| state.current.same_snapshot(batch.snapshot()))
+        else {
+            self.sidebar.notify(
+                Level::Warn,
+                "comments changed — press S to send again".to_owned(),
+            );
+            return;
+        };
+        if state.sending.is_some() {
+            self.sidebar.notify(
+                Level::Warn,
+                "already sending comments for this worktree".to_owned(),
+            );
+            return;
+        }
+        state.sending = Some(batch.snapshot().clone());
+        self.queue_effect(Effect::SendDiffComments {
+            on,
+            worktree,
+            key: target.key,
+            label: target.label,
+            batch,
+        });
+    }
+
+    fn send_diff_comments(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        batch: CommentBatch,
+        now: SystemTime,
+    ) {
+        if self
+            .worktree_comments
+            .get(&(on.clone(), worktree))
+            .is_some_and(|state| state.sending.is_some())
+        {
+            self.sidebar.notify(
+                Level::Warn,
+                "already sending comments for this worktree".to_owned(),
+            );
+            return;
+        }
+        let targets = self.sidebar.worktree_agents(&on, worktree);
+        match targets.len() {
+            0 => {
+                self.sidebar.notify(
+                    Level::Warn,
+                    "no running agent in this worktree — start an agent to send comments"
+                        .to_owned(),
+                );
+            }
+            1 => {
+                let target = targets
+                    .into_iter()
+                    .next()
+                    .expect("single target guaranteed by len == 1");
+                self.queue_comment_send(on, worktree, target, batch);
+            }
+            _ => {
+                let picker = CommentTargetPicker::new(on, worktree, targets, batch);
+                self.give(self.pane.side(), Some(Over::CommentTargets(picker)), now);
+            }
+        }
     }
 
     #[must_use]
@@ -13353,6 +13887,7 @@ impl App {
             Some(
                 Over::Brief(_)
                 | Over::PastReviews(_)
+                | Over::CommentTargets(_)
                 | Over::Forwards(_)
                 | Over::Update(_)
                 | Over::Dictation(..),
@@ -13877,6 +14412,10 @@ impl App {
                 picker.draw(buffer, right);
                 Drawn::Nothing
             }
+            Some(Over::CommentTargets(picker)) => {
+                picker.draw(buffer, right);
+                Drawn::Nothing
+            }
             Some(Over::Picker(picker)) => {
                 let (drawn, picker_cadence) = picker.draw(buffer, right, now.system);
                 cadence.merge(picker_cadence);
@@ -14129,6 +14668,36 @@ fn talk_send(
     Ok(())
 }
 
+fn diff_comments_send(
+    folder: PathBuf,
+    on: Machine,
+    worktree: WorktreeId,
+    key: TerminalKey,
+    label: String,
+    batch: CommentBatch,
+    events: &Events,
+) -> Result<(), String> {
+    let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+    let on_for_job = on.clone();
+    let prompt = batch.into_prompt();
+    slot.run_due(
+        events,
+        move |result| Event::DiffCommentsSent {
+            on,
+            worktree,
+            label,
+            result,
+        },
+        move |due| {
+            due.pay(
+                Luned::at(&folder, &on_for_job, reach::ANSWER)
+                    .and_then(|mut luned| luned.typed(key, &prompt)),
+            );
+        },
+    );
+    Ok(())
+}
+
 fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
     match (folder.speak_otherwise(), voiced::VOICE) {
         (Ok(true), Ok(_)) => (
@@ -14156,6 +14725,30 @@ fn talk_speaks(folder: &talk::Folder) -> (Level, String) {
             ),
         ),
     }
+}
+
+fn collect_restart_notices(host: &luned::api::Host) -> Vec<(Machine, luned::api::RestartNotice)> {
+    use luned::api::remote::Reached;
+
+    let mut out = Vec::new();
+    if let Some(notice) = &host.restart_notice {
+        out.push((Machine::Local, notice.clone()));
+    }
+    let named = crate::machines::named_once(&host.remotes);
+    for (remote, destination) in host.remotes.iter().zip(named) {
+        let Some(destination) = destination else {
+            continue;
+        };
+        if let Some(Reached::Host(remote_host)) = &remote.reached
+            && let Some(notice) = &remote_host.restart_notice
+        {
+            out.push((Machine::Remote(destination), notice.clone()));
+        }
+        if out.len() > luned::HOSTS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -18382,8 +18975,6 @@ mod tests {
                 step_total: 5,
                 stage_label: stage_label.to_owned(),
                 badge: "paused".to_owned(),
-                badge_kind: luned::api::FlowBadgeKind::Paused.into(),
-                pause_reason: Some(luned::api::FlowPauseReason::UserPaused.into()),
                 detail: Some("paused".to_owned()),
                 active_view: None,
                 resume_session: None,
@@ -18393,11 +18984,14 @@ mod tests {
                 stage_skills: stage_skill
                     .map(|skill| vec![skill.to_owned()])
                     .unwrap_or_default(),
-                taken_over: true,
-                notice_dismissed: false,
-                status: None,
+                status: Some(luned::api::flow_summary::Status::Paused(
+                    luned::api::FlowPausedStatus {
+                        reason: luned::api::FlowPauseReason::UserPaused.into(),
+                        taken_over: true,
+                        notice_dismissed: false,
+                    },
+                )),
                 step_limits: None,
-                stopping_for_take_over: false,
                 landing: false,
                 since_secs: None,
             };
@@ -18418,21 +19012,24 @@ mod tests {
 
         let mut stopping = summary(2, "tigerstyle", Some("tigerstyle"));
         stopping.badge = "2/5 takeover".to_owned();
-        stopping.badge_kind = luned::api::FlowBadgeKind::Running.into();
-        stopping.pause_reason = None;
-        stopping.taken_over = false;
-        stopping.stopping_for_take_over = true;
+        stopping.status = Some(luned::api::flow_summary::Status::StoppingTakeOver(()));
         assert_eq!(
             take_over_notice(&stopping).as_deref(),
             Ok("ship: stopping step 2/5 tigerstyle (skill tigerstyle) for takeover")
         );
 
         let mut plain_running = stopping;
-        plain_running.stopping_for_take_over = false;
+        plain_running.status = Some(luned::api::flow_summary::Status::Running(()));
         assert!(take_over_notice(&plain_running).is_err());
 
         let mut not_taken = summary(1, "implement", None);
-        not_taken.taken_over = false;
+        not_taken.status = Some(luned::api::flow_summary::Status::Paused(
+            luned::api::FlowPausedStatus {
+                reason: luned::api::FlowPauseReason::UserPaused.into(),
+                taken_over: false,
+                notice_dismissed: false,
+            },
+        ));
         assert!(take_over_notice(&not_taken).is_err());
 
         let mut multi = summary(2, "review", None);
@@ -18467,7 +19064,6 @@ mod tests {
             step_total: 2,
             stage_label: "review".to_owned(),
             badge: "queued".to_owned(),
-            badge_kind: luned::api::FlowBadgeKind::Running.into(),
             detail: Some(
                 "#2 in the queue: this machine runs 4 flows, at its limit of 4".to_owned(),
             ),
@@ -27563,24 +28159,21 @@ diff --git a/src/lib.rs b/src/lib.rs
             stale: false,
         };
 
-        let make_flow = |status: luned::api::flow_summary::Status,
-                         badge: &str,
-                         badge_kind: luned::api::FlowBadgeKind,
-                         step_number: u32| {
-            luned::api::FlowSummary {
-                worktree: wt_id.get(),
-                flow_name: "review".to_owned(),
-                status: Some(status),
-                stage_label: "triage".to_owned(),
-                step_number,
-                step_total: 3,
-                mode: luned::api::FlowMode::Unattended.into(),
-                harness: luned::api::Harness::ClaudeCode.into(),
-                badge: badge.to_owned(),
-                badge_kind: badge_kind.into(),
-                ..luned::api::FlowSummary::default()
-            }
-        };
+        let make_flow =
+            |status: luned::api::flow_summary::Status, badge: &str, step_number: u32| {
+                luned::api::FlowSummary {
+                    worktree: wt_id.get(),
+                    flow_name: "review".to_owned(),
+                    status: Some(status),
+                    stage_label: "triage".to_owned(),
+                    step_number,
+                    step_total: 3,
+                    mode: luned::api::FlowMode::Unattended.into(),
+                    harness: luned::api::Harness::ClaudeCode.into(),
+                    badge: badge.to_owned(),
+                    ..luned::api::FlowSummary::default()
+                }
+            };
 
         let set_flow = |host: &mut luned::api::Host, flow: luned::api::FlowSummary| {
             let Some(luned::api::projects::Held::Kept(kept)) =
@@ -27599,12 +28192,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         running_host.pull_requests.push(pr.to_api("/w/lune"));
         set_flow(
             &mut running_host,
-            make_flow(
-                luned::api::flow_summary::Status::Running(()),
-                "review",
-                luned::api::FlowBadgeKind::Running,
-                2,
-            ),
+            make_flow(luned::api::flow_summary::Status::Running(()), "review", 2),
         );
         app.handle_at(Event::Daemon(Ok(running_host)), now);
 
@@ -27615,7 +28203,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             make_flow(
                 luned::api::flow_summary::Status::Reviewed(()),
                 "reviewed",
-                luned::api::FlowBadgeKind::Merged,
                 3,
             ),
         );
@@ -29029,6 +29616,472 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    #[test]
+    fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
+        let mut app = App::new(120, 30);
+        let now = Moment::now();
+        let first = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 1 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 1,
+                text: "Resumed 3 flows and 1 agent after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(first.clone())), now);
+        let toasts: Vec<(Level, &str)> = app
+            .sidebar
+            .notices()
+            .toasts()
+            .map(|notice| (notice.level(), notice.text()))
+            .collect();
+        assert_eq!(
+            toasts,
+            vec![(Level::Info, "Resumed 3 flows and 1 agent after restart")]
+        );
+
+        app.handle_at(Event::Daemon(Ok(first)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 1);
+
+        let second = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 2 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 2,
+                text: "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)".to_owned(),
+                warn: true,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(second)), now);
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Warn);
+        assert_eq!(
+            newest.text(),
+            "Resumed 2 flows and 0 agents after restart; not resumed: feat (restart limit reached)"
+        );
+
+        let zero_pid = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 3 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 0,
+                number: 3,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_pid)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
+
+        let zero_number = Host {
+            version: Some(luned::api::Version { pid: 42, seq: 4 }),
+            restart_notice: Some(luned::api::RestartNotice {
+                pid: 42,
+                number: 0,
+                text: "Resumed 1 flow and 0 agents after restart".to_owned(),
+                warn: false,
+            }),
+            ..Host::default()
+        };
+        app.handle_at(Event::Daemon(Ok(zero_number)), now);
+        assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    fn host_with_worktree_agents(agent_count: u32) -> Host {
+        use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
+        let made_at = Some(prost_types::Timestamp::default());
+        let terminals: Vec<api::Terminal> = (1..=agent_count.max(1))
+            .map(|id| api::Terminal {
+                id: u64::from(id),
+                found: Some(api::terminal::Found::Key(api::TerminalKey { id, made_at })),
+                folder: "/w/lune".to_owned(),
+                command: Some(format!("agent-{id}")),
+                ..api::Terminal::default()
+            })
+            .collect();
+        let worktree = api::Worktree {
+            id: 100,
+            name: "main".to_owned(),
+            folder: "/w/lune".to_owned(),
+            seen: Some(api::worktree::Seen::Unread(())),
+            terminals,
+            tabs: Vec::new(),
+            ..api::Worktree::default()
+        };
+        let project = api::Project {
+            id: 1,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            missing: false,
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![worktree],
+                listing: None,
+            })),
+        };
+        let kept = projects::Kept {
+            projects: vec![project],
+            version: None,
+        };
+        let agents = (1..=agent_count)
+            .map(|id| api::Agent {
+                pid: id,
+                harness: Some(Harness::ClaudeCode.into()),
+                cwd: "/w/lune".to_owned(),
+                status: Some(Reported::KnownStatus(Status::Busy.into())),
+                status_since: None,
+                terminal: Some(api::TerminalKey { id, made_at }),
+                topic: Some(format!("task-{id}")),
+                ..api::Agent::default()
+            })
+            .collect();
+        Host {
+            projects: Some(api::Projects {
+                held: Some(projects::Held::Kept(kept)),
+            }),
+            agents,
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn review_restores_pending_comments_before_loading_and_dd_preserves_them() {
+        use luned::api::{show_request, show_response};
+        let (mut app, _inbox, _state, _) = app_on_a_review(
+            "0123456789abcdef0123456789abcdef01234567",
+            show_response::view::Found::Review(()),
+        );
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        for ch in ['j', 'j', 'c'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        app.handle_at(Event::Input(Input::Paste("pending".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        let saved = app.worktree_comments[&(Machine::Local, worktree)]
+            .current
+            .clone();
+        assert_eq!(saved.comments()[0].body(), "pending");
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(
+            app.worktree_comments[&(Machine::Local, worktree)]
+                .current
+                .same_snapshot(&saved)
+        );
+
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.go_worktree(&Machine::Local, worktree, None, now.system);
+        let number = app.viewed().unwrap().number();
+        let laid = luned::Laid::heard(show_response::Laid {
+            worktree: worktree.get(),
+            size: Some(show_request::Size {
+                columns: 88,
+                rows: 26,
+            }),
+            views: vec![show_response::View {
+                id: 11,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 88,
+                    rows: 26,
+                }),
+                found: Some(show_response::view::Found::Review(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(11)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert!(app.viewed().unwrap().review_needs_load());
+        press(&mut app, KeyCode::Char('j'));
+        assert!(
+            app.viewed()
+                .unwrap()
+                .review_comments()
+                .unwrap()
+                .same_snapshot(&saved)
+        );
+        assert!(
+            app.worktree_comments[&(Machine::Local, worktree)]
+                .current
+                .same_snapshot(&saved)
+        );
+    }
+
+    #[test]
+    fn diff_comments_dispatch_handles_zero_one_and_multiple_agents() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let worktree = WorktreeId::of(100).unwrap();
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(0))), now);
+        app.open_diff_panel(Machine::Local, worktree, now.system);
+        let revision = app.diff_panel_revision.unwrap();
+        let raw = b"diff --git a/src/lib.rs b/src/lib.rs\n\
+--- a/src/lib.rs\n\
++++ b/src/lib.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn a() {}\n\
++fn b() {}\n";
+        let read = lune_protocol::diff::ReadDiff::new(
+            Said::new("main".to_owned()).unwrap(),
+            Said::new("feat".to_owned()).unwrap(),
+            raw.to_vec(),
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        app.handle_at(
+            Event::DiffPanelLoaded {
+                on: Machine::Local,
+                worktree,
+                revision,
+                loaded: Ok(Arc::new(LoadedDiff::of_diff(&read))),
+            },
+            now,
+        );
+        let _ = app.take_effects();
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        }
+        app.handle_at(
+            Event::Input(Input::Paste("Add doc check here".to_owned())),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+        assert_eq!(
+            app.worktree_comments
+                .get(&(Machine::Local, worktree))
+                .map(|state| state.current.len()),
+            Some(1)
+        );
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. })),
+            "zero running agents must not queue dispatch"
+        );
+        assert_eq!(
+            app.diff_panel.as_ref().unwrap().panel.comments().len(),
+            1,
+            "comments must be retained when no agent is running"
+        );
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(1))), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        let sent_one = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SendDiffComments {
+                    key, label, batch, ..
+                } => Some((key, label, batch)),
+                _ => None,
+            });
+        let (key, label, batch) = sent_one.expect("single agent auto-targets dispatch");
+        assert_eq!(key.id.get(), 1);
+        assert!(batch.prompt().contains("Add doc check here"));
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('S')))),
+            now,
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
+
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label: label.clone(),
+                result: Err("daemon busy".to_owned()),
+            },
+            now,
+        );
+        assert_eq!(
+            app.diff_panel.as_ref().unwrap().panel.comments().len(),
+            1,
+            "dispatch error must retain comments"
+        );
+
+        let press = |app: &mut App, code| {
+            app.handle_at(Event::Input(Input::Key(KeyEvent::from(code))), now);
+        };
+        press(&mut app, KeyCode::Char('S'));
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
+        press(&mut app, KeyCode::Char('i'));
+        app.handle_at(Event::Input(Input::Paste(" revised".to_owned())), now);
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::CONTROL,
+            ))),
+            now,
+        );
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label,
+                result: Ok(()),
+            },
+            now,
+        );
+        let current = &app.worktree_comments[&(Machine::Local, worktree)].current;
+        assert_eq!(current.comments()[0].body(), "Add doc check here revised");
+        assert!(
+            app.diff_panel
+                .as_ref()
+                .unwrap()
+                .panel
+                .comments()
+                .same_snapshot(current)
+        );
+
+        app.handle_at(Event::Daemon(Ok(host_with_worktree_agents(2))), now);
+        let _ = app.take_effects();
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::CommentTargets(_))),
+            "multiple running agents must open target picker"
+        );
+        let picker_screen = painted_text(&painted_buffer(&mut app, 120, 30, now)).join("\n");
+        assert!(
+            picker_screen.contains("Send comments to agent"),
+            "target picker title should render:\n{picker_screen}"
+        );
+        app.handle_at(Event::Input(Input::Key(KeyEvent::from(KeyCode::Esc))), now);
+        assert!(app.over.is_none());
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+
+        press(&mut app, KeyCode::Char('S'));
+        let mut replacement = host_with_worktree_agents(2);
+        replacement.agents[0].pid = 77;
+        app.handle_at(Event::Daemon(Ok(replacement)), now);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendDiffComments { .. }))
+        );
+        assert_eq!(app.diff_panel.as_ref().unwrap().panel.comments().len(), 1);
+
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::SHIFT,
+            ))),
+            now,
+        );
+        assert!(matches!(app.over, Some(Over::CommentTargets(_))));
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Char('j')))),
+            now,
+        );
+        app.handle_at(
+            Event::Input(Input::Key(KeyEvent::from(KeyCode::Enter))),
+            now,
+        );
+        assert!(app.over.is_none());
+        let sent_two = app
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::SendDiffComments {
+                    key, label, batch, ..
+                } => Some((key, label, batch)),
+                _ => None,
+            });
+        let (second_key, second_label, second_batch) =
+            sent_two.expect("confirming second target must queue dispatch");
+        assert_eq!(second_key.id.get(), 2);
+        assert_eq!(second_batch.snapshot().len(), 1);
+
+        app.handle_at(
+            Event::DiffCommentsSent {
+                on: Machine::Local,
+                worktree,
+                label: second_label,
+                result: Ok(()),
+            },
+            now,
+        );
+        assert!(
+            app.diff_panel.as_ref().unwrap().panel.comments().is_empty(),
+            "confirmed delivery must clear comments from diff panel"
+        );
+        assert!(
+            !app.worktree_comments
+                .contains_key(&(Machine::Local, worktree)),
+            "confirmed delivery must clear worktree comment buffer"
         );
     }
 }
