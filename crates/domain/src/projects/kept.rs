@@ -1071,6 +1071,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_agent_runs_are_refused() {
+        for version in [15, 16, 17, 18] {
+            let text = format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
+                "layout": {{"tabs": [{{"focus": {{"last": "0000000000000003"}},
+                "tree": [{{"terminal": {{"id": "0000000000000003", "folder": "/a",
+                "runs": {{"agent": {{"harness": "claude-code", "session": "7c22-ab"}}}}}}}}]}}]}}}}]}}}}]}}"#
+            );
+            let refused = parse(&text).unwrap_err();
+            assert!(
+                refused.contains("unknown variant `agent`"),
+                "version {version}: {refused}"
+            );
+        }
+    }
+
+    #[test]
     fn a_terminal_s_name_and_a_worktree_s_use_are_kept() {
         let text = |name: &str, used: &str| {
             format!(

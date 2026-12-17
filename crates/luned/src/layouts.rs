@@ -1281,7 +1281,12 @@ impl Restore {
 struct Aftercare {
     forget_home: bool,
     clear_resume: bool,
-    ran: Option<Ran>,
+    ran: Option<AftercareRan>,
+}
+
+enum AftercareRan {
+    Shell { folder: Dir },
+    Unrun { folder: Dir, line: Line },
 }
 
 enum Remaker {
@@ -2335,9 +2340,16 @@ impl Layouts {
                 .say(format!("terminal {terminal}'s resume record: {why}"));
         }
         if let Some(ran) = ran {
-            let unkept = match ran.runs {
-                Runs::Unrun(_) => "line is not kept as unrun",
-                Runs::Shell | Runs::Command(_) => "shell state is not kept",
+            let (folder, runs, unkept) = match ran {
+                AftercareRan::Unrun { folder, line } => {
+                    (folder, Runs::Unrun(line), "line is not kept as unrun")
+                }
+                AftercareRan::Shell { folder } => (folder, Runs::Shell, "shell state is not kept"),
+            };
+            let ran = Ran {
+                terminal,
+                folder,
+                runs,
             };
             if let Err(why) = self.changed(Change::Ran(vec![ran])) {
                 self.troubles
@@ -4964,10 +4976,9 @@ impl Layouts {
             }
         };
         let ran = match runs {
-            Runs::Command(line) => Some(Ran {
-                terminal,
+            Runs::Command(line) => Some(AftercareRan::Unrun {
                 folder: folder.clone(),
-                runs: Runs::Unrun(line.clone()),
+                line: line.clone(),
             }),
             Runs::Shell | Runs::Unrun(_) => None,
         };
@@ -5069,10 +5080,8 @@ impl Layouts {
             },
         };
         let forget_home = changed_folder || spawn_folder != *folder;
-        let ran = (*runs != Runs::Shell).then_some(Ran {
-            terminal,
+        let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
-            runs: Runs::Shell,
         });
         let care = Aftercare {
             forget_home,
@@ -6332,10 +6341,8 @@ impl Layouts {
                     restoring.then.care.ran.is_none(),
                     "a terminal restored as a shell changes what it runs no more"
                 );
-                restoring.then.care.ran = Some(Ran {
-                    terminal,
+                restoring.then.care.ran = Some(AftercareRan::Shell {
                     folder: spawn_folder,
-                    runs: Runs::Shell,
                 });
             }
             return Ok(Revived::Later {
