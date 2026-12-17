@@ -201,8 +201,28 @@ impl ShownView {
                     .grid
                     .as_mut()
                     .expect("a delta arrives after a shown grid");
+                assert!(
+                    delta.scrolled_back <= delta.scrollback,
+                    "delta scrolled_back exceeds scrollback: {delta:?}"
+                );
+                if let Some(cursor) = delta.cursor {
+                    assert!(
+                        usize::from(cursor.row) < grid.rows.len(),
+                        "delta cursor row out of bounds: {cursor:?}"
+                    );
+                    assert!(
+                        cursor.column < grid.width,
+                        "delta cursor column out of bounds: {cursor:?}"
+                    );
+                }
                 for changed in delta.rows {
-                    grid.rows[usize::from(changed.index)] = changed.row;
+                    let index = usize::from(changed.index);
+                    assert!(
+                        index < grid.rows.len(),
+                        "delta row index {index} out of bounds for {} rows",
+                        grid.rows.len()
+                    );
+                    grid.rows[index] = changed.row;
                 }
                 grid.cursor = delta.cursor;
                 grid.scrolled_back = delta.scrolled_back;

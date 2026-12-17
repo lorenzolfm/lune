@@ -75,6 +75,7 @@ struct TerminalScreen: View {
     let holdingSize: Bool
     let input: TerminalInput?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var pinched: CGFloat = 1
     @State private var pulled = false
     @State private var followUntil: ContinuousClock.Instant?
@@ -126,9 +127,7 @@ struct TerminalScreen: View {
                     }
                     .onTapGesture { typing = input != nil }
                     .accessibilityRepresentation {
-                        if voiceOverEnabled {
-                            lines(cell)
-                        }
+                        accessibilityContent(cell)
                     }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
@@ -196,6 +195,24 @@ struct TerminalScreen: View {
                         .frame(width: 0, height: 0)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func accessibilityContent(_ cell: CGSize) -> some View {
+        if voiceOverEnabled || switchControlEnabled {
+            lines(cell)
+        } else {
+            Color.clear
+                .accessibilityElement()
+                .accessibilityLabel("Terminal")
+                .accessibilityActions {
+                    if input != nil {
+                        Button(typing ? "Hide keyboard" : "Show keyboard") {
+                            typing.toggle()
+                        }
+                    }
+                }
         }
     }
 

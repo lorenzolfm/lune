@@ -14,7 +14,9 @@ private enum Seeing {
     case ended(String)
 
     mutating func apply(_ delta: GridDelta, from view: TerminalView) {
-        guard case .shown(var grid, let shownBy) = self, shownBy === view else { return }
+        guard case .shown(var grid, let shownBy) = self, shownBy === view else {
+            preconditionFailure("terminal delta arrived before a shown grid from this view")
+        }
         grid.apply(delta)
         self = .shown(grid, through: view)
     }

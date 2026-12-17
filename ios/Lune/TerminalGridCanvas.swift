@@ -15,11 +15,23 @@ extension TerminalGrid {
     }
 
     mutating func apply(_ delta: GridDelta) {
+        precondition(
+            delta.scrolledBack <= delta.scrollback,
+            "delta scrolledBack exceeds scrollback")
+        if let cursor = delta.cursor {
+            precondition(
+                rows.indices.contains(Int(cursor.row)),
+                "delta cursor row out of bounds")
+            precondition(
+                cursor.column < width,
+                "delta cursor column out of bounds")
+        }
         for changed in delta.rows {
             let index = Int(changed.index)
-            if rows.indices.contains(index) {
-                rows[index] = changed.row
-            }
+            precondition(
+                rows.indices.contains(index),
+                "delta row index out of bounds")
+            rows[index] = changed.row
         }
         cursor = delta.cursor
         scrolledBack = delta.scrolledBack
@@ -37,16 +49,34 @@ enum TerminalViewport {
         rowCount: Int,
         overscan: Int = overscanRows
     ) -> Range<Int> {
-        guard rowCount > 0, rowHeight.isFinite, rowHeight > 0,
-            top.isFinite, height.isFinite, height > 0
-        else {
+        precondition(overscan >= 0, "overscan rows must be non-negative")
+        guard rowCount > 0 else { return 0..<0 }
+        guard hasValidGeometry(top: top, height: height, rowHeight: rowHeight) else {
             return 0..<rowCount
         }
-        let first = Int((top / rowHeight).rounded(.down)) - overscan
-        let last = Int(((top + height) / rowHeight).rounded(.up)) + overscan
-        let lower = min(max(first, 0), rowCount)
-        let upper = min(max(last, lower), rowCount)
+        let pad = CGFloat(overscan)
+        let rawFirst = (top / rowHeight).rounded(.down) - pad
+        let rawLast = ((top + height) / rowHeight).rounded(.up) + pad
+        guard !rawFirst.isNaN, !rawLast.isNaN else {
+            return 0..<rowCount
+        }
+        let lower = clampedRow(rawFirst, rowCount: rowCount)
+        let upper = max(clampedRow(rawLast, rowCount: rowCount), lower)
         return lower..<upper
+    }
+
+    private static func hasValidGeometry(
+        top: CGFloat,
+        height: CGFloat,
+        rowHeight: CGFloat
+    ) -> Bool {
+        rowHeight.isFinite && rowHeight > 0 && top.isFinite && height.isFinite && height > 0
+    }
+
+    private static func clampedRow(_ value: CGFloat, rowCount: Int) -> Int {
+        if value <= 0 { return 0 }
+        if value >= CGFloat(rowCount) { return rowCount }
+        return Int(value)
     }
 }
 

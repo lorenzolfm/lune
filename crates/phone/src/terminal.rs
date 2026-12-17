@@ -27,11 +27,14 @@ const HOLD_EVENTS_MAX: usize = 2;
 
 const HOLD_TRANSITIONS_MAX: usize = HOLD_EVENTS_MAX + 1;
 
+const NEXT_ATTEMPTS_MAX: usize = 2;
+
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
 const _: () = assert!(SIZE_SAID_HELD > 1);
 const _: () = assert!(SIDE_MAX < u16::MAX);
 const _: () = assert!(HOLD_EVENTS_MAX == 2);
 const _: () = assert!(HOLD_TRANSITIONS_MAX == HOLD_EVENTS_MAX + 1);
+const _: () = assert!(NEXT_ATTEMPTS_MAX == 2);
 
 const CLOSED: &str = "the phone closed this terminal";
 
@@ -438,6 +441,8 @@ impl Open {
 }
 
 fn row(line: mux::Line, width: u16) -> Result<Row, String> {
+    assert!(width > 0);
+    assert!(width <= SIDE_MAX);
     let ending = mux::Ending::try_from(line.ending).unwrap_or(mux::Ending::Unspecified);
     let blank_end = match ending {
         mux::Ending::Here | mux::Ending::Wraps => 0,
@@ -539,16 +544,14 @@ fn shown_size(grid: &Grid) -> Size {
     Size::of(u32::from(grid.width), rows).expect("a shown grid has a valid size")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     None,
     Whole,
-    Changed,
+    Changed { dirty: Vec<bool> },
 }
 
 struct Shown {
     grid: Grid,
-    dirty: Vec<bool>,
     pending: Pending,
 }
 
@@ -608,7 +611,6 @@ impl Painter {
                 };
                 *seen = Seen::Shown(Shown {
                     grid,
-                    dirty: vec![false; usize::from(height)],
                     pending: Pending::Whole,
                 });
             }
@@ -622,7 +624,7 @@ impl Painter {
                     }
                 };
                 let mut changed = vec![false; usize::from(height)];
-                let mut rows_painted = Vec::new();
+                let mut rows_painted = Vec::with_capacity(rows.len().min(usize::from(height)));
                 for mux::Row { index, line } in rows {
                     let at = usize::try_from(index).ok().filter(|at| *at < changed.len());
                     let at = at.ok_or_else(|| format!("a frame has no row {index}"))?;
@@ -632,10 +634,24 @@ impl Painter {
                     rows_painted
                         .push((at, row(line.ok_or("a row of a frame has no line")?, width)?));
                 }
-                for (at, row) in rows_painted {
-                    shown.grid.rows[at] = row;
-                    if shown.pending != Pending::Whole {
-                        shown.dirty[at] = true;
+                match &mut shown.pending {
+                    Pending::Whole => {
+                        for (at, row) in rows_painted {
+                            shown.grid.rows[at] = row;
+                        }
+                    }
+                    Pending::None => {
+                        for (at, row) in rows_painted {
+                            shown.grid.rows[at] = row;
+                        }
+                        shown.pending = Pending::Changed { dirty: changed };
+                    }
+                    Pending::Changed { dirty } => {
+                        assert_eq!(dirty.len(), shown.grid.rows.len());
+                        for (at, row) in rows_painted {
+                            shown.grid.rows[at] = row;
+                            dirty[at] = true;
+                        }
                     }
                 }
                 (
@@ -643,9 +659,6 @@ impl Painter {
                     shown.grid.scrolled_back,
                     shown.grid.scrollback,
                 ) = (cursor, scrolled_back, scrollback);
-                if shown.pending != Pending::Whole {
-                    shown.pending = Pending::Changed;
-                }
             }
         }
         Ok(true)
@@ -890,20 +903,18 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
     match seen {
         Seen::Opening => None,
         Seen::Ended(end) => Some(end.framed()),
-        Seen::Shown(shown) => match shown.pending {
+        Seen::Shown(shown) => match std::mem::replace(&mut shown.pending, Pending::None) {
             Pending::None => None,
-            Pending::Whole => {
-                shown.pending = Pending::None;
-                shown.dirty.fill(false);
-                Some(Framed::Shown {
-                    grid: shown.grid.clone(),
-                })
-            }
-            Pending::Changed => {
-                shown.pending = Pending::None;
-                let mut rows = Vec::new();
-                for (index, dirty) in shown.dirty.iter_mut().enumerate() {
-                    if std::mem::replace(dirty, false) {
+            Pending::Whole => Some(Framed::Shown {
+                grid: shown.grid.clone(),
+            }),
+            Pending::Changed { dirty } => {
+                assert_eq!(dirty.len(), shown.grid.rows.len());
+                assert!(shown.grid.scrolled_back <= shown.grid.scrollback);
+                let dirty_count = dirty.iter().filter(|is_dirty| **is_dirty).count();
+                let mut rows = Vec::with_capacity(dirty_count);
+                for (index, is_dirty) in dirty.into_iter().enumerate() {
+                    if is_dirty {
                         let row_index =
                             u16::try_from(index).expect("a grid has at most SIDE_MAX rows");
                         rows.push(ChangedRow {
@@ -912,6 +923,7 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
                         });
                     }
                 }
+                assert_eq!(rows.len(), dirty_count);
                 Some(Framed::Changed {
                     delta: GridDelta {
                         rows,
@@ -929,7 +941,7 @@ fn take_framed(seen: &mut Seen) -> Option<Framed> {
 impl TerminalView {
     pub async fn next(&self) -> Framed {
         let mut seen = self.seen.lock().await;
-        loop {
+        for _ in 0..NEXT_ATTEMPTS_MAX {
             seen.mark_unchanged();
             let mut framed = None;
             self.tell.send_if_modified(|current| {
@@ -941,6 +953,7 @@ impl TerminalView {
             }
             seen.changed().await.expect(HELD);
         }
+        unreachable!("a watch wakeup only fires when a frame or end is pending")
     }
 
     pub fn typed(&self, text: &str, ctrl: bool) -> Result<(), Unanswered> {
@@ -1996,6 +2009,42 @@ mod tests {
             })
         );
         assert_eq!((delta.scrolled_back, delta.scrollback), (0, 10));
+
+        let painted_later = async {
+            tokio::task::yield_now().await;
+            shown(
+                &tell_seen,
+                &painter,
+                changed(3, 4, vec![(1, line(vec![narrow("w"), blank(), blank()]))]),
+            )
+            .unwrap();
+        };
+        let (later, ()) = runtime.block_on(async { tokio::join!(view.next(), painted_later) });
+        let Framed::Changed { delta } = later else {
+            panic!("Rows::Changed while view.next() awaits must emit Framed::Changed");
+        };
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 1);
+        assert_eq!(delta.rows[0].row.text, "w");
+
+        shown(
+            &tell_seen,
+            &painter,
+            changed(3, 4, vec![(0, line(vec![narrow("k"), blank(), blank()]))]),
+        )
+        .unwrap();
+        let bad = shown(
+            &tell_seen,
+            &painter,
+            changed(3, 4, vec![(4, line(vec![narrow("e"), blank(), blank()]))]),
+        );
+        assert_eq!(bad.unwrap_err(), "a frame has no row 4");
+        let Framed::Changed { delta } = runtime.block_on(view.next()) else {
+            panic!("failed Rows::Changed must leave prior pending delta intact");
+        };
+        assert_eq!(delta.rows.len(), 1);
+        assert_eq!(delta.rows[0].index, 0);
+        assert_eq!(delta.rows[0].row.text, "k");
     }
 
     #[test]
@@ -2072,6 +2121,36 @@ mod tests {
         assert_eq!(delta.rows.len(), 1);
         assert_eq!(delta.rows[0].index, 1);
         assert_eq!(delta.rows[0].row.text, "m");
+
+        shown(
+            &tell_seen,
+            &painter,
+            changed(3, 3, vec![(0, line(vec![narrow("p"), blank(), blank()]))]),
+        )
+        .unwrap();
+        shown(
+            &tell_seen,
+            &painter,
+            whole(
+                3,
+                vec![
+                    line(vec![narrow("u"), blank(), blank()]),
+                    line(vec![narrow("v"), blank(), blank()]),
+                    line(vec![narrow("w"), blank(), blank()]),
+                ],
+            ),
+        )
+        .unwrap();
+        let Framed::Shown { grid } = runtime.block_on(view.next()) else {
+            panic!("same-size Whole after unread Changed must emit Framed::Shown");
+        };
+        assert_eq!(
+            grid.rows
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u", "v", "w"]
+        );
     }
 
     #[test]
@@ -2162,26 +2241,28 @@ mod tests {
             .build()
             .unwrap();
         let (painter, tell_seen, _heard, view) = test_view(&runtime);
-        let rows = 100u32;
-        let cols = 200u32;
-        let initial_lines: Vec<mux::Line> = (0..rows as usize)
-            .map(|i| bench_line(cols as usize, i))
+        let rows: u16 = 100;
+        let cols: u16 = 200;
+        let initial_lines: Vec<mux::Line> = (0..usize::from(rows))
+            .map(|i| bench_line(usize::from(cols), i))
             .collect();
-        shown(&tell_seen, &painter, whole(cols, initial_lines)).unwrap();
+        shown(&tell_seen, &painter, whole(u32::from(cols), initial_lines)).unwrap();
         let Framed::Shown { grid } = runtime.block_on(view.next()) else {
             panic!("initial frame must be Framed::Shown");
         };
-        assert_eq!(grid.rows.len(), rows as usize);
+        assert_eq!(grid.rows.len(), usize::from(rows));
 
-        let iterations = 1000usize;
+        let iterations: usize = 1000;
+        let rows_u32 = u32::from(rows);
+        let cols_u32 = u32::from(cols);
         let single_frames: Vec<mux::Frame> = (0..iterations)
             .map(|i| {
                 changed(
-                    cols,
-                    rows,
+                    cols_u32,
+                    rows_u32,
                     vec![(
-                        u32::try_from(i).unwrap() % rows,
-                        bench_line(cols as usize, i),
+                        u32::try_from(i).unwrap() % rows_u32,
+                        bench_line(usize::from(cols), i),
                     )],
                 )
             })
@@ -2205,15 +2286,15 @@ mod tests {
 
         let multi_frames: Vec<mux::Frame> = (0..iterations)
             .map(|i| {
-                let updates = (0..10u32)
+                let updates = (0..10u16)
                     .map(|k| {
                         (
-                            (u32::try_from(i).unwrap() + k) % rows,
-                            bench_line(cols as usize, i + k as usize),
+                            (u32::try_from(i).unwrap() + u32::from(k)) % rows_u32,
+                            bench_line(usize::from(cols), i + usize::from(k)),
                         )
                     })
                     .collect();
-                changed(cols, rows, updates)
+                changed(cols_u32, rows_u32, updates)
             })
             .collect();
         let mut multi_rows = 0usize;
