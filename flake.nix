@@ -127,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
