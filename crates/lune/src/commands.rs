@@ -125,7 +125,8 @@ pub enum Command {
                  a worktree made of it, as `wt add` does, in the clone wt made that this runs \
                  in. An issue has a branch and a worktree made for it, as a pasted link has, and \
                  an agent started there on it. A pull request has a worktree made of it. Run in \
-                 a terminal of lune's, it takes the lune on that terminal to the worktree"
+                 a terminal of lune's, it takes the lune on that terminal to the worktree \
+                 unless `--ship` is passed"
     )]
     Start {
         #[arg(
@@ -137,7 +138,8 @@ pub enum Command {
         what: String,
         #[arg(
             long,
-            help = "Start a worktree flow on the opened worktree (unattended by default)"
+            help = "Start a worktree flow on the opened worktree without taking focus (unattended \
+                    by default)"
         )]
         ship: bool,
         #[arg(

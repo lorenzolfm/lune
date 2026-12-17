@@ -494,6 +494,11 @@ impl Pulls {
         Pulls::Review { harness, skills }
     }
 
+    #[must_use]
+    pub const fn is_ship(&self) -> bool {
+        matches!(self, Pulls::Ship { .. })
+    }
+
     const fn pull(&self) -> Pull {
         match self {
             Pulls::Worktree => Pull::Worktree,
@@ -3461,6 +3466,20 @@ impl Pulling {
     #[must_use]
     pub fn of(&self) -> &str {
         &self.of
+    }
+
+    #[must_use]
+    pub const fn is_ship(&self) -> bool {
+        matches!(
+            &self.making.stage,
+            MakingStage::ResolvingIssue {
+                pulls: Pulls::Ship { .. },
+                ..
+            } | MakingStage::Pulling {
+                pulls: Pulls::Ship { .. },
+                ..
+            }
+        )
     }
 
     #[must_use]

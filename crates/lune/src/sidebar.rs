@@ -2856,6 +2856,13 @@ pub enum MakingFocus {
     TakeRight,
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MakingDisplay {
+    Show,
+    Background,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -3079,6 +3086,7 @@ pub enum Asked {
     },
     Making {
         menu: MenuId,
+        display: MakingDisplay,
         then: MakingFirst,
     },
     ShowMaking {
@@ -10017,6 +10025,12 @@ impl SidebarState {
                 self.end_mode();
             }
             self.notify(Level::Info, notice);
+            if pulls.is_ship() {
+                if origin == Origin::Views {
+                    let _ = self.let_go();
+                }
+                return Asked::Nothing;
+            }
             return self.shown_making_of(&work);
         }
         self.end_mode();
@@ -10042,6 +10056,12 @@ impl SidebarState {
             PullTarget::Work(work) => {
                 if let Some(notice) = self.on_its_way(&work) {
                     self.notify(Level::Info, notice);
+                    if pulls.is_ship() {
+                        if origin == Origin::Views {
+                            let _ = self.let_go();
+                        }
+                        return Asked::Nothing;
+                    }
                     return self.shown_making_of(&work);
                 }
                 let number = self.modes.next_menu();
@@ -10050,6 +10070,12 @@ impl SidebarState {
             PullTarget::Issue { dir, number: issue } => {
                 if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
                     self.notify(Level::Info, notice);
+                    if pulls.is_ship() {
+                        if origin == Origin::Views {
+                            let _ = self.let_go();
+                        }
+                        return Asked::Nothing;
+                    }
                     return self.shown_on_its_way(|it| it.resolving() == Some((&dir, issue)));
                 }
                 let number = self.modes.next_menu();
@@ -10065,6 +10091,11 @@ impl SidebarState {
     fn begin_making(&mut self, pulling: Pulling) -> Asked {
         let number = pulling.number();
         let on = pulling.context().machine().clone();
+        let display = if pulling.is_ship() {
+            MakingDisplay::Background
+        } else {
+            MakingDisplay::Show
+        };
         if self.making.len() == MAKINGS_MAX {
             let of = pulling.of();
             self.notify(
@@ -10085,6 +10116,10 @@ impl SidebarState {
         let then = match self.making_first(on, first) {
             Ok(then) => then,
             Err(why) => {
+                if display == MakingDisplay::Background {
+                    self.notify(Level::Error, why);
+                    return Asked::Nothing;
+                }
                 self.fail_in_view_of(number, making, why);
                 return Asked::ShowMaking {
                     menu: number,
@@ -10098,7 +10133,11 @@ impl SidebarState {
             self.making.len() <= MAKINGS_MAX,
             "a bounded number are made at once"
         );
-        Asked::Making { menu: number, then }
+        Asked::Making {
+            menu: number,
+            display,
+            then,
+        }
     }
 
     fn making_first(&self, on: Machine, first: PullWants) -> Result<MakingFirst, String> {
@@ -15508,7 +15547,7 @@ mod tests {
     }
 
     fn making_then(asked: Asked) -> Asked {
-        let Asked::Making { menu, then } = asked else {
+        let Asked::Making { menu, then, .. } = asked else {
             panic!("a pull makes a worktree: {asked:?}");
         };
         then.asked(menu)
@@ -21891,7 +21930,7 @@ mod tests {
         pasted.focus(Keys::Sidebar, test_wall());
         assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
         let keyed = pasted.key(&char('r'), moment(160_000));
-        let Asked::Making { menu, then } = &keyed else {
+        let Asked::Making { menu, then, .. } = &keyed else {
             panic!("the pull makes a worktree: {keyed:?}");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
@@ -21910,6 +21949,49 @@ mod tests {
                 menu: *menu,
                 focus: MakingFocus::TakeRight,
             }
+        );
+        assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
+    }
+
+    #[test]
+    fn starting_a_ship_from_a_link_keeps_making_in_the_background() {
+        let page = "https://github.com/lorenzolfm/lune/pull/5";
+        let mut pasted = own_two_sessions();
+        pasted.focus(Keys::Sidebar, test_wall());
+        assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
+        let keyed = pasted.key(&char('s'), moment(160_000));
+        let Asked::Making {
+            display,
+            then: MakingFirst::Pull(_),
+            ..
+        } = &keyed
+        else {
+            panic!("shipping a pasted link makes in the background: {keyed:?}");
+        };
+        assert_eq!(*display, MakingDisplay::Background);
+
+        let mut picked = own_two_sessions();
+        picked.focus(Keys::Terminal, test_wall());
+        let context = picked.row_context().with_origin(Origin::Views);
+        let work = Work::parse(page, None).expect("a pull request's link");
+        let harness = FlowHarness::of(picked.kept_harness()).unwrap();
+        let ship = Pulls::ship(harness, lune_domain::flows::ShipReviewSkills::Default);
+        let first = picked.pull_in_menu(context.clone(), work.clone(), ship.clone());
+        assert!(
+            matches!(
+                first,
+                Asked::Making {
+                    display: MakingDisplay::Background,
+                    then: MakingFirst::Pull(_),
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert_eq!(
+            picked.pull_in_menu(context, work, ship),
+            Asked::Nothing,
+            "a duplicate ship pull notifies without stealing the right pane"
         );
         assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
     }
@@ -21942,7 +22024,7 @@ mod tests {
             },
             Origin::Sidebar,
         );
-        let Asked::Making { menu, then } = second else {
+        let Asked::Making { menu, then, .. } = second else {
             panic!("expected Making, got {second:?}");
         };
         assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");

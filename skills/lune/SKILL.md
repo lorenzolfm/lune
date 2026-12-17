@@ -87,7 +87,8 @@ lune update [--mux]
 - `ask` hands a task to Claude Code in a view beside you, and prints its
   answer: see [Hand a task to Claude Code](#hand-a-task-to-claude-code).
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
-  `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
+  `--ship`, which leaves focus where it was), and otherwise takes the user
+  there: see [Start a worktree](#start-a-worktree).
 - `review` opens a pull request's worktree synced to its head, takes the user
   there, and runs one audit step per picked skill (defaulting to
   `[review].skills` in `config.toml` or the built-in `correctness-review` and
@@ -420,10 +421,10 @@ makes none at `~/lune`, where lune keeps clones, or in a folder holding it.
 The worktree gets a row in that project, and a view, which runs the issue's agent
 where `start` starts one, and a shell otherwise.
 
-Run in a terminal of lune-mux, `start` takes each lune whose focus is on
-your view to the worktree. If none's is, it exits 0, and stderr says no lune
-is on this terminal: the user stays where they are. Elsewhere it takes nobody
-anywhere.
+Run in a terminal of lune-mux without `--ship`, `start` takes each lune whose
+focus is on your view to the worktree. If none's is, it exits 0, and stderr says
+no lune is on this terminal: the user stays where they are. With `--ship`, or
+elsewhere, it takes nobody anywhere.
 
 ### Several at once, one per issue
 
