@@ -23,13 +23,13 @@ pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
+pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     Access, Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs,
-    Session, SplitAt, quoted,
+    SplitAt, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
-pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
 pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
