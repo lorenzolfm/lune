@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::FlowMode;
+use lune_domain::flows::{Effort, FlowMode};
 use lune_domain::projects::{Access, Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
 use luned::journal::{self, Kind, Noted};
@@ -90,11 +90,15 @@ impl Mode {
         mode: FlowMode,
         harness: Option<StartHarness>,
         skills: Option<&str>,
+        effort: Option<Effort>,
     ) -> Result<Mode, String> {
         let harness = match harness {
             Some(named) => FlowHarness::of(named.into_harness())?,
             None => flow::picked()?,
         };
+        if let Some(level) = effort {
+            level.validate(harness)?;
+        }
         let skills = match skills {
             Some(raw) => flow::parse_cli_ship_skills(raw)?,
             None => lune_domain::flows::ShipReviewSkills::Default,
@@ -104,6 +108,7 @@ impl Mode {
             mode,
             harness,
             skills,
+            effort,
         }))
     }
 }
@@ -114,6 +119,7 @@ pub struct ShipOptions {
     mode: FlowMode,
     harness: FlowHarness,
     skills: lune_domain::flows::ShipReviewSkills,
+    effort: Option<Effort>,
 }
 
 mod typed_link {
@@ -653,42 +659,47 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
         StartPlan::Folder { dir, ship } => {
             let folder = worktrees::real(&dir)?;
             let at = Dir::parse(utf8(&folder)?)?;
-            Ok(
-                match worktrees::made_at(path, &Machine::Local, &(&at).into())? {
-                    Landing::Worktree(landed) => {
-                        let worktree = landed.worktree();
-                        let there = worktrees::folder_of(path, worktree);
-                        let there = there.unwrap_or_else(|_| folder.clone());
-                        let folder = if folder.starts_with(&there) {
-                            folder
-                        } else {
-                            there
-                        };
-                        let left = ship.map_or(Left::Done, |opts| {
-                            start_ship_flow(path, worktree, opts, None, &folder)
-                        });
-                        Started::Worktree {
-                            worktree,
-                            folder,
-                            left,
-                        }
+            let landing = match ship {
+                Some(_) => worktrees::ship_at(path, &at)?,
+                None => worktrees::made_at(path, &Machine::Local, &(&at).into())?,
+            };
+            Ok(match landing {
+                Landing::Worktree(landed) => {
+                    let worktree = landed.worktree();
+                    let there = worktrees::folder_of(path, worktree);
+                    let there = there.unwrap_or_else(|_| folder.clone());
+                    let folder = if folder.starts_with(&there) {
+                        folder
+                    } else {
+                        there
+                    };
+                    let left = ship.map_or(Left::Done, |opts| {
+                        start_ship_flow(path, worktree, opts, None, &folder)
+                    });
+                    Started::Worktree {
+                        worktree,
+                        folder,
+                        left,
                     }
-                    Landing::Unopened(_) if ship.is_some() => {
-                        return Err(format!(
-                            "{} is a clone with no worktree: start a branch in it",
-                            folder.display()
-                        ));
-                    }
-                    Landing::Unopened(_) => Started::Project { folder },
-                },
-            )
+                }
+                Landing::Unopened(_) if ship.is_some() => {
+                    return Err(format!(
+                        "{} is a clone with no worktree: start a branch in it",
+                        folder.display()
+                    ));
+                }
+                Landing::Unopened(_) => Started::Project { folder },
+            })
         }
         StartPlan::Branch { branch, ship } => {
             let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
             let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = PathBuf::from(at.as_str());
-            let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
+            let landed = match ship {
+                Some(_) => worktrees::join_ship(path, &at, branch.as_str())?,
+                None => worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?,
+            };
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
                 start_ship_flow(path, worktree, opts, None, &folder)
@@ -723,6 +734,7 @@ fn start_ship_flow(
         options.flow.clone(),
         prompt,
         &options.skills,
+        options.effort,
     ) {
         Ok(Some(_)) => Left::Done,
         Ok(None) => no_flow(
@@ -788,7 +800,11 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         )
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
-    let landed = worktrees::joined_as(path, &ready.folder, &tab, &agent)?;
+    let landed = if matches!(resolved, ResolvedLink::Ship { .. }) && off.is_none() {
+        worktrees::join_ship(path, &ready.folder, &tab)?
+    } else {
+        worktrees::joined_as(path, &ready.folder, &tab, &agent)?
+    };
     let worktree = landed.worktree();
     let left = match &resolved {
         ResolvedLink::Ship { link, options } => {
@@ -980,20 +996,34 @@ mod tests {
     #[test]
     fn mode_and_target_validate_harness_rules() {
         assert_eq!(
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Agy), None),
+            Mode::ship(
+                None,
+                FlowMode::Unattended,
+                Some(StartHarness::Agy),
+                None,
+                None
+            ),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Antigravity,
+                effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
             }))
         );
         assert_eq!(
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex), None),
+            Mode::ship(
+                None,
+                FlowMode::Unattended,
+                Some(StartHarness::Codex),
+                None,
+                None
+            ),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Codex,
+                effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
             }))
         );
@@ -1072,7 +1102,14 @@ mod tests {
             Ok(LinkedPlan::OpenPull(typed_pull))
         );
 
-        let ship = Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Pi), None).unwrap();
+        let ship = Mode::ship(
+            None,
+            FlowMode::Unattended,
+            Some(StartHarness::Pi),
+            None,
+            None,
+        )
+        .unwrap();
         let Mode::Ship(ref ship_options) = ship else {
             panic!("expected Mode::Ship");
         };
@@ -1163,7 +1200,7 @@ mod tests {
             AfterStart::TakeFocus
         );
         for mode in [FlowMode::Unattended, FlowMode::Interactive] {
-            let ship = Mode::ship(None, mode, Some(StartHarness::Claude), None).unwrap();
+            let ship = Mode::ship(None, mode, Some(StartHarness::Claude), None, None).unwrap();
             assert_eq!(AfterStart::of(&ship), AfterStart::Stay, "{mode:?}");
         }
     }

@@ -164,6 +164,35 @@ lune --help          # every command
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
 terminal.
 
+### Reasoning effort in ship flows
+
+Set `effort` on a stage in `~/.config/lune/config.toml` to choose how much
+reasoning the agent uses. For example, this flow spends more effort on review
+and leaves the harness default in place for CI fixes and rebases during land.
+
+```toml
+[flows.default]
+stages = [
+  { kind = "implement", effort = "medium" },
+  { skills = ["correctness-review", "state-invariants-review"], effort = "high" },
+  "land",
+]
+```
+
+Use `lune start --ship --effort high '#42'` or `lune flow start --effort high`
+to override every stage for one run. `lune flow status` shows the current
+stage's effort. Resuming or retrying a step keeps its original setting, even
+after you edit the configuration.
+
+All four harnesses accept `low`, `medium`, `high`, `xhigh` and `max`. Pi also
+accepts `off` and `minimal`, Antigravity accepts `none`, and Codex accepts
+`none`, `minimal`, `ultra` and `persistent`. Lune checks the harness before
+starting the flow. The chosen model may support fewer levels.
+
+Update luned before using stage effort, including on remote machines. Older
+daemons reject starts with `--effort` as missing the flow entry and cannot
+read stages saved with an explicit effort.
+
 ### Modes
 
 Lune has four modes, shown on the status bar:
