@@ -1980,8 +1980,14 @@ fn comment_box_text_cols(diff_width: u16) -> usize {
     usize::from(box_width).saturating_sub(4).max(1)
 }
 
-fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<FindingAnchor> {
-    assert!(findings.len() <= FINDINGS_MAX);
+struct AnchorTarget<'a> {
+    path: &'a str,
+    side: DiffSide,
+    line: u32,
+    start_line: Option<u32>,
+}
+
+fn anchor_targets(viewer: &Viewer, targets: &[AnchorTarget<'_>]) -> Vec<FindingAnchor> {
     let file_count = viewer.patch().files.len();
     let path_to_file: HashMap<&str, usize> = viewer
         .patch()
@@ -2000,215 +2006,20 @@ fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<FindingAn
         })
         .collect();
 
-    let mut finding_file: Vec<Option<usize>> = Vec::with_capacity(findings.len());
+    let mut target_file: Vec<Option<usize>> = Vec::with_capacity(targets.len());
     let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); file_count];
-    let mut line_rows: Vec<Option<usize>> = vec![None; findings.len()];
-    let mut start_present: Vec<bool> = Vec::with_capacity(findings.len());
+    let mut line_rows: Vec<Option<usize>> = vec![None; targets.len()];
+    let mut start_present: Vec<bool> = Vec::with_capacity(targets.len());
     let mut file_headers: Vec<Option<usize>> = vec![None; file_count];
 
-    for (idx, finding) in findings.iter().enumerate() {
-        start_present.push(finding.start_line().is_none());
-        let file_index = path_to_file
-            .get(finding.path().as_str())
-            .copied()
-            .or_else(|| {
-                (finding.side() == DiffSide::Left)
-                    .then(|| old_path_to_file.get(finding.path().as_str()).copied())
-                    .flatten()
-            });
-        finding_file.push(file_index);
-        if let Some(file_index) = file_index {
-            by_file[file_index].push(idx);
-        }
-    }
-
-    match viewer.active_layout() {
-        ActiveLayout::Split => {
-            for (row_idx, row) in viewer.split().rows.iter().enumerate() {
-                match row {
-                    SplitLine::FileHeader { file } => {
-                        if let Some(slot) = file_headers.get_mut(*file) {
-                            slot.get_or_insert(row_idx);
-                        }
-                    }
-                    SplitLine::Pair(pair) => {
-                        if let Some(right) = pair.right()
-                            && let Some(line_num) = right.line_number()
-                        {
-                            let file_index = right.file_index();
-                            if let Some(indices) = by_file.get(file_index) {
-                                for &idx in indices {
-                                    let finding = &findings[idx];
-                                    if finding.side() == DiffSide::Right {
-                                        if line_num == finding.line().get() {
-                                            line_rows[idx].get_or_insert(row_idx);
-                                        }
-                                        if finding.start_line().map(NonZeroU32::get)
-                                            == Some(line_num)
-                                        {
-                                            start_present[idx] = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(left) = pair.left()
-                            && let Some(line_num) = left.line_number()
-                        {
-                            let file_index = left.file_index();
-                            if let Some(indices) = by_file.get(file_index) {
-                                for &idx in indices {
-                                    let finding = &findings[idx];
-                                    if finding.side() == DiffSide::Left {
-                                        if line_num == finding.line().get() {
-                                            line_rows[idx].get_or_insert(row_idx);
-                                        }
-                                        if finding.start_line().map(NonZeroU32::get)
-                                            == Some(line_num)
-                                        {
-                                            start_present[idx] = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    SplitLine::BinaryNotice { .. } => {}
-                }
-            }
-        }
-        ActiveLayout::Unified => {
-            for (row_idx, row) in viewer.unified().rows.iter().enumerate() {
-                match row {
-                    UnifiedRow::FileHeader { file } => {
-                        if let Some(slot) = file_headers.get_mut(*file) {
-                            slot.get_or_insert(row_idx);
-                        }
-                    }
-                    UnifiedRow::Added { new_line, at } => {
-                        if let Some(indices) = by_file.get(at.file()) {
-                            for &idx in indices {
-                                let finding = &findings[idx];
-                                if finding.side() == DiffSide::Right {
-                                    if *new_line == finding.line().get() {
-                                        line_rows[idx].get_or_insert(row_idx);
-                                    }
-                                    if finding.start_line().map(NonZeroU32::get) == Some(*new_line)
-                                    {
-                                        start_present[idx] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    UnifiedRow::Deleted { old_line, at } => {
-                        if let Some(indices) = by_file.get(at.file()) {
-                            for &idx in indices {
-                                let finding = &findings[idx];
-                                if finding.side() == DiffSide::Left {
-                                    if *old_line == finding.line().get() {
-                                        line_rows[idx].get_or_insert(row_idx);
-                                    }
-                                    if finding.start_line().map(NonZeroU32::get) == Some(*old_line)
-                                    {
-                                        start_present[idx] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    UnifiedRow::Context {
-                        old_line,
-                        new_line,
-                        at,
-                    } => {
-                        if let Some(indices) = by_file.get(at.file()) {
-                            for &idx in indices {
-                                let finding = &findings[idx];
-                                let line_num = match finding.side() {
-                                    DiffSide::Right => *new_line,
-                                    DiffSide::Left => *old_line,
-                                };
-                                if line_num == finding.line().get() {
-                                    line_rows[idx].get_or_insert(row_idx);
-                                }
-                                if finding.start_line().map(NonZeroU32::get) == Some(line_num) {
-                                    start_present[idx] = true;
-                                }
-                            }
-                        }
-                    }
-                    UnifiedRow::HunkHeader { .. } | UnifiedRow::BinaryNotice { .. } => {}
-                }
-            }
-        }
-    }
-
-    let mut out = Vec::with_capacity(findings.len());
-    for idx in 0..findings.len() {
-        let anchor = match finding_file[idx] {
-            None => FindingAnchor::OffDiffUnattached,
-            Some(file_index) => match line_rows[idx] {
-                Some(diff_row) => FindingAnchor::InDiff {
-                    diff_row,
-                    start_in_diff: start_present[idx],
-                },
-                None => match file_headers[file_index] {
-                    Some(diff_row) => FindingAnchor::OffDiffInFile { diff_row },
-                    None => FindingAnchor::OffDiffUnattached,
-                },
-            },
-        };
-        out.push(anchor);
-    }
-    assert_eq!(out.len(), findings.len());
-    out
-}
-
-fn shows_inline_box(finding: &ReviewFinding) -> bool {
-    finding.tag().default_picked()
-        || finding.is_picked()
-        || finding.is_fixed()
-        || finding.is_posted()
-        || finding.is_filed()
-        || finding.not_fixed_reason().is_some()
-}
-
-fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<FindingAnchor> {
-    let file_count = viewer.patch().files.len();
-    let path_to_file: HashMap<&str, usize> = viewer
-        .patch()
-        .files
-        .iter()
-        .enumerate()
-        .map(|(file_index, file)| (file.path().as_str(), file_index))
-        .collect();
-    let old_path_to_file: HashMap<&str, usize> = viewer
-        .patch()
-        .files
-        .iter()
-        .enumerate()
-        .filter_map(|(file_index, file)| {
-            file.change.old_path().map(|old| (old.as_str(), file_index))
-        })
-        .collect();
-
-    let mut comment_file: Vec<Option<usize>> = Vec::with_capacity(comments.len());
-    let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); file_count];
-    let mut line_rows: Vec<Option<usize>> = vec![None; comments.len()];
-    let mut file_headers: Vec<Option<usize>> = vec![None; file_count];
-
-    for (idx, comment) in comments.iter().enumerate() {
-        let anchor = comment.anchor();
-        let file_index = path_to_file
-            .get(anchor.path().as_str())
-            .copied()
-            .or_else(|| {
-                (anchor.side() == CommentSide::Left)
-                    .then(|| old_path_to_file.get(anchor.path().as_str()).copied())
-                    .flatten()
-            });
-        comment_file.push(file_index);
+    for (idx, target) in targets.iter().enumerate() {
+        start_present.push(target.start_line.is_none());
+        let file_index = path_to_file.get(target.path).copied().or_else(|| {
+            (target.side == DiffSide::Left)
+                .then(|| old_path_to_file.get(target.path).copied())
+                .flatten()
+        });
+        target_file.push(file_index);
         if let Some(file_index) = file_index {
             by_file[file_index].push(idx);
         }
@@ -2229,11 +2040,14 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
                             && let Some(indices) = by_file.get(right.file_index())
                         {
                             for &idx in indices {
-                                let anchor = comments[idx].anchor();
-                                if anchor.side() == CommentSide::Right
-                                    && line_num == anchor.lines().end()
-                                {
-                                    line_rows[idx].get_or_insert(row_idx);
+                                let target = &targets[idx];
+                                if target.side == DiffSide::Right {
+                                    if line_num == target.line {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if target.start_line == Some(line_num) {
+                                        start_present[idx] = true;
+                                    }
                                 }
                             }
                         }
@@ -2242,11 +2056,14 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
                             && let Some(indices) = by_file.get(left.file_index())
                         {
                             for &idx in indices {
-                                let anchor = comments[idx].anchor();
-                                if anchor.side() == CommentSide::Left
-                                    && line_num == anchor.lines().end()
-                                {
-                                    line_rows[idx].get_or_insert(row_idx);
+                                let target = &targets[idx];
+                                if target.side == DiffSide::Left {
+                                    if line_num == target.line {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if target.start_line == Some(line_num) {
+                                        start_present[idx] = true;
+                                    }
                                 }
                             }
                         }
@@ -2266,11 +2083,14 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
                     UnifiedRow::Added { new_line, at } => {
                         if let Some(indices) = by_file.get(at.file()) {
                             for &idx in indices {
-                                let anchor = comments[idx].anchor();
-                                if anchor.side() == CommentSide::Right
-                                    && *new_line == anchor.lines().end()
-                                {
-                                    line_rows[idx].get_or_insert(row_idx);
+                                let target = &targets[idx];
+                                if target.side == DiffSide::Right {
+                                    if *new_line == target.line {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if target.start_line == Some(*new_line) {
+                                        start_present[idx] = true;
+                                    }
                                 }
                             }
                         }
@@ -2278,11 +2098,14 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
                     UnifiedRow::Deleted { old_line, at } => {
                         if let Some(indices) = by_file.get(at.file()) {
                             for &idx in indices {
-                                let anchor = comments[idx].anchor();
-                                if anchor.side() == CommentSide::Left
-                                    && *old_line == anchor.lines().end()
-                                {
-                                    line_rows[idx].get_or_insert(row_idx);
+                                let target = &targets[idx];
+                                if target.side == DiffSide::Left {
+                                    if *old_line == target.line {
+                                        line_rows[idx].get_or_insert(row_idx);
+                                    }
+                                    if target.start_line == Some(*old_line) {
+                                        start_present[idx] = true;
+                                    }
                                 }
                             }
                         }
@@ -2294,13 +2117,16 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
                     } => {
                         if let Some(indices) = by_file.get(at.file()) {
                             for &idx in indices {
-                                let anchor = comments[idx].anchor();
-                                let line_num = match anchor.side() {
-                                    CommentSide::Right => *new_line,
-                                    CommentSide::Left => *old_line,
+                                let target = &targets[idx];
+                                let line_num = match target.side {
+                                    DiffSide::Right => *new_line,
+                                    DiffSide::Left => *old_line,
                                 };
-                                if line_num == anchor.lines().end() {
+                                if line_num == target.line {
                                     line_rows[idx].get_or_insert(row_idx);
+                                }
+                                if target.start_line == Some(line_num) {
+                                    start_present[idx] = true;
                                 }
                             }
                         }
@@ -2311,14 +2137,14 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
         }
     }
 
-    let mut out = Vec::with_capacity(comments.len());
-    for idx in 0..comments.len() {
-        let anchor = match comment_file[idx] {
+    let mut out = Vec::with_capacity(targets.len());
+    for idx in 0..targets.len() {
+        let anchor = match target_file[idx] {
             None => FindingAnchor::OffDiffUnattached,
             Some(file_index) => match line_rows[idx] {
                 Some(diff_row) => FindingAnchor::InDiff {
                     diff_row,
-                    start_in_diff: true,
+                    start_in_diff: start_present[idx],
                 },
                 None => match file_headers[file_index] {
                     Some(diff_row) => FindingAnchor::OffDiffInFile { diff_row },
@@ -2328,8 +2154,50 @@ fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<Fin
         };
         out.push(anchor);
     }
-    assert_eq!(out.len(), comments.len());
+    assert_eq!(out.len(), targets.len());
     out
+}
+
+fn anchor_findings(viewer: &Viewer, findings: &[ReviewFinding]) -> Vec<FindingAnchor> {
+    assert!(findings.len() <= FINDINGS_MAX);
+    let targets: Vec<AnchorTarget<'_>> = findings
+        .iter()
+        .map(|finding| AnchorTarget {
+            path: finding.path().as_str(),
+            side: finding.side(),
+            line: finding.line().get(),
+            start_line: finding.start_line().map(NonZeroU32::get),
+        })
+        .collect();
+    anchor_targets(viewer, &targets)
+}
+
+fn shows_inline_box(finding: &ReviewFinding) -> bool {
+    finding.tag().default_picked()
+        || finding.is_picked()
+        || finding.is_fixed()
+        || finding.is_posted()
+        || finding.is_filed()
+        || finding.not_fixed_reason().is_some()
+}
+
+fn anchor_local_comments(viewer: &Viewer, comments: &[InlineComment]) -> Vec<FindingAnchor> {
+    let targets: Vec<AnchorTarget<'_>> = comments
+        .iter()
+        .map(|comment| {
+            let anchor = comment.anchor();
+            AnchorTarget {
+                path: anchor.path().as_str(),
+                side: match anchor.side() {
+                    CommentSide::Left => DiffSide::Left,
+                    CommentSide::Right => DiffSide::Right,
+                },
+                line: anchor.lines().end(),
+                start_line: None,
+            }
+        })
+        .collect();
+    anchor_targets(viewer, &targets)
 }
 
 fn build_display_plan(
@@ -5146,5 +5014,318 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(pane.local_comments().len(), 1);
         pane.key(&press(KeyCode::Delete));
         assert!(pane.local_comments().is_empty());
+    }
+
+    #[test]
+    fn anchors_findings_and_local_comments_across_split_and_unified_layouts() {
+        use lune_diff::viewer::{CommentAnchor, ExcerptText, LineRange};
+
+        let raw = b"\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,4 @@
+ fn demo() {
+-    old_call();
++    new_call();
++    second_call();
+ }
+diff --git a/old/name.rs b/new/name.rs
+similarity index 80%
+rename from old/name.rs
+rename to new/name.rs
+--- a/old/name.rs
++++ b/new/name.rs
+@@ -1,2 +1,2 @@
+-let before = 1;
++let after = 2;
+ let same = 3;
+";
+        let patch = Arc::new(Patch::parse(raw));
+        let mut viewer = Viewer::new(patch, "main".to_owned(), "feat".to_owned());
+
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let report_json = format!(
+            r#"{{
+  "head_sha": "{sha}",
+  "summary": "Anchor test",
+  "findings": [
+    {{
+      "id": "f_range_in",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "start_line": 11,
+      "line": 12,
+      "side": "RIGHT",
+      "summary": "Range in diff",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_range_partial",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "start_line": 1,
+      "line": 12,
+      "side": "RIGHT",
+      "summary": "Start line off diff",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_context_left",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 10,
+      "side": "LEFT",
+      "summary": "Context line left",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_rename_left",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "old/name.rs",
+      "line": 1,
+      "side": "LEFT",
+      "summary": "Renamed left side",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_rename_right_old_path",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "old/name.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "Right side does not use old path",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_off_diff_in_file",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 999,
+      "side": "RIGHT",
+      "summary": "Off diff in known file",
+      "body": "detail"
+    }},
+    {{
+      "id": "f_unattached",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/missing.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "Unknown file",
+      "body": "detail"
+    }}
+  ]
+}}"#
+        );
+        let report = ReviewReport::parse(&report_json).unwrap();
+
+        let make_comment = |buf: &mut CommentBuffer, path: &str, start: u32, end: u32, side| {
+            let anchor = CommentAnchor::new(
+                FilePath::parse(path).unwrap(),
+                LineRange::new(start, end).unwrap(),
+                side,
+                ExcerptText::new("snippet".to_owned()).unwrap(),
+            );
+            buf.add(anchor, "note").unwrap();
+        };
+        let mut comments = CommentBuffer::new();
+        make_comment(&mut comments, "src/lib.rs", 1, 12, CommentSide::Right);
+        make_comment(&mut comments, "src/lib.rs", 10, 10, CommentSide::Left);
+        make_comment(&mut comments, "old/name.rs", 1, 1, CommentSide::Left);
+        make_comment(&mut comments, "old/name.rs", 1, 1, CommentSide::Right);
+        make_comment(&mut comments, "src/lib.rs", 999, 999, CommentSide::Right);
+        make_comment(&mut comments, "src/missing.rs", 1, 1, CommentSide::Right);
+
+        assert_eq!(viewer.active_layout(), ActiveLayout::Split);
+        let split_lib_header = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| matches!(row, SplitLine::FileHeader { file: 0 }))
+            .unwrap();
+        let split_lib_context_10 = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair)
+                        if pair.left().is_some_and(|l| l.file_index() == 0 && l.line_number() == Some(10))
+                )
+            })
+            .unwrap();
+        let split_lib_right_12 = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair)
+                        if pair.right().is_some_and(|r| r.file_index() == 0 && r.line_number() == Some(12))
+                )
+            })
+            .unwrap();
+        let split_rename_left_1 = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair)
+                        if pair.left().is_some_and(|l| l.file_index() == 1 && l.line_number() == Some(1))
+                )
+            })
+            .unwrap();
+
+        assert_eq!(
+            anchor_findings(&viewer, report.findings()),
+            vec![
+                FindingAnchor::InDiff {
+                    diff_row: split_lib_right_12,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: split_lib_right_12,
+                    start_in_diff: false,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: split_lib_context_10,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: split_rename_left_1,
+                    start_in_diff: true,
+                },
+                FindingAnchor::OffDiffUnattached,
+                FindingAnchor::OffDiffInFile {
+                    diff_row: split_lib_header,
+                },
+                FindingAnchor::OffDiffUnattached,
+            ]
+        );
+        assert_eq!(
+            anchor_local_comments(&viewer, comments.comments()),
+            vec![
+                FindingAnchor::InDiff {
+                    diff_row: split_lib_right_12,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: split_lib_context_10,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: split_rename_left_1,
+                    start_in_diff: true,
+                },
+                FindingAnchor::OffDiffUnattached,
+                FindingAnchor::OffDiffInFile {
+                    diff_row: split_lib_header,
+                },
+                FindingAnchor::OffDiffUnattached,
+            ]
+        );
+
+        viewer.toggle_layout(120);
+        assert_eq!(viewer.active_layout(), ActiveLayout::Unified);
+        let unified_lib_header = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::FileHeader { file: 0 }))
+            .unwrap();
+        let unified_lib_context_10 = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    UnifiedRow::Context { old_line: 10, at, .. } if at.file() == 0
+                )
+            })
+            .unwrap();
+        let unified_lib_right_12 = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    UnifiedRow::Added { new_line: 12, at } if at.file() == 0
+                )
+            })
+            .unwrap();
+        let unified_rename_left_1 = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    UnifiedRow::Deleted { old_line: 1, at } if at.file() == 1
+                )
+            })
+            .unwrap();
+
+        assert_eq!(
+            anchor_findings(&viewer, report.findings()),
+            vec![
+                FindingAnchor::InDiff {
+                    diff_row: unified_lib_right_12,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: unified_lib_right_12,
+                    start_in_diff: false,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: unified_lib_context_10,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: unified_rename_left_1,
+                    start_in_diff: true,
+                },
+                FindingAnchor::OffDiffUnattached,
+                FindingAnchor::OffDiffInFile {
+                    diff_row: unified_lib_header,
+                },
+                FindingAnchor::OffDiffUnattached,
+            ]
+        );
+        assert_eq!(
+            anchor_local_comments(&viewer, comments.comments()),
+            vec![
+                FindingAnchor::InDiff {
+                    diff_row: unified_lib_right_12,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: unified_lib_context_10,
+                    start_in_diff: true,
+                },
+                FindingAnchor::InDiff {
+                    diff_row: unified_rename_left_1,
+                    start_in_diff: true,
+                },
+                FindingAnchor::OffDiffUnattached,
+                FindingAnchor::OffDiffInFile {
+                    diff_row: unified_lib_header,
+                },
+                FindingAnchor::OffDiffUnattached,
+            ]
+        );
     }
 }
