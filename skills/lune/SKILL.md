@@ -86,7 +86,9 @@ lune update [--mux]
   (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own PRs, triage
   writes fix instructions tagged `fix`, `follow-up`, or `drop`; on others' PRs,
   triage writes PR comments tagged `comment`, `follow-up`, or `drop` (using
-  `[review].voice_skill` from `config.toml` when set). When the review finishes,
+  `[review].voice_skill` from `config.toml` when set). Lune selects the audits
+  when the review starts and reads the voice setting when triage starts.
+  When the review finishes,
   lune opens a dedicated `Findings` view on that worktree (without stealing
   focus) and notifies you to press `o` to jump straight to it. It refuses an
   empty `--skills` list and never edits the worktree, commits, pushes, or posts

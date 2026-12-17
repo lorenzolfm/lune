@@ -2786,6 +2786,115 @@ async fn followup_finding_files_issue_via_fake_gh_records_url_and_blocks_duplica
 }
 
 #[test]
+fn lune_review_respects_config_review_skills_and_voice_skill_overrides() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (_up, _clone, main, head1) = setup_review_pr_repo(&scratch);
+    let state_dir = scratch.join("fake-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let head_file = state_dir.join("head.sha");
+    fs::write(&head_file, &head1).unwrap();
+    install_fake_review_gh(owned.host.bin(), &state_dir);
+
+    let config_dir = owned.host.home.path().join(".config/lune");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[review]\nskills = [\"custom-audit\"]\nvoice_skill = \"initial-voice\"\n",
+    )
+    .unwrap();
+
+    let triage_prompts_log = state_dir.join("triage-prompt.txt");
+    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+head_sha=$(cat '{head_file}')
+review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
+mkdir -p "$review_dir"
+case "$prompt" in
+  "/custom-audit "*)
+    printf '%s\n' '[review]' 'voice_skill = "team-voice"' > '{config}'
+    printf '%s\n' '## Custom audit' '- retry.rs:1 check shift' > "$review_dir/audit-custom-audit.md"
+    ;;
+  "/team-voice "*)
+    printf '%s' "$prompt" > '{triage_prompt}'
+    printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
+    cat > "$review_dir/review.incoming.json" <<JSON
+{{
+  "head_sha": "$head_sha",
+  "summary": "Custom review.",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "custom-audit",
+      "path": "retry.rs",
+      "line": 1,
+      "side": "RIGHT",
+      "summary": "check shift",
+      "body": "mind capping n?"
+    }}
+  ]
+}}
+JSON
+    ;;
+  *)
+    echo "unexpected prompt: $prompt" >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-cfg"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        config = config_dir.join("config.toml").display(),
+        head_file = head_file.display(),
+        lune_state = lune_state_dir.display(),
+        triage_prompt = triage_prompts_log.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    let out = said(&lune(
+        &owned.host,
+        &main,
+        &[
+            "review",
+            "https://github.com/acme/widget/pull/42",
+            "--harness",
+            "claude",
+        ],
+    ));
+    let worktree = PathBuf::from(out.trim());
+    eventually("configured review flow finishes", || {
+        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
+        status.contains("status: reviewed").then_some(status)
+    });
+
+    let review_dir = lune_state_dir
+        .join("reviews")
+        .join("acme")
+        .join("widget")
+        .join("42")
+        .join(&head1);
+    assert!(review_dir.join("audit-custom-audit.md").is_file());
+    assert!(!review_dir.join("audit-correctness-review.md").exists());
+    let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
+    assert!(triage_prompt.starts_with("/team-voice "), "{triage_prompt}");
+    assert!(triage_prompt.contains("`/team-voice`"), "{triage_prompt}");
+    assert!(!triage_prompt.contains("/my-voice"), "{triage_prompt}");
+}
+
+#[test]
 fn a_landed_flow_removes_a_built_cargo_worktree_and_logs_kept_ignored_files() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
@@ -3308,112 +3417,4 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
         "user-paused flow remains user-paused"
     );
-}
-
-
-#[test]
-fn lune_review_respects_config_review_skills_and_voice_skill_overrides() {
-    let mut owned = Owned::new();
-    owned.spawn_mux(|_| {});
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (_up, _clone, main, head1) = setup_review_pr_repo(&scratch);
-    let state_dir = scratch.join("fake-state");
-    fs::create_dir_all(&state_dir).unwrap();
-    let head_file = state_dir.join("head.sha");
-    fs::write(&head_file, &head1).unwrap();
-    install_fake_review_gh(owned.host.bin(), &state_dir);
-
-    let config_dir = owned.host.home.path().join(".config/lune");
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("config.toml"),
-        "[review]\nskills = [\"custom-audit\"]\nvoice_skill = \"team-voice\"\n",
-    )
-    .unwrap();
-
-    let triage_prompts_log = state_dir.join("triage-prompt.txt");
-    let lune_state_dir = owned.host.home.path().join(".local/state/lune");
-    let claude_script = format!(
-        r#"prompt=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--" ]; then
-    prompt="$arg"
-    break
-  fi
-  prev="$arg"
-done
-head_sha=$(cat '{head_file}')
-review_dir="{lune_state}/reviews/acme/widget/42/$head_sha"
-mkdir -p "$review_dir"
-case "$prompt" in
-  "/custom-audit "*)
-    printf '%s\n' '## Custom audit' '- retry.rs:1 check shift' > "$review_dir/audit-custom-audit.md"
-    ;;
-  "/team-voice "*)
-    printf '%s' "$prompt" > '{triage_prompt}'
-    printf '%s\n' '# Findings' > "$review_dir/findings.incoming.md"
-    cat > "$review_dir/review.incoming.json" <<JSON
-{{
-  "head_sha": "$head_sha",
-  "summary": "Custom review.",
-  "findings": [
-    {{
-      "id": "f1",
-      "tag": "comment",
-      "skill": "custom-audit",
-      "path": "retry.rs",
-      "line": 1,
-      "side": "RIGHT",
-      "summary": "check shift",
-      "body": "mind capping n?"
-    }}
-  ]
-}}
-JSON
-    ;;
-  *)
-    echo "unexpected prompt: $prompt" >&2
-    exit 1
-    ;;
-esac
-printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-cfg"}}'
-printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
-printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
-"#,
-        head_file = head_file.display(),
-        lune_state = lune_state_dir.display(),
-        triage_prompt = triage_prompts_log.display(),
-    );
-    script(&owned.host.bin().join("claude"), &claude_script);
-
-    let out = said(&lune(
-        &owned.host,
-        &main,
-        &[
-            "review",
-            "https://github.com/acme/widget/pull/42",
-            "--harness",
-            "claude",
-        ],
-    ));
-    let worktree = PathBuf::from(out.trim());
-    eventually("configured review flow finishes", || {
-        let status = said(&lune(&owned.host, &worktree, &["flow", "status"]));
-        status.contains("status: reviewed").then_some(status)
-    });
-
-    let review_dir = lune_state_dir
-        .join("reviews")
-        .join("acme")
-        .join("widget")
-        .join("42")
-        .join(&head1);
-    assert!(review_dir.join("audit-custom-audit.md").is_file());
-    assert!(!review_dir.join("audit-correctness-review.md").exists());
-    let triage_prompt = fs::read_to_string(&triage_prompts_log).unwrap();
-    assert!(triage_prompt.starts_with("/team-voice "), "{triage_prompt}");
-    assert!(triage_prompt.contains("`/team-voice`"), "{triage_prompt}");
-    assert!(!triage_prompt.contains("/my-voice"), "{triage_prompt}");
 }

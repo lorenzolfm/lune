@@ -25,9 +25,9 @@ use lune_domain::flows::{
     FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
     PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
     ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    SessionId, ShipReviewSkills, SkillName, StackedMember, StepFailure, StepLimits,
-    StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens,
-    TerminalExit, UnattendedStage, default_review_skills, review_stages_for, step_and_skill,
+    SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
+    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
+    UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -990,7 +990,6 @@ enum StepWork {
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
-        voice_skill: Option<SkillName>,
     },
     FreshReviewFixStage {
         dir: Dir,
@@ -1016,7 +1015,6 @@ enum StepPrompt {
         review: Box<(ReviewContext, PathBuf)>,
         stage: ReviewStage,
         audits: Vec<(ReviewArtifact, AuditOutcome)>,
-        voice_skill: Option<SkillName>,
     },
     ReviewFixStage {
         dir: Dir,
@@ -1043,7 +1041,6 @@ impl StepPrompt {
                 review,
                 stage,
                 audits,
-                voice_skill,
             } => {
                 let (context, review_dir) = *review;
                 ops::prepare_fresh_review_stage(&review_dir, &stage, &context)?;
@@ -1061,7 +1058,6 @@ impl StepPrompt {
                     &review_dir,
                     &stage,
                     &audits,
-                    voice_skill.as_ref(),
                 )?)?;
                 (prompt, ops::StepLimitsRun::Fresh)
             }
@@ -1669,7 +1665,7 @@ impl Actor {
         folder: Rooted,
         harness: FlowHarness,
         review: ReviewContext,
-        review_skills: Option<ReviewSkills>,
+        review_skills: Option<&ReviewSkills>,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Result<api::FlowSummary, String> {
         self.check_start(worktree, folder)?;
@@ -1678,10 +1674,8 @@ impl Actor {
             .config
             .get(FLOW_NAME_DEFAULT)
             .map_or_else(FlowPolicy::default_policy, |spec| spec.policy.clone());
-        let skills = review_skills
-            .or_else(|| self.config.review.skills.clone())
-            .unwrap_or_else(default_review_skills);
-        let stage_labels: Vec<String> = review_stages_for(&skills, review.has_new_commits())
+        let skills = review_skills.unwrap_or(&self.config.review.skills);
+        let stage_labels: Vec<String> = review_stages_for(skills, review.has_new_commits())
             .into_iter()
             .map(|stage| stage.label.as_str().to_owned())
             .collect();
@@ -1698,7 +1692,7 @@ impl Actor {
         let queued = self.registry.queued();
         let effects = self
             .registry
-            .start_review(worktree, policy, harness, review, &skills)?;
+            .start_review(worktree, policy, harness, review, skills)?;
         self.say_admitted(&queued);
         self.finish_started(worktree, &started, effects, worker_tx)
     }
@@ -2274,7 +2268,7 @@ impl Actor {
                     folder,
                     harness,
                     review,
-                    review_skills,
+                    review_skills.as_ref(),
                     worker_tx,
                 );
                 if let Err(why) = &result {
@@ -2362,7 +2356,12 @@ impl Actor {
                     flows,
                     defined_flows: self.config.names(),
                     config_warnings: self.warnings(),
-                    flow_defaults: Some(api::FlowDefaults { ship_review_skills }),
+                    flow_defaults: Some(api::FlowDefaults {
+                        ship_review_skills,
+                        review_skills: Some(api::ReviewSkillSelection {
+                            skills: self.config.review.skills.to_api(),
+                        }),
+                    }),
                     github_budget: Some(github::client().snapshot().to_api()),
                 };
                 let _ = answer.send(response);
@@ -3302,7 +3301,6 @@ impl Actor {
                                 review: Box::new((review, review_dir)),
                                 stage: review_stage,
                                 audits,
-                                voice_skill: self.config.review.voice_skill.clone(),
                             },
                             Err(why) => {
                                 self.close_step_view(replaces);
@@ -4592,14 +4590,12 @@ impl Actor {
                 review,
                 stage,
                 audits,
-                voice_skill,
             } => (
                 StepPrompt::ReviewStage {
                     dir,
                     review,
                     stage,
                     audits,
-                    voice_skill,
                 },
                 OwnedStepRunner::fresh(harness, &self.store, &stamp),
             ),
@@ -8071,7 +8067,6 @@ mod tests {
             review: Box::new((review_context.clone(), review_dir.clone())),
             stage: ReviewStage::Audit(illegal),
             audits: audits.clone(),
-            voice_skill: None,
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();
@@ -8080,7 +8075,6 @@ mod tests {
             review: Box::new((review_context, review_dir)),
             stage: ReviewStage::Triage,
             audits,
-            voice_skill: None,
         }
         .text(FlowHarness::ClaudeCode, non_default, || started)
         .unwrap();

@@ -10,7 +10,7 @@ use lune_domain::flows::{
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
     REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
     STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
-    StepTimeout, default_skill_label,
+    StepTimeout, default_review_skills, default_skill_label,
 };
 use serde::Deserialize;
 use toml::Value;
@@ -32,10 +32,19 @@ const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewConfig {
-    pub skills: Option<ReviewSkills>,
+    pub skills: ReviewSkills,
     pub voice_skill: Option<SkillName>,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            skills: default_review_skills(),
+            voice_skill: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,19 +219,12 @@ fn parse_review_config(value: &Value) -> Result<ReviewConfig, String> {
         ));
     }
     let skills = match table.get("skills") {
-        None => None,
+        None => default_review_skills(),
         Some(raw) => {
             let items = raw
                 .as_array()
                 .ok_or_else(|| "skills must be an array of strings".to_owned())?;
-            let mut names = Vec::with_capacity(items.len());
-            for item in items {
-                let text = item
-                    .as_str()
-                    .ok_or_else(|| "skills must be an array of strings".to_owned())?;
-                names.push(text.to_owned());
-            }
-            Some(parse_stage_skills(&names)?)
+            parse_stage_skills(items.iter().map(Value::as_str))?
         }
     };
     let voice_skill = match table.get("voice_skill") {
@@ -368,7 +370,7 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
             })
         }
         (None | Some(StageKindName::Review | StageKindName::Skill), None, Some(skills_raw)) => {
-            let skills = parse_stage_skills(&skills_raw)?;
+            let skills = parse_stage_skills(skills_raw.iter().map(|name| Some(name.as_str())))?;
             let fallback = if skills.is_single() {
                 default_skill_label(skills.primary().as_str())
             } else {
@@ -394,7 +396,9 @@ fn parse_config_skill(raw: &str) -> Result<SkillName, String> {
     SkillName::parse(trimmed)
 }
 
-fn parse_stage_skills(items: &[String]) -> Result<ReviewSkills, String> {
+fn parse_stage_skills<'a>(
+    items: impl ExactSizeIterator<Item = Option<&'a str>>,
+) -> Result<ReviewSkills, String> {
     if items.len() > STAGE_SKILLS_MAX {
         return Err(format!(
             "stage skills lists {} entries, exceeding limit of {STAGE_SKILLS_MAX}",
@@ -403,7 +407,8 @@ fn parse_stage_skills(items: &[String]) -> Result<ReviewSkills, String> {
     }
     let mut parsed = Vec::with_capacity(items.len());
     for item in items {
-        parsed.push(parse_config_skill(item)?);
+        let name = item.ok_or_else(|| "skills must be an array of strings".to_owned())?;
+        parsed.push(parse_config_skill(name)?);
     }
     ReviewSkills::from_list(parsed)
 }
@@ -713,15 +718,13 @@ voice_skill = "/my-voice"
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         assert_eq!(
             loaded.review.skills,
-            Some(
-                ReviewSkills::parse(skill("custom-audit"), vec![skill("security-check")]).unwrap()
-            )
+            ReviewSkills::parse(skill("custom-audit"), vec![skill("security-check")]).unwrap()
         );
         assert_eq!(loaded.review.voice_skill, Some(skill("my-voice")));
 
         let voice_only = parse_flows_toml("[review]\nvoice_skill = \"team-voice\"\n");
         assert!(voice_only.warnings.is_empty(), "{:?}", voice_only.warnings);
-        assert_eq!(voice_only.review.skills, None);
+        assert_eq!(voice_only.review.skills, default_review_skills());
         assert_eq!(voice_only.review.voice_skill, Some(skill("team-voice")));
 
         let empty = parse_flows_toml("");
@@ -731,6 +734,7 @@ voice_skill = "/my-voice"
             "review = 4\n",
             "[review]\nunknown = true\n",
             "[review]\nskills = []\n",
+            "[review]\nskills = ['a','b','c','d','e','f','g','h','i']\n",
             "[review]\nskills = \"custom\"\n",
             "[review]\nskills = [\"a\", 2]\n",
             "[review]\nskills = [\"dup\", \"/dup\"]\n",

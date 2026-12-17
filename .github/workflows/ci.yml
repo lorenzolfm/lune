@@ -36,6 +36,8 @@ jobs:
             crates/phone-bindgen
             crates/protocol
             proto
+            skills/correctness-review
+            skills/state-invariants-review
           )
           ios_files=(
             Cargo.toml
@@ -88,7 +90,7 @@ jobs:
               *) exit "$status" ;;
             esac
           }
-          non_docs="$(awk '!/\.md$/ || /^skills\/lune(-[^/]+)?\/SKILL\.md$/' <<<"$files")"
+          non_docs="$(awk '!/\.md$/ || /^skills\/(lune(-[^/]+)?|correctness-review|state-invariants-review)\/SKILL\.md$/' <<<"$files")"
           if [[ -n $files && -z $non_docs ]]; then
             plan="$(jq -cn '{kind: "docs"}')"
           else

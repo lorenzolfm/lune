@@ -417,23 +417,31 @@ const _: () = assert!(
         < STEP_PROMPT_BYTES_MAX
 );
 
-fn strip_skill_frontmatter(raw: &'static str) -> &'static str {
-    let body = raw
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .map_or(raw, |(_, after)| after);
-    body.trim()
+pub struct BuiltinReviewPrompt {
+    pub description: &'static str,
+    pub body: &'static str,
 }
 
 #[must_use]
-pub fn builtin_review_prompt(skill: &str) -> Option<&'static str> {
-    match skill {
-        BUILTIN_CORRECTNESS_REVIEW => Some(strip_skill_frontmatter(BUILTIN_CORRECTNESS_REVIEW_MD)),
-        BUILTIN_STATE_INVARIANTS_REVIEW => {
-            Some(strip_skill_frontmatter(BUILTIN_STATE_INVARIANTS_REVIEW_MD))
-        }
-        _ => None,
-    }
+pub fn builtin_review_prompt(skill: &str) -> Option<BuiltinReviewPrompt> {
+    let raw = match skill {
+        BUILTIN_CORRECTNESS_REVIEW => BUILTIN_CORRECTNESS_REVIEW_MD,
+        BUILTIN_STATE_INVARIANTS_REVIEW => BUILTIN_STATE_INVARIANTS_REVIEW_MD,
+        _ => return None,
+    };
+    let (header, body) = raw
+        .split_once("\n---\n")
+        .or_else(|| raw.split_once("\r\n---\r\n"))
+        .expect("embedded skill has frontmatter");
+    let description = header
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .expect("embedded skill has a one-line description")
+        .trim();
+    let body = body.trim();
+    assert_ne!(description, "");
+    assert_ne!(body, "");
+    Some(BuiltinReviewPrompt { description, body })
 }
 
 #[must_use]
@@ -19409,9 +19417,9 @@ mod tests {
         );
         for name in [BUILTIN_CORRECTNESS_REVIEW, BUILTIN_STATE_INVARIANTS_REVIEW] {
             let prompt = builtin_review_prompt(name).expect("built-in review prompt exists");
-            assert_ne!(prompt, "");
-            assert!(!prompt.starts_with("---"));
-            assert!(!prompt.starts_with('-'));
+            assert!(prompt.description.starts_with("Audit "));
+            assert!(prompt.body.starts_with("Audit "));
+            assert!(prompt.description.len() < prompt.body.len());
         }
         assert!(builtin_review_prompt("custom-review").is_none());
         assert_eq!(
