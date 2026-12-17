@@ -27,6 +27,7 @@ use crate::icons;
 use crate::indicators::{self, PullRequestState};
 use crate::menu;
 use crate::moonlight;
+use crate::notices::Level;
 use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
@@ -290,6 +291,13 @@ impl ForwardBadge {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeInfo {
+    pub level: Level,
+    pub text: String,
+    pub more: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub focus: BarFocus,
@@ -300,6 +308,7 @@ pub struct Snapshot {
     pub forwards: Vec<ForwardBadge>,
     pub update: Option<update::Mark>,
     pub talk: Option<hands_free::Mark>,
+    pub notice: Option<NoticeInfo>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -432,6 +441,7 @@ impl FitTier {
 enum FitPolicy {
     Tier(FitTier),
     CutLabel { room: usize },
+    CutNotice { room: usize },
 }
 
 impl FitPolicy {
@@ -439,6 +449,14 @@ impl FitPolicy {
         match self {
             Self::Tier(tier) => tier,
             Self::CutLabel { .. } => FitTier::TIGHTEST_WHOLE,
+            Self::CutNotice { .. } => FitTier::Minimal,
+        }
+    }
+
+    const fn notice_room(self) -> Option<usize> {
+        match self {
+            Self::CutNotice { room } => Some(room),
+            Self::Tier(_) | Self::CutLabel { .. } => None,
         }
     }
 }
@@ -692,6 +710,31 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
             return built;
         }
     }
+    if snapshot.notice.is_some() {
+        let without_notice = build(
+            snapshot,
+            FitPolicy::CutNotice { room: 0 },
+            spinner_frame,
+            wall,
+        );
+        let reserved = if without_notice.right_width > 0 {
+            without_notice.needed_width() + SEP.width()
+        } else if without_notice.left_width > 0 {
+            without_notice.left_width + 1
+        } else {
+            0
+        };
+        if let Some(avail) = inner.checked_sub(reserved)
+            && avail > 0
+        {
+            return build(
+                snapshot,
+                FitPolicy::CutNotice { room: avail },
+                spinner_frame,
+                wall,
+            );
+        }
+    }
     build(
         snapshot,
         FitPolicy::Tier(FitTier::Minimal),
@@ -746,6 +789,9 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(notice) = build_notice(snapshot, policy.notice_room()) {
+        push_segment(&mut right, notice);
+    }
     if let Some(talk) = build_talk(snapshot, policy) {
         push_segment(&mut right, talk);
     }
@@ -1081,7 +1127,7 @@ fn build_view(
             assert!(room >= VIEW_LABEL_SOFT_MIN);
             cut(&view.label, room)
         }
-        FitPolicy::Tier(_) => whole(&view.label),
+        FitPolicy::Tier(_) | FitPolicy::CutNotice { .. } => whole(&view.label),
     };
     if !shown.is_empty() {
         if !spans.is_empty() {
@@ -1104,6 +1150,62 @@ fn build_view(
         return None;
     }
     Some(ViewRendered { spans, age_since })
+}
+
+fn build_notice(snapshot: &Snapshot, room: Option<usize>) -> Option<Vec<Span<'static>>> {
+    let notice = snapshot.notice.as_ref()?;
+    let level_style = Style::new()
+        .fg(notice.level.colour())
+        .add_modifier(Modifier::BOLD);
+    let level_name = notice.level.name();
+    let more = (notice.more > 0).then(|| format!(" +{} more", notice.more));
+    let more_width = more.as_deref().map_or(0, UnicodeWidthStr::width);
+    let body = whole(&notice.text);
+
+    let Some(room) = room else {
+        let mut spans = vec![Span::styled(level_name, level_style)];
+        if !body.is_empty() {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(body, Style::new().fg(moonlight::TEXT)));
+        }
+        if let Some(more) = more {
+            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
+        }
+        return Some(spans);
+    };
+
+    if room == 0 {
+        return None;
+    }
+    let level_width = level_name.width();
+    if room < level_width {
+        return Some(vec![Span::styled(cut(level_name, room), level_style)]);
+    }
+    let mut spans = vec![Span::styled(level_name, level_style)];
+    let fixed = level_width + more_width;
+    if room >= fixed + 2 && !body.is_empty() {
+        let body_room = room - fixed - 1;
+        let shown = cut(&body, body_room);
+        if !shown.is_empty() {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(shown, Style::new().fg(moonlight::TEXT)));
+        }
+        if let Some(more) = more {
+            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
+        }
+    } else if room >= fixed {
+        if let Some(more) = more {
+            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
+        }
+    } else if room >= level_width + 2 && !body.is_empty() {
+        let body_room = room - level_width - 1;
+        let shown = cut(&body, body_room);
+        if !shown.is_empty() {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(shown, Style::new().fg(moonlight::TEXT)));
+        }
+    }
+    Some(spans)
 }
 
 fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1532,6 +1634,7 @@ mod tests {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1881,6 +1984,7 @@ mod tests {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,
@@ -2805,6 +2909,75 @@ mod tests {
             assert_eq!(style.fg, Some(moonlight::MUTE));
             assert!(style.add_modifier.contains(Modifier::DIM));
             assert!(style.add_modifier.contains(Modifier::ITALIC));
+        }
+    }
+
+    #[test]
+    fn notice_renders_with_severity_colour_and_more_count() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let area = Rect::new(0, 0, 100, 1);
+        for (level, text, more, expected) in [
+            (
+                Level::Error,
+                "width: denied",
+                2,
+                "error width: denied +2 more",
+            ),
+            (
+                Level::Warn,
+                "folds: unread",
+                1,
+                "warn folds: unread +1 more",
+            ),
+            (
+                Level::Info,
+                "nothing needs you",
+                0,
+                "info nothing needs you",
+            ),
+        ] {
+            let snapshot = Snapshot {
+                notice: Some(NoticeInfo {
+                    level,
+                    text: text.to_owned(),
+                    more,
+                }),
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(expected), "{level:?}: {row}");
+            let idx = row.find(level.name()).unwrap();
+            let col = u16::try_from(row[..idx].width()).unwrap();
+            assert_eq!(buffer[(col, 0)].fg, level.colour());
+            assert!(buffer[(col, 0)].modifier.contains(Modifier::BOLD));
+            if more == 0 {
+                assert!(!row.contains("more"), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_notice_truncates_inside_bar_without_overflow_at_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let long = "luned could not read all of lune's configuration file because it is very long";
+        let mut snapshot = full_snapshot(wall);
+        snapshot.notice = Some(NoticeInfo {
+            level: Level::Warn,
+            text: long.to_owned(),
+            more: 3,
+        });
+        for width in [80, 48, 32, 24, 16] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains("warn") || width < 18, "width={width}: {row}");
+            if width >= 32 {
+                assert!(row.contains('…'), "width={width} truncates: {row}");
+                assert!(row.contains("+3 more"), "width={width} keeps count: {row}");
+            }
         }
     }
 }

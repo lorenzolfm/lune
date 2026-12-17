@@ -45,6 +45,7 @@ use luned::changes::Unchanged;
 use luned::flows::review_store::SavedReview;
 use luned::hardware::Use;
 use luned::issues::{Filed, Unfiled};
+use luned::keys::SingleKeyShortcuts;
 use luned::links::{self, Branch};
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
@@ -4181,6 +4182,60 @@ pub struct SidebarState {
     flows: Sheet<FlowEntry>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
+    single_key_shortcuts: SingleKeyShortcuts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidebarKey {
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    kind: KeyEventKind,
+}
+
+impl SidebarKey {
+    const fn from_event(key: &KeyEvent) -> Self {
+        Self {
+            code: key.code,
+            modifiers: key.modifiers,
+            kind: key.kind,
+        }
+    }
+
+    const fn code(self) -> KeyCode {
+        self.code
+    }
+
+    const fn is_bare(self) -> bool {
+        self.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+    }
+
+    const fn is_unmodified(self) -> bool {
+        self.modifiers.is_empty()
+    }
+
+    fn is_repeat(self) -> bool {
+        self.kind == KeyEventKind::Repeat
+    }
+
+    fn matches_single_key(self, mode: SingleKeyShortcuts) -> bool {
+        let held = self.modifiers.difference(KeyModifiers::SHIFT);
+        match mode {
+            SingleKeyShortcuts::Enabled => held.is_empty(),
+            SingleKeyShortcuts::Disabled => false,
+            SingleKeyShortcuts::Alt => held == KeyModifiers::ALT,
+        }
+    }
+
+    fn top_action(self, mode: SingleKeyShortcuts) -> Option<Top> {
+        let KeyCode::Char(c) = self.code else {
+            return None;
+        };
+        let top = Top::of(c)?;
+        match top {
+            Top::Menu => self.is_unmodified().then_some(Top::Menu),
+            other => self.matches_single_key(mode).then_some(other),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -4845,6 +4900,10 @@ impl Sidebar {
         self.edit_without_layout(|state| state.place_rows(framed_rows(framed)));
     }
 
+    pub fn set_single_key_shortcuts(&mut self, mode: SingleKeyShortcuts) {
+        self.edit_without_layout(|state| state.single_key_shortcuts = mode);
+    }
+
     pub fn collapse(&mut self, framed: Rect) {
         self.edit_without_layout(|state| state.collapse_rows(framed_rows(framed)));
     }
@@ -5481,6 +5540,7 @@ impl SidebarState {
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
+            single_key_shortcuts: SingleKeyShortcuts::Enabled,
         };
         state.place_rows(framed_rows(framed));
         state
@@ -6430,6 +6490,12 @@ impl SidebarState {
         let own = harness_focused.filter(|_| has_own_usage);
         let subscriptions =
             self.subscriptions_shown(usage_machine, harness_focused, own, heard, wall);
+        let mut toasts = self.notices.toasts();
+        let notice = toasts.next().map(|newest| statusbar::NoticeInfo {
+            level: newest.level(),
+            text: newest.text().to_owned(),
+            more: toasts.len(),
+        });
         statusbar::Snapshot {
             focus,
             away,
@@ -6439,6 +6505,7 @@ impl SidebarState {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice,
             project,
             worktree,
             view,
@@ -8883,27 +8950,22 @@ impl SidebarState {
                 self.chord_key(lead, idle, key, now.system, wait)
             }
             Mode::Reorder(_) => {
-                let Some(bare) = BareKey::parse(key) else {
-                    return Asked::Nothing;
-                };
-                match self.selected_key(bare, now.system) {
+                let sidebar_key = SidebarKey::from_event(key);
+                match self.selected_key(sidebar_key, now.system) {
                     SelectedKey::Handled(asked) => asked,
                     SelectedKey::Forward => {
                         let Some(idle) = self.unselect() else {
                             unreachable!("matched an active reorder mode");
                         };
-                        self.top_key(idle, bare, now.system, wait)
+                        self.top_key(idle, sidebar_key, now.system, wait)
                     }
                 }
             }
             Mode::Idle => {
-                let Some(bare) = BareKey::parse(key) else {
-                    return Asked::Nothing;
-                };
                 let Some(idle) = self.modes.idle_slot() else {
                     unreachable!("matched idle mode");
                 };
-                self.top_key(idle, bare, now.system, wait)
+                self.top_key(idle, SidebarKey::from_event(key), now.system, wait)
             }
         }
     }
@@ -8921,11 +8983,12 @@ impl SidebarState {
             self.end_mode();
             return Asked::Nothing;
         }
-        if let Some(bare) = BareKey::parse(key)
-            && !matches!(bare.code(), KeyCode::Modifier(_))
+        let sidebar_key = SidebarKey::from_event(key);
+        if (sidebar_key.is_bare() || sidebar_key.matches_single_key(self.single_key_shortcuts))
+            && !matches!(sidebar_key.code(), KeyCode::Modifier(_))
         {
             let idle = self.modes.clear_to_idle();
-            self.top_key(idle, bare, wall, wait)
+            self.top_key(idle, sidebar_key, wall, wait)
         } else {
             Asked::Nothing
         }
@@ -8948,17 +9011,16 @@ impl SidebarState {
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
-        let Some(bare) = BareKey::parse(key) else {
+        let sidebar_key = SidebarKey::from_event(key);
+        if sidebar_key.is_bare() && sidebar_key.code() == KeyCode::Esc {
             return Asked::Nothing;
-        };
-        match bare.code() {
-            KeyCode::Esc => return Asked::Nothing,
-            KeyCode::Char(c) if Top::of(c) == Some(Top::Command(Command::Quit)) => {
-                return Asked::Nothing;
-            }
-            _ => {}
         }
-        if bare.code() == KeyCode::Char(lead.chord().follow().get()) {
+        if sidebar_key.top_action(self.single_key_shortcuts) == Some(Top::Command(Command::Quit)) {
+            return Asked::Nothing;
+        }
+        if (sidebar_key.is_bare() || sidebar_key.matches_single_key(self.single_key_shortcuts))
+            && sidebar_key.code() == KeyCode::Char(lead.chord().follow().get())
+        {
             match lead {
                 Lead::Fold => {
                     self.toggle(wall);
@@ -8969,7 +9031,7 @@ impl SidebarState {
                     return Asked::Nothing;
                 }
                 Lead::Close(armed) => {
-                    if bare.is_repeat() {
+                    if sidebar_key.is_repeat() {
                         return Asked::Nothing;
                     }
                     let Some((lit, context)) = self.lit_closable() else {
@@ -8982,17 +9044,17 @@ impl SidebarState {
                     self.pend(Pending::Chord(Lead::Close(lit), wait));
                     return Asked::Nothing;
                 }
-                Lead::Yank if bare.is_repeat() => return Asked::Nothing,
+                Lead::Yank if sidebar_key.is_repeat() => return Asked::Nothing,
                 Lead::Yank => return self.yank_lit(),
             }
         }
-        self.top_key(idle, bare, wall, wait)
+        self.top_key(idle, sidebar_key, wall, wait)
     }
 
     fn top_key(
         &mut self,
         idle: IdleSlot,
-        key: BareKey,
+        key: SidebarKey,
         wall: SystemTime,
         wait: ChordWait,
     ) -> Asked {
@@ -9000,69 +9062,89 @@ impl SidebarState {
         if let Some(asked) = self.section_key(key, wall, wait) {
             return asked;
         }
-        match key.code() {
-            KeyCode::Down => self.step(1),
-            KeyCode::Up => self.step(-1),
-            KeyCode::Home => self.end(false),
-            KeyCode::End => self.end(true),
-            KeyCode::Left => self.fold(true, wall),
-            KeyCode::Right => self.fold(false, wall),
-            KeyCode::Enter => return self.enter_lit(wall),
-            KeyCode::Esc => return Asked::Nothing,
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::Move(by)) => self.step(by),
-                Some(Top::Last) => self.end(true),
-                Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
-                Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
-                Some(
-                    Top::Chord(SidebarChord::Close | SidebarChord::Yank)
-                    | Top::Insert
-                    | Top::FilterProject,
-                ) if key.is_repeat() => {}
-                Some(Top::FilterProject) => return self.toggle_project_filter(wall),
-                Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
-                Some(Top::Chord(SidebarChord::Close)) => {
-                    if let Some((lit, _)) = self.lit_closable() {
-                        self.pend(Pending::Chord(Lead::Close(lit), wait));
-                    }
+        if key.is_bare() {
+            match key.code() {
+                KeyCode::Down => {
+                    self.step(1);
+                    return Asked::Nothing;
                 }
-                Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
-                Some(Top::Flash) => return Asked::Flash,
-                Some(Top::Fold(folded)) => self.fold(folded, wall),
-                Some(Top::Insert) => return self.go_lit(wall),
-                Some(Top::Menu) => return self.open_menu(),
-                Some(Top::Command(Command::Search)) => self.open_search(wall),
-                Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
-                Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
-                Some(Top::Command(Command::Reorder)) => self.select(),
-                Some(Top::Command(Command::Dismiss)) => self.dismiss_notice(),
-                Some(Top::Command(Command::DiffPanel)) => {
-                    if let Some((on, worktree)) = self.lit_worktree_target() {
-                        return Asked::DiffPanel { on, worktree };
-                    }
+                KeyCode::Up => {
+                    self.step(-1);
+                    return Asked::Nothing;
                 }
-                Some(Top::Command(Command::OpenFindings)) => {
-                    return Asked::OpenFindingsShortcut {
-                        fallback: self.lit_worktree_target(),
-                    };
+                KeyCode::Home => {
+                    self.end(false);
+                    return Asked::Nothing;
                 }
-                Some(Top::Command(Command::Quit)) => return Asked::Quit,
-                Some(Top::Shift(_) | Top::Section(_)) | None => {}
-            },
-            _ => {}
+                KeyCode::End => {
+                    self.end(true);
+                    return Asked::Nothing;
+                }
+                KeyCode::Left => {
+                    self.fold(true, wall);
+                    return Asked::Nothing;
+                }
+                KeyCode::Right => {
+                    self.fold(false, wall);
+                    return Asked::Nothing;
+                }
+                KeyCode::Enter => return self.enter_lit(wall),
+                KeyCode::Esc => return Asked::Nothing,
+                _ => {}
+            }
+        }
+        match key.top_action(self.single_key_shortcuts) {
+            Some(Top::Move(by)) => self.step(by),
+            Some(Top::Last) => self.end(true),
+            Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
+            Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
+            Some(
+                Top::Chord(SidebarChord::Close | SidebarChord::Yank)
+                | Top::Insert
+                | Top::FilterProject,
+            ) if key.is_repeat() => {}
+            Some(Top::FilterProject) => return self.toggle_project_filter(wall),
+            Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
+            Some(Top::Chord(SidebarChord::Close)) => {
+                if let Some((lit, _)) = self.lit_closable() {
+                    self.pend(Pending::Chord(Lead::Close(lit), wait));
+                }
+            }
+            Some(Top::AllKeys) => self.pend(Pending::AllKeys(AllKeys::default())),
+            Some(Top::Flash) => return Asked::Flash,
+            Some(Top::Fold(folded)) => self.fold(folded, wall),
+            Some(Top::Insert) => return self.go_lit(wall),
+            Some(Top::Menu) => return self.open_menu(),
+            Some(Top::Command(Command::Search)) => self.open_search(wall),
+            Some(Top::Command(Command::Unread)) => self.toggle_unread(wall),
+            Some(Top::Command(Command::NeedsYou)) => self.light_needs_you(),
+            Some(Top::Command(Command::Reorder)) => self.select(),
+            Some(Top::Command(Command::Dismiss)) => self.dismiss_notice(),
+            Some(Top::Command(Command::DiffPanel)) => {
+                if let Some((on, worktree)) = self.lit_worktree_target() {
+                    return Asked::DiffPanel { on, worktree };
+                }
+            }
+            Some(Top::Command(Command::OpenFindings)) => {
+                return Asked::OpenFindingsShortcut {
+                    fallback: self.lit_worktree_target(),
+                };
+            }
+            Some(Top::Command(Command::Quit)) => return Asked::Quit,
+            Some(Top::Shift(_) | Top::Section(_)) | None => {}
         }
         Asked::Nothing
     }
 
-    fn section_key(&mut self, key: BareKey, wall: SystemTime, wait: ChordWait) -> Option<Asked> {
-        let switched = match key.code() {
-            KeyCode::Tab => Some(self.showing.next().section()),
-            KeyCode::BackTab => Some(self.showing.before().section()),
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::Section(section)) => Some(section),
-                _ => None,
-            },
-            _ => None,
+    fn section_key(&mut self, key: SidebarKey, wall: SystemTime, wait: ChordWait) -> Option<Asked> {
+        let switched = if key.is_bare() && key.code() == KeyCode::Tab {
+            Some(self.showing.next().section())
+        } else if key.is_bare() && key.code() == KeyCode::BackTab {
+            Some(self.showing.before().section())
+        } else if let Some(Top::Section(section)) = key.top_action(self.single_key_shortcuts) {
+            Some(section)
+        } else {
+            None
         };
         if let Some(section) = switched {
             if key.is_repeat() {
@@ -9073,84 +9155,84 @@ impl SidebarState {
         if self.showing == Showing::Work {
             return None;
         }
-        let asked = match key.code() {
-            KeyCode::Down => {
-                self.section_step(1);
+        if key.is_bare() {
+            match key.code() {
+                KeyCode::Down => {
+                    self.section_step(1);
+                    return Some(Asked::Nothing);
+                }
+                KeyCode::Up => {
+                    self.section_step(-1);
+                    return Some(Asked::Nothing);
+                }
+                KeyCode::Home => {
+                    self.section_end(false);
+                    return Some(Asked::Nothing);
+                }
+                KeyCode::End => {
+                    self.section_end(true);
+                    return Some(Asked::Nothing);
+                }
+                KeyCode::Enter if key.is_repeat() => return Some(Asked::Nothing),
+                KeyCode::Enter => return Some(self.enter_section()),
+                _ => {}
+            }
+        }
+        let asked = match key.top_action(self.single_key_shortcuts) {
+            Some(Top::FilterProject) => return None,
+            Some(
+                Top::Chord(SidebarChord::Close)
+                | Top::Command(
+                    Command::Unread
+                    | Command::NeedsYou
+                    | Command::DiffPanel
+                    | Command::OpenFindings,
+                ),
+            ) if self.showing == Showing::Orchestrators => return None,
+            Some(Top::Move(by)) => {
+                self.section_step(by);
                 Asked::Nothing
             }
-            KeyCode::Up => {
-                self.section_step(-1);
-                Asked::Nothing
-            }
-            KeyCode::Home => {
-                self.section_end(false);
-                Asked::Nothing
-            }
-            KeyCode::End => {
+            Some(Top::Last) => {
                 self.section_end(true);
                 Asked::Nothing
             }
-            KeyCode::Enter if key.is_repeat() => Asked::Nothing,
-            KeyCode::Enter => self.enter_section(),
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::FilterProject) => return None,
-                Some(
-                    Top::Chord(SidebarChord::Close)
-                    | Top::Command(
-                        Command::Unread
-                        | Command::NeedsYou
-                        | Command::DiffPanel
-                        | Command::OpenFindings,
-                    ),
-                ) if self.showing == Showing::Orchestrators => return None,
-                Some(Top::Move(by)) => {
-                    self.section_step(by);
-                    Asked::Nothing
-                }
-                Some(Top::Last) => {
-                    self.section_end(true);
-                    Asked::Nothing
-                }
-                Some(Top::Chord(SidebarChord::Go)) => {
-                    self.pend(Pending::Chord(Lead::Go, wait));
-                    Asked::Nothing
-                }
-                Some(Top::Insert | Top::Chord(SidebarChord::Yank)) if key.is_repeat() => {
-                    Asked::Nothing
-                }
-                Some(Top::Chord(SidebarChord::Yank)) => {
-                    self.pend(Pending::Chord(Lead::Yank, wait));
-                    Asked::Nothing
-                }
-                Some(Top::Insert) => self.enter_section(),
-                Some(Top::AllKeys) => {
-                    self.pend(Pending::AllKeys(AllKeys::default()));
-                    Asked::Nothing
-                }
-                Some(Top::Menu) => self.open_menu(),
-                Some(Top::Command(Command::Dismiss)) => {
-                    self.dismiss_notice();
-                    Asked::Nothing
-                }
-                Some(Top::Command(Command::Quit)) => Asked::Quit,
-                Some(
-                    Top::Chord(SidebarChord::Fold | SidebarChord::Close)
-                    | Top::Flash
-                    | Top::Shift(_)
-                    | Top::Fold(_)
-                    | Top::Section(_)
-                    | Top::Command(
-                        Command::Search
-                        | Command::Unread
-                        | Command::NeedsYou
-                        | Command::Reorder
-                        | Command::DiffPanel
-                        | Command::OpenFindings,
-                    ),
-                )
-                | None => Asked::Nothing,
-            },
-            _ => Asked::Nothing,
+            Some(Top::Chord(SidebarChord::Go)) => {
+                self.pend(Pending::Chord(Lead::Go, wait));
+                Asked::Nothing
+            }
+            Some(Top::Insert | Top::Chord(SidebarChord::Yank)) if key.is_repeat() => Asked::Nothing,
+            Some(Top::Chord(SidebarChord::Yank)) => {
+                self.pend(Pending::Chord(Lead::Yank, wait));
+                Asked::Nothing
+            }
+            Some(Top::Insert) => self.enter_section(),
+            Some(Top::AllKeys) => {
+                self.pend(Pending::AllKeys(AllKeys::default()));
+                Asked::Nothing
+            }
+            Some(Top::Menu) => self.open_menu(),
+            Some(Top::Command(Command::Dismiss)) => {
+                self.dismiss_notice();
+                Asked::Nothing
+            }
+            Some(Top::Command(Command::Quit)) => Asked::Quit,
+            Some(
+                Top::Chord(SidebarChord::Fold | SidebarChord::Close)
+                | Top::Flash
+                | Top::Shift(_)
+                | Top::Fold(_)
+                | Top::Section(_)
+                | Top::Command(
+                    Command::Search
+                    | Command::Unread
+                    | Command::NeedsYou
+                    | Command::Reorder
+                    | Command::DiffPanel
+                    | Command::OpenFindings,
+                ),
+            )
+            | None => Asked::Nothing,
         };
         Some(asked)
     }
@@ -9182,25 +9264,33 @@ impl SidebarState {
     }
 
     fn all_keys_key(&mut self, key: &KeyEvent, wall: SystemTime, wait: ChordWait) -> Asked {
-        let Some(bare) = BareKey::parse(key) else {
+        let sidebar_key = SidebarKey::from_event(key);
+        let single_keys = self.single_key_shortcuts;
+        let by = if sidebar_key.is_bare() && sidebar_key.code() == KeyCode::Down
+            || sidebar_key.matches_single_key(single_keys)
+                && sidebar_key.code() == KeyCode::Char('j')
+        {
+            1
+        } else if sidebar_key.is_bare() && sidebar_key.code() == KeyCode::Up
+            || sidebar_key.matches_single_key(single_keys)
+                && sidebar_key.code() == KeyCode::Char('k')
+        {
+            -1
+        } else if sidebar_key.is_bare() && sidebar_key.code() == KeyCode::Esc
+            || sidebar_key.matches_single_key(single_keys)
+                && matches!(sidebar_key.code(), KeyCode::Char(menu::ALL_KEYS | QUIT))
+        {
             self.end_mode();
             return Asked::Nothing;
-        };
-        let by = match bare.code() {
-            KeyCode::Down | KeyCode::Char('j') => 1,
-            KeyCode::Up | KeyCode::Char('k') => -1,
-            KeyCode::Esc | KeyCode::Char(menu::ALL_KEYS | QUIT) => {
-                self.end_mode();
-                return Asked::Nothing;
-            }
-            _ => {
-                let idle = self.modes.clear_to_idle();
-                return self.top_key(idle, bare, wall, wait);
-            }
+        } else if matches!(sidebar_key.code(), KeyCode::Modifier(_)) {
+            return Asked::Nothing;
+        } else {
+            let idle = self.modes.clear_to_idle();
+            return self.top_key(idle, sidebar_key, wall, wait);
         };
         let room = self.bottom_room();
         if let Some(all) = self.modes.all_keys_mut() {
-            all.scroll(by, room);
+            all.scroll(by, room, single_keys);
         }
         Asked::Nothing
     }
@@ -9237,22 +9327,31 @@ impl SidebarState {
         self.notify(Level::Info, copied.said(toasts::LINE_MAX));
     }
 
-    fn selected_key(&mut self, key: BareKey, wall: SystemTime) -> SelectedKey {
-        match key.code() {
-            KeyCode::Down => self.step(1),
-            KeyCode::Up => self.step(-1),
-            KeyCode::Esc => {
+    fn selected_key(&mut self, key: SidebarKey, wall: SystemTime) -> SelectedKey {
+        if key.is_bare() {
+            match key.code() {
+                KeyCode::Down => {
+                    self.step(1);
+                    return SelectedKey::Handled(Asked::Nothing);
+                }
+                KeyCode::Up => {
+                    self.step(-1);
+                    return SelectedKey::Handled(Asked::Nothing);
+                }
+                KeyCode::Esc => {
+                    let _ = self.unselect();
+                    return SelectedKey::Handled(Asked::Nothing);
+                }
+                _ => {}
+            }
+        }
+        match key.top_action(self.single_key_shortcuts) {
+            Some(Top::Move(by)) => self.step(by),
+            Some(Top::Shift(by)) => return SelectedKey::Handled(self.shift(by, wall)),
+            Some(Top::Command(Command::Reorder)) => self.widen(),
+            Some(Top::Command(Command::Quit)) => {
                 let _ = self.unselect();
             }
-            KeyCode::Char(c) => match Top::of(c) {
-                Some(Top::Move(by)) => self.step(by),
-                Some(Top::Shift(by)) => return SelectedKey::Handled(self.shift(by, wall)),
-                Some(Top::Command(Command::Reorder)) => self.widen(),
-                Some(Top::Command(Command::Quit)) => {
-                    let _ = self.unselect();
-                }
-                _ => return SelectedKey::Forward,
-            },
             _ => return SelectedKey::Forward,
         }
         SelectedKey::Handled(Asked::Nothing)
@@ -12825,7 +12924,7 @@ impl SidebarState {
                 SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
             }
             Bottom::AllKeys(all) => {
-                let (lines, spots) = all.lines(width, room);
+                let (lines, spots) = all.lines(width, room, self.single_key_shortcuts);
                 let added = notes.extend_bottom(lines, None, width);
                 SidebarBottom::Keys(Keyed::Legend, spots.first(added).down(above))
             }
@@ -31909,6 +32008,145 @@ mod tests {
         assert!(
             !matches!(sidebar.state().modes.mode(), Mode::Reorder(_)),
             "promoting a selected view to orchestrator exits reorder mode"
+        );
+    }
+
+    #[test]
+    fn single_key_shortcuts_disabled_suppresses_bare_chars_and_keeps_navigation_and_space() {
+        let mut sidebar = fresh();
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![clone_worktree(
+                    20,
+                    0,
+                    "main",
+                    "/w/lune/main",
+                    vec![
+                        regular_terminal(20, 11, "/w/lune/main", "fish"),
+                        regular_terminal(20, 12, "/w/lune/main", "claude"),
+                    ],
+                )],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        sidebar.hear(Host {
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(api::projects::Kept {
+                    projects: vec![lune],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        });
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 11)));
+        sidebar.notify(Level::Warn, "keep me".to_owned());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+
+        let now = moment(160_000);
+        for c in ['q', 'x', 'D', 's', 'i', 'a', 'p', '2', 'j', 'k'] {
+            let asked = sidebar.key(&char(c), now);
+            assert!(
+                matches!(asked, Asked::Nothing),
+                "bare {c} is suppressed when disabled: {asked:?}"
+            );
+        }
+        assert_eq!(
+            sidebar.notices().toasts().len(),
+            1,
+            "bare x did not dismiss"
+        );
+        assert_eq!(
+            sidebar.state().showing,
+            Showing::Work,
+            "bare 2 did not switch section"
+        );
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert!(matches!(sidebar.key(&down, now), Asked::Nothing));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(sidebar.key(&enter, now), Asked::Go { .. }),
+            "Enter still enters the lit view"
+        );
+        let space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        let _ = sidebar.key(&space, now);
+        assert!(
+            matches!(sidebar.state().modes.mode(), Mode::Menu(..)),
+            "Space leader still opens menu"
+        );
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let _ = sidebar.key(&esc, now);
+        let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let _ = sidebar.key(&tab, now);
+        assert_eq!(
+            sidebar.state().showing,
+            Showing::Flows,
+            "Tab still switches sections"
+        );
+    }
+
+    #[test]
+    fn single_key_shortcuts_alt_requires_alt_modifier_in_sidebar() {
+        let mut sidebar = fresh();
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(api::project::Holds::Clone(api::project::Clone {
+                worktrees: vec![clone_worktree(
+                    20,
+                    0,
+                    "main",
+                    "/w/lune/main",
+                    vec![regular_terminal(20, 11, "/w/lune/main", "fish")],
+                )],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        sidebar.hear(Host {
+            projects: Some(api::Projects {
+                held: Some(api::projects::Held::Kept(api::projects::Kept {
+                    projects: vec![lune],
+                    version: None,
+                })),
+            }),
+            ..Host::default()
+        });
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::on(&Machine::Local, tab_view_of("lune", 20, 0, 11)));
+        sidebar.notify(Level::Warn, "dismiss with alt".to_owned());
+        sidebar.set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+
+        let now = moment(160_000);
+        for c in ['q', 'x', 'D', 's', 'i', 'a'] {
+            let asked = sidebar.key(&char(c), now);
+            assert!(
+                matches!(asked, Asked::Nothing),
+                "bare {c} does not fire in alt mode: {asked:?}"
+            );
+        }
+        assert_eq!(sidebar.notices().toasts().len(), 1);
+
+        let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        assert!(matches!(sidebar.key(&alt('q'), now), Asked::Quit));
+        assert!(matches!(
+            sidebar.key(&alt('D'), now),
+            Asked::DiffPanel { .. }
+        ));
+        assert!(matches!(sidebar.key(&alt('s'), now), Asked::Flash));
+        assert!(matches!(sidebar.key(&alt('i'), now), Asked::Go { .. }));
+        assert!(matches!(sidebar.key(&alt('a'), now), Asked::Go { .. }));
+        let _ = sidebar.key(&alt('x'), now);
+        assert_eq!(
+            sidebar.notices().toasts().len(),
+            0,
+            "Alt+x dismissed notice"
         );
     }
 }

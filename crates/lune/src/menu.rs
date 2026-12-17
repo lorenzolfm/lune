@@ -16,6 +16,7 @@ use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::Destination;
+use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
@@ -761,11 +762,6 @@ impl BareKey {
     #[must_use]
     pub(crate) const fn code(self) -> KeyCode {
         self.code
-    }
-
-    #[must_use]
-    pub(crate) fn is_repeat(self) -> bool {
-        self.kind == KeyEventKind::Repeat
     }
 }
 
@@ -6202,18 +6198,60 @@ const _: () = {
     }
 };
 
+fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    match (label, keys) {
+        (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
+        (
+            Label::Key(KeyCode::Char(_), KeyModifiers::NONE)
+            | Label::Two(_, _)
+            | Label::Chord(_, _),
+            SingleKeyShortcuts::Disabled,
+        ) => "off".to_owned(),
+        (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
+            format!("Alt {c}")
+        }
+        (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} / Alt {second}")
+        }
+        (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} {second}")
+        }
+        _ => label.to_string(),
+    }
+}
+
+fn single_char_key(key: char, keys: SingleKeyShortcuts) -> String {
+    match keys {
+        SingleKeyShortcuts::Enabled => key.to_string(),
+        SingleKeyShortcuts::Disabled => "off".to_owned(),
+        SingleKeyShortcuts::Alt => format!("Alt {key}"),
+    }
+}
+
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 10] {
-        let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 10] {
+        let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
                 does: (*does).to_owned(),
             };
-            keys.iter().map(row).collect()
+            entries.iter().map(row).collect()
+        };
+        let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
         };
         let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
             keys: Label::Key(code, modifiers).to_string(),
             does: does.to_owned(),
+        };
+        let insert_keys = match keys {
+            SingleKeyShortcuts::Enabled => "i / a / Enter",
+            SingleKeyShortcuts::Disabled => "Enter",
+            SingleKeyShortcuts::Alt => "Alt i / Alt a / Enter",
         };
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
         let modes = vec![
@@ -6224,11 +6262,11 @@ impl AllKeys {
             },
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
             KeysRow {
@@ -6252,7 +6290,7 @@ impl AllKeys {
         let review = named(&REVIEW_KEYS);
         let dashboard = named(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
-            keys: command.key().to_string(),
+            keys: single_char_key(command.key(), keys),
             does: command.name().to_owned(),
         });
         let mut commands = Vec::new();
@@ -6283,8 +6321,8 @@ impl AllKeys {
         });
         [
             ("Modes", modes),
-            ("Move", named(&MOVES)),
-            ("Sections", named(&SECTION_KEYS)),
+            ("Move", named_normal(&MOVES)),
+            ("Sections", named_normal(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6295,11 +6333,11 @@ impl AllKeys {
         ]
     }
 
-    fn rows(width: usize) -> Vec<Line<'static>> {
+    fn rows(width: usize, keys: SingleKeyShortcuts) -> Vec<Line<'static>> {
         let inner = width.saturating_sub(1);
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut rows = Vec::new();
-        for (name, keys) in AllKeys::groups() {
+        for (name, keys) in AllKeys::groups(keys) {
             rows.push(Line::from(vec![Span::raw(" "), Span::styled(name, bold)]));
             let column = keys.iter().map(|row| row.keys.width()).max().unwrap_or(0);
             rows.extend(
@@ -6310,14 +6348,19 @@ impl AllKeys {
         rows
     }
 
-    pub fn scroll(&mut self, by: isize, room: usize) {
+    pub fn scroll(&mut self, by: isize, room: usize, keys: SingleKeyShortcuts) {
         let body = room.saturating_sub(2);
-        let last = AllKeys::rows(0).len().saturating_sub(body);
+        let last = AllKeys::rows(0, keys).len().saturating_sub(body);
         self.first = self.first.min(last).saturating_add_signed(by).min(last);
     }
 
-    pub fn lines(&self, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-        let rows = AllKeys::rows(width);
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        keys: SingleKeyShortcuts,
+    ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
+        let rows = AllKeys::rows(width, keys);
         let body = room.saturating_sub(2);
         let first = self.first.min(rows.len().saturating_sub(body));
         let shown = rows.len().min(first + body);
@@ -10934,7 +10977,7 @@ mod tests {
 
     #[test]
     fn review_findings_keys_appear_in_space_r_and_all_keys() {
-        let rows = AllKeys::rows(80);
+        let rows = AllKeys::rows(80, SingleKeyShortcuts::Enabled);
         let text: String = rows
             .iter()
             .map(std::string::ToString::to_string)
@@ -11009,7 +11052,7 @@ mod tests {
 
     #[test]
     fn dashboard_keys_appear_in_all_keys() {
-        let text: String = AllKeys::rows(80)
+        let text: String = AllKeys::rows(80, SingleKeyShortcuts::Enabled)
             .iter()
             .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
@@ -11097,5 +11140,37 @@ mod tests {
                 .expect("TalkHandsFree entry present");
             assert_eq!(entry.label, expected);
         }
+    }
+
+    #[test]
+    fn all_keys_reflects_single_key_shortcuts_mode() {
+        let rendered = |mode: SingleKeyShortcuts| -> String {
+            AllKeys::rows(80, mode)
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let enabled = rendered(SingleKeyShortcuts::Enabled);
+        assert!(enabled.contains("i / a / Enter"), "{enabled}");
+        assert!(enabled.contains("Flash jump"), "{enabled}");
+
+        let disabled = rendered(SingleKeyShortcuts::Disabled);
+        assert!(!disabled.contains("i / a / Enter"), "{disabled}");
+        assert!(disabled.contains("Enter"), "{disabled}");
+        assert!(disabled.contains("Space"), "{disabled}");
+        assert!(disabled.contains("Tab"), "{disabled}");
+        assert!(disabled.contains("off"), "{disabled}");
+
+        let alt = rendered(SingleKeyShortcuts::Alt);
+        assert!(alt.contains("Alt i / Alt a / Enter"), "{alt}");
+        assert!(alt.contains("Alt q"), "{alt}");
+        assert!(alt.contains("Alt x"), "{alt}");
+        assert!(alt.contains("Alt D"), "{alt}");
+        assert!(alt.contains("Alt s"), "{alt}");
+        assert!(alt.contains("Alt p"), "{alt}");
+        assert!(alt.contains("Alt 1"), "{alt}");
+        assert!(alt.contains("Alt ?"), "{alt}");
     }
 }
