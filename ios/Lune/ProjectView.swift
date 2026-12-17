@@ -11,6 +11,7 @@ struct ProjectView: View {
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
     @State private var alert: ProjectAlert?
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -52,6 +53,7 @@ struct ProjectView: View {
                                 startFlow: { interactive in
                                     let (inserted, _) = flowBusy.insert(worktree.id)
                                     precondition(inserted)
+                                    sensory.fire(.impact(weight: .light))
                                     Task {
                                         do {
                                             let flow = try await luned.startFlow(
@@ -63,7 +65,7 @@ struct ProjectView: View {
                                                         ?? "Flow queued until a running flow ends.")
                                             }
                                         } catch {
-                                            alert = .failed(reason(error))
+                                            fail(reason(error))
                                         }
                                         flowBusy.remove(worktree.id)
                                     }
@@ -71,13 +73,15 @@ struct ProjectView: View {
                                 controlFlow: { control in
                                     let (inserted, _) = flowBusy.insert(worktree.id)
                                     precondition(inserted)
+                                    sensory.fire(
+                                        control.isDestructive ? .warning : .impact(weight: .light))
                                     Task {
                                         do {
                                             try await luned.controlFlow(
                                                 on: seat.machine, worktree: worktree.id,
                                                 control: control)
                                         } catch {
-                                            alert = .failed(reason(error))
+                                            fail(reason(error))
                                         }
                                         flowBusy.remove(worktree.id)
                                     }
@@ -125,11 +129,12 @@ struct ProjectView: View {
             Button("Close the worktree and its views", role: .destructive) {
                 let (closed, _) = closings.insert(worktree.id)
                 precondition(closed)
+                sensory.fire(.warning)
                 Task {
                     do {
                         try await luned.close(worktree, on: seat.machine)
                     } catch {
-                        alert = .failed(reason(error))
+                        fail(reason(error))
                     }
                     closings.remove(worktree.id)
                 }
@@ -140,6 +145,7 @@ struct ProjectView: View {
         } message: { shown in
             Text(shown.message)
         }
+        .sensoryCue(sensory)
     }
 
     private var closingShown: Binding<Bool> {
@@ -153,12 +159,17 @@ struct ProjectView: View {
             },
             set: { why in
                 if let why {
-                    alert = .failed(why)
+                    fail(why)
                 } else if case .failed = alert {
                     alert = nil
                 }
             }
         )
+    }
+
+    private func fail(_ why: String) {
+        alert = .failed(why)
+        sensory.fire(.error)
     }
 
     private var alertShown: Binding<Bool> {
@@ -269,6 +280,7 @@ struct ViewRow: View {
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
     @State private var closing = false
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -308,10 +320,12 @@ struct ViewRow: View {
                 .disabled(closing)
             }
         }
+        .sensoryCue(sensory)
     }
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        sensory.fire(.warning)
         closing = true
         Task {
             do {

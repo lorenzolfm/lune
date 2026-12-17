@@ -179,5 +179,6 @@ private struct Marking<Number: WorkItemNumber>: View {
         }
         .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
+        .sensoryFeedback(.selection, trigger: isMarked)
     }
 }
