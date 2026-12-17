@@ -1944,6 +1944,22 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     let log = fs::read_to_string(&calls).unwrap();
     let nudge = "Your run ended without an open pull request.";
+    let one_implement = log
+        .lines()
+        .find(|line| line.contains("ship-one") && line.contains("implement one"))
+        .unwrap_or_else(|| panic!("missing implement call for ship-one:\n{log}"));
+    assert!(
+        one_implement.contains("`gh pr create --draft`"),
+        "a branch without a pull request opens it as a draft:\n{one_implement}"
+    );
+    let three_implement = log
+        .lines()
+        .find(|line| line.contains("ship-three") && line.contains("implement three"))
+        .unwrap_or_else(|| panic!("missing implement call for ship-three:\n{log}"));
+    assert!(
+        three_implement.contains("`gh pr create`") && !three_implement.contains("--draft"),
+        "a branch that already has a draft does not claim it:\n{three_implement}"
+    );
     let one_nudged = log
         .lines()
         .filter(|line| line.contains("ship-one") && line.contains(nudge))
@@ -1989,6 +2005,132 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
         1,
         "ship-zero must run only implement and never a review stage:\n{log}"
     );
+}
+
+#[test]
+fn a_ship_flow_opens_its_pull_request_as_a_draft_and_marks_it_ready_before_landing() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let bare = clone.join(".bare");
+    let origin_url = "git@github.com:owner/repo.git";
+    git(&bare, &["config", "remote.origin.url", origin_url]);
+    git(
+        &bare,
+        &[
+            "config",
+            "--add",
+            &format!("url.{}.insteadOf", up.display()),
+            origin_url,
+        ],
+    );
+    git(
+        &bare,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@t"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&bare, &["config", key, value]);
+    }
+    git(&bare, &["fetch", "-q", "origin"]);
+    git(
+        &bare,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let main = clone.join("main");
+
+    let calls = scratch.join("draft-calls.log");
+    let claude_script = format!(
+        r#"prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+printf 'PROMPT=%s\n' "$(printf '%s' "$prompt" | tr '\n' ' ')" >> '{calls}'
+case "$prompt" in
+*'gh pr create --draft'*)
+  pulls="${{0%/*}}/pulls"
+  branch=$(git symbolic-ref HEAD)
+  branch=${{branch#refs/heads/}}
+  head=$(git rev-parse HEAD)
+  printf '{{"state":"OPEN","isDraft":true,"url":"https://github.com/owner/repo/pull/105","baseRefName":"main","headRefName":"%s","headRefOid":"%s","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","statusCheckRollup":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' "$branch" "$head" > "$pulls/$branch.writing"
+  mv "$pulls/$branch.writing" "$pulls/$branch.json"
+  ;;
+esac
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-draft"}}'
+printf '%s\n' '{{"type":"assistant","parent_tool_use_id":null,"message":{{"content":[{{"type":"text","text":"done"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"done"}}'
+"#,
+        calls = calls.display(),
+    );
+    script(&owned.host.bin().join("claude"), &claude_script);
+
+    said(&lune(&owned.host, &main, &["start", "ship-draft"]));
+    let wt = clone.join("ship-draft");
+    fs::write(wt.join("ship-draft.txt"), "ship-draft\n").unwrap();
+    git(&wt, &["add", "ship-draft.txt"]);
+    git(&wt, &["commit", "-q", "-m", "ship-draft"]);
+    git(&wt, &["push", "-q", "-u", "origin", "ship-draft"]);
+
+    said(&lune(
+        &owned.host,
+        &wt,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "implement draft",
+            "--skills",
+            "tigerstyle",
+        ],
+    ));
+    eventually("the flow marks its draft ready and merges it", || {
+        (owned.host.gh.merges() > 0).then_some(())
+    });
+    assert_eq!(
+        owned.host.gh.readied(),
+        ["https://github.com/owner/repo/pull/105"],
+        "the flow marks the draft it opened ready once"
+    );
+
+    let log = fs::read_to_string(&calls).unwrap();
+    let prompts: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "implement and review run once each:\n{log}"
+    );
+    assert!(
+        prompts[0].contains("implement draft") && prompts[0].contains("`gh pr create --draft`"),
+        "{log}"
+    );
+    assert!(prompts[1].contains("tigerstyle"), "{log}");
+    eventually("the flow says it merged", || {
+        said(&lune(&owned.host, &wt, &["flow", "status"]))
+            .contains("merged")
+            .then_some(())
+    });
 }
 
 #[test]
@@ -3062,27 +3204,16 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         said(&lune(&owned.host, &paused, &["flow", "status"])).contains("pause: paused"),
         "user-paused flow must stay paused after luned restart"
     );
-    assert!(
-        calls_for("imp")
-            .iter()
-            .any(|line| line.contains("--resume sess-imp")),
-        "imp must keep its session across restart: {:?}",
-        calls_for("imp")
-    );
-    assert!(
-        calls_for("rev")
-            .iter()
-            .any(|line| line.contains("--resume sess-rev")),
-        "rev must keep its session across restart: {:?}",
-        calls_for("rev")
-    );
-    assert!(
-        calls_for("fix")
-            .iter()
-            .any(|line| line.contains("--resume sess-fix")),
-        "fix-checks must keep its session across restart: {:?}",
-        calls_for("fix")
-    );
+    eventually_showing("each resumed step reuses its session", || {
+        for wt in ["imp", "rev", "fix"] {
+            let calls = calls_for(wt);
+            let resume = format!("--resume sess-{wt}");
+            if !calls.iter().any(|line| line.contains(&resume)) {
+                return Err(format!("expected {resume} in {calls:?}"));
+            }
+        }
+        Ok(())
+    });
     let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
     assert!(
         resumed_events.len() >= 4,

@@ -14,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{FlowEntry, StepLimitsUpdate, StepSaid, StepStamp};
+use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
     AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
@@ -2558,6 +2558,7 @@ impl Daemon for Host {
         let parsed_entry = match &entry {
             Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
                 prompt: prompt.clone(),
+                pr: PrOpening::Draft,
             },
             Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
             None => {
@@ -2592,7 +2593,8 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(&folder.dir, &parsed_entry).map_err(PreconditionFailed::new)?;
+            let parsed_entry = flows::ops::check_start(&folder.dir, parsed_entry)
+                .map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,

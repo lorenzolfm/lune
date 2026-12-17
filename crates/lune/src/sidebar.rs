@@ -25,9 +25,10 @@ use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, To
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, IssueState, Mergeability, ParsedIssues,
-    ParsedPullRequests, PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests, PullRequest,
 };
+#[cfg(test)]
+use lune_protocol::github::{IssueState, Mergeability, State, Verdict};
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
@@ -73,6 +74,9 @@ use crate::flow::FlowStart;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
+#[cfg(test)]
+use crate::indicators::LINEAR_ISSUE_COLOUR;
+use crate::indicators::PullRequestState;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -381,6 +385,14 @@ impl SleepingPlace {
     pub fn same(&self, other: &SleepingPlace) -> bool {
         self.worktree.same(&other.worktree) && self.view == other.view
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeAgent {
+    pub pid: u32,
+    pub key: TerminalKey,
+    pub label: String,
+    pub status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1563,18 +1575,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
     number: Attached<github::PullNumber>,
-    state: NumberedState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NumberedState {
-    Open {
-        draft: bool,
-        checks: Option<Verdict>,
-        conflicting: bool,
-        stale: bool,
-    },
-    Merged,
+    state: PullRequestState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1601,16 +1602,6 @@ impl Attached<github::PullNumber> {
     }
 }
 
-pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
-
-#[must_use]
-pub const fn issue_colour(state: IssueState) -> Color {
-    match state {
-        IssueState::Open => moonlight::GREEN,
-        IssueState::Closed => moonlight::MAUVE,
-    }
-}
-
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         let source = match &issue.kind {
@@ -1632,7 +1623,7 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.0.label(), Style::new().fg(self.0.colour()));
+        let shown = self.0.span();
         let others = (self.0.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.0.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1646,20 +1637,8 @@ impl Numbered {
         self.number.number
     }
 
-    fn shown(&self) -> String {
-        self.number.number.get().to_string()
-    }
-
     fn link(&self) -> Option<Link> {
         self.number.link()
-    }
-
-    fn colour(&self) -> Color {
-        match self.state {
-            NumberedState::Open { draft: false, .. } => moonlight::GREEN,
-            NumberedState::Open { draft: true, .. } => moonlight::MUTE,
-            NumberedState::Merged => moonlight::MAUVE,
-        }
     }
 }
 
@@ -4990,6 +4969,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        self.state().worktree_agents(on, worktree)
+    }
+
+    #[must_use]
     pub fn status_bar(
         &self,
         target: &RightTarget,
@@ -6639,6 +6623,32 @@ impl SidebarState {
         let key = place.view.key();
         let seen = self.seen(self.on())?;
         seen.seated().contains_key(&key).then_some(on)
+    }
+
+    #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        let Some(seen) = self.seen(on) else {
+            return Vec::new();
+        };
+        let seated = seen.seated();
+        let mut agents = Vec::new();
+        for known in seen.projects.iter().rev() {
+            for (wt, view) in known.placed_terminals() {
+                if wt.worktree != worktree {
+                    continue;
+                }
+                let Some(agent) = seated.get(&view.key) else {
+                    continue;
+                };
+                agents.push(WorktreeAgent {
+                    pid: agent.pid,
+                    key: view.key,
+                    label: label(Some(agent), view),
+                    status: status_word(agent),
+                });
+            }
+        }
+        agents
     }
 
     fn runs(&self, machine: &Machine, seen: &Seen<'_>, here: Option<&Here>) -> Runs {
@@ -12295,7 +12305,7 @@ impl SidebarState {
                 .take(shown.end - from);
             for mut drawn_line in on_screen {
                 if let Some(background) = background {
-                    drawn_line = drawn_line.patch_style(Style::new().bg(background));
+                    drawn_line = moonlight::line_on(drawn_line, background);
                 }
                 drawn.push(drawn_line);
             }
@@ -12346,7 +12356,7 @@ impl SidebarState {
                         if pad > 0 {
                             drawn_line.spans.push(Span::raw(" ".repeat(pad)));
                         }
-                        drawn_line.patch_style(Style::new().bg(background))
+                        moonlight::line_on(drawn_line, background)
                     })
                     .collect();
                 marks = sheet
@@ -13085,24 +13095,10 @@ fn build_worktree_status(
     let pull_request = co
         .as_ref()
         .and_then(|checkout| checkout.pull_request.as_ref())
-        .map(|pr| {
-            let (verdict, conflicting, stale) = match pr.state {
-                NumberedState::Open {
-                    checks,
-                    conflicting,
-                    stale,
-                    ..
-                } => (checks, conflicting, stale),
-                NumberedState::Merged => (None, false, false),
-            };
-            statusbar::PullRequestInfo {
-                number: pr.number(),
-                link: pr.link(),
-                colour: pr.colour(),
-                verdict,
-                conflicting,
-                stale,
-            }
+        .map(|pr| statusbar::PullRequestInfo {
+            number: pr.number(),
+            link: pr.link(),
+            state: pr.state,
         });
     let issue = co
         .as_ref()
@@ -13537,48 +13533,12 @@ fn checkout(
 }
 
 fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
-    let state = match pull_request.state {
-        State::Open {
-            draft,
-            checks,
-            mergeability,
-        } => NumberedState::Open {
-            draft,
-            checks: checks.and_then(|it| it.verdict()),
-            conflicting: mergeability.is_some_and(Mergeability::is_conflicting),
-            stale: pull_request.stale,
-        },
-        State::Merged => NumberedState::Merged,
-        State::Closed => return None,
-    };
+    let state = PullRequestState::of(pull_request);
+    if state == PullRequestState::Closed {
+        return None;
+    }
     let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
-}
-
-pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    if stale {
-        let shape = match verdict {
-            Verdict::Failing => "✗",
-            Verdict::Pending => STATUS_DOT,
-            Verdict::Passing => "✓",
-        };
-        return Span::styled(shape, Style::new().fg(SECONDARY));
-    }
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => WORKING,
-        Verdict::Passing => moonlight::GREEN,
-    };
-    Span::styled(STATUS_DOT, Style::new().fg(colour))
-}
-
-fn conflict_mark(stale: bool) -> Span<'static> {
-    let colour = if stale {
-        moonlight::MUTE
-    } else {
-        moonlight::RED
-    };
-    Span::styled("≠", Style::new().fg(colour))
 }
 
 const REBASING: char = '↻';
@@ -14448,24 +14408,14 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let icon = Span::styled(icons::PULL_REQUEST, Style::new().fg(numbered.colour()));
-            let shown = Span::styled(numbered.shown(), Style::new().fg(SECONDARY));
-            let columns = start..start + icon.width() + shown.width();
-            numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
-            spans.push(icon);
-            spans.push(shown);
-            if let NumberedState::Open {
-                checks,
-                conflicting,
-                stale,
-                ..
-            } = numbered.state
-            {
-                spans.extend(checks.map(|checks| verdict_mark(checks, stale)));
-                if conflicting {
-                    spans.push(conflict_mark(stale));
-                }
-            }
+            spans.extend(numbered.state.badge(numbered.number()));
+            let end: usize = spans.iter().map(Span::width).sum();
+            numbers.extend(
+                numbered
+                    .link()
+                    .map(|link| (start..end, PageLink::from(link))),
+            );
+            spans.extend(numbered.state.marks());
         }
         if let Some(issue) = checkout.issue.as_ref().filter(|_| keeps.issue()) {
             spans.push(Span::raw(" "));
@@ -18506,7 +18456,7 @@ mod tests {
             step_total: 4,
             stage_label: "merge".to_owned(),
             badge: "4/4 merge".to_owned(),
-            badge_kind: api::FlowBadgeKind::ConfirmMerge.into(),
+            status: Some(api::flow_summary::Status::ConfirmMerge(())),
             ..api::FlowSummary::default()
         });
     }
@@ -18984,8 +18934,8 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126",
-                "       handoff-eng-11… \u{e728}4321 !",
-                "       fold \u{e728}7",
+                "       handoff-eng-1… \u{e728}✓4321 !",
+                "       fold \u{e728}◌7",
                 "       old",
             ]
         );
@@ -19048,7 +18998,7 @@ mod tests {
             branches,
             [
                 "       issue-299 \u{e728}328 #299+2",
-                "       issue-5 #5",
+                "       issue-5 #5✓",
                 "       main \u{e728}14",
             ]
         );
@@ -19092,7 +19042,7 @@ mod tests {
         };
         let both = [columns(6, "\u{e728}328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
-        assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
+        assert_eq!(number_spot(&drawn, 9), columns(9, "#5✓"));
         let issue = |number| {
             let url = format!("https://github.com/owner/repo/issues/{number}");
             PageLink::GitHub(Link::parse(&url).expect("a link"))
@@ -19441,13 +19391,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●",
-                "       fold \u{e728}7●",
-                "       handoff-eng-112… \u{e728}4321●",
+                "       main \u{e728}126✗",
+                "       fold \u{e728}◌7●",
+                "       handoff-eng-112… \u{e728}4321✓",
                 "       none \u{e728}8",
                 "       old \u{e728}9",
-                "       gone \u{e728}10",
-                "       late \u{e728}11●",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11●~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19456,9 +19406,9 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::RED);
+        assert_eq!(mark(6, "✗"), moonlight::RED);
         assert_eq!(mark(9, "●"), WORKING);
-        assert_eq!(mark(12, "●"), moonlight::GREEN);
+        assert_eq!(mark(12, "✓"), moonlight::GREEN);
         assert_eq!(mark(24, "●"), moonlight::MUTE);
     }
 
@@ -19566,13 +19516,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●≠",
-                "       fail \u{e728}7●≠",
+                "       main \u{e728}126✓≠",
+                "       fail \u{e728}7✗≠",
                 "       wait \u{e728}4321●≠",
-                "       draft \u{e728}8≠",
-                "       clean \u{e728}9●",
-                "       gone \u{e728}10",
-                "       late \u{e728}11✓≠",
+                "       draft \u{e728}◌8≠",
+                "       clean \u{e728}9✓",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11✓~≠~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19581,15 +19531,23 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::GREEN);
+        let modifier = |y: u16, mark: &str| {
+            let x = (0..32)
+                .find(|x| buffer[(*x, y)].symbol() == mark)
+                .expect("the mark");
+            buffer[(x, y)].modifier
+        };
+        assert_eq!(mark(6, "✓"), moonlight::GREEN);
         assert_eq!(mark(6, "≠"), moonlight::RED);
-        assert_eq!(mark(9, "●"), moonlight::RED);
+        assert_eq!(mark(9, "✗"), moonlight::RED);
         assert_eq!(mark(9, "≠"), moonlight::RED);
         assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
+        assert!(modifier(24, "✓").contains(Modifier::DIM | Modifier::ITALIC));
+        assert!(modifier(24, "≠").contains(Modifier::DIM | Modifier::ITALIC));
     }
 
     #[test]
@@ -20611,7 +20569,7 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         let (statuses, pulls) = (&mut host.git_statuses, &mut host.pull_requests);
@@ -20840,7 +20798,7 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321"));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}✓4321"));
             assert!(
                 number_spot(&drawn, 21).is_empty(),
                 "a draft's number is shed so its long branch shows whole"
@@ -22392,12 +22350,19 @@ mod tests {
         assert_eq!(wt.git_status, "!⇕");
         assert_eq!(wt.changed, Changed::new(14, 5));
         assert_eq!(
-            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
-            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.state)),
+            Some((
+                github::PullNumber::of(334).unwrap(),
+                PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: Some(Verdict::Passing),
+                    conflicting: false,
+                    stale: false
+                })
+            ))
         );
         let issue = wt.issue.as_ref().unwrap();
-        assert_eq!(issue.label(), "#1018");
-        assert_eq!(issue.colour(), moonlight::GREEN);
+        assert_eq!(issue.span().content, "#1018");
+        assert_eq!(issue.span().style.fg, Some(moonlight::GREEN));
         assert_eq!(issue.others, github::Others::new(2).unwrap());
         assert_eq!(
             issue.link(),
@@ -22419,7 +22384,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334● #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ● "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -29448,7 +29413,7 @@ mod tests {
         projects: Option<&mut api::Projects>,
         project: u64,
         tab: u32,
-        kind: api::FlowBadgeKind,
+        status: api::flow_summary::Status,
         badge: &str,
     ) {
         let Some(api::projects::Held::Kept(kept)) =
@@ -29475,7 +29440,7 @@ mod tests {
             step_total: 3,
             stage_label: "review".to_owned(),
             badge: badge.to_owned(),
-            badge_kind: kind.into(),
+            status: Some(status),
             since_secs: Some(100),
             ..api::FlowSummary::default()
         });
@@ -29494,7 +29459,7 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         sidebar.hear(host);
@@ -29556,7 +29521,6 @@ mod tests {
                 step_total: 4,
                 stage_label: stage.to_owned(),
                 badge: badge.to_owned(),
-                badge_kind: status.kind().to_api().into(),
                 status: Some(status.to_api_status()),
                 active_view: (status == Running).then_some(worktree.terminals[0].id),
                 since_secs: Some(100),
@@ -29624,7 +29588,7 @@ mod tests {
                 host.projects.as_mut(),
                 project,
                 0,
-                api::FlowBadgeKind::ConfirmMerge,
+                api::flow_summary::Status::ConfirmMerge(()),
                 "2/3 merge",
             );
             checked_out(
@@ -30114,12 +30078,11 @@ mod tests {
                     number: github::PullNumber::of(246).unwrap(),
                     repository: None,
                 },
-                state: NumberedState::Open {
-                    draft: false,
-                    checks,
+                state: PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: checks,
                     conflicting: false,
                     stale: false,
-                },
+                }),
             }),
             issue: None,
         }
@@ -30379,11 +30342,11 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
-        for (checks, colour) in [
-            (Verdict::Passing, moonlight::GREEN),
-            (Verdict::Failing, moonlight::RED),
-            (Verdict::Pending, WORKING),
+    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_check_verdicts() {
+        for (checks, shape, colour) in [
+            (Verdict::Passing, "✓", moonlight::GREEN),
+            (Verdict::Failing, "✗", moonlight::RED),
+            (Verdict::Pending, STATUS_DOT, WORKING),
         ] {
             for folded in [false, true] {
                 let row = shown_worktree(Some(checks), None, folded);
@@ -30399,12 +30362,12 @@ mod tests {
                 }
                 let wide_text = &texts(&wide)[0];
                 assert!(
-                    wide_text.contains(&format!("+12 -3 {}246{STATUS_DOT}", icons::PULL_REQUEST)),
+                    wide_text.contains(&format!("+12 -3 {}246{shape}", icons::PULL_REQUEST)),
                     "{wide_text:?}"
                 );
                 let dot = wide_text
                     .chars()
-                    .position(|it| it.to_string() == STATUS_DOT)
+                    .position(|it| it.to_string() == shape)
                     .unwrap();
                 let dot = wide_text.chars().take(dot).collect::<String>().width();
                 assert_eq!(cell_of(&wide[0], dot).1, Some(colour), "{checks:?}");
@@ -30608,6 +30571,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn highlighted_sidebar_rows_keep_readable_contrast_in_every_theme() {
+        let mut sidebar = two_sessions();
+        for _ in 0..4 {
+            let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
+            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
+            type_in(&mut sidebar, "j");
+        }
+    }
+
     fn orchestrator_terminal(
         project: u64,
         view_id: u32,
@@ -30781,14 +30755,14 @@ mod tests {
             host.projects.as_mut(),
             20,
             0,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         flow_in(
             host.projects.as_mut(),
             20,
             1,
-            api::FlowBadgeKind::Merged,
+            api::flow_summary::Status::Merged(()),
             "merged",
         );
         sidebar.hear(host.clone());

@@ -1395,13 +1395,6 @@ mod tests {
                 Unfiled::Refused(status.message().to_owned()),
                 "{status:?}"
             );
-            assert_eq!(
-                PhoneUnanswered::of(&status, PhoneRefusals::Filings),
-                PhoneUnanswered::Refused {
-                    why: Explained::plain(status.message()),
-                },
-                "{status:?}"
-            );
         }
         let filed_in_doubt = Status::from(Unfiled::InDoubt("lost".to_owned()));
         assert_eq!(
@@ -1410,12 +1403,6 @@ mod tests {
                 Some(filed_in_doubt.code())
             ),
             Unfiled::InDoubt("lost".to_owned())
-        );
-        assert_eq!(
-            PhoneUnanswered::of(&filed_in_doubt, PhoneRefusals::Filings),
-            PhoneUnanswered::InDoubt {
-                why: Explained::plain("lost"),
-            }
         );
 
         let posted_refused = Status::from(Unposted::Refused("no gh".to_owned()));
