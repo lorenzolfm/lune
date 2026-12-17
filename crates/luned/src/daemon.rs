@@ -1970,17 +1970,22 @@ impl Daemon for Host {
         &self,
         request: Request<TalkBriefRequest>,
     ) -> Result<Response<TalkBriefResponse>, Status> {
-        let TalkBriefRequest { on } = request.into_inner();
+        let TalkBriefRequest { on, retry_failed } = request.into_inner();
         if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon.talk_brief(TalkBriefRequest { on: None }).await;
+            return daemon
+                .talk_brief(TalkBriefRequest {
+                    on: None,
+                    retry_failed,
+                })
+                .await;
         }
-        let snapshot = self.talk.brief().await;
+        let snapshot = self.talk.get_brief(retry_failed).await;
         Ok(Response::new(TalkBriefResponse {
             session: snapshot.session,
             briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
             brief: snapshot.brief,
             preparing: snapshot.preparing,
-            error: snapshot.error,
+            error: snapshot.error.map(String::from),
         }))
     }
 

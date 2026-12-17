@@ -8,6 +8,7 @@ use crate::api::{
 use lune_protocol::github::{
     IssueNumber as WireIssueNumber, Mergeability as WireMergeability, PullNumber as WirePullNumber,
 };
+use lune_protocol::talk::BriefError;
 use lune_protocol::work::{LABELS_MAX, LISTED_MAX, WorkField, check_full, check_name, check_title};
 
 use crate::model::TerminalKey;
@@ -372,8 +373,6 @@ impl Heard {
     }
 }
 
-const BRIEF_ERROR_CHARS_MAX: usize = 240;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct TalkBrief {
     pub session: Option<String>,
@@ -390,19 +389,12 @@ impl TalkBrief {
             briefed_at: said.briefed_at.and_then(|ts| SystemTime::try_from(ts).ok()),
             brief: said.brief,
             preparing: said.preparing,
-            error: said.error.and_then(|raw| sanitize_brief_error(&raw)),
+            error: said
+                .error
+                .as_deref()
+                .and_then(BriefError::from_message)
+                .map(String::from),
         }
-    }
-}
-
-fn sanitize_brief_error(raw: &str) -> Option<String> {
-    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let mut chars = first_line.chars();
-    let truncated: String = chars.by_ref().take(BRIEF_ERROR_CHARS_MAX).collect();
-    if chars.next().is_some() {
-        Some(format!("{truncated}…"))
-    } else {
-        Some(truncated)
     }
 }
 
@@ -538,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn talk_brief_forwards_and_truncates_daemon_errors() {
+    fn talk_brief_preserves_text_and_forwards_only_the_error_summary() {
         let ok = TalkBrief::of(api::TalkBriefResponse {
             session: Some("s1".to_owned()),
             briefed_at: None,
@@ -555,12 +547,12 @@ mod tests {
         });
         assert_eq!(blank.error, None);
 
-        let long = format!("{}\nbacktrace line", "e".repeat(BRIEF_ERROR_CHARS_MAX + 10));
         let failed = TalkBrief::of(api::TalkBriefResponse {
-            error: Some(long),
+            error: Some("failure\rdetails".to_owned()),
+            brief: Some("previous brief".to_owned()),
             ..Default::default()
         });
-        let expected = format!("{}…", "e".repeat(BRIEF_ERROR_CHARS_MAX));
-        assert_eq!(failed.error.as_deref(), Some(expected.as_str()));
+        assert_eq!(failed.error.as_deref(), Some("failure"));
+        assert_eq!(failed.brief.as_deref(), Some("previous brief"));
     }
 }

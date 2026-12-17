@@ -3,31 +3,42 @@ import LunePhone
 import SwiftUI
 
 struct LoadedBrief: Equatable {
+    let session: String?
     let text: String
     let briefedAt: Date?
+
+    init?(_ brief: TalkBrief) {
+        guard let text = brief.brief, !text.isEmpty else { return nil }
+        session = brief.session
+        self.text = text
+        briefedAt = brief.briefedAt
+    }
+}
+
+enum BriefRequest: Equatable {
+    case fetch
+    case retryFailed
 }
 
 enum BriefStatus: Equatable {
     case empty
-    case loading(existing: LoadedBrief?)
-    case preparing
-    case ready(LoadedBrief, preparing: Bool)
-    case failed(existing: LoadedBrief?, message: String)
+    case loading(existing: LoadedBrief?, request: BriefRequest, machine: String?)
+    case preparing(existing: LoadedBrief?)
+    case ready(LoadedBrief)
+    case failed(existing: LoadedBrief?, message: String, retry: BriefRequest = .fetch)
 
     var loaded: LoadedBrief? {
         switch self {
-        case .empty, .preparing: nil
-        case .loading(let existing), .failed(let existing, _): existing
-        case .ready(let loaded, _): loaded
+        case .empty: nil
+        case .loading(let existing, _, _), .preparing(let existing), .failed(let existing, _, _):
+            existing
+        case .ready(let loaded): loaded
         }
     }
 
     var isPreparing: Bool {
-        switch self {
-        case .preparing: true
-        case .ready(_, let preparing): preparing
-        case .empty, .loading, .failed: false
-        }
+        if case .preparing = self { return true }
+        return false
     }
 
     var isEmpty: Bool {
@@ -35,19 +46,15 @@ enum BriefStatus: Equatable {
     }
 
     static func loaded(from brief: TalkBrief, existing: LoadedBrief?) -> BriefStatus {
-        let fresh: LoadedBrief? =
-            if let text = brief.brief, !text.isEmpty {
-                LoadedBrief(text: text, briefedAt: brief.briefedAt)
-            } else {
-                nil
-            }
-        if !brief.preparing, let error = brief.error, !error.isEmpty {
-            return .failed(existing: fresh ?? existing, message: error)
+        let fresh = LoadedBrief(brief)
+        let retained = fresh ?? (existing?.session == brief.session ? existing : nil)
+        if brief.preparing {
+            return .preparing(existing: retained)
         }
-        if let fresh {
-            return .ready(fresh, preparing: brief.preparing)
+        if let error = brief.error {
+            return .failed(existing: retained, message: error, retry: .retryFailed)
         }
-        return brief.preparing ? .preparing : .empty
+        return fresh.map(BriefStatus.ready) ?? .empty
     }
 }
 
@@ -79,12 +86,12 @@ struct TalkBriefContent: View {
         case .loading:
             LabeledProgressView("Loading brief…")
                 .foregroundStyle(Palette.mute)
-        case .preparing, .ready(_, preparing: true):
+        case .preparing:
             LabeledProgressView("Preparing brief…")
                 .foregroundStyle(Palette.mute)
-        case .ready(_, preparing: false):
+        case .ready:
             EmptyView()
-        case .failed(_, let message):
+        case .failed(_, let message, _):
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     ErrorNotice(message)

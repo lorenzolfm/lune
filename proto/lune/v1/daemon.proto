@@ -2426,6 +2426,7 @@ message ListNeedsResponse {
 
 message TalkBriefRequest {
   On on = 1;
+  bool retry_failed = 2;
 }
 
 message TalkBriefResponse {

@@ -274,9 +274,12 @@ extension Luned {
         return core.talk(on: far)
     }
 
-    func talkBrief(on machine: String?) async throws -> TalkBrief {
+    func talkBrief(on machine: String?, request: BriefRequest) async throws -> TalkBrief {
         let (core, far) = try route(toOptional: machine)
-        return try await core.talkBrief(on: far)
+        switch request {
+        case .fetch: return try await core.talkBrief(on: far)
+        case .retryFailed: return try await core.retryTalkBrief(on: far)
+        }
     }
 
     func work(on machine: String, project: UInt64) async throws -> Listed {
