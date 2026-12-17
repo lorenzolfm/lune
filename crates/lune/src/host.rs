@@ -4706,6 +4706,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
+            let mut flow_notice: Option<(Level, Said)> = None;
             let made = match asked {
                 MakeWorktree::Branch {
                     on,
@@ -4801,7 +4802,7 @@ impl Runner {
                         match started {
                             Ok(Some(flow)) => {
                                 if let Some(note) = queued_note(&flow) {
-                                    events.deliver(Event::Notice(Level::Info, note));
+                                    flow_notice = Some((Level::Info, note));
                                 }
                             }
                             Ok(None) => {}
@@ -4810,7 +4811,7 @@ impl Runner {
                                     "flow: {name} was made, but no flow started: {why}"
                                 ))
                                 .expect("a flow start failure says why");
-                                events.deliver(Event::Notice(Level::Error, notice));
+                                flow_notice = Some((Level::Error, notice));
                             }
                         }
                         Ok(Pulled { on, pulled })
@@ -4819,6 +4820,9 @@ impl Runner {
                 }
             };
             events.deliver(Event::Named(made));
+            if let Some((level, notice)) = flow_notice {
+                events.deliver(Event::Notice(level, notice));
+            }
         }));
     }
 
@@ -10380,8 +10384,9 @@ impl App {
                 display,
                 then,
             } => {
-                if display == MakingDisplay::Show {
-                    self.show_making(menu, MakingFocus::TakeRight, wall);
+                match display {
+                    MakingDisplay::Show => self.show_making(menu, MakingFocus::TakeRight, wall),
+                    MakingDisplay::Background => {}
                 }
                 match then {
                     MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
@@ -15640,24 +15645,17 @@ mod tests {
         let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
         let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
+        let asked = app.sidebar.pull_in_menu(context, work, pulls);
         let Asked::Making {
             menu,
-            display,
-            then,
-        } = app.sidebar.pull_in_menu(context, work, pulls)
+            then: MakingFirst::Pull(_),
+            ..
+        } = &asked
         else {
-            panic!("a pull makes a worktree");
+            panic!("a pull makes a worktree: {asked:?}");
         };
-        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        if display == MakingDisplay::Show {
-            app.follow(
-                Asked::ShowMaking {
-                    menu,
-                    focus: MakingFocus::TakeRight,
-                },
-                now,
-            );
-        }
+        let menu = *menu;
+        app.follow(asked, now);
         menu
     }
 

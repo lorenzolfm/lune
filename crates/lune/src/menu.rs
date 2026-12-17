@@ -494,11 +494,6 @@ impl Pulls {
         Pulls::Review { harness, skills }
     }
 
-    #[must_use]
-    pub const fn is_ship(&self) -> bool {
-        matches!(self, Pulls::Ship { .. })
-    }
-
     const fn pull(&self) -> Pull {
         match self {
             Pulls::Worktree => Pull::Worktree,
@@ -3469,17 +3464,11 @@ impl Pulling {
     }
 
     #[must_use]
-    pub const fn is_ship(&self) -> bool {
-        matches!(
-            &self.making.stage,
-            MakingStage::ResolvingIssue {
-                pulls: Pulls::Ship { .. },
-                ..
-            } | MakingStage::Pulling {
-                pulls: Pulls::Ship { .. },
-                ..
-            }
-        )
+    pub fn pulls(&self) -> &Pulls {
+        match &self.making.stage {
+            MakingStage::ResolvingIssue { pulls, .. } | MakingStage::Pulling { pulls, .. } => pulls,
+            MakingStage::OpeningPulled { .. } => unreachable!("a Pulling has not yet opened"),
+        }
     }
 
     #[must_use]

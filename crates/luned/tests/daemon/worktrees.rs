@@ -766,6 +766,7 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
 
 #[test]
 fn starting_a_ship_from_an_agent_session_leaves_focus_on_that_session() {
+    const DRAIN_MAX: usize = 1024;
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
@@ -842,11 +843,18 @@ fn starting_a_ship_from_an_agent_session_leaves_focus_on_that_session() {
     });
 
     let mut sent_during_ship = Vec::new();
-    while let Ok(event) = hearing.try_recv() {
-        if let Heard::Sent(to) = event {
-            sent_during_ship.push(to);
+    let mut drained = false;
+    for _ in 0..DRAIN_MAX {
+        match hearing.try_recv() {
+            Ok(Heard::Sent(to)) => sent_during_ship.push(to),
+            Ok(_) => {}
+            Err(_) => {
+                drained = true;
+                break;
+            }
         }
     }
+    assert!(drained, "mux events drain within {DRAIN_MAX} messages");
     assert!(
         sent_during_ship.is_empty(),
         "starting a ship must not move focus away from the agent session: {sent_during_ship:?}"
