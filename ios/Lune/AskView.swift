@@ -110,7 +110,7 @@ struct AskView: View {
                 }
             }
             if !place.isTalk || opening != nil {
-                ToolbarItem {
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
             }
@@ -119,7 +119,7 @@ struct AskView: View {
             AskComposer(
                 outbox: outbox,
                 dictation: dictation,
-                resumes: conversation?.resumes() == true,
+                prompt: conversation?.resumes() == true ? "Answer" : "Ask",
                 enabled: asking == nil,
                 typing: $typing,
                 send: send,
@@ -222,7 +222,8 @@ extension AskView {
 
     private func retryBrief() {
         precondition(place.isTalk, "brief retry only applies to talk")
-        briefStatus = .loading(existing: briefStatus.text)
+        guard case .failed(let existing, _, let retry) = briefStatus else { return }
+        briefStatus = .loading(existing: existing, request: retry, machine: activeMachine)
         briefRetryCount &+= 1
     }
 
@@ -258,20 +259,23 @@ extension AskView {
         dictation.toggle(into: outbox)
     }
 
-    private func loadBrief() async {
+    private func loadBrief(_ request: BriefRequest = .fetch) async {
         let target = activeMachine
         let epoch = hostEpoch
+        let retryCount = briefRetryCount
         do {
-            let loaded = try await luned.talkBrief(on: target)
-            guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target else { return }
-            briefStatus = BriefStatus.loaded(from: loaded)
+            let loaded = try await luned.talkBrief(on: target, request: request)
+            guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
+                briefRetryCount == retryCount
+            else { return }
+            briefStatus = BriefStatus.loaded(from: loaded, existing: briefStatus.loaded)
         } catch {
             guard !Task.isCancelled, !(error is CancellationError), hostEpoch == epoch,
-                activeMachine == target
+                activeMachine == target, briefRetryCount == retryCount
             else {
                 return
             }
-            briefStatus = .failed(existing: briefStatus.text, message: reason(error))
+            briefStatus = .failed(existing: briefStatus.loaded, message: reason(error))
         }
     }
 
@@ -281,7 +285,13 @@ extension AskView {
         let briefPollAttemptsMax = 180
         let target = activeMachine
         let epoch = hostEpoch
-        await loadBrief()
+        guard !Task.isCancelled else { return }
+        if case .loading(let existing, .retryFailed, let machine) = briefStatus, machine == target {
+            briefStatus = .preparing(existing: existing)
+            await loadBrief(.retryFailed)
+        } else {
+            await loadBrief()
+        }
         for _ in 0..<briefPollAttemptsMax {
             guard !Task.isCancelled, hostEpoch == epoch, activeMachine == target,
                 briefStatus.isPreparing
@@ -297,7 +307,7 @@ extension AskView {
         }
         if !Task.isCancelled, hostEpoch == epoch, activeMachine == target, briefStatus.isPreparing {
             briefStatus = .failed(
-                existing: briefStatus.text,
+                existing: briefStatus.loaded,
                 message: "Brief is still preparing. Pull to refresh or retry."
             )
         }

@@ -4722,7 +4722,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
-                Act::NonTerminal(view) => worktrees::closed_non_terminal(&luned, &on, *view),
+                Act::ViewById(view) => worktrees::closed_view_by_id(&luned, &on, *view),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -4851,7 +4851,14 @@ impl Runner {
                 } => {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
+                        let pulled = match start {
+                            FlowStart::Ship { .. } => {
+                                worktrees::pull_ship(&luned, &on, &cwd, &name)?
+                            }
+                            FlowStart::Review { .. } => {
+                                worktrees::pulled(&luned, &on, &cwd, &name, None)?
+                            }
+                        };
                         let worktree = match &pulled {
                             worktrees::Pulled::Went(worktree)
                             | worktrees::Pulled::Opened { worktree, .. }
@@ -13630,6 +13637,15 @@ impl App {
                 self.go_worktree(&on, worktree, None, now);
                 true
             }
+            Heeded::CloseSleeping(view) => {
+                let Some(right) = self.viewed() else {
+                    return false;
+                };
+                let on = right.machine().clone();
+                let ticket = self.sidebar.ticket();
+                self.project_act(on, Act::ViewById(view), ticket);
+                true
+            }
             Heeded::Note(note) => {
                 self.sidebar.notify(Level::Error, note);
                 true
@@ -19263,6 +19279,7 @@ mod tests {
                         notice_dismissed: false,
                     },
                 )),
+                effort: None,
                 step_limits: None,
                 landing: false,
                 since_secs: None,

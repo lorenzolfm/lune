@@ -50,6 +50,7 @@ pub struct Args {
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub effort: Option<flows::Effort>,
     pub skills: Option<String>,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
@@ -59,6 +60,7 @@ struct StartArgs<'a> {
     dir: Option<&'a Path>,
     mode: flows::FlowMode,
     harness: Option<StepHarness>,
+    effort: Option<flows::Effort>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
     skills: flows::ShipReviewSkills,
@@ -130,10 +132,11 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             || args.flow.is_some()
             || args.interactive
             || args.harness.is_some()
+            || args.effort.is_some()
             || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive, --harness and --skills apply to `lune flow start`"
+            "--prompt, --flow, --interactive, --harness, --effort and --skills apply to `lune flow start`"
                 .to_owned(),
         );
     }
@@ -166,6 +169,9 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         }
         Action::Status => ResolvedAction::Status { dir },
         Action::Start => {
+            if let (Some(harness), Some(level)) = (args.harness, args.effort) {
+                level.validate(harness.flow())?;
+            }
             let skills = match args.skills.as_deref() {
                 Some(raw) => parse_cli_ship_skills(raw)?,
                 None => flows::ShipReviewSkills::Default,
@@ -178,6 +184,7 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                     flows::FlowMode::Unattended
                 },
                 harness: args.harness,
+                effort: args.effort,
                 flow_name: args.flow.as_deref(),
                 prompt: args.prompt.as_deref(),
                 skills,
@@ -337,8 +344,15 @@ impl FlowStart {
                 prompt,
                 skills,
             } => {
-                let request =
-                    flows::start_request(worktree, *mode, harness, None, prompt.clone(), skills);
+                let request = flows::start_request(
+                    worktree,
+                    *mode,
+                    harness,
+                    None,
+                    prompt.clone(),
+                    skills,
+                    None,
+                );
                 client.start_flow(request)
             }
             FlowStart::Review {
@@ -367,8 +381,9 @@ pub fn start_on(
     flow_name: Option<String>,
     prompt: Option<String>,
     skills: &flows::ShipReviewSkills,
+    effort: Option<flows::Effort>,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills);
+    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills, effort);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 
@@ -416,6 +431,7 @@ fn list(
 }
 
 struct ListedFlow {
+    effort: Option<flows::Effort>,
     worktree: WorktreeId,
     row: FlowRow,
     past_steps: Vec<flows::PastStep>,
@@ -428,6 +444,7 @@ impl ListedFlow {
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
         Ok(ListedFlow {
+            effort: said.effort.as_deref().map(str::parse).transpose()?,
             worktree,
             row,
             past_steps,
@@ -522,6 +539,7 @@ fn start(
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
         &start_args.skills,
+        start_args.effort,
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -797,11 +815,14 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     let mode = mode_label(flow.mode);
     println!(
-        "{}  {} ({mode})  {}  {}",
+        "{}  {} ({mode})  {}  {}{}",
         folders.named(listed.worktree),
         flow.flow_name,
         flow.harness.map_or("unknown", Harness::program),
-        flow.badge
+        flow.badge,
+        listed
+            .effort
+            .map_or_else(String::new, |level| format!("  effort {}", level.as_str()))
     );
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
@@ -817,6 +838,12 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         flow.harness.map_or("unknown", Harness::program)
     );
     println!("stage: {} {}", flow.step, flow.stage_label);
+    println!(
+        "effort: {}",
+        listed
+            .effort
+            .map_or("harness default", flows::Effort::as_str)
+    );
     if let Some(skills) = flow.stage_skills.as_ref() {
         if skills.is_single() {
             println!("skill: {}", skills.primary());
@@ -921,6 +948,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs,
             idle_secs,
@@ -984,6 +1012,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
@@ -998,6 +1027,7 @@ mod tests {
             flow: Some("quick".to_owned()),
             interactive: true,
             harness: Some(StepHarness::Pi),
+            effort: Some("high".parse().unwrap()),
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             timeout_secs: None,
             idle_secs: None,
@@ -1008,6 +1038,7 @@ mod tests {
         assert_eq!(resolved.dir, Some(Path::new("/wt")));
         assert_eq!(resolved.mode, flows::FlowMode::Interactive);
         assert_eq!(resolved.harness, Some(StepHarness::Pi));
+        assert_eq!(resolved.effort.unwrap().as_str(), "high");
         assert_eq!(resolved.flow_name, Some("quick"));
         assert_eq!(resolved.prompt, Some("fix bug"));
         assert_eq!(
@@ -1046,6 +1077,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
@@ -1080,6 +1112,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,

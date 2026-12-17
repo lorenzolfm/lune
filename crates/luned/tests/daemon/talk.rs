@@ -450,9 +450,104 @@ fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
     }
 }
 
+fn schedule_brief_now(home: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::SystemTime;
+
+    let now_local = luned::talk::tz::local_now(SystemTime::now());
+    let brief_at = format!(
+        "{:02}:{:02}",
+        now_local.time.hour(),
+        now_local.time.minute()
+    );
+    let cfg_dir = home.join(".config/lune");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(&cfg_path, format!("[talk]\nbrief_at = \"{brief_at}\"\n")).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn phone_retries_a_failed_preparation_only_on_request_and_keeps_the_saved_brief() {
+    use std::time::SystemTime;
+
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+    use luned::talk::store::{PreparedBrief, save_brief};
+
+    let host = Host::new();
+    let home = host.home.path();
+    let talk_folder = luned::talk::Folder::at(folder(home));
+    let session = talk_folder.resolve_headless_session(|_| None).unwrap();
+    let saved = PreparedBrief {
+        session: session.session().clone(),
+        at: SystemTime::UNIX_EPOCH,
+        text: "Previous brief".to_owned(),
+    };
+    save_brief(talk_folder.root(), &saved).unwrap();
+    let claude = host.bin().join("claude");
+    script(
+        &claude,
+        r#"cat >/dev/null
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Try later\rdetails"}'
+exit 1"#,
+    );
+    schedule_brief_now(home);
+    let _daemon = start(host.vars()).unwrap();
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let core = Core::over_socket(
+        "here",
+        sock,
+        NonZeroDuration::new(PATIENCE).unwrap(),
+        waits::again,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fetch = || {
+        runtime
+            .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+            .unwrap()
+    };
+    let failed = eventually("phone receives the failed preparation", || {
+        let brief = fetch();
+        brief.error.is_some().then_some(brief)
+    });
+    assert_eq!(failed.error.as_deref(), Some("Try later"));
+    assert_eq!(failed.brief.as_deref(), Some(saved.text.as_str()));
+    assert_eq!(failed.briefed_at, Some(saved.at));
+    assert!(!failed.preparing);
+
+    script(
+        &claude,
+        &fake_claude_interactive_and_headless(home, "Recovered"),
+    );
+    assert_eq!(fetch(), failed);
+    let retry = || {
+        runtime
+            .block_on(Patience::begun().awaited("retry_talk_brief", core.retry_talk_brief(None)))
+            .unwrap()
+    };
+    let preparing = retry();
+    assert!(preparing.preparing);
+    assert_eq!(preparing.error, None);
+    assert_eq!(preparing.brief, failed.brief);
+    let recovered = eventually("a single retry prepares a new brief", || {
+        let brief = fetch();
+        (!brief.preparing).then_some(brief)
+    });
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.brief.as_deref(), Some("Recovered"));
+    assert_eq!(recovered.session, failed.session);
+    assert_eq!(retry(), recovered);
+    assert!(!home.join("claude-ran-2").exists());
+}
+
 #[test]
 fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_desktop() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::SystemTime;
 
     use crate::host::folder_in;
@@ -466,18 +561,7 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
         &fake_claude_interactive_and_headless(&home, "Done: 3 PRs merged."),
     );
 
-    let now_local = luned::talk::tz::local_now(SystemTime::now());
-    let brief_at = format!(
-        "{:02}:{:02}",
-        now_local.time.hour(),
-        now_local.time.minute()
-    );
-    let cfg_dir = home.join(".config/lune");
-    fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg_path = cfg_dir.join("config.toml");
-    fs::write(&cfg_path, format!("[talk]\nbrief_at = \"{brief_at}\"\n")).unwrap();
-    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
-
+    schedule_brief_now(&home);
     let _daemon = start(host.vars()).unwrap();
 
     let sock = folder_in(host.runtime.path()).unwrap().socket();

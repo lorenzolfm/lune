@@ -1,0 +1,116 @@
+import Foundation
+import LunePhone
+import Observation
+
+@Observable
+final class ChatThread: Identifiable {
+    private static let turnsMax = 100
+    private static let transcriptBytesMax = 2 * 1024 * 1024
+
+    let id = UUID()
+    let machine: String
+    let harness: Harness
+    let outbox = Outbox()
+    private let chat: LunePhone.Chat
+    private(set) var trimmed = false
+    private(set) var turns: [AskTurn] = []
+    private(set) var busy = false
+
+    init(machine: String, harness: Harness) {
+        self.machine = machine
+        self.harness = harness
+        self.chat = LunePhone.Chat(harness: harness)
+    }
+
+    var canDiscard: Bool { !busy && outbox.typed.isEmpty }
+    var empty: Bool { turns.isEmpty && canDiscard }
+
+    func send(using luned: Luned) {
+        guard !busy, outbox.ready else { return }
+        busy = true
+        Task { await deliver(using: luned) }
+    }
+
+    private func deliver(using luned: Luned) async {
+        precondition(busy)
+        defer { busy = false }
+        var accepted: Asking?
+        await outbox.send { [self] words in
+            let turn = try luned.send(words, to: chat, on: machine)
+            try await turn.arrived()
+            turns.append(AskTurn(words: words))
+            accepted = turn
+        }
+        guard let accepted else { return }
+        outbox.movedOn()
+        precondition(!turns.isEmpty)
+        let index = turns.count - 1
+        do {
+            while let step = try await accepted.next() {
+                turns[index].steps.append(step)
+            }
+        } catch {
+            turns[index].failed = reason(error)
+        }
+        trimTranscript()
+    }
+
+    private func trimTranscript() {
+        precondition(!turns.isEmpty)
+        var remaining = Self.transcriptBytesMax
+        var keep = 0
+        for turn in turns.suffix(Self.turnsMax).reversed() {
+            remaining -= turn.words.utf8.count
+            remaining -= turn.failed?.utf8.count ?? 0
+            for step in turn.steps {
+                if case .said(let text) = step {
+                    remaining -= text.utf8.count
+                }
+            }
+            if remaining < 0 && keep > 0 { break }
+            keep += 1
+        }
+        if keep < turns.count {
+            turns.removeFirst(turns.count - keep)
+            trimmed = true
+        }
+        assert(!turns.isEmpty)
+        assert(turns.count <= Self.turnsMax)
+    }
+}
+
+struct ChatHistory {
+    private static let recentMax = 24
+    private(set) var current: ChatThread?
+    private(set) var recent: [ChatThread] = []
+    var full = false
+
+    mutating func pick(_ machine: String, _ harness: Harness) {
+        if current?.machine == machine && current?.harness == harness { return }
+        let existing = recent.first { $0.machine == machine && $0.harness == harness }
+        show(existing ?? ChatThread(machine: machine, harness: harness))
+    }
+
+    mutating func show(_ next: ChatThread) {
+        guard current !== next else { return }
+        recent.removeAll { $0 === next }
+        if let current, !current.empty {
+            if recent.count == Self.recentMax {
+                guard let index = recent.lastIndex(where: { $0.canDiscard }) else {
+                    full = true
+                    return
+                }
+                recent.remove(at: index)
+            }
+            recent.insert(current, at: 0)
+        }
+        current = next
+        assert(recent.count <= Self.recentMax)
+        assert(!recent.contains { $0 === next })
+    }
+
+    mutating func discard(_ thread: ChatThread, on machine: String) {
+        guard current === thread, !thread.busy else { return }
+        current = ChatThread(machine: machine, harness: thread.harness)
+    }
+}
