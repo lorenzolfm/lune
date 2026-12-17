@@ -11,6 +11,8 @@ const fn rgb(red: u8, green: u8, blue: u8) -> Rgb {
 
 const LIGHT_LUMINANCE_MIN: f64 = 0.179;
 
+pub const READABLE_CONTRAST_MIN: f64 = 4.5;
+
 impl Rgb {
     #[must_use]
     pub const fn new(red: u8, green: u8, blue: u8) -> Rgb {
@@ -130,6 +132,18 @@ impl Theme {
             Hue::Peach => self.peach,
             Hue::Mute => self.mute,
             Hue::Accent => self.accent(),
+        }
+    }
+
+    #[must_use]
+    pub fn readable_on(self, foreground: Rgb, ground: Rgb) -> Rgb {
+        if foreground.contrast(ground) >= READABLE_CONTRAST_MIN {
+            return foreground;
+        }
+        if self.text.contrast(ground) >= self.ink.contrast(ground) {
+            self.text
+        } else {
+            self.ink
         }
     }
 
@@ -405,12 +419,35 @@ mod tests {
                     .expect("each floor names a ground");
                 for (foreground_name, foreground) in foregrounds(theme) {
                     let ratio = foreground.contrast(ground);
+                    let required = if *ground_name == "LIFTED" && foreground_name != "MUTE" {
+                        floor.max(READABLE_CONTRAST_MIN)
+                    } else {
+                        *floor
+                    };
                     assert!(
-                        ratio >= *floor,
+                        ratio >= required,
                         "{foreground_name} on {ground_name} in {:?} has contrast {ratio:.2}:1, \
-                         below {floor}:1",
+                         below {required}:1",
                         theme.ink
                     );
+                }
+            }
+            for (ground_name, ground) in grounds(theme) {
+                for (foreground_name, foreground) in foregrounds(theme) {
+                    let safe = theme.readable_on(foreground, ground);
+                    let ratio = safe.contrast(ground);
+                    assert!(
+                        ratio >= READABLE_CONTRAST_MIN,
+                        "readable_on({foreground_name}, {ground_name}) in {:?} has contrast \
+                         {ratio:.2}:1, below {READABLE_CONTRAST_MIN}:1",
+                        theme.ink
+                    );
+                    if foreground.contrast(ground) >= READABLE_CONTRAST_MIN {
+                        assert_eq!(
+                            safe, foreground,
+                            "readable_on should keep passing {foreground_name} on {ground_name}"
+                        );
+                    }
                 }
             }
         }

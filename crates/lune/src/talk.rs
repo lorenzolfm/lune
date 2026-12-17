@@ -284,15 +284,14 @@ fn lines(briefed: bool) -> Result<String, String> {
     let session = session.map_or_else(|| "none yet".to_owned(), |it| it.to_string());
     let said = |yes: bool| if yes { "yes" } else { "no" };
     let speaks = said(folder.speaks().map_err(failed)?);
-    let hands_free = said(folder.hands_free().map_err(failed)?);
     let interrupts = said(
         folder
             .interrupts(crate::voiced::ECHO_CANCELLATION)
             .map_err(failed)?,
     );
     Ok(format!(
-        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
-         {hands_free}\ninterrupt reading: {interrupts}\nfolder: {}",
+        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\ninterrupt reading: \
+         {interrupts}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -499,30 +498,6 @@ mod tests {
         assert!(said.ends_with(aloud::REST_ON_SCREEN), "{said}");
         let quick = "## Done\nNothing merged.\n## Needs you\nNothing.\n";
         assert_eq!(spoken(quick), "Done. Nothing merged. Needs you. Nothing.");
-    }
-
-    #[test]
-    fn hands_free_talk_speaks_and_keeps_both_choices() {
-        let root = scratch();
-        let folder = Folder::at(root.path().join("Talk"));
-        assert!(!folder.hands_free().unwrap(), "a new Talk waits on keys");
-        assert!(folder.free_hands_otherwise().unwrap());
-        let again = Folder::at(root.path().join("Talk"));
-        assert!(again.hands_free().unwrap());
-        assert!(again.speaks().unwrap(), "hands-free turns on Speak answers");
-        folder.prepare().unwrap();
-        assert!(
-            folder.hands_free().unwrap(),
-            "opening Talk keeps the choice"
-        );
-        assert!(!folder.free_hands_otherwise().unwrap());
-        assert!(!folder.hands_free().unwrap());
-        assert!(
-            folder.speaks().unwrap(),
-            "turning it off leaves Speak answers be"
-        );
-        folder.free_hands(false).unwrap();
-        assert!(!folder.hands_free().unwrap());
     }
 
     #[test]

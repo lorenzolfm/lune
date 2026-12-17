@@ -2188,7 +2188,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         ),
         Span::styled(
             format!("· {short_reviewed} · {mode_badge} "),
-            Style::new().fg(moonlight::MUTE).bg(moonlight::LIFTED),
+            moonlight::on(moonlight::MUTE, moonlight::LIFTED),
         ),
     ];
     let filed_segment = if counts.filed > 0 {
@@ -2309,7 +2309,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
             for wrapped in wrap_box_text(note, note_width).into_iter().take(4) {
                 rows.push(Line::from(vec![
                     Span::styled("         ", Style::new().bg(row_bg)),
-                    Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                    Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                 ]));
             }
         }
@@ -2352,7 +2352,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                 for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
                     rows.push(Line::from(vec![
                         Span::styled("         ", Style::new().bg(row_bg)),
-                        Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                        Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                     ]));
                 }
             }
@@ -2409,7 +2409,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                     for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
                         rows.push(Line::from(vec![
                             Span::styled("         ", Style::new().bg(row_bg)),
-                            Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                            Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                         ]));
                     }
                 }
@@ -2620,28 +2620,24 @@ fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> L
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             checkbox,
-            Style::new()
-                .fg(check_color)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+            moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             loc,
-            Style::new()
-                .fg(if active { ACCENT } else { moonlight::BLUE })
-                .bg(bg)
-                .add_modifier(if active {
+            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
+                if active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
-                }),
+                },
+            ),
         ),
     ];
     for (badge, color) in outcome_badges {
-        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
+        spans.push(Span::styled(badge, moonlight::on(color, bg)));
     }
     if !reason.is_empty() {
-        spans.push(Span::styled(reason, Style::new().fg(text_fg).bg(bg)));
+        spans.push(Span::styled(reason, moonlight::on(text_fg, bg)));
     }
     Line::from(spans)
 }
@@ -2715,34 +2711,30 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             checkbox,
-            Style::new()
-                .fg(check_color)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+            moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             loc,
-            Style::new()
-                .fg(if active { ACCENT } else { moonlight::BLUE })
-                .bg(bg)
-                .add_modifier(if active {
+            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
+                if active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
-                }),
+                },
+            ),
         ),
     ];
     if !skill_badge.is_empty() {
         spans.push(Span::styled(
             skill_badge,
-            Style::new().fg(moonlight::MUTE).bg(bg),
+            moonlight::on(moonlight::MUTE, bg),
         ));
     }
     for (badge, color) in outcome_badges {
-        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
+        spans.push(Span::styled(badge, moonlight::on(color, bg)));
     }
     if !summary.is_empty() {
-        spans.push(Span::styled(summary, Style::new().fg(text_fg).bg(bg)));
+        spans.push(Span::styled(summary, moonlight::on(text_fg, bg)));
     }
     Line::from(spans)
 }
@@ -2982,10 +2974,7 @@ impl PastReviewsPicker {
                     ),
                 ];
                 if !summary.is_empty() {
-                    spans.push(Span::styled(
-                        summary,
-                        Style::new().fg(moonlight::MUTE).bg(bg),
-                    ));
+                    spans.push(Span::styled(summary, moonlight::on(moonlight::MUTE, bg)));
                 }
                 lines.push(Line::from(spans));
             }
@@ -3630,5 +3619,31 @@ mod tests {
             matches!(edit_filed, FindingsAction::Notice(ref msg) if msg.contains("already filed")),
             "{edit_filed:?}"
         );
+    }
+
+    #[test]
+    fn loaded_findings_pane_keeps_readable_contrast_in_every_theme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").expect("pr");
+        let head = GitOid::parse(&"e".repeat(40)).expect("oid");
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).expect("report");
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).expect("save");
+        let target = FindingsSyncTarget::Available {
+            pr,
+            dir: dir.path().to_path_buf(),
+            head_sha: head.clone(),
+            worktree_head: Some(head),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, target, false));
+        let area = Rect::new(0, 0, 110, 24);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area);
+        moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
     }
 }

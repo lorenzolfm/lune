@@ -1149,6 +1149,28 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in notes no input"))
     }
 
+    async fn open_terminal(
+        &self,
+        _: Request<api::OpenTerminalRequest>,
+    ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in opens no terminal"))
+    }
+
+    async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in focuses no view"))
+    }
+
+    async fn send_input(&self, _: Request<api::SendInputRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in sends no input"))
+    }
+
+    async fn dump_terminal(
+        &self,
+        _: Request<api::DumpTerminalRequest>,
+    ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in dumps no terminal"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

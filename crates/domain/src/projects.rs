@@ -1278,6 +1278,10 @@ pub enum Ask {
         from: TerminalKey,
     },
     CloseView(CloseTarget),
+    RenameByKey {
+        terminal: TerminalKey,
+        to: Option<Name>,
+    },
     ReviveView,
     SleepView(ViewId),
     WakeView(ViewId),
@@ -1443,6 +1447,13 @@ impl Ask {
                     }
                     (None, None) => Err("close_view: it names no view".to_owned()),
                 };
+            }
+            Asked::RenameByKey(asked::RenameByKey { terminal, to }) => {
+                let terminal = terminal.ok_or("terminal: it names no terminal")?;
+                return Ok(Ask::RenameByKey {
+                    terminal: TerminalKey::of(&terminal).map_err(field("terminal"))?,
+                    to: name(to).map_err(field("to"))?,
+                });
             }
             Asked::RenameTerminal(asked::RenameTerminal { terminal, to }) => {
                 Change::RenameTerminal {

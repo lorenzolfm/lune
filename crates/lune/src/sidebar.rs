@@ -25,9 +25,10 @@ use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, To
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, IssueState, Mergeability, ParsedIssues,
-    ParsedPullRequests, PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests, PullRequest,
 };
+#[cfg(test)]
+use lune_protocol::github::{IssueState, Mergeability, State, Verdict};
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
@@ -73,6 +74,9 @@ use crate::flow::FlowStart;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
+#[cfg(test)]
+use crate::indicators::LINEAR_ISSUE_COLOUR;
+use crate::indicators::PullRequestState;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -1571,18 +1575,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
     number: Attached<github::PullNumber>,
-    state: NumberedState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NumberedState {
-    Open {
-        draft: bool,
-        checks: Option<Verdict>,
-        conflicting: bool,
-        stale: bool,
-    },
-    Merged,
+    state: PullRequestState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1609,16 +1602,6 @@ impl Attached<github::PullNumber> {
     }
 }
 
-pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
-
-#[must_use]
-pub const fn issue_colour(state: IssueState) -> Color {
-    match state {
-        IssueState::Open => moonlight::GREEN,
-        IssueState::Closed => moonlight::MAUVE,
-    }
-}
-
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         let source = match &issue.kind {
@@ -1640,7 +1623,7 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.0.label(), Style::new().fg(self.0.colour()));
+        let shown = self.0.span();
         let others = (self.0.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.0.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1654,20 +1637,8 @@ impl Numbered {
         self.number.number
     }
 
-    fn shown(&self) -> String {
-        self.number.number.get().to_string()
-    }
-
     fn link(&self) -> Option<Link> {
         self.number.link()
-    }
-
-    fn colour(&self) -> Color {
-        match self.state {
-            NumberedState::Open { draft: false, .. } => moonlight::GREEN,
-            NumberedState::Open { draft: true, .. } => moonlight::MUTE,
-            NumberedState::Merged => moonlight::MAUVE,
-        }
     }
 }
 
@@ -2885,6 +2856,22 @@ pub enum MakingFocus {
     TakeRight,
 }
 
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MakingDisplay {
+    Show,
+    Background,
+}
+
+impl MakingDisplay {
+    const fn of(pulls: &Pulls) -> MakingDisplay {
+        match pulls {
+            Pulls::Ship { .. } => MakingDisplay::Background,
+            Pulls::Worktree | Pulls::Agent(_) | Pulls::Review { .. } => MakingDisplay::Show,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Asked {
     Nothing,
@@ -3108,6 +3095,7 @@ pub enum Asked {
     },
     Making {
         menu: MenuId,
+        display: MakingDisplay,
         then: MakingFirst,
     },
     ShowMaking {
@@ -4181,6 +4169,7 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
+    hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
@@ -5086,6 +5075,10 @@ impl Sidebar {
         self.edit_if(|state| state.aloud(shown))
     }
 
+    pub fn hands_free(&mut self, on: bool) {
+        self.edit_without_layout(|state| state.hands_free = on);
+    }
+
     pub fn aloud_buttons(&self) -> &Spots<aloud::Button> {
         self.state().aloud_buttons()
     }
@@ -5480,6 +5473,7 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
+            hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
@@ -9627,7 +9621,7 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
-        let context = self.row_context();
+        let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
     }
@@ -10046,7 +10040,9 @@ impl SidebarState {
                 self.end_mode();
             }
             self.notify(Level::Info, notice);
-            return self.shown_making_of(&work);
+            return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                it.making() == Some(&work)
+            });
         }
         self.end_mode();
         let number = self.modes.next_menu();
@@ -10071,7 +10067,9 @@ impl SidebarState {
             PullTarget::Work(work) => {
                 if let Some(notice) = self.on_its_way(&work) {
                     self.notify(Level::Info, notice);
-                    return self.shown_making_of(&work);
+                    return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                        it.making() == Some(&work)
+                    });
                 }
                 let number = self.modes.next_menu();
                 MakingMenu::start_pull(number, context, work, pulls)
@@ -10079,7 +10077,9 @@ impl SidebarState {
             PullTarget::Issue { dir, number: issue } => {
                 if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
                     self.notify(Level::Info, notice);
-                    return self.shown_on_its_way(|it| it.resolving() == Some((&dir, issue)));
+                    return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                        it.resolving() == Some((&dir, issue))
+                    });
                 }
                 let number = self.modes.next_menu();
                 MakingMenu::start_resolve_issue(number, context, dir, issue, pulls)
@@ -10091,9 +10091,27 @@ impl SidebarState {
         self.begin_making(pulling)
     }
 
+    fn on_its_way_asked(
+        &mut self,
+        origin: Origin,
+        display: MakingDisplay,
+        is: impl Fn(&MakingMenu) -> bool,
+    ) -> Asked {
+        match display {
+            MakingDisplay::Background => {
+                if origin == Origin::Views {
+                    let _ = self.let_go();
+                }
+                Asked::Nothing
+            }
+            MakingDisplay::Show => self.shown_on_its_way(is),
+        }
+    }
+
     fn begin_making(&mut self, pulling: Pulling) -> Asked {
         let number = pulling.number();
         let on = pulling.context().machine().clone();
+        let display = MakingDisplay::of(pulling.pulls());
         if self.making.len() == MAKINGS_MAX {
             let of = pulling.of();
             self.notify(
@@ -10106,28 +10124,48 @@ impl SidebarState {
         }
         let making = Making::new(on.clone(), pulling.of().to_owned());
         let (menu, first) = pulling.into_parts();
-        if let Some(MakingHere::Unmade(at, _)) = &self.making_here
-            && *at == number
-        {
-            self.making_here = Some(MakingHere::Making(number));
-        }
+        let already_shown = self.making_here() == Some(number);
         let then = match self.making_first(on, first) {
             Ok(then) => then,
             Err(why) => {
-                self.fail_in_view_of(number, making, why);
-                return Asked::ShowMaking {
-                    menu: number,
-                    focus: MakingFocus::TakeRight,
+                return match display {
+                    MakingDisplay::Background if !already_shown => {
+                        self.notify(Level::Error, why);
+                        Asked::Nothing
+                    }
+                    MakingDisplay::Background => {
+                        self.fail_in_view_of(number, making, why);
+                        Asked::Nothing
+                    }
+                    MakingDisplay::Show => {
+                        self.fail_in_view_of(number, making, why);
+                        Asked::ShowMaking {
+                            menu: number,
+                            focus: MakingFocus::TakeRight,
+                        }
+                    }
                 };
             }
         };
         let replaced = self.making.insert(number, ActiveMaking { making, menu });
         assert!(replaced.is_none(), "a menu makes one worktree at a time");
+        if let Some(MakingHere::Unmade(at, _)) = &self.making_here
+            && *at == number
+        {
+            self.making_here = Some(MakingHere::Making(number));
+        }
+        if let Some(MakingHere::Making(here)) = self.making_here {
+            assert!(self.making.contains_key(&here), "a shown making is active");
+        }
         assert!(
             self.making.len() <= MAKINGS_MAX,
             "a bounded number are made at once"
         );
-        Asked::Making { menu: number, then }
+        Asked::Making {
+            menu: number,
+            display,
+            then,
+        }
     }
 
     fn making_first(&self, on: Machine, first: PullWants) -> Result<MakingFirst, String> {
@@ -12334,7 +12372,7 @@ impl SidebarState {
                 .take(shown.end - from);
             for mut drawn_line in on_screen {
                 if let Some(background) = background {
-                    drawn_line = drawn_line.patch_style(Style::new().bg(background));
+                    drawn_line = moonlight::line_on(drawn_line, background);
                 }
                 drawn.push(drawn_line);
             }
@@ -12385,7 +12423,7 @@ impl SidebarState {
                         if pad > 0 {
                             drawn_line.spans.push(Span::raw(" ".repeat(pad)));
                         }
-                        drawn_line.patch_style(Style::new().bg(background))
+                        moonlight::line_on(drawn_line, background)
                     })
                     .collect();
                 marks = sheet
@@ -13124,24 +13162,10 @@ fn build_worktree_status(
     let pull_request = co
         .as_ref()
         .and_then(|checkout| checkout.pull_request.as_ref())
-        .map(|pr| {
-            let (verdict, conflicting, stale) = match pr.state {
-                NumberedState::Open {
-                    checks,
-                    conflicting,
-                    stale,
-                    ..
-                } => (checks, conflicting, stale),
-                NumberedState::Merged => (None, false, false),
-            };
-            statusbar::PullRequestInfo {
-                number: pr.number(),
-                link: pr.link(),
-                colour: pr.colour(),
-                verdict,
-                conflicting,
-                stale,
-            }
+        .map(|pr| statusbar::PullRequestInfo {
+            number: pr.number(),
+            link: pr.link(),
+            state: pr.state,
         });
     let issue = co
         .as_ref()
@@ -13576,48 +13600,12 @@ fn checkout(
 }
 
 fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
-    let state = match pull_request.state {
-        State::Open {
-            draft,
-            checks,
-            mergeability,
-        } => NumberedState::Open {
-            draft,
-            checks: checks.and_then(|it| it.verdict()),
-            conflicting: mergeability.is_some_and(Mergeability::is_conflicting),
-            stale: pull_request.stale,
-        },
-        State::Merged => NumberedState::Merged,
-        State::Closed => return None,
-    };
+    let state = PullRequestState::of(pull_request);
+    if state == PullRequestState::Closed {
+        return None;
+    }
     let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
-}
-
-pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    if stale {
-        let shape = match verdict {
-            Verdict::Failing => "✗",
-            Verdict::Pending => STATUS_DOT,
-            Verdict::Passing => "✓",
-        };
-        return Span::styled(shape, Style::new().fg(SECONDARY));
-    }
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => WORKING,
-        Verdict::Passing => moonlight::GREEN,
-    };
-    Span::styled(STATUS_DOT, Style::new().fg(colour))
-}
-
-fn conflict_mark(stale: bool) -> Span<'static> {
-    let colour = if stale {
-        moonlight::MUTE
-    } else {
-        moonlight::RED
-    };
-    Span::styled("≠", Style::new().fg(colour))
 }
 
 const REBASING: char = '↻';
@@ -14487,24 +14475,14 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let icon = Span::styled(icons::PULL_REQUEST, Style::new().fg(numbered.colour()));
-            let shown = Span::styled(numbered.shown(), Style::new().fg(SECONDARY));
-            let columns = start..start + icon.width() + shown.width();
-            numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
-            spans.push(icon);
-            spans.push(shown);
-            if let NumberedState::Open {
-                checks,
-                conflicting,
-                stale,
-                ..
-            } = numbered.state
-            {
-                spans.extend(checks.map(|checks| verdict_mark(checks, stale)));
-                if conflicting {
-                    spans.push(conflict_mark(stale));
-                }
-            }
+            spans.extend(numbered.state.badge(numbered.number()));
+            let end: usize = spans.iter().map(Span::width).sum();
+            numbers.extend(
+                numbered
+                    .link()
+                    .map(|link| (start..end, PageLink::from(link))),
+            );
+            spans.extend(numbered.state.marks());
         }
         if let Some(issue) = checkout.issue.as_ref().filter(|_| keeps.issue()) {
             spans.push(Span::raw(" "));
@@ -15597,7 +15575,7 @@ mod tests {
     }
 
     fn making_then(asked: Asked) -> Asked {
-        let Asked::Making { menu, then } = asked else {
+        let Asked::Making { menu, then, .. } = asked else {
             panic!("a pull makes a worktree: {asked:?}");
         };
         then.asked(menu)
@@ -19023,8 +19001,8 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126",
-                "       handoff-eng-11… \u{e728}4321 !",
-                "       fold \u{e728}7",
+                "       handoff-eng-1… \u{e728}✓4321 !",
+                "       fold \u{e728}◌7",
                 "       old",
             ]
         );
@@ -19087,7 +19065,7 @@ mod tests {
             branches,
             [
                 "       issue-299 \u{e728}328 #299+2",
-                "       issue-5 #5",
+                "       issue-5 #5✓",
                 "       main \u{e728}14",
             ]
         );
@@ -19131,7 +19109,7 @@ mod tests {
         };
         let both = [columns(6, "\u{e728}328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
-        assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
+        assert_eq!(number_spot(&drawn, 9), columns(9, "#5✓"));
         let issue = |number| {
             let url = format!("https://github.com/owner/repo/issues/{number}");
             PageLink::GitHub(Link::parse(&url).expect("a link"))
@@ -19480,13 +19458,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●",
-                "       fold \u{e728}7●",
-                "       handoff-eng-112… \u{e728}4321●",
+                "       main \u{e728}126✗",
+                "       fold \u{e728}◌7●",
+                "       handoff-eng-112… \u{e728}4321✓",
                 "       none \u{e728}8",
                 "       old \u{e728}9",
-                "       gone \u{e728}10",
-                "       late \u{e728}11●",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11●~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19495,9 +19473,9 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::RED);
+        assert_eq!(mark(6, "✗"), moonlight::RED);
         assert_eq!(mark(9, "●"), WORKING);
-        assert_eq!(mark(12, "●"), moonlight::GREEN);
+        assert_eq!(mark(12, "✓"), moonlight::GREEN);
         assert_eq!(mark(24, "●"), moonlight::MUTE);
     }
 
@@ -19605,13 +19583,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●≠",
-                "       fail \u{e728}7●≠",
+                "       main \u{e728}126✓≠",
+                "       fail \u{e728}7✗≠",
                 "       wait \u{e728}4321●≠",
-                "       draft \u{e728}8≠",
-                "       clean \u{e728}9●",
-                "       gone \u{e728}10",
-                "       late \u{e728}11✓≠",
+                "       draft \u{e728}◌8≠",
+                "       clean \u{e728}9✓",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11✓~≠~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19620,15 +19598,23 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::GREEN);
+        let modifier = |y: u16, mark: &str| {
+            let x = (0..32)
+                .find(|x| buffer[(*x, y)].symbol() == mark)
+                .expect("the mark");
+            buffer[(x, y)].modifier
+        };
+        assert_eq!(mark(6, "✓"), moonlight::GREEN);
         assert_eq!(mark(6, "≠"), moonlight::RED);
-        assert_eq!(mark(9, "●"), moonlight::RED);
+        assert_eq!(mark(9, "✗"), moonlight::RED);
         assert_eq!(mark(9, "≠"), moonlight::RED);
         assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
+        assert!(modifier(24, "✓").contains(Modifier::DIM | Modifier::ITALIC));
+        assert!(modifier(24, "≠").contains(Modifier::DIM | Modifier::ITALIC));
     }
 
     #[test]
@@ -20879,7 +20865,7 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321"));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}✓4321"));
             assert!(
                 number_spot(&drawn, 21).is_empty(),
                 "a draft's number is shed so its long branch shows whole"
@@ -21231,7 +21217,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 220);
+        let every = screen(&mut sidebar, true, 56, 230);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -21972,7 +21958,7 @@ mod tests {
         pasted.focus(Keys::Sidebar, test_wall());
         assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
         let keyed = pasted.key(&char('r'), moment(160_000));
-        let Asked::Making { menu, then } = &keyed else {
+        let Asked::Making { menu, then, .. } = &keyed else {
             panic!("the pull makes a worktree: {keyed:?}");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
@@ -21993,6 +21979,97 @@ mod tests {
             }
         );
         assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
+    }
+
+    #[test]
+    fn starting_a_ship_from_a_link_keeps_making_in_the_background() {
+        let page = "https://github.com/lorenzolfm/lune/pull/5";
+        let mut pasted = own_two_sessions();
+        pasted.focus(Keys::Sidebar, test_wall());
+        assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
+        let keyed = pasted.key(&char('s'), moment(160_000));
+        let Asked::Making {
+            display,
+            then: MakingFirst::Pull(_),
+            ..
+        } = &keyed
+        else {
+            panic!("shipping a pasted link makes in the background: {keyed:?}");
+        };
+        assert_eq!(*display, MakingDisplay::Background);
+
+        let mut picked = own_two_sessions();
+        picked.focus(Keys::Terminal, test_wall());
+        let context = picked.row_context().with_origin(Origin::Views);
+        let work = Work::parse(page, None).expect("a pull request's link");
+        let harness = FlowHarness::of(picked.kept_harness()).unwrap();
+        let ship = Pulls::ship(harness, lune_domain::flows::ShipReviewSkills::Default);
+        let first = picked.pull_in_menu(context.clone(), work.clone(), ship.clone());
+        assert!(
+            matches!(
+                first,
+                Asked::Making {
+                    display: MakingDisplay::Background,
+                    then: MakingFirst::Pull(_),
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert_eq!(
+            picked.pull_in_menu(context, work, ship),
+            Asked::Nothing,
+            "a duplicate ship pull notifies without stealing the right pane"
+        );
+        assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
+    }
+
+    #[test]
+    fn retrying_a_shown_making_as_ship_when_remote_is_unreachable_keeps_making_here_valid() {
+        let page = "https://github.com/lorenzolfm/lune/issues/5";
+        let on = Machine::Remote(nixos());
+        let mut sidebar = fresh();
+        sidebar.hear(machines());
+        let context = Context::of_machine(on.clone(), Origin::Views);
+        let work = Work::parse(page, None).expect("issue link");
+        let harness = sidebar.kept_harness();
+        let Asked::Making { menu: number, .. } =
+            sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
+        else {
+            panic!("an issue pull makes a worktree");
+        };
+        assert!(sidebar.shown_making(Some(number)), "lune shows the making");
+        let ready = Ready {
+            at: At::Unopened,
+            folder: directory("/w/lune/issue-5"),
+            branch: Said::new("dev-docs".to_owned()),
+            moved_off: true,
+            head_sha: None,
+            work: Readied::Link(Link::parse(page).unwrap()),
+        };
+        let asked = sidebar.pulled(
+            number,
+            Ok(Found {
+                on: on.clone(),
+                ready,
+            }),
+            Room::Free,
+        );
+        assert_eq!(asked, Asked::Nothing);
+        assert!(
+            floating_menu(&sidebar).is_some(),
+            "the menu floats over the shown unmade view"
+        );
+        sidebar.heard(host(Vec::new(), Vec::new()), test_wall());
+
+        let asked = sidebar.key(&char('s'), moment(161_000));
+        assert_eq!(asked, Asked::Nothing);
+        assert_eq!(sidebar.making_here(), Some(number));
+        let failed = unmade_why(&sidebar, number).expect("shown making stays valid as Unmade");
+        assert!(
+            failed.contains("luned does not reach nixos now"),
+            "failure explains why the remote ship could not begin: {failed}"
+        );
     }
 
     #[test]
@@ -22023,7 +22100,7 @@ mod tests {
             },
             Origin::Sidebar,
         );
-        let Asked::Making { menu, then } = second else {
+        let Asked::Making { menu, then, .. } = second else {
             panic!("expected Making, got {second:?}");
         };
         assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
@@ -22429,12 +22506,19 @@ mod tests {
         assert_eq!(wt.git_status, "!⇕");
         assert_eq!(wt.changed, Changed::new(14, 5));
         assert_eq!(
-            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
-            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.state)),
+            Some((
+                github::PullNumber::of(334).unwrap(),
+                PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: Some(Verdict::Passing),
+                    conflicting: false,
+                    stale: false
+                })
+            ))
         );
         let issue = wt.issue.as_ref().unwrap();
-        assert_eq!(issue.label(), "#1018");
-        assert_eq!(issue.colour(), moonlight::GREEN);
+        assert_eq!(issue.span().content, "#1018");
+        assert_eq!(issue.span().style.fg, Some(moonlight::GREEN));
         assert_eq!(issue.others, github::Others::new(2).unwrap());
         assert_eq!(
             issue.link(),
@@ -22456,7 +22540,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334● #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ● "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -30150,12 +30234,11 @@ mod tests {
                     number: github::PullNumber::of(246).unwrap(),
                     repository: None,
                 },
-                state: NumberedState::Open {
-                    draft: false,
-                    checks,
+                state: PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: checks,
                     conflicting: false,
                     stale: false,
-                },
+                }),
             }),
             issue: None,
         }
@@ -30415,11 +30498,11 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
-        for (checks, colour) in [
-            (Verdict::Passing, moonlight::GREEN),
-            (Verdict::Failing, moonlight::RED),
-            (Verdict::Pending, WORKING),
+    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_check_verdicts() {
+        for (checks, shape, colour) in [
+            (Verdict::Passing, "✓", moonlight::GREEN),
+            (Verdict::Failing, "✗", moonlight::RED),
+            (Verdict::Pending, STATUS_DOT, WORKING),
         ] {
             for folded in [false, true] {
                 let row = shown_worktree(Some(checks), None, folded);
@@ -30435,12 +30518,12 @@ mod tests {
                 }
                 let wide_text = &texts(&wide)[0];
                 assert!(
-                    wide_text.contains(&format!("+12 -3 {}246{STATUS_DOT}", icons::PULL_REQUEST)),
+                    wide_text.contains(&format!("+12 -3 {}246{shape}", icons::PULL_REQUEST)),
                     "{wide_text:?}"
                 );
                 let dot = wide_text
                     .chars()
-                    .position(|it| it.to_string() == STATUS_DOT)
+                    .position(|it| it.to_string() == shape)
                     .unwrap();
                 let dot = wide_text.chars().take(dot).collect::<String>().width();
                 assert_eq!(cell_of(&wide[0], dot).1, Some(colour), "{checks:?}");
@@ -30641,6 +30724,17 @@ mod tests {
             );
             assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
             assert_eq!(cell_of(watch, LABEL).0, "3");
+        }
+    }
+
+    #[test]
+    fn highlighted_sidebar_rows_keep_readable_contrast_in_every_theme() {
+        let mut sidebar = two_sessions();
+        for _ in 0..4 {
+            let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
+            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
+            type_in(&mut sidebar, "j");
         }
     }
 

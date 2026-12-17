@@ -1185,6 +1185,50 @@ impl Shared {
         .await
     }
 
+    pub async fn open_terminal(
+        &self,
+        answer: Answer,
+        request: api::OpenTerminalRequest,
+    ) -> Result<api::OpenTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.open_terminal(request).await
+        })
+        .await
+    }
+
+    pub async fn focus_view(
+        &self,
+        answer: Answer,
+        request: api::FocusViewRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.focus_view(request).await
+        })
+        .await
+    }
+
+    pub async fn send_input(
+        &self,
+        answer: Answer,
+        request: api::SendInputRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.send_input(request).await
+        })
+        .await
+    }
+
+    pub async fn dump_terminal(
+        &self,
+        answer: Answer,
+        request: api::DumpTerminalRequest,
+    ) -> Result<api::DumpTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.dump_terminal(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2747,6 +2791,34 @@ mod tests {
             &self,
             _: GrpcRequest<api::NoteInputRequest>,
         ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn open_terminal(
+            &self,
+            _: GrpcRequest<api::OpenTerminalRequest>,
+        ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn focus_view(
+            &self,
+            _: GrpcRequest<api::FocusViewRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn send_input(
+            &self,
+            _: GrpcRequest<api::SendInputRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn dump_terminal(
+            &self,
+            _: GrpcRequest<api::DumpTerminalRequest>,
+        ) -> Result<GrpcResponse<api::DumpTerminalResponse>, Status> {
             Err(unserved())
         }
 
