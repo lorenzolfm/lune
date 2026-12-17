@@ -46,11 +46,14 @@ private struct Turn: Identifiable {
 struct AskView: View {
     let place: AskPlace
     let opening: Opening?
+    var machineSelection: Binding<String?>?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [Turn] = []
     @State private var brief: TalkBrief?
+    @State private var briefError: String?
+    @State private var loadingBrief = false
     @State private var outbox = Outbox()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
@@ -59,25 +62,9 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if place.isTalk, let text = preparedBrief {
-                Section {
-                    Text(LocalizedStringKey(text)).textSelection(.enabled)
-                } header: {
-                    Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-                }
-            }
-            if place.isTalk, isPreparingBrief {
-                LabeledProgressView("Preparing brief…")
-                    .foregroundStyle(Palette.mute)
-            }
+            briefContent
             if showEmptyHint {
-                Text(
-                    place.isTalk
-                        ? "Talk to lune"
-                        : (place.cwd.map { "Claude answers in \($0)" }
-                            ?? "Claude answers in your home folder")
-                )
-                .foregroundStyle(Palette.mute)
+                Text(emptyHintText).foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
                 Section {
@@ -104,9 +91,7 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !place.isTalk || opening != nil {
-                Button("Done") { dismiss() }
-            }
+            toolbarContent
         }
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading) {
@@ -135,19 +120,100 @@ struct AskView: View {
             await loadBriefUntilReady()
         }
         .task {
-            if place.isTalk {
-                return
+            tackleOpening()
+        }
+    }
+
+    @ViewBuilder
+    private var briefContent: some View {
+        if place.isTalk {
+            if let text = preparedBrief {
+                Section {
+                    Text(LocalizedStringKey(text)).textSelection(.enabled)
+                } header: {
+                    briefHeader
+                }
             }
-            guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
-                return
+            if isPreparingBrief {
+                LabeledProgressView("Preparing brief…")
+                    .foregroundStyle(Palette.mute)
             }
-            do {
-                let talk = try conversed().tackle(marked: marked)
-                listen(to: talk, asked: asked)
-            } catch {
-                turns.append(Turn(words: asked, failed: reason(error)))
+            if let error = displayedBriefError {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ErrorNotice(error)
+                        Button("Retry", systemImage: "arrow.clockwise") {
+                            Task { await loadBriefUntilReady() }
+                        }
+                        .disabled(loadingBrief)
+                    }
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private var toolbarContent: some View {
+        if let machineSelection, let machines = selectableMachines {
+            machinePicker(machines: machines, selection: machineSelection)
+        }
+        if !place.isTalk || opening != nil {
+            Button("Done") { dismiss() }
+        }
+    }
+
+    private var selectableMachines: [Machine]? {
+        guard place.isTalk, opening == nil, let machines = luned.model?.machines, machines.count > 1
+        else { return nil }
+        return machines
+    }
+
+    private var emptyHintText: String {
+        place.isTalk
+            ? "Talk to lune"
+            : (place.cwd.map { "Claude answers in \($0)" } ?? "Claude answers in your home folder")
+    }
+
+    private func tackleOpening() {
+        guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
+            return
+        }
+        do {
+            let talk = try conversed().tackle(marked: marked)
+            listen(to: talk, asked: asked)
+        } catch {
+            turns.append(Turn(words: asked, failed: reason(error)))
+        }
+    }
+
+    private var briefHeader: some View {
+        AdaptiveRowHeader {
+            Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+        } trailing: {
+            if let briefedAt = brief?.briefedAt {
+                Text(briefedAt, style: .relative)
+                    .textCase(nil)
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    private func machinePicker(machines: [Machine], selection: Binding<String?>) -> some View {
+        let active = place.machine ?? machines.first?.name ?? ""
+        let picked = Binding(get: { active }, set: { selection.wrappedValue = $0 })
+        return Menu {
+            Picker("Machine", selection: picked) {
+                ForEach(machines, id: \.name) { machine in
+                    Text(machine.name).tag(machine.name)
+                }
+            }
+        } label: {
+            Label(active, systemImage: "desktopcomputer").labelStyle(.titleAndIcon)
+        }
+        .accessibilityLabel("Machine")
+        .accessibilityValue(Text(verbatim: active))
     }
 
     private var preparedBrief: String? {
@@ -159,8 +225,18 @@ struct AskView: View {
         brief?.preparing == true
     }
 
+    private var displayedBriefError: String? {
+        if let briefError { return briefError }
+        guard !isPreparingBrief, let daemonError = brief?.error, !daemonError.isEmpty else {
+            return nil
+        }
+        return daemonError
+    }
+
     private var showEmptyHint: Bool {
-        turns.isEmpty && (!place.isTalk || (preparedBrief == nil && !isPreparingBrief))
+        turns.isEmpty
+            && (!place.isTalk
+                || (preparedBrief == nil && !isPreparingBrief && displayedBriefError == nil))
     }
 
     private var box: some View {
@@ -200,8 +276,26 @@ struct AskView: View {
     }
 
     private func loadBrief() async {
-        if let loaded = try? await luned.talkBrief(on: place.machine) {
-            brief = loaded
+        loadingBrief = true
+        defer { loadingBrief = false }
+        do {
+            let loaded = try await luned.talkBrief(on: place.machine)
+            if loaded.brief != nil || brief == nil {
+                brief = loaded
+            } else {
+                brief = TalkBrief(
+                    session: loaded.session ?? brief?.session,
+                    briefedAt: loaded.briefedAt ?? brief?.briefedAt,
+                    brief: brief?.brief,
+                    preparing: loaded.preparing,
+                    error: loaded.error
+                )
+            }
+            briefError = nil
+        } catch {
+            if !Task.isCancelled {
+                briefError = reason(error)
+            }
         }
     }
 

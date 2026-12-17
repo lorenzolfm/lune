@@ -1980,6 +1980,7 @@ impl Daemon for Host {
             briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
             brief: snapshot.brief,
             preparing: snapshot.preparing,
+            error: snapshot.error,
         }))
     }
 

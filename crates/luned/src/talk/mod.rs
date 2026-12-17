@@ -503,12 +503,30 @@ pub struct TalkViewFact {
     pub status: Option<AgentStatus>,
 }
 
+const BRIEF_ERROR_CHARS_MAX: usize = 240;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BriefSnapshot {
     pub session: Option<String>,
     pub briefed_at: Option<SystemTime>,
     pub brief: Option<String>,
     pub preparing: bool,
+    pub error: Option<String>,
+}
+
+fn summarize_brief_error(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("talk brief failed");
+    let mut chars = first_line.chars();
+    let truncated: String = chars.by_ref().take(BRIEF_ERROR_CHARS_MAX).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -715,6 +733,7 @@ impl TalkHandle {
                     transport,
                     config: CachedConfig::default(),
                     troubles: Troubles::default(),
+                    last_brief_error: None,
                 };
                 actor.run(&rx);
             })?;
@@ -809,6 +828,7 @@ struct Actor {
     transport: Arc<dyn PushTransport>,
     config: CachedConfig,
     troubles: Troubles,
+    last_brief_error: Option<String>,
 }
 
 impl Actor {
@@ -885,6 +905,7 @@ impl Actor {
             } => {
                 let finish = match result {
                     Ok(BriefOutcome::Prepared | BriefOutcome::DeliveredToLiveView) => {
+                        self.last_brief_error = None;
                         BriefFinish::Completed
                     }
                     Ok(BriefOutcome::Deferred) => BriefFinish::Deferred,
@@ -893,6 +914,7 @@ impl Actor {
                             "talk proactive brief ({}) failed: {why}",
                             trigger.label()
                         ));
+                        self.last_brief_error = Some(summarize_brief_error(&why));
                         BriefFinish::Failed
                     }
                 };
@@ -903,10 +925,11 @@ impl Actor {
             }
             Command::GetBrief { answer } => {
                 let preparing = self.scheduler.is_preparing();
-                let snapshot = match self.talk_root.as_deref() {
+                let mut snapshot = match self.talk_root.as_deref() {
                     Some(root) => read_brief_snapshot_in(root, preparing),
                     None => read_brief_snapshot(preparing),
                 };
+                snapshot.error.clone_from(&self.last_brief_error);
                 let _ = answer.send(snapshot);
             }
         }
@@ -1080,6 +1103,7 @@ pub fn read_brief_snapshot(preparing: bool) -> BriefSnapshot {
             briefed_at: None,
             brief: None,
             preparing,
+            error: None,
         };
     };
     read_brief_snapshot_in(&root, preparing)
@@ -1130,6 +1154,7 @@ pub fn read_brief_snapshot_in(root: &Path, preparing: bool) -> BriefSnapshot {
         briefed_at,
         brief,
         preparing,
+        error: None,
     }
 }
 
@@ -1309,5 +1334,61 @@ mod tests {
         let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
         assert_eq!(warning, None);
         assert_eq!(reloaded.state().notified_causes.len(), 1);
+    }
+
+    #[test]
+    fn brief_finished_records_sanitized_error_and_clears_on_success() {
+        use push::{PushNotice, PushOutcome};
+
+        struct NoopTransport;
+        impl PushTransport for NoopTransport {
+            fn send(&self, _notice: &PushNotice) -> Result<PushOutcome, String> {
+                Ok(PushOutcome::Sent)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (core_tx, _core_rx) = mpsc::sync_channel(4);
+        let handle = TalkHandle::start_in_dir(
+            core_tx,
+            dir.path().to_owned(),
+            Arc::new(NoopTransport) as Arc<dyn PushTransport>,
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let initial = rt.block_on(handle.brief());
+        assert_eq!(initial.error, None);
+
+        let long_first_line = "x".repeat(BRIEF_ERROR_CHARS_MAX + 25);
+        handle
+            .tx
+            .send(Command::BriefFinished {
+                trigger: BriefTrigger::PhoneOpened,
+                at: SystemTime::now(),
+                result: Err(format!("{long_first_line}\nstack backtrace: frame 0")),
+            })
+            .unwrap();
+
+        let failed = rt.block_on(handle.brief());
+        let expected = format!("{}…", "x".repeat(BRIEF_ERROR_CHARS_MAX));
+        assert_eq!(failed.error.as_deref(), Some(expected.as_str()));
+        assert!(!failed.preparing);
+
+        handle
+            .tx
+            .send(Command::BriefFinished {
+                trigger: BriefTrigger::PhoneOpened,
+                at: SystemTime::now(),
+                result: Ok(BriefOutcome::Prepared),
+            })
+            .unwrap();
+
+        let recovered = rt.block_on(handle.brief());
+        assert_eq!(recovered.error, None);
     }
 }
