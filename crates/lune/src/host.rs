@@ -117,9 +117,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
-    RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
-    Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
+    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
+    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -4706,6 +4706,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
+            let mut flow_notice: Option<(Level, Said)> = None;
             let made = match asked {
                 MakeWorktree::Branch {
                     on,
@@ -4798,12 +4799,20 @@ impl Runner {
                         };
                         let started = Luned::at(&luned, &on, reach::ANSWER)
                             .and_then(|mut client| start.send(&mut client, worktree, harness));
-                        if let Err(why) = started {
-                            let notice = Said::new(format!(
-                                "flow: {name} was made, but no flow started: {why}"
-                            ))
-                            .expect("a flow start failure says why");
-                            events.deliver(Event::Notice(Level::Error, notice));
+                        match started {
+                            Ok(Some(flow)) => {
+                                if let Some(note) = queued_note(&flow) {
+                                    flow_notice = Some((Level::Info, note));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                let notice = Said::new(format!(
+                                    "flow: {name} was made, but no flow started: {why}"
+                                ))
+                                .expect("a flow start failure says why");
+                                flow_notice = Some((Level::Error, notice));
+                            }
                         }
                         Ok(Pulled { on, pulled })
                     });
@@ -4811,6 +4820,9 @@ impl Runner {
                 }
             };
             events.deliver(Event::Named(made));
+            if let Some((level, notice)) = flow_notice {
+                events.deliver(Event::Notice(level, notice));
+            }
         }));
     }
 
@@ -10367,8 +10379,15 @@ impl App {
                 };
                 self.queue_effect(Effect::Pull { menu, asking });
             }
-            Asked::Making { menu, then } => {
-                self.show_making(menu, MakingFocus::TakeRight, wall);
+            Asked::Making {
+                menu,
+                display,
+                then,
+            } => {
+                match display {
+                    MakingDisplay::Show => self.show_making(menu, MakingFocus::TakeRight, wall),
+                    MakingDisplay::Background => {}
+                }
                 match then {
                     MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
                     MakingFirst::ResolveIssue { on, dir, number } => {
@@ -15626,17 +15645,17 @@ mod tests {
         let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
         let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
-        let Asked::Making { menu, then } = app.sidebar.pull_in_menu(context, work, pulls) else {
-            panic!("a pull makes a worktree");
+        let asked = app.sidebar.pull_in_menu(context, work, pulls);
+        let Asked::Making {
+            menu,
+            then: MakingFirst::Pull(_),
+            ..
+        } = &asked
+        else {
+            panic!("a pull makes a worktree: {asked:?}");
         };
-        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        app.follow(
-            Asked::ShowMaking {
-                menu,
-                focus: MakingFocus::TakeRight,
-            },
-            now,
-        );
+        let menu = *menu;
+        app.follow(asked, now);
         menu
     }
 
@@ -15842,6 +15861,88 @@ mod tests {
         assert!(app.sidebar.making(menu).is_none());
         let listed = sidebar_text(&mut app, now);
         assert!(!listed.contains("#921"), "{listed}");
+    }
+
+    #[test]
+    fn starting_a_ship_from_a_link_in_an_agent_session_keeps_focus_on_that_session() {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
+        };
+
+        let now = next();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let agent_worktree = WorktreeId::of(1).unwrap();
+        app.go_worktree(&Machine::Local, agent_worktree, None, now.system);
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/1350";
+        let menu = start_test_pull(&mut app, url, Pull::Ship, Origin::Views, next());
+        assert_eq!(making_shown(&app), None);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+
+        let asked = opened(&mut app, menu, url);
+        assert!(
+            matches!(asked, Asked::MakeAndStartFlow { menu: of, .. } if of == menu),
+            "{asked:?}"
+        );
+        let now = next();
+        made(&mut app, &mut terminal, menu, now);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown after ship starts");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert!(app.sidebar.making(menu).is_none());
+
+        let existing_url = "https://github.com/lorenzolfm/lune/issues/1351";
+        let menu_existing =
+            start_test_pull(&mut app, existing_url, Pull::Ship, Origin::Views, next());
+        assert_eq!(making_shown(&app), None);
+        let link = pull::Link::parse(existing_url).unwrap();
+        let there = pull::At::There(crate::sidebar::TerminalPlace::new_in("work", 100, 1, 2));
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready: pull::Ready {
+                at: there,
+                folder: Dir::parse("/w/lune/issue-1351").unwrap(),
+                branch: None,
+                moved_off: false,
+                head_sha: None,
+                work: pull::Readied::Link(link),
+            },
+        });
+        let asked_existing = app.sidebar.pulled(menu_existing, found, Room::Free);
+        assert!(
+            matches!(asked_existing, Asked::MakeAndStartFlow { menu: of, .. } if of == menu_existing),
+            "{asked_existing:?}"
+        );
+        let now = next();
+        made(&mut app, &mut terminal, menu_existing, now);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown for existing worktree ship");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert!(app.sidebar.making(menu_existing).is_none());
     }
 
     #[test]

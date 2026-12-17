@@ -3464,6 +3464,14 @@ impl Pulling {
     }
 
     #[must_use]
+    pub fn pulls(&self) -> &Pulls {
+        match &self.making.stage {
+            MakingStage::ResolvingIssue { pulls, .. } | MakingStage::Pulling { pulls, .. } => pulls,
+            MakingStage::OpeningPulled { .. } => unreachable!("a Pulling has not yet opened"),
+        }
+    }
+
+    #[must_use]
     pub fn into_parts(self) -> (MakingMenu, PullWants) {
         (self.making, self.first)
     }
