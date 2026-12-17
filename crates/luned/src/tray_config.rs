@@ -1,24 +1,39 @@
 use std::path::PathBuf;
 
+use lune_protocol::said::Said;
+
 use crate::sleep::config::{config_path, read_config_file};
 
 const CONFIG_WARNINGS_MAX: usize = 16;
 
-const TRAY_KEYS: [&str; 4] = [
-    "terminal",
-    "macos_bundle_id",
-    "launch_command",
-    "focus_command",
-];
-
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayKey {
+    Terminal,
+    MacosBundleId,
+    LaunchCommand,
+    FocusCommand,
+}
+
+impl TrayKey {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "terminal" => Some(Self::Terminal),
+            "macos_bundle_id" => Some(Self::MacosBundleId),
+            "launch_command" => Some(Self::LaunchCommand),
+            "focus_command" => Some(Self::FocusCommand),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayConfig {
-    pub terminal: Option<String>,
-    pub macos_bundle_id: Option<String>,
-    pub launch_command: Option<String>,
-    pub focus_command: Option<String>,
+    pub terminal: Option<Said>,
+    pub macos_bundle_id: Option<Said>,
+    pub launch_command: Option<Said>,
+    pub focus_command: Option<Said>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,7 +57,7 @@ pub fn load_from(path: Option<PathBuf>) -> LoadedTrayConfig {
         Ok(None) => LoadedTrayConfig::default(),
         Err(why) => {
             let mut loaded = LoadedTrayConfig::default();
-            push_warning(&mut loaded.warnings, format!("{}: {why}", path.display()));
+            push_warning(&mut loaded.warnings, why);
             loaded
         }
     }
@@ -70,30 +85,38 @@ pub fn parse_config_toml(text: &str) -> LoadedTrayConfig {
     };
 
     for (key, value) in tray {
-        if !TRAY_KEYS.contains(&key.as_str()) {
+        let Some(field) = TrayKey::parse(key.as_str()) else {
             push_warning(&mut loaded.warnings, format!("unknown setting tray.{key}"));
             continue;
-        }
-        let parsed = match value.as_str().map(str::trim) {
-            Some(text) if !text.is_empty() => text.to_owned(),
-            Some(_) => {
-                push_warning(
-                    &mut loaded.warnings,
-                    format!("tray.{key} must not be empty"),
-                );
-                continue;
-            }
-            None => {
-                push_warning(&mut loaded.warnings, format!("tray.{key} must be a string"));
-                continue;
-            }
         };
-        match key.as_str() {
-            "terminal" => loaded.config.terminal = Some(parsed),
-            "macos_bundle_id" => loaded.config.macos_bundle_id = Some(parsed),
-            "launch_command" => loaded.config.launch_command = Some(parsed),
-            "focus_command" => loaded.config.focus_command = Some(parsed),
-            _ => unreachable!("key was checked against TRAY_KEYS"),
+        let Some(raw) = value.as_str() else {
+            push_warning(&mut loaded.warnings, format!("tray.{key} must be a string"));
+            continue;
+        };
+        let trimmed = raw.trim();
+        let Some(parsed) = Said::new(trimmed.to_owned()) else {
+            push_warning(
+                &mut loaded.warnings,
+                format!("tray.{key} must not be empty"),
+            );
+            continue;
+        };
+        if field == TrayKey::MacosBundleId
+            && parsed
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            push_warning(
+                &mut loaded.warnings,
+                "tray.macos_bundle_id must not contain whitespace or control characters".to_owned(),
+            );
+            continue;
+        }
+        match field {
+            TrayKey::Terminal => loaded.config.terminal = Some(parsed),
+            TrayKey::MacosBundleId => loaded.config.macos_bundle_id = Some(parsed),
+            TrayKey::LaunchCommand => loaded.config.launch_command = Some(parsed),
+            TrayKey::FocusCommand => loaded.config.focus_command = Some(parsed),
         }
     }
 
@@ -102,9 +125,11 @@ pub fn parse_config_toml(text: &str) -> LoadedTrayConfig {
 }
 
 fn push_warning(warnings: &mut Vec<String>, message: String) {
+    assert!(warnings.len() <= CONFIG_WARNINGS_MAX);
     if warnings.len() < CONFIG_WARNINGS_MAX {
         warnings.push(message);
     }
+    assert!(warnings.len() <= CONFIG_WARNINGS_MAX);
 }
 
 #[cfg(test)]
@@ -155,7 +180,7 @@ focus_command = "swaymsg '[title=\"lune\"] focus'"
         let toml = r#"
 [tray]
 terminal = "wezterm"
-macos_bundle_id = ""
+macos_bundle_id = "bad bundle\nid"
 launch_command = 42
 unknown_key = "ignored"
 "#;
@@ -164,6 +189,10 @@ unknown_key = "ignored"
         assert_eq!(loaded.config.macos_bundle_id, None);
         assert_eq!(loaded.config.launch_command, None);
         assert_eq!(loaded.warnings.len(), 3, "{:?}", loaded.warnings);
+
+        let empty = parse_config_toml("[tray]\nmacos_bundle_id = \"\"\n");
+        assert_eq!(empty.config.macos_bundle_id, None);
+        assert_eq!(empty.warnings.len(), 1);
     }
 
     #[test]
@@ -177,8 +206,15 @@ unknown_key = "ignored"
         assert_eq!(loaded.config.terminal.as_deref(), Some("alacritty"));
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).expect("chmod");
-        let rejected = load_from(Some(path));
+        let rejected = load_from(Some(path.clone()));
         assert_eq!(rejected.config, TrayConfig::default());
         assert_eq!(rejected.warnings.len(), 1);
+        let displayed = path.display().to_string();
+        assert_eq!(
+            rejected.warnings[0].matches(&displayed).count(),
+            1,
+            "{}",
+            rejected.warnings[0]
+        );
     }
 }

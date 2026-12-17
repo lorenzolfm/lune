@@ -22,32 +22,31 @@ const _: () = assert!(MAKING_WAY.as_millis() < AGAIN.as_millis());
 pub struct Reconnect(Arc<Notify>);
 
 impl Reconnect {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(Notify::new()))
+    }
+
     pub fn now(&self) {
         self.0.notify_one();
     }
 }
 
 pub fn start(folder: PathBuf, events: ToLoop, waiter: LocalWatch) -> AbortOnDrop<()> {
-    start_with_retry(folder, events, waiter).0
+    start_with_reconnect(folder, events, waiter, Reconnect::new())
 }
 
-pub fn start_with_retry(
+pub fn start_with_reconnect(
     folder: PathBuf,
     events: ToLoop,
     waiter: LocalWatch,
-) -> (AbortOnDrop<()>, Reconnect) {
+    reconnect: Reconnect,
+) -> AbortOnDrop<()> {
     assert!(
         !folder.as_os_str().is_empty(),
         "watch starts with a daemon folder"
     );
-    let notify = Arc::new(Notify::new());
-    let handle = AbortOnDrop::new(luned::tasks::shared().spawn(watch(
-        folder,
-        events,
-        waiter,
-        Arc::clone(&notify),
-    )));
-    (handle, Reconnect(notify))
+    AbortOnDrop::new(luned::tasks::shared().spawn(watch(folder, events, waiter, reconnect.0)))
 }
 
 async fn pace_or_retry(next_attempt: Instant, retry: &Notify) {

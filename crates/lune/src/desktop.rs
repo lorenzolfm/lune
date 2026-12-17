@@ -849,12 +849,13 @@ pub fn notify_tray_error(title: &str, body: &str) {
                 luned::log::say(&format!("tray error notification failed: {why}"));
             }
         };
-        if let Ok(slot) = crate::jobs::try_slot() {
-            slot.run(post);
-        } else {
-            let _ = thread::Builder::new()
-                .name("lune-tray-notify".to_owned())
-                .spawn(post);
+        match crate::jobs::try_slot() {
+            Ok(slot) => {
+                slot.run(post);
+            }
+            Err(busy) => {
+                luned::log::say(&format!("tray error notification skipped: {busy}"));
+            }
         }
     }
 }
@@ -1026,6 +1027,7 @@ fn live_ipc_socket(runtime: &std::path::Path, prefix: &str) -> Option<std::ffi::
     use std::os::unix::fs::FileTypeExt as _;
 
     assert!(runtime.is_absolute(), "runtime folder must be absolute");
+    assert!(!prefix.is_empty(), "ipc socket prefix must be non-empty");
     let entries = match fs::read_dir(runtime) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -1039,23 +1041,41 @@ fn live_ipc_socket(runtime: &std::path::Path, prefix: &str) -> Option<std::ffi::
     let mut scanned = 0_usize;
     for entry in entries.take(RUNTIME_ENTRIES_MAX) {
         scanned += 1;
-        let Ok(entry) = entry else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                luned::log::say(&format!("cannot read runtime entry for {prefix}: {error}"));
+                continue;
+            }
         };
         let name = entry.file_name();
         let named = name.to_string_lossy();
         if !named.starts_with(prefix) || !named.ends_with(".sock") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                luned::log::say(&format!(
+                    "cannot read runtime entry type for {prefix}: {error}"
+                ));
+                continue;
+            }
         };
         let path = entry.path();
         if !file_type.is_socket() || !socket_listens(&path) {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
-            continue;
+        let modified = match entry.metadata().and_then(|meta| meta.modified()) {
+            Ok(modified) => modified,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                luned::log::say(&format!(
+                    "cannot read runtime socket timestamp for {prefix}: {error}"
+                ));
+                continue;
+            }
         };
         let is_newer = newest.as_ref().is_none_or(|(best_time, best_path)| {
             (modified, path.as_path()) > (*best_time, best_path.as_path())
@@ -1310,7 +1330,9 @@ fn sway_window_target(
             break;
         }
         visited += 1;
-        if let Some(name) = node.name.as_deref()
+        let is_leaf = node.nodes.is_empty() && node.floating_nodes.is_empty();
+        if is_leaf
+            && let Some(name) = node.name.as_deref()
             && window_title_matches(name, title)
         {
             return Ok(Some(node.id));
@@ -1352,10 +1374,21 @@ fn niri_window_target(
 }
 
 #[cfg(not(target_os = "macos"))]
+fn split_token(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(end) => Some((&trimmed[..end], &trimmed[end..])),
+        None => Some((trimmed, "")),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn wmctrl_window_target(stdout: &str, title: Option<&str>) -> Option<String> {
     for line in stdout.lines().take(RUNTIME_ENTRIES_MAX) {
-        let mut parts = line.split_whitespace();
-        let Some(id) = parts.next() else {
+        let Some((id, rest)) = split_token(line) else {
             continue;
         };
         let Some(hex) = id.strip_prefix("0x") else {
@@ -1364,21 +1397,40 @@ fn wmctrl_window_target(stdout: &str, title: Option<&str>) -> Option<String> {
         if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             continue;
         }
-        let Some(_desktop) = parts.next() else {
+        let Some((_desktop, rest)) = split_token(rest) else {
             continue;
         };
-        let Some(host) = parts.next() else {
+        let Some((_host, rest)) = split_token(rest) else {
             continue;
         };
-        let Some(after_host) = line.find(host).map(|at| &line[at + host.len()..]) else {
-            continue;
-        };
-        let candidate = after_host.trim_start();
+        let candidate = rest.trim_start();
         if window_title_matches(candidate, title) {
             return Some(id.to_owned());
         }
     }
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xdotool_name_pattern(title: Option<&str>) -> String {
+    let Some(exact) = title else {
+        return "^lune($|[ —-])".to_owned();
+    };
+    let mut escaped = String::with_capacity(exact.len() + 2);
+    escaped.push('^');
+    for character in exact.chars() {
+        if matches!(
+            character,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped.push('$');
+    assert!(escaped.starts_with('^'));
+    assert!(escaped.ends_with('$'));
+    escaped
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1431,6 +1483,7 @@ fn select_linux_compositor(
 }
 
 fn run_focus_hook(hook: &str, title: Option<&str>) -> Result<(), String> {
+    assert!(!hook.trim().is_empty(), "focus hook must be non-empty");
     let shell = std::env::var_os("SHELL")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/bin/sh".into());
@@ -1438,6 +1491,8 @@ fn run_focus_hook(hook: &str, title: Option<&str>) -> Result<(), String> {
     command.args(["-c", hook]);
     if let Some(title) = title {
         command.env("LUNE_WINDOW_TITLE", title);
+    } else {
+        command.env_remove("LUNE_WINDOW_TITLE");
     }
     let status = command
         .stdin(std::process::Stdio::null())
@@ -1638,9 +1693,9 @@ fn raise_wmctrl(title: Option<&str>) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn raise_xdotool(title: Option<&str>) -> Result<(), String> {
-    let pattern = title.unwrap_or("^lune");
+    let pattern = xdotool_name_pattern(title);
     let listed = std::process::Command::new("xdotool")
-        .args(["search", "--name", pattern])
+        .args(["search", "--name", &pattern])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| format!("xdotool search failed: {error}"))?;
@@ -2548,7 +2603,7 @@ mod tests {
             "name": "root",
             "nodes": [
                 {"id": 10, "name": "browser", "nodes": []},
-                {"id": 20, "name": "workspace", "floating_nodes": [
+                {"id": 20, "name": "lune", "floating_nodes": [
                     {"id": 42, "name": "lune — main", "nodes": []}
                 ]}
             ]
@@ -2561,6 +2616,10 @@ mod tests {
         assert_eq!(
             sway_window_target(sway_tree, None).expect("valid sway tree"),
             Some(42)
+        );
+        assert_eq!(
+            sway_window_target(sway_tree, Some("lune")).expect("valid sway tree"),
+            None
         );
 
         let niri_windows = r#"[
@@ -2579,7 +2638,7 @@ mod tests {
 
         let wmctrl_out = "\
 0x01200003  0 devbox Firefox\n\
-0x0240000a  0 devbox lune — main\n";
+0x0240000a  0 0a lune — main\n";
         assert_eq!(
             wmctrl_window_target(wmctrl_out, Some("lune — main")).as_deref(),
             Some("0x0240000a")
@@ -2592,6 +2651,11 @@ mod tests {
         assert_eq!(
             xdotool_window_target("not-a-number\n37748739\n37748740\n").as_deref(),
             Some("37748739")
+        );
+        assert_eq!(xdotool_name_pattern(None), "^lune($|[ —-])");
+        assert_eq!(
+            xdotool_name_pattern(Some("-app (v1.2) [ok]+?")),
+            r"^-app \(v1\.2\) \[ok\]\+\?$"
         );
     }
 }

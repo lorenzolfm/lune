@@ -33,8 +33,8 @@ You can override terminal launching and window focusing in
 [tray]
 terminal = "kitty"                         # built-in profile name or custom executable
 macos_bundle_id = "net.kovidgoyal.kitty"   # optional macOS bundle ID for open/notifications
-launch_command = ""                        # optional shell hook (receives $LUNE_BIN and $LUNE_DIR)
-focus_command = ""                         # optional shell hook (receives $LUNE_WINDOW_TITLE)
+# launch_command = 'kitty --directory "$LUNE_DIR" "$LUNE_BIN"' # optional shell hook ($LUNE_BIN, $LUNE_DIR)
+# focus_command = 'swaymsg "[title=\"$LUNE_WINDOW_TITLE\"] focus"' # optional shell hook ($LUNE_WINDOW_TITLE)
 ```
 
 Built-in terminals are launched directly with `Command::new` without shell
