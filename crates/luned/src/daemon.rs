@@ -603,12 +603,19 @@ fn follow(
     }
     let any = |_: &Path| true;
     let mode = RecursiveMode::NonRecursive;
-    let mut claude_status_files = claude_status::StatusFiles::new(
-        folder,
-        claude_folder.map(transcripts::Folder::into_path_buf),
-    );
+    let claude_path = claude_folder.map(transcripts::Folder::into_path_buf);
+    let claude_extra = claude_path.clone().map(|dir| watch::ExtraDir {
+        dir,
+        wanted: claude_status::watched_file,
+    });
+    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
     let dir = claude_status_files.dir().to_owned();
-    let read = move || (claude_status_files.scan(), claude_status_files.has_torn());
+    let read = move || {
+        (
+            claude_status_files.scan(),
+            claude_status_files.needs_retry(),
+        )
+    };
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::ClaudeTelemetry(found)).is_ok()
@@ -619,19 +626,25 @@ fn follow(
             .map(|entry| entry.agent.pid().get())
             .collect()
     };
-    watch::watch_ending_retry(
+    watch::watch_ending_extra(
         "claude-status",
         dir,
         mode,
         any,
         SWEEP,
+        claude_extra,
         read,
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi_folder.map(transcripts::Folder::into_path_buf));
+    let pi_path = pi_folder.map(transcripts::Folder::into_path_buf);
+    let pi_extra = pi_path.as_ref().map(|dir| watch::ExtraDir {
+        dir: dir.join("extensions"),
+        wanted: pi::watched_file,
+    });
+    let mut files = pi::AgentFiles::new(folder, pi_path);
     let dir = files.dir().to_owned();
-    let read = move || files.scan();
+    let read = move || (files.scan(), false);
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::PiAgents(found)).is_ok()
@@ -642,16 +655,30 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
-    let mut files =
-        agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
+    watch::watch_ending_extra(
+        "pi",
+        dir,
+        mode,
+        any,
+        SWEEP,
+        pi_extra,
+        read,
+        agent::Scan::pids,
+        tell,
+    )?;
+    let agy_path = agy_folder.map(transcripts::Folder::into_path_buf);
+    let agy_extra = agy_path.clone().map(|dir| watch::ExtraDir {
+        dir,
+        wanted: agy::watched_file,
+    });
+    let mut files = agy::AgentFiles::new(folder, agy_path);
     let dir = files.dir().to_owned();
-    let read = move || (files.scan(), files.has_torn());
+    let read = move || (files.scan(), files.needs_retry());
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
-    watch::watch_ending_retry("agy", dir, mode, any, SWEEP, read, pids, tell)?;
+    watch::watch_ending_extra("agy", dir, mode, any, SWEEP, agy_extra, read, pids, tell)?;
     let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());

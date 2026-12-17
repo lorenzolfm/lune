@@ -1,9 +1,10 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::mem;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +24,16 @@ pub(crate) const SETTLE_MAX: Duration = Duration::from_millis(250);
 
 pub const RECONCILE: Duration = Duration::from_mins(1);
 
+const ANCHOR_TRIES_MAX: usize = 8;
+
 const _: () = assert!(SETTLE.as_millis() < SETTLE_MAX.as_millis());
 const _: () = assert!(!RECONCILE.is_zero());
+const _: () = assert!(ANCHOR_TRIES_MAX > 0);
+
+pub struct ExtraDir {
+    pub dir: PathBuf,
+    pub wanted: fn(&Path) -> bool,
+}
 
 pub fn watch<T: 'static>(
     name: &str,
@@ -66,6 +75,20 @@ pub fn watch_ending_retry<T: 'static>(
     mode: RecursiveMode,
     wanted: fn(&Path) -> bool,
     sweep: Duration,
+    read: impl FnMut() -> (T, bool) + Send + 'static,
+    pids: fn(&T) -> Vec<u32>,
+    tell: impl FnMut(T) -> bool + Send + 'static,
+) -> io::Result<()> {
+    watch_ending_extra(name, dir, mode, wanted, sweep, None, read, pids, tell)
+}
+
+pub fn watch_ending_extra<T: 'static>(
+    name: &str,
+    dir: PathBuf,
+    mode: RecursiveMode,
+    wanted: fn(&Path) -> bool,
+    sweep: Duration,
+    extra: Option<ExtraDir>,
     mut read: impl FnMut() -> (T, bool) + Send + 'static,
     pids: fn(&T) -> Vec<u32>,
     mut tell: impl FnMut(T) -> bool + Send + 'static,
@@ -75,6 +98,10 @@ pub fn watch_ending_retry<T: 'static>(
     let mut troubles = Troubles::default();
     let mut watcher = watching(&dir, mode, wanted, &changed, &mut troubles);
     troubles.done();
+    let mut extra = extra.map(TargetWatch::new);
+    if let Some(extra) = extra.as_mut() {
+        extra.sync(&changed);
+    }
     let (found, mut retry) = read();
     ends.hear(&pids(&found));
     if !tell(found) {
@@ -85,7 +112,8 @@ pub fn watch_ending_retry<T: 'static>(
         .name(name.to_owned())
         .spawn(move || {
             loop {
-                let wait = if !retry && watcher.is_some() && ends.all_watched() {
+                let extra_watched = extra.as_ref().is_none_or(TargetWatch::is_watched);
+                let wait = if !retry && watcher.is_some() && extra_watched && ends.all_watched() {
                     idle
                 } else {
                     sweep
@@ -98,6 +126,9 @@ pub fn watch_ending_retry<T: 'static>(
                     watcher = watching(&dir, mode, wanted, &changed, &mut troubles);
                     troubles.done();
                 }
+                if let Some(extra) = extra.as_mut() {
+                    extra.sync(&changed);
+                }
                 let (found, next_retry) = read();
                 retry = next_retry;
                 ends.hear(&pids(&found));
@@ -107,6 +138,115 @@ pub fn watch_ending_retry<T: 'static>(
             }
         })?;
     Ok(())
+}
+
+struct TargetWatch {
+    target: PathBuf,
+    wanted: fn(&Path) -> bool,
+    anchored: Option<(PathBuf, Option<OsString>)>,
+    anchor_id: Option<(u64, u64)>,
+    watcher: Option<RecommendedWatcher>,
+    troubles: Troubles,
+}
+
+impl TargetWatch {
+    fn new(extra: ExtraDir) -> Self {
+        Self {
+            target: extra.dir,
+            wanted: extra.wanted,
+            anchored: None,
+            anchor_id: None,
+            watcher: None,
+            troubles: Troubles::default(),
+        }
+    }
+
+    fn is_watched(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    fn sync(&mut self, changed: &SyncSender<()>) {
+        for _ in 0..ANCHOR_TRIES_MAX {
+            let desired = anchor(&self.target);
+            let current_id = desired.as_ref().and_then(|(dir, _)| dir_id(dir));
+            if self.watcher.is_some() && self.anchored == desired && self.anchor_id == current_id {
+                self.troubles.done();
+                return;
+            }
+            self.watcher = None;
+            self.anchored = None;
+            self.anchor_id = None;
+            let Some((dir, child)) = desired else {
+                self.troubles.done();
+                return;
+            };
+            let attached = if let Some(child_name) = child.clone() {
+                let dir_name = dir.file_name().map(OsStr::to_os_string);
+                watcher_with(
+                    &dir,
+                    RecursiveMode::NonRecursive,
+                    changed.clone(),
+                    move |path| {
+                        let name = path.file_name();
+                        name == Some(child_name.as_os_str())
+                            || (dir_name.is_some() && name == dir_name.as_deref())
+                    },
+                )
+            } else {
+                let wanted = self.wanted;
+                let dir_name = dir.file_name().map(OsStr::to_os_string);
+                watcher_with(
+                    &dir,
+                    RecursiveMode::NonRecursive,
+                    changed.clone(),
+                    move |path| {
+                        wanted(path)
+                            || (dir_name.is_some() && path.file_name() == dir_name.as_deref())
+                    },
+                )
+            };
+            match attached {
+                Ok(attached) => {
+                    self.watcher = Some(attached);
+                    self.anchor_id = dir_id(&dir);
+                    self.anchored = Some((dir, child));
+                    let after = anchor(&self.target);
+                    let after_id = after.as_ref().and_then(|(d, _)| dir_id(d));
+                    if after == self.anchored && after_id == self.anchor_id {
+                        self.troubles.done();
+                        return;
+                    }
+                }
+                Err(error) if missing(&error) => {}
+                Err(error) => {
+                    self.troubles.say(format!(
+                        "{} is read on the sweep alone: {error}",
+                        dir.display()
+                    ));
+                    self.troubles.done();
+                    return;
+                }
+            }
+        }
+        self.troubles.done();
+    }
+}
+
+fn anchor(target: &Path) -> Option<(PathBuf, Option<OsString>)> {
+    let mut cursor = target;
+    let mut child: Option<OsString> = None;
+    loop {
+        if cursor.is_dir() {
+            return Some((cursor.to_owned(), child));
+        }
+        let name = cursor.file_name()?.to_os_string();
+        cursor = cursor.parent()?;
+        child = Some(name);
+    }
+}
+
+fn dir_id(dir: &Path) -> Option<(u64, u64)> {
+    fs::metadata(dir).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
 pub fn watching(
@@ -135,8 +275,17 @@ fn watcher(
     wanted: fn(&Path) -> bool,
     changed: SyncSender<()>,
 ) -> notify::Result<RecommendedWatcher> {
+    watcher_with(dir, mode, changed, wanted)
+}
+
+fn watcher_with(
+    dir: &Path,
+    mode: RecursiveMode,
+    changed: SyncSender<()>,
+    wanted: impl Fn(&Path) -> bool + Send + 'static,
+) -> notify::Result<RecommendedWatcher> {
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        if event.is_ok_and(|event| !worth_a_read(&event, wanted)) {
+        if event.is_ok_and(|event| !worth_a_read(&event, &wanted)) {
             return;
         }
         wake(&changed);
@@ -722,5 +871,71 @@ mod tests {
 
         never("stops sweeping once retry clears", || heard.try_recv().ok());
         assert_eq!(reads.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn watch_ending_extra_stays_idle_for_missing_target_and_wakes_on_nested_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("primary");
+        fs::create_dir(&primary).unwrap();
+        let extra_target = root.path().join("nested").join("config");
+        let target_in = extra_target.clone();
+        let read = move || {
+            let dir_exists = target_in.is_dir();
+            let hook_exists = target_in.join("settings.json").is_file();
+            ((dir_exists, hook_exists), false)
+        };
+        let (found, heard) = mpsc::channel();
+        let tell = move |state| found.send(state).is_ok();
+        let extra = ExtraDir {
+            dir: extra_target.clone(),
+            wanted: |path| path.file_name().and_then(OsStr::to_str) == Some("settings.json"),
+        };
+        watch_ending_extra(
+            "test-extra",
+            primary,
+            RecursiveMode::NonRecursive,
+            |_| true,
+            Duration::from_millis(50),
+            Some(extra),
+            read,
+            |_| Vec::new(),
+            tell,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lune_waits::heard("initial read before extra exists", &heard),
+            (false, false)
+        );
+        fs::write(root.path().join("unrelated"), "").unwrap();
+        never(
+            "missing extra target stays idle and ignores unrelated ancestor writes",
+            || heard.try_recv().ok(),
+        );
+
+        fs::create_dir_all(&extra_target).unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "nested extra target creation wakes watcher immediately",
+            &heard,
+            |(dir_exists, _)| dir_exists.then_some(()),
+        );
+
+        fs::write(extra_target.join("ignored.txt"), "").unwrap();
+        never(
+            "unwanted file in extra target does not wake watcher",
+            || heard.try_recv().ok(),
+        );
+
+        fs::write(extra_target.join("settings.json"), "{}").unwrap();
+        let () = lune_waits::Patience::begun().heard_first(
+            "wanted file in extra target wakes watcher immediately",
+            &heard,
+            |(dir_exists, hook_exists)| (dir_exists && hook_exists).then_some(()),
+        );
+
+        never("stays idle after extra target settles", || {
+            heard.try_recv().ok()
+        });
     }
 }

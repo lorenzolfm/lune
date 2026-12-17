@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::num::NonZeroU64;
@@ -45,6 +45,10 @@ const DATED_LATE: Duration = Duration::from_secs(1);
 const NAME_BYTES_MAX: usize = 1024;
 
 pub(crate) const READS: Declared = Declared::of(Harness::Pi, Rung::Extension);
+
+pub(crate) fn watched_file(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str) == Some(EXTENSION_FILE)
+}
 
 #[must_use]
 pub fn folder() -> Option<Folder> {

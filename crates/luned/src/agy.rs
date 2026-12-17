@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::num::NonZeroU64;
@@ -98,6 +98,13 @@ const TORN: Duration = Duration::from_secs(1);
 
 pub(crate) const READS: Declared = Declared::of(Harness::Antigravity, Rung::Hook);
 
+pub(crate) fn watched_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(SETTINGS_FILE | SCRIPT_FILE)
+    )
+}
+
 const AGENT_FILES_MAX: usize = SOURCE_AGENTS_MAX;
 
 const SCRIPT_BYTES_MAX: u64 = 64 * 1024;
@@ -187,6 +194,7 @@ pub struct AgentFiles {
     dir: PathBuf,
     agy: Option<PathBuf>,
     installed: Option<InstalledStamp>,
+    install_retry: bool,
     processes: HashMap<AgentId, Process>,
     troubles: Troubles,
 }
@@ -205,6 +213,7 @@ impl AgentFiles {
             dir,
             agy,
             installed: None,
+            install_retry: false,
             processes: HashMap::new(),
             troubles: Troubles::default(),
         }
@@ -222,7 +231,13 @@ impl AgentFiles {
             .any(|process| process.torn_since.is_some())
     }
 
+    #[must_use]
+    pub fn needs_retry(&self) -> bool {
+        self.has_torn() || self.install_retry
+    }
+
     fn ensure_installed(&mut self) {
+        self.install_retry = false;
         let Some(agy) = self.agy.as_ref().filter(|agy| agy.is_dir()) else {
             self.installed = None;
             return;
@@ -233,7 +248,10 @@ impl AgentFiles {
         }
         match install(agy, &self.lune) {
             Ok(InstallOutcome::Installed(stamp)) => self.installed = Some(stamp),
-            Ok(InstallOutcome::Retry) => self.installed = None,
+            Ok(InstallOutcome::Retry) => {
+                self.installed = None;
+                self.install_retry = true;
+            }
             Err(error) => {
                 self.installed = None;
                 self.troubles

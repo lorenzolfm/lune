@@ -79,6 +79,13 @@ const SCRIPT_FILE: &str = "lune-statusline.sh";
 
 const SETTINGS_FILE: &str = "settings.json";
 
+pub(crate) fn watched_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(std::ffi::OsStr::to_str),
+        Some(SETTINGS_FILE | SCRIPT_FILE)
+    )
+}
+
 const LOCK_FILE: &str = ".lune-statusline.lock";
 
 const CHAIN_PREFIX: &str = "# lune-chain: ";
@@ -218,6 +225,7 @@ pub struct StatusFiles {
     dir: PathBuf,
     claude: Option<PathBuf>,
     installed: Option<InstalledStamp>,
+    install_retry: bool,
     install_note: Option<String>,
     efforts: EffortSettings,
     processes: HashMap<AgentId, Process>,
@@ -238,6 +246,7 @@ impl StatusFiles {
             dir,
             claude,
             installed: None,
+            install_retry: false,
             install_note: None,
             efforts: EffortSettings::default(),
             processes: HashMap::new(),
@@ -257,7 +266,13 @@ impl StatusFiles {
             .any(|process| process.torn_since.is_some())
     }
 
+    #[must_use]
+    pub fn needs_retry(&self) -> bool {
+        self.has_torn() || self.install_retry
+    }
+
     fn ensure_installed(&mut self) {
+        self.install_retry = false;
         let Some(claude) = self.claude.as_ref().filter(|claude| claude.is_dir()) else {
             self.installed = None;
             self.install_note = None;
@@ -286,6 +301,7 @@ impl StatusFiles {
             }
             Ok(InstallOutcome::Retry) => {
                 self.installed = None;
+                self.install_retry = true;
                 self.install_note = None;
             }
             Ok(InstallOutcome::Failed { efforts, why }) => {
