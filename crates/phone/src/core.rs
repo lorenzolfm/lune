@@ -824,6 +824,22 @@ impl Core {
         })
         .await
     }
+
+    pub async fn need_done(&self, on: Option<String>, id: u32) -> Result<(), Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::NeedDoneRequest {
+            id,
+            on: self::on(on),
+        };
+        self.on_runtime(async move {
+            rpc.unary(Refusals::Changes, |mut daemon| async move {
+                daemon.need_done(request).await
+            })
+            .await
+            .map(drop)
+        })
+        .await
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

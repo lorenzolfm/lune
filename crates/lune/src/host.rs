@@ -2596,6 +2596,7 @@ enum Effect {
         on: Machine,
         page: GitHubPullPage,
     },
+    ResolveNeed(dashboard::NeedTarget),
     Picker {
         number: u64,
         ask: picker::Ask,
@@ -4112,6 +4113,33 @@ impl Runner {
                                 .expect("unwatch error notice is non-empty");
                             events.deliver(Event::Notice(Level::Error, note));
                         }
+                    }
+                }));
+            }
+            Effect::ResolveNeed(target) => {
+                let luned = match self.luned() {
+                    Ok(luned) => luned.to_owned(),
+                    Err(why) => {
+                        app.notice_at(Level::Error, format!("mark need done: {why}"), now);
+                        return Ok(());
+                    }
+                };
+                let slot = match jobs::try_slot() {
+                    Ok(slot) => slot,
+                    Err(busy) => {
+                        app.notice_at(Level::Error, format!("mark need done: {busy}"), now);
+                        return Ok(());
+                    }
+                };
+                let events = self.events.to_loop();
+                self.keep_change(slot.run(move || {
+                    let result = caught("marking need done panicked", || {
+                        Luned::at(&luned, &target.on, reach::ANSWER)?.need_done(target.id)
+                    });
+                    if let Err(why) = result {
+                        let note = Said::new(format!("need {}: {why}", target.id))
+                            .expect("need done error notice is non-empty");
+                        events.deliver(Event::Notice(Level::Error, note));
                     }
                 }));
             }
@@ -5694,6 +5722,9 @@ impl App {
             }
             Effect::UnwatchReview { .. } => {
                 self.notice_at(Level::Error, format!("unwatch: {why}"), now);
+            }
+            Effect::ResolveNeed(_) => {
+                self.notice_at(Level::Error, format!("mark need done: {why}"), now);
             }
             Effect::Picker { number, ask } => {
                 let heard = picker::refused_heard(ask, why);
@@ -9121,6 +9152,10 @@ impl App {
             }
             ReviewAction::Jump(jump) => {
                 self.dashboard_jump(jump, now);
+                true
+            }
+            ReviewAction::ResolveNeed(target) => {
+                self.queue_effect(Effect::ResolveNeed(target));
                 true
             }
         }

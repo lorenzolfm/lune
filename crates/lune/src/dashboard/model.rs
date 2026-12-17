@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, StepAt};
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{ViewId, WorktreeId};
+use lune_domain::projects::{Role, ViewId, WorktreeId};
 use lune_domain::rows::{self, FlowRow};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::github::Mergeability;
@@ -35,6 +35,12 @@ pub enum Jump {
         worktree: WorktreeId,
     },
     Machine(Machine),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeedTarget {
+    pub on: Machine,
+    pub id: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -156,24 +162,66 @@ pub struct ReviewLine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AskLine {
+    pub need_id: u32,
     pub id: String,
+    pub on: Machine,
     pub project: String,
     pub what: String,
     pub action: String,
     pub since: Option<SystemTime>,
+    pub jump: Jump,
 }
 
 impl AskLine {
-    fn of(need: &api::Need) -> AskLine {
+    fn of(on: &Machine, need: &api::Need, projects: &[rows::Project]) -> AskLine {
+        let jump = orchestrator_jump(on, &need.project, projects);
         AskLine {
+            need_id: need.id,
             id: format!("need {}", need.id),
+            on: on.clone(),
             project: sanitize_inline(&need.project),
             what: sanitize_inline(&need.what),
             action: sanitize_inline(&need.action),
             since: need
                 .since
                 .and_then(|since| SystemTime::try_from(since).ok()),
+            jump,
         }
+    }
+}
+
+fn orchestrator_jump(on: &Machine, project_name: &str, projects: &[rows::Project]) -> Jump {
+    let target = if project_name == luned::needs::MAIN {
+        projects.iter().find_map(|project| {
+            project.worktrees().iter().find_map(|worktree| {
+                let terminal = worktree.terminals().find(|it| {
+                    it.orchestrator
+                        .is_some_and(|orch| orch.role == Role::MainOrchestrator)
+                })?;
+                Some((worktree.id, terminal.id))
+            })
+        })
+    } else {
+        projects
+            .iter()
+            .filter(|project| project.name.as_str() == project_name)
+            .find_map(|project| {
+                project.worktrees().iter().find_map(|worktree| {
+                    let terminal = worktree.terminals().find(|it| {
+                        it.orchestrator
+                            .is_some_and(|orch| orch.role == Role::ProjectOrchestrator)
+                    })?;
+                    Some((worktree.id, terminal.id))
+                })
+            })
+    };
+    match target {
+        Some((worktree, view)) => Jump::View {
+            on: on.clone(),
+            worktree,
+            view,
+        },
+        None => Jump::Machine(on.clone()),
     }
 }
 
@@ -447,7 +495,11 @@ fn machine_work(
             spot: watched.worktree_dir.as_deref().and_then(spot_of_folder),
         })
         .collect();
-    let asks = held.needs.iter().map(AskLine::of).collect();
+    let asks = held
+        .needs
+        .iter()
+        .map(|need| AskLine::of(on, need, projects))
+        .collect();
     MachineWork {
         on: on.clone(),
         name,
@@ -801,6 +853,7 @@ pub(super) struct NeedsItem<'a> {
     pub since: Option<SystemTime>,
     pub machine: &'a str,
     pub jump: Option<Jump>,
+    pub resolve: Option<NeedTarget>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -938,6 +991,7 @@ impl<'a> BoardView<'a> {
                             since: agent.since,
                             machine: machine_name,
                             jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
+                            resolve: None,
                         });
                     }
                     State::Error => {
@@ -955,6 +1009,7 @@ impl<'a> BoardView<'a> {
                             since: agent.since,
                             machine: machine_name,
                             jump: agent.spot.as_ref().map(|spot| spot.jump.clone()),
+                            resolve: None,
                         });
                     }
                     State::Working => agents.push(AgentItem {
@@ -1013,6 +1068,7 @@ impl<'a> BoardView<'a> {
                             since: flow.since,
                             machine: machine_name,
                             jump: Some(flow.jump.clone()),
+                            resolve: None,
                         });
                     }
                     FlowStatus::WaitingInteractive => {
@@ -1032,6 +1088,7 @@ impl<'a> BoardView<'a> {
                             since: flow.since,
                             machine: machine_name,
                             jump: Some(flow.jump.clone()),
+                            resolve: None,
                         });
                     }
                     FlowStatus::ConfirmMerge => {
@@ -1045,6 +1102,7 @@ impl<'a> BoardView<'a> {
                             since: flow.since,
                             machine: machine_name,
                             jump: Some(flow.jump.clone()),
+                            resolve: None,
                         });
                     }
                     FlowStatus::Running | FlowStatus::StoppingForTakeOver => flows.push(FlowItem {
@@ -1092,6 +1150,7 @@ impl<'a> BoardView<'a> {
                         since: None,
                         machine: machine_name,
                         jump: pull.spot.as_ref().map(|spot| spot.jump.clone()),
+                        resolve: None,
                     });
                 } else {
                     pulls.push(PullItem {
@@ -1115,19 +1174,25 @@ impl<'a> BoardView<'a> {
                     since: None,
                     machine: machine_name,
                     jump: review.spot.as_ref().map(|spot| spot.jump.clone()),
+                    resolve: None,
                 });
             }
 
             for ask in &machine.asks {
+                let why = format!("{} — do: {}", ask.what, ask.action);
                 needs.push(NeedsItem {
                     kind: NeedsKind::Asked,
                     name: ask.project.as_str(),
                     place: ask.id.clone(),
-                    why_wide: format!("{} — do: {}", ask.what, ask.action),
-                    why_narrow: ask.what.clone(),
+                    why_wide: why.clone(),
+                    why_narrow: why,
                     since: ask.since,
                     machine: machine_name,
-                    jump: None,
+                    jump: Some(ask.jump.clone()),
+                    resolve: Some(NeedTarget {
+                        on: ask.on.clone(),
+                        id: ask.need_id,
+                    }),
                 });
             }
         }

@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 
-pub use model::{Board, Jump, State, Work};
+pub use model::{Board, Jump, NeedTarget, State, Work};
 
 use render::{
     FramePlan, LayoutMode, Notch, RowKind, Scroll, SectionPlan, draw_frame, layout_mode,
@@ -70,6 +70,7 @@ pub enum DashboardAction {
     None,
     Redraw,
     Jump(Jump),
+    ResolveNeed(NeedTarget),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +399,11 @@ impl Nav {
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
+            KeyCode::Char('d') => loaded.sections(self)[cur_idx]
+                .rows()
+                .get(self.rows[cur_idx])
+                .and_then(|row| row.resolve.clone())
+                .map_or(DashboardAction::None, DashboardAction::ResolveNeed),
             _ => DashboardAction::None,
         }
     }
@@ -511,7 +517,7 @@ impl DashboardPane {
         let follows = match action {
             DashboardAction::Redraw => true,
             DashboardAction::None => navigates(key.code),
-            DashboardAction::Jump(_) => false,
+            DashboardAction::Jump(_) | DashboardAction::ResolveNeed(_) => false,
         };
         if !follows {
             return action;

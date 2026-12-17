@@ -13,8 +13,8 @@ use crate::{icons, moonlight};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
-    PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
+    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedTarget, NeedsItem,
+    NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -86,6 +86,7 @@ pub(super) struct RenderedRow {
     pub segs: Vec<Seg>,
     harness: Option<Harness>,
     pub kind: RowKind,
+    pub resolve: Option<NeedTarget>,
 }
 
 impl RenderedRow {
@@ -94,6 +95,7 @@ impl RenderedRow {
             segs,
             harness: None,
             kind: RowKind::Decorative,
+            resolve: None,
         }
     }
 
@@ -102,6 +104,7 @@ impl RenderedRow {
             segs,
             harness: None,
             kind: RowKind::Passive,
+            resolve: None,
         }
     }
 
@@ -111,6 +114,7 @@ impl RenderedRow {
             segs,
             kind,
             harness: None,
+            resolve: None,
         }
     }
 
@@ -119,6 +123,7 @@ impl RenderedRow {
             segs,
             harness: None,
             kind: RowKind::Unfold(section),
+            resolve: None,
         }
     }
 }
@@ -668,7 +673,12 @@ pub(super) fn draw_frame(
     if area.height == 1 {
         return;
     }
-    draw_footer(buffer, area);
+    let focused_rows = plan.sections[focused.index()].rows();
+    let focused_at = rows[focused.index()].min(focused_rows.len().saturating_sub(1));
+    let can_resolve = focused_rows
+        .get(focused_at)
+        .is_some_and(|row| row.resolve.is_some());
+    draw_footer(buffer, area, can_resolve);
     if area.height == 2 {
         return;
     }
@@ -754,16 +764,36 @@ fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool) {
     let width = usize::from(area.width);
     let y = area.y + area.height - 1;
     let items: &[(&str, &str)] = if width >= 90 {
+        if can_resolve {
+            &[
+                ("Tab", " next section"),
+                ("Shift-Tab", " back"),
+                ("j/k", " move"),
+                ("Enter", " open"),
+                ("d", " done"),
+                ("g/G", " first/last"),
+                ("?", " keys"),
+            ]
+        } else {
+            &[
+                ("Tab", " next section"),
+                ("Shift-Tab", " back"),
+                ("j/k", " move"),
+                ("Enter", " open"),
+                ("g/G", " first/last"),
+                ("?", " keys"),
+            ]
+        }
+    } else if can_resolve {
         &[
-            ("Tab", " next section"),
-            ("Shift-Tab", " back"),
+            ("Tab", " section"),
             ("j/k", " move"),
             ("Enter", " open"),
-            ("g/G", " first/last"),
+            ("d", " done"),
             ("?", " keys"),
         ]
     } else {
@@ -1320,6 +1350,7 @@ fn format_needs_row(
         segs.push(Seg::new(format!("  {}", item.machine), mute()));
     }
     let mut row = RenderedRow::jumpable(segs, item.jump.clone());
+    row.resolve.clone_from(&item.resolve);
     if let NeedsKind::Flow(harness) = item.kind {
         row.harness = harness;
     }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{ProjectId, Role, ViewId, WorktreeId};
 use lune_protocol::said::Said;
 use luned::LocalWatch;
 use luned::log::{self, Process};
@@ -224,9 +224,34 @@ impl Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub on: Machine,
+    pub id: u32,
+    pub title: String,
+    pub go: Option<Pick>,
+}
+
+impl Ask {
+    fn entry(&self) -> Entry {
+        let mut entries = Vec::with_capacity(2);
+        if let Some(go) = &self.go {
+            entries.push(SubEntry::Pick("Go to orchestrator".to_owned(), go.clone()));
+        }
+        entries.push(SubEntry::Pick(
+            "Mark done".to_owned(),
+            Pick::Done {
+                on: self.on.clone(),
+                id: self.id,
+            },
+        ));
+        Entry::Sub(self.title.clone(), entries)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
     Reaching,
-    Reached { items: Vec<Item>, asks: Vec<String> },
+    Reached { items: Vec<Item>, asks: Vec<Ask> },
     Lost { why: String, items: Vec<Item> },
 }
 
@@ -234,28 +259,38 @@ fn waiting_in(items: &[Item]) -> usize {
     items.iter().map(Item::waiting).sum()
 }
 
-fn waiting_on(items: &[Item], asks: &[String]) -> usize {
+fn waiting_on(items: &[Item], asks: &[Ask]) -> usize {
     waiting_in(items) + asks.len()
 }
 
 #[must_use]
-pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
-    let far = host
-        .remotes
+pub fn asks_of(host: &luned::api::Host) -> Vec<Ask> {
+    let mut asks = asks_on(&Machine::Local, &host.needs, host.projects.as_ref());
+    for remote in &host.remotes {
+        if let Some(luned::api::remote::Reached::Host(far)) = &remote.reached
+            && let Ok(destination) = remote.destination.parse::<luned::Destination>()
+        {
+            let on = Machine::Remote(destination);
+            asks.extend(asks_on(&on, &far.needs, far.projects.as_ref()));
+        }
+    }
+    asks
+}
+
+fn asks_on(
+    on: &Machine,
+    needs: &[luned::api::Need],
+    projects: Option<&luned::api::Projects>,
+) -> Vec<Ask> {
+    needs
         .iter()
-        .filter_map(|remote| match &remote.reached {
-            Some(luned::api::remote::Reached::Host(far)) => Some(far.needs.as_slice()),
-            _ => None,
-        });
-    std::iter::once(host.needs.as_slice())
-        .chain(far)
-        .flatten()
         .map(|need| {
             let said = format!(
                 "{} needs you: {} — do: {}",
                 need.project, need.what, need.action
             );
-            said.chars()
+            let title = said
+                .chars()
                 .map(|character| {
                     if character.is_control() {
                         ' '
@@ -263,9 +298,75 @@ pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
                         character
                     }
                 })
-                .collect()
+                .collect();
+            let go = orchestrator_pick(on, &need.project, projects);
+            Ask {
+                on: on.clone(),
+                id: need.id,
+                title,
+                go,
+            }
         })
         .collect()
+}
+
+fn orchestrator_pick(
+    on: &Machine,
+    project_name: &str,
+    projects: Option<&luned::api::Projects>,
+) -> Option<Pick> {
+    let kept = match projects.and_then(|listed| listed.held.as_ref()) {
+        Some(luned::api::projects::Held::Kept(kept)) => kept.projects.as_slice(),
+        Some(luned::api::projects::Held::Unkept(_)) | None => return None,
+    };
+    let opens = |folder: &str| matches!(on, Machine::Local).then(|| PathBuf::from(folder));
+    let wanted = if project_name == luned::needs::MAIN {
+        Role::MainOrchestrator
+    } else {
+        Role::ProjectOrchestrator
+    };
+    let matched = kept.iter().find_map(|project| {
+        if wanted == Role::ProjectOrchestrator && project.name != project_name {
+            return None;
+        }
+        let project_id = ProjectId::of(project.id)?;
+        let worktrees = project.worktrees()?;
+        worktrees.iter().find_map(|worktree| {
+            let worktree_id = WorktreeId::of(worktree.id)?;
+            let terminal = worktree.terminals.iter().find(|it| {
+                it.role
+                    .and_then(|raw| Role::of_api(raw).ok().flatten())
+                    .is_some_and(|role| role == wanted)
+            })?;
+            let view_id = ViewId::of(terminal.id)?;
+            Some(Pick::Go {
+                going: Goes {
+                    on: on.clone(),
+                    project: project_id,
+                    worktree: worktree_id,
+                    view: Some(view_id),
+                },
+                opens: opens(&worktree.folder),
+            })
+        })
+    });
+    if matched.is_some() {
+        return matched;
+    }
+    kept.iter().find_map(|project| {
+        let project_id = ProjectId::of(project.id)?;
+        let worktree = project.worktrees()?.first()?;
+        let worktree_id = WorktreeId::of(worktree.id)?;
+        Some(Pick::Go {
+            going: Goes {
+                on: on.clone(),
+                project: project_id,
+                worktree: worktree_id,
+                view: None,
+            },
+            opens: opens(&worktree.folder),
+        })
+    })
 }
 
 impl Shown {
@@ -325,7 +426,7 @@ impl Shown {
                 (items.as_slice(), false)
             }
             Shown::Reached { items, asks } => {
-                entries.extend(asks.iter().cloned().map(Entry::Line));
+                entries.extend(asks.iter().map(Ask::entry));
                 if !asks.is_empty() {
                     entries.push(Entry::Gap);
                 }
@@ -401,6 +502,7 @@ pub enum DisabledSubEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
     Go { going: Goes, opens: Option<PathBuf> },
+    Done { on: Machine, id: u32 },
     Retry,
     ClearError,
     Quit,
@@ -412,6 +514,10 @@ impl Pick {
     pub fn key(&self) -> String {
         match self {
             Pick::Go { going, .. } => going.said().trim_end().to_owned(),
+            Pick::Done { on, id } => match on {
+                Machine::Local => format!("done:here:{id}"),
+                Machine::Remote(destination) => format!("done:{destination}:{id}"),
+            },
             Pick::Retry => "retry".to_owned(),
             Pick::ClearError => "clear-error".to_owned(),
             Pick::Quit => "quit".to_owned(),
@@ -672,7 +778,7 @@ fn watch(
             Moment::now(),
         );
         let mut link = Link::Reaching;
-        let mut asks: Vec<String> = Vec::new();
+        let mut asks: Vec<Ask> = Vec::new();
         let mut told: Option<Shown> = None;
         loop {
             let now = Moment::now();
@@ -749,6 +855,27 @@ fn go(
             Err(why) => report_error(&feedback, &why),
         },
         Err(error) => report_error(&feedback, &format!("could not reach open lune: {error}")),
+    });
+}
+
+fn mark_done(folder: PathBuf, on: Machine, id: u32, feedback: Feedback) {
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            report_error(
+                &feedback,
+                &format!("the tray is busy: {busy}; try clicking again in a moment"),
+            );
+            return;
+        }
+    };
+    slot.run(move || {
+        let result = crate::reach::Luned::at(&folder, &on, crate::reach::ANSWER)
+            .and_then(|mut luned| luned.need_done(id));
+        match result {
+            Ok(_) => feedback(None),
+            Err(why) => report_error(&feedback, &format!("could not mark need {id} done: {why}")),
+        }
     });
 }
 
@@ -1500,6 +1627,10 @@ mod mac {
                 let feedback: Feedback = Arc::new(tell_error);
                 super::go(folder, going, opens, activate, open, feedback);
             }
+            Some(Pick::Done { on, id }) => {
+                let feedback: Feedback = Arc::new(tell_error);
+                super::mark_done(folder, on, id, feedback);
+            }
             Some(Pick::Retry) => reconnect.now(),
             Some(Pick::ClearError) => {
                 BAR.with_borrow_mut(|bar| {
@@ -1853,6 +1984,11 @@ mod linux {
                     let error = self.error.clone();
                     let feedback: Feedback = Arc::new(move |message| error.set(message));
                     super::go(self.folder.clone(), going, opens, || Ok(()), open, feedback);
+                }
+                Pick::Done { on, id } => {
+                    let error = self.error.clone();
+                    let feedback: Feedback = Arc::new(move |message| error.set(message));
+                    super::mark_done(self.folder.clone(), on, id, feedback);
                 }
                 Pick::Retry => self.reconnect.now(),
                 Pick::ClearError => {
@@ -2520,13 +2656,21 @@ mod tests {
         );
         assert!(shown.badge().needs_attention());
 
-        let asked = "elo needs you: a login — do: gh auth login".to_owned();
+        let asked = Ask {
+            on: Machine::Local,
+            id: 7,
+            title: "elo needs you: a login — do: gh auth login".to_owned(),
+            go: Some(Pick::Go {
+                going: goes(1),
+                opens: None,
+            }),
+        };
         let shown = Shown::Reached {
             items: items.clone(),
             asks: vec![asked.clone()],
         };
         assert_eq!(shown.title().as_deref(), Some("4"), "an open need counts");
-        assert_eq!(titles(&shown.entries())[..2], [asked.as_str(), "─"]);
+        assert_eq!(titles(&shown.entries())[..2], [asked.title.as_str(), "─"]);
         let shown = Shown::Reached {
             items: Vec::new(),
             asks: vec![asked],
@@ -2813,6 +2957,130 @@ mod tests {
             Entry::Pick("Clear error".to_owned(), Pick::ClearError)
         );
         assert_eq!(keys(&entries), ["clear-error", "quit"]);
+    }
+
+    #[test]
+    fn asks_of_builds_orchestrator_and_mark_done_submenus_for_local_and_remote_needs() {
+        let project_orch = luned::api::Terminal {
+            id: 22,
+            folder: "/w/lune/main".to_owned(),
+            role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
+            ..luned::api::Terminal::default()
+        };
+        let local_project = luned::api::Project {
+            id: 2,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
+                id: 20,
+                name: "main".to_owned(),
+                folder: "/w/lune/main".to_owned(),
+                terminals: vec![project_orch],
+                ..luned::api::Worktree::default()
+            })),
+            ..luned::api::Project::default()
+        };
+        let far_host = luned::api::remote::Host {
+            needs: vec![luned::api::Need {
+                id: 5,
+                project: "main".to_owned(),
+                what: "disk full".to_owned(),
+                action: "clean /tmp".to_owned(),
+                since: None,
+            }],
+            ..luned::api::remote::Host::default()
+        };
+        let host = luned::api::Host {
+            projects: Some(luned::api::Projects {
+                held: Some(luned::api::projects::Held::Kept(
+                    luned::api::projects::Kept {
+                        projects: vec![local_project],
+                        version: None,
+                    },
+                )),
+            }),
+            needs: vec![luned::api::Need {
+                id: 3,
+                project: "lune".to_owned(),
+                what: "token expired".to_owned(),
+                action: "gh auth login".to_owned(),
+                since: None,
+            }],
+            remotes: vec![luned::api::Remote {
+                destination: "devbox".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(far_host)),
+            }],
+            ..luned::api::Host::default()
+        };
+
+        let asks = asks_of(&host);
+        assert_eq!(asks.len(), 2);
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks,
+        };
+        assert_eq!(shown.title().as_deref(), Some("2"));
+        let entries = shown.entries();
+        let Entry::Sub(local_title, local_inside) = &entries[0] else {
+            panic!("local ask must be an enabled submenu");
+        };
+        assert_eq!(
+            local_title,
+            "lune needs you: token expired — do: gh auth login"
+        );
+        assert_eq!(local_inside.len(), 2);
+        assert_eq!(
+            local_inside[0],
+            SubEntry::Pick(
+                "Go to orchestrator".to_owned(),
+                Pick::Go {
+                    going: Goes {
+                        on: Machine::Local,
+                        project: ProjectId::of(2).expect("project id"),
+                        worktree: WorktreeId::of(20).expect("worktree id"),
+                        view: Some(ViewId::of(22).expect("view id")),
+                    },
+                    opens: Some(PathBuf::from("/w/lune/main")),
+                }
+            )
+        );
+        assert_eq!(
+            local_inside[1],
+            SubEntry::Pick(
+                "Mark done".to_owned(),
+                Pick::Done {
+                    on: Machine::Local,
+                    id: 3,
+                }
+            )
+        );
+
+        let Entry::Sub(remote_title, remote_inside) = &entries[1] else {
+            panic!("remote ask must be an enabled submenu");
+        };
+        assert_eq!(remote_title, "main needs you: disk full — do: clean /tmp");
+        assert_eq!(
+            remote_inside,
+            &[SubEntry::Pick(
+                "Mark done".to_owned(),
+                Pick::Done {
+                    on: Machine::Remote("devbox".parse().expect("valid destination")),
+                    id: 5,
+                }
+            )]
+        );
+        assert_ne!(
+            Pick::Done {
+                on: Machine::Local,
+                id: 3,
+            }
+            .key(),
+            Pick::Done {
+                on: Machine::Remote("devbox".parse().expect("valid destination")),
+                id: 3,
+            }
+            .key()
+        );
     }
 
     #[test]

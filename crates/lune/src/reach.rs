@@ -20,10 +20,10 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
-    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
-    answer_request, waiting_response,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest,
+    NeedDoneResponse, On, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -585,6 +585,14 @@ impl Luned {
                 |daemon, patience| async move { daemon.unwatch_review(patience, request).await },
             )?;
         Ok(reply.removed)
+    }
+
+    pub fn need_done(&mut self, id: u32) -> Result<NeedDoneResponse, String> {
+        let request = NeedDoneRequest {
+            id,
+            on: self.asked_on(),
+        };
+        self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {
