@@ -64,7 +64,7 @@ targets:
         GENERATE_INFOPLIST_FILE: true
         TEST_TARGET_NAME: Lune
 schemes:
-  ChatVerification:
+  Lune:
     build:
       targets:
         Lune: all
