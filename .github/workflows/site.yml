@@ -1,6 +1,10 @@
 name: site
 
 on:
+  pull_request:
+    paths:
+      - site/**
+      - .github/workflows/site.yml
   push:
     branches: [main]
     paths:
@@ -15,7 +19,7 @@ env:
 
 concurrency:
   group: site-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   validate:
