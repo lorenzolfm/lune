@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, ReviewSkills, StepAt};
 use lune_protocol::forwards::Port;
 use lune_protocol::git::Changed;
-use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
+use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber};
 use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::telemetry::{
     AgentTelemetry, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
@@ -36,6 +36,7 @@ use crate::update;
 pub const ROWS: u16 = 1;
 
 const MOON: &str = "☾";
+const AWAY: &str = "☾ AWAY";
 const PILL_LEFT: &str = "\u{e0b6}";
 const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
@@ -79,9 +80,6 @@ pub struct PullRequestInfo {
     pub number: PullNumber,
     pub link: Option<Link>,
     pub state: PullRequestState,
-    pub verdict: Option<Verdict>,
-    pub conflicting: bool,
-    pub stale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,15 +93,6 @@ pub enum IssueSource {
 }
 
 impl IssueSource {
-    #[cfg(test)]
-    #[must_use]
-    pub fn label(&self) -> String {
-        match self {
-            IssueSource::GitHub { number, .. } => number.to_string(),
-            IssueSource::Linear(page) => page.key().to_string(),
-        }
-    }
-
     #[must_use]
     pub fn link(&self) -> Option<PageLink> {
         match self {
@@ -113,15 +102,6 @@ impl IssueSource {
                 .as_ref()
                 .map(|repository| PageLink::GitHub(Link::issue(repository.clone(), *number))),
             IssueSource::Linear(page) => Some(PageLink::Linear(page.clone())),
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub const fn colour(&self) -> Color {
-        match self {
-            IssueSource::GitHub { state, .. } => indicators::issue_colour(*state),
-            IssueSource::Linear(_) => indicators::LINEAR_ISSUE_COLOUR,
         }
     }
 
@@ -143,21 +123,9 @@ pub struct IssueInfo {
 }
 
 impl IssueInfo {
-    #[cfg(test)]
-    #[must_use]
-    pub fn label(&self) -> String {
-        self.source.label()
-    }
-
     #[must_use]
     pub fn link(&self) -> Option<PageLink> {
         self.source.link()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub const fn colour(&self) -> Color {
-        self.source.colour()
     }
 
     #[must_use]
@@ -626,14 +594,19 @@ pub fn draw(
 
     let built = fit(snapshot, inner, spinner_frame, wall);
     if built.needed_width() > inner {
-        let fallback = if snapshot.away { "☾ AWAY" } else { MOON };
-        let minimal = cut(fallback, inner);
+        let minimal = match snapshot.away {
+            false => MOON,
+            true if width >= AWAY.width() => AWAY,
+            true if width >= "AWAY".width() => "AWAY",
+            true => "!",
+        };
+        let pad = pad.min(width - minimal.width());
         let style = luneta_style(snapshot);
         buffer.set_stringn(
             area.x + u16::try_from(pad).unwrap_or(0),
             area.y,
             minimal,
-            inner,
+            width - pad,
             style,
         );
         return (Spots::default(), Cadence::default());
@@ -824,13 +797,8 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mode = snapshot.focus.mode();
-    let style = luneta_style(snapshot);
-    let mut spans = vec![Span::styled(MOON, style)];
-    if snapshot.away {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("AWAY", style));
-    }
-    spans.push(Span::raw(" "));
+    let label = if snapshot.away { AWAY } else { MOON };
+    let mut spans = vec![Span::styled(label, luneta_style(snapshot)), Span::raw(" ")];
     spans.extend(mode.pill());
     if mode == Mode::Locked && policy.tier().show_lock_hint() {
         let key = menu::Label::Key(actions::LOCK.0, actions::LOCK.1);
@@ -981,7 +949,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
-        spans.extend(indicators::pull_request_spans(pr.number, pr.state));
+        spans.extend(pr.state.badge(pr.number));
         let end = spans_width(&spans);
         let width =
             NonZeroUsize::new(end - start).expect("a pull request number has positive width");
@@ -989,12 +957,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone().into()));
         }
         if policy.tier().show_pr_marks() {
-            if let Some(verdict) = pr.verdict {
-                spans.push(indicators::verdict_mark(verdict, pr.stale));
-            }
-            if pr.conflicting {
-                spans.push(indicators::conflict_mark(pr.stale));
-            }
+            spans.extend(pr.state.marks());
         }
     }
     if policy.tier().show_issue()
@@ -1506,6 +1469,8 @@ fn cut(text: &str, room: usize) -> String {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use crate::indicators::PullChecks;
+    use lune_protocol::github::Verdict;
     use lune_protocol::telemetry::AgentUsage;
 
     use super::*;
@@ -1573,10 +1538,11 @@ mod tests {
                 pull_request: Some(PullRequestInfo {
                     number: PullNumber::of(334).unwrap(),
                     link: Link::parse("https://github.com/lorenzolfm/lune/pull/334"),
-                    state: PullRequestState::Open,
-                    verdict: Some(Verdict::Passing),
-                    conflicting: false,
-                    stale: false,
+                    state: PullRequestState::Open(PullChecks {
+                        verdict: Some(Verdict::Passing),
+                        conflicting: false,
+                        stale: false,
+                    }),
                 }),
                 issue: Some(IssueInfo {
                     source: IssueSource::GitHub {
@@ -2706,11 +2672,18 @@ mod tests {
         let row = row_text(&buffer, wide);
         assert!(row.contains("☾ AWAY "), "{row}");
 
-        let narrow = Rect::new(0, 0, 10, 1);
-        let mut narrow_buf = Buffer::empty(narrow);
-        draw(&mut narrow_buf, narrow, &snapshot, SpinnerFrame::REST, wall);
-        let narrow_row = row_text(&narrow_buf, narrow);
-        assert!(narrow_row.contains("☾ AWAY"), "{narrow_row}");
+        for width in 1..=10 {
+            let narrow = Rect::new(0, 0, width, 1);
+            let mut narrow_buf = Buffer::empty(narrow);
+            draw(&mut narrow_buf, narrow, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&narrow_buf, narrow);
+            let expected = match width {
+                1..=3 => "!",
+                4..=5 => "AWAY",
+                _ => "☾ AWAY",
+            };
+            assert!(row.contains(expected), "width={width}: {row}");
+        }
 
         snapshot.away = false;
         let mut connected = Buffer::empty(wide);
@@ -2725,22 +2698,27 @@ mod tests {
         let pr_link =
             PageLink::GitHub(Link::parse("https://github.com/lorenzolfm/lune/pull/334").unwrap());
 
+        let checks = PullChecks {
+            verdict: None,
+            conflicting: false,
+            stale: false,
+        };
         for (state, expected_badge) in [
             (
-                PullRequestState::Open,
+                PullRequestState::Open(checks),
                 format!("{}334", icons::PULL_REQUEST),
             ),
             (
-                PullRequestState::Draft,
-                format!("{}334◌", icons::PULL_REQUEST),
+                PullRequestState::Draft(checks),
+                format!("{}◌334", icons::PULL_REQUEST),
             ),
             (
                 PullRequestState::Merged,
-                format!("{}334✓", icons::PULL_REQUEST),
+                format!("{}✓334", icons::PULL_REQUEST),
             ),
             (
                 PullRequestState::Closed,
-                format!("{}334×", icons::PULL_REQUEST),
+                format!("{}×334", icons::PULL_REQUEST),
             ),
         ] {
             let mut snapshot = full_snapshot(wall);
@@ -2752,22 +2730,23 @@ mod tests {
                 .as_mut()
                 .unwrap();
             pr.state = state;
-            pr.verdict = None;
-            pr.conflicting = false;
-            pr.stale = false;
 
             let mut buffer = Buffer::empty(area);
             let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
             let row = row_text(&buffer, area);
             assert!(row.contains(&format!(" {expected_badge} ")), "{row}");
             let start = row.find(&expected_badge).unwrap();
-            let last_col =
-                u16::try_from(row[..start].width() + expected_badge.width() - 1).unwrap();
-            assert_eq!(
-                spots.at(ratatui::layout::Position::new(last_col, 0)),
-                Some(&pr_link),
-                "PR link spot covers state marker for {state:?}"
-            );
+            let first = row[..start].width();
+            for col in first..first + expected_badge.width() {
+                assert_eq!(
+                    spots.at(ratatui::layout::Position::new(
+                        u16::try_from(col).unwrap(),
+                        0
+                    )),
+                    Some(&pr_link),
+                    "PR link covers badge for {state:?}"
+                );
+            }
         }
 
         let mut snapshot = full_snapshot(wall);
@@ -2778,10 +2757,11 @@ mod tests {
             .pull_request
             .as_mut()
             .unwrap();
-        pr.state = PullRequestState::Open;
-        pr.verdict = Some(Verdict::Failing);
-        pr.conflicting = true;
-        pr.stale = true;
+        pr.state = PullRequestState::Open(PullChecks {
+            verdict: Some(Verdict::Failing),
+            conflicting: true,
+            stale: true,
+        });
 
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);

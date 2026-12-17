@@ -1,4 +1,4 @@
-use lune_protocol::github::{IssueNumber, IssueState, PullNumber, Verdict};
+use lune_protocol::github::{IssueNumber, IssueState, PullNumber, PullRequest, State, Verdict};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
@@ -9,81 +9,77 @@ pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
 const STALE_SUFFIX: &str = "~";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PullChecks {
+    pub verdict: Option<Verdict>,
+    pub conflicting: bool,
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullRequestState {
-    Open,
-    Draft,
+    Open(PullChecks),
+    Draft(PullChecks),
     Merged,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "closed pull requests are filtered before display but modeled in the shared state enum"
-        )
-    )]
     Closed,
 }
 
 impl PullRequestState {
-    #[must_use]
-    pub const fn colour(self) -> Color {
-        match self {
-            PullRequestState::Open => moonlight::GREEN,
-            PullRequestState::Draft => moonlight::MUTE,
-            PullRequestState::Merged => moonlight::MAUVE,
-            PullRequestState::Closed => moonlight::RED,
+    pub fn of(pull: &PullRequest) -> Self {
+        match pull.state {
+            State::Open { draft, .. } => {
+                let checks = PullChecks {
+                    verdict: pull.verdict(),
+                    conflicting: pull.has_conflicts(),
+                    stale: pull.stale,
+                };
+                if draft {
+                    Self::Draft(checks)
+                } else {
+                    Self::Open(checks)
+                }
+            }
+            State::Merged => Self::Merged,
+            State::Closed => Self::Closed,
         }
     }
 
-    #[must_use]
-    pub const fn marker(self) -> &'static str {
-        match self {
-            PullRequestState::Open => "",
-            PullRequestState::Draft => "◌",
-            PullRequestState::Merged => "✓",
-            PullRequestState::Closed => "×",
-        }
+    pub fn badge(self, number: PullNumber) -> impl Iterator<Item = Span<'static>> {
+        let (colour, marker) = match self {
+            Self::Open(_) => (moonlight::GREEN, None),
+            Self::Draft(_) => (moonlight::MUTE, Some("◌")),
+            Self::Merged => (moonlight::MAUVE, Some("✓")),
+            Self::Closed => (moonlight::RED, Some("×")),
+        };
+        let style = Style::new().fg(colour);
+        std::iter::once(Span::styled(icons::PULL_REQUEST, style))
+            .chain(marker.map(|mark| Span::styled(mark, style)))
+            .chain(std::iter::once(Span::styled(
+                number.get().to_string(),
+                Style::new().fg(moonlight::MUTE),
+            )))
     }
-}
 
-#[must_use]
-pub fn pull_request_spans(number: PullNumber, state: PullRequestState) -> Vec<Span<'static>> {
-    let colour = state.colour();
-    let marker = state.marker();
-    let mut spans = Vec::with_capacity(if marker.is_empty() { 2 } else { 3 });
-    spans.push(Span::styled(icons::PULL_REQUEST, Style::new().fg(colour)));
-    spans.push(Span::styled(
-        number.get().to_string(),
-        Style::new().fg(moonlight::MUTE),
-    ));
-    if !marker.is_empty() {
-        spans.push(Span::styled(marker, Style::new().fg(colour)));
-    }
-    spans
-}
-
-#[must_use]
-pub const fn issue_colour(state: IssueState) -> Color {
-    match state {
-        IssueState::Open => moonlight::GREEN,
-        IssueState::Closed => moonlight::MAUVE,
-    }
-}
-
-#[must_use]
-pub const fn issue_marker(state: IssueState) -> &'static str {
-    match state {
-        IssueState::Open => "",
-        IssueState::Closed => "✓",
+    pub fn marks(self) -> impl Iterator<Item = Span<'static>> {
+        let (verdict, conflict) = match self {
+            Self::Open(checks) | Self::Draft(checks) => (
+                checks
+                    .verdict
+                    .map(|verdict| verdict_mark(verdict, checks.stale)),
+                checks.conflicting.then(|| conflict_mark(checks.stale)),
+            ),
+            Self::Merged | Self::Closed => (None, None),
+        };
+        verdict.into_iter().chain(conflict)
     }
 }
 
 #[must_use]
 pub fn github_issue_span(number: IssueNumber, state: IssueState) -> Span<'static> {
-    let marker = issue_marker(state);
-    Span::styled(
-        format!("{number}{marker}"),
-        Style::new().fg(issue_colour(state)),
-    )
+    let (colour, marker) = match state {
+        IssueState::Open => (moonlight::GREEN, ""),
+        IssueState::Closed => (moonlight::MAUVE, "✓"),
+    };
+    Span::styled(format!("{number}{marker}"), Style::new().fg(colour))
 }
 
 #[must_use]
@@ -92,7 +88,7 @@ pub fn linear_issue_span(key: impl Into<String>) -> Span<'static> {
 }
 
 #[must_use]
-pub const fn stale_style() -> Style {
+const fn stale_style() -> Style {
     Style::new()
         .fg(moonlight::MUTE)
         .add_modifier(Modifier::DIM)
@@ -100,25 +96,20 @@ pub const fn stale_style() -> Style {
 }
 
 #[must_use]
-pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    let shape = match verdict {
-        Verdict::Failing => "✗",
-        Verdict::Pending => "●",
-        Verdict::Passing => "✓",
+fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
+    let (shape, colour) = match verdict {
+        Verdict::Failing => ("✗", moonlight::RED),
+        Verdict::Pending => ("●", moonlight::BLUE),
+        Verdict::Passing => ("✓", moonlight::GREEN),
     };
     if stale {
         return Span::styled(format!("{shape}{STALE_SUFFIX}"), stale_style());
     }
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => moonlight::BLUE,
-        Verdict::Passing => moonlight::GREEN,
-    };
     Span::styled(shape, Style::new().fg(colour))
 }
 
 #[must_use]
-pub fn conflict_mark(stale: bool) -> Span<'static> {
+fn conflict_mark(stale: bool) -> Span<'static> {
     if stale {
         return Span::styled(format!("≠{STALE_SUFFIX}"), stale_style());
     }
@@ -133,20 +124,31 @@ mod tests {
     fn pull_request_states_emit_distinct_non_color_markers() {
         let number = PullNumber::of(42).expect("valid pull number");
         let text = |state: PullRequestState| -> String {
-            pull_request_spans(number, state)
-                .into_iter()
+            state
+                .badge(number)
+                .chain(state.marks())
                 .map(|span| span.content.into_owned())
                 .collect()
         };
-        let open = text(PullRequestState::Open);
-        let draft = text(PullRequestState::Draft);
-        let merged = text(PullRequestState::Merged);
-        let closed = text(PullRequestState::Closed);
-
-        assert_eq!(open, format!("{}42", icons::PULL_REQUEST));
-        assert_eq!(draft, format!("{}42◌", icons::PULL_REQUEST));
-        assert_eq!(merged, format!("{}42✓", icons::PULL_REQUEST));
-        assert_eq!(closed, format!("{}42×", icons::PULL_REQUEST));
+        let checks = PullChecks {
+            verdict: None,
+            conflicting: false,
+            stale: false,
+        };
+        let passing = PullChecks {
+            verdict: Some(Verdict::Passing),
+            ..checks
+        };
+        let icon = icons::PULL_REQUEST;
+        assert_eq!(text(PullRequestState::Open(checks)), format!("{icon}42"));
+        assert_eq!(text(PullRequestState::Draft(checks)), format!("{icon}◌42"));
+        assert_eq!(text(PullRequestState::Merged), format!("{icon}✓42"));
+        assert_eq!(text(PullRequestState::Closed), format!("{icon}×42"));
+        assert_eq!(text(PullRequestState::Open(passing)), format!("{icon}42✓"));
+        assert_eq!(
+            text(PullRequestState::Draft(passing)),
+            format!("{icon}◌42✓")
+        );
     }
 
     #[test]

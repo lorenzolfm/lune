@@ -24,12 +24,11 @@ use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
-#[cfg(test)]
-use lune_protocol::github::IssueState;
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, Mergeability, ParsedIssues, ParsedPullRequests,
-    PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests, PullRequest,
 };
+#[cfg(test)]
+use lune_protocol::github::{IssueState, Mergeability, State, Verdict};
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
@@ -77,7 +76,7 @@ use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
 #[cfg(test)]
 use crate::indicators::LINEAR_ISSUE_COLOUR;
-use crate::indicators::{self, PullRequestState};
+use crate::indicators::PullRequestState;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -1576,18 +1575,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
     number: Attached<github::PullNumber>,
-    state: NumberedState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NumberedState {
-    Open {
-        draft: bool,
-        checks: Option<Verdict>,
-        conflicting: bool,
-        stale: bool,
-    },
-    Merged,
+    state: PullRequestState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1651,14 +1639,6 @@ impl Numbered {
 
     fn link(&self) -> Option<Link> {
         self.number.link()
-    }
-
-    fn state(&self) -> PullRequestState {
-        match self.state {
-            NumberedState::Open { draft: false, .. } => PullRequestState::Open,
-            NumberedState::Open { draft: true, .. } => PullRequestState::Draft,
-            NumberedState::Merged => PullRequestState::Merged,
-        }
     }
 }
 
@@ -13115,24 +13095,10 @@ fn build_worktree_status(
     let pull_request = co
         .as_ref()
         .and_then(|checkout| checkout.pull_request.as_ref())
-        .map(|pr| {
-            let (verdict, conflicting, stale) = match pr.state {
-                NumberedState::Open {
-                    checks,
-                    conflicting,
-                    stale,
-                    ..
-                } => (checks, conflicting, stale),
-                NumberedState::Merged => (None, false, false),
-            };
-            statusbar::PullRequestInfo {
-                number: pr.number(),
-                link: pr.link(),
-                state: pr.state(),
-                verdict,
-                conflicting,
-                stale,
-            }
+        .map(|pr| statusbar::PullRequestInfo {
+            number: pr.number(),
+            link: pr.link(),
+            state: pr.state,
         });
     let issue = co
         .as_ref()
@@ -13567,20 +13533,10 @@ fn checkout(
 }
 
 fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
-    let state = match pull_request.state {
-        State::Open {
-            draft,
-            checks,
-            mergeability,
-        } => NumberedState::Open {
-            draft,
-            checks: checks.and_then(|it| it.verdict()),
-            conflicting: mergeability.is_some_and(Mergeability::is_conflicting),
-            stale: pull_request.stale,
-        },
-        State::Merged => NumberedState::Merged,
-        State::Closed => return None,
-    };
+    let state = PullRequestState::of(pull_request);
+    if state == PullRequestState::Closed {
+        return None;
+    }
     let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
 }
@@ -14452,23 +14408,14 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let pr_spans = indicators::pull_request_spans(numbered.number(), numbered.state());
-            let pr_width: usize = pr_spans.iter().map(Span::width).sum();
-            let columns = start..start + pr_width;
-            numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
-            spans.extend(pr_spans);
-            if let NumberedState::Open {
-                checks,
-                conflicting,
-                stale,
-                ..
-            } = numbered.state
-            {
-                spans.extend(checks.map(|checks| indicators::verdict_mark(checks, stale)));
-                if conflicting {
-                    spans.push(indicators::conflict_mark(stale));
-                }
-            }
+            spans.extend(numbered.state.badge(numbered.number()));
+            let end: usize = spans.iter().map(Span::width).sum();
+            numbers.extend(
+                numbered
+                    .link()
+                    .map(|link| (start..end, PageLink::from(link))),
+            );
+            spans.extend(numbered.state.marks());
         }
         if let Some(issue) = checkout.issue.as_ref().filter(|_| keeps.issue()) {
             spans.push(Span::raw(" "));
@@ -18987,8 +18934,8 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126",
-                "       handoff-eng-1… \u{e728}4321✓ !",
-                "       fold \u{e728}7◌",
+                "       handoff-eng-1… \u{e728}✓4321 !",
+                "       fold \u{e728}◌7",
                 "       old",
             ]
         );
@@ -19445,11 +19392,11 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126✗",
-                "       fold \u{e728}7◌●",
+                "       fold \u{e728}◌7●",
                 "       handoff-eng-112… \u{e728}4321✓",
                 "       none \u{e728}8",
                 "       old \u{e728}9",
-                "       gone \u{e728}10✓",
+                "       gone \u{e728}✓10",
                 "       late \u{e728}11●~",
             ]
         );
@@ -19572,9 +19519,9 @@ mod tests {
                 "       main \u{e728}126✓≠",
                 "       fail \u{e728}7✗≠",
                 "       wait \u{e728}4321●≠",
-                "       draft \u{e728}8◌≠",
+                "       draft \u{e728}◌8≠",
                 "       clean \u{e728}9✓",
-                "       gone \u{e728}10✓",
+                "       gone \u{e728}✓10",
                 "       late \u{e728}11✓~≠~",
             ]
         );
@@ -20851,7 +20798,7 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321✓"));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}✓4321"));
             assert!(
                 number_spot(&drawn, 21).is_empty(),
                 "a draft's number is shed so its long branch shows whole"
@@ -22401,12 +22348,19 @@ mod tests {
         assert_eq!(wt.git_status, "!⇕");
         assert_eq!(wt.changed, Changed::new(14, 5));
         assert_eq!(
-            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
-            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.state)),
+            Some((
+                github::PullNumber::of(334).unwrap(),
+                PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: Some(Verdict::Passing),
+                    conflicting: false,
+                    stale: false
+                })
+            ))
         );
         let issue = wt.issue.as_ref().unwrap();
-        assert_eq!(issue.label(), "#1018");
-        assert_eq!(issue.colour(), moonlight::GREEN);
+        assert_eq!(issue.span().content, "#1018");
+        assert_eq!(issue.span().style.fg, Some(moonlight::GREEN));
         assert_eq!(issue.others, github::Others::new(2).unwrap());
         assert_eq!(
             issue.link(),
@@ -30122,12 +30076,11 @@ mod tests {
                     number: github::PullNumber::of(246).unwrap(),
                     repository: None,
                 },
-                state: NumberedState::Open {
-                    draft: false,
-                    checks,
+                state: PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: checks,
                     conflicting: false,
                     stale: false,
-                },
+                }),
             }),
             issue: None,
         }
@@ -30387,7 +30340,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
+    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_check_verdicts() {
         for (checks, shape, colour) in [
             (Verdict::Passing, "✓", moonlight::GREEN),
             (Verdict::Failing, "✗", moonlight::RED),
