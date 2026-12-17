@@ -21,7 +21,7 @@ struct LuneApp: App {
                         Tab("Inbox", systemImage: "tray") {
                             InboxView(model: model)
                         }
-                        .badge(model.inbox.filter(\.waits).count)
+                        .badge(model.inbox.filter(\.waits).count + model.flows.count)
                         Tab("Tree", systemImage: "list.bullet.indent") {
                             TreeView(model: model)
                         }
