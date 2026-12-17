@@ -4967,6 +4967,7 @@ osc_7501_app = "opencode"
             remote_port: lune_protocol::forwards::Port::new(3000).unwrap(),
             process_name: None,
             terminal: None,
+            health: crate::forwards::ForwardHealth::Healthy,
         };
         core.send(Command::Forwards(ForwardsSnapshot::new(
             ForwardsRevision::new(2).unwrap(),
