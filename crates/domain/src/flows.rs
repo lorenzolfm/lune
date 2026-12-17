@@ -6371,6 +6371,11 @@ impl FlowRun {
     }
 
     #[must_use]
+    pub fn is_ship(&self) -> bool {
+        matches!(self.context, FlowContext::Ship)
+    }
+
+    #[must_use]
     pub fn review(&self) -> Option<&ReviewContext> {
         match &self.context {
             FlowContext::Review(review) => Some(review.context()),

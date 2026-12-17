@@ -297,7 +297,14 @@ pub async fn serve(
         log::say(why);
     }
     let (wake_owns, owns_woken) = mpsc::sync_channel(1);
-    let layouts = layouts::start(core.clone(), store, wake_owns.clone(), SWEEP)?;
+    let saved_flows = flows::open();
+    let layouts = layouts::start(
+        core.clone(),
+        store,
+        &saved_flows.ship_steps(),
+        wake_owns.clone(),
+        SWEEP,
+    )?;
     projects::follow(
         core.clone(),
         layouts.clone(),
@@ -342,7 +349,12 @@ pub async fn serve(
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(
+        saved_flows,
+        core.clone(),
+        layouts.clone(),
+        wake_github_flows,
+    )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;

@@ -41,7 +41,7 @@ use crate::api;
 use crate::core;
 use crate::github::{self, quota};
 use crate::journal::{self, Kind, Noted};
-use crate::layouts::{self, Home, Rooted};
+use crate::layouts::{self, FlowOpen, Home, Rooted};
 use crate::log;
 use crate::panics::{self, Panicked};
 use crate::projects::Revision;
@@ -467,7 +467,17 @@ pub fn control(
     unreachable!("second takeover attempt always carries resolved agy auth")
 }
 
-pub fn start(
+#[must_use]
+pub(crate) fn open() -> Loaded {
+    let (store, warning) = FlowStore::open();
+    if let Some(why) = warning {
+        log::say(&why);
+    }
+    loaded(store)
+}
+
+pub(crate) fn start(
+    saved: Loaded,
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
@@ -478,17 +488,14 @@ pub fn start(
         commands: send.clone(),
         watched: Arc::clone(&watched),
     };
-    let (store, store_warning) = FlowStore::open();
-    if let Some(why) = store_warning {
-        log::say(&why);
-    }
     let stamped_config = config::load_with_stamp();
     log_config_warnings(&stamped_config.loaded.warnings);
     let Loaded {
+        store,
         mut registry,
         warning: load_warning,
         persist_blocked,
-    } = loaded(&store);
+    } = saved;
     match store.clear_run_dir() {
         Ok(0) => {}
         Ok(cleared) => log::say(&format!("flows cleared {cleared} files of earlier steps")),
@@ -534,15 +541,29 @@ fn write_stop(stop: &Path) -> Result<(), String> {
     fs::write(stop, b"").map_err(|error| format!("{}: {error}", stop.display()))
 }
 
-struct Loaded {
+pub(crate) struct Loaded {
+    store: FlowStore,
     registry: FlowRegistry,
     warning: Option<String>,
     persist_blocked: bool,
 }
 
-fn loaded(store: &FlowStore) -> Loaded {
+impl Loaded {
+    #[must_use]
+    pub(crate) fn ship_steps(&self) -> BTreeMap<WorktreeId, ViewId> {
+        assert!(self.registry.len() <= FLOWS_MAX);
+        self.registry
+            .iter()
+            .filter(|(_, run)| run.is_ship())
+            .filter_map(|(worktree, run)| Some((worktree, run.active_view()?)))
+            .collect()
+    }
+}
+
+fn loaded(store: FlowStore) -> Loaded {
     match store.load() {
         Ok(registry) => Loaded {
+            store,
             registry,
             warning: None,
             persist_blocked: false,
@@ -560,6 +581,7 @@ fn loaded(store: &FlowStore) -> Loaded {
             let warning = format!("flows state unreadable ({why}); {kept}");
             log::say(&warning);
             Loaded {
+                store,
                 registry: FlowRegistry::default(),
                 warning: Some(warning),
                 persist_blocked,
@@ -2024,6 +2046,12 @@ impl Actor {
             FlowPhase::Paused(_) if awaits_idle => run.active_view(),
             _ => None,
         };
+        let taken_over = match run.phase() {
+            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
+                run.active_view()
+            }
+            _ => None,
+        };
         if awaits_idle && self.opens_a_step(worktree) {
             return ControlOutcome::done(Err(STEP_OPENING_REFUSAL.to_owned()));
         }
@@ -2085,10 +2113,19 @@ impl Actor {
                 return ControlOutcome::done(Err(why));
             }
         }
-        let moved = self
-            .registry
-            .get(worktree)
-            .is_none_or(|run| *run.phase() != before);
+        let after = self.registry.get(worktree);
+        let moved = after.is_none_or(|run| *run.phase() != before);
+        if let Some(view) = taken_over
+            && after.and_then(FlowRun::active_view) != Some(view)
+        {
+            self.layouts
+                .send(layouts::Command::ReleaseFlowView(view))
+                .unwrap_or_else(|_| {
+                    log::say(&format!(
+                        "flow view {view} could not be released: layouts stopped"
+                    ));
+                });
+        }
         if (touches_execution && moved) || control == FlowControl::TakeOver {
             self.bump_generation(worktree);
         }
@@ -4932,7 +4969,7 @@ impl Actor {
                 name: view_name,
                 argv,
                 env,
-                replaces: None,
+                open: FlowOpen::TakeOver,
                 answer,
             }
         })
@@ -4950,12 +4987,26 @@ impl Actor {
         argv: impl FnOnce() -> Result<Argv, String> + Send + 'static,
         worker_tx: &SyncSender<WorkerDone>,
     ) -> Vec<FlowEffect> {
-        let pr = self.registry.get(worktree).and_then(|run| {
-            run.last_pr_url()
-                .map(PullPage::number)
-                .or_else(|| run.review().map(|r| r.pr().number()))
-                .or_else(|| run.review_fix().map(|r| r.pr().number()))
-        });
+        let Some(run) = self.registry.get(worktree) else {
+            self.close_step_view(opening.replaces);
+            return Vec::new();
+        };
+        let Opening {
+            view_name,
+            harness,
+            replaces,
+            step_stamp,
+        } = opening;
+        let open = if run.is_ship() {
+            FlowOpen::Ship(replaces)
+        } else {
+            FlowOpen::Review(replaces)
+        };
+        let pr = run
+            .last_pr_url()
+            .map(PullPage::number)
+            .or_else(|| run.review().map(|r| r.pr().number()))
+            .or_else(|| run.review_fix().map(|r| r.pr().number()));
         let dir = self.worktrees.folder(worktree).cloned();
         let layouts = self.layouts.clone();
         self.spawn_tracked_worker(
@@ -4965,12 +5016,7 @@ impl Actor {
             opens_step,
             worker_tx,
             move || {
-                let Opening {
-                    view_name,
-                    harness,
-                    replaces,
-                    step_stamp,
-                } = opening;
+                let replaces = open.replaces();
                 let mut env = match harness {
                     FlowHarness::Antigravity => match crate::agy_auth::resolve_for_step() {
                         Ok(env) => env,
@@ -5022,7 +5068,7 @@ impl Actor {
                     name: view_name,
                     argv,
                     env,
-                    replaces,
+                    open,
                     answer,
                 });
                 match opened {
@@ -5484,7 +5530,7 @@ mod tests {
                         name,
                         argv,
                         answer,
-                        replaces,
+                        open,
                         ..
                     } => {
                         if refuse_opens.load(Ordering::SeqCst) {
@@ -5495,7 +5541,7 @@ mod tests {
                         let _ = opened_argv.send(argv);
                         next_view += 1;
                         let _ = answer.send(Ok(view(next_view)));
-                        if let Some(replaced) = replaces {
+                        if let Some(replaced) = open.replaces() {
                             let _ = closed.send(replaced);
                         }
                     }
@@ -5754,6 +5800,24 @@ mod tests {
             self.actor.handle_worker_done(done, &self.worker_tx);
             view
         }
+    }
+
+    #[test]
+    fn saved_ship_steps_track_the_view_only_while_the_flow_holds_it() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder.path().to_owned();
+        let saved = || loaded(FlowStore::at(&folder)).ship_steps();
+        h.start(&spec, FlowMode::Unattended);
+        assert!(saved().is_empty());
+        let step = h.open_the_step();
+        h.actor.flush_dirty();
+        assert_eq!(saved(), BTreeMap::from([(wt(1), step)]));
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        h.actor.flush_dirty();
+        assert!(saved().is_empty());
     }
 
     #[test]
@@ -6613,7 +6677,8 @@ mod tests {
             registry,
             warning,
             persist_blocked,
-        } = loaded(&store);
+            ..
+        } = loaded(store);
         assert!(registry.is_empty());
         assert!(!persist_blocked);
         assert!(warning.unwrap().contains("unreadable"));
@@ -6776,6 +6841,16 @@ mod tests {
             "the take-over shows the stopped step"
         );
         assert_eq!(paused.paused_view(), Some(PausedView::TakenOver(step_view)));
+        let (layouts, commands) = mpsc::sync_channel(4);
+        h.actor.layouts = layouts;
+        h.actor
+            .control_flow(wt(1), FlowControl::Abort, &h.worker_tx)
+            .unwrap();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(layouts::Command::ReleaseFlowView(view)) if view == step_view
+        ));
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
