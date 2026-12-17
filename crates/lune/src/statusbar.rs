@@ -10,6 +10,7 @@ use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::telemetry::{
     AgentTelemetry, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
+use luned::forwards::ForwardHealth;
 use luned::hardware::Use;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -308,6 +309,19 @@ impl BarFocus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardBadge {
+    pub port: Port,
+    pub health: ForwardHealth,
+}
+
+impl ForwardBadge {
+    #[must_use]
+    pub const fn new(port: Port, health: ForwardHealth) -> Self {
+        Self { port, health }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub focus: BarFocus,
@@ -315,7 +329,7 @@ pub struct Snapshot {
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
-    pub forwards: Vec<Port>,
+    pub forwards: Vec<ForwardBadge>,
     pub update: Option<update::Mark>,
     pub talk: Option<hands_free::Mark>,
     pub project: Option<ProjectInfo>,
@@ -1160,12 +1174,27 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
         return None;
     }
     let label = match snapshot.forwards.as_slice() {
-        [only] => format!("⇄ :{only}"),
+        [only] => format!("⇄ :{}", only.port),
         many => format!("⇄ {}", many.len()),
+    };
+    let colour = if snapshot
+        .forwards
+        .iter()
+        .any(|forward| matches!(forward.health, ForwardHealth::Error(_)))
+    {
+        ERROR
+    } else if snapshot
+        .forwards
+        .iter()
+        .any(|forward| matches!(forward.health, ForwardHealth::Disconnected(_)))
+    {
+        sidebar::WAITING
+    } else {
+        ACCENT
     };
     Some(vec![Span::styled(
         label,
-        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::new().fg(colour).add_modifier(Modifier::BOLD),
     )])
 }
 
@@ -2608,7 +2637,10 @@ mod tests {
 
         let one = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![Port::new(3000).unwrap()],
+            forwards: vec![ForwardBadge::new(
+                Port::new(3000).unwrap(),
+                ForwardHealth::Healthy,
+            )],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);
@@ -2618,13 +2650,46 @@ mod tests {
 
         let many = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![Port::new(3000).unwrap(), Port::new(5173).unwrap()],
+            forwards: vec![
+                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Healthy),
+                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Healthy),
+            ],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &many, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
         assert!(row.contains("⇄ 2"), "{row}");
+
+        let disconnected = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![ForwardBadge::new(
+                Port::new(3000).unwrap(),
+                ForwardHealth::Disconnected(None),
+            )],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &disconnected, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        let start = row.find("⇄ :3000").expect("disconnected badge rendered");
+        let col = u16::try_from(row[..start].width()).unwrap();
+        assert_eq!(buffer[(col, 0)].style().fg, Some(sidebar::WAITING), "{row}");
+
+        let errored = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![
+                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Disconnected(None)),
+                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Error(None)),
+            ],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &errored, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        let start = row.find("⇄ 2").expect("errored badge rendered");
+        let col = u16::try_from(row[..start].width()).unwrap();
+        assert_eq!(buffer[(col, 0)].style().fg, Some(ERROR), "{row}");
     }
 
     #[test]
