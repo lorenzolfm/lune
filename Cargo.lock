@@ -1761,7 +1761,9 @@ name = "lune-voice"
 version = "0.3.0"
 dependencies = [
  "alsa",
+ "arc-swap",
  "cpal",
+ "crossbeam-queue",
  "libsonic",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",

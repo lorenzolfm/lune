@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use transcribe_cpp::{
 };
 
 use crate::echo::Echo;
-use crate::mic::{self, Mic};
+use crate::mic::{self, CaptureBatch, Mic};
 use crate::over::{self, Over, PreRoll};
 
 const TAIL: Duration = Duration::from_millis(200);
@@ -107,8 +107,7 @@ fn heard(
     ends: Ends,
     said: &dyn Fn(Hearing),
 ) -> Result<String, String> {
-    let (sender, heard) = mpsc::channel();
-    let (mic, mode) = Mic::open_for(sender, echo, ends == Ends::Over)?;
+    let (mic, mut reader, mode) = Mic::open_for(echo, ends == Ends::Over)?;
     let session = if let Some(session) = loaded {
         session
     } else {
@@ -123,7 +122,7 @@ fn heard(
     let mut waiting = (ends == Ends::Over).then(|| (Over::new(mode), PreRoll::new(over::PREROLL)));
     let next = |pause: &Pause| loop {
         if mic.is_none() {
-            return heard.try_iter().next().transpose();
+            return reader.try_next();
         }
         match stop.try_recv() {
             Ok(()) => {
@@ -146,10 +145,10 @@ fn heard(
             drop(mic.take());
             continue;
         }
-        let samples = match heard.recv_timeout(LOOK) {
-            Ok(samples) => samples?,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Err("the microphone went".to_owned()),
+        let samples = match reader.recv_timeout(LOOK)? {
+            CaptureBatch::Samples(samples) => samples,
+            CaptureBatch::Timeout => continue,
+            CaptureBatch::Disconnected => return Err("the microphone went".to_owned()),
         };
         if leveled.is_none_or(|leveled| now - leveled >= LEVEL) {
             said(Hearing::Level(level(&samples)));

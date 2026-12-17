@@ -2,8 +2,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
@@ -21,8 +20,8 @@ use objc2_core_audio_types::{
     kAudioFormatFlagIsFloat, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
 };
 
-use crate::echo::PlaybackMeter;
-use crate::mic::{Down, Samples};
+use crate::echo::{PlaybackMeter, SlotCell};
+use crate::mic::CaptureRing;
 use crate::speaker::{Feed, Quiet};
 
 const OUTPUT_BUS: u32 = 0;
@@ -44,13 +43,12 @@ pub(crate) struct PlaybackSlot {
 }
 
 pub(crate) struct CaptureSlot {
-    pub heard: Sender<Samples>,
-    pub down: Down,
+    pub ring: Arc<CaptureRing>,
 }
 
 struct Shared {
-    output: Mutex<Option<PlaybackSlot>>,
-    input: Mutex<Option<CaptureSlot>>,
+    output: SlotCell<PlaybackSlot>,
+    input: SlotCell<CaptureSlot>,
     meter: Arc<PlaybackMeter>,
 }
 
@@ -108,8 +106,8 @@ impl Unit {
             instance
         };
         let shared = Arc::new(Shared {
-            output: Mutex::new(None),
-            input: Mutex::new(None),
+            output: SlotCell::default(),
+            input: SlotCell::default(),
             meter,
         });
         let mut unit = Self {
@@ -130,24 +128,16 @@ impl Unit {
         self.out_rate
     }
 
-    pub(crate) fn set_output(&self, slot: Option<PlaybackSlot>) {
-        *self
-            .shared
-            .output
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = slot;
+    pub(crate) fn in_rate(&self) -> u32 {
+        self.in_rate
     }
 
-    pub(crate) fn set_input(&self, heard: Option<Sender<Samples>>) {
-        let slot = heard.map(|heard| CaptureSlot {
-            heard,
-            down: Down::new(1, self.in_rate),
-        });
-        *self
-            .shared
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = slot;
+    pub(crate) fn set_output(&self, slot: Option<PlaybackSlot>) {
+        self.shared.output.store(slot);
+    }
+
+    pub(crate) fn set_input(&self, slot: Option<CaptureSlot>) {
+        self.shared.input.store(slot);
     }
 
     fn configure(&mut self) -> Result<(), String> {
@@ -235,7 +225,7 @@ impl Unit {
         let input_ptr = Box::into_raw(Box::new(InputCtx {
             unit: self.raw,
             shared: Arc::clone(&self.shared),
-            scratch: vec![0.0; MAX_FRAMES as usize],
+            scratch: vec![0.0; MAX_FRAMES_HARD],
         }));
         self.input_ctx = Some(input_ptr);
         let input_cb = AURenderCallbackStruct {
@@ -402,11 +392,7 @@ unsafe extern "C-unwind" fn render_proc(
         return 0;
     }
     let out = unsafe { slice::from_raw_parts_mut(data, frames) };
-    let output_guard = ctx
-        .shared
-        .output
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let output_guard = ctx.shared.output.load();
     let rms = if let Some(slot) = output_guard.as_ref() {
         slot.feed.render(&slot.quiet, out)
     } else {
@@ -431,12 +417,9 @@ unsafe extern "C-unwind" fn input_proc(
     _io_data: *mut AudioBufferList,
 ) -> i32 {
     let frames = in_number_frames as usize;
-    if frames == 0 || frames > MAX_FRAMES_HARD {
-        return 0;
-    }
     let ctx = unsafe { in_ref_con.cast::<InputCtx>().as_mut() };
-    if ctx.scratch.len() < frames {
-        ctx.scratch.resize(frames, 0.0);
+    if frames == 0 || frames > ctx.scratch.len() {
+        return 0;
     }
     let Some(byte_len) = frames.checked_mul(mem::size_of::<f32>()) else {
         return 0;
@@ -470,18 +453,9 @@ unsafe extern "C-unwind" fn input_proc(
     if rendered == 0 {
         return 0;
     }
-    let mut input_guard = ctx
-        .shared
-        .input
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(slot) = input_guard.as_mut() {
-        let mut batch = Vec::with_capacity(rendered);
-        slot.down
-            .push(ctx.scratch[..rendered].iter().copied(), &mut batch);
-        if !batch.is_empty() {
-            let _ = slot.heard.send(Ok(batch));
-        }
+    let input_guard = ctx.shared.input.load();
+    if let Some(slot) = input_guard.as_ref() {
+        slot.ring.push_slice(&ctx.scratch[..rendered]);
     }
     0
 }

@@ -4,18 +4,60 @@ use std::mem;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(target_os = "macos")]
-use std::sync::mpsc::Sender;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", test))]
+use arc_swap::{ArcSwapOption, Guard};
+
 #[cfg(target_os = "macos")]
-use crate::mic::Samples;
+use crate::mic::CaptureRing;
 #[cfg(target_os = "macos")]
 use crate::speaker::{Feed, Quiet};
 #[cfg(target_os = "macos")]
-use crate::vpio::{self, PlaybackSlot};
+use crate::vpio::{self, CaptureSlot, PlaybackSlot};
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct SlotCell<T> {
+    active: ArcSwapOption<T>,
+    retired: Mutex<Vec<Arc<T>>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> Default for SlotCell<T> {
+    fn default() -> Self {
+        Self {
+            active: ArcSwapOption::empty(),
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> SlotCell<T> {
+    pub(crate) fn load(&self) -> Guard<Option<Arc<T>>> {
+        self.active.load()
+    }
+
+    pub(crate) fn store(&self, slot: Option<T>) {
+        let prev = self.active.swap(slot.map(Arc::new));
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|old| Arc::strong_count(old) > 1);
+        if let Some(old) = prev
+            && Arc::strong_count(&old) > 1
+        {
+            retired.push(old);
+        }
+    }
+
+    #[cfg(test)]
+    fn reclaim(&self) -> usize {
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|old| Arc::strong_count(old) > 1);
+        retired.len()
+    }
+}
 
 pub const AVAILABLE: bool = cfg!(target_os = "macos");
 
@@ -372,21 +414,35 @@ impl Echo {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn attach_vpio_input(&self, heard: Sender<Samples>) -> Result<InputLease, String> {
+    pub(crate) fn attach_vpio_input(&self) -> Result<(InputLease, Arc<CaptureRing>, u32), String> {
         let mut pool = self
             .inner
             .vpio
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let mut attached = None;
         let id = pool.attach_input(
             || vpio::Unit::start(Arc::clone(&self.inner.meter)),
-            |unit| unit.set_input(Some(heard)),
+            |unit| {
+                let in_rate = unit.in_rate();
+                let ring = Arc::new(CaptureRing::for_format(1, in_rate));
+                unit.set_input(Some(CaptureSlot {
+                    ring: Arc::clone(&ring),
+                }));
+                attached = Some((ring, in_rate));
+            },
         )?;
         drop(pool);
-        Ok(InputLease {
-            inner: Arc::clone(&self.inner),
-            id,
-        })
+        let (ring, in_rate) =
+            attached.ok_or_else(|| "voice processing input did not attach".to_owned())?;
+        Ok((
+            InputLease {
+                inner: Arc::clone(&self.inner),
+                id,
+            },
+            ring,
+            in_rate,
+        ))
     }
 }
 
@@ -553,5 +609,35 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(pool.state, VpioState::Stopped));
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn slot_cell_loads_lock_free_and_reclaims_retired_slots_off_thread() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cell = SlotCell::default();
+        cell.store(Some(DropCounter(Arc::clone(&drops))));
+
+        let retired_guard = cell.retired.lock().unwrap();
+        let (rt_guard, allocations) = crate::count_allocations(|| cell.load());
+        drop(retired_guard);
+        assert_eq!(allocations, 0);
+        assert!(rt_guard.is_some());
+
+        cell.store(None);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(rt_guard);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        assert_eq!(cell.reclaim(), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }
