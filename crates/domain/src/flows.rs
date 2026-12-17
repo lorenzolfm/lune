@@ -11242,6 +11242,11 @@ impl FlowRegistry {
         Some(clamp_reason(&format!("#{place} in the queue: {waits}")))
     }
 
+    #[must_use]
+    pub const fn slots(&self) -> FlowSlots {
+        self.slots
+    }
+
     pub fn set_slots(&mut self, slots: FlowSlots) {
         self.slots = slots;
     }

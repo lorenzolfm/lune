@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,30 @@ const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedSlots {
+    Resolved(FlowSlots),
+    Fallback,
+}
+
+impl LoadedSlots {
+    #[must_use]
+    pub const fn effective(self) -> FlowSlots {
+        match self {
+            LoadedSlots::Resolved(slots) => slots,
+            LoadedSlots::Fallback => FlowSlots::UNLIMITED,
+        }
+    }
+
+    #[must_use]
+    pub const fn or_keep(self, previous: FlowSlots) -> FlowSlots {
+        match self {
+            LoadedSlots::Resolved(slots) => slots,
+            LoadedSlots::Fallback => previous,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewConfig {
     pub skills: ReviewSkills,
@@ -50,7 +74,7 @@ impl Default for ReviewConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub specs: BTreeMap<String, FlowSpec>,
-    pub slots: FlowSlots,
+    pub slots: LoadedSlots,
     pub review: ReviewConfig,
     pub warnings: Vec<String>,
 }
@@ -61,7 +85,7 @@ impl Default for LoadedFlows {
         specs.insert(FLOW_NAME_DEFAULT.to_owned(), FlowSpec::default_spec());
         LoadedFlows {
             specs,
-            slots: FlowSlots::UNLIMITED,
+            slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
             review: ReviewConfig::default(),
             warnings: Vec::new(),
         }
@@ -92,26 +116,100 @@ pub fn config_path() -> Option<PathBuf> {
         .or_else(|| set("HOME").map(|home| home.join(".config").join("lune").join("config.toml")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigStamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    len: u64,
+    mode: u32,
+    uid: u32,
+}
+
+impl ConfigStamp {
+    fn from_metadata(meta: &fs::Metadata) -> ConfigStamp {
+        ConfigStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            len: meta.len(),
+            mode: meta.mode(),
+            uid: meta.uid(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StampedConfig {
+    pub loaded: LoadedFlows,
+    pub stamp: Option<ConfigStamp>,
+}
+
+#[must_use]
+pub fn stamp_of(path: &Path) -> Option<ConfigStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(ConfigStamp::from_metadata(&meta))
+}
+
 #[must_use]
 pub fn load() -> LoadedFlows {
+    load_with_stamp().loaded
+}
+
+#[must_use]
+pub fn load_with_stamp() -> StampedConfig {
     let Some(path) = config_path() else {
-        return LoadedFlows::default();
+        return StampedConfig {
+            loaded: LoadedFlows::default(),
+            stamp: None,
+        };
     };
-    load_from(&path)
+    load_from_with_stamp(&path)
 }
 
 #[must_use]
 pub fn load_from(path: &Path) -> LoadedFlows {
-    let content = match read_config_file(path) {
-        Ok(Some(content)) => content,
-        Ok(None) => return LoadedFlows::default(),
-        Err(why) => {
-            let mut defaults = LoadedFlows::default();
-            defaults.warnings.push(format!("{}: {why}", path.display()));
-            return defaults;
-        }
-    };
-    parse_flows_toml(&content)
+    load_from_with_stamp(path).loaded
+}
+
+enum ReadConfig {
+    Found {
+        content: String,
+        stamp: ConfigStamp,
+    },
+    Missing,
+    Failed {
+        why: String,
+        stamp: Option<ConfigStamp>,
+    },
+}
+
+#[must_use]
+pub fn load_from_with_stamp(path: &Path) -> StampedConfig {
+    match read_config_file(path) {
+        ReadConfig::Found { content, stamp } => StampedConfig {
+            loaded: parse_flows_toml(&content),
+            stamp: Some(stamp),
+        },
+        ReadConfig::Missing => StampedConfig {
+            loaded: LoadedFlows::default(),
+            stamp: None,
+        },
+        ReadConfig::Failed { why, stamp } => StampedConfig {
+            loaded: LoadedFlows {
+                slots: LoadedSlots::Fallback,
+                warnings: vec![format!("{}: {why}", path.display())],
+                ..LoadedFlows::default()
+            },
+            stamp,
+        },
+    }
 }
 
 #[must_use]
@@ -120,6 +218,7 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
     let table: Value = match toml::from_str(content) {
         Ok(value) => value,
         Err(error) => {
+            loaded.slots = LoadedSlots::Fallback;
             loaded
                 .warnings
                 .push(format!("config.toml did not parse: {error}"));
@@ -128,8 +227,11 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
     };
     if let Some(running) = table.get("running_flows") {
         match parse_slots(running) {
-            Ok(slots) => loaded.slots = slots,
-            Err(why) => push_warning(&mut loaded.warnings, format!("[running_flows] {why}")),
+            Ok(slots) => loaded.slots = LoadedSlots::Resolved(slots),
+            Err(why) => {
+                loaded.slots = LoadedSlots::Fallback;
+                push_warning(&mut loaded.warnings, format!("[running_flows] {why}"));
+            }
         }
     }
     if let Some(review) = table.get("review") {
@@ -467,37 +569,68 @@ fn read_bool(
         .ok_or_else(|| format!("{key} must be a boolean"))
 }
 
-fn read_config_file(path: &Path) -> Result<Option<String>, String> {
+fn read_config_file(path: &Path) -> ReadConfig {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not open: {error}")),
+        Err(error) if error.kind() == ErrorKind::NotFound => return ReadConfig::Missing,
+        Err(error) => {
+            return ReadConfig::Failed {
+                why: format!("could not open: {error}"),
+                stamp: stamp_of(path),
+            };
+        }
     };
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("could not stat: {error}"))?;
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return ReadConfig::Failed {
+                why: format!("could not stat: {error}"),
+                stamp: None,
+            };
+        }
+    };
+    let stamp = ConfigStamp::from_metadata(&meta);
     if !meta.file_type().is_file() {
-        return Err("config path is not a regular file".to_owned());
+        return ReadConfig::Failed {
+            why: "config path is not a regular file".to_owned(),
+            stamp: Some(stamp),
+        };
     }
     let our_uid = rustix::process::getuid().as_raw();
     if meta.uid() != our_uid {
-        return Err("config file is not owned by the current user".to_owned());
+        return ReadConfig::Failed {
+            why: "config file is not owned by the current user".to_owned(),
+            stamp: Some(stamp),
+        };
     }
     if meta.mode() & 0o022 != 0 {
-        return Err("config file must not be group- or world-writable".to_owned());
+        return ReadConfig::Failed {
+            why: "config file must not be group- or world-writable".to_owned(),
+            stamp: Some(stamp),
+        };
     }
     let limit = u64::try_from(CONFIG_BYTES_MAX).expect("usize fits u64");
     let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read: {error}"))?;
+    if let Err(error) = file.take(limit + 1).read_to_end(&mut bytes) {
+        return ReadConfig::Failed {
+            why: format!("could not read: {error}"),
+            stamp: Some(stamp),
+        };
+    }
     if bytes.len() > CONFIG_BYTES_MAX {
-        return Err(format!("exceeds {CONFIG_BYTES_MAX} bytes"));
+        return ReadConfig::Failed {
+            why: format!("exceeds {CONFIG_BYTES_MAX} bytes"),
+            stamp: Some(stamp),
+        };
     }
     assert!(bytes.len() <= CONFIG_BYTES_MAX);
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| format!("not valid UTF-8: {error}"))
+    match String::from_utf8(bytes) {
+        Ok(content) => ReadConfig::Found { content, stamp },
+        Err(error) => ReadConfig::Failed {
+            why: format!("not valid UTF-8: {error}"),
+            stamp: Some(stamp),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -542,11 +675,20 @@ interactive_land = "stop"
     fn running_flows_limit_the_machine_and_each_project_or_warn_and_keep_defaults() {
         let loaded = parse_flows_toml("[running_flows]\nmachine_max = 6\nproject_max = 2\n");
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        assert_eq!(loaded.slots, FlowSlots::of(6, 2).unwrap());
+        assert_eq!(
+            loaded.slots,
+            LoadedSlots::Resolved(FlowSlots::of(6, 2).unwrap())
+        );
 
         let machine_only = parse_flows_toml("[running_flows]\nmachine_max = 1\n");
-        assert_eq!(machine_only.slots, FlowSlots::of(1, FLOWS_MAX).unwrap());
-        assert_eq!(parse_flows_toml("").slots, FlowSlots::UNLIMITED);
+        assert_eq!(
+            machine_only.slots,
+            LoadedSlots::Resolved(FlowSlots::of(1, FLOWS_MAX).unwrap())
+        );
+        assert_eq!(
+            parse_flows_toml("").slots,
+            LoadedSlots::Resolved(FlowSlots::UNLIMITED)
+        );
 
         for broken in [
             "[running_flows]\nmachine_max = 0\n",
@@ -557,7 +699,8 @@ interactive_land = "stop"
             let loaded = parse_flows_toml(broken);
             assert_eq!(loaded.warnings.len(), 1, "{broken}: {:?}", loaded.warnings);
             assert!(loaded.warnings[0].starts_with("[running_flows] "));
-            assert_eq!(loaded.slots, FlowSlots::UNLIMITED, "{broken}");
+            assert_eq!(loaded.slots, LoadedSlots::Fallback, "{broken}");
+            assert_eq!(loaded.slots.effective(), FlowSlots::UNLIMITED, "{broken}");
         }
     }
 
@@ -751,5 +894,47 @@ voice_skill = "/my-voice"
             );
             assert_eq!(loaded.review, ReviewConfig::default(), "{broken}");
         }
+    }
+
+    #[test]
+    fn stamp_detects_permission_change_and_same_length_atomic_replace() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[running_flows]\nmachine_max = 1\nproject_max = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let initial = load_from_with_stamp(&path);
+        assert_eq!(
+            initial.loaded.slots,
+            LoadedSlots::Resolved(FlowSlots::of(1, 1).unwrap())
+        );
+        let initial_stamp = initial.stamp.unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let permissive_stamp = stamp_of(&path).unwrap();
+        assert_ne!(permissive_stamp, initial_stamp);
+        let rejected = load_from_with_stamp(&path);
+        assert_eq!(rejected.loaded.slots, LoadedSlots::Fallback);
+        assert_eq!(rejected.stamp, Some(permissive_stamp));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let restored_stamp = stamp_of(&path).unwrap();
+        assert_ne!(restored_stamp, permissive_stamp);
+
+        let replacement = dir.path().join("config.toml.new");
+        fs::write(
+            &replacement,
+            "[running_flows]\nmachine_max = 4\nproject_max = 4\n",
+        )
+        .unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let replaced = load_from_with_stamp(&path);
+        assert_ne!(replaced.stamp, Some(restored_stamp));
+        assert_eq!(
+            replaced.loaded.slots,
+            LoadedSlots::Resolved(FlowSlots::of(4, 4).unwrap())
+        );
     }
 }

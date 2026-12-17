@@ -2316,17 +2316,38 @@ impl Pacing {
 }
 
 fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
-    if !matches!(
-        flow.status,
-        Some(luned::api::flow_summary::Status::Queued(()))
-    ) {
+    if lune_domain::flows::FlowStatus::of_api_summary(flow)
+        != Ok(lune_domain::flows::FlowStatus::Queued)
+    {
         return None;
     }
-    let waits = flow
-        .detail
+    let clean = flow.detail.as_deref().map(|detail| {
+        detail
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+    });
+    let waits = clean
         .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
         .unwrap_or("it starts once a running flow ends");
     Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
+}
+
+fn review_fix_notice(
+    flow: Option<&luned::api::FlowSummary>,
+    count: usize,
+    harness: FlowHarness,
+) -> Said {
+    assert!(count > 0);
+    flow.and_then(queued_note).unwrap_or_else(|| {
+        Said::new(format!(
+            "fix started for {count} finding(s) on {}",
+            harness.program()
+        ))
+        .expect("a fix start notice says what")
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4942,12 +4963,8 @@ impl Runner {
                 client.start_review_fix_flow(request)
             });
             match result {
-                Ok(_) => {
-                    let note = Said::new(format!(
-                        "fix started for {count} finding(s) on {}",
-                        harness.program()
-                    ))
-                    .expect("a fix start notice says what");
+                Ok(flow) => {
+                    let note = review_fix_notice(flow.as_ref(), count, harness);
                     events.deliver(Event::Notice(Level::Info, note));
                 }
                 Err(why) => {
@@ -30646,5 +30663,40 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         drain_copies(&mut app, &mut terminal, at(120));
         assert_eq!(osc52_texts(&written), ["docked reply"]);
+    }
+
+    #[test]
+    fn review_fix_notice_reports_queued_state_when_flow_is_queued() {
+        let queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("#1 in the queue: this machine runs 1 flow, at its limit of 1".to_owned()),
+            ..Default::default()
+        };
+        let queued_msg = review_fix_notice(Some(&queued), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            queued_msg.as_str(),
+            "flow queued, #1 in the queue: this machine runs 1 flow, at its limit of 1"
+        );
+
+        let running = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Running(())),
+            ..Default::default()
+        };
+        let started_msg = review_fix_notice(Some(&running), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            started_msg.as_str(),
+            "fix started for 2 finding(s) on claude"
+        );
+
+        let blank_queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("  \n\t ".to_owned()),
+            ..Default::default()
+        };
+        let blank_msg = review_fix_notice(Some(&blank_queued), 1, FlowHarness::ClaudeCode);
+        assert_eq!(
+            blank_msg.as_str(),
+            "flow queued, it starts once a running flow ends"
+        );
     }
 }
