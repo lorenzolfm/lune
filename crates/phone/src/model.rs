@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
@@ -10,6 +10,7 @@ use lune_protocol::github::ParsedPullRequests;
 use lune_protocol::machine::MachineId;
 use lune_protocol::made::Made;
 use lune_protocol::project_colour;
+use lune_protocol::telemetry::{self, AgentUsage};
 
 use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
@@ -114,7 +115,8 @@ impl TerminalKey {
 pub struct Model {
     pub machines: Vec<Machine>,
     pub inbox: Vec<Agent>,
-    pub flows: Vec<FlowAlert>,
+    pub flows: Vec<FlowEntry>,
+    pub subscriptions: Vec<Subscription>,
 }
 
 #[derive(Debug, PartialEq, Eq, uniffi::Object)]
@@ -136,7 +138,7 @@ pub(crate) struct Seated {
     pub(crate) id: Option<MachineId>,
     pub(crate) machine: Machine,
     pub(crate) agents: Vec<Agent>,
-    pub(crate) flows: Vec<FlowAlert>,
+    pub(crate) usage: Vec<(Harness, AgentUsage)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -186,13 +188,13 @@ impl Machine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
-pub struct FlowAlert {
+pub struct FlowEntry {
     pub machine: String,
     pub project: ProjectTag,
     pub worktree: u64,
     pub worktree_name: String,
     pub flow: Flow,
-    pub since: Option<SystemTime>,
+    pub terminal: Option<Arc<TerminalKey>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -303,7 +305,7 @@ pub struct Worktree {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum WorktreeFlow {
     None,
-    Active { flow: Flow },
+    Active { flow: Box<Flow> },
     Unread { why: String },
 }
 
@@ -352,25 +354,16 @@ impl FlowControl {
 pub struct Flow {
     pub harness: Option<Harness>,
     pub flow_name: String,
+    pub progress: String,
+    pub active_view: Option<u64>,
+    pub since: Option<SystemTime>,
+    pub landing: bool,
+    pub waits: bool,
     pub badge: String,
     pub state: FlowState,
     pub detail: Option<String>,
     pub controls: Vec<FlowControl>,
     pub interactive: bool,
-}
-
-impl Flow {
-    fn needs_you(&self) -> bool {
-        match self.state {
-            FlowState::Paused { notice_dismissed } => !notice_dismissed,
-            FlowState::WaitingInteractive | FlowState::ConfirmMerge => true,
-            FlowState::Queued
-            | FlowState::Running
-            | FlowState::Merged
-            | FlowState::ReadyToMerge
-            | FlowState::Reviewed => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -465,6 +458,8 @@ impl View {
 #[uniffi::export(Eq, Hash)]
 pub struct Agent {
     pub machine: String,
+    pub harness: Option<Harness>,
+    pub session_cost_micro_usd: Option<u64>,
     pub terminal: Option<Arc<TerminalKey>>,
     pub name: String,
     pub placed: Option<Placed>,
@@ -635,19 +630,26 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
     let (held, main_orchestrator) = held_of(seat, &noting);
     let noted = noting.agents.into_iter().zip(noting.seated);
+    let mut usage = Vec::new();
     let agents: Vec<Agent> = seat
         .agents
         .iter()
         .zip(noted)
         .map(|(agent, (stamp, seated))| {
-            agent_of(
+            let (row, reading) = agent_of(
                 seat,
                 &held,
                 main_orchestrator.as_ref(),
                 agent,
                 stamp,
                 seated,
-            )
+            );
+            if let (Some(harness), Some(reading)) = (row.harness, reading)
+                && reading.has_windows()
+            {
+                usage.push((harness, reading));
+            }
+            row
         })
         .collect();
     let mut machine = Machine {
@@ -659,42 +661,73 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
         tally: Tally::default(),
     };
     marks::tallied(&mut machine);
-    let flows = flows_of(&machine, &agents);
     assert_eq!(agents.len(), seat.agents.len());
     Seated {
         id: seat.id,
         machine,
         agents,
-        flows,
+        usage,
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct Subscription {
+    pub harness: Harness,
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UsageWindow {
+    pub label: String,
+    pub used_permille: u16,
+    pub resets_at: Option<SystemTime>,
+}
+
+fn subscriptions(usage: &[(Harness, &AgentUsage)]) -> Vec<Subscription> {
+    let mut subscriptions = Vec::new();
+    for harness in lune_domain::agent::Harness::ALL.map(Harness::from) {
+        let readings = usage
+            .iter()
+            .filter_map(|&(kind, reading)| (kind == harness).then_some(reading));
+        let windows = telemetry::freshest_windows(readings);
+        if !windows.is_empty() {
+            subscriptions.push(Subscription {
+                harness,
+                windows: windows
+                    .into_iter()
+                    .map(|window| UsageWindow {
+                        label: window.label.as_str().to_owned(),
+                        used_permille: window.used_permille.get(),
+                        resets_at: window.resets_at,
+                    })
+                    .collect(),
+            });
+        }
+    }
+    subscriptions
+}
+
 impl Model {
-    pub(crate) fn newest_first(
+    pub(crate) fn assemble(
         machines: Vec<Machine>,
         mut inbox: Vec<Agent>,
-        mut flows: Vec<FlowAlert>,
+        usage: &[(Harness, &AgentUsage)],
     ) -> Model {
         inbox.sort_by_key(|agent| Reverse(agent.since));
-        flows.sort_by_key(|flow| Reverse(flow.since));
+        let mut flows: Vec<FlowEntry> = machines.iter().flat_map(flows_of).collect();
+        flows.sort_by_key(|entry| (entry.flow.since.is_none(), entry.flow.since));
         Model {
             machines,
             inbox,
             flows,
+            subscriptions: subscriptions(usage),
         }
     }
 }
 
-fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
+fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
     let Held::Kept { projects } = &machine.held else {
         return Vec::new();
-    };
-    let changed = |worktree: u64| {
-        agents
-            .iter()
-            .filter(|agent| agent.placed.as_ref().map(|placed| placed.worktree) == Some(worktree))
-            .filter_map(|agent| agent.since)
-            .max()
     };
     let mut flows = Vec::new();
     for project in projects {
@@ -702,16 +735,21 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
             let WorktreeFlow::Active { flow } = &worktree.flow else {
                 continue;
             };
-            if !flow.needs_you() {
-                continue;
-            }
-            flows.push(FlowAlert {
+            let terminal = flow.active_view.and_then(|id| {
+                worktree
+                    .views
+                    .iter()
+                    .find(|view| view.id == id)?
+                    .key()
+                    .cloned()
+            });
+            flows.push(FlowEntry {
                 machine: machine.name.clone(),
                 project: project.tag.clone(),
                 worktree: worktree.id,
                 worktree_name: worktree.name.clone(),
-                flow: flow.clone(),
-                since: changed(worktree.id),
+                flow: flow.as_ref().clone(),
+                terminal,
             });
         }
     }
@@ -928,7 +966,9 @@ fn worktree_of(
         flow: match worktree.flow.as_ref() {
             None => WorktreeFlow::None,
             Some(said) => match flow_of(said) {
-                Ok(flow) => WorktreeFlow::Active { flow },
+                Ok(flow) => WorktreeFlow::Active {
+                    flow: Box::new(flow),
+                },
                 Err(why) => WorktreeFlow::Unread { why },
             },
         },
@@ -936,33 +976,38 @@ fn worktree_of(
     }
 }
 
-fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
-    let Some(status) = &said.status else {
-        return Err("flow has no status".to_owned());
-    };
-    match status {
-        api::flow_summary::Status::Queued(()) => Ok(FlowState::Queued),
-        api::flow_summary::Status::Running(())
-        | api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowState::Running),
-        api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
-        api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowState::ConfirmMerge),
-        api::flow_summary::Status::Paused(paused) => {
-            if paused.reason == api::FlowPauseReason::Unspecified as i32 {
-                return Err("paused flow has unspecified pause reason".to_owned());
-            }
-            Ok(FlowState::Paused {
+fn flow_state_of(said: &api::FlowSummary) -> Result<(FlowState, bool), String> {
+    use lune_domain::flows::FlowStatus;
+    if let Some(api::flow_summary::Status::Paused(paused)) = &said.status
+        && api::FlowPauseReason::try_from(paused.reason).is_err()
+    {
+        return Ok((
+            FlowState::Paused {
                 notice_dismissed: paused.notice_dismissed,
-            })
-        }
-        api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
-        api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
-        api::flow_summary::Status::Reviewed(()) => Ok(FlowState::Reviewed),
+            },
+            !paused.notice_dismissed,
+        ));
     }
+    let status = FlowStatus::of_api_summary(said)?;
+    let state = match status {
+        FlowStatus::Queued => FlowState::Queued,
+        FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowState::Running,
+        FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
+        FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
+        FlowStatus::Paused {
+            notice_dismissed, ..
+        } => FlowState::Paused { notice_dismissed },
+        FlowStatus::Merged => FlowState::Merged,
+        FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
+        FlowStatus::Reviewed => FlowState::Reviewed,
+    };
+    Ok((state, status.needs_you()))
 }
 
 pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
     let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
-    let _stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
+    let step = lune_domain::flows::StepAt::of(said.step_number, said.step_total)?;
+    let stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
     let _stage_skills =
         lune_domain::flows::ReviewSkills::of_api(said.stage_skill.as_deref(), &said.stage_skills)?;
     if said.badge.trim().is_empty() || said.badge.len() > lune_domain::flows::BADGE_BYTES_MAX {
@@ -978,7 +1023,10 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
     if let Some(limits) = said.step_limits.as_ref() {
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
-    let state = flow_state_of(said)?;
+    let (state, waits) = flow_state_of(said)?;
+    let since = said
+        .since_secs
+        .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
     if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
         return Err("flow lists too many controls".to_owned());
     }
@@ -1032,6 +1080,15 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
             .ok()
             .map(Into::into),
         flow_name: flow_name.as_str().to_owned(),
+        progress: if said.badge.starts_with(&step.to_string()) {
+            said.badge.clone()
+        } else {
+            format!("{step} {stage_label} · {}", said.badge)
+        },
+        active_view: said.active_view.filter(|&id| id != 0),
+        since,
+        landing: said.landing,
+        waits,
         badge: said.badge.clone(),
         state,
         detail,
@@ -1155,7 +1212,7 @@ fn agent_of(
     agent: &api::Agent,
     stamp: Stamp,
     seated: bool,
-) -> Agent {
+) -> (Agent, Option<AgentUsage>) {
     let terminal = agent
         .terminal
         .as_ref()
@@ -1195,8 +1252,17 @@ fn agent_of(
                 })
         })
     });
-    Agent {
+    let usage = agent
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.usage.as_ref())
+        .and_then(AgentUsage::of_api);
+    let row = Agent {
         machine: seat.name.to_owned(),
+        harness: lune_domain::agent::Harness::said(agent.harness)
+            .ok()
+            .map(Into::into),
+        session_cost_micro_usd: usage.as_ref().and_then(AgentUsage::session_cost_micro_usd),
         terminal,
         name: name_of(agent),
         placed,
@@ -1204,7 +1270,8 @@ fn agent_of(
         mark: stamp.mark,
         since: stamp.since,
         seated,
-    }
+    };
+    (row, usage)
 }
 
 fn name_of(agent: &api::Agent) -> String {
@@ -1596,11 +1663,13 @@ mod tests {
     }
 
     #[test]
-    fn the_flows_that_need_you_come_newest_first_by_their_worktree_s_agents() {
+    fn all_flows_use_their_own_age_and_only_waiting_flows_count() {
         let flowing = |id: u64, name: &str, terminal: u32, status: api::flow_summary::Status| {
             let mut worktree = worktree_with(id, name, terminal);
             worktree.flow = Some(api::FlowSummary {
                 status: Some(status),
+                since_secs: (id != 1).then_some(id * 10),
+                landing: id == 3,
                 ..paused(id)
             });
             worktree
@@ -1637,15 +1706,168 @@ mod tests {
             ..api::Host::default()
         };
         let model = told("nixos", &host);
-        let since = |secs: u64| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs));
-        let flows: Vec<(&str, Option<SystemTime>)> = model
+        let flows: Vec<_> = model
             .flows
             .iter()
-            .map(|flow| (flow.worktree_name.as_str(), flow.since))
+            .map(|entry| (entry.worktree_name.as_str(), entry.flow.waits))
             .collect();
         assert_eq!(
             flows,
-            [("new", since(40)), ("old", since(20)), ("quiet", None)]
+            [
+                ("old", true),
+                ("running", false),
+                ("new", true),
+                ("merged", false),
+                ("quiet", true)
+            ]
+        );
+        let running = &model.flows[1];
+        assert!(running.flow.landing);
+        assert_eq!(
+            running.flow.since,
+            Some(UNIX_EPOCH + Duration::from_secs(30))
+        );
+        assert_eq!(model.flows[4].flow.since, None);
+        assert!(running.terminal.is_none());
+    }
+
+    #[test]
+    fn a_flow_opens_only_its_active_view_using_the_displayed_machine_name() {
+        let mut tree = worktree_with(5, "fix", 11);
+        tree.terminals.extend(worktree_with(5, "fix", 9).terminals);
+        tree.flow = Some(paused(5));
+        let host = api::Host {
+            remotes: vec![api::Remote {
+                destination: "me@desk".to_owned(),
+                reached: Some(remote::Reached::Host(remote::Host {
+                    projects: Some(kept(vec![clone_of(vec![tree])])),
+                    ..remote::Host::default()
+                })),
+            }],
+            ..api::Host::default()
+        };
+        let model = gathered(
+            &[
+                Watched {
+                    luned: "desk".to_owned(),
+                    reached: Reached::Reaching,
+                    known: None,
+                    telling: None,
+                },
+                Watched {
+                    luned: "mac".to_owned(),
+                    reached: Reached::Reached,
+                    known: None,
+                    telling: Some(Arc::new(Telling::of("mac", &host))),
+                },
+            ],
+            &Visits::default(),
+        );
+        let entry = &model.flows[0];
+        assert_eq!(entry.machine, "desk");
+        assert_eq!(entry.flow.active_view, Some(109));
+        assert_eq!(entry.flow.progress, "2/4 illegal-states · paused");
+        assert_eq!(
+            entry.terminal.as_ref(),
+            Some(&TerminalKey::of("desk", &key(9)).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_rate_limited_flow_waits_only_when_taken_over() {
+        for taken_over in [false, true] {
+            let mut summary = paused(5);
+            summary.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::GithubRateLimited.into(),
+                taken_over,
+                notice_dismissed: false,
+            }));
+            assert_eq!(flow_of(&summary).unwrap().waits, taken_over);
+        }
+    }
+
+    #[test]
+    fn subscriptions_share_valid_windows_across_machines_but_costs_stay_per_agent() {
+        let reading = |pid, harness: api::Harness, used, cost| api::Agent {
+            harness: Some(harness.into()),
+            telemetry: Some(api::AgentTelemetry {
+                usage: Some(api::AgentUsage {
+                    windows: vec![
+                        api::UsageWindow {
+                            label: "5h".into(),
+                            used_permille: used,
+                            resets_at: Some(Timestamp {
+                                seconds: 2_000_000_000,
+                                nanos: 0,
+                            }),
+                        },
+                        api::UsageWindow {
+                            label: "7d".into(),
+                            used_permille: 210,
+                            resets_at: None,
+                        },
+                        api::UsageWindow {
+                            label: "bad".into(),
+                            used_permille: 1001,
+                            resets_at: None,
+                        },
+                    ],
+                    session_cost_micro_usd: cost,
+                }),
+                ..api::AgentTelemetry::default()
+            }),
+            ..agent(pid, api::Status::Busy, i64::from(pid), None)
+        };
+        let host = api::Host {
+            agents: vec![
+                reading(1, api::Harness::Codex, 125, Some(0)),
+                reading(2, api::Harness::ClaudeCode, 340, Some(1_234_567)),
+                agent(3, api::Status::Idle, 3, None),
+            ],
+            remotes: vec![api::Remote {
+                destination: "desk".to_owned(),
+                reached: Some(remote::Reached::Host(remote::Host {
+                    agents: vec![reading(4, api::Harness::Codex, 760, None)],
+                    ..remote::Host::default()
+                })),
+            }],
+            ..api::Host::default()
+        };
+        let model = told("mac", &host);
+        assert_eq!(model.subscriptions.len(), 2);
+        let windows = |kind| {
+            &model
+                .subscriptions
+                .iter()
+                .find(|s| s.harness == kind)
+                .unwrap()
+                .windows
+        };
+        assert_eq!(windows(Harness::ClaudeCode)[0].used_permille, 340);
+        assert_eq!(
+            *windows(Harness::Codex),
+            [
+                UsageWindow {
+                    label: "5h".into(),
+                    used_permille: 760,
+                    resets_at: Some(UNIX_EPOCH + Duration::from_secs(2_000_000_000))
+                },
+                UsageWindow {
+                    label: "7d".into(),
+                    used_permille: 210,
+                    resets_at: None
+                },
+            ]
+        );
+        assert_eq!(model.inbox[0].harness, Some(Harness::Codex));
+        assert_eq!(model.inbox[0].machine, "desk");
+        assert_eq!(
+            model
+                .inbox
+                .iter()
+                .map(|a| a.session_cost_micro_usd)
+                .collect::<Vec<_>>(),
+            [None, None, Some(1_234_567), Some(0)]
         );
     }
 
@@ -2216,6 +2438,7 @@ mod tests {
         let confirming =
             flow_of(&summary(Some(api::flow_summary::Status::ConfirmMerge(())))).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
+        assert_eq!(confirming.progress, "4/4 merge?");
 
         let missing_status = summary(None);
         assert!(flow_of(&missing_status).is_err());
@@ -2277,7 +2500,7 @@ mod tests {
                 notice_dismissed: true
             }
         );
-        assert!(!parsed_dismissed.needs_you());
+        assert!(!parsed_dismissed.waits);
 
         let structured_unspecified = summary(Some(api::flow_summary::Status::Paused(
             api::FlowPausedStatus {

@@ -32,191 +32,42 @@ struct InboxSectionHeader: View {
     }
 }
 
-private struct OnMachine<Place: View>: View {
-    let machine: String
-    @ViewBuilder let place: Place
+struct ProjectSections<Row: View>: View {
+    let agents: [Agent]
+    @ViewBuilder let row: (Agent) -> Row
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                MachineChip(name: machine)
-                place
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                MachineChip(name: machine)
-                place
-            }
+        let grouped = Dictionary(grouping: agents) { agent in
+            ProjectSeat(machine: agent.machine, project: agent.placed?.project.id ?? 0)
         }
-    }
-}
-
-struct FlowRow: View {
-    private static let swipeControlsMax = 3
-
-    let alert: FlowAlert
-    let isBusy: Bool
-    let onControl: (FlowControl) -> Void
-
-    var body: some View {
-        let swipe = FlowRow.swipeControls(from: alert.flow.controls)
-        let primary = swipe.first { !$0.isDestructive }
-        NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
-            VStack(alignment: .leading, spacing: 2) {
+        let seats = grouped.keys.sorted {
+            let left = grouped[$0]?.first?.placed?.project.name ?? ""
+            let right = grouped[$1]?.first?.placed?.project.name ?? ""
+            return (left, $0.machine, $0.project) < (right, $1.machine, $1.project)
+        }
+        ForEach(seats, id: \.self) { seat in
+            let members = grouped[seat] ?? []
+            Section {
+                ForEach(members, id: \.self, content: row)
+            } header: {
                 AdaptiveRowHeader {
-                    Text(alert.worktreeName).font(.headline)
+                    if let project = members.first?.placed?.project {
+                        ProjectLabel(project: project)
+                    } else {
+                        Text("Outside projects")
+                    }
                 } trailing: {
-                    if let since = alert.since {
-                        Text(since, style: .relative)
-                            .font(.caption)
-                            .foregroundStyle(Palette.mute)
-                            .monospacedDigit()
-                    }
+                    MachineChip(name: seat.machine)
                 }
-                HStack(spacing: 6) {
-                    FlowBadge(flow: alert.flow)
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.small)
-                            .accessibilityLabel("Updating flow")
-                    }
-                }
-                OnMachine(machine: alert.machine) {
-                    ProjectLabel(project: alert.project)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
-                }
-                if let detail = alert.flow.detail {
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
-                        .lineLimit(2)
-                }
+                .textCase(nil)
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if !isBusy {
-                ForEach(swipe, id: \.self) { control in
-                    Button(control.title, systemImage: control.systemImage) {
-                        onControl(control)
-                    }
-                    .tint(FlowRow.swipeTint(for: control, primary: primary))
-                }
-            }
-        }
-        .contextMenu {
-            if !alert.flow.controls.isEmpty {
-                ForEach(alert.flow.controls, id: \.self) { control in
-                    Button(
-                        control.title,
-                        systemImage: control.systemImage,
-                        role: control.isDestructive ? .destructive : nil
-                    ) {
-                        onControl(control)
-                    }
-                    .disabled(isBusy)
-                }
-            }
-        }
-    }
-
-    private static func swipeControls(from controls: [FlowControl]) -> [FlowControl] {
-        precondition(
-            Set(controls).count == controls.count,
-            "flow alert must not offer duplicate controls")
-        guard !controls.isEmpty else { return [] }
-        let destructive = controls.first(where: \.isDestructive)
-        let nonDestructive = controls.filter { !$0.isDestructive }
-        let nonDestructiveLimit = destructive == nil ? swipeControlsMax : swipeControlsMax - 1
-        var chosen: [FlowControl] = []
-        chosen.reserveCapacity(min(controls.count, swipeControlsMax))
-        if let primary = nonDestructive.first {
-            chosen.append(primary)
-        }
-        if chosen.count < nonDestructiveLimit,
-            nonDestructive.contains(.dismissNotice),
-            !chosen.contains(.dismissNotice)
-        {
-            chosen.append(.dismissNotice)
-        }
-        for control in nonDestructive {
-            if chosen.count == nonDestructiveLimit {
-                break
-            }
-            if !chosen.contains(control) {
-                chosen.append(control)
-            }
-        }
-        if let destructive {
-            chosen.append(destructive)
-        }
-        assert(chosen.count <= swipeControlsMax, "swipe controls exceed portrait cap")
-        assert(Set(chosen).count == chosen.count, "swipe controls must be unique")
-        assert(
-            chosen.allSatisfy { controls.contains($0) },
-            "swipe controls must come from offered controls")
-        return chosen
-    }
-
-    private static func swipeTint(for control: FlowControl, primary: FlowControl?) -> Color {
-        if control.isDestructive {
-            return Palette.red
-        }
-        if control == primary {
-            return Palette.accent
-        }
-        if control == .dismissNotice {
-            return Palette.mute
-        }
-        return Palette.blue
-    }
-}
-
-private struct AgentStatusRow: View {
-    let agent: Agent
-
-    var body: some View {
-        let pillTint = agent.mark.tint
-        let detailTint = Palette.status(waits: agent.waits)
-        let label = agent.mark.words
-        let detail = agent.status.words
-        let showsDetail = !detail.isEmpty && detail.lowercased() != label.lowercased()
-        if showsDetail {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    pill(label, tint: pillTint)
-                    summary(detail, tint: detailTint)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    pill(label, tint: pillTint)
-                    summary(detail, tint: detailTint)
-                }
-            }
-        } else {
-            pill(label, tint: pillTint)
-        }
-    }
-
-    private func pill(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.caption.weight(.semibold))
-            .textCase(nil)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.16), in: Capsule())
-            .accessibilityHidden(true)
-    }
-
-    private func summary(_ text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.subheadline)
-            .foregroundStyle(tint)
-            .lineLimit(2)
     }
 }
 
 struct AgentRow: View {
     let agent: Agent
+    let showProject: Bool
     let askPlace: AskPlace?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
@@ -258,14 +109,14 @@ struct AgentRow: View {
     }
 
     private var row: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                HStack(alignment: .firstTextBaseline) {
-                    MarkColumns(mark: agent.mark)
-                    Text(agent.name)
-                        .font(.headline)
-                        .foregroundStyle(agent.waits ? Palette.accent : Palette.text)
-                }
+                Label(
+                    agent.name,
+                    systemImage: agent.waits
+                        ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
+                )
+                .font(.headline)
             } trailing: {
                 if let since = agent.since {
                     Text(since, style: .relative)
@@ -274,14 +125,25 @@ struct AgentRow: View {
                         .monospacedDigit()
                 }
             }
-            OnMachine(machine: agent.machine) {
+            HStack(spacing: 7) {
+                StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                    .accessibilityHidden(agent.mark.words == agent.status.words)
+                Text(agent.status.words).lineLimit(2)
+                if agent.mark.isNews { NewDot() }
+            }
+            .font(.subheadline)
+            .foregroundStyle(Palette.status(waits: agent.waits))
+            HStack {
+                if showProject { MachineChip(name: agent.machine) }
                 if let placed = agent.placed {
-                    ProjectLabel(project: placed.project, worktree: placed.worktreeName)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
+                    Text(
+                        showProject
+                            ? "\(placed.project.name) › \(placed.worktreeName)"
+                            : placed.worktreeName)
                 }
             }
-            AgentStatusRow(agent: agent)
+            .font(.caption)
+            .foregroundStyle(Palette.mute)
         }
     }
 }

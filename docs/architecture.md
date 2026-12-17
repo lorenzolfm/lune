@@ -38,7 +38,9 @@ the root of the repository.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
   verbs. It watches the luned of each machine named in it, and shows them as
-  one inbox and one tree.
+  one inbox, work tree, flow list and usage dashboard. It resolves each
+  flow’s active view on the displayed machine and combines subscription
+  windows by harness across machines. Session costs stay with each agent.
 
 ### Builds that differ
 

@@ -298,7 +298,7 @@ private struct AgentStatusHeader: View {
                 VStack(alignment: .leading, spacing: 6) {
                     AdaptiveRowHeader {
                         HStack(spacing: 6) {
-                            MarkGlyph(mark: agent.mark)
+                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                             Text(agent.status.words)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
                         }

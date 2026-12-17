@@ -1,0 +1,110 @@
+import LunePhone
+import SwiftUI
+
+struct UsageView: View {
+    let model: Model
+
+    var body: some View {
+        TimelineView(.everyMinute) { clock in
+            let subscriptions = model.subscriptions.compactMap { subscription in
+                let windows = subscription.windows.filter { window in
+                    guard let reset = window.resetsAt else { return true }
+                    return reset > clock.date
+                }
+                return windows.isEmpty
+                    ? nil : Subscription(harness: subscription.harness, windows: windows)
+            }
+            MoonList {
+                if subscriptions.isEmpty {
+                    Section("Subscriptions") {
+                        Text("No active usage windows reported").foregroundStyle(Palette.mute)
+                    }
+                }
+                ForEach(subscriptions, id: \.harness) { subscription in
+                    Section {
+                        ForEach(subscription.windows, id: \.label) { window in
+                            WindowRow(window: window)
+                        }
+                    } header: {
+                        Label(
+                            subscription.harness.title,
+                            systemImage: "gauge.with.dots.needle.50percent"
+                        )
+                        .textCase(nil)
+                    }
+                }
+                Section("Session cost · USD") {
+                    if model.inbox.isEmpty {
+                        Text("No agents reported").foregroundStyle(Palette.mute)
+                    } else {
+                        ForEach(model.inbox, id: \.self) { agent in
+                            CostRow(agent: agent)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct WindowRow: View {
+    let window: UsageWindow
+
+    var body: some View {
+        let fraction = Double(window.usedPermille) / 1000
+        VStack(alignment: .leading, spacing: 8) {
+            AdaptiveRowHeader {
+                Text(window.label).font(.headline)
+            } trailing: {
+                Text(fraction, format: .percent.precision(.fractionLength(0...1)))
+                    .monospacedDigit()
+            }
+            ProgressView(value: fraction)
+                .tint(fraction >= 1 ? Palette.red : Palette.accent)
+                .accessibilityHidden(true)
+            Group {
+                if let reset = window.resetsAt {
+                    Text("Resets \(reset.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    Text("Reset time not reported")
+                }
+            }
+            .font(.caption).foregroundStyle(Palette.mute)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct CostRow: View {
+    let agent: Agent
+
+    var body: some View {
+        if let terminal = agent.terminal {
+            NavigationLink(value: terminal) { row }
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            AdaptiveRowHeader {
+                Label(agent.name, systemImage: "bubble.left").font(.headline)
+            } trailing: {
+                if let cost = agent.sessionCostMicroUsd {
+                    let dollars = Decimal(cost) / 1_000_000
+                    Text(dollars, format: .currency(code: "USD").precision(.fractionLength(2...6)))
+                        .monospacedDigit()
+                } else {
+                    Text("Not reported").font(.subheadline).foregroundStyle(Palette.mute)
+                }
+            }
+            let place = agent.placed.map { "\($0.project.name) › \($0.worktreeName)" }
+            Text(
+                [agent.harness?.title, place, agent.machine].compactMap { $0 }.joined(
+                    separator: " · ")
+            )
+            .font(.caption).foregroundStyle(Palette.mute)
+        }
+    }
+}
