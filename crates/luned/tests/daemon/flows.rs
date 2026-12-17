@@ -3264,7 +3264,7 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("config.toml"),
-        "[flows.land]\nstages = [\"land\"]\n",
+        "[flows.land]\nstages = [{ kind = 'land', effort = 'low' }]\n",
     )
     .unwrap();
 
@@ -3299,7 +3299,16 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     said(&lune(
         &owned.host,
         &fix,
-        &["flow", "start", "--flow", "land", "--harness", "claude"],
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--effort",
+            "high",
+        ],
     ));
     said(&lune(
         &owned.host,
@@ -3353,6 +3362,8 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     eventually("paused flow opens its step before user pauses it", || {
         (!calls_for("paused").is_empty()).then_some(())
     });
+    assert!(said(&lune(&owned.host, &land, &["flow", "status"])).contains("effort: low"));
+    assert!(said(&lune(&owned.host, &fix, &["flow", "status"])).contains("effort: high"));
     said(&lune(&owned.host, &paused, &["flow", "pause"]));
     eventually("user-paused flow settles in paused state", || {
         let st = said(&lune(&owned.host, &paused, &["flow", "status"]));
@@ -3398,6 +3409,11 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         }
         Ok(())
     });
+    let fix_calls = calls_for("fix");
+    assert_eq!(fix_calls.len(), 2, "{fix_calls:?}");
+    for call in fix_calls {
+        assert!(call.contains("--effort high "), "{call}");
+    }
     let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
     assert!(
         resumed_events.len() >= 4,

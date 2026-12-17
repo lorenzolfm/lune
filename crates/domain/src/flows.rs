@@ -1279,6 +1279,9 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> 
     let mut saw_triage = false;
     let mut saw_fix = false;
     for (index, stage) in stages.iter().enumerate() {
+        if kind != FlowKind::Ship && stage.effort.is_some() {
+            return Err(format!("flow {flow_name}: only ship stages can set effort"));
+        }
         let last = index + 1 == stages.len();
         match &stage.kind {
             RunStageKind::Review(_)
@@ -1416,7 +1419,15 @@ impl Effort {
             FlowHarness::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
             FlowHarness::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
             FlowHarness::Codex => &[
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
             ],
         }
     }
@@ -1436,6 +1447,7 @@ impl Effort {
 
     #[must_use]
     pub fn args(self, harness: FlowHarness) -> [String; 2] {
+        assert!(Self::levels(harness).contains(&self.0));
         match harness {
             FlowHarness::Codex => [
                 "-c".to_owned(),
@@ -1453,6 +1465,9 @@ impl std::str::FromStr for Effort {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > NAME_BYTES_MAX {
+            return Err(format!("reasoning effort exceeds {NAME_BYTES_MAX} bytes"));
+        }
         FlowHarness::ALL
             .into_iter()
             .flat_map(Self::levels)
@@ -2026,9 +2041,15 @@ pub fn start_request(
     review_skills: &ShipReviewSkills,
     effort: Option<Effort>,
 ) -> api::StartFlowRequest {
-    let entry = match prompt {
-        Some(prompt) => api::start_flow_request::Entry::ImplementPrompt(prompt),
-        None => api::start_flow_request::Entry::PullRequest(()),
+    use api::start_flow_request::{Entry, ImplementWithEffort};
+    let entry = match (prompt, effort) {
+        (Some(prompt), None) => Entry::ImplementPrompt(prompt),
+        (None, None) => Entry::PullRequest(()),
+        (Some(prompt), Some(level)) => Entry::ImplementWithEffort(ImplementWithEffort {
+            prompt,
+            effort: level.as_str().to_owned(),
+        }),
+        (None, Some(level)) => Entry::PullRequestWithEffort(level.as_str().to_owned()),
     };
     api::StartFlowRequest {
         on: None,
@@ -2038,7 +2059,6 @@ pub fn start_request(
         harness: harness.harness().to_api().into(),
         entry: Some(entry),
         review_skills: review_skills.to_api(),
-        effort: effort.map(|level| level.as_str().to_owned()),
     }
 }
 
@@ -19258,6 +19278,10 @@ mod tests {
         assert_eq!(run.flow_name.as_str(), FLOW_NAME_REVIEW);
         assert_eq!(run.stages.len(), 3);
         assert_eq!(run.review(), Some(&ctx));
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved["stages"][0]["effort"] = serde_json::json!("high");
+        let why = serde_json::from_value::<FlowRun>(saved).unwrap_err();
+        assert!(why.to_string().contains("only ship stages"), "{why}");
         assert_eq!(run.last_pr_url(), Some(pr.as_pull_page()));
         assert!(matches!(
             effects.as_slice(),
@@ -19542,6 +19566,41 @@ mod tests {
                 .is_err(),
             "two worktrees cannot concurrently review the same PR head"
         );
+    }
+
+    #[test]
+    fn codex_persistent_effort_survives_reload_and_is_rejected_for_other_harnesses() {
+        let level: Effort = "persistent".parse().unwrap();
+        assert_eq!(
+            level.args(FlowHarness::Codex),
+            ["-c", "model_reasoning_effort=persistent"]
+        );
+        let mut spec = FlowSpec::default_spec();
+        spec.stages[1].effort = Some(level);
+        let start = |harness| {
+            FlowRun::start(
+                wt(1),
+                spec.clone(),
+                FlowMode::Unattended,
+                harness,
+                FlowEntry::PullRequest,
+            )
+        };
+        let (run, _) = start(FlowHarness::Codex).unwrap();
+        let saved = serde_json::to_value(&run).unwrap();
+        let restored = serde_json::from_value::<FlowRun>(saved).unwrap();
+        assert_eq!(restored.summary().effort, Some(level));
+        for harness in [
+            FlowHarness::ClaudeCode,
+            FlowHarness::Pi,
+            FlowHarness::Antigravity,
+        ] {
+            let why = start(harness).unwrap_err();
+            assert!(why.contains("persistent"), "{why}");
+            assert!(why.contains(harness.program()), "{why}");
+        }
+        let too_long = "x".repeat(NAME_BYTES_MAX + 1);
+        assert!(!too_long.parse::<Effort>().unwrap_err().contains(&too_long));
     }
 
     #[test]

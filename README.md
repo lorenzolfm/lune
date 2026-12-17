@@ -186,8 +186,12 @@ after you edit the configuration.
 
 All four harnesses accept `low`, `medium`, `high`, `xhigh` and `max`. Pi also
 accepts `off` and `minimal`, Antigravity accepts `none`, and Codex accepts
-`none`, `minimal` and `ultra`. Lune checks the harness before starting the
-flow. The chosen model may support fewer levels.
+`none`, `minimal`, `ultra` and `persistent`. Lune checks the harness before
+starting the flow. The chosen model may support fewer levels.
+
+Update luned before using stage effort, including on remote machines. Older
+daemons reject starts with `--effort` as missing the flow entry and cannot
+read stages saved with an explicit effort.
 
 ### Modes
 

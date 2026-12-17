@@ -5586,7 +5586,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let store = FlowStore::at(folder.path());
         let mut config = LoadedFlows::default();
-        config.specs.insert(spec.name.clone(), spec);
+        config.specs.insert(spec.name.clone(), Ok(spec));
         let (core, core_rx) = mpsc::sync_channel(1024);
         thread::spawn(move || for _ in core_rx {});
         let (wake_github, _) = mpsc::sync_channel(1);
@@ -8860,7 +8860,7 @@ mod tests {
         let (wake_tx, _wake_rx) = mpsc::sync_channel(16);
         let (worker_tx, _worker_rx) = mpsc::sync_channel(16);
         let mut restarted_config = LoadedFlows::default();
-        restarted_config.specs.insert(spec.name.clone(), spec);
+        restarted_config.specs.insert(spec.name.clone(), Ok(spec));
         let mut restarted_actor = Actor::new(
             reloaded,
             FlowStore::at(h.folder.path()),

@@ -1850,9 +1850,14 @@ message StartFlowRequest {
   oneof entry {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
+    ImplementWithEffort implement_with_effort = 9;
+    string pull_request_with_effort = 10;
   }
   optional ReviewSkillSelection review_skills = 8;
-  optional string effort = 9;
+  message ImplementWithEffort {
+    string prompt = 1;
+    string effort = 2;
+  }
 }
 
 message StartReviewFlowRequest {
