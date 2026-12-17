@@ -3435,6 +3435,7 @@ pub enum InteractiveDid {
     Plan(PlanningMenu),
     Pulls(Pulling),
     Unread(Machine, ProjectId, ViewId),
+    Section(Showing),
     Closed(Done),
 }
 
@@ -3627,7 +3628,6 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
-    Section(Showing),
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -4164,7 +4164,7 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
-            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
+            Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),
@@ -6964,6 +6964,9 @@ mod tests {
             InteractiveDid::Unread(on, project, view) => {
                 panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
+            InteractiveDid::Section(showing) => {
+                panic!("the menu switched to section {showing:?}")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -7011,6 +7014,7 @@ mod tests {
             InteractiveDid::Plan(_) => "Plan",
             InteractiveDid::Pulls(_) => "Pulls",
             InteractiveDid::Unread(..) => "Unread",
+            InteractiveDid::Section(_) => "Section",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -10809,7 +10813,12 @@ mod tests {
                     Begun::Menu,
                 );
                 assert!(
-                    matches!(did, InteractiveDid::Closed(_) | InteractiveDid::Unread(..)),
+                    matches!(
+                        did,
+                        InteractiveDid::Closed(_)
+                            | InteractiveDid::Unread(..)
+                            | InteractiveDid::Section(_)
+                    ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
                 );

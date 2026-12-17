@@ -318,18 +318,19 @@ struct ViewRow: View {
         return HStack(alignment: .firstTextBaseline) {
             MarkColumns(mark: mark)
             VStack(alignment: .leading) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if view.orchestrator != nil {
-                        Image(systemName: "safari")
-                            .font(.caption)
-                            .foregroundStyle(waits ? Palette.accent : Palette.mute)
-                            .accessibilityHidden(true)
+                AdaptiveRowHeader {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if view.orchestrator != nil {
+                            Image(systemName: "safari")
+                                .font(.caption)
+                                .foregroundStyle(waits ? Palette.accent : Palette.mute)
+                                .accessibilityHidden(true)
+                        }
+                        Text(view.title)
+                            .fontWeight(waits ? .bold : .regular)
+                            .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
-                    Text(view.title)
-                        .fontWeight(waits ? .bold : .regular)
-                        .foregroundStyle(waits ? Palette.accent : Palette.text)
-                        .lineLimit(1)
-                    Spacer()
+                } trailing: {
                     if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(.caption)
@@ -341,7 +342,6 @@ struct ViewRow: View {
                     Text(status)
                         .font(.caption)
                         .foregroundStyle(Palette.status(waits: waits))
-                        .lineLimit(1)
                 }
             }
         }

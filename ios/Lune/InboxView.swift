@@ -128,7 +128,6 @@ private struct FlowRow: View {
                     ProjectLabel(project: alert.project)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
-                        .lineLimit(1)
                 }
                 if let detail = alert.flow.detail {
                     Text(detail)
@@ -154,13 +153,14 @@ private struct AgentRow: View {
 
     private var row: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline) {
-                MarkColumns(mark: agent.mark)
-                Text(agent.name)
-                    .font(.headline)
-                    .foregroundStyle(agent.waits ? Palette.accent : Palette.text)
-                    .lineLimit(1)
-                Spacer()
+            AdaptiveRowHeader {
+                HStack(alignment: .firstTextBaseline) {
+                    MarkColumns(mark: agent.mark)
+                    Text(agent.name)
+                        .font(.headline)
+                        .foregroundStyle(agent.waits ? Palette.accent : Palette.text)
+                }
+            } trailing: {
                 if let since = agent.since {
                     Text(since, style: .relative)
                         .font(.caption)
@@ -173,7 +173,6 @@ private struct AgentRow: View {
                     ProjectLabel(project: placed.project, worktree: placed.worktreeName)
                         .font(.subheadline)
                         .foregroundStyle(Palette.mute)
-                        .lineLimit(1)
                 }
             }
             Text(agent.status.words)

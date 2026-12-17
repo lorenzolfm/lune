@@ -29,8 +29,9 @@ pub use crate::moonlight::{
 };
 pub use crate::outgoing::Outgoing;
 pub use crate::terminal::{
-    Cursor, CursorShape, Framed, Grid, HoldEnd, HoldResize, HoldStart, KeyName, Rgb, Row, Run,
-    SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize, TerminalView, terminal_side_max,
+    ChangedRow, Cursor, CursorShape, Framed, Grid, GridDelta, HoldEnd, HoldResize, HoldStart,
+    KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize,
+    TerminalView, terminal_side_max,
 };
 pub use crate::unanswered::{Explained, Refusals, Unanswered};
 pub use crate::verbs::{

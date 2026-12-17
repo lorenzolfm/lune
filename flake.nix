@@ -127,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
@@ -911,6 +911,26 @@
                 failures = import ./nix/ios-inputs.nix { root = ./.; };
               in
               markerCheck "lune-ios-inputs" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
+            code-markdown =
+              let
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
+              in
+              markerCheck "lune-code-markdown" { } (
                 if failures == [ ] then
                   ''touch "$out"''
                 else

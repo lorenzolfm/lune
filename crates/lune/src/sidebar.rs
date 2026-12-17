@@ -6515,10 +6515,15 @@ impl SidebarState {
         if let Some((on, _)) = &self.project_filter {
             return Some(on.clone());
         }
-        if self.showing == Showing::Orchestrators {
-            return self.orchestrators.lit().map(|entry| entry.on.clone());
+        match self.showing {
+            Showing::Work => self
+                .lit_spot()
+                .filter(|spot| self.row_of(spot).is_some())
+                .map(Spot::machine),
+            Showing::Orchestrators => self.orchestrators.lit().map(|entry| entry.on.clone()),
+            Showing::Flows => self.flows.lit().map(|flow| flow.on.clone()),
+            Showing::Reviews => None,
         }
-        self.lit_spot().map(Spot::machine)
     }
 
     fn on_header(&self) -> Option<Machine> {
@@ -7272,6 +7277,13 @@ impl SidebarState {
             let _ = self.unselect();
             self.close_search(wall);
             self.unpend();
+            assert!(
+                !matches!(
+                    self.modes.mode(),
+                    Mode::Flash(_) | Mode::Reorder(_) | Mode::Search(_) | Mode::Pending(_)
+                ),
+                "leaving Work clears Work-only modes"
+            );
         }
         self.showing = showing;
     }
@@ -7347,20 +7359,6 @@ impl SidebarState {
                 Some(review) => Asked::OpenReview(review.clone()),
                 None => Asked::Nothing,
             },
-        }
-    }
-
-    fn section_context(&self) -> Option<Context> {
-        match self.showing {
-            Showing::Work | Showing::Reviews => None,
-            Showing::Orchestrators => {
-                let entry = self.orchestrators.lit()?;
-                self.context_at(&entry.on, entry.place()?, Origin::Sidebar)
-            }
-            Showing::Flows => {
-                let flow = self.flows.lit()?;
-                self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
-            }
         }
     }
 
@@ -9212,11 +9210,7 @@ impl SidebarState {
 
     fn yank_lit(&mut self) -> Asked {
         let link = match self.showing {
-            Showing::Work => self.row_context().link(),
-            Showing::Flows | Showing::Orchestrators => match self.section_context() {
-                Some(context) => context.link(),
-                None => Err(menu::NO_LINK.to_owned()),
-            },
+            Showing::Work | Showing::Flows | Showing::Orchestrators => self.row_context().link(),
             Showing::Reviews => match self.reviews.lit() {
                 Some(review) => {
                     let pr = &review.saved.pr;
@@ -9607,18 +9601,35 @@ impl SidebarState {
     }
 
     fn lit_closable(&self) -> Option<(Closable, Context)> {
-        if self.showing == Showing::Orchestrators {
-            let entry = self.orchestrators.lit()?;
-            let spot = Spot::on(&entry.on, entry.place()?);
-            let context = self.section_context()?;
-            return Some((Closable::of(spot, context.focus())?, context));
+        match self.showing {
+            Showing::Work => {
+                let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
+                    return None;
+                };
+                let context = self.row_context();
+                let closable = Closable::of(spot.clone(), context.focus())?;
+                assert_eq!(
+                    &spot.machine(),
+                    context.machine(),
+                    "closable work spot and context share a machine"
+                );
+                Some((closable, context))
+            }
+            Showing::Orchestrators => {
+                let entry = self.orchestrators.lit()?;
+                let place = entry.place()?;
+                let spot = Spot::on(&entry.on, place.clone());
+                let context = self.context_at(&entry.on, place, Origin::Sidebar)?;
+                let closable = Closable::of(spot, context.focus())?;
+                assert_eq!(
+                    &entry.on,
+                    context.machine(),
+                    "closable orchestrator entry and context share a machine"
+                );
+                Some((closable, context))
+            }
+            Showing::Flows | Showing::Reviews => None,
         }
-        let Some(Lit::On(spot) | Lit::AwaitingWorktree { spot, .. }) = &self.lit else {
-            return None;
-        };
-        let context = self.row_context();
-        let closable = Closable::of(spot.clone(), context.focus())?;
-        Some((closable, context))
     }
 
     fn open_menu(&mut self) -> Asked {
@@ -9661,30 +9672,51 @@ impl SidebarState {
     }
 
     fn row_context(&self) -> Context {
-        if let Some(context) = self.section_context() {
-            return context;
-        }
-        if self.showing == Showing::Orchestrators {
-            return Context::of_machine(
-                self.lit_machine().unwrap_or(Machine::Local),
-                Origin::Sidebar,
+        let context = match self.showing {
+            Showing::Work => self.lit_spot().cloned().and_then(|spot| {
+                self.row_of(&spot)?;
+                match spot {
+                    Spot::Machine(machine) | Spot::Making(machine, _) => {
+                        Some(Context::of_machine(machine, Origin::Sidebar))
+                    }
+                    Spot::Local(place) => self.context_at(&Machine::Local, place, Origin::Sidebar),
+                    Spot::Remote(destination, place) => {
+                        self.context_at(&Machine::Remote(destination), place, Origin::Sidebar)
+                    }
+                }
+            }),
+            Showing::Orchestrators => self
+                .orchestrators
+                .lit()
+                .and_then(|entry| self.context_at(&entry.on, entry.place()?, Origin::Sidebar)),
+            Showing::Flows => self.flows.lit().and_then(|flow| {
+                self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
+            }),
+            Showing::Reviews => None,
+        };
+        let context = context.unwrap_or_else(|| {
+            Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
+        });
+        assert_eq!(
+            context.origin(),
+            Origin::Sidebar,
+            "sidebar row context keeps sidebar origin"
+        );
+        if let Some((on, _)) = &self.project_filter {
+            assert_eq!(
+                context.machine(),
+                on,
+                "filtered row context stays on the filtered machine"
             );
         }
-        let context = self.lit_spot().cloned().and_then(|spot| {
-            self.row_of(&spot)?;
-            match spot {
-                Spot::Machine(machine) | Spot::Making(machine, _) => {
-                    Some(Context::of_machine(machine, Origin::Sidebar))
-                }
-                Spot::Local(place) => self.context_at(&Machine::Local, place, Origin::Sidebar),
-                Spot::Remote(destination, place) => {
-                    self.context_at(&Machine::Remote(destination), place, Origin::Sidebar)
-                }
-            }
-        });
-        context.unwrap_or_else(|| {
-            Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
-        })
+        if self.showing == Showing::Reviews {
+            assert_eq!(
+                context.focus(),
+                &Focus::Machine,
+                "reviews section stays machine-scoped"
+            );
+        }
+        context
     }
 
     fn view_context(&self) -> Context {
@@ -9929,6 +9961,8 @@ impl SidebarState {
             self.end_mode();
             Asked::Quit
         } else {
+            let _ = self.unselect();
+            self.close_search(wall);
             let slot = self.modes.clear_for_menu(Placed::of(origin));
             let number = self.modes.next_menu();
             let did = Menu::acting(number, context, action, agent, begun);
@@ -10585,6 +10619,10 @@ impl SidebarState {
                 }
                 Asked::Nothing
             }
+            InteractiveDid::Section(showing) => {
+                self.show_section(showing, wall);
+                Asked::Section(showing)
+            }
             InteractiveDid::Closed(done) => self.menu_closed(slot.taken(), done),
         }
     }
@@ -10640,10 +10678,6 @@ impl SidebarState {
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
-            Done::Section(showing) => {
-                self.showing = showing;
-                Asked::Section(showing)
-            }
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
@@ -30171,6 +30205,182 @@ mod tests {
             Asked::Section(Showing::Work)
         );
         assert_eq!(sidebar.showing(), Showing::Work);
+    }
+
+    #[test]
+    fn reviews_and_empty_flows_scope_row_context_on_header_and_paste() {
+        let mut sidebar = fresh();
+        let host = host(
+            vec![own_session("s", 1, vec![view(1, 0, "/w/a", "fish")])],
+            Vec::new(),
+        );
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(view_of("s", 1, 1)));
+        assert!(sidebar.row_context().fits(Action::CloseTerminal));
+
+        sidebar.reviews_listed(vec![saved_review(
+            1,
+            lune_domain::reviews::ReviewStage::Posted,
+        )]);
+        sidebar.show_section(Showing::Reviews, test_wall());
+        assert!(sidebar.lit_closable().is_none());
+        let review_context = sidebar.row_context();
+        assert_eq!(
+            review_context,
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+        );
+        assert_eq!(review_context.focus(), &Focus::Machine);
+        assert_eq!(review_context.machine(), &Machine::Local);
+        for destructive in [
+            Action::CloseTerminal,
+            Action::CloseWorktree,
+            Action::CloseProject,
+            Action::DeleteMerged,
+        ] {
+            assert!(!review_context.fits(destructive));
+        }
+
+        sidebar.show_section(Showing::Flows, test_wall());
+        assert!(sidebar.lit_closable().is_none());
+        let empty_flows_context = sidebar.row_context();
+        assert_eq!(
+            empty_flows_context,
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+        );
+        assert_eq!(empty_flows_context.focus(), &Focus::Machine);
+        assert_eq!(empty_flows_context.machine(), &Machine::Local);
+        for destructive in [
+            Action::CloseTerminal,
+            Action::CloseWorktree,
+            Action::CloseProject,
+            Action::DeleteMerged,
+        ] {
+            assert!(!empty_flows_context.fits(destructive));
+        }
+        assert_eq!(
+            sidebar.paste("https://linear.app/acme/issue/ENG-123", test_wall()),
+            Asked::Nothing
+        );
+        assert_eq!(
+            sidebar.notices.newest(),
+            Some("acme/ENG-123: select a project or worktree first")
+        );
+
+        let mut multi = fresh();
+        multi.hear(machines());
+        multi.light(Spot::Machine(Machine::Remote(nixos())));
+        assert_eq!(multi.on_header(), Some(Machine::Remote(nixos())));
+        assert_eq!(multi.lit_machine(), Some(Machine::Remote(nixos())));
+        multi.show_section(Showing::Flows, test_wall());
+        assert_eq!(multi.on_header(), None);
+        assert_eq!(multi.lit_machine(), None);
+        assert_eq!(
+            multi.row_context(),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+        );
+        multi.show_section(Showing::Reviews, test_wall());
+        assert_eq!(multi.on_header(), None);
+        assert_eq!(multi.lit_machine(), None);
+        assert_eq!(
+            multi.row_context(),
+            Context::of_machine(Machine::Local, Origin::Sidebar)
+        );
+    }
+
+    #[test]
+    fn flows_section_uses_lit_flow_machine_and_never_pairs_work_closable() {
+        let mut host = machines();
+        if let Some(Reached::Host(remote_host)) = host.remotes[0].reached.as_mut() {
+            flow_in(
+                remote_host.projects.as_mut(),
+                20,
+                0,
+                api::flow_summary::Status::Running(()),
+                "1/3 review",
+            );
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(view_of("main", 10, 1)));
+        assert_eq!(sidebar.lit_machine(), Some(Machine::Local));
+        assert!(sidebar.lit_closable().is_some());
+
+        sidebar.show_section(Showing::Flows, test_wall());
+        let remote_machine = Machine::Remote(nixos());
+        assert_eq!(sidebar.lit_machine(), Some(remote_machine.clone()));
+        assert_eq!(sidebar.row_context().machine(), &remote_machine);
+        assert!(sidebar.lit_closable().is_none());
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('4')),
+            Asked::Dashboard {
+                on: remote_machine,
+                worktree: None,
+            }
+        );
+    }
+
+    #[test]
+    fn menu_section_switches_clear_work_search_flash_reorder_and_pending_chord() {
+        let mut sidebar = flowing();
+        sidebar.place_rows(Rect::new(0, 0, 40, 24));
+        let unfiltered = sidebar.rows.len();
+
+        sidebar.edit(|state| state.open_search(test_wall()));
+        let _ = pressed(&mut sidebar, KeyCode::Char('z'));
+        assert!(matches!(sidebar.modes.mode(), Mode::Search(_)));
+        assert!(sidebar.rows.len() < unfiltered);
+        let context = sidebar.row_context();
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::FlowsSection, agent, test_wall()),
+            Asked::Section(Showing::Flows)
+        );
+        assert_eq!(sidebar.showing(), Showing::Flows);
+        assert!(matches!(sidebar.modes.mode(), Mode::Idle));
+        assert_eq!(sidebar.rows.len(), unfiltered);
+
+        sidebar.show_section(Showing::Work, test_wall());
+        let _ = screen(&mut sidebar, true, 40, 24);
+        assert!(sidebar.open_flash(&flash::RightTiles::empty()));
+        assert!(sidebar.flash().is_some());
+        let context = sidebar.row_context();
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::ReviewsSection, agent, test_wall()),
+            Asked::Section(Showing::Reviews)
+        );
+        assert_eq!(sidebar.showing(), Showing::Reviews);
+        assert!(sidebar.flash().is_none());
+        assert!(matches!(sidebar.modes.mode(), Mode::Idle));
+
+        sidebar.show_section(Showing::Work, test_wall());
+        sidebar.edit(SidebarState::select);
+        assert!(matches!(sidebar.modes.mode(), Mode::Reorder(_)));
+        let context = sidebar.row_context();
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::FlowsSection, agent, test_wall()),
+            Asked::Section(Showing::Flows)
+        );
+        assert_eq!(sidebar.showing(), Showing::Flows);
+        assert!(matches!(sidebar.modes.mode(), Mode::Idle));
+
+        sidebar.show_section(Showing::Work, test_wall());
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('g')), Asked::Nothing);
+        assert!(matches!(
+            sidebar.modes.mode(),
+            Mode::Pending(Pending::Chord(..))
+        ));
+        let context = sidebar.row_context();
+        let agent = sidebar.agent_for(&context);
+        assert_eq!(
+            sidebar.act_in_menu(&context, Action::ReviewsSection, agent, test_wall()),
+            Asked::Section(Showing::Reviews)
+        );
+        assert_eq!(sidebar.showing(), Showing::Reviews);
+        assert!(matches!(sidebar.modes.mode(), Mode::Idle));
     }
 
     const SHOWN_NAME: &str = "fix-orbit-drift";
