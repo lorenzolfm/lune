@@ -107,7 +107,12 @@ and on the others you watch, and what the agent in each terminal is doing.
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
 - **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
-  agents), `Tree` and `Ask`, talking to luned over Tailscale.
+  agents), `Work` and `Chat`, talking to luned over Tailscale. Choose Claude,
+  agy, Codex or Pi for a chat or a new worktree agent. Chat uses the selected
+  CLI’s default model and has no project tools. Switch agents or machines
+  from the title, or use the history menu to return to a recent conversation
+  or open the shared Claude Talk brief. Recent chats live in memory. Update
+  luned on the phone’s host and any remote host before using Chat.
 
 ## Install
 

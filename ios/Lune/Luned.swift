@@ -269,6 +269,11 @@ extension Luned {
         return core.converse(on: far, cwd: cwd)
     }
 
+    func chat(on machine: String, with harness: Harness) throws -> Conversation {
+        let (core, far) = try route(to: machine)
+        return core.chat(on: far, harness: harness)
+    }
+
     func talk(on machine: String?) throws -> Conversation {
         let (core, far) = try route(toOptional: machine)
         return core.talk(on: far)
@@ -287,11 +292,14 @@ extension Luned {
         return try await core.work(on: far, project: project)
     }
 
-    func newAgent(on machine: String, project: UInt64, branch: String, words: String)
+    func newAgent(
+        on machine: String, project: UInt64, branch: String, harness: Harness, words: String
+    )
         async throws -> Landed
     {
         let (core, far) = try route(to: machine)
-        return try await core.newAgent(on: far, project: project, branch: branch, words: words)
+        return try await core.newAgent(
+            on: far, project: project, branch: branch, harness: harness, words: words)
     }
 
     func close(_ view: TerminalKey) async throws {

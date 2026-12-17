@@ -127,7 +127,7 @@ struct TurnSection: View {
     }
 }
 
-private struct StepRow: View {
+struct StepRow: View {
     let step: Step
 
     var body: some View {
@@ -190,7 +190,7 @@ struct TalkHostMenu: View {
 struct AskComposer: View {
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
-    let resumes: Bool
+    let prompt: String
     let enabled: Bool
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
@@ -214,7 +214,7 @@ struct AskComposer: View {
                     }
                 }
                 TextField(
-                    resumes ? "Answer" : "Ask",
+                    prompt,
                     text: $outbox.typed,
                     axis: .vertical
                 )
@@ -222,12 +222,8 @@ struct AskComposer: View {
                 .lineLimit(1...6)
                 .textFieldStyle(.plain)
                 .foregroundStyle(Palette.textOnLifted)
-                .padding(.horizontal, 12)
+                .padding(.leading, 12)
                 .padding(.vertical, 10)
-                .background(
-                    Palette.lifted,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
                 .typed(into: outbox)
                 Button(action: toggleDictation) {
                     Label(
@@ -246,17 +242,21 @@ struct AskComposer: View {
                     enabled: enabled, touchTarget: true, action: send
                 )
                 .labelStyle(.iconOnly)
-                .font(.title2)
+                .font(.title)
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
         }
-        .padding()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background {
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(TapGesture())
                 .accessibilityHidden(true)
         }
-        .background(Palette.surface)
+        .background(Palette.ink)
     }
 
     private func dictationNotice(_ notice: String) -> some View {

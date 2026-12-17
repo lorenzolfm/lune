@@ -22,7 +22,7 @@ use tower::service_fn;
 use crate::api::change_projects_request::{Change, CloseView, CloseWorktree};
 use crate::api::daemon_client::DaemonClient;
 use crate::api::{self, On};
-use crate::model::{Flow, FlowControl, Telling, TerminalKey, flow_of};
+use crate::model::{Flow, FlowControl, Harness, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{Answer, Heard, Landed, Listed, Marked, Screen, Step, TalkBrief, Waiting};
@@ -602,6 +602,16 @@ impl Core {
     }
 
     #[must_use]
+    pub fn chat(self: Arc<Self>, on: Option<String>, harness: Harness) -> Arc<Conversation> {
+        Arc::new(Conversation {
+            core: self,
+            on,
+            kind: ConversationKind::Chat(harness),
+            talked: Mutex::new(Talked::At(Rest::Fresh)),
+        })
+    }
+
+    #[must_use]
     pub fn talk(self: Arc<Self>, on: Option<String>) -> Arc<Conversation> {
         let talked = Mutex::new(Talked::At(Rest::Fresh));
         Arc::new(Conversation {
@@ -687,11 +697,12 @@ impl Core {
         on: Option<String>,
         project: u64,
         branch: String,
+        harness: Harness,
         words: String,
     ) -> Result<Landed, Unanswered> {
         let rpc = self.rpc.clone();
         let prompted = api::Prompted {
-            harness: api::Harness::ClaudeCode.into(),
+            harness: api::Harness::from(harness).into(),
             words,
         };
         let opens = Some(api::Opens {
@@ -1091,6 +1102,7 @@ fn chance() -> u64 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ConversationKind {
+    Chat(Harness),
     General { cwd: Option<String> },
     Talk,
 }
@@ -1106,23 +1118,34 @@ pub struct Conversation {
 impl Conversation {
     fn asked(self: Arc<Self>, words: String, marked: Marked) -> Result<Arc<Asking>, Unanswered> {
         let (turn, resumed) = held(&self.talked).begin()?;
-        let (cwd, resumed, talk) = match &self.kind {
-            ConversationKind::General { cwd } => (cwd.clone(), resumed, false),
-            ConversationKind::Talk => (None, None, true),
-        };
-        let request = api::AskRequest {
-            on: on(self.on.clone()),
-            cwd,
-            words,
-            resumed,
-            highlighted: String::new(),
-            turn: turn.key(),
-            before: turn.before(),
-            marked_issues: marked.issues.into_iter().map(|n| n.raw()).collect(),
-            marked_pulls: marked.pulls.into_iter().map(|n| n.raw()).collect(),
-            review_only: false,
-            harness: None,
-            talk,
+        let on = on(self.on.clone());
+        let request = match &self.kind {
+            ConversationKind::Chat(harness) => api::AskRequest {
+                on,
+                chat_words: Some(words),
+                harness: Some(api::Harness::from(*harness).into()),
+                resumed,
+                ..api::AskRequest::default()
+            },
+            ConversationKind::General { cwd } => api::AskRequest {
+                on,
+                words,
+                resumed,
+                cwd: cwd.clone(),
+                turn: turn.key(),
+                before: turn.before(),
+                marked_issues: marked.issues.into_iter().map(|n| n.raw()).collect(),
+                marked_pulls: marked.pulls.into_iter().map(|n| n.raw()).collect(),
+                ..api::AskRequest::default()
+            },
+            ConversationKind::Talk => api::AskRequest {
+                on,
+                words,
+                talk: true,
+                turn: turn.key(),
+                before: turn.before(),
+                ..api::AskRequest::default()
+            },
         };
         let (tell, told) = mpsc::channel(STEPS_HELD);
         let talk = Talk {
@@ -1150,7 +1173,7 @@ impl Conversation {
     }
 
     pub fn tackle(self: Arc<Self>, marked: Marked) -> Result<Arc<Asking>, Unanswered> {
-        if matches!(self.kind, ConversationKind::Talk) {
+        if !matches!(self.kind, ConversationKind::General { .. }) {
             return Err(Unanswered::refused(
                 "tackle is only for a project conversation",
             ));

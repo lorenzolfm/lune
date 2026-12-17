@@ -405,6 +405,17 @@ pub enum Harness {
     Codex,
 }
 
+impl From<Harness> for api::Harness {
+    fn from(harness: Harness) -> Self {
+        match harness {
+            Harness::ClaudeCode => Self::ClaudeCode,
+            Harness::Antigravity => Self::Antigravity,
+            Harness::Codex => Self::Codex,
+            Harness::Pi => Self::Pi,
+        }
+    }
+}
+
 impl From<lune_domain::agent::Harness> for Harness {
     fn from(harness: lune_domain::agent::Harness) -> Self {
         match harness {

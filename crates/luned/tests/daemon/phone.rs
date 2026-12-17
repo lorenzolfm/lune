@@ -3,9 +3,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Core, Explained, Found, Framed, Grid, Held, HoldEnd, HoldResize, HoldStart, KeyName,
-    Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step, Telling,
-    TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered, waits,
+    At, Core, Explained, Found, Framed, Grid, Harness, Held, HoldEnd, HoldResize, HoldStart,
+    KeyName, Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step,
+    Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered,
+    waits,
 };
 use lune_waits::{OUTLASTING, PATIENCE, Patience, eventually, never, shell};
 
@@ -487,9 +488,13 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     let phone = Phone::of(host);
 
     let words = "Make the button blue\nand say so".to_owned();
-    let landed = phone
-        .core
-        .new_agent(None, lune, "feat".to_owned(), words.clone());
+    let landed = phone.core.new_agent(
+        None,
+        lune,
+        "feat".to_owned(),
+        Harness::ClaudeCode,
+        words.clone(),
+    );
     let Landed::Started { worktree } = phone.block_on(landed).unwrap() else {
         panic!("a branch with no worktree gets one made");
     };
@@ -510,13 +515,21 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     );
 
     fs::remove_file(&asked).unwrap();
-    let again = phone
-        .core
-        .new_agent(None, lune, "feat".to_owned(), "Again".to_owned());
+    let again = phone.core.new_agent(
+        None,
+        lune,
+        "feat".to_owned(),
+        Harness::ClaudeCode,
+        "Again".to_owned(),
+    );
     assert_eq!(phone.block_on(again).unwrap(), Landed::Found { worktree });
-    let blank = phone
-        .core
-        .new_agent(None, lune, "other".to_owned(), "  ".to_owned());
+    let blank = phone.core.new_agent(
+        None,
+        lune,
+        "other".to_owned(),
+        Harness::ClaudeCode,
+        "  ".to_owned(),
+    );
     let blank = refused(phone.block_on(blank));
     assert!(blank.contains("no words"), "{blank}");
     assert!(
@@ -524,6 +537,30 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         "words refused make no worktree"
     );
     assert!(!asked.exists(), "a worktree found starts no second agent");
+    for (harness, program) in [
+        (Harness::Codex, "codex"),
+        (Harness::Antigravity, "agy"),
+        (Harness::Pi, "pi"),
+    ] {
+        let log = host.home.path().join(format!("{program}-asked"));
+        let launch = format!(
+            "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+            log.display()
+        );
+        script(&host.bin().join(program), &launch);
+        let request = phone
+            .core
+            .new_agent(None, lune, program.to_owned(), harness, words.clone());
+        assert!(matches!(
+            phone.block_on(request).unwrap(),
+            Landed::Started { .. }
+        ));
+        let args = eventually("the selected agent starts", || {
+            fs::read_to_string(&log).ok()
+        });
+        assert!(args.contains(&words), "{program}: {args}");
+        assert!(!asked.exists(), "{program} must not start Claude");
+    }
 }
 
 fn kept(held: &Held) -> Vec<&str> {
@@ -2003,4 +2040,82 @@ fn the_phone_holds_a_terminal_s_size_over_a_bridge_and_restores_it_when_unshown(
         "far terminal restores its previous desktop size after release",
         || (mux_size(&far, far_mux) == Some((98, 28))).then_some(()),
     );
+}
+
+#[test]
+fn phone_chat_keeps_each_agent_and_its_session_across_the_bridge() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let cases = [
+        (
+            Harness::ClaudeCode,
+            "claude",
+            "--resume",
+            "aa11",
+            r#"{"type":"system","subtype":"init","session_id":"aa11"}
+{"type":"result","subtype":"success","is_error":false,"result":"claude"}"#,
+        ),
+        (
+            Harness::Antigravity,
+            "agy",
+            "--conversation",
+            "bb22",
+            r#"{"event":"init","conversation_id":"bb22"}
+{"event":"result","result":{"conversation_id":"bb22","status":"SUCCESS","response":"agy"}}"#,
+        ),
+        (
+            Harness::Codex,
+            "codex",
+            "resume",
+            "cc33",
+            r#"{"type":"thread.started","thread_id":"cc33"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"codex"}}
+{"type":"turn.completed"}"#,
+        ),
+        (
+            Harness::Pi,
+            "pi",
+            "--session-id",
+            "dd44",
+            r#"{"type":"session","version":3,"id":"dd44"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi"}],"stopReason":"stop"}}
+{"type":"agent_settled","aborted":false}"#,
+        ),
+    ];
+    for (_, program, _, _, output) in cases {
+        let body = format!(
+            r#"cat > "$HOME/words"
+printf '%s\n' "$@" > "$HOME/told"
+echo '{output}'
+"#
+        );
+        script(&far.bin().join(program), &body);
+    }
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    let phone = Phone::of(&here);
+    for (harness, program, resume, id, _) in cases {
+        let chat = phone.core.clone().chat(Some("far".to_owned()), harness);
+        for (message, follows) in [("hello", false), ("continue", true)] {
+            assert_eq!(chat.resumes(), follows);
+            let turn = chat.clone().ask(message.to_owned()).unwrap();
+            assert_eq!(
+                phone.steps(&turn).unwrap(),
+                [Step::Said {
+                    text: program.to_owned()
+                }]
+            );
+            let (args, words) = told(&far);
+            assert!(words.contains(message), "{program}: {words}");
+            assert!(!args.iter().any(|s| s == "--model"), "{args:?}");
+            assert_eq!(
+                args.windows(2).any(|pair| pair == [resume, id]),
+                follows,
+                "{args:?}"
+            );
+        }
+    }
 }

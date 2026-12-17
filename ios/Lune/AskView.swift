@@ -117,7 +117,7 @@ struct AskView: View {
             AskComposer(
                 outbox: outbox,
                 dictation: dictation,
-                resumes: conversation?.resumes() == true,
+                prompt: conversation?.resumes() == true ? "Answer" : "Ask",
                 enabled: asking == nil,
                 typing: $typing,
                 send: send,
