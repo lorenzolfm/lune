@@ -1453,6 +1453,23 @@ fn dashboard_renders_github_budget_in_usage_section() {
     assert!(text.contains("4960/5000"), "{text}");
 }
 
+fn rebuild_plan(pane: &mut DashboardPane) {
+    if let Some(loaded) = &mut pane.loaded {
+        loaded.cached = super::CachedPlan::build(&loaded.board, &pane.nav);
+    }
+}
+
+fn plan_identity(pane: &DashboardPane) -> Option<(Option<super::FramedPlanKey>, usize)> {
+    let loaded = pane.loaded.as_ref()?;
+    let (key, ptr) = match &loaded.cached {
+        super::CachedPlan::Unbounded(sections) => (None, sections[0].rows().as_ptr() as usize),
+        super::CachedPlan::Framed { key, plan } => {
+            (Some(*key), plan.sections[0].rows().as_ptr() as usize)
+        }
+    };
+    Some((key, ptr))
+}
+
 #[test]
 fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
     let board = Arc::new(mock_fixture());
@@ -1478,35 +1495,46 @@ fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
 
         cached.show(Arc::clone(&board));
         fresh.show(Arc::clone(&board));
-        fresh.cached_plan = None;
+        rebuild_plan(&mut fresh);
 
         assert_eq!(
             screen_buffer(&mut cached, width, height, true),
             screen_buffer(&mut fresh, width, height, true),
         );
 
-        let before_key = cached.cached_plan.as_ref().map(|plan| plan.key);
+        let before_id = plan_identity(&cached);
         cached.show(Arc::clone(&board));
-        assert_eq!(cached.cached_plan.as_ref().map(|plan| plan.key), before_key,);
+        assert_eq!(plan_identity(&cached), before_id);
+        rebuild_plan(&mut fresh);
         assert_eq!(
             screen_buffer(&mut cached, width, height, true),
             screen_buffer(&mut fresh, width, height, true),
         );
+        assert_eq!(plan_identity(&cached), before_id);
 
         for key in &keys {
-            fresh.cached_plan = None;
+            rebuild_plan(&mut fresh);
             let cached_action = cached.key(key);
             let fresh_action = fresh.key(key);
             assert_eq!(cached_action, fresh_action);
-            fresh.cached_plan = None;
+            rebuild_plan(&mut fresh);
             assert_eq!(
                 screen_buffer(&mut cached, width, height, true),
                 screen_buffer(&mut fresh, width, height, true),
             );
         }
 
+        wheel(&mut cached, MouseEventKind::ScrollDown, 4, 4);
+        rebuild_plan(&mut fresh);
+        wheel(&mut fresh, MouseEventKind::ScrollDown, 4, 4);
+        rebuild_plan(&mut fresh);
+        assert_eq!(
+            screen_buffer(&mut cached, width, height, true),
+            screen_buffer(&mut fresh, width, height, true),
+        );
+
         let (alt_w, alt_h) = if width == 120 { (80, 24) } else { (120, 40) };
-        fresh.cached_plan = None;
+        rebuild_plan(&mut fresh);
         assert_eq!(
             screen_buffer(&mut cached, alt_w, alt_h, true),
             screen_buffer(&mut fresh, alt_w, alt_h, true),
@@ -1522,7 +1550,7 @@ fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
         let updated = Arc::new(updated);
         cached.show(Arc::clone(&updated));
         fresh.show(Arc::clone(&updated));
-        fresh.cached_plan = None;
+        rebuild_plan(&mut fresh);
         assert_eq!(
             screen_buffer(&mut cached, width, height, true),
             screen_buffer(&mut fresh, width, height, true),
@@ -1531,78 +1559,76 @@ fn cached_plan_matches_fresh_renders_across_steady_frames_and_navigation() {
 }
 
 #[test]
-fn cached_steady_frames_and_navigation_outperform_uncached_rebuilds() {
-    let mut base = mock_fixture();
-    for extra in 0..8u64 {
-        let wt = 500 + extra;
-        base.machines[0].0.agents.push(simple_agent(
-            &format!("worker-{extra}"),
-            State::Working,
-            wt,
-            Cost::Reported(250_000 * (extra + 1)),
-        ));
-        base.machines[1].0.pulls.push(PullLine {
-            number: format!("#{}", 2000 + extra),
-            spot: Some(Spot {
-                place: place("lune", &format!("pr-{extra}")),
-                jump: wt_jump(remote("mac"), wt),
-            }),
-            draft: false,
-            conflicting: extra % 3 == 0,
-            checks: Checks {
-                pending: 1,
-                failed: u32::from(extra % 4 == 0),
-                passed: 4,
-            },
-        });
-    }
+fn cached_plan_reuses_plan_on_steady_frames_and_wide_navigation_and_rebuilds_on_changes() {
+    let board = Arc::new(board_single(working_agents(30), Vec::new(), Vec::new()));
+    let wide_area = Rect::new(0, 0, 120, 40);
+    let shifted_wide = Rect::new(2, 1, 120, 40);
+    let narrow_area = Rect::new(0, 0, 80, 24);
+    let shifted_narrow = Rect::new(4, 2, 80, 24);
 
-    let area = Rect::new(0, 0, 120, 40);
-    let board = Arc::new(base.clone());
-    let nav_keys = [
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::clone(&board));
+    assert_eq!(plan_identity(&pane).and_then(|(key, _)| key), None);
+
+    let mut wide_buf = Buffer::empty(wide_area);
+    pane.draw(&mut wide_buf, wide_area, true);
+    let wide_id = plan_identity(&pane).expect("wide plan cached");
+    assert!(wide_id.0.is_some());
+
+    pane.show(Arc::clone(&board));
+    pane.draw(&mut wide_buf, wide_area, true);
+    assert_eq!(plan_identity(&pane), Some(wide_id));
+
+    for key in [
         press(KeyCode::Char('j')),
         press(KeyCode::Char('k')),
         press(KeyCode::Tab),
+        press(KeyCode::Tab),
         press(KeyCode::BackTab),
-    ];
-
-    let mut cached_pane = DashboardPane::default();
-    cached_pane.show(Arc::clone(&board));
-    let mut cached_buf = Buffer::empty(area);
-    cached_pane.draw(&mut cached_buf, area, true);
-
-    let cached_began = lune_waits::Began::now();
-    for _ in 0..150 {
-        cached_pane.show(Arc::clone(&board));
-        cached_pane.draw(&mut cached_buf, area, true);
-        for key in &nav_keys {
-            let _ = cached_pane.key(key);
-        }
-        cached_pane.draw(&mut cached_buf, area, true);
+        press(KeyCode::PageDown),
+        press(KeyCode::PageUp),
+        press(KeyCode::Char('G')),
+        press(KeyCode::Char('g')),
+    ] {
+        let _ = pane.key(&key);
+        pane.draw(&mut wide_buf, wide_area, true);
+        assert_eq!(
+            plan_identity(&pane),
+            Some(wide_id),
+            "wide navigation must reuse the cached FramePlan"
+        );
     }
-    let cached_lasted = cached_began.lasted();
 
-    let mut uncached_pane = DashboardPane::default();
-    let mut uncached_buf = Buffer::empty(area);
-    let uncached_began = lune_waits::Began::now();
-    for _ in 0..150 {
-        uncached_pane.show(Arc::new(base.clone()));
-        uncached_pane.cached_plan = None;
-        uncached_pane.draw(&mut uncached_buf, area, true);
-        for key in &nav_keys {
-            uncached_pane.cached_plan = None;
-            let _ = uncached_pane.key(key);
-        }
-        uncached_pane.cached_plan = None;
-        uncached_pane.draw(&mut uncached_buf, area, true);
-    }
-    let uncached_lasted = uncached_began.lasted();
+    wheel(&mut pane, MouseEventKind::ScrollDown, 4, 4);
+    pane.draw(&mut wide_buf, wide_area, true);
+    assert_eq!(plan_identity(&pane), Some(wide_id));
 
-    assert_eq!(cached_buf, uncached_buf);
-    assert!(
-        cached_lasted < uncached_lasted,
-        "cached frames ({cached_lasted:?}) should be faster than uncached rebuilds ({uncached_lasted:?})"
+    let mut shifted_wide_buf = Buffer::empty(shifted_wide);
+    pane.draw(&mut shifted_wide_buf, shifted_wide, true);
+    let shifted_wide_id = plan_identity(&pane).expect("shifted wide plan cached");
+    assert_ne!(shifted_wide_id.0, wide_id.0);
+
+    let mut narrow_buf = Buffer::empty(narrow_area);
+    pane.draw(&mut narrow_buf, narrow_area, true);
+    let narrow_id = plan_identity(&pane).expect("narrow plan cached");
+    assert_ne!(narrow_id.0, shifted_wide_id.0);
+
+    let mut shifted_narrow_buf = Buffer::empty(shifted_narrow);
+    pane.draw(&mut shifted_narrow_buf, shifted_narrow, true);
+    assert_eq!(
+        plan_identity(&pane),
+        Some(narrow_id),
+        "narrow plan depends only on dimensions, not origin"
     );
+
+    assert_eq!(pane.key(&press(KeyCode::Tab)), DashboardAction::Redraw);
+    let after_narrow_tab = plan_identity(&pane).expect("narrow plan rebuilt on focus change");
+    assert_ne!(after_narrow_tab.0, narrow_id.0);
+
+    let fresh_board = Arc::new(board_single(working_agents(30), Vec::new(), Vec::new()));
+    pane.show(fresh_board);
+    let after_new_board = plan_identity(&pane).expect("new board rebuilds cached plan");
+    assert_ne!(after_new_board.1, after_narrow_tab.1);
 }
 
 fn wheel(pane: &mut DashboardPane, kind: MouseEventKind, column: u16, row: u16) {

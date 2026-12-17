@@ -272,22 +272,15 @@ pub(super) fn plan_frame(
 }
 
 #[must_use]
-pub(super) fn plan_unbounded(view: &BoardView<'_>) -> FramePlan {
-    FramePlan {
-        mode: LayoutMode::Wide,
-        boxes: [Rect::default(); 6],
-        sections: [
-            SectionPlan::rows_plan(build_needs_rows(view, 120, None, true), 10),
-            SectionPlan::rows_plan(build_flow_rows(view, 120, None), 10),
-            SectionPlan::rows_plan(build_agent_rows(view, 120, None), 10),
-            SectionPlan::rows_plan(build_pull_rows(view, 120, None, true), 10),
-            SectionPlan::rows_plan(build_usage_full_rows(&view.usage, view.wall, 60), 10),
-            SectionPlan::rows_plan(build_machine_rows(view, 120, None), 10),
-        ],
-        body_height: 0,
-        summary: view.summary.clone(),
-        titles: Section::ALL.map(|section| section_title(view, section)),
-    }
+pub(super) fn plan_unbounded(view: &BoardView<'_>) -> [SectionPlan; 6] {
+    [
+        SectionPlan::rows_plan(build_needs_rows(view, 120, None, true), 10),
+        SectionPlan::rows_plan(build_flow_rows(view, 120, None), 10),
+        SectionPlan::rows_plan(build_agent_rows(view, 120, None), 10),
+        SectionPlan::rows_plan(build_pull_rows(view, 120, None, true), 10),
+        SectionPlan::rows_plan(build_usage_full_rows(&view.usage, view.wall, 60), 10),
+        SectionPlan::rows_plan(build_machine_rows(view, 120, None), 10),
+    ]
 }
 
 fn plan_wide(
@@ -659,6 +652,16 @@ pub(super) fn draw_frame(
 ) {
     if area.is_empty() {
         return;
+    }
+    assert_eq!(plan.mode, layout_mode(area));
+    assert_eq!(plan.body_height, usize::from(area.height.saturating_sub(2)));
+    if plan.mode == LayoutMode::Wide {
+        for rect in plan.boxes {
+            assert!(rect.x >= area.x);
+            assert!(rect.y >= area.y);
+            assert!(rect.right() <= area.right());
+            assert!(rect.bottom() <= area.bottom());
+        }
     }
     draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
