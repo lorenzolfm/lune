@@ -19,13 +19,8 @@ const STORE_VERSION: u32 = 1;
 
 const STORE_BYTES_MAX: usize = 1024 * 1024;
 
-const PRIVATE_FILE: PrivateFileSpec = PrivateFileSpec {
-    label: "sleep store",
-    temp_prefix: ".views",
-    max_bytes: STORE_BYTES_MAX,
-};
-
-const _: () = assert!(STORE_BYTES_MAX > 0);
+const PRIVATE_FILE: PrivateFileSpec =
+    PrivateFileSpec::new("sleep store", ".views", STORE_BYTES_MAX);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asleep {
@@ -140,8 +135,7 @@ impl SleepStore {
 
     #[must_use]
     pub fn open_at(path: PathBuf) -> (Self, Option<String>) {
-        let uid = rustix::process::getuid().as_raw();
-        match load_file(&path, uid) {
+        match load_file(&path) {
             Ok((views, warning, written)) => (
                 Self {
                     state: StoreState::Kept {
@@ -402,8 +396,8 @@ pub fn forget_in(state_dir: &Path) -> Result<(), String> {
 
 type LoadedFile = (BTreeMap<ViewId, Asleep>, Option<String>, Option<Vec<u8>>);
 
-fn load_file(path: &Path, our_uid: u32) -> Result<LoadedFile, String> {
-    let Some(raw) = state::read_private(path, our_uid, PRIVATE_FILE)? else {
+fn load_file(path: &Path) -> Result<LoadedFile, String> {
+    let Some(raw) = state::read_private(path, PRIVATE_FILE)? else {
         return Ok((BTreeMap::new(), None, None));
     };
     let disk: DiskFile =

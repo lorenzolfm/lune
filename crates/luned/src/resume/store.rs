@@ -21,13 +21,8 @@ const STORE_VERSION: u32 = 1;
 
 const STORE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
-const PRIVATE_FILE: PrivateFileSpec = PrivateFileSpec {
-    label: "resume store",
-    temp_prefix: ".records",
-    max_bytes: STORE_BYTES_MAX,
-};
-
-const _: () = assert!(STORE_BYTES_MAX > 0);
+const PRIVATE_FILE: PrivateFileSpec =
+    PrivateFileSpec::new("resume store", ".records", STORE_BYTES_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,8 +214,7 @@ impl ResumeStore {
 
     #[must_use]
     pub fn open_at(path: PathBuf) -> (Self, Option<String>) {
-        let uid = rustix::process::getuid().as_raw();
-        match load_file(&path, uid) {
+        match load_file(&path) {
             Ok((records, warning, written)) => (
                 Self {
                     state: StoreState::Kept {
@@ -301,6 +295,7 @@ impl ResumeStore {
     }
 
     fn persist(&mut self, next: BTreeMap<ViewId, StoredResume>) -> Result<(), PrivateFileError> {
+        assert!(next.len() <= VIEWS_MAX);
         let StoreState::Kept {
             file,
             records,
@@ -309,6 +304,7 @@ impl ResumeStore {
         else {
             unreachable!("only kept resume stores persist");
         };
+        assert!(records.len() <= VIEWS_MAX);
         match state::check_unchanged(file, written.as_deref(), PRIVATE_FILE) {
             Ok(()) => {}
             Err(PrivateFileError::Changed(why)) => {
@@ -320,8 +316,11 @@ impl ResumeStore {
         }
         let payload = write_file(file, &next)
             .map_err(|error| PrivateFileError::Io(format!("{}: {error}", file.display())))?;
+        assert!(payload.len() <= STORE_BYTES_MAX);
         *records = next;
         *written = Some(payload);
+        assert!(records.len() <= VIEWS_MAX);
+        assert!(written.is_some());
         Ok(())
     }
 
@@ -527,8 +526,9 @@ type LoadedFile = (
     Option<Vec<u8>>,
 );
 
-fn load_file(path: &Path, our_uid: u32) -> Result<LoadedFile, String> {
-    let Some(raw) = state::read_private(path, our_uid, PRIVATE_FILE)? else {
+fn load_file(path: &Path) -> Result<LoadedFile, String> {
+    let our_uid = rustix::process::getuid().as_raw();
+    let Some(raw) = state::read_private(path, PRIVATE_FILE)? else {
         return Ok((BTreeMap::new(), None, None));
     };
     let disk: DiskFile =
