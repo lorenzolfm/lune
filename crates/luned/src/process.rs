@@ -44,6 +44,14 @@ pub const TREE_PROCESSES_MAX: usize = 1024;
 const _: () = assert!(TREE_PROCESSES_MAX > 0);
 
 #[must_use]
+pub fn pgid(pid: u32) -> Option<u32> {
+    let raw = i32::try_from(pid).ok()?;
+    let pid = Pid::from_raw(raw)?;
+    let group = rustix::process::getpgid(Some(pid)).ok()?;
+    u32::try_from(group.as_raw_nonzero().get()).ok()
+}
+
+#[must_use]
 pub fn cpu_spent_below(root: AgentPid) -> Duration {
     let mut spent = cpu_spent(root).map_or(Duration::ZERO, |root| root.reaped);
     let mut seen = vec![root];

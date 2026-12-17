@@ -45,6 +45,7 @@ enum Call {
         terminal: TerminalViewId,
         cwd: Dir,
         runs: RunsOwned,
+        codex_worktree: Option<Dir>,
         size: Size,
     },
     Close(Shut),
@@ -169,12 +170,14 @@ impl Calls {
         terminal: TerminalViewId,
         cwd: Dir,
         runs: RunsOwned,
+        codex_worktree: Option<Dir>,
         size: Size,
     ) -> Option<MakeCall> {
         let call = Call::Make {
             terminal,
             cwd,
             runs,
+            codex_worktree,
             size,
         };
         self.call(call).map(MakeCall)
@@ -262,9 +265,16 @@ fn answer(id: CallId, call: Call) -> Answer {
             terminal,
             cwd,
             runs,
+            codex_worktree,
             size,
         } => {
-            let key = Terminals.made(&cwd, runs.runs(), tag(terminal.view()), size);
+            let key = Terminals::made_in_worktree(
+                &cwd,
+                runs.runs(),
+                codex_worktree.as_ref(),
+                tag(terminal.view()),
+                size,
+            );
             Answer::Made {
                 call: MakeCall(id),
                 terminal,

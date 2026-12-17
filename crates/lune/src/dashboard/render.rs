@@ -1,18 +1,19 @@
 use std::time::SystemTime;
 
+use lune_domain::agent::Harness;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr as _;
 
-use crate::moonlight;
 use crate::statusbar;
+use crate::{icons, moonlight};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, PullItem,
-    QuietFlowStatus, Reach, UsageView,
+    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
+    PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -82,6 +83,7 @@ impl RowKind {
 #[derive(Clone, Debug)]
 pub(super) struct RenderedRow {
     pub segs: Vec<Seg>,
+    harness: Option<Harness>,
     pub kind: RowKind,
 }
 
@@ -89,6 +91,7 @@ impl RenderedRow {
     fn decorative(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Decorative,
         }
     }
@@ -96,18 +99,24 @@ impl RenderedRow {
     fn passive(segs: Vec<Seg>) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Passive,
         }
     }
 
     fn jumpable(segs: Vec<Seg>, jump: Option<Jump>) -> RenderedRow {
         let kind = jump.map_or(RowKind::Passive, RowKind::Jump);
-        RenderedRow { segs, kind }
+        RenderedRow {
+            segs,
+            kind,
+            harness: None,
+        }
     }
 
     fn unfold(segs: Vec<Seg>, section: Section) -> RenderedRow {
         RenderedRow {
             segs,
+            harness: None,
             kind: RowKind::Unfold(section),
         }
     }
@@ -116,7 +125,7 @@ impl RenderedRow {
 #[derive(Clone, Debug)]
 pub(super) enum SectionBody {
     Rows(Vec<RenderedRow>),
-    Collapsed(String),
+    Collapsed(Line<'static>),
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +142,7 @@ impl SectionPlan {
         }
     }
 
-    fn collapsed(summary: String, viewport_rows: usize) -> SectionPlan {
+    fn collapsed(summary: Line<'static>, viewport_rows: usize) -> SectionPlan {
         SectionPlan {
             body: SectionBody::Collapsed(summary),
             viewport_rows,
@@ -149,10 +158,10 @@ impl SectionPlan {
     }
 
     #[must_use]
-    pub(super) fn collapsed_summary(&self) -> Option<&str> {
+    pub(super) fn collapsed_summary(&self) -> Option<&Line<'static>> {
         match &self.body {
             SectionBody::Rows(_) => None,
-            SectionBody::Collapsed(summary) => Some(summary.as_str()),
+            SectionBody::Collapsed(summary) => Some(summary),
         }
     }
 }
@@ -236,6 +245,8 @@ pub(super) struct FramePlan {
     pub boxes: [Rect; 6],
     pub sections: [SectionPlan; 6],
     pub body_height: usize,
+    pub summary: SummaryCounts,
+    pub titles: [(&'static str, String); 6],
 }
 
 impl FramePlan {
@@ -332,6 +343,8 @@ fn plan_wide(
         boxes,
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -455,6 +468,8 @@ fn plan_narrow(
         boxes: [Rect::default(); 6],
         sections,
         body_height,
+        summary: view.summary.clone(),
+        titles: Section::ALL.map(|section| section_title(view, section)),
     }
 }
 
@@ -526,8 +541,8 @@ fn narrow_caps(view: &BoardView<'_>, body_height: usize, usage_compact_len: usiz
     caps
 }
 
-fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
-    match section {
+fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
+    let summary = match section {
         Section::NeedsYou => {
             if view.needs.is_empty() {
                 "Nothing needs you".to_owned()
@@ -535,17 +550,22 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
                 format!("{} waiting", view.needs.len())
             }
         }
+        Section::Flows if view.flows.is_empty() => "no flows".to_owned(),
         Section::Flows => {
-            if view.flows.is_empty() {
-                "no flows".to_owned()
-            } else {
-                view.flows
-                    .iter()
-                    .take(3)
-                    .map(|item| format!("{} {}", item.flow.place.named(), item.flow.step))
-                    .collect::<Vec<_>>()
-                    .join(" · ")
+            let mut line = Line::default();
+            for (at, item) in view.flows.iter().take(3).enumerate() {
+                line.push_span(" ");
+                let separator = match item.flow.harness {
+                    Some(harness) => Span::styled(icons::harness(harness), text()),
+                    None => Span::styled(if at == 0 { " " } else { "·" }, mute()),
+                };
+                line.push_span(separator);
+                line.push_span(Span::styled(
+                    format!(" {} {}", item.flow.place.named(), item.flow.step),
+                    mute(),
+                ));
             }
+            return line;
         }
         Section::Agents => {
             if view.agents.is_empty() {
@@ -616,11 +636,11 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> String {
                     .join(" · ")
             }
         }
-    }
+    };
+    Span::styled(format!("   {summary}"), mute()).into()
 }
 
 pub(super) fn draw_frame(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -633,7 +653,17 @@ pub(super) fn draw_frame(
     if area.is_empty() {
         return;
     }
-    draw_header(view, buffer, area);
+    assert_eq!(plan.mode, layout_mode(area));
+    assert_eq!(plan.body_height, usize::from(area.height.saturating_sub(2)));
+    if plan.mode == LayoutMode::Wide {
+        for rect in plan.boxes {
+            assert!(rect.x >= area.x);
+            assert!(rect.y >= area.y);
+            assert!(rect.right() <= area.right());
+            assert!(rect.bottom() <= area.bottom());
+        }
+    }
+    draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
         return;
     }
@@ -643,9 +673,8 @@ pub(super) fn draw_frame(
     }
 
     match plan.mode {
-        LayoutMode::Wide => draw_wide(view, plan, focused, rows, box_scroll, buffer, pane_focused),
+        LayoutMode::Wide => draw_wide(plan, focused, rows, box_scroll, buffer, pane_focused),
         LayoutMode::Narrow => draw_narrow(
-            view,
             plan,
             focused,
             rows,
@@ -657,10 +686,9 @@ pub(super) fn draw_frame(
     }
 }
 
-fn draw_header(view: &BoardView<'_>, buffer: &mut Buffer, area: Rect) {
+fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     let width = usize::from(area.width);
     let wide = width >= 96;
-    let summary = &view.summary;
 
     let flows_word = plural(summary.running_flows, "flow", "flows");
     let prs_word = plural(summary.open_pulls, "PR", "PRs");
@@ -758,7 +786,6 @@ fn draw_footer(buffer: &mut Buffer, area: Rect) {
 }
 
 fn draw_wide(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -778,8 +805,8 @@ fn draw_wide(
         } else {
             lifted()
         };
-        let (title, count) = section_title(view, section);
-        draw_box_border(buffer, rect, title, &count, border);
+        let (title, count) = &plan.titles[idx];
+        draw_box_border(buffer, rect, title, count, border);
 
         let inner_w = rect.width.saturating_sub(2);
         let inner_h = usize::from(rect.height.saturating_sub(2));
@@ -854,7 +881,7 @@ fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, bo
 enum NarrowLine<'a> {
     Heading {
         section: Section,
-        summary: Option<&'a str>,
+        summary: Option<&'a Line<'static>>,
     },
     Row {
         row: &'a RenderedRow,
@@ -863,7 +890,6 @@ enum NarrowLine<'a> {
 }
 
 fn draw_narrow(
-    view: &BoardView<'_>,
     plan: &FramePlan,
     focused: Section,
     rows: &mut [usize; 6],
@@ -929,9 +955,9 @@ fn draw_narrow(
                 } else {
                     lifted()
                 };
-                let (title, count) = section_title(view, *section);
+                let (title, count) = &plan.titles[section.index()];
                 draw_heading_rule(
-                    buffer, area.x, y, area.width, title, &count, *summary, rule_style,
+                    buffer, area.x, y, area.width, title, count, *summary, rule_style,
                 );
             }
             NarrowLine::Row { row, active } => {
@@ -948,7 +974,7 @@ fn draw_heading_rule(
     width: u16,
     title: &str,
     count: &str,
-    summary: Option<&str>,
+    summary: Option<&Line<'static>>,
     rule_style: Style,
 ) {
     let total_w = usize::from(width);
@@ -962,8 +988,8 @@ fn draw_heading_rule(
         used += 1 + count.width();
     }
     if let Some(summary) = summary {
-        spans.push(Span::styled(format!("   {summary}"), mute()));
-        used += 3 + summary.width();
+        spans.extend(summary.spans.iter().cloned());
+        used += summary.width();
     }
     if used < total_w {
         spans.push(Span::styled(" ", rule_style));
@@ -985,20 +1011,22 @@ fn draw_content_row(
     active: bool,
     pane_focused: bool,
 ) {
-    let marker = if active {
-        Span::styled(
-            "▸ ",
-            if pane_focused {
-                text().add_modifier(Modifier::BOLD)
-            } else {
-                mute()
-            },
-        )
+    let mut spans = Vec::with_capacity(row.segs.len() + 2);
+    let cursor = if active {
+        let style = if pane_focused {
+            text().add_modifier(Modifier::BOLD)
+        } else {
+            mute()
+        };
+        Span::styled("▸", style)
     } else {
-        Span::raw("  ")
+        Span::raw(" ")
     };
-    let mut spans = Vec::with_capacity(row.segs.len() + 1);
-    spans.push(marker);
+    if let Some(harness) = row.harness {
+        spans.extend([Span::styled(icons::harness(harness), text()), cursor]);
+    } else {
+        spans.extend([cursor, Span::raw(" ")]);
+    }
     for seg in &row.segs {
         spans.push(Span::styled(seg.text.clone(), seg.style));
     }
@@ -1012,7 +1040,7 @@ fn draw_content_row(
 }
 
 #[must_use]
-pub(super) fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
+fn section_title(view: &BoardView<'_>, section: Section) -> (&'static str, String) {
     match section {
         Section::NeedsYou => ("Needs you", view.needs.len().to_string()),
         Section::Flows => ("Flows", flows_heading_count(&view.flows)),
@@ -1290,7 +1318,11 @@ fn format_needs_row(
     if show_machine {
         segs.push(Seg::new(format!("  {}", item.machine), mute()));
     }
-    RenderedRow::jumpable(segs, item.jump.clone())
+    let mut row = RenderedRow::jumpable(segs, item.jump.clone());
+    if let NeedsKind::Flow(harness) = item.kind {
+        row.harness = harness;
+    }
+    row
 }
 
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
@@ -1383,7 +1415,9 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
-        out.push(RenderedRow::jumpable(segs, Some(item.flow.jump.clone())));
+        let mut row = RenderedRow::jumpable(segs, Some(item.flow.jump.clone()));
+        row.harness = item.flow.harness;
+        out.push(row);
     }
     if hidden > 0 {
         out.push(fold_row(Section::Flows, format!("+ {hidden} more")));

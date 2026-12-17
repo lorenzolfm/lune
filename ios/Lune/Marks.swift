@@ -66,6 +66,32 @@ struct MarkColumns: View {
     }
 }
 
+struct FlowBadge: View {
+    let flow: Flow
+    @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            if let harness = flow.harness {
+                Image("harness-\(harness.program)")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: iconSize, height: iconSize)
+                    .foregroundStyle(Palette.text)
+                    .accessibilityLabel(harness.program)
+            }
+            Text(flow.badge)
+                .font(.caption.weight(.semibold))
+                .textCase(nil)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .foregroundStyle(Palette.flow(flow.state))
+                .background(Palette.flow(flow.state).opacity(0.16), in: Capsule())
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
 struct BadgeMark: View {
     let badge: Badge
 
@@ -83,6 +109,21 @@ struct BadgeMark: View {
         case .busy:
             Spinner()
         }
+    }
+}
+
+struct ErrorNotice: View {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(Palette.red)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Error: \(message)")
     }
 }
 

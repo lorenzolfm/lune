@@ -67,10 +67,8 @@ struct AskView: View {
                 }
             }
             if place.isTalk, isPreparingBrief {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Preparing brief…").foregroundStyle(Palette.mute)
-                }
+                LabeledProgressView("Preparing brief…")
+                    .foregroundStyle(Palette.mute)
             }
             if showEmptyHint {
                 Text(
@@ -87,7 +85,7 @@ struct AskView: View {
                         StepRow(step: step)
                     }
                     if let failed = turn.failed {
-                        Text(failed).foregroundStyle(Palette.red)
+                        ErrorNotice(failed)
                     }
                 } header: {
                     Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
@@ -240,11 +238,11 @@ struct AskView: View {
     private func send() {
         guard asking == nil else { return }
         let keyboard = GCKeyboard.coalesced != nil
-        if !keyboard {
-            typing = false
-        }
         let going: (String) async throws -> Void = { asked in
             let talk = try conversed().ask(words: asked)
+            if !keyboard {
+                typing = false
+            }
             try await talk.arrived()
             listen(to: talk, asked: asked)
         }
@@ -289,7 +287,7 @@ private struct StepRow: View {
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(Palette.mute)
         case .denied:
-            Text("A command was denied").font(.caption).foregroundStyle(Palette.red)
+            ErrorNotice("A command was denied").font(.caption)
         }
     }
 }

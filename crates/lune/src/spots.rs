@@ -123,7 +123,7 @@ impl<S> Spots<S> {
                     POINTED => moonlight::LIFTED,
                     _ => moonlight::RAISED,
                 };
-                cell.set_bg(raised);
+                moonlight::paint_bg(cell, raised);
             }
         }
     }
@@ -570,5 +570,35 @@ mod tests {
             }
         );
         assert_eq!(drawn.hovered(Position::new(0, 0)), DrawnHover::None);
+    }
+
+    #[test]
+    fn raised_spots_keep_readable_contrast_in_every_theme() {
+        let mut spots = Spots::default();
+        spots.add(
+            0,
+            0..5,
+            PageLink::GitHub(
+                crate::pull::Link::parse("https://github.com/o/r/pull/1").expect("link"),
+            ),
+        );
+        let foregrounds = [
+            moonlight::MUTE,
+            moonlight::BLUE,
+            moonlight::RED,
+            moonlight::MAUVE,
+            moonlight::TEXT,
+        ];
+        for on in [Color::Reset, POINTED, moonlight::LIFTED] {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 1));
+            for (x, fg) in foregrounds.into_iter().enumerate() {
+                let col = u16::try_from(x).expect("x fits u16");
+                buffer[(col, 0)]
+                    .set_symbol("#")
+                    .set_style(ratatui::style::Style::new().fg(fg).bg(on));
+            }
+            spots.raise(&mut buffer, Position::new(2, 0));
+            moonlight::assert_buffer_contrast(&buffer, "spots raise");
+        }
     }
 }

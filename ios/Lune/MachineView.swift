@@ -11,10 +11,30 @@ struct MachineView: View {
             if !luned.reaches.isEmpty {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(reach.host)
-                            ReachWords(reached: reach.reached)
-                                .font(.caption)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reach.host)
+                                ReachWords(reached: reach.reached)
+                                    .font(.caption)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("Move up", systemImage: "arrow.up") {
+                                    move(reach.host, .upward)
+                                }
+                                .disabled(luned.reaches.first?.id == reach.id)
+                                Button("Move down", systemImage: "arrow.down") {
+                                    move(reach.host, .downward)
+                                }
+                                .disabled(luned.reaches.last?.id == reach.id)
+                                Button("Remove", systemImage: "trash", role: .destructive) {
+                                    luned.remove(reach.host)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .accessibilityLabel("Actions for \(reach.host)")
+                                    .touchTarget()
+                            }
                         }
                     }
                     .onDelete { offsets in
@@ -37,22 +57,38 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(Palette.red)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
             } footer: {
                 Text(
-                    "The tailnet name of a machine whose luned the phone watches. Each machine lets the phone in through its own devices file."
+                    "Enter a Tailscale hostname or IP address, such as desktop, desktop.tailnet.ts.net, 100.101.2.3, or fd7a:115c:a1e0::1. Leave out http:// and port numbers — Lune adds the port automatically. Each machine lets the phone in through its own devices file."
                 )
             }
         }
         .navigationTitle("Machines")
         .toolbar {
-            if luned.reaches.count > 1 {
+            if !luned.reaches.isEmpty {
                 EditButton()
             }
         }
+    }
+
+    private enum MoveDirection: Int {
+        case upward = -1
+        case downward = 1
+    }
+
+    private func move(_ host: String, _ direction: MoveDirection) {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return }
+        let target = index + direction.rawValue
+        guard hosts.indices.contains(target) else { return }
+        assert(hosts[index] != hosts[target])
+        hosts.swapAt(index, target)
+        luned.order(hosts)
+        assert(luned.hosts == hosts)
     }
 
     private func add() {
@@ -69,6 +105,7 @@ struct MachineView: View {
 
 struct ReachWords: View {
     let reached: Reached
+    @State private var showingDetails = false
 
     var body: some View {
         switch reached {
@@ -76,13 +113,24 @@ struct ReachWords: View {
             Text("Reached").foregroundStyle(Palette.mute)
         case .reaching:
             Text("Reaching…").foregroundStyle(Palette.mute)
-        case .unreached(let why, let since):
-            VStack(alignment: .leading, spacing: 2) {
+        case .unreached(let explained, let since):
+            VStack(alignment: .leading, spacing: 4) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(why).foregroundStyle(Palette.red)
+                ErrorNotice(explained.summary)
+                if let detail = explained.detail {
+                    DisclosureGroup("Technical details", isExpanded: $showingDetails) {
+                        Text(detail)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(Palette.mute)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                }
             }
         }
     }
@@ -95,7 +143,7 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(Palette.mute)
+            .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Palette.lifted, in: Capsule())

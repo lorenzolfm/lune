@@ -1584,6 +1584,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libsonic"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12144df92e273c46ee8e85aa84470319379d9d019db0bd490e6f77f5606e6b64"
+
+[[package]]
 name = "line-clipping"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1650,15 +1656,17 @@ dependencies = [
  "objc2-app-kit",
  "prost",
  "prost-types",
+ "pulldown-cmark",
  "ratatui",
  "rustix",
  "serde",
  "serde_json",
+ "shlex",
  "signal-hook",
  "tempfile",
+ "textwrap",
  "tokio",
  "tokio-stream",
- "toml 0.8.23",
  "tonic",
  "tray-icon",
  "unicode-segmentation",
@@ -1695,6 +1703,7 @@ dependencies = [
  "libc",
  "libghostty-vt",
  "libghostty-vt-sys",
+ "lune-domain",
  "lune-macos-proc",
  "lune-protocol",
  "lune-waits",
@@ -1706,6 +1715,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "toml 0.8.23",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1752,6 +1762,7 @@ version = "0.3.0"
 dependencies = [
  "alsa",
  "cpal",
+ "libsonic",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
  "ptts",

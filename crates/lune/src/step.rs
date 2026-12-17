@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead as _, BufReader, Read as _, Write};
+use std::io::{self, BufRead as _, BufReader, IsTerminal as _, Read as _, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -28,6 +28,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+mod render;
+mod tool;
+mod view;
+
+use render::Renderer;
+pub use tool::{ToolCall, ToolOutcome};
+use tool::{reported_exit, tool_output};
 
 use crate::review_guard::ReviewGuard;
 
@@ -59,15 +67,13 @@ const CONTENT_BLOCKS_MAX: usize = 1024;
 
 const EVENTS_PER_LINE_MAX: usize = CONTENT_BLOCKS_MAX + 1;
 
-const AGY_EVENTS_PER_LINE_MAX: usize = 3;
+const AGY_EVENTS_PER_LINE_MAX: usize = 2;
 
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 
 const STDERR_DRAIN_CHUNK_BYTES: usize = 4096;
 
 const STDERR_DRAIN_CHUNKS_MAX: u64 = TURN_BYTES_MAX / STDERR_DRAIN_CHUNK_BYTES as u64;
-
-const DETAIL_CHARS_MAX: usize = 120;
 
 pub const OUTPUT_BYTES_MAX: usize = 4 * 1024 * 1024;
 
@@ -161,7 +167,6 @@ const _: () = assert!(STDERR_BYTES_MAX > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNK_BYTES > 0);
 const _: () = assert!(STDERR_DRAIN_CHUNKS_MAX > 0);
 const _: () = assert!(TURN_BYTES_MAX.is_multiple_of(STDERR_DRAIN_CHUNK_BYTES as u64));
-const _: () = assert!(DETAIL_CHARS_MAX > 0);
 const _: () = assert!(OUTPUT_BYTES_MAX > OUTPUT_CUT.len());
 const _: () = assert!(OSC_TITLE_BYTES_MAX > 0);
 const _: () = assert!(OSC_MESSAGE_BYTES_MAX > 0);
@@ -328,14 +333,8 @@ pub enum StreamEvent {
     SessionId(String),
     TextDelta(String),
     TextBlock(String),
-    ToolUse {
-        name: String,
-        detail: Option<String>,
-    },
-    ToolResult {
-        name: Option<String>,
-        is_error: bool,
-    },
+    ToolUse(ToolCall),
+    ToolResult(ToolCall, ToolOutcome),
     TurnFinished(Verdict),
     Retried,
 }
@@ -471,6 +470,11 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
         }
     };
     let mut renderer = Renderer::new(io::stdout().lock());
+    if io::stdout().is_terminal()
+        && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
+    {
+        renderer.terminal();
+    }
     if let Some(path) = &files.output_file {
         renderer.keep_in(path);
     }
@@ -501,6 +505,7 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
                 "error"
             };
             renderer.note(&format!("\n{label}: {unfinished}"));
+            renderer.ending("Failed");
             let status =
                 failure.map_or_else(|| unfinished.to_string(), |failure| failure.to_string());
             renderer.raw(&osc_7501_error(
@@ -886,7 +891,8 @@ fn execute(
     if let Some((out_path, session)) = step.session.prewrite() {
         write_session_id(out_path, session).map_err(Unfinished::Said)?;
     }
-    renderer.note(&format!("═══ {} ({}) ═══", step.stage, harness.program()));
+    let subject = std::env::var(lune_domain::flows::STEP_SUBJECT_ENV).ok();
+    renderer.heading(harness, step.stage, subject.as_deref());
     renderer.raw(&osc_7501_working(harness, step.stage));
     renderer.failure().map_err(Unfinished::Said)?;
 
@@ -902,6 +908,7 @@ fn execute(
         Err(why) => return Err(Unfinished::UnreadableReport(why)),
     }
     let summary = summary.unwrap_or_else(|| format!("{} completed", step.stage));
+    renderer.ending("Completed");
     renderer.raw(&osc_7501_done(harness, step.stage, &summary));
     renderer.failure().map_err(Unfinished::Said)
 }
@@ -988,17 +995,11 @@ mod agy_tools {
 
     use super::AGY_TOOL_STEPS_MAX;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Progress {
-        Announced,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum Progress {
+        Named,
+        Detailed,
         Finished,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum FinishTransition {
-        AnnouncedAndFinished,
-        FinishedOnly,
-        AlreadyFinished,
     }
 
     #[derive(Default)]
@@ -1007,32 +1008,26 @@ mod agy_tools {
     }
 
     impl AgyToolSteps {
-        pub(super) fn announce(&mut self, index: u64) -> Result<bool, String> {
-            if self.steps.contains_key(&index) {
-                return Ok(false);
+        pub(super) fn advance(
+            &mut self,
+            index: Option<u64>,
+            next: Progress,
+        ) -> Result<bool, String> {
+            let Some(index) = index else {
+                return Ok(true);
+            };
+            if let Some(previous) = self.steps.get_mut(&index) {
+                if *previous >= next {
+                    return Ok(false);
+                }
+                *previous = next;
+            } else {
+                if self.steps.len() >= AGY_TOOL_STEPS_MAX {
+                    return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
+                }
+                self.steps.insert(index, next);
             }
-            if self.steps.len() >= AGY_TOOL_STEPS_MAX {
-                return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
-            }
-            self.steps.insert(index, Progress::Announced);
             Ok(true)
-        }
-
-        pub(super) fn finish(&mut self, index: u64) -> Result<FinishTransition, String> {
-            match self.steps.get_mut(&index) {
-                Some(Progress::Finished) => Ok(FinishTransition::AlreadyFinished),
-                Some(slot @ Progress::Announced) => {
-                    *slot = Progress::Finished;
-                    Ok(FinishTransition::FinishedOnly)
-                }
-                None => {
-                    if self.steps.len() >= AGY_TOOL_STEPS_MAX {
-                        return Err(format!("agy exceeded {AGY_TOOL_STEPS_MAX} tool steps"));
-                    }
-                    self.steps.insert(index, Progress::Finished);
-                    Ok(FinishTransition::AnnouncedAndFinished)
-                }
-            }
         }
 
         #[cfg(test)]
@@ -1044,7 +1039,7 @@ mod agy_tools {
         pub(super) fn saturated_announced() -> AgyToolSteps {
             AgyToolSteps {
                 steps: (0..AGY_TOOL_STEPS_MAX as u64)
-                    .map(|index| (index, Progress::Announced))
+                    .map(|index| (index, Progress::Detailed))
                     .collect(),
             }
         }
@@ -1188,6 +1183,11 @@ fn run_turn(
             });
             break;
         };
+        renderer.tick();
+        if let Err(why) = renderer.failure() {
+            failure = Some(Unfinished::Said(why));
+            break;
+        }
         match line_rx.recv_timeout(deadline_remaining.min(idle_remaining).min(STOP_POLL)) {
             Ok(LineItem::Line(line)) => {
                 last_heard = Instant::now();
@@ -1273,6 +1273,9 @@ fn run_turn(
             Unfinished::Said(why)
         }
     })?;
+    if let Some(summary) = &summary {
+        renderer.summary_if_silent(summary);
+    }
     Ok(summary)
 }
 
@@ -1315,6 +1318,7 @@ fn heard_line(
     heard: &mut Heard<'_>,
     renderer: &mut Renderer<impl Write>,
 ) -> Result<(), Unfinished> {
+    renderer.check_size();
     match heard.parser.parse_line(line).map_err(Unfinished::Said)? {
         ParsedLine::Ignored => {}
         ParsedLine::MalformedJson => heard.unparsed_lines += 1,
@@ -1344,15 +1348,8 @@ fn heard_line(
                     }
                     StreamEvent::TextDelta(delta) => renderer.delta(&delta),
                     StreamEvent::TextBlock(text) => renderer.block(&text),
-                    StreamEvent::ToolUse { name, detail } => {
-                        renderer.tool(&name, detail.as_deref());
-                    }
-                    StreamEvent::ToolResult { name, is_error } => {
-                        if is_error {
-                            let label = name.as_deref().unwrap_or("tool");
-                            renderer.note(&format!("✗ {label} failed"));
-                        }
-                    }
+                    StreamEvent::ToolUse(call) => renderer.start_tool(&call),
+                    StreamEvent::ToolResult(call, result) => renderer.end_tool(&call, &result),
                     StreamEvent::TurnFinished(verdict) => {
                         heard.verdict = match (heard.verdict.take(), verdict) {
                             (Some(Verdict::Failed(why)), Verdict::Succeeded(_)) => {
@@ -1362,6 +1359,7 @@ fn heard_line(
                         };
                     }
                     StreamEvent::Retried => {
+                        renderer.finish();
                         if matches!(heard.verdict, Some(Verdict::Failed(_))) {
                             heard.verdict = None;
                         }
@@ -1580,287 +1578,6 @@ fn printable(text: &str) -> Cow<'_, str> {
     )
 }
 
-struct KeptOutput {
-    file: fs::File,
-    path: PathBuf,
-    room_bytes: usize,
-}
-
-enum Room {
-    Left,
-    Full,
-}
-
-impl KeptOutput {
-    fn create(path: &Path) -> io::Result<KeptOutput> {
-        Ok(KeptOutput {
-            file: fs::File::create(path)?,
-            path: path.to_path_buf(),
-            room_bytes: OUTPUT_BYTES_MAX - OUTPUT_CUT.len(),
-        })
-    }
-
-    fn keep(&mut self, text: &str) -> io::Result<Room> {
-        assert!(self.room_bytes <= OUTPUT_BYTES_MAX - OUTPUT_CUT.len());
-        assert!(
-            !text.contains('\x1b'),
-            "the kept output holds no escapes, as the terminal's text does not"
-        );
-        if text.len() <= self.room_bytes {
-            self.file.write_all(text.as_bytes())?;
-            self.room_bytes -= text.len();
-            return Ok(Room::Left);
-        }
-        let fits = truncate_utf8(text, self.room_bytes);
-        self.file.write_all(fits.as_bytes())?;
-        self.file.write_all(OUTPUT_CUT.as_bytes())?;
-        self.room_bytes = 0;
-        Ok(Room::Full)
-    }
-}
-
-struct KeptText {
-    output: KeptOutput,
-    mid_line: bool,
-}
-
-struct Renderer<W: Write> {
-    out: W,
-    kept: Option<KeptOutput>,
-    kept_text: Option<KeptText>,
-    mid_line: bool,
-    streamed_delta: bool,
-    failed: Option<io::Error>,
-}
-
-impl<W: Write> Renderer<W> {
-    fn new(out: W) -> Renderer<W> {
-        Renderer {
-            out,
-            kept: None,
-            kept_text: None,
-            mid_line: false,
-            streamed_delta: false,
-            failed: None,
-        }
-    }
-
-    fn keep_in(&mut self, path: &Path) {
-        assert!(self.kept.is_none(), "a step keeps its output in one file");
-        match KeptOutput::create(path) {
-            Ok(kept) => self.kept = Some(kept),
-            Err(error) => self.note(&format!(
-                "lune _step: the output is not kept in {}: {error}",
-                path.display()
-            )),
-        }
-    }
-
-    fn keep_text_in(&mut self, path: &Path) {
-        assert!(
-            self.kept_text.is_none(),
-            "a step keeps its text output in one file"
-        );
-        if let Some(kept) = &self.kept {
-            assert_ne!(
-                kept.path, path,
-                "output_file and text_out must not target the same file"
-            );
-        }
-        match KeptOutput::create(path) {
-            Ok(output) => {
-                self.kept_text = Some(KeptText {
-                    output,
-                    mid_line: false,
-                });
-            }
-            Err(error) => self.note(&format!(
-                "lune _step: the text output is not kept in {}: {error}",
-                path.display()
-            )),
-        }
-    }
-
-    fn discard_kept_text(&mut self, why: &str) {
-        let Some(kept) = self.kept_text.take() else {
-            return;
-        };
-        let path = kept.output.path;
-        let remove_note = match fs::remove_file(&path) {
-            Ok(()) => String::new(),
-            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(remove_error) => format!(" (cleanup failed: {remove_error})"),
-        };
-        let start = if self.mid_line { "\n" } else { "" };
-        self.show(&format!(
-            "{start}lune _step: {} {why}{remove_note}\n",
-            path.display()
-        ));
-    }
-
-    fn keep_text(&mut self, text: &str) {
-        if self.kept_text.is_none() {
-            return;
-        }
-        let shown = printable(text);
-        assert!(
-            !shown.contains('\x1b'),
-            "kept text holds no terminal escapes"
-        );
-        let outcome = self
-            .kept_text
-            .as_mut()
-            .expect("kept_text checked present")
-            .output
-            .keep(&shown);
-        match outcome {
-            Ok(Room::Left) => {
-                if let Some(last) = shown.chars().next_back()
-                    && let Some(kept) = self.kept_text.as_mut()
-                {
-                    kept.mid_line = last != '\n';
-                }
-            }
-            Ok(Room::Full) => {
-                self.discard_kept_text("reached the output limit; discarding truncated text");
-            }
-            Err(error) => {
-                self.discard_kept_text(&format!("keeps no more text output: {error}"));
-            }
-        }
-    }
-
-    fn end_kept_text_line(&mut self) {
-        if self.kept_text.as_ref().is_some_and(|kept| kept.mid_line) {
-            self.keep_text("\n");
-        }
-        assert!(self.kept_text.as_ref().is_none_or(|kept| !kept.mid_line));
-    }
-
-    fn keep(&mut self, shown: &str) -> Option<String> {
-        let kept = self.kept.as_mut()?;
-        match kept.keep(shown) {
-            Ok(Room::Left) => None,
-            Ok(Room::Full) => {
-                self.kept = None;
-                None
-            }
-            Err(error) => {
-                let lost = format!(
-                    "lune _step: {} keeps no more of the output: {error}",
-                    kept.path.display()
-                );
-                self.kept = None;
-                Some(lost)
-            }
-        }
-    }
-
-    fn failure(&mut self) -> Result<(), String> {
-        match self.failed.take() {
-            Some(error) => Err(format!("the step's terminal could not be written: {error}")),
-            None => Ok(()),
-        }
-    }
-
-    fn written(&mut self, written: io::Result<()>) {
-        if let Err(error) = written
-            && self.failed.is_none()
-        {
-            self.failed = Some(error);
-        }
-    }
-
-    fn raw(&mut self, sequence: &str) {
-        let written = self
-            .out
-            .write_all(sequence.as_bytes())
-            .and_then(|()| self.out.flush());
-        self.written(written);
-    }
-
-    fn text(&mut self, text: &str) {
-        let shown = printable(text);
-        assert!(
-            !shown.contains('\x1b'),
-            "agent text reaches the terminal without escapes"
-        );
-        self.show(&shown);
-        if let Some(lost) = self.keep(&shown) {
-            assert!(self.kept.is_none(), "a lost file is let go");
-            let start = if self.mid_line { "\n" } else { "" };
-            self.show(&format!("{start}{lost}\n"));
-            assert!(!self.mid_line);
-        }
-    }
-
-    fn show(&mut self, shown: &str) {
-        let written = self
-            .out
-            .write_all(shown.as_bytes())
-            .and_then(|()| self.out.flush());
-        self.written(written);
-        if let Some(last) = shown.chars().next_back() {
-            self.mid_line = last != '\n';
-        }
-    }
-
-    fn end_line(&mut self) {
-        if self.mid_line {
-            self.text("\n");
-        }
-        assert!(!self.mid_line);
-    }
-
-    fn delta(&mut self, delta: &str) {
-        if delta.is_empty() {
-            return;
-        }
-        self.text(delta);
-        self.keep_text(delta);
-        self.streamed_delta = true;
-    }
-
-    fn block(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        if self.streamed_delta {
-            self.streamed_delta = false;
-            self.end_line();
-            self.end_kept_text_line();
-            return;
-        }
-        self.end_line();
-        self.end_kept_text_line();
-        let line = format!("{text}\n");
-        self.text(&line);
-        self.keep_text(&line);
-    }
-
-    fn tool(&mut self, name: &str, detail: Option<&str>) {
-        self.streamed_delta = false;
-        self.end_line();
-        self.end_kept_text_line();
-        match detail {
-            Some(detail) if !detail.is_empty() => self.text(&format!("▸ {name}: {detail}\n")),
-            _ => self.text(&format!("▸ {name}\n")),
-        }
-    }
-
-    fn note(&mut self, note: &str) {
-        self.streamed_delta = false;
-        self.end_line();
-        self.end_kept_text_line();
-        self.text(&format!("{note}\n"));
-    }
-
-    fn finish(&mut self) {
-        self.end_line();
-        self.end_kept_text_line();
-    }
-}
-
 fn finished(ok: bool, summary: Option<String>, fallback: &str) -> StreamEvent {
     if ok {
         return StreamEvent::TurnFinished(Verdict::Succeeded(summary));
@@ -1946,77 +1663,37 @@ fn parse_codex(record: &Value, saw_error: &mut bool) -> Vec<StreamEvent> {
                 events.push(StreamEvent::Retried);
             }
             let item = &record["item"];
-            match item["type"].as_str() {
-                Some("command_execution") => {
-                    let detail = nonempty_str(&item["command"])
-                        .map(|cmd| single_line_preview(cmd, DETAIL_CHARS_MAX));
-                    events.push(StreamEvent::ToolUse {
-                        name: "bash".to_owned(),
-                        detail,
-                    });
-                }
-                Some("file_change") => {
-                    let detail = item["changes"]
-                        .as_array()
-                        .and_then(|changes| changes.first())
-                        .and_then(|change| nonempty_str(&change["path"]))
-                        .map(|path| single_line_preview(path, DETAIL_CHARS_MAX));
-                    events.push(StreamEvent::ToolUse {
-                        name: "edit".to_owned(),
-                        detail,
-                    });
-                }
-                Some("mcp_tool_call") => {
-                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
-                    events.push(StreamEvent::ToolUse { name, detail: None });
-                }
-                Some("web_search") => {
-                    let detail = nonempty_str(&item["query"])
-                        .map(|query| single_line_preview(query, DETAIL_CHARS_MAX));
-                    events.push(StreamEvent::ToolUse {
-                        name: "web_search".to_owned(),
-                        detail,
-                    });
-                }
-                _ => {}
+            if let Some(call) = codex_call(item) {
+                events.push(StreamEvent::ToolUse(call));
             }
         }
         Some("item.completed") => {
             let item = &record["item"];
-            match item["type"].as_str() {
-                Some("agent_message") => {
-                    if let Some(text) = nonempty_str(&item["text"]) {
-                        if *saw_error {
-                            *saw_error = false;
-                            events.push(StreamEvent::Retried);
-                        }
-                        events.push(StreamEvent::TextBlock(text.to_owned()));
+            if item["type"] == "agent_message" {
+                if let Some(text) = assistant_text(&item["text"]) {
+                    if *saw_error {
+                        *saw_error = false;
+                        events.push(StreamEvent::Retried);
                     }
+                    events.push(StreamEvent::TextBlock(text.to_owned()));
                 }
-                Some("command_execution") => {
-                    let failed = item["exit_code"].as_i64().is_some_and(|code| code != 0)
-                        || item["status"].as_str() == Some("failed");
-                    if failed {
-                        events.push(StreamEvent::ToolResult {
-                            name: Some("bash".to_owned()),
-                            is_error: true,
-                        });
-                    }
-                }
-                Some("file_change") if item["status"].as_str() == Some("failed") => {
-                    events.push(StreamEvent::ToolResult {
-                        name: Some("edit".to_owned()),
-                        is_error: true,
-                    });
-                }
-                Some("mcp_tool_call") if item["status"].as_str() == Some("failed") => {
-                    let name = nonempty_str(&item["tool"]).unwrap_or("mcp").to_owned();
-                    events.push(StreamEvent::ToolResult {
-                        name: Some(name),
-                        is_error: true,
-                    });
-                }
-                _ => {}
+            } else if let Some(call) = codex_call(item) {
+                let output = [
+                    &item["aggregated_output"],
+                    &item["error"]["message"],
+                    &item["result"]["content"],
+                ]
+                .into_iter()
+                .find(|v| !v.is_null())
+                .map(tool_output)
+                .unwrap_or_default();
+                let mut outcome = ToolOutcome::new(
+                    item["status"] == "failed",
+                    item["exit_code"].as_i64(),
+                    output,
+                );
+                outcome.duration = item["duration_ms"].as_u64().map(Duration::from_millis);
+                events.push(StreamEvent::ToolResult(call, outcome));
             }
         }
         Some("turn.completed") => {
@@ -2045,6 +1722,36 @@ fn parse_codex(record: &Value, saw_error: &mut bool) -> Vec<StreamEvent> {
     events
 }
 
+fn codex_call(item: &Value) -> Option<ToolCall> {
+    let id = item["id"].as_str();
+    let call = match item["type"].as_str()? {
+        "command_execution" => ToolCall::new(id, "bash", item["command"].as_str()),
+        "file_change" => {
+            let changes = item["changes"].as_array().map_or(&[][..], Vec::as_slice);
+            let paths = changes
+                .iter()
+                .filter_map(|change| change["path"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut call = ToolCall::new(id, "edit", Some(&paths));
+            call.lines = changes
+                .iter()
+                .map(|change| change.pointer("/diff")?.as_str().map(tool::diff_lines))
+                .try_fold((0, 0), |(a, d), next| next.map(|(b, e)| (a + b, d + e)))
+                .filter(|_| !changes.is_empty());
+            call
+        }
+        "mcp_tool_call" => ToolCall::from_input(
+            id,
+            item["tool"].as_str().unwrap_or("mcp"),
+            &item["arguments"],
+        ),
+        "web_search" => ToolCall::new(id, "web_search", item["query"].as_str()),
+        _ => return None,
+    };
+    Some(call)
+}
+
 fn parse_claude(record: &Value) -> Vec<StreamEvent> {
     let mut events = Vec::new();
     if let Some(id) = nonempty_str(&record["session_id"]) {
@@ -2061,6 +1768,56 @@ fn parse_claude(record: &Value) -> Vec<StreamEvent> {
                 push_content_block(&mut events, block);
             }
         }
+        Some("user") if record["parent_tool_use_id"].is_null() => {
+            let blocks = record["message"]["content"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let result = if blocks.len() == 1 {
+                &record["tool_use_result"]
+            } else {
+                &Value::Null
+            };
+            for block in blocks.iter().take(CONTENT_BLOCKS_MAX) {
+                if block["type"] != "tool_result" {
+                    continue;
+                }
+                let mut call = ToolCall::new(block["tool_use_id"].as_str(), "", None);
+                call.lines = result["structuredPatch"].as_array().map(|hunks| {
+                    hunks
+                        .iter()
+                        .filter_map(|h| h["lines"].as_array())
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .fold((0, 0), |(a, d), line| {
+                            (
+                                a + usize::from(line.starts_with('+')),
+                                d + usize::from(line.starts_with('-')),
+                            )
+                        })
+                });
+                let failed = block["is_error"] == true;
+                let content = tool_output(&block["content"]);
+                let mut exit = result["exitCode"].as_i64();
+                if failed && exit.is_none() {
+                    exit =
+                        reported_exit(&content).or_else(|| result.as_str().and_then(reported_exit));
+                }
+                let mut output = if result["stdout"].is_string() || result["stderr"].is_string() {
+                    tool_output(result)
+                } else {
+                    String::new()
+                };
+                if output.is_empty() {
+                    output = content;
+                }
+                if output.is_empty() {
+                    output = tool_output(result);
+                }
+                let mut outcome = ToolOutcome::new(failed, exit, output);
+                outcome.duration = result["durationMs"].as_u64().map(Duration::from_millis);
+                events.push(StreamEvent::ToolResult(call, outcome));
+            }
+        }
         Some("stream_event") => {
             if record["event"]["type"].as_str() == Some("content_block_delta")
                 && record["event"]["delta"]["type"].as_str() == Some("text_delta")
@@ -2074,10 +1831,15 @@ fn parse_claude(record: &Value) -> Vec<StreamEvent> {
             let subtype = record["subtype"].as_str();
             let is_error = record["is_error"].as_bool() == Some(true)
                 || subtype.is_some_and(|s| s != "success");
-            let summary = nonempty_str(&record["result"])
-                .or_else(|| nonempty_str(&record["error"]))
-                .or(subtype)
-                .map(str::to_owned);
+            let result = assistant_text(&record["result"]);
+            let summary = if is_error {
+                result
+                    .or_else(|| nonempty_str(&record["error"]))
+                    .or(subtype)
+            } else {
+                result
+            }
+            .map(str::to_owned);
             events.push(finished(!is_error, summary, "claude reported an error"));
         }
         _ => {}
@@ -2123,6 +1885,8 @@ struct AgyStepUpdate {
     #[serde(default, deserialize_with = "ok_or_none")]
     step_index: Option<u64>,
     #[serde(default, deserialize_with = "ok_or_none")]
+    duration_seconds: Option<f64>,
+    #[serde(default, deserialize_with = "ok_or_none")]
     state: Option<AgyWireToolState>,
     #[serde(default, deserialize_with = "ok_or_none")]
     step_type: Option<AgyStepType>,
@@ -2164,6 +1928,8 @@ struct AgyToolInfo {
     name: Option<String>,
     #[serde(default)]
     parameters: Option<Value>,
+    #[serde(default, deserialize_with = "ok_or_none")]
+    diff: Option<String>,
     #[serde(default)]
     error: Option<AgyWireError>,
     #[serde(flatten)]
@@ -2285,7 +2051,10 @@ fn parse_agy_result(result: Option<&AgyResultRecord>) -> Verdict {
     let status_ok = status == Some("SUCCESS");
     let finished_reason = result.finished_reason.as_deref().and_then(nonempty_trimmed);
     let finished_reason_ok = finished_reason.is_none_or(agy_finished_reason_ok);
-    let response = result.response.as_deref().and_then(nonempty_trimmed);
+    let response = result
+        .response
+        .as_deref()
+        .filter(|text| !text.trim().is_empty());
 
     if error.is_none() && status_ok && finished_reason_ok {
         let has_denied_actions = result
@@ -2326,26 +2095,71 @@ fn agy_tool_state(update: &AgyStepUpdate) -> AgyToolState {
     }
 }
 
-fn agy_tool_use_event(update: &AgyStepUpdate, name: &str) -> StreamEvent {
+fn agy_call(update: &AgyStepUpdate, name: &str) -> ToolCall {
     let detail = update
         .tool_info
         .as_ref()
         .and_then(|info| {
             info.parameters
                 .as_ref()
-                .and_then(extract_tool_detail)
-                .or_else(|| extract_tool_detail_from_map(&info.fields))
+                .and_then(Value::as_object)
+                .and_then(tool::detail)
+                .or_else(|| tool::detail(&info.fields))
         })
         .or_else(|| {
-            update
+            let first = update
                 .subagent_info
-                .as_ref()
-                .and_then(parse_agy_subagent_detail)
+                .as_ref()?
+                .subagents
+                .as_deref()?
+                .first()?;
+            nonempty_str(&first["role"]).or_else(|| nonempty_str(&first["type_name"]))
         });
-    StreamEvent::ToolUse {
-        name: name.to_owned(),
+    let mut call = ToolCall::new(
+        update.step_index.map(|n| n.to_string()).as_deref(),
+        name,
         detail,
+    );
+    call.lines = update
+        .tool_info
+        .as_ref()
+        .and_then(|info| info.diff.as_deref())
+        .map(tool::diff_lines);
+    call
+}
+
+fn agy_result(update: &AgyStepUpdate, name: Option<&str>, failed: bool) -> StreamEvent {
+    let info = update.tool_info.as_ref();
+    let mut output = info
+        .and_then(|i| i.fields.get("output"))
+        .map(tool_output)
+        .unwrap_or_default();
+    let error = info
+        .and_then(|i| i.error.as_ref())
+        .and_then(AgyWireError::summary);
+    if let Some(error) = error {
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(error);
     }
+    let exit = info
+        .and_then(|i| i.fields.get("exit_code"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            let mut lines = output.lines().filter(|line| !line.trim().is_empty());
+            let status = lines.next()?;
+            (name == Some("run_command")
+                && status.starts_with("Command exited with ")
+                && matches!(lines.next(), None | Some("Command output:")))
+            .then(|| reported_exit(status))
+            .flatten()
+        });
+    let mut outcome = ToolOutcome::new(failed, exit, output);
+    outcome.duration = update
+        .duration_seconds
+        .and_then(|s| Duration::try_from_secs_f64(s).ok());
+    StreamEvent::ToolResult(agy_call(update, name.unwrap_or("")), outcome)
 }
 
 fn parse_agy_tool(
@@ -2366,46 +2180,25 @@ fn parse_agy_tool(
                 .and_then(nonempty_trimmed)
         });
 
-    match (state, update.step_index) {
-        (AgyToolState::Unknown, _) => {}
-        (AgyToolState::InProgress, Some(index)) => {
-            if let Some(name) = tool_name
-                && tool_steps.announce(index)?
-            {
-                events.push(agy_tool_use_event(update, name));
-            }
-        }
-        (AgyToolState::InProgress, None) => {
+    match state {
+        AgyToolState::Unknown => {}
+        AgyToolState::InProgress => {
             if let Some(name) = tool_name {
-                events.push(agy_tool_use_event(update, name));
+                let call = agy_call(update, name);
+                let next = if call.detail.is_some() {
+                    agy_tools::Progress::Detailed
+                } else {
+                    agy_tools::Progress::Named
+                };
+                if tool_steps.advance(update.step_index, next)? {
+                    events.push(StreamEvent::ToolUse(call));
+                }
             }
         }
-        (AgyToolState::Done | AgyToolState::Error, Some(index)) => {
-            let is_error = state == AgyToolState::Error;
-            match tool_steps.finish(index)? {
-                agy_tools::FinishTransition::AnnouncedAndFinished => {
-                    if let Some(name) = tool_name {
-                        events.push(agy_tool_use_event(update, name));
-                    }
-                    events.push(StreamEvent::ToolResult {
-                        name: tool_name.map(str::to_owned),
-                        is_error,
-                    });
-                }
-                agy_tools::FinishTransition::FinishedOnly => {
-                    events.push(StreamEvent::ToolResult {
-                        name: tool_name.map(str::to_owned),
-                        is_error,
-                    });
-                }
-                agy_tools::FinishTransition::AlreadyFinished => {}
+        AgyToolState::Done | AgyToolState::Error => {
+            if tool_steps.advance(update.step_index, agy_tools::Progress::Finished)? {
+                events.push(agy_result(update, tool_name, state == AgyToolState::Error));
             }
-        }
-        (AgyToolState::Done | AgyToolState::Error, None) => {
-            events.push(StreamEvent::ToolResult {
-                name: tool_name.map(str::to_owned),
-                is_error: state == AgyToolState::Error,
-            });
         }
     }
     Ok(())
@@ -2451,7 +2244,7 @@ fn parse_pi(record: &Value) -> Vec<StreamEvent> {
                 } else if let Some(blocks) = message["content"].as_array() {
                     for block in blocks.iter().take(CONTENT_BLOCKS_MAX) {
                         if block["type"].as_str() == Some("text")
-                            && let Some(text) = nonempty_str(&block["text"])
+                            && let Some(text) = assistant_text(&block["text"])
                         {
                             events.push(StreamEvent::TextBlock(text.to_owned()));
                         }
@@ -2461,17 +2254,41 @@ fn parse_pi(record: &Value) -> Vec<StreamEvent> {
         }
         Some("tool_execution_start") => {
             if let Some(name) = nonempty_str(&record["toolName"]) {
-                let detail = extract_tool_detail(&record["args"]);
-                events.push(StreamEvent::ToolUse {
-                    name: name.to_owned(),
-                    detail,
-                });
+                events.push(StreamEvent::ToolUse(ToolCall::from_input(
+                    record["toolCallId"].as_str(),
+                    name,
+                    &record["args"],
+                )));
             }
         }
         Some("tool_execution_end") => {
-            let name = nonempty_str(&record["toolName"]).map(str::to_owned);
-            let is_error = record["isError"].as_bool() == Some(true);
-            events.push(StreamEvent::ToolResult { name, is_error });
+            let result = &record["result"];
+            let mut call = ToolCall::new(
+                record["toolCallId"].as_str(),
+                record["toolName"].as_str().unwrap_or(""),
+                None,
+            );
+            call.lines = result
+                .pointer("/details/diff")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    result
+                        .pointer("/structuredContent/diff")
+                        .and_then(Value::as_str)
+                })
+                .map(tool::diff_lines);
+            let failed = record["isError"] == true || result["isError"] == true;
+            let mut output = tool_output(&result["content"]);
+            if output.is_empty() {
+                output = tool_output(&result["structuredContent"]);
+            }
+            let exit = result["structuredContent"]["exit_code"]
+                .as_i64()
+                .or_else(|| result["details"]["exitCode"].as_i64())
+                .or_else(|| failed.then(|| reported_exit(&output)).flatten());
+            let mut outcome = ToolOutcome::new(failed, exit, output);
+            outcome.duration = record["durationMs"].as_u64().map(Duration::from_millis);
+            events.push(StreamEvent::ToolResult(call, outcome));
         }
         Some("auto_retry_end") => match record["success"].as_bool() {
             Some(true) => events.push(StreamEvent::Retried),
@@ -2493,56 +2310,25 @@ fn parse_pi(record: &Value) -> Vec<StreamEvent> {
 fn push_content_block(events: &mut Vec<StreamEvent>, block: &Value) {
     match block["type"].as_str() {
         Some("text") => {
-            if let Some(text) = nonempty_str(&block["text"]) {
+            if let Some(text) = assistant_text(&block["text"]) {
                 events.push(StreamEvent::TextBlock(text.to_owned()));
             }
         }
         Some("tool_use") => {
             if let Some(name) = nonempty_str(&block["name"]) {
-                let detail = extract_tool_detail(&block["input"]);
-                events.push(StreamEvent::ToolUse {
-                    name: name.to_owned(),
-                    detail,
-                });
+                events.push(StreamEvent::ToolUse(ToolCall::from_input(
+                    block["id"].as_str(),
+                    name,
+                    &block["input"],
+                )));
             }
         }
         _ => {}
     }
 }
 
-const TOOL_DETAIL_KEYS: [&str; 15] = [
-    "command",
-    "command_line",
-    "CommandLine",
-    "file_path",
-    "FilePath",
-    "path",
-    "Path",
-    "TargetFile",
-    "AbsolutePath",
-    "pattern",
-    "Pattern",
-    "query",
-    "Query",
-    "url",
-    "Url",
-];
-
-fn extract_tool_detail(value: &Value) -> Option<String> {
-    extract_tool_detail_from_map(value.as_object()?)
-}
-
-fn extract_tool_detail_from_map(map: &Map<String, Value>) -> Option<String> {
-    let raw = TOOL_DETAIL_KEYS
-        .iter()
-        .find_map(|key| map.get(*key).and_then(nonempty_str))?;
-    Some(single_line_preview(raw, DETAIL_CHARS_MAX))
-}
-
-fn parse_agy_subagent_detail(info: &AgySubagentInfo) -> Option<String> {
-    let first = info.subagents.as_deref()?.first()?;
-    let raw = nonempty_str(&first["role"]).or_else(|| nonempty_str(&first["type_name"]))?;
-    Some(single_line_preview(raw, DETAIL_CHARS_MAX))
+fn assistant_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 fn nonempty_trimmed(text: &str) -> Option<&str> {
@@ -2552,20 +2338,6 @@ fn nonempty_trimmed(text: &str) -> Option<&str> {
 
 fn nonempty_str(value: &Value) -> Option<&str> {
     nonempty_trimmed(value.as_str()?)
-}
-
-fn single_line_preview(text: &str, chars_max: usize) -> String {
-    assert!(chars_max > 0, "preview cap holds at least one char");
-    let first_line = text.lines().next().unwrap_or(text).trim();
-    let mut out = String::new();
-    for (index, ch) in first_line.chars().enumerate() {
-        if index >= chars_max {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn truncate_utf8(text: &str, bytes_max: usize) -> &str {
@@ -2693,10 +2465,11 @@ mod tests {
                 StepHarness::Codex,
                 r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cargo test"}}"#
             ),
-            vec![StreamEvent::ToolUse {
-                name: "bash".to_owned(),
-                detail: Some("cargo test".to_owned()),
-            }]
+            vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("item_1"),
+                "bash",
+                Some("cargo test")
+            ))]
         );
         assert_eq!(
             parse_line(
@@ -2802,6 +2575,16 @@ mod tests {
                     OsStr::new(&expected_claude_rules),
                 ]
             }),
+            "{review_args:?}"
+        );
+        assert!(
+            review_args.contains(&OsStr::new("--strict-mcp-config")),
+            "{review_args:?}"
+        );
+        assert!(
+            review_args
+                .windows(2)
+                .any(|w| w == [OsStr::new("--setting-sources"), OsStr::new("user")]),
             "{review_args:?}"
         );
 
@@ -2955,10 +2738,7 @@ mod tests {
             parse_line(StepHarness::Claude, assistant),
             vec![
                 StreamEvent::TextBlock("Auditing PR.".to_owned()),
-                StreamEvent::ToolUse {
-                    name: "Bash".to_owned(),
-                    detail: Some("cargo test".to_owned()),
-                },
+                StreamEvent::ToolUse(ToolCall::new(None, "Bash", Some("cargo test"))),
             ]
         );
 
@@ -2977,6 +2757,30 @@ mod tests {
             vec![StreamEvent::TurnFinished(Verdict::Failed(
                 "boom".to_owned()
             ))]
+        );
+    }
+
+    #[test]
+    fn structured_claude_output_keeps_the_command_detail_and_reported_exit() {
+        let line = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"Exit code 2\npreview","is_error":true}]},"tool_use_result":{"stdout":"first line","stderr":"last line"}}"#;
+        assert_eq!(
+            parse_line(StepHarness::Claude, line),
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("a"), "", None),
+                ToolOutcome::new(true, Some(2), "first line\nlast line".into())
+            )]
+        );
+    }
+
+    #[test]
+    fn an_agy_command_can_print_an_exit_code_as_ordinary_output() {
+        let line = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"output":"build notes\nExit code 2"}}}"#;
+        assert_eq!(
+            parse_line(StepHarness::Agy, line),
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("1"), "run_command", None),
+                ToolOutcome::new(false, None, "build notes\nExit code 2".into())
+            )]
         );
     }
 
@@ -3008,26 +2812,21 @@ mod tests {
             parse_line(StepHarness::Agy, update_tool),
             vec![
                 StreamEvent::SessionId("conv-42".to_owned()),
-                StreamEvent::ToolUse {
-                    name: "run_command".to_owned(),
-                    detail: Some("cargo clippy".to_owned()),
-                },
+                StreamEvent::ToolUse(ToolCall::new(
+                    Some("2"),
+                    "run_command",
+                    Some("cargo clippy")
+                )),
             ]
         );
 
         let update_tool_error = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/missing.rs"},"error":{"type":"TOOL_ERROR","message":"file does not exist"}}}}"#;
         assert_eq!(
             parse_line(StepHarness::Agy, update_tool_error),
-            vec![
-                StreamEvent::ToolUse {
-                    name: "read_file".to_owned(),
-                    detail: Some("/w/missing.rs".to_owned()),
-                },
-                StreamEvent::ToolResult {
-                    name: Some("read_file".to_owned()),
-                    is_error: true,
-                },
-            ]
+            vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("3"), "read_file", Some("/w/missing.rs")),
+                ToolOutcome::new(true, None, "file does not exist".to_owned())
+            ),]
         );
 
         let result_ok = r#"{"event":"result","result":{"conversation_id":"conv-42","status":"SUCCESS","response":"Done\n"}}"#;
@@ -3035,7 +2834,7 @@ mod tests {
             parse_line(StepHarness::Agy, result_ok),
             vec![
                 StreamEvent::SessionId("conv-42".to_owned()),
-                StreamEvent::TurnFinished(Verdict::Succeeded(Some("Done".to_owned()))),
+                StreamEvent::TurnFinished(Verdict::Succeeded(Some("Done\n".to_owned()))),
             ]
         );
 
@@ -3082,19 +2881,21 @@ mod tests {
         let subagent_role = r#"{"event":"step_update","step_update":{"step_index":7,"state":"ACTIVE","step_type":"tool","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"role":"Codebase Researcher","type_name":"research"}]}}}"#;
         assert_eq!(
             parse_line(StepHarness::Agy, subagent_role),
-            vec![StreamEvent::ToolUse {
-                name: "invoke_subagent".to_owned(),
-                detail: Some("Codebase Researcher".to_owned()),
-            }]
+            vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("7"),
+                "invoke_subagent",
+                Some("Codebase Researcher")
+            ))]
         );
 
         let subagent_type_fallback = r#"{"event":"step_update","step_update":{"step_index":8,"state":"ACTIVE","step_type":"tool","tool_name":"invoke_subagent","subagent_info":{"subagents":[{"type_name":"research"}]}}}"#;
         assert_eq!(
             parse_line(StepHarness::Agy, subagent_type_fallback),
-            vec![StreamEvent::ToolUse {
-                name: "invoke_subagent".to_owned(),
-                detail: Some("research".to_owned()),
-            }]
+            vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("8"),
+                "invoke_subagent",
+                Some("research")
+            ))]
         );
 
         let result_success_with_error = r#"{"event":"result","result":{"status":"SUCCESS","error":"backend failure","response":"partial"}}"#;
@@ -3142,10 +2943,11 @@ mod tests {
         let tool_empty_error_is_not_failure = r#"{"event":"step_update","step_update":{"step_index":11,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/w/ok.rs"},"error":""}}}"#;
         assert_eq!(
             parse_line(StepHarness::Agy, tool_empty_error_is_not_failure),
-            vec![StreamEvent::ToolUse {
-                name: "read_file".to_owned(),
-                detail: Some("/w/ok.rs".to_owned()),
-            }]
+            vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("11"),
+                "read_file",
+                Some("/w/ok.rs")
+            ))]
         );
 
         let tool_negative_step_index_still_parses = r#"{"event":"step_update","conversation_id":"conv-55","step_update":{"step_index":-1,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":123,"Path":"/w/a.rs"}}}"#;
@@ -3153,10 +2955,7 @@ mod tests {
             parse_line(StepHarness::Agy, tool_negative_step_index_still_parses),
             vec![
                 StreamEvent::SessionId("conv-55".to_owned()),
-                StreamEvent::ToolUse {
-                    name: "read_file".to_owned(),
-                    detail: Some("/w/a.rs".to_owned()),
-                },
+                StreamEvent::ToolUse(ToolCall::new(None, "read_file", Some("/w/a.rs"))),
             ]
         );
 
@@ -3187,13 +2986,24 @@ mod tests {
             ParsedLine::Ignored
         );
 
+        let pending_named = r#"{"event":"step_update","step_update":{"step_index":5,"state":"PENDING","step_type":"tool","tool_name":"read_file"}}"#;
+        assert_eq!(
+            parser.parse_line(pending_named).unwrap(),
+            ParsedLine::Events(vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("5"),
+                "read_file",
+                None
+            ))])
+        );
+
         let active_named = r#"{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/w/a.rs"}}}}"#;
         assert_eq!(
             parser.parse_line(active_named).unwrap(),
-            ParsedLine::Events(vec![StreamEvent::ToolUse {
-                name: "read_file".to_owned(),
-                detail: Some("/w/a.rs".to_owned()),
-            }])
+            ParsedLine::Events(vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("5"),
+                "read_file",
+                Some("/w/a.rs")
+            ))])
         );
         assert_eq!(
             parser.parse_line(active_named).unwrap(),
@@ -3203,10 +3013,10 @@ mod tests {
         let error_update = r#"{"event":"step_update","step_update":{"step_index":5,"state":"ERROR","step_type":"tool","tool_name":"read_file","tool_info":{"error":{"message":"missing"}}}}"#;
         assert_eq!(
             parser.parse_line(error_update).unwrap(),
-            ParsedLine::Events(vec![StreamEvent::ToolResult {
-                name: Some("read_file".to_owned()),
-                is_error: true,
-            }])
+            ParsedLine::Events(vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("5"), "read_file", None),
+                ToolOutcome::new(true, None, "missing".to_owned())
+            )])
         );
         assert_eq!(
             parser.parse_line(error_update).unwrap(),
@@ -3220,28 +3030,27 @@ mod tests {
         let unindexed_active = r#"{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"bash"}}"#;
         assert_eq!(
             parser.parse_line(unindexed_active).unwrap(),
-            ParsedLine::Events(vec![StreamEvent::ToolUse {
-                name: "bash".to_owned(),
-                detail: None,
-            }])
+            ParsedLine::Events(vec![StreamEvent::ToolUse(ToolCall::new(
+                None, "bash", None
+            ))])
         );
         let unindexed_done = r#"{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"bash"}}"#;
         assert_eq!(
             parser.parse_line(unindexed_done).unwrap(),
-            ParsedLine::Events(vec![StreamEvent::ToolResult {
-                name: Some("bash".to_owned()),
-                is_error: false,
-            }])
+            ParsedLine::Events(vec![StreamEvent::ToolResult(
+                ToolCall::new(None, "bash", None),
+                ToolOutcome::default()
+            )])
         );
 
         let mut saturated = TurnParser::Antigravity(agy_tools::AgyToolSteps::saturated_announced());
         let existing_done = r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"tool","tool_name":"read_file"}}"#;
         assert_eq!(
             saturated.parse_line(existing_done).unwrap(),
-            ParsedLine::Events(vec![StreamEvent::ToolResult {
-                name: Some("read_file".to_owned()),
-                is_error: false,
-            }])
+            ParsedLine::Events(vec![StreamEvent::ToolResult(
+                ToolCall::new(Some("0"), "read_file", None),
+                ToolOutcome::default()
+            )])
         );
 
         let overflow = format!(
@@ -3292,10 +3101,11 @@ mod tests {
         let tool = r#"{"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","args":{"command":"dev test"}}"#;
         assert_eq!(
             parse_line(StepHarness::Pi, tool),
-            vec![StreamEvent::ToolUse {
-                name: "bash".to_owned(),
-                detail: Some("dev test".to_owned()),
-            }]
+            vec![StreamEvent::ToolUse(ToolCall::new(
+                Some("c1"),
+                "bash",
+                Some("dev test")
+            ))]
         );
 
         let settled = r#"{"type":"agent_settled","aborted":false}"#;
@@ -3311,79 +3121,6 @@ mod tests {
                 "pi aborted the turn".to_owned()
             ))]
         );
-    }
-
-    #[test]
-    fn the_kept_output_stops_at_its_bound_on_a_char_boundary_and_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("output.txt");
-        let mut renderer = Renderer::new(Vec::new());
-        renderer.keep_in(&path);
-        let chunk = "é".repeat(1000);
-        let chunks = OUTPUT_BYTES_MAX / chunk.len() + 2;
-        for _ in 0..chunks {
-            renderer.text(&chunk);
-        }
-        renderer.note("after the bound");
-        assert!(renderer.kept.is_none(), "a full file is let go");
-        assert_eq!(renderer.failure(), Ok(()));
-
-        let kept = fs::read_to_string(&path).unwrap();
-        assert!(kept.len() <= OUTPUT_BYTES_MAX, "{}", kept.len());
-        assert!(kept.len() > OUTPUT_BYTES_MAX - OUTPUT_CUT.len() - "é".len());
-        assert!(kept.ends_with(OUTPUT_CUT));
-        let shown = String::from_utf8(renderer.out).unwrap();
-        assert!(
-            shown.ends_with("after the bound\n"),
-            "the terminal is not bounded"
-        );
-        assert_eq!(
-            shown.len(),
-            chunks * chunk.len() + "\nafter the bound\n".len()
-        );
-    }
-
-    #[test]
-    fn an_output_file_that_cannot_be_made_is_said_and_the_step_goes_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing").join("output.txt");
-        let mut renderer = Renderer::new(Vec::new());
-        renderer.keep_in(&path);
-        assert!(renderer.kept.is_none());
-        renderer.delta("after\n");
-        assert_eq!(renderer.failure(), Ok(()));
-
-        let shown = String::from_utf8(renderer.out).unwrap();
-        let said = format!("lune _step: the output is not kept in {}: ", path.display());
-        assert!(shown.starts_with(&said), "{shown}");
-        assert!(shown.ends_with("\nafter\n"), "{shown}");
-        assert!(!path.exists());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_output_file_that_stops_taking_writes_is_said_on_its_own_line() {
-        let path = Path::new("/dev/full");
-        let mut renderer = Renderer::new(Vec::new());
-        renderer.keep_in(path);
-        assert!(renderer.kept.is_some());
-        renderer.delta("abc");
-        assert!(renderer.kept.is_none(), "a file that failed is let go");
-        renderer.delta("def\n");
-        assert_eq!(renderer.failure(), Ok(()));
-
-        let shown = String::from_utf8(renderer.out).unwrap();
-        let lines: Vec<&str> = shown.lines().collect();
-        let [before, lost, after] = lines.as_slice() else {
-            panic!("three lines: {shown:?}");
-        };
-        assert_eq!(*before, "abc");
-        assert!(
-            lost.starts_with("lune _step: /dev/full keeps no more of the output: "),
-            "{lost}"
-        );
-        assert_eq!(*after, "def");
-        assert!(shown.ends_with('\n'));
     }
 
     #[test]
@@ -3598,52 +3335,6 @@ mod tests {
             Ok(())
         );
         assert!(!session_out.exists());
-    }
-
-    #[test]
-    fn text_out_keeps_assistant_markdown_without_tool_or_note_chrome() {
-        let dir = tempfile::tempdir().unwrap();
-        let out_path = dir.path().join("output.txt");
-        let text_path = dir.path().join("text.md");
-        let mut terminal = Vec::new();
-        {
-            let mut renderer = Renderer::new(&mut terminal);
-            renderer.keep_in(&out_path);
-            renderer.keep_text_in(&text_path);
-            renderer.note("═══ illegal-states (claude) ═══");
-            renderer.tool("Read", Some("src/lib.rs"));
-            renderer.delta("## Findings\n\n");
-            renderer.delta("- `src/lib.rs:12`: missing invariant");
-            renderer.block("## Findings\n\n- `src/lib.rs:12`: missing invariant");
-            renderer.tool("Bash", Some("cargo test"));
-            renderer.block("All checked.");
-            renderer.finish();
-        }
-        let kept_all = fs::read_to_string(&out_path).unwrap();
-        assert!(kept_all.contains("▸ Read: src/lib.rs"), "{kept_all}");
-        let kept_text = fs::read_to_string(&text_path).unwrap();
-        assert_eq!(
-            kept_text,
-            "## Findings\n\n- `src/lib.rs:12`: missing invariant\nAll checked.\n"
-        );
-    }
-
-    #[test]
-    fn text_out_is_discarded_when_output_exceeds_byte_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let text_path = dir.path().join("text.md");
-        let mut terminal = Vec::new();
-        {
-            let mut renderer = Renderer::new(&mut terminal);
-            renderer.keep_text_in(&text_path);
-            let big = "a".repeat(OUTPUT_BYTES_MAX + 16);
-            renderer.block(&big);
-            renderer.finish();
-        }
-        assert!(
-            !text_path.exists(),
-            "truncated text_out must be discarded so it is not promoted as a complete report"
-        );
     }
 
     #[test]

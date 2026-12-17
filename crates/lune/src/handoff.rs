@@ -179,14 +179,14 @@ impl FromStr for Named {
 }
 
 impl Named {
-    const fn id(self) -> NonZeroU32 {
+    pub(crate) const fn id(self) -> NonZeroU32 {
         match self {
             Named::Id(id) => id,
             Named::Key(key) => key.id,
         }
     }
 
-    fn names(self, key: TerminalKey) -> bool {
+    pub(crate) fn names(self, key: TerminalKey) -> bool {
         match self {
             Named::Id(id) => key.id == id,
             Named::Key(named) => key == named,

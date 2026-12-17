@@ -104,6 +104,7 @@ pub struct Spot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
+    pub harness: Option<Harness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
@@ -588,6 +589,7 @@ fn flow_line(
         },
     };
     FlowLine {
+        harness: flow.harness,
         name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,
@@ -756,7 +758,7 @@ pub(super) enum NeedsKind {
     Asked,
     AgentError,
     Pull,
-    Flow,
+    Flow(Option<Harness>),
     AgentBlocked,
     Review,
 }
@@ -767,7 +769,7 @@ impl NeedsKind {
         match self {
             NeedsKind::AgentError | NeedsKind::AgentBlocked => "agent",
             NeedsKind::Pull => "PR",
-            NeedsKind::Flow => "flow",
+            NeedsKind::Flow(_) => "flow",
             NeedsKind::Review => "review",
             NeedsKind::Asked => "asked",
         }
@@ -782,7 +784,7 @@ impl NeedsKind {
     const fn sort_rank(self) -> u8 {
         match self {
             NeedsKind::Asked | NeedsKind::AgentError | NeedsKind::Pull => 0,
-            NeedsKind::Flow => 1,
+            NeedsKind::Flow(_) => 1,
             NeedsKind::AgentBlocked => 2,
             NeedsKind::Review => 3,
         }
@@ -1000,7 +1002,7 @@ impl<'a> BoardView<'a> {
                         };
                         let wide_reason = detail.unwrap_or(short);
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!(
@@ -1022,7 +1024,7 @@ impl<'a> BoardView<'a> {
                             None => format!("waiting at {} {}", flow.step, flow.stage),
                         };
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: wide,
@@ -1035,7 +1037,7 @@ impl<'a> BoardView<'a> {
                     FlowStatus::ConfirmMerge => {
                         needs_flows += 1;
                         needs.push(NeedsItem {
-                            kind: NeedsKind::Flow,
+                            kind: NeedsKind::Flow(flow.harness),
                             name: flow.name.as_str(),
                             place: flow.place.named(),
                             why_wide: format!("confirm merge at {} {}", flow.step, flow.stage),

@@ -4,6 +4,7 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{
@@ -19,14 +20,15 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
 use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
-use lune_domain::review_watch::WatchedReviewRow;
+use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, IssueState, Mergeability, ParsedIssues,
-    ParsedPullRequests, PullRequest, State, Verdict,
+    self, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests, PullRequest,
 };
+#[cfg(test)]
+use lune_protocol::github::{IssueState, Mergeability, State, Verdict};
 use lune_protocol::project_colour;
 use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
@@ -40,6 +42,7 @@ use luned::api::remote::unreached::Stopped;
 use luned::api::remote::{self, Reached};
 use luned::api::{self, Agent, Host, Saying, UnreadFile};
 use luned::changes::Unchanged;
+use luned::flows::review_store::SavedReview;
 use luned::hardware::Use;
 use luned::issues::{Filed, Unfiled};
 use luned::links::{self, Branch};
@@ -71,6 +74,9 @@ use crate::flow::FlowStart;
 use crate::folds::{Fold, FoldSet, Folds};
 use crate::fuzzy::{Fuzzy, Score, Typos};
 use crate::icons;
+#[cfg(test)]
+use crate::indicators::LINEAR_ISSUE_COLOUR;
+use crate::indicators::PullRequestState;
 use crate::ledger::{self, Key};
 use crate::live::Lists;
 use crate::log_window::LogCommand;
@@ -379,6 +385,14 @@ impl SleepingPlace {
     pub fn same(&self, other: &SleepingPlace) -> bool {
         self.worktree.same(&other.worktree) && self.view == other.view
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeAgent {
+    pub pid: u32,
+    pub key: TerminalKey,
+    pub label: String,
+    pub status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1561,18 +1575,7 @@ fn changed_shown(changed: Changed) -> (Vec<Span<'static>>, usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Numbered {
     number: Attached<github::PullNumber>,
-    state: NumberedState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NumberedState {
-    Open {
-        draft: bool,
-        checks: Option<Verdict>,
-        conflicting: bool,
-        stale: bool,
-    },
-    Merged,
+    state: PullRequestState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1599,16 +1602,6 @@ impl Attached<github::PullNumber> {
     }
 }
 
-pub const LINEAR_ISSUE_COLOUR: Color = moonlight::BLUE;
-
-#[must_use]
-pub const fn issue_colour(state: IssueState) -> Color {
-    match state {
-        IssueState::Open => moonlight::GREEN,
-        IssueState::Closed => moonlight::MAUVE,
-    }
-}
-
 impl IssueNumbered {
     fn of(issue: &Issue) -> IssueNumbered {
         let source = match &issue.kind {
@@ -1630,7 +1623,7 @@ impl IssueNumbered {
     }
 
     fn spans(&self) -> (Span<'static>, Option<Span<'static>>) {
-        let shown = Span::styled(self.0.label(), Style::new().fg(self.0.colour()));
+        let shown = self.0.span();
         let others = (self.0.others != github::Others::NONE).then(|| {
             let others = format!("+{}", self.0.others.get());
             Span::styled(others, Style::new().fg(moonlight::MUTE))
@@ -1644,20 +1637,8 @@ impl Numbered {
         self.number.number
     }
 
-    fn shown(&self) -> String {
-        self.number.number.get().to_string()
-    }
-
     fn link(&self) -> Option<Link> {
         self.number.link()
-    }
-
-    fn colour(&self) -> Color {
-        match self.state {
-            NumberedState::Open { draft: false, .. } => moonlight::GREEN,
-            NumberedState::Open { draft: true, .. } => moonlight::MUTE,
-            NumberedState::Merged => moonlight::MAUVE,
-        }
     }
 }
 
@@ -2034,6 +2015,11 @@ impl KnownView {
 }
 
 impl KnownWorktree {
+    fn flow_harness(&self, view: ViewId) -> Option<agents::Harness> {
+        let (active, harness) = self.flow.as_ref()?.active_agent()?;
+        (active == view).then_some(harness)
+    }
+
     fn found(&self) -> impl Iterator<Item = &FoundTerminal> {
         self.views
             .iter()
@@ -2570,14 +2556,15 @@ struct Shelf {
 enum Shelving {
     #[default]
     Unkept,
-    Kept(Vec<Known>),
+    Current(Vec<Known>),
+    Cached(Vec<Known>),
     Refused(String),
 }
 
 impl Shelf {
     fn kept(&self) -> Option<&[Known]> {
         match &self.shelving {
-            Shelving::Kept(projects) => Some(projects),
+            Shelving::Current(projects) | Shelving::Cached(projects) => Some(projects),
             Shelving::Unkept | Shelving::Refused(_) => None,
         }
     }
@@ -2588,7 +2575,7 @@ impl Shelf {
 
     fn projects_mut(&mut self) -> &mut [Known] {
         match &mut self.shelving {
-            Shelving::Kept(projects) => projects,
+            Shelving::Current(projects) | Shelving::Cached(projects) => projects,
             Shelving::Unkept | Shelving::Refused(_) => &mut [],
         }
     }
@@ -2674,7 +2661,12 @@ fn permutes<I: Ord + Copy>(kept: &[I], order: &[I]) -> bool {
     kept == order
 }
 
-fn shelved(machine: Machine, projects: Option<&api::Projects>, before: &[Known]) -> Shelf {
+fn shelved(
+    machine: Machine,
+    projects: Option<&api::Projects>,
+    before: &[Known],
+    keep: fn(Vec<Known>) -> Shelving,
+) -> Shelf {
     let Some(api::projects::Held::Kept(kept)) = projects.and_then(|it| it.held.as_ref()) else {
         return Shelf {
             machine,
@@ -2688,7 +2680,7 @@ fn shelved(machine: Machine, projects: Option<&api::Projects>, before: &[Known])
                 kept.projects.len(),
                 "a listing read is read whole"
             );
-            Shelving::Kept(listed.iter().map(|said| Known::of(said, before)).collect())
+            keep(listed.iter().map(|said| Known::of(said, before)).collect())
         }
         Err(why) => Shelving::Refused(why),
     };
@@ -2713,19 +2705,33 @@ fn wanted<I: PartialEq + Copy>(all: &[I], listed: &[I]) -> Vec<I> {
 
 fn shelves(host: &Host, before: &[Shelf]) -> Vec<Shelf> {
     let here = shelf(before, &Machine::Local);
-    let mut shelves = vec![shelved(Machine::Local, host.projects.as_ref(), here)];
+    let mut shelves = vec![shelved(
+        Machine::Local,
+        host.projects.as_ref(),
+        here,
+        Shelving::Current,
+    )];
     for (remote, destination) in host.remotes.iter().zip(machines::named_once(&host.remotes)) {
         let Some(destination) = destination else {
             continue;
         };
-        let projects = match &remote.reached {
-            Some(Reached::Host(host)) => host.projects.as_ref(),
-            Some(Reached::Unreached(unreached)) => unreached.projects.as_ref(),
-            Some(Reached::Reaching(()) | Reached::Here(())) | None => None,
-        };
         let machine = Machine::Remote(destination);
         let there = shelf(before, &machine);
-        shelves.push(shelved(machine, projects, there));
+        shelves.push(match &remote.reached {
+            Some(Reached::Host(host)) => {
+                shelved(machine, host.projects.as_ref(), there, Shelving::Current)
+            }
+            Some(Reached::Unreached(unreached)) => shelved(
+                machine,
+                unreached.projects.as_ref(),
+                there,
+                Shelving::Cached,
+            ),
+            Some(Reached::Reaching(()) | Reached::Here(())) | None => Shelf {
+                machine,
+                ..Shelf::default()
+            },
+        });
     }
     shelves
 }
@@ -2848,6 +2854,22 @@ fn machines<'a>(host: &'a Host, shelves: &'a [Shelf]) -> Machines<'a> {
 pub enum MakingFocus {
     KeepSidebar,
     TakeRight,
+}
+
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MakingDisplay {
+    Show,
+    Background,
+}
+
+impl MakingDisplay {
+    const fn of(pulls: &Pulls) -> MakingDisplay {
+        match pulls {
+            Pulls::Ship { .. } => MakingDisplay::Background,
+            Pulls::Worktree | Pulls::Agent(_) | Pulls::Review { .. } => MakingDisplay::Show,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3062,7 +3084,7 @@ pub enum Asked {
         fallback: Option<(Machine, WorktreeId)>,
     },
     PastReviews,
-    OpenReview(Box<luned::flows::review_store::SavedReview>),
+    OpenReview(ReviewEntry),
     Section(Showing),
     Ssh(Destination),
     Forget(Destination),
@@ -3073,6 +3095,7 @@ pub enum Asked {
     },
     Making {
         menu: MenuId,
+        display: MakingDisplay,
         then: MakingFirst,
     },
     ShowMaking {
@@ -3972,10 +3995,10 @@ mod row_list {
     }
 
     fn gap(row: &Row, above: Option<&Row>) -> usize {
+        let Some(above) = above else { return 0 };
         match row {
-            Row::Machine { .. } => usize::from(above.is_some()),
-            Row::Project { under, .. } if under.folded() && above.is_some_and(folded_project) => 0,
-            Row::Project { .. } | Row::Making { .. } => 1,
+            Row::Project { under, .. } if under.folded() && folded_project(above) => 0,
+            Row::Machine { .. } | Row::Project { .. } | Row::Making { .. } => 1,
             row if row.orchestrator_role() == Some(super::Role::MainOrchestrator) => 1,
             Row::Worktree { .. }
             | Row::View { .. }
@@ -4146,12 +4169,15 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
+    hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
     due: Option<SystemTime>,
     anomalies: Troubles,
     showing: Showing,
+    project_filter: Option<(Machine, ProjectId)>,
+    all_reviews: Vec<Arc<SavedReview>>,
     flows: Sheet<FlowEntry>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
@@ -4896,6 +4922,10 @@ impl Sidebar {
         self.edit(|state| state.light_place(on, place, wall));
     }
 
+    pub fn filter_project(&mut self, on: Machine, project: ProjectId, wall: SystemTime) {
+        self.edit(|state| state.set_project_filter(Some((on, project)), wall));
+    }
+
     pub fn light_making(&mut self, menu: MenuId) {
         self.edit(|state| state.light_making(menu));
     }
@@ -4957,6 +4987,11 @@ impl Sidebar {
     }
 
     #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        self.state().worktree_agents(on, worktree)
+    }
+
+    #[must_use]
     pub fn status_bar(
         &self,
         target: &RightTarget,
@@ -4991,7 +5026,7 @@ impl Sidebar {
         self.state().tray(wall)
     }
 
-    pub fn reviews_listed(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
+    pub fn reviews_listed(&mut self, saved: Vec<SavedReview>) {
         self.edit(|state| state.listed_reviews(saved));
     }
 
@@ -5038,6 +5073,10 @@ impl Sidebar {
     #[must_use]
     pub fn aloud(&mut self, shown: Option<aloud::Shown>) -> bool {
         self.edit_if(|state| state.aloud(shown))
+    }
+
+    pub fn hands_free(&mut self, on: bool) {
+        self.edit_without_layout(|state| state.hands_free = on);
     }
 
     pub fn aloud_buttons(&self) -> &Spots<aloud::Button> {
@@ -5434,12 +5473,15 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
+            hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
             due: None,
             anomalies: Troubles::default(),
             showing: Showing::Work,
+            project_filter: None,
+            all_reviews: Vec::new(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
@@ -5512,6 +5554,15 @@ impl SidebarState {
             self.folds.listed(machine, &live);
         }
         self.host = Some(host);
+        if let Some((on, project)) = &self.project_filter {
+            let machine = self.shelves.iter().find(|shelf| shelf.machine == *on);
+            if machine.is_none_or(|shelf| {
+                matches!(shelf.shelving, Shelving::Current(_)) && shelf.known(*project).is_none()
+            }) {
+                self.project_filter = None;
+            }
+            self.refresh_reviews();
+        }
         self.away = None;
         self.reran();
         self.rebuild(wall);
@@ -6461,6 +6512,9 @@ impl SidebarState {
     }
 
     fn lit_machine(&self) -> Option<Machine> {
+        if let Some((on, _)) = &self.project_filter {
+            return Some(on.clone());
+        }
         if self.showing == Showing::Orchestrators {
             return self.orchestrators.lit().map(|entry| entry.on.clone());
         }
@@ -6592,6 +6646,32 @@ impl SidebarState {
         let key = place.view.key();
         let seen = self.seen(self.on())?;
         seen.seated().contains_key(&key).then_some(on)
+    }
+
+    #[must_use]
+    pub fn worktree_agents(&self, on: &Machine, worktree: WorktreeId) -> Vec<WorktreeAgent> {
+        let Some(seen) = self.seen(on) else {
+            return Vec::new();
+        };
+        let seated = seen.seated();
+        let mut agents = Vec::new();
+        for known in seen.projects.iter().rev() {
+            for (wt, view) in known.placed_terminals() {
+                if wt.worktree != worktree {
+                    continue;
+                }
+                let Some(agent) = seated.get(&view.key) else {
+                    continue;
+                };
+                agents.push(WorktreeAgent {
+                    pid: agent.pid,
+                    key: view.key,
+                    label: label(Some(agent), view),
+                    status: status_word(agent),
+                });
+            }
+        }
+        agents
     }
 
     fn runs(&self, machine: &Machine, seen: &Seen<'_>, here: Option<&Here>) -> Runs {
@@ -6971,6 +7051,9 @@ impl SidebarState {
             let named = machine.destination().map(ToString::to_string);
             let agents = seen.seated();
             for known in seen.projects {
+                if !self.includes_project(&machine, known.project.id()) {
+                    continue;
+                }
                 if orchestrators.len() < OrchestratorEntry::LIMIT
                     && let Some(entry) = self.orchestrator_entry(&machine, known, &agents)
                 {
@@ -6985,6 +7068,7 @@ impl SidebarState {
                         .and_then(|view| worktree.place_of_view(view))
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     flows.push(FlowEntry {
+                        harness: flow.harness,
                         on: machine.clone(),
                         machine: named.clone(),
                         at: worktree.place.clone(),
@@ -7046,8 +7130,116 @@ impl SidebarState {
         None
     }
 
-    fn listed_reviews(&mut self, saved: Vec<luned::flows::review_store::SavedReview>) {
-        self.reviews.set(sections::sorted_reviews(saved));
+    fn includes_project(&self, on: &Machine, project: ProjectId) -> bool {
+        self.project_filter
+            .as_ref()
+            .is_none_or(|(machine, id)| machine == on && *id == project)
+    }
+
+    fn set_project_filter(&mut self, filter: Option<(Machine, ProjectId)>, wall: SystemTime) {
+        self.project_filter = filter;
+        self.refresh_reviews();
+        self.rebuild(wall);
+    }
+
+    fn toggle_project_filter(&mut self, wall: SystemTime) -> Asked {
+        let project = if self.project_filter.is_some() {
+            None
+        } else {
+            let selected = match self.showing {
+                Showing::Work => self
+                    .lit_spot()
+                    .and_then(|spot| Some((spot.machine(), spot.place()?.listed().project()))),
+                Showing::Flows => self
+                    .flows
+                    .lit()
+                    .map(|entry| (entry.on.clone(), entry.at.project.id())),
+                Showing::Orchestrators => self
+                    .orchestrators
+                    .lit()
+                    .map(|entry| (entry.on.clone(), entry.worktree.project.id())),
+                Showing::Reviews => None,
+            };
+            let Some(selected) = selected else {
+                return Asked::Shortcut(Shortcut::Projects);
+            };
+            Some(selected)
+        };
+        self.set_project_filter(project, wall);
+        Asked::Nothing
+    }
+
+    fn listed_reviews(&mut self, saved: Vec<SavedReview>) {
+        self.all_reviews = sections::sorted_reviews(saved);
+        self.refresh_reviews();
+    }
+
+    fn refresh_reviews(&mut self) {
+        let entries = match &self.project_filter {
+            Some(_) if self.all_reviews.is_empty() => Vec::new(),
+            Some((on, project)) => {
+                let worktrees = self.review_worktrees(on, *project);
+                self.all_reviews
+                    .iter()
+                    .filter_map(|saved| {
+                        let worktree = *worktrees.get(&saved.pr)?;
+                        Some(ReviewEntry {
+                            saved: Arc::clone(saved),
+                            worktree: Some((on.clone(), worktree)),
+                        })
+                    })
+                    .collect()
+            }
+            None => self
+                .all_reviews
+                .iter()
+                .map(|saved| ReviewEntry {
+                    saved: Arc::clone(saved),
+                    worktree: None,
+                })
+                .collect(),
+        };
+        self.reviews.set(entries);
+    }
+
+    fn review_worktrees(
+        &self,
+        on: &Machine,
+        project: ProjectId,
+    ) -> HashMap<GitHubPullPage, WorktreeId> {
+        let mut worktrees = HashMap::new();
+        let Some(seen) = self.seen(on) else {
+            return worktrees;
+        };
+        let Some(known) = seen.projects.iter().find(|it| it.project.id() == project) else {
+            return worktrees;
+        };
+        let pulls = pull_requests(seen.pull_requests);
+        let mut unlinked = HashMap::new();
+        for worktree in known.worktrees() {
+            let id = worktree.place.worktree;
+            match pulls.get(worktree.folder.as_str()) {
+                Some(pr) => {
+                    if let Ok(page) = GitHubPullPage::of(pr.page.clone()) {
+                        worktrees.entry(page).or_insert(id);
+                    }
+                }
+                None => {
+                    unlinked.insert(&worktree.folder, id);
+                }
+            }
+        }
+        for raw in seen.watched_reviews.iter().take(WATCHED_PRS_MAX) {
+            if let Ok(review) = WatchedReviewRow::of_api(raw)
+                && let Some(id) = review
+                    .worktree_dir
+                    .as_ref()
+                    .and_then(|dir| unlinked.get(dir))
+            {
+                worktrees.entry(review.pr).or_insert(*id);
+            }
+        }
+        worktrees
     }
 
     fn showing(&self) -> Showing {
@@ -7151,7 +7343,7 @@ impl SidebarState {
                 None => Asked::Nothing,
             },
             Showing::Reviews => match self.reviews.lit() {
-                Some(review) => Asked::OpenReview(Box::new(review.saved.clone())),
+                Some(review) => Asked::OpenReview(review.clone()),
                 None => Asked::Nothing,
             },
         }
@@ -7254,9 +7446,7 @@ impl SidebarState {
                     Showing::Reviews => self
                         .reviews
                         .pick(shown, width)
-                        .map_or(Asked::Take, |review| {
-                            Asked::OpenReview(Box::new(review.saved.clone()))
-                        }),
+                        .map_or(Asked::Take, |review| Asked::OpenReview(review.clone())),
                     Showing::Orchestrators => self
                         .orchestrators
                         .pick(shown, width)
@@ -7301,6 +7491,7 @@ impl SidebarState {
         let mut finished: HashMap<(Machine, Key), SystemTime> = HashMap::new();
         let mut view_titles: HashMap<Machine, HashMap<WorktreeId, BTreeMap<ViewId, String>>> =
             HashMap::new();
+        let all_projects = self.project_filter.is_none();
         let mut counts = Counts::default();
         let mut rows = Vec::new();
         let mut best: Option<(Spot, Fit)> = None;
@@ -7356,7 +7547,7 @@ impl SidebarState {
                 }
             }
             if projects.is_empty() {
-                if finder.is_none() {
+                if finder.is_none() && all_projects {
                     rows.push(Row::Machine {
                         machine,
                         name,
@@ -7366,7 +7557,8 @@ impl SidebarState {
                 }
                 continue;
             }
-            let machine_folded = finder.is_none() && self.folds.contains(Fold::Machine(&machine));
+            let machine_folded =
+                all_projects && finder.is_none() && self.folds.contains(Fold::Machine(&machine));
             let mut machine_rows = Vec::new();
             let mut machine_titles: HashMap<WorktreeId, BTreeMap<ViewId, String>> = HashMap::new();
             let (mut machine_tally, mut machine_here) = (Tally::default(), false);
@@ -7385,13 +7577,10 @@ impl SidebarState {
                 })
                 .unwrap_or_default();
             let mut main_orchestrator: Option<Row> = None;
-            counts.projects += projects
-                .iter()
-                .filter(|known| !known.is_main_orchestrator_only())
-                .count();
             for known in projects {
                 let listed = known.listed();
                 let project = known.project.id();
+                let visible = self.includes_project(&machine, project);
                 let folded = self.folds.contains(Fold::Project(&machine, project));
                 let colour = colour_of(project);
                 let agent = |view: &FoundTerminal| agents.get(&view.key).copied();
@@ -7403,7 +7592,6 @@ impl SidebarState {
                     let mut by_view: Vec<Shows<'_>> = Vec::with_capacity(worktree.views.len());
                     let mut titles = BTreeMap::new();
                     for terminal in worktree.found() {
-                        counts.views += 1;
                         let key = listed.key(terminal.id);
                         let here = here_key.as_ref().is_some_and(|(at_machine, at_key)| {
                             *at_machine == machine && *at_key == key
@@ -7506,7 +7694,6 @@ impl SidebarState {
                         }
                     }
                     for sleeping in worktree.sleeping() {
-                        counts.views += 1;
                         let replaced = titles.insert(sleeping.id, sleeping.label());
                         assert!(
                             replaced.is_none(),
@@ -7535,16 +7722,21 @@ impl SidebarState {
                             }
                         }
                     }
-                    counts.views += worktree
-                        .views
-                        .iter()
-                        .filter(|view| matches!(view, KnownView::NonTerminal { .. }))
-                        .count();
+                    let titled_views = titles.len();
                     let replaced = machine_titles.insert(worktree.place.worktree, titles);
                     assert!(
                         replaced.is_none(),
                         "each worktree on a machine has a distinct id"
                     );
+                    if !visible {
+                        continue;
+                    }
+                    counts.views += titled_views
+                        + worktree
+                            .views
+                            .iter()
+                            .filter(|view| matches!(view, KnownView::NonTerminal { .. }))
+                            .count();
                     if main_only {
                         assert!(
                             by_view.is_empty(),
@@ -7566,6 +7758,10 @@ impl SidebarState {
                     counts.shell += tally.shell;
                     worktrees.push((worktree, by_view, tally, watch_badge));
                 }
+                if !visible {
+                    continue;
+                }
+                counts.projects += usize::from(!main_only);
                 let pinned_tally = |pinned: Option<&PinnedOrchestrator<'_>>| match pinned {
                     Some(PinnedOrchestrator::Live { shows, .. }) => {
                         Tally::of(std::slice::from_ref(shows), None, false)
@@ -7767,7 +7963,10 @@ impl SidebarState {
                                     let place =
                                         ViewPlace::of(&worktree.place, ViewKey::of(terminal.key));
                                     let here = on && here_view.as_ref() == Some(&place);
-                                    let icon = program.and_then(icons::of);
+                                    let icon = worktree
+                                        .flow_harness(terminal.id)
+                                        .map(icons::harness)
+                                        .or_else(|| program.and_then(icons::of));
                                     let found = found.map(|fit| {
                                         (Spot::on(&machine, Place::View(place.clone())), fit)
                                     });
@@ -7813,7 +8012,11 @@ impl SidebarState {
                                         machine: machine.clone(),
                                         place,
                                         rest: sleeping.rest,
-                                        icon: icons::harness(sleeping.harness),
+                                        icon: icons::harness(
+                                            worktree
+                                                .flow_harness(sleeping.id)
+                                                .unwrap_or(sleeping.harness),
+                                        ),
                                         label,
                                         since: sleeping.since,
                                         hits: hits.unwrap_or_default(),
@@ -7934,23 +8137,25 @@ impl SidebarState {
             if finder.is_some() && machine_rows.is_empty() {
                 continue;
             }
-            let heads = Heads::Projects {
-                folded: machine_folded.then_some(machine_tally.loudest),
-                here: machine_here,
-                badge: Badge::of(machine_tally, machine_folded),
-            };
-            rows.push(Row::Machine {
-                machine,
-                name,
-                away,
-                heads,
-            });
+            if all_projects {
+                let heads = Heads::Projects {
+                    folded: machine_folded.then_some(machine_tally.loudest),
+                    here: machine_here,
+                    badge: Badge::of(machine_tally, machine_folded),
+                };
+                rows.push(Row::Machine {
+                    machine,
+                    name,
+                    away,
+                    heads,
+                });
+            }
             rows.append(&mut machine_rows);
         }
         self.anomalies.done();
-        if finder.is_none() {
+        if finder.is_none() && all_projects {
             assert!(!rows.is_empty(), "this machine always has a row");
-        } else if best.is_none() && typos == Typos::None {
+        } else if finder.is_some() && best.is_none() && typos == Typos::None {
             return Rebuilt::Unfound;
         }
         let seek = self.modes.take_search_seek();
@@ -8365,6 +8570,9 @@ impl SidebarState {
         if !self.modes.is_idle() {
             return;
         }
+        if !self.includes_project(on, place.listed().project()) {
+            return;
+        }
         let spot = Spot::on(on, place.clone());
         let at = if let Some(at) = self.row_of(&spot) {
             at
@@ -8599,6 +8807,9 @@ impl SidebarState {
         }
         let machine = spot.machine();
         if folding == Folding::Machine {
+            if self.project_filter.is_some() {
+                return;
+            }
             let (_, _, heads) = self.machine_row(&machine);
             if heads == Heads::Nothing {
                 return;
@@ -8802,8 +9013,12 @@ impl SidebarState {
                 Some(Top::Last) => self.end(true),
                 Some(Top::Chord(SidebarChord::Go)) => self.pend(Pending::Chord(Lead::Go, wait)),
                 Some(Top::Chord(SidebarChord::Fold)) => self.pend(Pending::Chord(Lead::Fold, wait)),
-                Some(Top::Chord(SidebarChord::Close | SidebarChord::Yank) | Top::Insert)
-                    if key.is_repeat() => {}
+                Some(
+                    Top::Chord(SidebarChord::Close | SidebarChord::Yank)
+                    | Top::Insert
+                    | Top::FilterProject,
+                ) if key.is_repeat() => {}
+                Some(Top::FilterProject) => return self.toggle_project_filter(wall),
                 Some(Top::Chord(SidebarChord::Yank)) => self.pend(Pending::Chord(Lead::Yank, wait)),
                 Some(Top::Chord(SidebarChord::Close)) => {
                     if let Some((lit, _)) = self.lit_closable() {
@@ -8877,6 +9092,7 @@ impl SidebarState {
             KeyCode::Enter if key.is_repeat() => Asked::Nothing,
             KeyCode::Enter => self.enter_section(),
             KeyCode::Char(c) => match Top::of(c) {
+                Some(Top::FilterProject) => return None,
                 Some(
                     Top::Chord(SidebarChord::Close)
                     | Top::Command(
@@ -9405,7 +9621,7 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
-        let context = self.row_context();
+        let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
     }
@@ -9465,7 +9681,9 @@ impl SidebarState {
                 }
             }
         });
-        context.unwrap_or_else(|| Context::of_machine(Machine::Local, Origin::Sidebar))
+        context.unwrap_or_else(|| {
+            Context::of_machine(self.lit_machine().unwrap_or_default(), Origin::Sidebar)
+        })
     }
 
     fn view_context(&self) -> Context {
@@ -9822,7 +10040,9 @@ impl SidebarState {
                 self.end_mode();
             }
             self.notify(Level::Info, notice);
-            return self.shown_making_of(&work);
+            return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                it.making() == Some(&work)
+            });
         }
         self.end_mode();
         let number = self.modes.next_menu();
@@ -9847,7 +10067,9 @@ impl SidebarState {
             PullTarget::Work(work) => {
                 if let Some(notice) = self.on_its_way(&work) {
                     self.notify(Level::Info, notice);
-                    return self.shown_making_of(&work);
+                    return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                        it.making() == Some(&work)
+                    });
                 }
                 let number = self.modes.next_menu();
                 MakingMenu::start_pull(number, context, work, pulls)
@@ -9855,7 +10077,9 @@ impl SidebarState {
             PullTarget::Issue { dir, number: issue } => {
                 if let Some(notice) = self.resolving_on_its_way(&dir, issue) {
                     self.notify(Level::Info, notice);
-                    return self.shown_on_its_way(|it| it.resolving() == Some((&dir, issue)));
+                    return self.on_its_way_asked(origin, MakingDisplay::of(&pulls), |it| {
+                        it.resolving() == Some((&dir, issue))
+                    });
                 }
                 let number = self.modes.next_menu();
                 MakingMenu::start_resolve_issue(number, context, dir, issue, pulls)
@@ -9867,9 +10091,27 @@ impl SidebarState {
         self.begin_making(pulling)
     }
 
+    fn on_its_way_asked(
+        &mut self,
+        origin: Origin,
+        display: MakingDisplay,
+        is: impl Fn(&MakingMenu) -> bool,
+    ) -> Asked {
+        match display {
+            MakingDisplay::Background => {
+                if origin == Origin::Views {
+                    let _ = self.let_go();
+                }
+                Asked::Nothing
+            }
+            MakingDisplay::Show => self.shown_on_its_way(is),
+        }
+    }
+
     fn begin_making(&mut self, pulling: Pulling) -> Asked {
         let number = pulling.number();
         let on = pulling.context().machine().clone();
+        let display = MakingDisplay::of(pulling.pulls());
         if self.making.len() == MAKINGS_MAX {
             let of = pulling.of();
             self.notify(
@@ -9882,28 +10124,48 @@ impl SidebarState {
         }
         let making = Making::new(on.clone(), pulling.of().to_owned());
         let (menu, first) = pulling.into_parts();
-        if let Some(MakingHere::Unmade(at, _)) = &self.making_here
-            && *at == number
-        {
-            self.making_here = Some(MakingHere::Making(number));
-        }
+        let already_shown = self.making_here() == Some(number);
         let then = match self.making_first(on, first) {
             Ok(then) => then,
             Err(why) => {
-                self.fail_in_view_of(number, making, why);
-                return Asked::ShowMaking {
-                    menu: number,
-                    focus: MakingFocus::TakeRight,
+                return match display {
+                    MakingDisplay::Background if !already_shown => {
+                        self.notify(Level::Error, why);
+                        Asked::Nothing
+                    }
+                    MakingDisplay::Background => {
+                        self.fail_in_view_of(number, making, why);
+                        Asked::Nothing
+                    }
+                    MakingDisplay::Show => {
+                        self.fail_in_view_of(number, making, why);
+                        Asked::ShowMaking {
+                            menu: number,
+                            focus: MakingFocus::TakeRight,
+                        }
+                    }
                 };
             }
         };
         let replaced = self.making.insert(number, ActiveMaking { making, menu });
         assert!(replaced.is_none(), "a menu makes one worktree at a time");
+        if let Some(MakingHere::Unmade(at, _)) = &self.making_here
+            && *at == number
+        {
+            self.making_here = Some(MakingHere::Making(number));
+        }
+        if let Some(MakingHere::Making(here)) = self.making_here {
+            assert!(self.making.contains_key(&here), "a shown making is active");
+        }
         assert!(
             self.making.len() <= MAKINGS_MAX,
             "a bounded number are made at once"
         );
-        Asked::Making { menu: number, then }
+        Asked::Making {
+            menu: number,
+            display,
+            then,
+        }
     }
 
     fn making_first(&self, on: Machine, first: PullWants) -> Result<MakingFirst, String> {
@@ -10038,7 +10300,8 @@ impl SidebarState {
     }
 
     fn place_making(&mut self) {
-        let searching = matches!(self.modes.mode(), Mode::Search(_));
+        let show_makings =
+            self.project_filter.is_none() && !matches!(self.modes.mode(), Mode::Search(_));
         self.rows.retain(|row| !matches!(row, Row::Making { .. }));
         let unmade = match &self.making_here {
             Some(MakingHere::Unmade(menu, unmade)) => {
@@ -10070,7 +10333,7 @@ impl SidebarState {
         makings.sort_by_key(|(menu, ..)| *menu);
         let made = makings.len();
         assert!(made <= MAKINGS_MAX + 1, "a bounded number are made at once");
-        if !searching {
+        if show_makings {
             for (_, on, row) in makings {
                 if self.rows.len() >= ROWS_MAX {
                     break;
@@ -10110,7 +10373,7 @@ impl SidebarState {
             .filter(|row| matches!(row, Row::Making { .. }));
         let rowed = rowed.count();
         assert!(rowed <= made, "a making has one row at most");
-        if !searching && self.rows.len() < ROWS_MAX {
+        if show_makings && self.rows.len() < ROWS_MAX {
             assert_eq!(rowed, made, "each making has its row");
         }
         if let Some(Spot::Making(_, menu)) = &self.here_row {
@@ -12109,7 +12372,7 @@ impl SidebarState {
                 .take(shown.end - from);
             for mut drawn_line in on_screen {
                 if let Some(background) = background {
-                    drawn_line = drawn_line.patch_style(Style::new().bg(background));
+                    drawn_line = moonlight::line_on(drawn_line, background);
                 }
                 drawn.push(drawn_line);
             }
@@ -12160,7 +12423,7 @@ impl SidebarState {
                         if pad > 0 {
                             drawn_line.spans.push(Span::raw(" ".repeat(pad)));
                         }
-                        drawn_line.patch_style(Style::new().bg(background))
+                        moonlight::line_on(drawn_line, background)
                     })
                     .collect();
                 marks = sheet
@@ -12207,7 +12470,10 @@ impl SidebarState {
                 Style::new().add_modifier(Modifier::DIM),
             ));
         } else if self.rows.is_empty() && self.showing == Showing::Work {
-            assert!(self.typed(), "only a search hides this machine's row");
+            assert!(
+                self.typed() || self.project_filter.is_some(),
+                "a filter or search can hide every row"
+            );
             lines.push(Line::styled(
                 " no match",
                 Style::new().add_modifier(Modifier::DIM),
@@ -12407,6 +12673,24 @@ impl SidebarState {
         spinner_frame: SpinnerFrame,
     ) -> (Notes, Spots<aloud::Button>) {
         let mut notes = Notes::default();
+        if let Some((on, project)) = &self.project_filter {
+            let machine = self.shelves.iter().find(|shelf| shelf.machine == *on);
+            let name = machine
+                .and_then(|shelf| shelf.known(*project))
+                .map_or("unavailable", |known| known.listed().name().as_str());
+            let (label, colour) = match on {
+                Machine::Local => (name.to_owned(), ACCENT),
+                Machine::Remote(destination)
+                    if machine
+                        .is_some_and(|shelf| matches!(shelf.shelving, Shelving::Cached(_))) =>
+                {
+                    (format!("offline · {name} on {destination}"), ERROR)
+                }
+                Machine::Remote(destination) => (format!("{name} on {destination}"), ACCENT),
+            };
+            let line = cut(&format!(" Filter · {label} · p clears"), width);
+            notes.push_line(Line::styled(line, Style::new().fg(colour)));
+        }
         for repository in self.filing.values().take(FILING_MAX) {
             let filing = format!("Filing an issue in {repository}…");
             notes.wait(&filing, width, Style::new().fg(NAME), spinner_frame);
@@ -12878,24 +13162,10 @@ fn build_worktree_status(
     let pull_request = co
         .as_ref()
         .and_then(|checkout| checkout.pull_request.as_ref())
-        .map(|pr| {
-            let (verdict, conflicting, stale) = match pr.state {
-                NumberedState::Open {
-                    checks,
-                    conflicting,
-                    stale,
-                    ..
-                } => (checks, conflicting, stale),
-                NumberedState::Merged => (None, false, false),
-            };
-            statusbar::PullRequestInfo {
-                number: pr.number(),
-                link: pr.link(),
-                colour: pr.colour(),
-                verdict,
-                conflicting,
-                stale,
-            }
+        .map(|pr| statusbar::PullRequestInfo {
+            number: pr.number(),
+            link: pr.link(),
+            state: pr.state,
         });
     let issue = co
         .as_ref()
@@ -12937,7 +13207,9 @@ fn build_view_status(
             title.clone(),
         )),
         FocusedView::Sleeping { id, harness } => {
-            let sleeping = worktree?.sleeping().find(|term| term.id == *id);
+            let worktree = worktree?;
+            let icon = icons::harness(worktree.flow_harness(*id).unwrap_or(*harness));
+            let sleeping = worktree.sleeping().find(|term| term.id == *id);
             let label =
                 sleeping.map_or_else(|| harness.program().to_owned(), SleepingTerminal::label);
             let since = sleeping.map(|term| term.since);
@@ -12946,20 +13218,22 @@ fn build_view_status(
                     mark: LiveMark::Sleeping,
                     since,
                 }),
-                icon: Some(icons::harness(*harness)),
+                icon: Some(icon),
                 label,
                 harness: Some(*harness),
                 telemetry: None,
             })
         }
         FocusedView::Terminal { id, key } => {
-            let terminal = worktree?
+            let worktree = worktree?;
+            let terminal = worktree
                 .found()
                 .find(|term| key.is_some_and(|key| term.key == key) || term.id == *id)?;
+            let flow_harness = worktree.flow_harness(terminal.id);
             let seated = seen.map(Seen::seated).unwrap_or_default();
             if let Some(agent) = seated.get(&terminal.key).copied() {
-                let harness = agents::of(agent);
-                let icon = icons::agent(agent.runs_in()).and_then(icons::of);
+                let agent_harness = agents::of(agent);
+                let icon = flow_harness.or(agent_harness).map(icons::harness);
                 let view_label = label(Some(agent), terminal);
                 let telemetry = agent.parsed_telemetry();
                 return Some(statusbar::ViewInfo {
@@ -12969,7 +13243,7 @@ fn build_view_status(
                     }),
                     icon,
                     label: view_label,
-                    harness,
+                    harness: agent_harness,
                     telemetry,
                 });
             }
@@ -12989,16 +13263,18 @@ fn build_view_status(
             };
             let ran = ran.filter(|cmd| !cmd.trim().is_empty());
             let view_label = ran.unwrap_or_else(|| label(None, terminal));
-            let icon = terminal
-                .command
-                .as_deref()
-                .and_then(icons::program)
-                .and_then(icons::of);
+            let icon = flow_harness.map(icons::harness).or_else(|| {
+                terminal
+                    .command
+                    .as_deref()
+                    .and_then(icons::program)
+                    .and_then(icons::of)
+            });
             Some(statusbar::ViewInfo {
                 marked,
                 icon,
                 label: view_label,
-                harness: None,
+                harness: flow_harness,
                 telemetry: None,
             })
         }
@@ -13324,48 +13600,12 @@ fn checkout(
 }
 
 fn numbered(pull_request: &PullRequest) -> Option<Numbered> {
-    let state = match pull_request.state {
-        State::Open {
-            draft,
-            checks,
-            mergeability,
-        } => NumberedState::Open {
-            draft,
-            checks: checks.and_then(|it| it.verdict()),
-            conflicting: mergeability.is_some_and(Mergeability::is_conflicting),
-            stale: pull_request.stale,
-        },
-        State::Merged => NumberedState::Merged,
-        State::Closed => return None,
-    };
+    let state = PullRequestState::of(pull_request);
+    if state == PullRequestState::Closed {
+        return None;
+    }
     let number = Attached::of_pull(&pull_request.page);
     Some(Numbered { number, state })
-}
-
-pub fn verdict_mark(verdict: Verdict, stale: bool) -> Span<'static> {
-    if stale {
-        let shape = match verdict {
-            Verdict::Failing => "✗",
-            Verdict::Pending => STATUS_DOT,
-            Verdict::Passing => "✓",
-        };
-        return Span::styled(shape, Style::new().fg(SECONDARY));
-    }
-    let colour = match verdict {
-        Verdict::Failing => moonlight::RED,
-        Verdict::Pending => WORKING,
-        Verdict::Passing => moonlight::GREEN,
-    };
-    Span::styled(STATUS_DOT, Style::new().fg(colour))
-}
-
-fn conflict_mark(stale: bool) -> Span<'static> {
-    let colour = if stale {
-        moonlight::MUTE
-    } else {
-        moonlight::RED
-    };
-    Span::styled("≠", Style::new().fg(colour))
 }
 
 const REBASING: char = '↻';
@@ -14235,24 +14475,14 @@ impl Beside {
         if let Some(numbered) = checkout.pull_request.as_ref().filter(|_| keeps.pull()) {
             spans.push(Span::raw(" "));
             let start: usize = spans.iter().map(Span::width).sum();
-            let icon = Span::styled(icons::PULL_REQUEST, Style::new().fg(numbered.colour()));
-            let shown = Span::styled(numbered.shown(), Style::new().fg(SECONDARY));
-            let columns = start..start + icon.width() + shown.width();
-            numbers.extend(numbered.link().map(|link| (columns, PageLink::from(link))));
-            spans.push(icon);
-            spans.push(shown);
-            if let NumberedState::Open {
-                checks,
-                conflicting,
-                stale,
-                ..
-            } = numbered.state
-            {
-                spans.extend(checks.map(|checks| verdict_mark(checks, stale)));
-                if conflicting {
-                    spans.push(conflict_mark(stale));
-                }
-            }
+            spans.extend(numbered.state.badge(numbered.number()));
+            let end: usize = spans.iter().map(Span::width).sum();
+            numbers.extend(
+                numbered
+                    .link()
+                    .map(|link| (start..end, PageLink::from(link))),
+            );
+            spans.extend(numbered.state.marks());
         }
         if let Some(issue) = checkout.issue.as_ref().filter(|_| keeps.issue()) {
             spans.push(Span::raw(" "));
@@ -14475,7 +14705,10 @@ fn flow_line(
         .add_modifier(weight);
     let room = width.saturating_sub(LABEL + 1);
     let badge = cut(&flow_line_text(flow), room);
-    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icons::FLOW, style);
+    let (icon, tint) = flow.harness.map_or((icons::FLOW, style), |harness| {
+        (icons::harness(harness), Style::new().fg(moonlight::TEXT))
+    });
+    let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icon, tint);
     spans.push(Span::styled(badge, style));
     Line::from(spans)
 }
@@ -15191,6 +15424,7 @@ mod tests {
             watched_reviews: Vec::new(),
             github_budget: None,
             needs: Vec::new(),
+            restart_notice: None,
         }
     }
 
@@ -15341,7 +15575,7 @@ mod tests {
     }
 
     fn making_then(asked: Asked) -> Asked {
-        let Asked::Making { menu, then } = asked else {
+        let Asked::Making { menu, then, .. } = asked else {
             panic!("a pull makes a worktree: {asked:?}");
         };
         then.asked(menu)
@@ -18289,7 +18523,7 @@ mod tests {
             step_total: 4,
             stage_label: "merge".to_owned(),
             badge: "4/4 merge".to_owned(),
-            badge_kind: api::FlowBadgeKind::ConfirmMerge.into(),
+            status: Some(api::flow_summary::Status::ConfirmMerge(())),
             ..api::FlowSummary::default()
         });
     }
@@ -18767,8 +19001,8 @@ mod tests {
             branches,
             [
                 "       main \u{e728}126",
-                "       handoff-eng-11… \u{e728}4321 !",
-                "       fold \u{e728}7",
+                "       handoff-eng-1… \u{e728}✓4321 !",
+                "       fold \u{e728}◌7",
                 "       old",
             ]
         );
@@ -18831,7 +19065,7 @@ mod tests {
             branches,
             [
                 "       issue-299 \u{e728}328 #299+2",
-                "       issue-5 #5",
+                "       issue-5 #5✓",
                 "       main \u{e728}14",
             ]
         );
@@ -18875,7 +19109,7 @@ mod tests {
         };
         let both = [columns(6, "\u{e728}328"), columns(6, "#299")].concat();
         assert_eq!(number_spot(&drawn, 6), both, "the count takes no click");
-        assert_eq!(number_spot(&drawn, 9), columns(9, "#5"));
+        assert_eq!(number_spot(&drawn, 9), columns(9, "#5✓"));
         let issue = |number| {
             let url = format!("https://github.com/owner/repo/issues/{number}");
             PageLink::GitHub(Link::parse(&url).expect("a link"))
@@ -19224,13 +19458,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●",
-                "       fold \u{e728}7●",
-                "       handoff-eng-112… \u{e728}4321●",
+                "       main \u{e728}126✗",
+                "       fold \u{e728}◌7●",
+                "       handoff-eng-112… \u{e728}4321✓",
                 "       none \u{e728}8",
                 "       old \u{e728}9",
-                "       gone \u{e728}10",
-                "       late \u{e728}11●",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11●~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19239,9 +19473,9 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::RED);
+        assert_eq!(mark(6, "✗"), moonlight::RED);
         assert_eq!(mark(9, "●"), WORKING);
-        assert_eq!(mark(12, "●"), moonlight::GREEN);
+        assert_eq!(mark(12, "✓"), moonlight::GREEN);
         assert_eq!(mark(24, "●"), moonlight::MUTE);
     }
 
@@ -19349,13 +19583,13 @@ mod tests {
         assert_eq!(
             branches,
             [
-                "       main \u{e728}126●≠",
-                "       fail \u{e728}7●≠",
+                "       main \u{e728}126✓≠",
+                "       fail \u{e728}7✗≠",
                 "       wait \u{e728}4321●≠",
-                "       draft \u{e728}8≠",
-                "       clean \u{e728}9●",
-                "       gone \u{e728}10",
-                "       late \u{e728}11✓≠",
+                "       draft \u{e728}◌8≠",
+                "       clean \u{e728}9✓",
+                "       gone \u{e728}✓10",
+                "       late \u{e728}11✓~≠~",
             ]
         );
         let mark = |y: u16, mark: &str| {
@@ -19364,15 +19598,23 @@ mod tests {
                 .expect("the mark");
             buffer[(x, y)].fg
         };
-        assert_eq!(mark(6, "●"), moonlight::GREEN);
+        let modifier = |y: u16, mark: &str| {
+            let x = (0..32)
+                .find(|x| buffer[(*x, y)].symbol() == mark)
+                .expect("the mark");
+            buffer[(x, y)].modifier
+        };
+        assert_eq!(mark(6, "✓"), moonlight::GREEN);
         assert_eq!(mark(6, "≠"), moonlight::RED);
-        assert_eq!(mark(9, "●"), moonlight::RED);
+        assert_eq!(mark(9, "✗"), moonlight::RED);
         assert_eq!(mark(9, "≠"), moonlight::RED);
         assert_eq!(mark(12, "●"), WORKING);
         assert_eq!(mark(12, "≠"), moonlight::RED);
         assert_eq!(mark(15, "≠"), moonlight::RED);
         assert_eq!(mark(24, "✓"), moonlight::MUTE);
         assert_eq!(mark(24, "≠"), moonlight::MUTE);
+        assert!(modifier(24, "✓").contains(Modifier::DIM | Modifier::ITALIC));
+        assert!(modifier(24, "≠").contains(Modifier::DIM | Modifier::ITALIC));
     }
 
     #[test]
@@ -20394,7 +20636,7 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         let (statuses, pulls) = (&mut host.git_statuses, &mut host.pull_requests);
@@ -20623,7 +20865,7 @@ mod tests {
             ] {
                 assert!(number_spot(&drawn, y).is_empty(), "{why}");
             }
-            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}4321"));
+            assert_eq!(number_spot(&drawn, 18), columns(18, "\u{e728}✓4321"));
             assert!(
                 number_spot(&drawn, 21).is_empty(),
                 "a draft's number is shed so its long branch shows whole"
@@ -20975,7 +21217,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 220);
+        let every = screen(&mut sidebar, true, 56, 230);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -21008,6 +21250,11 @@ mod tests {
             " Ctrl w h/j/k/l  Move views or sidebar (Normal)",
             " Space           Commands menu (views, diff, log)",
             " Alt u           Voice: Read aloud (Normal, Insert)",
+            " Alt p           Voice: Pause/resume reading (Normal)",
+            " v p  Voice: Pause or resume reading",
+            " v f  Voice: Read faster",
+            " v l  Voice: Read slower",
+            " v n  Voice: Normal reading speed",
             " Alt r           Hold to dictate (Normal, Insert)",
             " Ctrl u  Half-page up",
             " Ctrl d  Half-page down",
@@ -21711,7 +21958,7 @@ mod tests {
         pasted.focus(Keys::Sidebar, test_wall());
         assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
         let keyed = pasted.key(&char('r'), moment(160_000));
-        let Asked::Making { menu, then } = &keyed else {
+        let Asked::Making { menu, then, .. } = &keyed else {
             panic!("the pull makes a worktree: {keyed:?}");
         };
         assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
@@ -21732,6 +21979,97 @@ mod tests {
             }
         );
         assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
+    }
+
+    #[test]
+    fn starting_a_ship_from_a_link_keeps_making_in_the_background() {
+        let page = "https://github.com/lorenzolfm/lune/pull/5";
+        let mut pasted = own_two_sessions();
+        pasted.focus(Keys::Sidebar, test_wall());
+        assert_eq!(pasted.paste(page, test_wall()), Asked::Nothing);
+        let keyed = pasted.key(&char('s'), moment(160_000));
+        let Asked::Making {
+            display,
+            then: MakingFirst::Pull(_),
+            ..
+        } = &keyed
+        else {
+            panic!("shipping a pasted link makes in the background: {keyed:?}");
+        };
+        assert_eq!(*display, MakingDisplay::Background);
+
+        let mut picked = own_two_sessions();
+        picked.focus(Keys::Terminal, test_wall());
+        let context = picked.row_context().with_origin(Origin::Views);
+        let work = Work::parse(page, None).expect("a pull request's link");
+        let harness = FlowHarness::of(picked.kept_harness()).unwrap();
+        let ship = Pulls::ship(harness, lune_domain::flows::ShipReviewSkills::Default);
+        let first = picked.pull_in_menu(context.clone(), work.clone(), ship.clone());
+        assert!(
+            matches!(
+                first,
+                Asked::Making {
+                    display: MakingDisplay::Background,
+                    then: MakingFirst::Pull(_),
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert_eq!(
+            picked.pull_in_menu(context, work, ship),
+            Asked::Nothing,
+            "a duplicate ship pull notifies without stealing the right pane"
+        );
+        assert_eq!(picked.notices.newest(), Some("!5 is on its way"));
+    }
+
+    #[test]
+    fn retrying_a_shown_making_as_ship_when_remote_is_unreachable_keeps_making_here_valid() {
+        let page = "https://github.com/lorenzolfm/lune/issues/5";
+        let on = Machine::Remote(nixos());
+        let mut sidebar = fresh();
+        sidebar.hear(machines());
+        let context = Context::of_machine(on.clone(), Origin::Views);
+        let work = Work::parse(page, None).expect("issue link");
+        let harness = sidebar.kept_harness();
+        let Asked::Making { menu: number, .. } =
+            sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
+        else {
+            panic!("an issue pull makes a worktree");
+        };
+        assert!(sidebar.shown_making(Some(number)), "lune shows the making");
+        let ready = Ready {
+            at: At::Unopened,
+            folder: directory("/w/lune/issue-5"),
+            branch: Said::new("dev-docs".to_owned()),
+            moved_off: true,
+            head_sha: None,
+            work: Readied::Link(Link::parse(page).unwrap()),
+        };
+        let asked = sidebar.pulled(
+            number,
+            Ok(Found {
+                on: on.clone(),
+                ready,
+            }),
+            Room::Free,
+        );
+        assert_eq!(asked, Asked::Nothing);
+        assert!(
+            floating_menu(&sidebar).is_some(),
+            "the menu floats over the shown unmade view"
+        );
+        sidebar.heard(host(Vec::new(), Vec::new()), test_wall());
+
+        let asked = sidebar.key(&char('s'), moment(161_000));
+        assert_eq!(asked, Asked::Nothing);
+        assert_eq!(sidebar.making_here(), Some(number));
+        let failed = unmade_why(&sidebar, number).expect("shown making stays valid as Unmade");
+        assert!(
+            failed.contains("luned does not reach nixos now"),
+            "failure explains why the remote ship could not begin: {failed}"
+        );
     }
 
     #[test]
@@ -21762,7 +22100,7 @@ mod tests {
             },
             Origin::Sidebar,
         );
-        let Asked::Making { menu, then } = second else {
+        let Asked::Making { menu, then, .. } = second else {
             panic!("expected Making, got {second:?}");
         };
         assert!(matches!(then, MakingFirst::ResolveIssue { .. }), "{then:?}");
@@ -21869,6 +22207,7 @@ mod tests {
     fn every_paused_flow_toasts_why_once_and_its_row_keeps_only_its_state() {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
@@ -22013,6 +22352,7 @@ mod tests {
         let single_skill =
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
@@ -22166,12 +22506,19 @@ mod tests {
         assert_eq!(wt.git_status, "!⇕");
         assert_eq!(wt.changed, Changed::new(14, 5));
         assert_eq!(
-            wt.pull_request.as_ref().map(|pr| (pr.number, pr.verdict)),
-            Some((github::PullNumber::of(334).unwrap(), Some(Verdict::Passing)))
+            wt.pull_request.as_ref().map(|pr| (pr.number, pr.state)),
+            Some((
+                github::PullNumber::of(334).unwrap(),
+                PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: Some(Verdict::Passing),
+                    conflicting: false,
+                    stale: false
+                })
+            ))
         );
         let issue = wt.issue.as_ref().unwrap();
-        assert_eq!(issue.label(), "#1018");
-        assert_eq!(issue.colour(), moonlight::GREEN);
+        assert_eq!(issue.span().content, "#1018");
+        assert_eq!(issue.span().style.fg, Some(moonlight::GREEN));
         assert_eq!(issue.others, github::Others::new(2).unwrap());
         assert_eq!(
             issue.link(),
@@ -22193,7 +22540,7 @@ mod tests {
         let (spots, _) = statusbar::draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered: String = (0..area.width).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(
-            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334● #1018+2 › ● "),
+            rendered.contains("(feat/statusbar) !⇕ +14 -5 \u{e728}334✓ #1018+2 › ● "),
             "{rendered}"
         );
         assert!(rendered.contains("Finish status bar 1m"), "{rendered}");
@@ -24568,6 +24915,7 @@ mod tests {
             id: 0,
             watched_reviews: Vec::new(),
             needs: Vec::new(),
+            restart_notice: None,
         })
     }
 
@@ -29221,7 +29569,7 @@ mod tests {
         projects: Option<&mut api::Projects>,
         project: u64,
         tab: u32,
-        kind: api::FlowBadgeKind,
+        status: api::flow_summary::Status,
         badge: &str,
     ) {
         let Some(api::projects::Held::Kept(kept)) =
@@ -29248,7 +29596,7 @@ mod tests {
             step_total: 3,
             stage_label: "review".to_owned(),
             badge: badge.to_owned(),
-            badge_kind: kind.into(),
+            status: Some(status),
             since_secs: Some(100),
             ..api::FlowSummary::default()
         });
@@ -29267,12 +29615,103 @@ mod tests {
             host.projects.as_mut(),
             1,
             2,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         sidebar.hear(host);
         sidebar.focus(Keys::Sidebar, test_wall());
         sidebar
+    }
+
+    #[test]
+    fn each_flow_shows_its_agent_in_both_sections_and_only_on_its_step_view() {
+        use FlowStatus::{Merged, Queued, Running};
+        use agents::Harness::{Antigravity, ClaudeCode, Codex, Pi};
+        let cases = [
+            (
+                ClaudeCode,
+                "search-index",
+                Running,
+                1,
+                "implement",
+                "1/4 implement",
+            ),
+            (Pi, "offline-cache", Running, 2, "review", "2/4 review"),
+            (Antigravity, "quick-open", Queued, 1, "implement", "queued"),
+            (Codex, "dark-mode", Merged, 4, "land", "merged"),
+        ];
+        let mut views: Vec<View> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (_, name, status, _, stage, _))| {
+                let tab = u32::try_from(i).unwrap();
+                let command = if *status == Running {
+                    format!("lune step {stage}")
+                } else {
+                    "fish".to_owned()
+                };
+                View {
+                    tab_name: (*name).to_owned(),
+                    ..view(tab + 1, tab, &format!("/w/{name}"), &command)
+                }
+            })
+            .collect();
+        views.push(view(5, 0, "/w/search-index", "fish"));
+        let mut host = host(vec![own_session("lune", 1, views)], Vec::new());
+        let Some(api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+        else {
+            panic!("kept projects")
+        };
+        let Some(api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone")
+        };
+        for (worktree, (harness, _, status, step, stage, badge)) in
+            clone.worktrees.iter_mut().zip(cases)
+        {
+            worktree.flow = Some(api::FlowSummary {
+                worktree: worktree.id,
+                flow_name: "ship".to_owned(),
+                mode: api::FlowMode::Unattended.into(),
+                harness: harness.to_api().into(),
+                step_number: step,
+                step_total: 4,
+                stage_label: stage.to_owned(),
+                badge: badge.to_owned(),
+                status: Some(status.to_api_status()),
+                active_view: (status == Running).then_some(worktree.terminals[0].id),
+                since_secs: Some(100),
+                ..api::FlowSummary::default()
+            });
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host);
+        let work = drawn_whole(&mut sidebar, 46, 24);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('2')),
+            Asked::Section(Showing::Flows)
+        );
+        let flows = drawn_whole(&mut sidebar, 46, 24);
+        for (harness, name, status, _, stage, badge) in cases {
+            let icon = icons::harness(harness);
+            assert!(work.contains(&format!("{icon} {badge}")), "{work}");
+            assert_eq!(
+                work.matches(icon).count(),
+                1 + usize::from(status == Running),
+                "{work}"
+            );
+            if status == Running {
+                assert!(
+                    work.contains(&format!("{icon} lune step {stage}")),
+                    "{work}"
+                );
+            }
+            let entry = flows
+                .lines()
+                .skip_while(|line| !line.contains(name))
+                .nth(1)
+                .unwrap();
+            assert!(entry.contains(icon) && entry.contains(badge), "{entry}");
+        }
     }
 
     fn saved_review(
@@ -29295,6 +29734,199 @@ mod tests {
 
     fn pressed(sidebar: &mut Sidebar, code: KeyCode) -> Asked {
         sidebar.key(&KeyEvent::from(code), moment(160_000))
+    }
+
+    #[test]
+    fn project_filter_scopes_rows_counts_search_and_sections() {
+        let mut host = orchestrator_host();
+        for (project, folder, number) in [(20, "/w/lune/feat", 7), (30, "/w/garimpo/main", 8)] {
+            flow_in(
+                host.projects.as_mut(),
+                project,
+                0,
+                api::flow_summary::Status::ConfirmMerge(()),
+                "2/3 merge",
+            );
+            checked_out(
+                &mut host.git_statuses,
+                &mut host.pull_requests,
+                folder,
+                "main",
+                Some((
+                    open_pull_state(false),
+                    &format!("https://github.com/o/r/pull/{number}"),
+                )),
+            );
+        }
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let place = tab_view_of("lune", 20, 1, 12);
+        sidebar.light(Spot::Local(place.clone()));
+        type_in(&mut sidebar, "p");
+        let project = ProjectId::of(20).unwrap();
+        assert_eq!(lit_place(&sidebar), Some(place));
+        assert_eq!(sidebar.counts.projects, 1);
+        assert_eq!(sidebar.counts.views, 4);
+        assert_eq!(sidebar.rows.placed().next().unwrap().first, 0);
+        assert!(
+            sidebar
+                .rows
+                .iter()
+                .all(|row| row.spot().place().unwrap().listed().project() == project)
+        );
+        assert!(
+            sidebar
+                .view_titles(&Machine::Local, tab_of(30, 0))
+                .is_some()
+        );
+        type_in(&mut sidebar, "/garimpo");
+        assert!(sidebar.rows.is_empty());
+        assert!(drawn_whole(&mut sidebar, 48, 24).contains("no match"));
+        pressed(&mut sidebar, KeyCode::Esc);
+        sidebar.reviews_listed(vec![
+            saved_review(7, lune_domain::reviews::ReviewStage::Findings),
+            saved_review(8, lune_domain::reviews::ReviewStage::Findings),
+        ]);
+        type_in(&mut sidebar, "2");
+        assert_eq!(sidebar.flows.entries().len(), 1);
+        assert_eq!(sidebar.flows.lit().unwrap().at.project.id(), project);
+        assert_eq!(sidebar.section_counts().flows, 1);
+        type_in(&mut sidebar, "3");
+        assert_eq!(sidebar.reviews.entries().len(), 1);
+        assert_eq!(
+            sidebar.reviews.lit().unwrap().saved.pr.number(),
+            github::PullNumber::of(7).unwrap()
+        );
+        type_in(&mut sidebar, "5");
+        assert_eq!(sidebar.orchestrators.entries().len(), 1);
+        assert_eq!(
+            sidebar.orchestrators.lit().unwrap().worktree.project.id(),
+            project
+        );
+        kept_of(&mut host)
+            .projects
+            .retain(|p| p.id != project.get());
+        sidebar.hear(host);
+        assert!(sidebar.project_filter.is_none());
+        assert_eq!(sidebar.reviews.entries().len(), 2);
+        assert_eq!(sidebar.orchestrators.entries().len(), 2);
+    }
+
+    #[test]
+    fn project_filter_keeps_equal_ids_and_names_on_different_machines_apart() {
+        let same = |program| session("same", 10, vec![view(1, 0, "/w/main", program)]);
+        let mut heard = host(vec![same("fish")], Vec::new());
+        heard
+            .remotes
+            .push(remote("nixos", up(vec![same("htop")], Vec::new())));
+        let mut sidebar = fresh();
+        sidebar.hear(heard.clone());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Remote(nixos(), view_of("same", 10, 1)));
+        type_in(&mut sidebar, "p");
+        let on = Machine::Remote(nixos());
+        assert_eq!(sidebar.counts.projects, 1);
+        assert!(sidebar.rows.iter().all(|row| row.spot().is_on(&on)));
+        let shown = drawn_whole(&mut sidebar, 48, 24);
+        assert!(shown.contains("same on nixos"), "{shown}");
+        let Some(Reached::Host(far)) = &mut heard.remotes[0].reached else {
+            panic!("nixos is connected");
+        };
+        far.projects = Some(projects_of(vec![session(
+            "renamed",
+            10,
+            vec![view(1, 0, "/w/main", "htop")],
+        )]));
+        sidebar.hear(heard);
+        assert!(drawn_whole(&mut sidebar, 48, 24).contains("renamed on nixos"));
+        type_in(&mut sidebar, "p");
+        assert_eq!(sidebar.counts.projects, 2);
+    }
+
+    #[test]
+    fn filtered_reviews_include_each_watch_until_the_worktree_has_a_pull_request() {
+        let dir = "/w/lune/feat";
+        let mut host = orchestrator_host();
+        let stage = lune_domain::reviews::ReviewStage::Findings;
+        let mut sidebar = fresh();
+        let saved: Vec<_> = (7..=9).map(|number| saved_review(number, stage)).collect();
+        host.watched_reviews = saved
+            .iter()
+            .zip([dir, dir, "/w/garimpo/main"])
+            .map(|(saved, folder)| api::WatchedReview {
+                pr_url: saved.pr.url().to_owned(),
+                last_reviewed_head: saved.head_sha.as_str().to_owned(),
+                worktree_dir: Some(folder.to_owned()),
+                state: api::WatchedReviewState::Quiet.into(),
+                ready_step: None,
+            })
+            .collect();
+        sidebar.reviews_listed(saved);
+        sidebar.hear(host.clone());
+        sidebar.filter_project(Machine::Local, ProjectId::of(20).unwrap(), test_wall());
+        let numbers = |sidebar: &Sidebar| {
+            sidebar
+                .reviews
+                .entries()
+                .iter()
+                .map(|entry| entry.saved.pr.number().get().get())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&sidebar), [8, 7]);
+        checked_out(
+            &mut host.git_statuses,
+            &mut host.pull_requests,
+            dir,
+            "main",
+            Some((open_pull_state(false), "https://github.com/o/r/pull/7")),
+        );
+        sidebar.hear(host);
+        assert_eq!(numbers(&sidebar), [7]);
+    }
+
+    #[test]
+    fn an_empty_filtered_remote_section_keeps_commands_on_its_machine() {
+        let mut host = machines();
+        let mut sidebar = fresh();
+        sidebar.hear(host.clone());
+        let on = Machine::Remote(nixos());
+        sidebar.filter_project(on.clone(), ProjectId::of(20).unwrap(), test_wall());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        type_in(&mut sidebar, "5");
+        assert!(sidebar.orchestrators.entries().is_empty());
+        assert_eq!(sidebar.row_context().machine(), &on);
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('4')),
+            Asked::Dashboard {
+                on: on.clone(),
+                worktree: None
+            }
+        );
+
+        let mut lost = down(100);
+        let Some(Reached::Host(connected)) = host.remotes[0].reached.take() else {
+            panic!("nixos was connected")
+        };
+        let Reached::Unreached(unreached) = &mut lost else {
+            panic!("nixos disconnected")
+        };
+        unreached.projects = connected.projects;
+        host.remotes[0].reached = Some(lost);
+        sidebar.hear(host.clone());
+        type_in(&mut sidebar, "1");
+        assert!(!sidebar.rows.is_empty());
+        assert!(drawn_whole(&mut sidebar, 48, 24).contains("offline"));
+        let Some(Reached::Unreached(cached)) = &mut host.remotes[0].reached else {
+            panic!("nixos is offline")
+        };
+        cached.projects = Some(kept(Vec::new()));
+        sidebar.hear(host.clone());
+        assert!(sidebar.rows.is_empty());
+        assert_eq!(sidebar.row_context().machine(), &on);
+        host.remotes.remove(0);
+        sidebar.hear(host);
+        assert!(sidebar.project_filter.is_none());
     }
 
     #[test]
@@ -29389,7 +30021,10 @@ mod tests {
         sidebar.reviews_listed(vec![review.clone()]);
         assert_eq!(
             pressed(&mut sidebar, KeyCode::Enter),
-            Asked::OpenReview(Box::new(review))
+            Asked::OpenReview(ReviewEntry {
+                saved: Arc::new(review),
+                worktree: None
+            })
         );
     }
 
@@ -29599,12 +30234,11 @@ mod tests {
                     number: github::PullNumber::of(246).unwrap(),
                     repository: None,
                 },
-                state: NumberedState::Open {
-                    draft: false,
-                    checks,
+                state: PullRequestState::Open(crate::indicators::PullChecks {
+                    verdict: checks,
                     conflicting: false,
                     stale: false,
-                },
+                }),
             }),
             issue: None,
         }
@@ -29645,6 +30279,7 @@ mod tests {
     fn shown_flow(status: FlowStatus) -> FlowRow {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -29863,11 +30498,11 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_checks_as_a_dot() {
-        for (checks, colour) in [
-            (Verdict::Passing, moonlight::GREEN),
-            (Verdict::Failing, moonlight::RED),
-            (Verdict::Pending, WORKING),
+    fn a_worktree_row_sheds_its_details_before_its_name_and_shows_check_verdicts() {
+        for (checks, shape, colour) in [
+            (Verdict::Passing, "✓", moonlight::GREEN),
+            (Verdict::Failing, "✗", moonlight::RED),
+            (Verdict::Pending, STATUS_DOT, WORKING),
         ] {
             for folded in [false, true] {
                 let row = shown_worktree(Some(checks), None, folded);
@@ -29883,12 +30518,12 @@ mod tests {
                 }
                 let wide_text = &texts(&wide)[0];
                 assert!(
-                    wide_text.contains(&format!("+12 -3 {}246{STATUS_DOT}", icons::PULL_REQUEST)),
+                    wide_text.contains(&format!("+12 -3 {}246{shape}", icons::PULL_REQUEST)),
                     "{wide_text:?}"
                 );
                 let dot = wide_text
                     .chars()
-                    .position(|it| it.to_string() == STATUS_DOT)
+                    .position(|it| it.to_string() == shape)
                     .unwrap();
                 let dot = wide_text.chars().take(dot).collect::<String>().width();
                 assert_eq!(cell_of(&wide[0], dot).1, Some(colour), "{checks:?}");
@@ -30062,7 +30697,14 @@ mod tests {
                     (glyph.to_owned(), Some(colour)),
                     "{status:?}"
                 );
-                assert_eq!(cell_of(flow, 5).0, icons::FLOW, "{status:?}");
+                assert_eq!(
+                    cell_of(flow, 5),
+                    (
+                        icons::harness(agents::Harness::ClaudeCode).to_owned(),
+                        Some(moonlight::TEXT)
+                    ),
+                    "{status:?}"
+                );
                 assert_eq!(cell_of(flow, LABEL).0, "r", "{status:?}");
             }
             let spins = row_lines(&row, 48, SpinnerFrame::F3, SystemTime::UNIX_EPOCH, None);
@@ -30082,6 +30724,17 @@ mod tests {
             );
             assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
             assert_eq!(cell_of(watch, LABEL).0, "3");
+        }
+    }
+
+    #[test]
+    fn highlighted_sidebar_rows_keep_readable_contrast_in_every_theme() {
+        let mut sidebar = two_sessions();
+        for _ in 0..4 {
+            let buffer = drawn(&mut sidebar, true, COLUMNS, 16);
+            assert!((0..16).any(|y| buffer[(0, y)].bg == LIT), "a row is lit");
+            moonlight::assert_buffer_contrast(&buffer, "sidebar highlighted row");
+            type_in(&mut sidebar, "j");
         }
     }
 
@@ -30258,14 +30911,14 @@ mod tests {
             host.projects.as_mut(),
             20,
             0,
-            api::FlowBadgeKind::Running,
+            api::flow_summary::Status::Running(()),
             "2/3 review",
         );
         flow_in(
             host.projects.as_mut(),
             20,
             1,
-            api::FlowBadgeKind::Merged,
+            api::flow_summary::Status::Merged(()),
             "merged",
         );
         sidebar.hear(host.clone());
