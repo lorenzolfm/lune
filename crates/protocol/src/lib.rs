@@ -21,6 +21,7 @@ pub mod program_status;
 pub mod project_colour;
 pub mod release;
 pub mod said;
+pub mod sha256;
 pub mod shell;
 pub mod socket;
 pub mod status;
@@ -254,6 +255,17 @@ impl v1::Agent {
             .as_ref()
             .and_then(telemetry::AgentTelemetry::of_api)
     }
+
+    #[must_use]
+    pub fn custom_harness_name(&self) -> Option<&str> {
+        if self.runs_in() != v1::Harness::Custom {
+            return None;
+        }
+        self.custom_harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
 }
 
 impl v1::Project {
@@ -286,7 +298,10 @@ impl v1::Harness {
     pub fn prompt_word(self) -> Option<&'static str> {
         match self {
             v1::Harness::ClaudeCode => Some("cli"),
-            v1::Harness::Pi | v1::Harness::Antigravity | v1::Harness::Codex => Some("tui"),
+            v1::Harness::Pi
+            | v1::Harness::Antigravity
+            | v1::Harness::Codex
+            | v1::Harness::Custom => Some("tui"),
             v1::Harness::Unspecified => None,
         }
     }

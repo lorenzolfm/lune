@@ -525,6 +525,7 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
         dirs.path(),
         &["clone", "-q", &spelled(&origin), "elsewhere"]
     ));
+    assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
     let mut daemon = start(host.vars()).unwrap();
     let (_, src) = watched(&host, &spelled(&tree.join("src")));
     assert_eq!(
@@ -577,8 +578,15 @@ fn says_at_once_as_a_checkout_changes(format: &str) {
     at_once.shows("an edit in the one made anew", edited, modified);
     let fetched = || {
         commit(&elsewhere, "README", "start\n");
-        assert!(git(&elsewhere, &["push", "-q"]));
-        assert!(git(&beside, &["fetch", "-q"]));
+        assert!(git(
+            &beside,
+            &[
+                "fetch",
+                "-q",
+                &spelled(&elsewhere),
+                "refs/heads/main:refs/remotes/origin/main",
+            ]
+        ));
     };
     let behind = |it: &Checkout| upstream(it) == Some((1, 1));
     at_once.shows("a fetch in another work tree", fetched, behind);
@@ -1688,7 +1696,7 @@ fn a_suite_github_has_made_but_not_run_keeps_the_checks_pending() {
             .suited()
             .iter()
             .all(|asked| asked
-                == &format!("api --hostname github.com repos/owner/repo/commits/{HEAD}/check-suites?per_page=100")),
+                == &format!("api --hostname github.com repos/owner/repo/commits/{HEAD}/check-suites?per_page=100 -i")),
         "{:?}",
         host.gh.suited()
     );
@@ -1812,7 +1820,9 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
     let mut daemon = start(host.vars()).unwrap();
     watched(&host, &cwd);
     let first = listens_alone(&host, 7);
-    asked_at_least(&host, "gh is asked again once the stream listens", 2);
+    eventually("gh has answered again once the stream listens", || {
+        (host.gh.answered().len() >= 2).then_some(())
+    });
     let asked = host.gh.asked().len();
 
     host.gh.tell(7, "broke");
@@ -1820,12 +1830,81 @@ fn a_stream_that_breaks_listens_again_and_gh_is_asked_once_it_does() {
         \"stream error: connection reset by peer\", so it is polled until it listens again";
     daemon.says("luned says the stream broke", |line| line.ends_with(broke));
     eventually("the broken stream ends", || (!alive(first)).then_some(()));
-    let second = listens_alone(&host, 7);
+    host.gh
+        .open("main", &open_pull(7, &json!({ "isDraft": true })));
+    let mut after = None;
+    let second = eventually(
+        "the replacement stream listens and gh is asked once it does",
+        || {
+            let (snapshot, _) = host.watch(after);
+            let version = HostVersion::of_api(snapshot.version.unwrap()).unwrap();
+            assert_eq!(version.pid().get(), daemon.pid());
+            after = Some(version);
+            let &[second] = listening(&host, 7).as_slice() else {
+                return None;
+            };
+            let draft = snapshot.pull_requests.iter().any(|pr| {
+                pr.dir == cwd && number(pr) == 7 && pr.state() == PullRequestState::Draft
+            });
+            (second != first && draft && host.gh.asked().len() > asked).then_some(second)
+        },
+    );
     assert_ne!(first, second);
+    let asked_after =
+        "gh is asked about main of https://github.com/owner/repo/pull/7 after an event on it";
+    daemon.says_at_least(
+        "luned says the replacement stream led to an ask",
+        2,
+        |line| line.ends_with(asked_after),
+    );
+}
+
+#[test]
+fn a_stream_that_reconnects_during_an_ask_asks_gh_again_once_it_finishes() {
+    let host = Host::new();
+    host.gh.stream();
+    let tree = scratch();
+    assert!(git(tree.path(), &["init", "-q", "-b", "main"]));
+    commit(tree.path(), "README", "start\n");
+    host.gh.open(
+        "main",
+        &open_pull(
+            7,
+            &json!({ "statusCheckRollup": [passed_run("ci")], "mergeable": "MERGEABLE" }),
+        ),
+    );
+    let cwd = tree.path().display().to_string();
+    let mut daemon = start(host.vars()).unwrap();
+    watched(&host, &cwd);
+    let first = listens_alone(&host, 7);
+    eventually("gh has answered again once the stream listens", || {
+        (host.gh.answered().len() >= 2).then_some(())
+    });
+
+    host.gh.hang("main");
+    host.gh
+        .tell(7, r#"{"type":"com.github.pull_request.merge_conflict.v1"}"#);
+    asked_at_least(&host, "the event starts an ask that stays in flight", 3);
+
+    host.gh.tell(7, "reconnect");
+    lune_waits::never(
+        "no second ask starts for main while one is in flight",
+        || (host.gh.asked().len() > 3).then_some(()),
+    );
+    assert_eq!(host.gh.answered().len(), 2);
+    host.gh.answer("main");
     asked_at_least(
         &host,
-        "gh is asked once the stream listens again",
-        asked + 1,
+        "gh is asked again once the in-flight ask finishes",
+        4,
+    );
+    assert_eq!(listening(&host, 7), [first]);
+    let asked_after =
+        "gh is asked about main of https://github.com/owner/repo/pull/7 after an event on it";
+    daemon.says_at_least(
+        "luned says the reconnect led to a follow-up ask",
+        3,
+        |line| line.ends_with(asked_after),
     );
 }
 
@@ -2707,6 +2786,7 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
         dirs.path(),
         &["clone", "-q", &spelled(&origin), "elsewhere"]
     ));
+    assert!(git(&origin, &["update-ref", "-d", "refs/heads/main"]));
 
     let mut daemon = start(host.vars()).unwrap();
     let (first_id, first_cwd) = watched(&host, &spelled(&first));
@@ -2727,8 +2807,15 @@ fn forgetting_one_worktree_leaves_another_of_the_same_repository_watched() {
 
     let fetched = || {
         commit(&elsewhere, "next", "pushed\n");
-        assert!(git(&elsewhere, &["push", "-q"]));
-        assert!(git(&beside, &["fetch", "-q"]));
+        assert!(git(
+            &beside,
+            &[
+                "fetch",
+                "-q",
+                &spelled(&elsewhere),
+                "refs/heads/main:refs/remotes/origin/main",
+            ]
+        ));
     };
     let behind = |it: &Checkout| match &it.head {
         Some(Head::Branch(branch)) => {

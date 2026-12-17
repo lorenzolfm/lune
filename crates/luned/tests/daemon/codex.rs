@@ -68,7 +68,13 @@ fn a_codex_in_lune_mux_tells_its_dialogs_its_status_and_the_thread_it_writes() {
         AgentStatus::of_api(&asked),
         AgentStatus::Blocked {
             reason: BlockedReason::Permission,
-            message: None,
+            message: Some(
+                lune_protocol::program_status::Message::parse(
+                    "message",
+                    "Codex is waiting for folder trust"
+                )
+                .unwrap()
+            ),
         }
     );
     assert_eq!(asked.status_rung, Some(StatusRung::Osc7501.into()));
@@ -163,7 +169,7 @@ fn a_codex_resumed_on_a_thread_runs_it_before_it_writes_and_the_lock_says_what_i
 }
 
 #[test]
-fn luned_starts_no_flow_on_codex_and_says_why() {
+fn luned_accepts_codex_as_a_flow_harness() {
     let owned = Owned::new();
     let refused = |harness: Harness| {
         let folder = luned::folder::open(&owned.host.folder()).unwrap().unwrap();
@@ -181,17 +187,15 @@ fn luned_starts_no_flow_on_codex_and_says_why() {
             daemon.start_flow(request).await.unwrap_err()
         })
     };
-    let on_codex = refused(Harness::Codex);
-    assert_eq!(on_codex.code(), Code::FailedPrecondition);
-    let why = on_codex.message();
-    assert!(why.starts_with("no flow runs on codex: "), "{why}");
-
-    let on_claude = refused(Harness::ClaudeCode);
-    let why = on_claude.message();
-    assert!(
-        !why.contains("no flow runs on"),
-        "a harness that runs flows is refused only for the worktree luned does not keep: {why}"
-    );
+    for harness in [Harness::Codex, Harness::ClaudeCode] {
+        let error = refused(harness);
+        assert_eq!(error.code(), Code::NotFound, "{harness:?}: {error}");
+        let why = error.message();
+        assert!(
+            !why.contains("no flow runs on"),
+            "a harness that runs flows is refused only for the worktree luned does not keep: {why}"
+        );
+    }
 }
 
 #[test]

@@ -11,6 +11,9 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::patch::{Block, FileBody, FileChange, FilePatch, FilePath, Hunk, Patch};
+use lune_diff::viewer::{
+    CommentBatch, CommentBuffer, CommentId, CommentSide, InlineComment, LOCAL_COMMENTS_MAX,
+};
 use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::said::Said;
 use luned::log;
@@ -26,6 +29,7 @@ use crate::actions::DIFF_PANEL;
 use crate::host::{Event, ToLoop};
 use crate::moonlight;
 use crate::review::LoadedDiff;
+use crate::review_findings::{CommentDialog, CommentOutcome, LocalDraft, wrap_box_text};
 use crate::sidebar::ACCENT;
 
 pub const PANEL_WIDTH_MAX: u16 = 96;
@@ -49,6 +53,7 @@ const SKIP_DIRECTORIES: [&str; 9] = [
 const ADDED_BACKGROUND: Color = moonlight::ADDED;
 const DELETED_BACKGROUND: Color = moonlight::DELETED;
 const CURSOR_BACKGROUND: Color = moonlight::CURSOR;
+const SELECT_BACKGROUND: Color = moonlight::SELECTED;
 const HEADER_BACKGROUND: Color = moonlight::HEADER;
 
 const _: () = assert!(PANEL_WIDTH_MAX >= 20);
@@ -92,10 +97,12 @@ pub fn split_right(right: Rect, open: bool) -> (Rect, Rect) {
     (views, panel)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffPanelAction {
     None,
     Close,
+    SendComments(CommentBatch),
+    Notice(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,8 +359,10 @@ enum RowAnchor {
 
 mod populated {
     use std::collections::BTreeSet;
+    use std::ops::RangeInclusive;
 
     use lune_diff::patch::{FilePatch, FilePath, NonEmpty, Patch};
+    use lune_diff::viewer::{CommentAnchor, CommentBuffer, CommentSide, ExcerptBuffer, LineRange};
     use ratatui::layout::Rect;
 
     use super::{
@@ -366,6 +375,7 @@ mod populated {
         entries: NonEmpty<PanelRow>,
         cursor: usize,
         scroll: usize,
+        selection_anchor: Option<usize>,
     }
 
     impl Rows {
@@ -377,6 +387,7 @@ mod populated {
                 entries,
                 cursor: 0,
                 scroll: 0,
+                selection_anchor: None,
             };
             state.assert_invariants(patch);
             Some(state)
@@ -407,6 +418,85 @@ mod populated {
             self.entries[self.cursor]
         }
 
+        pub(super) const fn is_selecting(&self) -> bool {
+            self.selection_anchor.is_some()
+        }
+
+        pub(super) fn toggle_select(&mut self) {
+            self.selection_anchor = match self.selection_anchor {
+                Some(_) => None,
+                None => Some(self.cursor),
+            };
+        }
+
+        pub(super) fn clear_select(&mut self) {
+            self.selection_anchor = None;
+        }
+
+        pub(super) fn selection_range(&self) -> Option<RangeInclusive<usize>> {
+            let anchor = self.selection_anchor?;
+            let clamped = anchor.min(self.entries.len() - 1);
+            if clamped <= self.cursor {
+                Some(clamped..=self.cursor)
+            } else {
+                Some(self.cursor..=clamped)
+            }
+        }
+
+        pub(super) fn selected_comment_anchor(&self, patch: &Patch) -> Option<CommentAnchor> {
+            let range = self.selection_range().unwrap_or(self.cursor..=self.cursor);
+            let start = (*range.start()).min(self.entries.len() - 1);
+            let end = (*range.end()).min(self.entries.len() - 1);
+            let file_index = self.entries[start].file_index();
+            let file = patch.files.get(file_index)?;
+            let mut new_lines: Option<LineRange> = None;
+            let mut old_lines: Option<LineRange> = None;
+            let mut snippet = ExcerptBuffer::default();
+            let extend_lines = |lines: &mut Option<LineRange>, line: u32| match lines {
+                Some(span) => span.extend(line),
+                None => *lines = Some(LineRange::single(line)),
+            };
+            for row_index in start..=end {
+                let row = self.entries[row_index];
+                if row.file_index() != file_index {
+                    break;
+                }
+                let (prefix, text, lines, number) = match row {
+                    PanelRow::Added(address) => {
+                        let line = address.get(file);
+                        ('+', line.text.as_str(), &mut new_lines, line.line)
+                    }
+                    PanelRow::Deleted(address) => {
+                        let line = address.get(file);
+                        ('-', line.text.as_str(), &mut old_lines, line.line)
+                    }
+                    PanelRow::Context(address) => {
+                        let line = address.get(file);
+                        (' ', line.text.as_str(), &mut new_lines, line.new_line)
+                    }
+                    PanelRow::FileHeader { .. }
+                    | PanelRow::HunkHeader { .. }
+                    | PanelRow::Notice { .. } => continue,
+                };
+                if !snippet.try_push_line(Some(prefix), text) {
+                    break;
+                }
+                extend_lines(lines, number);
+            }
+            let (lines, side) = match (new_lines, old_lines) {
+                (Some(lines), _) => (lines, CommentSide::Right),
+                (None, Some(lines)) => (lines, CommentSide::Left),
+                (None, None) => return None,
+            };
+            let snippet = snippet.finish()?;
+            Some(CommentAnchor::new(
+                file.path().clone(),
+                lines,
+                side,
+                snippet,
+            ))
+        }
+
         pub(super) fn is_folded(&self, path: &FilePath) -> bool {
             self.folded.contains(path)
         }
@@ -434,30 +524,44 @@ mod populated {
                 entries,
                 cursor,
                 scroll,
+                selection_anchor: None,
             };
             state.assert_invariants(new_patch);
             Some(state)
         }
 
-        pub(super) fn move_by(&mut self, patch: &Patch, delta: isize, body: Rect) {
+        pub(super) fn move_by(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentBuffer,
+            delta: isize,
+            body: Rect,
+        ) {
             let last = self.entries.len() - 1;
             self.cursor = self.cursor.saturating_add_signed(delta).min(last);
             self.scroll = self.scroll.min(self.cursor);
-            self.keep_visible(patch, body);
+            self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn jump_start(&mut self, patch: &Patch, body: Rect) {
+        pub(super) fn jump_start(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
             self.cursor = 0;
             self.scroll = 0;
-            self.keep_visible(patch, body);
+            self.selection_anchor = None;
+            self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn jump_end(&mut self, patch: &Patch, body: Rect) {
+        pub(super) fn jump_end(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
             self.cursor = self.entries.len() - 1;
-            self.keep_visible(patch, body);
+            self.selection_anchor = None;
+            self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn toggle_fold_at_cursor(&mut self, patch: &Patch, body: Rect) {
+        pub(super) fn toggle_fold_at_cursor(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentBuffer,
+            body: Rect,
+        ) {
             let row = self.current_row();
             let file_index = row.file_index();
             assert!(
@@ -489,15 +593,22 @@ mod populated {
                 })
                 .expect("folded file still has its header row");
             self.cursor = header_row;
+            self.selection_anchor = None;
             if on_header {
                 self.scroll = self.cursor.saturating_sub(offset).min(self.cursor);
             } else {
                 self.scroll = self.scroll.min(self.cursor);
             }
-            self.keep_visible(patch, body);
+            self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn jump_file(&mut self, patch: &Patch, forward: bool, body: Rect) {
+        pub(super) fn jump_file(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentBuffer,
+            forward: bool,
+            body: Rect,
+        ) {
             let file_index_current = self.current_row().file_index();
             let files_count = patch.files.len();
             assert!(
@@ -528,12 +639,19 @@ mod populated {
                 })
                 .expect("target file has its header row");
             self.scroll = self.scroll.min(self.cursor);
-            self.keep_visible(patch, body);
+            self.selection_anchor = None;
+            self.keep_visible(patch, comments, body);
         }
 
-        pub(super) fn click_at(&mut self, patch: &Patch, body: Rect, offset: usize) {
-            self.keep_visible(patch, body);
-            if let Some(row_index) = row_at_body_offset(self, patch, body, offset) {
+        pub(super) fn click_at(
+            &mut self,
+            patch: &Patch,
+            comments: &CommentBuffer,
+            body: Rect,
+            offset: usize,
+        ) {
+            self.keep_visible(patch, comments, body);
+            if let Some(row_index) = row_at_body_offset(self, patch, comments, body, offset) {
                 assert!(
                     row_index < self.entries.len(),
                     "clicked row index lies inside rows"
@@ -544,14 +662,14 @@ mod populated {
                 if already_selected
                     && matches!(self.entries[row_index], PanelRow::FileHeader { .. })
                 {
-                    self.toggle_fold_at_cursor(patch, body);
+                    self.toggle_fold_at_cursor(patch, comments, body);
                     return;
                 }
-                self.keep_visible(patch, body);
+                self.keep_visible(patch, comments, body);
             }
         }
 
-        pub(super) fn keep_visible(&mut self, patch: &Patch, body: Rect) {
+        pub(super) fn keep_visible(&mut self, patch: &Patch, comments: &CommentBuffer, body: Rect) {
             let body_height = usize::from(body.height);
             let body_width = usize::from(body.width);
             if body_height == 0 {
@@ -564,13 +682,15 @@ mod populated {
                 self.assert_invariants(patch);
                 return;
             }
-            let mut used = row_visual_height(self.entries[self.cursor], patch, body_width);
+            let mut used =
+                row_visual_height(self.entries[self.cursor], patch, comments, body_width);
             assert!(used >= 1, "every row occupies at least one visual line");
             let mut top = self.cursor;
             let mut steps = 0usize;
             while top > self.scroll {
                 let previous = top - 1;
-                let row_height = row_visual_height(self.entries[previous], patch, body_width);
+                let row_height =
+                    row_visual_height(self.entries[previous], patch, comments, body_width);
                 assert!(
                     row_height >= 1,
                     "every row occupies at least one visual line"
@@ -642,9 +762,9 @@ impl LoadedState {
         self.stale = false;
     }
 
-    fn keep_visible(&mut self, body: Rect) {
+    fn keep_visible(&mut self, comments: &CommentBuffer, body: Rect) {
         if let LoadedContent::Populated(rows) = &mut self.content {
-            rows.keep_visible(self.diff.patch(), body);
+            rows.keep_visible(self.diff.patch(), comments, body);
         }
     }
 }
@@ -660,6 +780,8 @@ enum PanelState {
 pub struct DiffPanel {
     label: Said,
     state: PanelState,
+    comments: CommentBuffer,
+    editor: Option<CommentDialog>,
     last_area: Rect,
 }
 
@@ -669,8 +791,34 @@ impl DiffPanel {
         DiffPanel {
             label,
             state: PanelState::Loading,
+            comments: CommentBuffer::new(),
+            editor: None,
             last_area: Rect::default(),
         }
+    }
+
+    #[must_use]
+    pub fn is_capturing_keys(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    #[must_use]
+    pub fn comments(&self) -> &CommentBuffer {
+        &self.comments
+    }
+
+    pub fn set_comments(&mut self, comments: CommentBuffer) {
+        if matches!(self.editor, Some(CommentDialog::Browse { .. })) {
+            self.editor = None;
+        }
+        self.comments = comments;
+        self.keep_visible();
+    }
+
+    pub fn paste(&mut self, text: &str) -> bool {
+        self.editor
+            .as_mut()
+            .is_some_and(|panel_editor| panel_editor.paste(text))
     }
 
     #[must_use]
@@ -728,17 +876,42 @@ impl DiffPanel {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub fn key(&mut self, key: &KeyEvent) -> DiffPanelAction {
+        self.key_with_capacity(key, true)
+    }
+
+    pub fn key_with_capacity(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
         if key.kind == KeyEventKind::Release {
             return DiffPanelAction::None;
+        }
+        if self.editor.is_some() {
+            return self.modal_key(key, has_capacity);
         }
         let bare = key.modifiers.is_empty();
         let shift = key.modifiers == KeyModifiers::SHIFT;
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
-        match key.code {
-            KeyCode::Esc if bare => return DiffPanelAction::Close,
-            KeyCode::Char(DIFF_PANEL) if bare || shift => return DiffPanelAction::Close,
-            _ => {}
+        if let KeyCode::Char(DIFF_PANEL) = key.code
+            && (bare || shift)
+        {
+            return DiffPanelAction::Close;
+        }
+        if key.code == KeyCode::Esc && bare {
+            if let PanelState::Loaded(loaded) = &mut self.state
+                && let LoadedContent::Populated(rows) = &mut loaded.content
+                && rows.is_selecting()
+            {
+                rows.clear_select();
+                return DiffPanelAction::None;
+            }
+            return DiffPanelAction::Close;
+        }
+        if key.code == KeyCode::Char('C') && (bare || shift) {
+            self.editor = CommentDialog::browse(&self.comments);
+            return DiffPanelAction::None;
+        }
+        if key.code == KeyCode::Char('S') && (shift || bare) && key.kind == KeyEventKind::Press {
+            return self.send_comments();
         }
         let body = body_rect(inner_rect(self.last_area));
         let page_rows = usize::from(body.height).max(1);
@@ -755,24 +928,114 @@ impl DiffPanel {
         };
         let patch = loaded.diff.patch();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if bare => rows.move_by(patch, 1, body),
-            KeyCode::Char('k') | KeyCode::Up if bare => rows.move_by(patch, -1, body),
-            KeyCode::Enter if bare => rows.toggle_fold_at_cursor(patch, body),
-            KeyCode::Char('n') if bare => rows.jump_file(patch, true, body),
-            KeyCode::Char('N') if shift || bare => rows.jump_file(patch, false, body),
-            KeyCode::PageDown if bare => rows.move_by(patch, page, body),
-            KeyCode::PageUp if bare => rows.move_by(patch, -page, body),
-            KeyCode::Char('d') if ctrl => rows.move_by(patch, half, body),
-            KeyCode::Char('u') if ctrl => rows.move_by(patch, -half, body),
-            KeyCode::Char('g') | KeyCode::Home if bare => rows.jump_start(patch, body),
-            KeyCode::Char('G') if shift || bare => rows.jump_end(patch, body),
-            KeyCode::End if bare => rows.jump_end(patch, body),
+            KeyCode::Char('j') | KeyCode::Down if bare => {
+                rows.move_by(patch, &self.comments, 1, body);
+            }
+            KeyCode::Char('k') | KeyCode::Up if bare => {
+                rows.move_by(patch, &self.comments, -1, body);
+            }
+            KeyCode::Enter if bare => rows.toggle_fold_at_cursor(patch, &self.comments, body),
+            KeyCode::Char('n') if bare => rows.jump_file(patch, &self.comments, true, body),
+            KeyCode::Char('N') if shift || bare => {
+                rows.jump_file(patch, &self.comments, false, body);
+            }
+            KeyCode::PageDown if bare => rows.move_by(patch, &self.comments, page, body),
+            KeyCode::PageUp if bare => rows.move_by(patch, &self.comments, -page, body),
+            KeyCode::Char('d') if ctrl => rows.move_by(patch, &self.comments, half, body),
+            KeyCode::Char('u') if ctrl => rows.move_by(patch, &self.comments, -half, body),
+            KeyCode::Char('g') | KeyCode::Home if bare => {
+                rows.jump_start(patch, &self.comments, body);
+            }
+            KeyCode::Char('G') if shift || bare => rows.jump_end(patch, &self.comments, body),
+            KeyCode::End if bare => rows.jump_end(patch, &self.comments, body),
+            KeyCode::Char('v') if bare => rows.toggle_select(),
+            KeyCode::Char('c') if bare => return self.open_new_comment_editor(),
+            KeyCode::Char('i') if bare => {
+                self.open_edit_comment_at_cursor();
+            }
+            KeyCode::Char('d') | KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
+                self.delete_comment_at_cursor();
+            }
             _ => {}
         }
         DiffPanelAction::None
     }
 
+    fn modal_key(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
+        let editor = self.editor.as_mut().expect("editor holds keys");
+        match editor.key(key, &mut self.comments, has_capacity) {
+            CommentOutcome::Continue => {}
+            CommentOutcome::Cancel => self.editor = None,
+            CommentOutcome::Changed => {
+                self.editor = None;
+                self.keep_visible();
+            }
+        }
+        DiffPanelAction::None
+    }
+
+    fn open_new_comment_editor(&mut self) -> DiffPanelAction {
+        if self.comments.len() >= LOCAL_COMMENTS_MAX {
+            return DiffPanelAction::Notice(format!(
+                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
+            ));
+        }
+        let PanelState::Loaded(loaded) = &mut self.state else {
+            return DiffPanelAction::None;
+        };
+        let LoadedContent::Populated(rows) = &mut loaded.content else {
+            return DiffPanelAction::None;
+        };
+        let Some(anchor) = rows.selected_comment_anchor(loaded.diff.patch()) else {
+            return DiffPanelAction::Notice("select a diff line to add a comment".to_owned());
+        };
+        rows.clear_select();
+        self.editor = Some(CommentDialog::draft(LocalDraft::Create(anchor)));
+        DiffPanelAction::None
+    }
+
+    fn current_comment_id(&self) -> Option<CommentId> {
+        let PanelState::Loaded(loaded) = &self.state else {
+            return None;
+        };
+        let LoadedContent::Populated(rows) = &loaded.content else {
+            return None;
+        };
+        comments_for_row(rows.current_row(), loaded.diff.patch(), &self.comments)
+            .first()
+            .map(|comment| comment.id())
+    }
+
+    fn open_edit_comment_at_cursor(&mut self) {
+        let Some(id) = self.current_comment_id() else {
+            return;
+        };
+        let Some(comment) = self.comments.get(id) else {
+            return;
+        };
+        self.editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
+    }
+
+    fn delete_comment_at_cursor(&mut self) {
+        let Some(id) = self.current_comment_id() else {
+            return;
+        };
+        if self.comments.delete(id) {
+            self.keep_visible();
+        }
+    }
+
+    fn send_comments(&self) -> DiffPanelAction {
+        match self.comments.format_batch(luned::ANSWER_BYTES_MAX) {
+            Ok(batch) => DiffPanelAction::SendComments(batch),
+            Err(err) => DiffPanelAction::Notice(err.to_string()),
+        }
+    }
+
     pub fn mouse(&mut self, mouse: MouseEvent, at: Position) {
+        if self.editor.is_some() {
+            return;
+        }
         let area = self.last_area;
         if area.is_empty() || !area.contains(at) {
             return;
@@ -787,12 +1050,12 @@ impl DiffPanel {
         };
         let patch = loaded.diff.patch();
         match mouse.kind {
-            MouseEventKind::ScrollDown => rows.move_by(patch, 3, body),
-            MouseEventKind::ScrollUp => rows.move_by(patch, -3, body),
+            MouseEventKind::ScrollDown => rows.move_by(patch, &self.comments, 3, body),
+            MouseEventKind::ScrollUp => rows.move_by(patch, &self.comments, -3, body),
             MouseEventKind::Down(MouseButton::Left) if body.contains(at) => {
                 assert!(at.y >= body.y, "body.contains guarantees y >= body.y");
                 let offset = usize::from(at.y - body.y);
-                rows.click_at(patch, body, offset);
+                rows.click_at(patch, &self.comments, body, offset);
             }
             _ => {}
         }
@@ -822,6 +1085,7 @@ impl DiffPanel {
             Rect::default()
         };
         let body = body_rect(inner);
+        let mut is_selecting = false;
         match &mut self.state {
             PanelState::Loading => {
                 draw_loading_header(buffer, header, &self.label);
@@ -836,7 +1100,14 @@ impl DiffPanel {
                 }
             }
             PanelState::Loaded(loaded) => {
-                draw_loaded_header(buffer, header, &self.label, &loaded.diff, loaded.stale);
+                draw_loaded_header(
+                    buffer,
+                    header,
+                    &self.label,
+                    &loaded.diff,
+                    loaded.stale,
+                    self.comments.len(),
+                );
                 match &mut loaded.content {
                     LoadedContent::Empty => {
                         if !body.is_empty() {
@@ -844,23 +1115,27 @@ impl DiffPanel {
                         }
                     }
                     LoadedContent::Populated(rows) => {
-                        rows.keep_visible(loaded.diff.patch(), body);
+                        is_selecting = rows.is_selecting();
+                        rows.keep_visible(loaded.diff.patch(), &self.comments, body);
                         if !body.is_empty() {
-                            draw_rows(buffer, body, loaded.diff.patch(), rows);
+                            draw_rows(buffer, body, loaded.diff.patch(), rows, &self.comments);
                         }
                     }
                 }
             }
         }
         if has_footer {
-            draw_footer(buffer, footer);
+            draw_footer(buffer, footer, is_selecting, self.comments.len());
+        }
+        if let Some(panel_editor) = &mut self.editor {
+            panel_editor.draw(buffer, inner);
         }
     }
 
     fn keep_visible(&mut self) {
         let body = body_rect(inner_rect(self.last_area));
         if let PanelState::Loaded(loaded) = &mut self.state {
-            loaded.keep_visible(body);
+            loaded.keep_visible(&self.comments, body);
         }
     }
 
@@ -950,6 +1225,7 @@ impl DiffPanel {
 fn row_at_body_offset(
     rows: &populated::Rows,
     patch: &Patch,
+    comments: &CommentBuffer,
     body: Rect,
     target_offset: usize,
 ) -> Option<usize> {
@@ -961,7 +1237,7 @@ fn row_at_body_offset(
         if visual_row >= body_height {
             break;
         }
-        let height = row_visual_height(row, patch, body_width);
+        let height = row_visual_height(row, patch, comments, body_width);
         assert!(height >= 1, "every row occupies at least one visual line");
         if target_offset < visual_row.saturating_add(height) {
             return Some(row_index);
@@ -1263,16 +1539,82 @@ fn resolve_line_anchor(
     best_same_line.or_else(|| nearest.map(|(_, position)| position))
 }
 
-fn row_visual_height(row: PanelRow, patch: &Patch, width: usize) -> usize {
-    let PanelRow::FileHeader { file_index } = row else {
-        return 1;
+fn comments_for_row<'a>(
+    row: PanelRow,
+    patch: &Patch,
+    comments: &'a CommentBuffer,
+) -> Vec<&'a InlineComment> {
+    if comments.is_empty() {
+        return Vec::new();
+    }
+    let file_index = row.file_index();
+    let Some(file) = patch.files.get(file_index) else {
+        return Vec::new();
     };
-    assert!(
-        file_index < patch.files.len(),
-        "file header row references an existing file"
-    );
-    let file = &patch.files[file_index];
-    file_header_height(file, width)
+    let file_path = file.path();
+    comments
+        .comments()
+        .iter()
+        .filter(|comment| {
+            let anchor = comment.anchor();
+            if anchor.path() != file_path {
+                return false;
+            }
+            match row {
+                PanelRow::Added(address) => {
+                    anchor.side() == CommentSide::Right
+                        && anchor.lines().end() == address.get(file).line
+                }
+                PanelRow::Deleted(address) => {
+                    anchor.side() == CommentSide::Left
+                        && anchor.lines().end() == address.get(file).line
+                }
+                PanelRow::Context(address) => {
+                    let line = address.get(file);
+                    match anchor.side() {
+                        CommentSide::Right => anchor.lines().end() == line.new_line,
+                        CommentSide::Left => anchor.lines().end() == line.old_line,
+                    }
+                }
+                PanelRow::FileHeader { .. }
+                | PanelRow::HunkHeader { .. }
+                | PanelRow::Notice { .. } => false,
+            }
+        })
+        .collect()
+}
+
+fn compact_comment_body_cols(width: usize) -> usize {
+    width.saturating_sub(3).max(1)
+}
+
+fn compact_comment_height(comment: &InlineComment, width: usize) -> usize {
+    let body_lines = wrap_box_text(comment.body(), compact_comment_body_cols(width));
+    1 + body_lines.len()
+}
+
+fn row_visual_height(
+    row: PanelRow,
+    patch: &Patch,
+    comments: &CommentBuffer,
+    width: usize,
+) -> usize {
+    let base = match row {
+        PanelRow::FileHeader { file_index } => {
+            assert!(
+                file_index < patch.files.len(),
+                "file header row references an existing file"
+            );
+            file_header_height(&patch.files[file_index], width)
+        }
+        _ => 1,
+    };
+    let attached = comments_for_row(row, patch, comments);
+    let extra: usize = attached
+        .iter()
+        .map(|comment| compact_comment_height(comment, width))
+        .sum();
+    base.saturating_add(extra)
 }
 
 fn file_header_height(file: &FilePatch, width: usize) -> usize {
@@ -1358,6 +1700,7 @@ fn draw_loaded_header(
     label: &Said,
     diff: &LoadedDiff,
     stale: bool,
+    comment_count: usize,
 ) {
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
@@ -1375,6 +1718,12 @@ fn draw_loaded_header(
         "files"
     };
     let count_text = format!(" · {} {files_word}", patch.files.len());
+    let notes_text = if comment_count > 0 {
+        let word = if comment_count == 1 { "note" } else { "notes" };
+        Some(format!(" · {comment_count} {word}"))
+    } else {
+        None
+    };
     let extra_tag = if stale {
         Some((" · stale", moonlight::RED))
     } else if patch.truncated {
@@ -1452,21 +1801,55 @@ fn draw_loaded_header(
     if show_extra && let Some((tag, color)) = extra_tag {
         spans.push(Span::styled(tag, Style::new().fg(color).bg(background)));
     }
+    if let Some(notes) = notes_text {
+        spans.push(Span::styled(
+            notes,
+            Style::new()
+                .fg(moonlight::CYAN)
+                .bg(background)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, is_selecting: bool, comment_count: usize) {
     let background = moonlight::SURFACE;
     fill_row(buffer, area, Style::new().bg(background));
     let width = usize::from(area.width);
-    let tiers = [
-        " j/k move · Enter fold · n/N file · D/Esc close",
-        " j/k · Enter fold · n/N file · Esc close",
-        " j/k · n/N · Esc",
-        " Esc",
-    ];
+    let (tiers, fg): (&[&str], Color) = if is_selecting {
+        (
+            &[
+                " VISUAL · j/k extend · c comment · Esc clear",
+                " VISUAL · c comment · Esc",
+                " VISUAL",
+            ],
+            moonlight::MAUVE,
+        )
+    } else if comment_count > 0 {
+        (
+            &[
+                " j/k move · v sel · c note · i edit · d del · C list · S send · Esc close",
+                " v sel · c note · i/d · C list · S send · Esc",
+                " C list · S send · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        )
+    } else {
+        (
+            &[
+                " j/k move · v sel · c note · Enter fold · n/N file · D/Esc close",
+                " j/k · v sel · c note · n/N · Esc",
+                " j/k · c note · Esc",
+                " Esc",
+            ],
+            moonlight::MUTE,
+        )
+    };
     let text = tiers
-        .into_iter()
+        .iter()
+        .copied()
         .find(|tier| tier.width() <= width)
         .unwrap_or("Esc");
     buffer.set_stringn(
@@ -1474,7 +1857,7 @@ fn draw_footer(buffer: &mut Buffer, area: Rect) {
         area.y,
         text,
         width,
-        Style::new().fg(moonlight::MUTE).bg(background),
+        Style::new().fg(fg).bg(background),
     );
 }
 
@@ -1518,14 +1901,24 @@ struct CodeRowStyle {
     background: Color,
 }
 
-fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::Rows) {
+fn draw_rows(
+    buffer: &mut Buffer,
+    body: Rect,
+    patch: &Patch,
+    rows: &populated::Rows,
+    comments: &CommentBuffer,
+) {
     let width = usize::from(body.width);
+    let selection = rows.selection_range();
     let mut y = body.top();
     for (row_index, &row) in rows.rows().iter().enumerate().skip(rows.scroll()) {
         if y >= body.bottom() {
             break;
         }
         let active = row_index == rows.cursor();
+        let selected = selection
+            .as_ref()
+            .is_some_and(|range| range.contains(&row_index));
         match row {
             PanelRow::FileHeader { file_index } => {
                 assert!(
@@ -1592,6 +1985,8 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::R
                 let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
+                } else if selected {
+                    SELECT_BACKGROUND
                 } else {
                     Color::Reset
                 };
@@ -1618,6 +2013,8 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::R
                 let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
+                } else if selected {
+                    SELECT_BACKGROUND
                 } else {
                     DELETED_BACKGROUND
                 };
@@ -1644,6 +2041,8 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::R
                 let line = address.get(&patch.files[file_index]);
                 let background = if active {
                     CURSOR_BACKGROUND
+                } else if selected {
+                    SELECT_BACKGROUND
                 } else {
                     ADDED_BACKGROUND
                 };
@@ -1687,8 +2086,77 @@ fn draw_rows(buffer: &mut Buffer, body: Rect, patch: &Patch, rows: &populated::R
                 y += 1;
             }
         }
+        let attached = comments_for_row(row, patch, comments);
+        if !attached.is_empty() && y < body.bottom() {
+            draw_compact_comments(buffer, body, &mut y, &attached, active);
+        }
     }
     assert!(y <= body.bottom(), "drawn rows never overflow body");
+}
+
+fn draw_compact_comments(
+    buffer: &mut Buffer,
+    body: Rect,
+    y: &mut u16,
+    comments: &[&InlineComment],
+    active: bool,
+) {
+    let width = usize::from(body.width);
+    let body_cols = compact_comment_body_cols(width);
+    let bar_fg = if active {
+        moonlight::CYAN
+    } else {
+        moonlight::BLUE
+    };
+    let bg = if active {
+        CURSOR_BACKGROUND
+    } else {
+        HEADER_BACKGROUND
+    };
+    let bar_style = Style::new().fg(bar_fg).bg(bg);
+    let header_style = Style::new().fg(moonlight::CYAN).bg(bg);
+    let text_style = Style::new().fg(moonlight::TEXT).bg(bg);
+    for comment in comments {
+        if *y >= body.bottom() {
+            break;
+        }
+        let header_line = format!(
+            " [C{}] {}",
+            comment.id().get(),
+            comment.anchor().location_label()
+        );
+        fill_row(
+            buffer,
+            Rect::new(body.x, *y, body.width, 1),
+            Style::new().bg(bg),
+        );
+        buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+        if body.width > 1 {
+            buffer.set_stringn(
+                body.x + 1,
+                *y,
+                &header_line,
+                width.saturating_sub(1),
+                header_style,
+            );
+        }
+        *y += 1;
+        for line in wrap_box_text(comment.body(), body_cols) {
+            if *y >= body.bottom() {
+                break;
+            }
+            fill_row(
+                buffer,
+                Rect::new(body.x, *y, body.width, 1),
+                Style::new().bg(bg),
+            );
+            buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+            if body.width > 2 {
+                buffer.set_stringn(body.x + 2, *y, &line, width.saturating_sub(2), text_style);
+            }
+            *y += 1;
+        }
+    }
 }
 
 fn notice_text(kind: NoticeKind, width: usize) -> &'static str {
@@ -2997,5 +3465,141 @@ new mode 100755\n";
         assert!(panel.loaded(Ok(Arc::clone(&reloaded)), NonZeroU64::new(2).unwrap()));
         let _ = render_lines(&mut panel, 64, 24);
         assert_patch_undecorated(reloaded.patch());
+    }
+
+    #[test]
+    fn long_selections_anchor_only_lines_in_the_excerpt() {
+        let raw = format!(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1,3 @@\n+{}\n+{}\n+third\n",
+            "x".repeat(8192),
+            "y".repeat(8192)
+        );
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(raw.as_bytes())), NonZeroU64::MIN));
+        for ch in ['j', 'j', 'v', 'j', 'j', 'c'] {
+            assert_eq!(panel.key(&key(KeyCode::Char(ch))), DiffPanelAction::None);
+        }
+        assert!(panel.paste("first only"));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(panel.key_with_capacity(&save, false), DiffPanelAction::None);
+        assert!(panel.is_capturing_keys());
+        assert!(panel.comments().is_empty());
+        assert_eq!(panel.key(&save), DiffPanelAction::None);
+        let note = &panel.comments().comments()[0];
+        assert_eq!(note.anchor().lines().end(), 1);
+        assert!(
+            note.anchor()
+                .snippet()
+                .as_str()
+                .ends_with("... [truncated]")
+        );
+        assert_eq!(note.body(), "first only");
+    }
+
+    #[test]
+    fn pending_list_targets_overlapping_notes_and_keeps_an_open_edit_after_delivery() {
+        let raw = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+line\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::MIN));
+        let save = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let press =
+            |panel: &mut DiffPanel, code| assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        press(&mut panel, KeyCode::Char('j'));
+        press(&mut panel, KeyCode::Char('j'));
+        for text in ["first", "second"] {
+            press(&mut panel, KeyCode::Char('c'));
+            assert!(panel.paste(text));
+            assert_eq!(panel.key(&save), DiffPanelAction::None);
+        }
+        press(&mut panel, KeyCode::Char('C'));
+        let (_, lines) = render_lines(&mut panel, 72, 16);
+        assert!(lines.join("\n").contains("Pending comments"));
+        press(&mut panel, KeyCode::Down);
+        press(&mut panel, KeyCode::Delete);
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(panel.comments().comments()[0].body(), "first");
+        press(&mut panel, KeyCode::Char('C'));
+        press(&mut panel, KeyCode::Enter);
+        assert!(panel.paste(" updated"));
+        panel.set_comments(CommentBuffer::new());
+        assert_eq!(panel.key(&save), DiffPanelAction::None);
+        assert_eq!(panel.comments().comments()[0].body(), "first updated");
+    }
+
+    #[test]
+    fn inline_comments_visual_select_author_render_edit_delete_and_send() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,2 +1,3 @@\n\
+ fn run() {\n\
+-    old();\n\
++    step_one();\n\
++    step_two();\n\
+ }\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        assert!(matches!(
+            panel.key(&shift_key(KeyCode::Char('S'))),
+            DiffPanelAction::Notice(_)
+        ));
+
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('v'),
+            KeyCode::Char('j'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert_eq!(panel.key(&key(KeyCode::Esc)), DiffPanelAction::None);
+
+        for code in [KeyCode::Char('v'), KeyCode::Char('k'), KeyCode::Char('c')] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.is_capturing_keys());
+        assert!(panel.paste("Combine these two calls"));
+        assert_eq!(panel.key(&ctrl_s), DiffPanelAction::None);
+        assert!(!panel.is_capturing_keys());
+        assert_eq!(panel.comments().len(), 1);
+
+        let (_, lines) = render_lines(&mut panel, 72, 16);
+        let screen = lines.join("\n");
+        assert!(screen.contains("▎"), "expected compact bar:\n{screen}");
+        assert!(screen.contains("[C1]"), "expected C1 badge:\n{screen}");
+        assert!(
+            screen.contains("Combine these two calls"),
+            "expected comment body:\n{screen}"
+        );
+        assert!(
+            screen.contains("1 note"),
+            "expected header note count:\n{screen}"
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('i'))), DiffPanelAction::None);
+        assert!(panel.is_capturing_keys());
+        assert!(panel.paste(" now"));
+        assert_eq!(panel.key(&ctrl_s), DiffPanelAction::None);
+        assert_eq!(
+            panel.comments().comments()[0].body(),
+            "Combine these two calls now"
+        );
+
+        let action = panel.key(&shift_key(KeyCode::Char('S')));
+        let DiffPanelAction::SendComments(batch) = action else {
+            panic!("expected DiffPanelAction::SendComments, got {action:?}");
+        };
+        assert_eq!(batch.snapshot().len(), 1);
+        assert!(batch.prompt().contains("src/app.rs"));
+        assert!(batch.prompt().contains("Combine these two calls now"));
+
+        assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
+        assert!(panel.comments().is_empty());
     }
 }

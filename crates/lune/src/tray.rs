@@ -144,19 +144,122 @@ impl Badge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Shown {
-    Reaching,
-    Reached {
-        worktrees: Vec<Worktree>,
-    },
-    Lost {
-        why: String,
-        worktrees: Vec<Worktree>,
-    },
+pub struct Orchestrator {
+    pub on: Machine,
+    pub project: ProjectId,
+    pub worktree: WorktreeId,
+    pub view: View,
+    pub waiting: bool,
+    pub folder: Option<PathBuf>,
 }
 
-fn waiting_in(worktrees: &[Worktree]) -> usize {
-    worktrees.iter().map(|worktree| worktree.waiting).sum()
+impl Orchestrator {
+    fn going(&self) -> Pick {
+        Pick::Go {
+            going: Goes {
+                on: self.on.clone(),
+                project: self.project,
+                worktree: self.worktree,
+                view: Some(self.view.id),
+            },
+            opens: self.folder.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Item {
+    Orchestrator(Orchestrator),
+    Worktree(Worktree),
+}
+
+impl Item {
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        match self {
+            Item::Orchestrator(orchestrator) => usize::from(orchestrator.waiting),
+            Item::Worktree(worktree) => worktree.waiting,
+        }
+    }
+
+    #[must_use]
+    pub fn needs_you(&self) -> bool {
+        match self {
+            Item::Orchestrator(orchestrator) => orchestrator.waiting,
+            Item::Worktree(worktree) => worktree.needs_you,
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn worktree(&self) -> Option<&Worktree> {
+        match self {
+            Item::Worktree(worktree) => Some(worktree),
+            Item::Orchestrator(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn worktree_mut(&mut self) -> Option<&mut Worktree> {
+        match self {
+            Item::Worktree(worktree) => Some(worktree),
+            Item::Orchestrator(_) => None,
+        }
+    }
+
+    fn entry(&self) -> Entry {
+        match self {
+            Item::Orchestrator(orchestrator) => {
+                Entry::Pick(orchestrator.view.title(), orchestrator.going())
+            }
+            Item::Worktree(worktree) => submenu(worktree),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Reaching,
+    Reached { items: Vec<Item>, asks: Vec<String> },
+    Lost { why: String, items: Vec<Item> },
+}
+
+fn waiting_in(items: &[Item]) -> usize {
+    items.iter().map(Item::waiting).sum()
+}
+
+fn waiting_on(items: &[Item], asks: &[String]) -> usize {
+    waiting_in(items) + asks.len()
+}
+
+#[must_use]
+pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
+    let far = host
+        .remotes
+        .iter()
+        .filter_map(|remote| match &remote.reached {
+            Some(luned::api::remote::Reached::Host(far)) => Some(far.needs.as_slice()),
+            _ => None,
+        });
+    std::iter::once(host.needs.as_slice())
+        .chain(far)
+        .flatten()
+        .map(|need| {
+            let said = format!(
+                "{} needs you: {} — do: {}",
+                need.project, need.what, need.action
+            );
+            said.chars()
+                .map(|character| {
+                    if character.is_control() {
+                        ' '
+                    } else {
+                        character
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 impl Shown {
@@ -170,8 +273,8 @@ impl Shown {
         match self {
             Shown::Reaching => Badge::Quiet,
             Shown::Lost { .. } => Badge::Lost,
-            Shown::Reached { worktrees } => {
-                NonZeroUsize::new(waiting_in(worktrees)).map_or(Badge::Quiet, Badge::Waiting)
+            Shown::Reached { items, asks } => {
+                NonZeroUsize::new(waiting_on(items, asks)).map_or(Badge::Quiet, Badge::Waiting)
             }
         }
     }
@@ -189,34 +292,37 @@ impl Shown {
     #[must_use]
     pub fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
-        let worktrees = match self {
+        let items = match self {
             Shown::Reaching => {
                 entries.push(Entry::Line("Reaching luned…".to_owned()));
                 entries.push(Entry::Gap);
                 entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
                 return entries;
             }
-            Shown::Lost { why, worktrees } => {
+            Shown::Lost { why, items } => {
                 entries.push(Entry::Line(format!("luned is not reached: {why}")));
-                if !worktrees.is_empty() {
+                if !items.is_empty() {
                     entries.push(Entry::Gap);
                 }
-                worktrees.as_slice()
+                items.as_slice()
             }
-            Shown::Reached { worktrees } => {
-                if worktrees.is_empty() {
+            Shown::Reached { items, asks } => {
+                entries.extend(asks.iter().cloned().map(Entry::Line));
+                if !asks.is_empty() {
+                    entries.push(Entry::Gap);
+                }
+                if items.is_empty() {
                     entries.push(Entry::Line("No worktree is open".to_owned()));
                 }
-                worktrees.as_slice()
+                items.as_slice()
             }
         };
-        let (first, rest): (Vec<_>, Vec<_>) =
-            worktrees.iter().partition(|worktree| worktree.needs_you);
-        entries.extend(first.iter().map(|worktree| submenu(worktree)));
+        let (first, rest): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.needs_you());
+        entries.extend(first.iter().map(|item| item.entry()));
         if !first.is_empty() && !rest.is_empty() {
             entries.push(Entry::Gap);
         }
-        entries.extend(rest.iter().map(|worktree| submenu(worktree)));
+        entries.extend(rest.iter().map(|item| item.entry()));
         entries.push(Entry::Gap);
         entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
         entries
@@ -413,6 +519,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             Moment::now(),
         );
         let mut link = Link::Reaching;
+        let mut asks: Vec<String> = Vec::new();
         let mut told: Option<Shown> = None;
         loop {
             let now = Moment::now();
@@ -422,6 +529,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
                 .min(AGES);
             match heard.recv_timeout(wait) {
                 Ok(Event::Daemon(Ok(host))) => {
+                    asks = asks_of(&host);
                     sidebar.heard(host, SystemTime::now());
                     link = Link::Reached;
                 }
@@ -443,11 +551,12 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             let shown = match &link {
                 Link::Reaching => Shown::Reaching,
                 Link::Reached => Shown::Reached {
-                    worktrees: sidebar.tray(SystemTime::now()),
+                    items: sidebar.tray(SystemTime::now()),
+                    asks: asks.clone(),
                 },
                 Link::Lost(why) => Shown::Lost {
                     why: why.clone(),
-                    worktrees: sidebar.tray(SystemTime::now()),
+                    items: sidebar.tray(SystemTime::now()),
                 },
             };
             if told.as_ref() != Some(&shown) {
@@ -1283,7 +1392,7 @@ mod linux {
     use luned::log;
 
     use super::pixmap;
-    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_in};
+    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_on};
     use crate::desktop;
 
     const TERMINAL: &str = "ghostty";
@@ -1533,7 +1642,7 @@ mod linux {
         match shown {
             Shown::Reaching => "lune — reaching luned".to_owned(),
             Shown::Lost { why, .. } => format!("lune — {why}"),
-            Shown::Reached { worktrees } => match NonZeroUsize::new(waiting_in(worktrees)) {
+            Shown::Reached { items, asks } => match NonZeroUsize::new(waiting_on(items, asks)) {
                 Some(count) => format!("lune — {count} waiting"),
                 None => "lune — nothing waiting".to_owned(),
             },
@@ -1645,14 +1754,15 @@ mod linux {
             let quiet_icons = tray.icon_pixmap();
 
             tray.update_shown(Shown::Reached {
-                worktrees: Vec::new(),
+                items: Vec::new(),
+                asks: Vec::new(),
             });
             assert_eq!(tray.icon_name(), "");
             assert_eq!(tray.status(), Status::Active);
             assert_eq!(tray.title(), "lune — nothing waiting");
             assert_eq!(icon_bytes(&tray.icon_pixmap()), icon_bytes(&quiet_icons));
 
-            let worktrees = vec![super::super::Worktree {
+            let items = vec![super::super::Item::Worktree(super::super::Worktree {
                 on: crate::machines::Machine::Local,
                 project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
                 id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
@@ -1663,9 +1773,10 @@ mod linux {
                 needs_you: true,
                 folder: None,
                 views: Vec::new(),
-            }];
+            })];
             tray.update_shown(Shown::Reached {
-                worktrees: worktrees.clone(),
+                items: items.clone(),
+                asks: Vec::new(),
             });
             assert_eq!(tray.status(), Status::NeedsAttention);
             assert_eq!(tray.title(), "lune — 2 waiting");
@@ -1673,7 +1784,7 @@ mod linux {
 
             tray.update_shown(Shown::Lost {
                 why: "no socket".to_owned(),
-                worktrees,
+                items,
             });
             assert_eq!(tray.status(), Status::NeedsAttention);
             assert_eq!(tray.title(), "lune — no socket");
@@ -1687,7 +1798,8 @@ mod linux {
                 let signal = Signal::new();
                 signal.put(Shown::Reaching);
                 signal.put(Shown::Reached {
-                    worktrees: Vec::new(),
+                    items: Vec::new(),
+                    asks: Vec::new(),
                 });
                 assert!(matches!(
                     signal.next().await,
@@ -1700,13 +1812,14 @@ mod linux {
                     signal.quit_handle(),
                 );
                 signal.put(Shown::Reached {
-                    worktrees: Vec::new(),
+                    items: Vec::new(),
+                    asks: Vec::new(),
                 });
                 tray.pick(Pick::Quit);
                 tray.pick(Pick::Quit);
                 signal.put(Shown::Lost {
                     why: "after quit".to_owned(),
-                    worktrees: Vec::new(),
+                    items: Vec::new(),
                 });
                 assert!(matches!(signal.next().await, Action::Quit));
                 assert!(matches!(signal.next().await, Action::Quit));
@@ -1716,7 +1829,7 @@ mod linux {
         #[test]
         fn dbusmenu_builds_submenus_separators_notes_and_escapes_underscores() {
             let shown = Shown::Reached {
-                worktrees: vec![super::super::Worktree {
+                items: vec![super::super::Item::Worktree(super::super::Worktree {
                     on: crate::machines::Machine::Local,
                     project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
                     id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
@@ -1733,7 +1846,8 @@ mod linux {
                         label: "run_tests".to_owned(),
                         age: Some("2m".to_owned()),
                     }],
-                }],
+                })],
+                asks: Vec::new(),
             };
             let items = menu_items(&shown.entries());
             assert_eq!(items.len(), 3);
@@ -1825,15 +1939,16 @@ mod tests {
     #[test]
     fn the_worktrees_that_need_you_come_first_apart_from_the_rest() {
         let shown = Shown::Reached {
-            worktrees: vec![
-                worktree(3, "lune/main", false, Vec::new()),
-                worktree(
+            items: vec![
+                Item::Worktree(worktree(3, "lune/main", false, Vec::new())),
+                Item::Worktree(worktree(
                     2,
                     "lune/issue-129",
                     true,
                     vec![view(5, "●", "fix the tray")],
-                ),
+                )),
             ],
+            asks: Vec::new(),
         };
         assert_eq!(
             titles(&shown.entries()),
@@ -1874,16 +1989,73 @@ mod tests {
     fn each_pick_keeps_a_key_of_its_own_from_one_menu_to_the_next() {
         let fish = |id| view(id, "$", "fish");
         let shown = Shown::Reached {
-            worktrees: vec![
-                worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)]),
-                worktree(3, "lune/main", false, vec![fish(5)]),
+            items: vec![
+                Item::Worktree(worktree(2, "lune/issue-129", false, vec![fish(5), fish(6)])),
+                Item::Worktree(worktree(3, "lune/main", false, vec![fish(5)])),
             ],
+            asks: Vec::new(),
         };
         let said = keys(&shown.entries());
         assert_eq!(said, keys(&shown.entries()));
         let distinct: std::collections::HashSet<_> = said.iter().collect();
         assert_eq!(distinct.len(), said.len(), "{said:?}");
         assert_eq!(said.len(), 6);
+    }
+
+    #[test]
+    fn orchestrators_render_as_direct_picks_with_unique_keys_in_order() {
+        let main = Item::Orchestrator(Orchestrator {
+            on: Machine::Local,
+            project: ProjectId::of(40).expect("a project id"),
+            worktree: WorktreeId::of(400).expect("a worktree id"),
+            view: View {
+                id: ViewId::of(31).expect("a view id"),
+                mark: Some("●".to_owned()),
+                new: false,
+                label: "Main orchestrator".to_owned(),
+                age: Some("2m".to_owned()),
+            },
+            waiting: true,
+            folder: None,
+        });
+        let lune_orch = Item::Orchestrator(Orchestrator {
+            on: Machine::Local,
+            project: ProjectId::of(1).expect("a project id"),
+            worktree: WorktreeId::of(3).expect("a worktree id"),
+            view: View {
+                id: ViewId::of(13).expect("a view id"),
+                mark: Some("⠋".to_owned()),
+                new: false,
+                label: "lune · Orchestrator".to_owned(),
+                age: Some("4m".to_owned()),
+            },
+            waiting: false,
+            folder: None,
+        });
+        let lune_main =
+            Item::Worktree(worktree(3, "lune/main", false, vec![view(12, "$", "fish")]));
+        let shown = Shown::Reached {
+            items: vec![main, lune_orch, lune_main],
+            asks: Vec::new(),
+        };
+        assert_eq!(
+            titles(&shown.entries()),
+            [
+                "● Main orchestrator · 2m",
+                "─",
+                "⠋ lune · Orchestrator · 4m",
+                "lune/main",
+                "─",
+                "Quit the tray",
+            ]
+        );
+        let said = keys(&shown.entries());
+        let distinct: std::collections::HashSet<_> = said.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            said.len(),
+            "orchestrator pick must not collide with its worktree pick: {said:?}"
+        );
     }
 
     #[test]
@@ -1895,23 +2067,25 @@ mod tests {
         assert_eq!(titles(&shown.entries())[0], "Reaching luned…");
 
         let shown = Shown::Reached {
-            worktrees: Vec::new(),
+            items: Vec::new(),
+            asks: Vec::new(),
         };
         assert_eq!(
             titles(&shown.entries()),
             ["No worktree is open", "─", "Quit the tray"]
         );
 
-        let mut worktrees = Vec::new();
+        let mut items = Vec::new();
         let mut waits = |id, waiting| {
             let mut waits = worktree(id, "lune/main", true, Vec::new());
             waits.waiting = waiting;
-            worktrees.push(waits);
+            items.push(Item::Worktree(waits));
         };
         waits(2, 1);
         waits(3, 2);
         let shown = Shown::Reached {
-            worktrees: worktrees.clone(),
+            items: items.clone(),
+            asks: Vec::new(),
         };
         assert_eq!(shown.title().as_deref(), Some("3"));
         assert_eq!(
@@ -1920,9 +2094,22 @@ mod tests {
         );
         assert!(shown.badge().needs_attention());
 
+        let asked = "elo needs you: a login — do: gh auth login".to_owned();
+        let shown = Shown::Reached {
+            items: items.clone(),
+            asks: vec![asked.clone()],
+        };
+        assert_eq!(shown.title().as_deref(), Some("4"), "an open need counts");
+        assert_eq!(titles(&shown.entries())[..2], [asked.as_str(), "─"]);
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks: vec![asked],
+        };
+        assert_eq!(shown.title().as_deref(), Some("1"));
+
         let shown = Shown::Lost {
             why: "no socket".to_owned(),
-            worktrees,
+            items,
         };
         assert_eq!(shown.title().as_deref(), Some(UNREACHED));
         assert_eq!(shown.badge(), Badge::Lost);

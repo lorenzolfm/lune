@@ -4,7 +4,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use lune_domain::flows::FlowBadgeKind;
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
@@ -16,6 +15,7 @@ use crate::api::project::clone;
 use crate::api::{self, project, projects, remote, terminal, worktree};
 use crate::marks::{self, Mark, Spot, Stamp, Tally};
 use crate::moonlight::MoonlightHue;
+use crate::unanswered::Explained;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct At {
@@ -144,6 +144,7 @@ pub struct Machine {
     pub name: String,
     pub at: At,
     pub reached: Reached,
+    pub main_orchestrator: Option<PinnedOrchestrator>,
     pub held: Held,
     pub tally: Tally,
 }
@@ -158,8 +159,18 @@ impl Machine {
         if self.name == name {
             return self;
         }
+        if let Some(orch) = &mut self.main_orchestrator
+            && let Found::Key { key } = &mut orch.view.found
+        {
+            *key = key.on_machine(name);
+        }
         if let Held::Kept { projects } = &mut self.held {
             for project in projects {
+                if let Some(orch) = &mut project.orchestrator
+                    && let Found::Key { key } = &mut orch.view.found
+                {
+                    *key = key.on_machine(name);
+                }
                 for worktree in project.holds.worktrees_mut() {
                     for view in &mut worktree.views {
                         if let Found::Key { key } = &mut view.found {
@@ -189,7 +200,7 @@ pub enum Reached {
     Reaching,
     Reached,
     Unreached {
-        why: String,
+        why: Explained,
         since: Option<SystemTime>,
     },
 }
@@ -201,11 +212,33 @@ pub enum Held {
     Untold,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OrchestratorRole {
+    Project,
+    Main,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Orchestrator {
+    pub role: OrchestratorRole,
+    pub pacing: bool,
+    pub last_pass: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PinnedOrchestrator {
+    pub project: ProjectTag,
+    pub worktree: u64,
+    pub worktree_name: String,
+    pub view: View,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Project {
     pub tag: ProjectTag,
     pub dir: String,
     pub missing: bool,
+    pub orchestrator: Option<PinnedOrchestrator>,
     pub holds: Holds,
     pub tally: Tally,
 }
@@ -317,6 +350,7 @@ impl FlowControl {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Flow {
+    pub harness: Option<Harness>,
     pub flow_name: String,
     pub badge: String,
     pub state: FlowState,
@@ -360,6 +394,7 @@ pub struct View {
     pub command: Option<String>,
     pub folder: String,
     pub stamp: Option<Stamp>,
+    pub orchestrator: Option<Orchestrator>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -520,7 +555,7 @@ impl Telling {
                     let since = unreached
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
-                    let why = unreached.why.clone();
+                    let why = Explained::plain(unreached.why.clone());
                     let seat = seat(None, &[], &[], &[], unreached.projects.as_ref());
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
@@ -587,18 +622,28 @@ impl Noting {
 
 fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
     let noting = Noting::of(seat);
-    let held = held_of(seat, &noting);
+    let (held, main_orchestrator) = held_of(seat, &noting);
     let noted = noting.agents.into_iter().zip(noting.seated);
     let agents: Vec<Agent> = seat
         .agents
         .iter()
         .zip(noted)
-        .map(|(agent, (stamp, seated))| agent_of(seat, &held, agent, stamp, seated))
+        .map(|(agent, (stamp, seated))| {
+            agent_of(
+                seat,
+                &held,
+                main_orchestrator.as_ref(),
+                agent,
+                stamp,
+                seated,
+            )
+        })
         .collect();
     let mut machine = Machine {
         name: seat.name.to_owned(),
         at: seat.at.clone(),
         reached,
+        main_orchestrator,
         held,
         tally: Tally::default(),
     };
@@ -662,11 +707,11 @@ fn flows_of(machine: &Machine, agents: &[Agent]) -> Vec<FlowAlert> {
     flows
 }
 
-fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
+fn held_of(seat: &Seat<'_>, noting: &Noting) -> (Held, Option<PinnedOrchestrator>) {
     let kept = match seat.projects.and_then(|projects| projects.held.as_ref()) {
         Some(projects::Held::Kept(kept)) => kept,
-        Some(projects::Held::Unkept(why)) => return Held::Unkept { why: why.clone() },
-        None => return Held::Untold,
+        Some(projects::Held::Unkept(why)) => return (Held::Unkept { why: why.clone() }, None),
+        None => return (Held::Untold, None),
     };
     let statuses = ParsedGitStatuses::of_api(seat.git_statuses);
     let checkouts: HashMap<&str, Checkout> = statuses
@@ -690,12 +735,46 @@ fn held_of(seat: &Seat<'_>, noting: &Noting) -> Held {
         .filter(|(_, pull)| pull.has_conflicts())
         .map(|(&dir, _)| dir)
         .collect();
-    let projects = kept
-        .projects
-        .iter()
-        .map(|it| project_of(seat.name, it, &checkouts, &conflicts, noting))
-        .collect();
-    Held::Kept { projects }
+    let mut main_orchestrator = None;
+    let mut projects = Vec::with_capacity(kept.projects.len());
+    for it in &kept.projects {
+        match project_of(
+            seat.name,
+            it,
+            &checkouts,
+            &conflicts,
+            noting,
+            main_orchestrator.is_some(),
+        ) {
+            BuiltProject::MainOnly(pinned) => {
+                assert!(
+                    main_orchestrator.replace(pinned).is_none(),
+                    "at most one main orchestrator is pinned per machine"
+                );
+            }
+            BuiltProject::Project {
+                project,
+                main_orchestrator: main_orch,
+            } => {
+                if let Some(pinned) = main_orch {
+                    assert!(
+                        main_orchestrator.replace(pinned).is_none(),
+                        "at most one main orchestrator is pinned per machine"
+                    );
+                }
+                projects.push(*project);
+            }
+        }
+    }
+    (Held::Kept { projects }, main_orchestrator)
+}
+
+enum BuiltProject {
+    MainOnly(PinnedOrchestrator),
+    Project {
+        project: Box<Project>,
+        main_orchestrator: Option<PinnedOrchestrator>,
+    },
 }
 
 fn project_of(
@@ -704,16 +783,75 @@ fn project_of(
     checkouts: &HashMap<&str, Checkout>,
     conflicts: &HashSet<&str>,
     noting: &Noting,
-) -> Project {
+    has_main: bool,
+) -> BuiltProject {
+    let tag = ProjectTag {
+        id: project.id,
+        name: project.name.clone(),
+        colour: project_colour::of(project.id).into(),
+    };
+    let mut main_orchestrator = None;
+    let mut project_orchestrator = None;
+    let mut take_pinned = |worktree: &mut Worktree| {
+        let mut kept = Vec::with_capacity(worktree.views.len());
+        for view in std::mem::take(&mut worktree.views) {
+            let pin = view
+                .orchestrator
+                .and_then(|orchestrator| match orchestrator.role {
+                    OrchestratorRole::Main if !has_main && main_orchestrator.is_none() => {
+                        Some(OrchestratorRole::Main)
+                    }
+                    OrchestratorRole::Project if project_orchestrator.is_none() => {
+                        Some(OrchestratorRole::Project)
+                    }
+                    OrchestratorRole::Main | OrchestratorRole::Project => None,
+                });
+            if let Some(role) = pin {
+                let pinned = PinnedOrchestrator {
+                    project: tag.clone(),
+                    worktree: worktree.id,
+                    worktree_name: worktree.name.clone(),
+                    view,
+                };
+                match role {
+                    OrchestratorRole::Main => main_orchestrator = Some(pinned),
+                    OrchestratorRole::Project => project_orchestrator = Some(pinned),
+                }
+            } else {
+                kept.push(view);
+            }
+        }
+        worktree.views = kept;
+    };
     let holds = match &project.holds {
-        Some(project::Holds::Folder(worktree)) => Holds::Folder {
-            worktree: worktree_of(machine, worktree, checkouts, conflicts, noting),
-        },
+        Some(project::Holds::Folder(worktree)) => {
+            let mut worktree = worktree_of(machine, worktree, checkouts, conflicts, noting);
+            take_pinned(&mut worktree);
+            if project_orchestrator.is_none()
+                && worktree.views.is_empty()
+                && matches!(worktree.flow, WorktreeFlow::None)
+                && let Some(pinned) = main_orchestrator.take()
+            {
+                assert!(
+                    pinned
+                        .view
+                        .orchestrator
+                        .is_some_and(|orch| orch.role == OrchestratorRole::Main),
+                    "a main-only project pins the main orchestrator"
+                );
+                return BuiltProject::MainOnly(pinned);
+            }
+            Holds::Folder { worktree }
+        }
         Some(project::Holds::Clone(clone)) => {
             let worktrees = clone
                 .worktrees
                 .iter()
-                .map(|it| worktree_of(machine, it, checkouts, conflicts, noting))
+                .map(|it| {
+                    let mut worktree = worktree_of(machine, it, checkouts, conflicts, noting);
+                    take_pinned(&mut worktree);
+                    worktree
+                })
                 .collect();
             let unopened = match &clone.listing {
                 Some(clone::Listing::Unopened(unopened)) => Unopened::Listed {
@@ -729,16 +867,17 @@ fn project_of(
         }
         None => Holds::Untold,
     };
-    Project {
-        tag: ProjectTag {
-            id: project.id,
-            name: project.name.clone(),
-            colour: project_colour::of(project.id).into(),
-        },
+    let built = Project {
+        tag,
         dir: project.dir.clone(),
         missing: project.missing,
+        orchestrator: project_orchestrator,
         holds,
         tally: Tally::default(),
+    };
+    BuiltProject::Project {
+        project: Box::new(built),
+        main_orchestrator,
     }
 }
 
@@ -787,52 +926,27 @@ fn worktree_of(
 }
 
 fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
-    if let Some(status) = &said.status {
-        return match status {
-            api::flow_summary::Status::Queued(()) => Ok(FlowState::Queued),
-            api::flow_summary::Status::Running(())
-            | api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowState::Running),
-            api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
-            api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowState::ConfirmMerge),
-            api::flow_summary::Status::Paused(paused) => {
-                if paused.reason == api::FlowPauseReason::Unspecified as i32 {
-                    return Err("paused flow has unspecified pause reason".to_owned());
-                }
-                Ok(FlowState::Paused {
-                    notice_dismissed: paused.notice_dismissed,
-                })
+    let Some(status) = &said.status else {
+        return Err("flow has no status".to_owned());
+    };
+    match status {
+        api::flow_summary::Status::Queued(()) => Ok(FlowState::Queued),
+        api::flow_summary::Status::Running(())
+        | api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowState::Running),
+        api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowState::WaitingInteractive),
+        api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowState::ConfirmMerge),
+        api::flow_summary::Status::Paused(paused) => {
+            if paused.reason == api::FlowPauseReason::Unspecified as i32 {
+                return Err("paused flow has unspecified pause reason".to_owned());
             }
-            api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
-            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
-            api::flow_summary::Status::Reviewed(()) => Ok(FlowState::Reviewed),
-        };
+            Ok(FlowState::Paused {
+                notice_dismissed: paused.notice_dismissed,
+            })
+        }
+        api::flow_summary::Status::Merged(()) => Ok(FlowState::Merged),
+        api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowState::ReadyToMerge),
+        api::flow_summary::Status::Reviewed(()) => Ok(FlowState::Reviewed),
     }
-    let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
-    if said.taken_over && badge_kind != FlowBadgeKind::Paused {
-        return Err("only a paused flow can be taken over".to_owned());
-    }
-    if said.notice_dismissed && badge_kind != FlowBadgeKind::Paused {
-        return Err("only a paused flow can have a dismissed notice".to_owned());
-    }
-    if said.stopping_for_take_over && (badge_kind != FlowBadgeKind::Running || said.taken_over) {
-        return Err("only a running flow can be stopping for take-over".to_owned());
-    }
-    if said.pause_reason.is_some() != (badge_kind == FlowBadgeKind::Paused)
-        || said.pause_reason == Some(api::FlowPauseReason::Unspecified.into())
-    {
-        return Err("flow has a pause reason exactly when it is paused".to_owned());
-    }
-    Ok(match badge_kind {
-        FlowBadgeKind::Queued => FlowState::Queued,
-        FlowBadgeKind::Running => FlowState::Running,
-        FlowBadgeKind::WaitingInteractive => FlowState::WaitingInteractive,
-        FlowBadgeKind::ConfirmMerge => FlowState::ConfirmMerge,
-        FlowBadgeKind::Paused => FlowState::Paused {
-            notice_dismissed: said.notice_dismissed,
-        },
-        FlowBadgeKind::Merged => FlowState::Merged,
-        FlowBadgeKind::ReadyToMerge => FlowState::ReadyToMerge,
-    })
 }
 
 fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
@@ -897,6 +1011,9 @@ fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         Ok(api::FlowMode::Interactive)
     );
     Ok(Flow {
+        harness: lune_domain::agent::Harness::said(Some(said.harness))
+            .ok()
+            .map(Into::into),
         flow_name: flow_name.as_str().to_owned(),
         badge: said.badge.clone(),
         state,
@@ -980,6 +1097,28 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         | Found::Unread { .. }
         | Found::Untold => None,
     };
+    let orchestrator = view
+        .role
+        .and_then(|raw| lune_domain::projects::Role::of_api(raw).ok().flatten())
+        .map(|role| {
+            let (pacing, last_pass) = match view.orchestrator.as_ref() {
+                Some(status) => (
+                    status.pacing,
+                    status
+                        .last_pass
+                        .and_then(|at| SystemTime::try_from(at).ok()),
+                ),
+                None => (false, None),
+            };
+            Orchestrator {
+                role: match role {
+                    lune_domain::projects::Role::ProjectOrchestrator => OrchestratorRole::Project,
+                    lune_domain::projects::Role::MainOrchestrator => OrchestratorRole::Main,
+                },
+                pacing,
+                last_pass,
+            }
+        });
     View {
         id: view.id,
         found,
@@ -988,32 +1127,57 @@ fn view_of(machine: &str, view: &api::Terminal, noting: &Noting) -> View {
         command,
         folder: view.folder.clone(),
         stamp,
+        orchestrator,
     }
 }
 
-fn agent_of(seat: &Seat<'_>, held: &Held, agent: &api::Agent, stamp: Stamp, seated: bool) -> Agent {
+fn agent_of(
+    seat: &Seat<'_>,
+    held: &Held,
+    main_orchestrator: Option<&PinnedOrchestrator>,
+    agent: &api::Agent,
+    stamp: Stamp,
+    seated: bool,
+) -> Agent {
     let terminal = agent
         .terminal
         .as_ref()
         .and_then(|key| TerminalKey::of(seat.name, key).ok());
-    let placed = match (held, &terminal) {
-        (Held::Kept { projects }, Some(terminal)) => projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .holds
-                    .worktrees()
-                    .iter()
-                    .map(move |it| (project, it))
-            })
-            .find(|(_, worktree)| worktree.views.iter().any(|it| it.key() == Some(terminal)))
-            .map(|(project, worktree)| Placed {
-                project: project.tag.clone(),
-                worktree: worktree.id,
-                worktree_name: worktree.name.clone(),
-            }),
-        _ => None,
-    };
+    let placed = terminal.as_ref().and_then(|terminal| {
+        if let Some(main) = main_orchestrator
+            && main.view.key() == Some(terminal)
+        {
+            return Some(Placed {
+                project: main.project.clone(),
+                worktree: main.worktree,
+                worktree_name: main.worktree_name.clone(),
+            });
+        }
+        let Held::Kept { projects } = held else {
+            return None;
+        };
+        projects.iter().find_map(|project| {
+            if let Some(orch) = &project.orchestrator
+                && orch.view.key() == Some(terminal)
+            {
+                return Some(Placed {
+                    project: project.tag.clone(),
+                    worktree: orch.worktree,
+                    worktree_name: orch.worktree_name.clone(),
+                });
+            }
+            project
+                .holds
+                .worktrees()
+                .iter()
+                .find(|worktree| worktree.views.iter().any(|it| it.key() == Some(terminal)))
+                .map(|worktree| Placed {
+                    project: project.tag.clone(),
+                    worktree: worktree.id,
+                    worktree_name: worktree.name.clone(),
+                })
+        })
+    });
     Agent {
         machine: seat.name.to_owned(),
         terminal,
@@ -1192,8 +1356,6 @@ mod tests {
             step_total: 4,
             stage_label: "illegal-states".to_owned(),
             badge: "paused".to_owned(),
-            badge_kind: api::FlowBadgeKind::Paused.into(),
-            pause_reason: Some(api::FlowPauseReason::DirtyTree.into()),
             detail: Some("working tree has uncommitted changes".to_owned()),
             active_view: Some(109),
             resume_session: Some("sess-123".to_owned()),
@@ -1205,11 +1367,12 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: Some("make-illegal-states-unrepresentable".to_owned()),
             stage_skills: vec!["make-illegal-states-unrepresentable".to_owned()],
-            taken_over: false,
-            notice_dismissed: false,
-            status: None,
+            status: Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::DirtyTree.into(),
+                taken_over: false,
+                notice_dismissed: false,
+            })),
             step_limits: None,
-            stopping_for_take_over: false,
             landing: false,
             since_secs: None,
         }
@@ -1383,7 +1546,7 @@ mod tests {
             telling: Some(Arc::new(Telling::of(luned, host))),
         };
         let lost = Reached::Unreached {
-            why: "luned is out of reach".to_owned(),
+            why: Explained::plain("luned is out of reach"),
             since: None,
         };
         let direct = gathered(
@@ -1416,22 +1579,34 @@ mod tests {
 
     #[test]
     fn the_flows_that_need_you_come_newest_first_by_their_worktree_s_agents() {
-        let flowing = |id: u64, name: &str, terminal: u32, kind: api::FlowBadgeKind| {
+        let flowing = |id: u64, name: &str, terminal: u32, status: api::flow_summary::Status| {
             let mut worktree = worktree_with(id, name, terminal);
             worktree.flow = Some(api::FlowSummary {
-                badge_kind: kind.into(),
-                pause_reason: (kind == api::FlowBadgeKind::Paused)
-                    .then_some(api::FlowPauseReason::DirtyTree.into()),
+                status: Some(status),
                 ..paused(id)
             });
             worktree
         };
         let worktrees = vec![
-            flowing(1, "quiet", 11, api::FlowBadgeKind::Paused),
-            flowing(2, "old", 12, api::FlowBadgeKind::ConfirmMerge),
-            flowing(3, "running", 13, api::FlowBadgeKind::Running),
-            flowing(4, "new", 14, api::FlowBadgeKind::WaitingInteractive),
-            flowing(5, "merged", 15, api::FlowBadgeKind::Merged),
+            flowing(
+                1,
+                "quiet",
+                11,
+                api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                    reason: api::FlowPauseReason::DirtyTree.into(),
+                    taken_over: false,
+                    notice_dismissed: false,
+                }),
+            ),
+            flowing(2, "old", 12, api::flow_summary::Status::ConfirmMerge(())),
+            flowing(3, "running", 13, api::flow_summary::Status::Running(())),
+            flowing(
+                4,
+                "new",
+                14,
+                api::flow_summary::Status::WaitingInteractive(()),
+            ),
+            flowing(5, "merged", 15, api::flow_summary::Status::Merged(())),
         ];
         let host = api::Host {
             agents: vec![
@@ -1878,7 +2053,7 @@ mod tests {
             .map(|it| (it.name.as_str(), &it.reached))
             .collect();
         let unreached = Reached::Unreached {
-            why: "ssh ended".to_owned(),
+            why: Explained::plain("ssh ended"),
             since: None,
         };
         assert_eq!(
@@ -1956,7 +2131,10 @@ mod tests {
     #[test]
     fn a_worktree_flow_maps_badge_controls_and_pause_detail_onto_the_phone_model() {
         let mut wt = worktree_with(5, "fix", 9);
-        wt.flow = Some(paused(5));
+        wt.flow = Some(api::FlowSummary {
+            harness: api::Harness::Antigravity.into(),
+            ..paused(5)
+        });
         let host = api::Host {
             projects: Some(kept(vec![clone_of(vec![wt])])),
             ..api::Host::default()
@@ -1968,6 +2146,8 @@ mod tests {
         let WorktreeFlow::Active { flow } = &projects[0].holds.worktrees()[0].flow else {
             panic!("the worktree has an active flow");
         };
+        assert_eq!(flow.harness, Some(Harness::Antigravity));
+        assert_eq!(model.flows[0].flow.harness, flow.harness);
         assert_eq!(flow.flow_name, "default");
         assert_eq!(flow.badge, "paused");
         assert_eq!(
@@ -1992,8 +2172,8 @@ mod tests {
     }
 
     #[test]
-    fn a_flow_of_a_badge_kind_the_phone_does_not_know_is_not_shown_as_paused() {
-        let summary = |badge_kind: api::FlowBadgeKind| api::FlowSummary {
+    fn a_flow_without_a_valid_status_is_rejected_and_marked_unread() {
+        let summary = |status: Option<api::flow_summary::Status>| api::FlowSummary {
             worktree: 5,
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Interactive.into(),
@@ -2002,8 +2182,6 @@ mod tests {
             step_total: 4,
             stage_label: "land".to_owned(),
             badge: "4/4 merge?".to_owned(),
-            badge_kind: badge_kind.into(),
-            pause_reason: None,
             detail: None,
             active_view: None,
             resume_session: None,
@@ -2011,49 +2189,38 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: None,
             stage_skills: Vec::new(),
-            taken_over: false,
-            notice_dismissed: false,
-            status: None,
+            status,
             step_limits: None,
-            stopping_for_take_over: false,
             landing: false,
             since_secs: None,
         };
-        let confirming = flow_of(&summary(api::FlowBadgeKind::ConfirmMerge)).unwrap();
+        let confirming =
+            flow_of(&summary(Some(api::flow_summary::Status::ConfirmMerge(())))).unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
-        assert!(flow_of(&summary(api::FlowBadgeKind::Unspecified)).is_err());
-        let mut unknown = summary(api::FlowBadgeKind::Paused);
-        unknown.badge_kind = 99;
-        assert!(flow_of(&unknown).is_err());
 
-        let mut running_taken_over = summary(api::FlowBadgeKind::Running);
-        running_taken_over.taken_over = true;
-        assert!(flow_of(&running_taken_over).is_err());
+        let missing_status = summary(None);
+        assert!(flow_of(&missing_status).is_err());
 
-        let mut running_dismissed = summary(api::FlowBadgeKind::Running);
-        running_dismissed.notice_dismissed = true;
-        assert!(flow_of(&running_dismissed).is_err());
-
-        let mut running_with_dismiss = summary(api::FlowBadgeKind::Running);
+        let mut running_with_dismiss = summary(Some(api::flow_summary::Status::Running(())));
         running_with_dismiss
             .controls
             .push(api::FlowControl::DismissNotice.into());
         assert!(flow_of(&running_with_dismiss).is_err());
 
-        let mut unspecified_control = summary(api::FlowBadgeKind::Running);
+        let mut unspecified_control = summary(Some(api::flow_summary::Status::Running(())));
         unspecified_control
             .controls
             .push(api::FlowControl::Unspecified.into());
         assert!(flow_of(&unspecified_control).is_err());
 
-        let mut duplicate_control = summary(api::FlowBadgeKind::Running);
+        let mut duplicate_control = summary(Some(api::flow_summary::Status::Running(())));
         duplicate_control.controls = vec![
             api::FlowControl::Advance.into(),
             api::FlowControl::Advance.into(),
         ];
         assert!(flow_of(&duplicate_control).is_err());
 
-        let mut too_many_controls = summary(api::FlowBadgeKind::Running);
+        let mut too_many_controls = summary(Some(api::flow_summary::Status::Running(())));
         too_many_controls.controls =
             vec![api::FlowControl::Pause.into(); lune_domain::flows::FlowControl::ALL.len() + 1];
         assert!(flow_of(&too_many_controls).is_err());
@@ -2070,11 +2237,20 @@ mod tests {
         );
 
         let mut dismissed_with_dismiss = paused_with_dismiss;
-        dismissed_with_dismiss.notice_dismissed = true;
+        dismissed_with_dismiss.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::DirtyTree.into(),
+                taken_over: false,
+                notice_dismissed: true,
+            }));
         assert!(flow_of(&dismissed_with_dismiss).is_err());
 
         let mut dismissed = paused(5);
-        dismissed.notice_dismissed = true;
+        dismissed.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: true,
+        }));
         let parsed_dismissed = flow_of(&dismissed).unwrap();
         assert_eq!(
             parsed_dismissed.state,
@@ -2084,54 +2260,39 @@ mod tests {
         );
         assert!(!parsed_dismissed.needs_you());
 
-        let mut structured = summary(api::FlowBadgeKind::Unspecified);
-        structured.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
-            reason: api::FlowPauseReason::DirtyTree.into(),
-            taken_over: false,
-            notice_dismissed: true,
-        }));
-        let parsed_structured = flow_of(&structured).unwrap();
-        assert_eq!(
-            parsed_structured.state,
-            FlowState::Paused {
-                notice_dismissed: true
-            }
-        );
-
-        let mut structured_unspecified = structured;
-        structured_unspecified.status =
-            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+        let structured_unspecified = summary(Some(api::flow_summary::Status::Paused(
+            api::FlowPausedStatus {
                 reason: api::FlowPauseReason::Unspecified.into(),
                 taken_over: false,
                 notice_dismissed: false,
-            }));
+            },
+        )));
         assert!(flow_of(&structured_unspecified).is_err());
 
-        let mut stopping_take_over = summary(api::FlowBadgeKind::Running);
-        stopping_take_over.stopping_for_take_over = true;
+        let stopping_take_over = summary(Some(api::flow_summary::Status::StoppingTakeOver(())));
         assert_eq!(
             flow_of(&stopping_take_over).unwrap().state,
             FlowState::Running
         );
 
-        let mut paused_stopping = summary(api::FlowBadgeKind::Paused);
-        paused_stopping.pause_reason = Some(api::FlowPauseReason::UserPaused.into());
-        paused_stopping.stopping_for_take_over = true;
-        assert!(flow_of(&paused_stopping).is_err());
-
-        let mut control_label = summary(api::FlowBadgeKind::Running);
+        let mut control_label = summary(Some(api::flow_summary::Status::Running(())));
         control_label.stage_label = "\x07".to_owned();
         assert!(flow_of(&control_label).is_err());
 
-        let mut bad_limits = summary(api::FlowBadgeKind::Running);
+        let mut bad_limits = summary(Some(api::flow_summary::Status::Running(())));
         bad_limits.step_limits = Some(api::FlowStepLimits {
             timeout_secs: 0,
             idle_secs: 60,
         });
         assert!(flow_of(&bad_limits).is_err());
 
-        let mut future_pause = summary(api::FlowBadgeKind::Paused);
-        future_pause.pause_reason = Some(999);
+        let mut future_pause = summary(Some(api::flow_summary::Status::Paused(
+            api::FlowPausedStatus {
+                reason: 999,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+        )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
         future_pause.mode = 99;
         let parsed = flow_of(&future_pause).unwrap();
@@ -2145,7 +2306,7 @@ mod tests {
         assert!(!parsed.interactive);
 
         let mut wt = worktree_with(5, "fix", 9);
-        wt.flow = Some(running_dismissed);
+        wt.flow = Some(missing_status);
         let host = api::Host {
             projects: Some(kept(vec![clone_of(vec![wt])])),
             ..api::Host::default()
@@ -2551,5 +2712,257 @@ mod tests {
             Holds::Untold => panic!("expected worktree views"),
         };
         assert!(matches!(view.found, Found::Unread { .. }));
+    }
+
+    #[test]
+    fn orchestrators_pin_main_above_projects_and_each_project_orchestrator_first() {
+        let last_pass_main = 1_700_000_120;
+        let last_pass_lune = 1_700_000_240;
+        let main_term = api::Terminal {
+            id: 31,
+            found: Some(terminal::Found::Key(key(31))),
+            folder: "/state/Orchestrator".to_owned(),
+            role: Some(api::TerminalRole::MainOrchestrator.into()),
+            orchestrator: Some(api::OrchestratorStatus {
+                pacing: true,
+                last_pass: Some(Timestamp {
+                    seconds: last_pass_main,
+                    nanos: 0,
+                }),
+            }),
+            ..api::Terminal::default()
+        };
+        let lune_orch_term = api::Terminal {
+            id: 13,
+            found: Some(terminal::Found::Key(key(13))),
+            folder: "/w/lune/main".to_owned(),
+            role: Some(api::TerminalRole::ProjectOrchestrator.into()),
+            orchestrator: Some(api::OrchestratorStatus {
+                pacing: true,
+                last_pass: Some(Timestamp {
+                    seconds: last_pass_lune,
+                    nanos: 0,
+                }),
+            }),
+            ..api::Terminal::default()
+        };
+        let regular_term = api::Terminal {
+            id: 12,
+            found: Some(terminal::Found::Key(key(12))),
+            folder: "/w/lune/main".to_owned(),
+            command: Some("fish".to_owned()),
+            ..api::Terminal::default()
+        };
+        let talk = api::Project {
+            id: 10,
+            name: "Talk".to_owned(),
+            dir: "/state/Talk".to_owned(),
+            holds: Some(project::Holds::Folder(worktree_with(100, "Talk", 1))),
+            ..api::Project::default()
+        };
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![
+                    worktree_with(200, "feat", 11),
+                    api::Worktree {
+                        id: 201,
+                        name: "main".to_owned(),
+                        folder: "/w/lune/main".to_owned(),
+                        terminals: vec![regular_term, lune_orch_term],
+                        ..api::Worktree::default()
+                    },
+                ],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let main_wrapper = api::Project {
+            id: 40,
+            name: "Orchestrator".to_owned(),
+            dir: "/state/Orchestrator".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "Orchestrator".to_owned(),
+                folder: "/state/Orchestrator".to_owned(),
+                terminals: vec![main_term],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            agents: vec![
+                agent(1, api::Status::Waiting, 1_700_000_010, Some(31)),
+                agent(2, api::Status::Busy, 1_700_000_020, Some(13)),
+            ],
+            projects: Some(kept(vec![talk, lune, main_wrapper])),
+            ..api::Host::default()
+        };
+
+        let model = told("nixos", &host);
+        let machine = &model.machines[0];
+        let main = machine
+            .main_orchestrator
+            .as_ref()
+            .expect("main orchestrator pinned on machine");
+        assert_eq!(main.view.id, 31);
+        assert_eq!(
+            main.view.orchestrator,
+            Some(Orchestrator {
+                role: OrchestratorRole::Main,
+                pacing: true,
+                last_pass: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_120)),
+            })
+        );
+        assert_eq!(
+            main.view.stamp.as_ref().map(|s| &s.mark),
+            Some(&crate::marks::Mark::Waiting)
+        );
+        assert_eq!(machine.tally.waiting, 1);
+        assert_eq!(machine.tally.busy, 1);
+
+        let Held::Kept { projects } = &machine.held else {
+            panic!("kept projects");
+        };
+        let names: Vec<&str> = projects.iter().map(|p| p.tag.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Talk", "lune"],
+            "main orchestrator wrapper project is omitted"
+        );
+        let lune_project = &projects[1];
+        let lune_orch = lune_project
+            .orchestrator
+            .as_ref()
+            .expect("lune orchestrator pinned on project");
+        assert_eq!(lune_orch.view.id, 13);
+        assert_eq!(lune_orch.worktree, 201);
+        assert_eq!(lune_project.tally.busy, 1);
+        assert_eq!(
+            lune_orch.view.orchestrator,
+            Some(Orchestrator {
+                role: OrchestratorRole::Project,
+                pacing: true,
+                last_pass: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_240)),
+            })
+        );
+        let wt_names: Vec<&str> = lune_project
+            .holds
+            .worktrees()
+            .iter()
+            .map(|wt| wt.name.as_str())
+            .collect();
+        assert_eq!(wt_names, ["feat", "main"]);
+        assert_eq!(
+            lune_project.holds.worktrees()[1]
+                .views
+                .iter()
+                .map(|v| v.id)
+                .collect::<Vec<_>>(),
+            [12]
+        );
+        assert!(
+            model.inbox.iter().all(|agent| agent.placed.is_some()),
+            "every orchestrator agent is placed: {:#?}",
+            model.inbox
+        );
+        let renamed = machine.clone().shown_as("other");
+        assert_eq!(
+            renamed
+                .main_orchestrator
+                .unwrap()
+                .view
+                .key()
+                .unwrap()
+                .machine(),
+            "other"
+        );
+        let Held::Kept { projects } = renamed.held else {
+            panic!("kept projects");
+        };
+        assert_eq!(
+            projects[1]
+                .orchestrator
+                .as_ref()
+                .unwrap()
+                .view
+                .key()
+                .unwrap()
+                .machine(),
+            "other"
+        );
+    }
+
+    #[test]
+    fn duplicate_orchestrators_on_phone_keep_first_pinned_without_dropping_extra_views() {
+        let orch = |id: u32, role: api::TerminalRole| api::Terminal {
+            id: u64::from(id),
+            found: Some(terminal::Found::Key(key(id))),
+            folder: "/w/lune/main".to_owned(),
+            role: Some(role.into()),
+            ..api::Terminal::default()
+        };
+        let first_main = api::Project {
+            id: 40,
+            name: "MainA".to_owned(),
+            dir: "/state/MainA".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "MainA".to_owned(),
+                folder: "/state/MainA".to_owned(),
+                terminals: vec![orch(41, api::TerminalRole::MainOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let second_main = api::Project {
+            id: 50,
+            name: "MainB".to_owned(),
+            dir: "/state/MainB".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 500,
+                name: "MainB".to_owned(),
+                folder: "/state/MainB".to_owned(),
+                terminals: vec![orch(51, api::TerminalRole::MainOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let lune = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Clone(project::Clone {
+                worktrees: vec![api::Worktree {
+                    id: 201,
+                    name: "main".to_owned(),
+                    folder: "/w/lune/main".to_owned(),
+                    terminals: vec![
+                        orch(21, api::TerminalRole::ProjectOrchestrator),
+                        orch(22, api::TerminalRole::ProjectOrchestrator),
+                    ],
+                    ..api::Worktree::default()
+                }],
+                listing: None,
+            })),
+            ..api::Project::default()
+        };
+        let host = api::Host {
+            projects: Some(kept(vec![first_main, second_main, lune])),
+            ..api::Host::default()
+        };
+        let model = told("nixos", &host);
+        let machine = &model.machines[0];
+        assert_eq!(machine.main_orchestrator.as_ref().unwrap().view.id, 41);
+        let Held::Kept { projects } = &machine.held else {
+            panic!("kept projects");
+        };
+        let names: Vec<&str> = projects.iter().map(|p| p.tag.name.as_str()).collect();
+        assert_eq!(names, ["MainB", "lune"]);
+        assert_eq!(projects[0].holds.worktrees()[0].views[0].id, 51);
+        assert_eq!(projects[1].orchestrator.as_ref().unwrap().view.id, 21);
+        assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
     }
 }

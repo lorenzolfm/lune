@@ -16,10 +16,11 @@ use crate::mux::TerminalKey;
 use crate::projects::{
     CLONE_WORKTREES_MAX, LAYOUT_VIEWS_MAX, VIEWS_MAX, WORKTREES_MAX, WorktreeId,
 };
-use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Seen, Subfolder, Used, ViewId};
+use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolder, Used, ViewId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
+    pub harness: Option<Harness>,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
@@ -109,6 +110,7 @@ impl FlowRow {
             ),
         };
         let row = FlowRow {
+            harness: Harness::said(Some(said.harness)).ok(),
             flow_name,
             mode,
             step,
@@ -126,6 +128,11 @@ impl FlowRow {
         };
         assert!(row.controls.len() <= FlowControl::ALL.len());
         Ok(row)
+    }
+
+    #[must_use]
+    pub fn active_agent(&self) -> Option<(ViewId, Harness)> {
+        Some((self.active_view?, self.harness?))
     }
 
     #[must_use]
@@ -244,11 +251,40 @@ pub enum Found {
     Looking,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorStatus {
+    pub pacing: bool,
+    pub last_pass: Option<SystemTime>,
+}
+
+impl OrchestratorStatus {
+    pub fn of_api(status: &api::OrchestratorStatus) -> Result<OrchestratorStatus, String> {
+        let last_pass = match status.last_pass {
+            None => None,
+            Some(at) => Some(
+                SystemTime::try_from(at)
+                    .map_err(|error| format!("orchestrator last_pass: {error}"))?,
+            ),
+        };
+        Ok(OrchestratorStatus {
+            pacing: status.pacing,
+            last_pass,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrchestratorTerminal {
+    pub role: Role,
+    pub status: Option<OrchestratorStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminal {
     pub id: ViewId,
     pub cwd: Dir,
     pub found: Found,
+    pub orchestrator: Option<OrchestratorTerminal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,10 +437,12 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
     let mut seen_projects = BTreeSet::new();
     let mut seen_worktrees = BTreeSet::new();
     let mut seen_views = BTreeSet::new();
+    let mut main_orchestrators: usize = 0;
     for project in &projects {
         if !seen_projects.insert(project.id) {
             return Err(format!("two projects have id {}", project.id));
         }
+        let mut project_orchestrators: usize = 0;
         for worktree in project.worktrees() {
             if !seen_worktrees.insert(worktree.id) {
                 return Err(format!("two worktrees share id {}", worktree.id));
@@ -413,9 +451,28 @@ pub fn listed(kept: &[api::Project]) -> Result<Vec<Project>, String> {
                 if !seen_views.insert(view.id()) {
                     return Err(format!("two views have id {}", view.id()));
                 }
+                if let Some(orchestrator) = view.terminal().and_then(|t| t.orchestrator) {
+                    project_orchestrators += 1;
+                    if orchestrator.role == Role::MainOrchestrator {
+                        main_orchestrators += 1;
+                    }
+                }
             }
         }
+        if project_orchestrators > 1 {
+            return Err(format!(
+                "project {} holds more than one orchestrator view",
+                project.name
+            ));
+        }
     }
+    if main_orchestrators > 1 {
+        return Err("more than one main orchestrator view is kept".to_owned());
+    }
+    assert!(
+        main_orchestrators <= 1,
+        "at most one main orchestrator view is kept"
+    );
     assert_eq!(
         seen_projects.len(),
         projects.len(),
@@ -548,7 +605,34 @@ fn parse_terminal(terminal: &api::Terminal, named: &str) -> Result<Terminal, Str
     let found = found_of(terminal).map_err(|why| format!("terminal {id}: {why}"))?;
     let cwd = Dir::parse(&terminal.folder);
     let cwd = cwd.map_err(|why| format!("terminal {id}'s folder: {why}"))?;
-    Ok(Terminal { id, cwd, found })
+    let role = match terminal.role {
+        None => None,
+        Some(raw) => match Role::of_api(raw).map_err(|why| format!("terminal {id}: {why}"))? {
+            Some(role) => Some(role),
+            None => return Err(format!("terminal {id}: terminal role is unspecified")),
+        },
+    };
+    let status = terminal
+        .orchestrator
+        .as_ref()
+        .map(OrchestratorStatus::of_api)
+        .transpose()
+        .map_err(|why| format!("terminal {id}: {why}"))?;
+    let orchestrator = match (role, status) {
+        (None, None) => None,
+        (None, Some(_)) => {
+            return Err(format!(
+                "terminal {id}: orchestrator status sent without terminal role"
+            ));
+        }
+        (Some(role), status) => Some(OrchestratorTerminal { role, status }),
+    };
+    Ok(Terminal {
+        id,
+        cwd,
+        found,
+        orchestrator,
+    })
 }
 
 fn parse_views(worktree: &api::Worktree, named: &str) -> Result<Vec<View>, String> {
@@ -1206,8 +1290,6 @@ mod tests {
             step_total: 4,
             stage_label: "tigerstyle".to_owned(),
             badge: "2/4 tigerstyle".to_owned(),
-            badge_kind: api::FlowBadgeKind::Running.into(),
-            pause_reason: None,
             detail: None,
             active_view: Some(21),
             resume_session: None,
@@ -1218,11 +1300,8 @@ mod tests {
             past_steps: Vec::new(),
             stage_skill: Some("tigerstyle".to_owned()),
             stage_skills: vec!["tigerstyle".to_owned()],
-            taken_over: false,
-            notice_dismissed: false,
-            status: None,
+            status: Some(api::flow_summary::Status::Running(())),
             step_limits: None,
-            stopping_for_take_over: false,
             landing: false,
             since_secs: None,
         };
@@ -1238,13 +1317,26 @@ mod tests {
         assert!(!row.status.is_taken_over());
         assert_eq!(row.active_view, ViewId::of(21));
 
+        for harness in Harness::ALL {
+            let summary = api::FlowSummary {
+                harness: harness.to_api().into(),
+                ..valid()
+            };
+            assert_eq!(FlowRow::of_api(&summary).unwrap().harness, Some(harness));
+        }
+        let unknown = api::FlowSummary {
+            harness: 99,
+            ..valid()
+        };
+        assert_eq!(FlowRow::of_api(&unknown).unwrap().harness, None);
+
         let mut bad_mode = valid();
         bad_mode.mode = api::FlowMode::Unspecified.into();
         assert!(FlowRow::of_api(&bad_mode).is_err());
 
-        let mut bad_badge = valid();
-        bad_badge.badge_kind = api::FlowBadgeKind::Unspecified.into();
-        assert!(FlowRow::of_api(&bad_badge).is_err());
+        let mut missing_status = valid();
+        missing_status.status = None;
+        assert!(FlowRow::of_api(&missing_status).is_err());
 
         let mut zero_view = valid();
         zero_view.active_view = Some(0);
@@ -1275,25 +1367,17 @@ mod tests {
         control_name.flow_name = "bad\x1bname".to_owned();
         assert!(FlowRow::of_api(&control_name).is_err());
 
-        let mut running_with_reason = valid();
-        running_with_reason.pause_reason = Some(api::FlowPauseReason::UserPaused.into());
-        assert!(FlowRow::of_api(&running_with_reason).is_err());
-
-        let mut paused_without_reason = valid();
-        paused_without_reason.badge_kind = api::FlowBadgeKind::Paused.into();
-        assert!(FlowRow::of_api(&paused_without_reason).is_err());
-
-        let mut unspecified_reason = paused_without_reason.clone();
-        unspecified_reason.pause_reason = Some(api::FlowPauseReason::Unspecified.into());
-        assert!(FlowRow::of_api(&unspecified_reason).is_err());
-
-        let mut paused = paused_without_reason;
-        paused.pause_reason = Some(api::FlowPauseReason::DirtyTree.into());
+        let mut paused = valid();
+        paused.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: false,
+        }));
         let row = FlowRow::of_api(&paused).unwrap();
         assert_eq!(row.status.pause_reason(), Some(PauseReason::DirtyTree));
 
         let mut confirming = valid();
-        confirming.badge_kind = api::FlowBadgeKind::ConfirmMerge.into();
+        confirming.status = Some(api::flow_summary::Status::ConfirmMerge(()));
         assert_eq!(
             FlowRow::of_api(&confirming).unwrap().status,
             FlowStatus::ConfirmMerge
@@ -1345,19 +1429,15 @@ mod tests {
         duplicate_skills.stage_skills = vec!["tigerstyle".to_owned(), "tigerstyle".to_owned()];
         assert!(FlowRow::of_api(&duplicate_skills).is_err());
 
-        let mut running_taken_over = valid();
-        running_taken_over.taken_over = true;
-        assert!(FlowRow::of_api(&running_taken_over).is_err());
-
         let mut paused_taken_over = paused.clone();
-        paused_taken_over.taken_over = true;
+        paused_taken_over.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: true,
+            notice_dismissed: false,
+        }));
         let row = FlowRow::of_api(&paused_taken_over).unwrap();
         assert!(row.status.is_taken_over());
         assert!(!row.status.is_notice_dismissed());
-
-        let mut running_dismissed = valid();
-        running_dismissed.notice_dismissed = true;
-        assert!(FlowRow::of_api(&running_dismissed).is_err());
 
         let mut running_with_dismiss = valid();
         running_with_dismiss
@@ -1376,18 +1456,26 @@ mod tests {
         );
 
         let mut dismissed_with_dismiss = paused_with_dismiss;
-        dismissed_with_dismiss.notice_dismissed = true;
+        dismissed_with_dismiss.status =
+            Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::DirtyTree.into(),
+                taken_over: false,
+                notice_dismissed: true,
+            }));
         assert!(FlowRow::of_api(&dismissed_with_dismiss).is_err());
 
-        let mut paused_dismissed = paused.clone();
-        paused_dismissed.notice_dismissed = true;
+        let mut paused_dismissed = paused;
+        paused_dismissed.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            reason: api::FlowPauseReason::DirtyTree.into(),
+            taken_over: false,
+            notice_dismissed: true,
+        }));
         let row = FlowRow::of_api(&paused_dismissed).unwrap();
         assert!(row.status.is_notice_dismissed());
         assert!(!row.status.needs_you());
         assert_eq!(row.status.hue(), lune_protocol::moonlight::Hue::Mute);
 
         let mut structured = valid();
-        structured.badge_kind = api::FlowBadgeKind::Unspecified.into();
         structured.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
             reason: api::FlowPauseReason::StepFailed.into(),
             taken_over: true,
@@ -1413,14 +1501,10 @@ mod tests {
         assert!(FlowRow::of_api(&structured_bad_reason).is_err());
 
         let mut stopping_take_over = valid();
-        stopping_take_over.stopping_for_take_over = true;
+        stopping_take_over.status = Some(api::flow_summary::Status::StoppingTakeOver(()));
         let row = FlowRow::of_api(&stopping_take_over).unwrap();
         assert!(row.status.is_stopping_for_take_over());
         assert!(!row.status.is_taken_over());
-
-        let mut paused_stopping = paused;
-        paused_stopping.stopping_for_take_over = true;
-        assert!(FlowRow::of_api(&paused_stopping).is_err());
 
         let mut bad_limits = valid();
         bad_limits.step_limits = Some(api::FlowStepLimits {
@@ -1672,5 +1756,70 @@ mod tests {
                 .unwrap_err()
                 .contains("two views have id")
         );
+    }
+
+    #[test]
+    fn duplicate_orchestrators_are_rejected_at_the_wire_boundary() {
+        let orch = |id, key_id, role: api::TerminalRole| api::Terminal {
+            id,
+            found: Some(api::terminal::Found::Key(key(key_id))),
+            folder: "/w/p".to_owned(),
+            role: Some(role.into()),
+            ..api::Terminal::default()
+        };
+        let project = |id, name: &str, wt_id, terminals| api::Project {
+            id,
+            name: name.to_owned(),
+            dir: format!("/w/{name}"),
+            holds: Some(api::project::Holds::Folder(api::Worktree {
+                terminals,
+                ..row(wt_id, name)
+            })),
+            ..api::Project::default()
+        };
+        let two_in_one_project = [project(
+            1,
+            "lune",
+            10,
+            vec![
+                orch(21, 1, api::TerminalRole::ProjectOrchestrator),
+                orch(22, 2, api::TerminalRole::ProjectOrchestrator),
+            ],
+        )];
+        let err = listed(&two_in_one_project).unwrap_err();
+        assert!(err.contains("more than one orchestrator"), "{err}");
+
+        let two_mains = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "orch-b",
+                20,
+                vec![orch(22, 2, api::TerminalRole::MainOrchestrator)],
+            ),
+        ];
+        let err = listed(&two_mains).unwrap_err();
+        assert!(err.contains("more than one main orchestrator"), "{err}");
+
+        let valid = [
+            project(
+                1,
+                "orch-a",
+                10,
+                vec![orch(21, 1, api::TerminalRole::MainOrchestrator)],
+            ),
+            project(
+                2,
+                "lune",
+                20,
+                vec![orch(22, 2, api::TerminalRole::ProjectOrchestrator)],
+            ),
+        ];
+        assert_eq!(listed(&valid).unwrap().len(), 2);
     }
 }

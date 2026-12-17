@@ -36,6 +36,7 @@ impl<'a> Route<'a> {
                     at: At::luned(&watched.luned),
                     name: watched.luned.clone(),
                     reached: watched.reached.clone(),
+                    main_orchestrator: None,
                     held: Held::Untold,
                     tally: Tally::default(),
                 },
@@ -305,6 +306,7 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
 
 #[cfg(test)]
 mod tests {
+    use crate::Explained;
     use std::time::{Duration, SystemTime};
 
     use super::*;
@@ -341,6 +343,7 @@ mod tests {
                 name,
                 at: at.clone(),
                 reached,
+                main_orchestrator: None,
                 held: Held::Kept {
                     projects: Vec::new(),
                 },
@@ -427,7 +430,7 @@ mod tests {
 
     fn unreached() -> Reached {
         Reached::Unreached {
-            why: "luned is out of reach".to_owned(),
+            why: Explained::plain("luned is out of reach"),
             since: Some(at(50)),
         }
     }
@@ -574,7 +577,7 @@ mod tests {
     #[test]
     fn a_machine_two_luneds_bridge_to_is_shown_once_through_one_that_reaches_it() {
         let unreached_far = Reached::Unreached {
-            why: "ssh ended".to_owned(),
+            why: Explained::plain("ssh ended"),
             since: None,
         };
         let nixos = told("nixos", &[("me@vps", unreached_far.clone())], &[]);
@@ -788,7 +791,7 @@ mod tests {
             refused("nixos.tail174781.ts.net"),
             "nixos.tail174781.ts.net is the machine the phone watches as nixos"
         );
-        assert_eq!(refused("a b"), "\"a b\" names no machine");
+        assert_eq!(refused("a b"), "Machine names cannot contain spaces.");
 
         let full: Vec<String> = (0..MACHINES_MAX).map(|n| format!("host-{n}")).collect();
         assert_eq!(

@@ -1,17 +1,18 @@
-use std::fmt;
-use std::fs::{self, File};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Argv, Dir, Opens, ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{Dir, Opens, ProjectId, ViewId, WorktreeId};
 use lune_domain::rows;
-use lune_protocol::telemetry::{UsedPermille, parse_rfc3339_utc};
+use lune_protocol::telemetry::UsedPermille;
 use luned::changes::Unchanged;
+use luned::log;
 use luned::sayings::BYTES_MAX;
-use luned::{log, state};
+#[cfg(test)]
+use luned::talk::{AWAY, BRIEF, SKILL, Session, Starts, resolved, transcript_in};
+pub use luned::talk::{Asked, FOLDER, Folder, dir, folder, transcript};
 use serde::Deserialize;
 
 use crate::aloud;
@@ -19,23 +20,10 @@ use crate::machines::Machine;
 use crate::sidebar::Reorder;
 use crate::worktrees::{self, Landed, Landing};
 
-pub const FOLDER: &str = "Talk";
-
-pub const AWAY: Duration = Duration::from_hours(4);
-
 pub const FULL: UsedPermille = UsedPermille::try_new(700).expect("700 permille is a share");
 
-pub const SKILL: &str = include_str!("../../../skills/lune-talk/SKILL.md");
-
-pub const BRIEF: &str = "brief me";
-
-const SESSION: &str = "session";
-
+#[cfg(test)]
 const LAST_TALK: &str = "last-talk";
-
-const SPEAKS: &str = "speaks";
-
-const HANDS_FREE: &str = "hands-free";
 
 const ANSWERED_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
@@ -51,417 +39,9 @@ Answer for listening, as the lune-talk skill says under \"When heard\": the most
 important thing first, one item per sentence, no tables, lists of links or ids, \
 things named the way they sound, and at most one question, at the end.";
 
-const KEPT_BYTES_MAX: u64 = 128;
-
-const PROJECTS_LOOKED_MAX: usize = 4096;
-
-const UUID_BYTES: usize = 36;
-
-const DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-const MEMORY: &str = "\
-# Talk
-
-This is lune's Talk: one lasting conversation with the user about the work lune
-runs for them. lune made this folder and keeps it: it holds no project.
-
-Follow the lune-talk skill on every turn, and the lune skill for the `lune`
-commands. When the user's first words are \"brief me\", give the brief as the
-lune-talk skill says.
-";
-
-const SETTINGS: &str = r#"{
-  "permissions": {
-    "allow": [
-      "Bash(lune talk)",
-      "Bash(lune talk --briefed)",
-      "Bash(lune journal:*)",
-      "Bash(lune flow list:*)",
-      "Bash(lune flow status:*)",
-      "Bash(lune agents:*)",
-      "Bash(gh pr list:*)",
-      "Bash(gh pr view:*)",
-      "Bash(gh pr checks:*)",
-      "Bash(gh search prs:*)",
-      "Bash(gh search issues:*)",
-      "Bash(gh issue view:*)",
-      "Bash(gh issue list:*)",
-      "Bash(timeout 60 agy usage:*)",
-      "Bash(agy usage:*)",
-      "Bash(df:*)"
-    ]
-  },
-  "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "lune talk --asked || true"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "lune talk --answered"
-          }
-        ]
-      }
-    ]
-  }
-}
-"#;
-
-const _: () = assert!(AWAY.as_secs() > 0);
-const _: () = assert!(KEPT_BYTES_MAX as usize > UUID_BYTES);
-const _: () = assert!(PROJECTS_LOOKED_MAX > 0);
 const _: () = assert!(ANSWERED_BYTES_MAX as usize > BYTES_MAX);
 const _: () = assert!(HEARD_BYTES_MAX <= BYTES_MAX);
 const _: () = assert!(HEARD_BYTES_MAX > 2 * aloud::REST_ON_SCREEN.len());
-const _: () = assert!(SKILL.len() > "---\nname: lune-talk\n".len());
-
-fn marked(path: &Path) -> io::Result<bool> {
-    match fs::metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-fn mark(root: &Path, name: &str, marked: bool) -> io::Result<()> {
-    let path = root.join(name);
-    if marked {
-        fs::create_dir_all(root)?;
-        return fs::write(path, "");
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-pub fn folder() -> Result<PathBuf, String> {
-    let folder =
-        state::path(FOLDER).map_err(|unset| format!("lune has no Talk folder: {unset}"))?;
-    Ok(resolved(&folder))
-}
-
-fn resolved(folder: &Path) -> PathBuf {
-    assert!(folder.is_absolute(), "lune's state folder is absolute");
-    for there in folder.ancestors() {
-        let Ok(real) = fs::canonicalize(there) else {
-            continue;
-        };
-        let below = folder
-            .strip_prefix(there)
-            .expect("an ancestor of a path begins it");
-        if below.as_os_str().is_empty() {
-            return real;
-        }
-        return real.join(below);
-    }
-    folder.to_owned()
-}
-
-pub fn dir() -> Result<Dir, String> {
-    let folder = folder()?;
-    let utf8 = folder
-        .to_str()
-        .ok_or_else(|| format!("the Talk folder {} is not UTF-8", folder.display()))?;
-    Dir::parse(utf8)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Session(String);
-
-impl Session {
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Session> {
-        let bytes = text.as_bytes();
-        if bytes.len() != UUID_BYTES {
-            return None;
-        }
-        let dashed = |at: usize| matches!(at, 8 | 13 | 18 | 23);
-        let fits = bytes.iter().enumerate().all(|(at, byte)| {
-            if dashed(at) {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
-            }
-        });
-        fits.then(|| Session(text.to_owned()))
-    }
-
-    #[must_use]
-    pub fn of_bytes(mut bytes: [u8; 16]) -> Session {
-        bytes[6] = (bytes[6] & 0x0f) | 0x40;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        let hex: String = bytes
-            .iter()
-            .flat_map(|byte| {
-                [
-                    DIGITS[usize::from(byte >> 4)],
-                    DIGITS[usize::from(byte & 0x0f)],
-                ]
-            })
-            .map(char::from)
-            .collect();
-        let text = format!(
-            "{}-{}-{}-{}-{}",
-            &hex[0..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..32]
-        );
-        let session = Session::parse(&text).expect("a v4 uuid spelled in hex parses");
-        assert_eq!(session.0.len(), UUID_BYTES);
-        session
-    }
-
-    fn drawn() -> io::Result<Session> {
-        let mut bytes = [0u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        Ok(Session::of_bytes(bytes))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for Session {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Asked {
-    Open,
-    Fresh,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Starts {
-    Resumed(Session),
-    Fresh {
-        session: Session,
-        before: Option<Seed>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Seed {
-    pub session: Session,
-    pub transcript: PathBuf,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Opening {
-    pub starts: Starts,
-    pub brief: bool,
-}
-
-impl Opening {
-    #[must_use]
-    pub fn argv(&self) -> Argv {
-        let mut words = vec!["claude".to_owned()];
-        match &self.starts {
-            Starts::Resumed(session) => {
-                words.extend(["--resume".to_owned(), session.to_string()]);
-            }
-            Starts::Fresh { session, .. } => {
-                words.extend(["--session-id".to_owned(), session.to_string()]);
-            }
-        }
-        if let Some(prompt) = self.prompt() {
-            words.extend(["--".to_owned(), prompt]);
-        }
-        Argv::parse(words).expect("Talk's claude command is a command line")
-    }
-
-    fn prompt(&self) -> Option<String> {
-        let seed = match &self.starts {
-            Starts::Fresh {
-                before: Some(seed), ..
-            } => Some(format!(
-                "Talk starts afresh. The last session's transcript is {}: read its last \
-                 400 lines, and say in a few lines what was still open there.",
-                seed.transcript.display()
-            )),
-            Starts::Fresh { before: None, .. } | Starts::Resumed(_) => None,
-        };
-        match (seed, self.brief) {
-            (None, false) => None,
-            (None, true) => Some(BRIEF.to_owned()),
-            (Some(seed), false) => Some(seed),
-            (Some(seed), true) => Some(format!("{seed} Then {BRIEF}.")),
-        }
-    }
-}
-
-pub struct Folder {
-    root: PathBuf,
-}
-
-impl Folder {
-    #[must_use]
-    pub fn at(root: PathBuf) -> Folder {
-        Folder { root }
-    }
-
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn prepare(&self) -> io::Result<()> {
-        let skills = self.root.join(".claude").join("skills");
-        written(&skills.join("lune-talk").join("SKILL.md"), SKILL)?;
-        written(&skills.join("lune").join("SKILL.md"), luned::asks::SKILL)?;
-        written(&self.root.join(".claude").join("settings.json"), SETTINGS)?;
-        written(&self.root.join("CLAUDE.md"), MEMORY)?;
-        Ok(())
-    }
-
-    pub fn session(&self) -> io::Result<Option<Session>> {
-        Ok(kept(&self.root.join(SESSION))?.and_then(|text| Session::parse(&text)))
-    }
-
-    pub fn last_talk(&self) -> io::Result<Option<SystemTime>> {
-        Ok(kept(&self.root.join(LAST_TALK))?.and_then(|text| parse_rfc3339_utc(&text)))
-    }
-
-    pub fn briefed(&self, at: SystemTime) -> io::Result<String> {
-        let stamp = log::utc(at);
-        fs::create_dir_all(&self.root)?;
-        fs::write(self.root.join(LAST_TALK), format!("{stamp}\n"))?;
-        Ok(stamp)
-    }
-
-    pub fn speaks(&self) -> io::Result<bool> {
-        marked(&self.root.join(SPEAKS))
-    }
-
-    pub fn speak(&self, speaks: bool) -> io::Result<()> {
-        mark(&self.root, SPEAKS, speaks)
-    }
-
-    pub fn speak_otherwise(&self) -> io::Result<bool> {
-        let speaks = !self.speaks()?;
-        self.speak(speaks)?;
-        Ok(speaks)
-    }
-
-    pub fn hands_free(&self) -> io::Result<bool> {
-        marked(&self.root.join(HANDS_FREE))
-    }
-
-    pub fn free_hands(&self, free: bool) -> io::Result<()> {
-        if free {
-            self.speak(true)?;
-        }
-        mark(&self.root, HANDS_FREE, free)?;
-        assert!(
-            !free || self.speaks()?,
-            "hands-free Talk speaks its answers"
-        );
-        Ok(())
-    }
-
-    pub fn free_hands_otherwise(&self) -> io::Result<bool> {
-        let free = !self.hands_free()?;
-        self.free_hands(free)?;
-        Ok(free)
-    }
-
-    pub fn away(&self, now: SystemTime) -> io::Result<bool> {
-        let last = self.last_talk()?;
-        Ok(last.is_none_or(|at| now.duration_since(at).is_ok_and(|away| away >= AWAY)))
-    }
-
-    pub fn opening(
-        &self,
-        asked: Asked,
-        now: SystemTime,
-        transcript: impl Fn(&Session) -> Option<PathBuf>,
-    ) -> io::Result<Opening> {
-        let brief = self.away(now)?;
-        let kept = self.session()?;
-        if asked == Asked::Open
-            && let Some(session) = kept.as_ref().filter(|it| transcript(it).is_some())
-        {
-            return Ok(Opening {
-                starts: Starts::Resumed(session.clone()),
-                brief,
-            });
-        }
-        let before = match asked {
-            Asked::Fresh => kept.and_then(|session| {
-                let transcript = transcript(&session)?;
-                Some(Seed {
-                    session,
-                    transcript,
-                })
-            }),
-            Asked::Open => None,
-        };
-        let session = Session::drawn()?;
-        fs::create_dir_all(&self.root)?;
-        fs::write(self.root.join(SESSION), format!("{session}\n"))?;
-        Ok(Opening {
-            starts: Starts::Fresh { session, before },
-            brief,
-        })
-    }
-}
-
-fn written(path: &Path, text: &str) -> io::Result<()> {
-    match fs::read_to_string(path) {
-        Ok(there) if there == text => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, text)
-}
-
-fn kept(path: &Path) -> io::Result<Option<String>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut text = String::new();
-    file.take(KEPT_BYTES_MAX).read_to_string(&mut text)?;
-    Ok(Some(text.trim().to_owned()))
-}
-
-#[must_use]
-pub fn transcript(session: &Session) -> Option<PathBuf> {
-    let claude = luned::claude_folder()?;
-    transcript_in(&claude.as_path().join("projects"), session)
-}
-
-fn transcript_in(projects: &Path, session: &Session) -> Option<PathBuf> {
-    let file = format!("{session}.jsonl");
-    let entries = fs::read_dir(projects).ok()?;
-    entries
-        .take(PROJECTS_LOOKED_MAX)
-        .filter_map(Result::ok)
-        .map(|entry| entry.path().join(&file))
-        .find(|path| path.is_file())
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -705,9 +285,14 @@ fn lines(briefed: bool) -> Result<String, String> {
     let said = |yes: bool| if yes { "yes" } else { "no" };
     let speaks = said(folder.speaks().map_err(failed)?);
     let hands_free = said(folder.hands_free().map_err(failed)?);
+    let interrupts = said(
+        folder
+            .interrupts(crate::voiced::ECHO_CANCELLATION)
+            .map_err(failed)?,
+    );
     Ok(format!(
         "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
-         {hands_free}\nfolder: {}",
+         {hands_free}\ninterrupt reading: {interrupts}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -715,6 +300,8 @@ fn lines(briefed: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
+    use std::fs;
+    use std::time::Duration;
 
     use super::*;
 
@@ -936,6 +523,25 @@ mod tests {
         );
         folder.free_hands(false).unwrap();
         assert!(!folder.hands_free().unwrap());
+    }
+
+    #[test]
+    fn interrupt_reading_defaults_to_echo_cancellation_and_keeps_explicit_choice() {
+        let root = scratch();
+        let folder = Folder::at(root.path().join("Talk"));
+        assert!(folder.interrupts(true).unwrap());
+        assert!(!folder.interrupts(false).unwrap());
+
+        assert!(!folder.interrupt_otherwise(true).unwrap());
+        assert!(!folder.interrupts(true).unwrap());
+        assert!(!folder.interrupts(false).unwrap());
+
+        assert!(folder.interrupt_otherwise(true).unwrap());
+        assert!(folder.interrupts(true).unwrap());
+        assert!(folder.interrupts(false).unwrap());
+
+        folder.prepare().unwrap();
+        assert!(folder.interrupts(false).unwrap());
     }
 
     #[test]

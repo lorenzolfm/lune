@@ -22,6 +22,11 @@ struct ProjectView: View {
                             .foregroundStyle(Palette.mute)
                     }
                 }
+                if let orchestrator = project.orchestrator {
+                    Section {
+                        ViewRow(view: orchestrator.view, failed: $failed)
+                    }
+                }
                 ForEach(project.holds.worktrees, id: \.id) { worktree in
                     Section {
                         ForEach(worktree.views, id: \.id) { view in
@@ -35,7 +40,7 @@ struct ProjectView: View {
                             worktree: worktree,
                             ask: {
                                 asking = AskPlace(
-                                    machine: seat.machine, cwd: worktree.folder,
+                                    machine: seat.machine, target: .folder(worktree.folder),
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
@@ -147,9 +152,9 @@ private struct WorktreeHeader: View {
                     if let badge = badgeOf(tally: worktree.tally, folded: false) {
                         BadgeMark(badge: badge)
                     }
-                    if let flow = worktree.flow.active {
-                        FlowBadge(flow: flow)
-                    }
+                }
+                if let flow = worktree.flow.active {
+                    FlowBadge(flow: flow)
                 }
                 let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
                 if !caption.isEmpty {
@@ -203,30 +208,13 @@ private struct WorktreeHeader: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .accessibilityLabel("Worktree actions")
+                    .touchTarget()
             }
         }
     }
 }
 
-private struct FlowBadge: View {
-    let flow: Flow
-
-    var body: some View {
-        Text(flow.badge)
-            .font(.caption2.weight(.semibold))
-            .textCase(nil)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.16), in: Capsule())
-    }
-
-    private var tint: Color {
-        Palette.flow(flow.state)
-    }
-}
-
-private struct ViewRow: View {
+struct ViewRow: View {
     let view: LuneView
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
@@ -234,35 +222,54 @@ private struct ViewRow: View {
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
-        Group {
-            if let agent, let terminal = agent.terminal {
-                NavigationLink(value: terminal) {
-                    row(status: agent.status.words)
-                }
-            } else if let terminal = view.key {
-                NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
+        HStack {
+            Group {
+                if let agent, let terminal = agent.terminal {
+                    NavigationLink(value: terminal) {
+                        row(status: agent.status.words)
+                    }
+                } else if let terminal = view.key {
+                    NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
+                        row(status: view.found.words ?? view.command)
+                    }
+                } else {
                     row(status: view.found.words ?? view.command)
                 }
-            } else {
-                row(status: view.found.words ?? view.command)
+            }
+            if let terminal = view.key {
+                Menu {
+                    Button("Close", systemImage: "xmark", role: .destructive) {
+                        close(terminal)
+                    }
+                    .disabled(closing)
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("Actions for \(view.title)")
+                        .touchTarget()
+                }
+                .buttonStyle(.borderless)
             }
         }
         .swipeActions {
             if let terminal = view.key {
                 Button("Close", role: .destructive) {
-                    precondition(!closing)
-                    closing = true
-                    Task {
-                        do {
-                            try await luned.close(terminal)
-                        } catch {
-                            failed = reason(error)
-                        }
-                        closing = false
-                    }
+                    close(terminal)
                 }
                 .disabled(closing)
             }
+        }
+    }
+
+    private func close(_ terminal: TerminalKey) {
+        guard !closing else { return }
+        closing = true
+        Task {
+            do {
+                try await luned.close(terminal)
+            } catch {
+                failed = reason(error)
+            }
+            closing = false
         }
     }
 
@@ -272,10 +279,25 @@ private struct ViewRow: View {
         return HStack(alignment: .firstTextBaseline) {
             MarkColumns(mark: mark)
             VStack(alignment: .leading) {
-                Text(view.title)
-                    .fontWeight(waits ? .bold : .regular)
-                    .foregroundStyle(waits ? Palette.accent : Palette.text)
-                    .lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if view.orchestrator != nil {
+                        Image(systemName: "safari")
+                            .font(.caption)
+                            .foregroundStyle(waits ? Palette.accent : Palette.mute)
+                            .accessibilityHidden(true)
+                    }
+                    Text(view.title)
+                        .fontWeight(waits ? .bold : .regular)
+                        .foregroundStyle(waits ? Palette.accent : Palette.text)
+                        .lineLimit(1)
+                    Spacer()
+                    if let lastPass = view.orchestrator?.lastPass {
+                        Text(lastPass, style: .relative)
+                            .font(.caption)
+                            .foregroundStyle(Palette.mute)
+                            .monospacedDigit()
+                    }
+                }
                 if let status {
                     Text(status)
                         .font(.caption)

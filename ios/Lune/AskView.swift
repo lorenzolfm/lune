@@ -2,12 +2,26 @@ import GameController
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
 struct AskPlace: Identifiable, Hashable {
     let machine: String?
-    let cwd: String?
+    let target: AskTarget
     let title: String
 
     var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
 }
 
 enum Opening {
@@ -34,8 +48,10 @@ struct AskView: View {
     let opening: Opening?
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var turns: [Turn] = []
-    @State private var words = ""
+    @State private var brief: TalkBrief?
+    @State private var outbox = Outbox()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
     @State private var listener = Listener()
@@ -43,10 +59,23 @@ struct AskView: View {
 
     var body: some View {
         MoonList {
-            if turns.isEmpty {
+            if place.isTalk, let text = preparedBrief {
+                Section {
+                    Text(LocalizedStringKey(text)).textSelection(.enabled)
+                } header: {
+                    Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+                }
+            }
+            if place.isTalk, isPreparingBrief {
+                LabeledProgressView("Preparing brief…")
+                    .foregroundStyle(Palette.mute)
+            }
+            if showEmptyHint {
                 Text(
-                    place.cwd.map { "Claude answers in \($0)" }
-                        ?? "Claude answers in your home folder"
+                    place.isTalk
+                        ? "Talk to lune"
+                        : (place.cwd.map { "Claude answers in \($0)" }
+                            ?? "Claude answers in your home folder")
                 )
                 .foregroundStyle(Palette.mute)
             }
@@ -63,7 +92,7 @@ struct AskView: View {
                 }
             }
             if asking != nil {
-                ProgressView()
+                LabeledProgressView("Waiting for Claude")
             }
         }
         .defaultScrollAnchor(.bottom)
@@ -75,32 +104,14 @@ struct AskView: View {
         .navigationTitle(place.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if place.cwd != nil || opening != nil {
+            if !place.isTalk || opening != nil {
                 Button("Done") { dismiss() }
             }
         }
         .safeAreaInset(edge: .bottom) {
-            HStack(alignment: .bottom) {
-                if typing {
-                    Button("Hide the keyboard", systemImage: "keyboard.chevron.compact.down") {
-                        typing = false
-                    }
-                    .labelStyle(.iconOnly)
-                    .font(.title3)
-                }
-                TextField(
-                    conversation?.resumes() == true ? "Answer" : "Ask", text: $words,
-                    axis: .vertical
-                )
-                .focused($typing)
-                .lineLimit(1...6)
-                .textFieldStyle(.roundedBorder)
-                Button("Send", systemImage: "arrow.up.circle.fill", action: send)
-                    .labelStyle(.iconOnly)
-                    .font(.title2)
-                    .disabled(
-                        asking != nil
-                            || words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            VStack(alignment: .leading) {
+                OutboxNote(outbox: outbox, enabled: asking == nil, retry: send)
+                box
             }
             .padding()
             .background {
@@ -112,46 +123,152 @@ struct AskView: View {
             .background(Palette.surface)
         }
         .onDisappear { typing = false }
+        .refreshable {
+            if place.isTalk {
+                await loadBrief()
+            }
+        }
+        .task(id: talkPollKey) {
+            guard place.isTalk, scenePhase == .active else {
+                return
+            }
+            await loadBriefUntilReady()
+        }
         .task {
+            if place.isTalk {
+                return
+            }
             guard case .tackle(let marked, let asked)? = opening, turns.isEmpty else {
                 return
             }
-            start(asked) { try $0.tackle(marked: marked) }
+            do {
+                let talk = try conversed().tackle(marked: marked)
+                listen(to: talk, asked: asked)
+            } catch {
+                turns.append(Turn(words: asked, failed: reason(error)))
+            }
         }
+    }
+
+    private var preparedBrief: String? {
+        guard let text = brief?.brief, !text.isEmpty else { return nil }
+        return text
+    }
+
+    private var isPreparingBrief: Bool {
+        brief?.preparing == true
+    }
+
+    private var showEmptyHint: Bool {
+        turns.isEmpty && (!place.isTalk || (preparedBrief == nil && !isPreparingBrief))
+    }
+
+    private var box: some View {
+        HStack(alignment: .bottom) {
+            if typing {
+                Button {
+                    typing = false
+                } label: {
+                    Label("Hide the keyboard", systemImage: "keyboard.chevron.compact.down")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                        .touchTarget()
+                }
+            }
+            TextField(
+                conversation?.resumes() == true ? "Answer" : "Ask", text: $outbox.typed,
+                axis: .vertical
+            )
+            .focused($typing)
+            .lineLimit(1...6)
+            .textFieldStyle(.roundedBorder)
+            .typed(into: outbox)
+            SendButton(
+                title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                enabled: asking == nil, touchTarget: true, action: send
+            )
+            .labelStyle(.iconOnly)
+            .font(.title2)
+        }
+    }
+
+    private var talkPollKey: String {
+        guard place.isTalk else { return "" }
+        let host = place.machine ?? luned.hosts.first ?? ""
+        let reached = luned.model?.machines.first { $0.name == host }?.reached.isReached == true
+        return "\(host)-\(scenePhase == .active)-\(reached)"
+    }
+
+    private func loadBrief() async {
+        if let loaded = try? await luned.talkBrief(on: place.machine) {
+            brief = loaded
+        }
+    }
+
+    private func loadBriefUntilReady() async {
+        let briefPollInterval = Duration.seconds(2)
+        let briefPollAttemptsMax = 180
+        await loadBrief()
+        for _ in 0..<briefPollAttemptsMax {
+            guard !Task.isCancelled, isPreparingBrief else { return }
+            do {
+                try await Task.sleep(for: briefPollInterval)
+            } catch {
+                return
+            }
+            await loadBrief()
+        }
+    }
+
+    private func conversed() throws -> Conversation {
+        if let conversation {
+            return conversation
+        }
+        let started: Conversation =
+            switch place.target {
+            case .talk:
+                try luned.talk(on: place.machine)
+            case .folder(let cwd):
+                try luned.converse(on: place.machine, in: cwd)
+            }
+        self.conversation = started
+        return started
     }
 
     private func send() {
-        let asked = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !asked.isEmpty else { return }
-        words = ""
-        if GCKeyboard.coalesced == nil {
-            typing = false
+        guard asking == nil else { return }
+        let keyboard = GCKeyboard.coalesced != nil
+        let going: (String) async throws -> Void = { asked in
+            let talk = try conversed().ask(words: asked)
+            if !keyboard {
+                typing = false
+            }
+            try await talk.arrived()
+            listen(to: talk, asked: asked)
         }
-        start(asked) { try $0.ask(words: asked) }
+        Task {
+            await outbox.send(going)
+            if keyboard {
+                typing = true
+            }
+        }
     }
 
-    private func start(_ asked: String, _ ask: (Conversation) throws -> Asking) {
+    private func listen(to talk: Asking, asked: String) {
+        precondition(asking == nil)
         turns.append(Turn(words: asked))
         let index = turns.count - 1
-        let talk: Asking
-        do {
-            let conversation =
-                try self.conversation ?? luned.converse(on: place.machine, in: place.cwd)
-            self.conversation = conversation
-            talk = try ask(conversation)
-        } catch {
-            turns[index].failed = reason(error)
-            return
-        }
         asking = talk
         listener.listening = Task {
             do {
                 while !Task.isCancelled, let step = try await talk.next() {
+                    outbox.movedOn()
                     turns[index].steps.append(step)
                 }
             } catch {
                 turns[index].failed = reason(error)
             }
+            outbox.movedOn()
             precondition(asking === talk)
             asking = nil
         }

@@ -19,7 +19,7 @@ pub mod layout;
 mod spot;
 mod view;
 
-pub use kept::{FILE_BYTES_MAX, Parsed, parse, written};
+pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
@@ -30,7 +30,7 @@ pub use view::{
 };
 pub use view::{Focus, KeptTab, Tab};
 pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
-pub use view::{Terminal, TerminalViewId};
+pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
 
@@ -1171,6 +1171,10 @@ pub enum Change {
         terminal: ViewId,
         to: Option<Name>,
     },
+    SetRole {
+        terminal: ViewId,
+        role: Option<Role>,
+    },
     Open {
         worktree: WorktreeId,
         view: View,
@@ -1486,6 +1490,7 @@ impl Change {
             | Change::ReorderTerminals { .. }
             | Change::ForgetProject { .. }
             | Change::RenameTerminal { .. }
+            | Change::SetRole { .. }
             | Change::Open { .. }
             | Change::Close { .. }
             | Change::Unopen { .. } => true,
@@ -1600,9 +1605,29 @@ impl Projects {
         let Projects { projects } = projects;
         let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
+        let mut main_orchestrators: usize = 0;
         for (at, project) in projects.iter().enumerate() {
             if !names.insert(project.name.as_str()) {
                 return Err(format!("two projects are named {}", project.name));
+            }
+            let mut project_orchestrators: usize = 0;
+            for worktree in project.worktrees() {
+                for terminal in worktree.layout.terminals() {
+                    match terminal.role() {
+                        Some(Role::ProjectOrchestrator) => project_orchestrators += 1,
+                        Some(Role::MainOrchestrator) => {
+                            project_orchestrators += 1;
+                            main_orchestrators += 1;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            if project_orchestrators > 1 {
+                return Err(format!(
+                    "project {} holds more than one orchestrator view",
+                    project.name
+                ));
             }
             let worktrees = project.worktrees().map(|worktree| worktree.id.0);
             let terminals = project
@@ -1623,6 +1648,9 @@ impl Projects {
                 return Err(nested(&project.dir, other));
             }
             shaped(project)?;
+        }
+        if main_orchestrators > 1 {
+            return Err("more than one main orchestrator view is kept".to_owned());
         }
         Ok(Projects { projects })
     }
@@ -1975,6 +2003,24 @@ impl Projects {
                 layout.terminal_mut(terminal).renamed(to);
                 None
             }
+            Change::SetRole {
+                terminal: view,
+                role,
+            } => {
+                let Some((worktree, held)) = self.holding_terminal(view) else {
+                    return Err(format!("view {view} runs no terminal"));
+                };
+                let terminal = held.id();
+                if let Some(role) = role {
+                    let (project, _) = self
+                        .find(worktree.id())
+                        .ok_or_else(|| format!("no worktree has the id {}", worktree.id()))?;
+                    self.role_allowed(project.id(), Some(view), role)?;
+                }
+                let layout = changed.layout_of(view)?;
+                layout.terminal_mut(terminal).set_role(role);
+                None
+            }
             Change::Open {
                 worktree,
                 view,
@@ -1988,6 +2034,12 @@ impl Projects {
                 if self.view_count() >= VIEWS_MAX {
                     let many = format!("there are {VIEWS_MAX} views");
                     return Err(format!("{many}, as many as are kept"));
+                }
+                if let Some(role) = view.terminal().and_then(Terminal::role) {
+                    let (project, _) = self
+                        .find(worktree)
+                        .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+                    self.role_allowed(project.id(), None, role)?;
                 }
                 let mut target = changed.worktree_mut(worktree)?;
                 target.opened(view, placed, size)?;
@@ -2053,6 +2105,9 @@ impl Projects {
             let many = format!("there are {VIEWS_MAX} views");
             return Err(format!("{many}, as many as are kept"));
         }
+        if let Some(role) = view.terminal().and_then(Terminal::role) {
+            self.role_allowed(project, None, role)?;
+        }
         let mut changed = self.clone();
         let _folder = changed.project(project)?.dir.try_at(&subfolder)?;
         if changed
@@ -2112,6 +2167,8 @@ impl Projects {
             .holding_terminal(terminal.view())
             .ok_or_else(|| unknown("terminal", terminal))?;
         let from = held_in.id();
+        let (from_project, _) = self.find(from).ok_or_else(|| unknown("worktree", from))?;
+        let from_project = from_project.id();
         let moved = moved.clone();
         let mut changed = self.clone();
         let destination = match to {
@@ -2128,6 +2185,21 @@ impl Projects {
                 }
             }
         };
+        let dest_project = match &destination {
+            Destination::Existing(to) => {
+                let (project, _) = changed.find(*to).ok_or_else(|| unknown("worktree", *to))?;
+                project.id()
+            }
+            Destination::Unmade(project, _) => *project,
+        };
+        if let Some(role) = moved.role() {
+            if dest_project != from_project {
+                return Err(format!(
+                    "orchestrator terminal {terminal} cannot move to another project"
+                ));
+            }
+            self.role_allowed(dest_project, Some(terminal.view()), role)?;
+        }
         let to = match destination {
             Destination::Existing(to) => {
                 if from == to {
@@ -2676,7 +2748,10 @@ impl Projects {
 
     #[must_use]
     pub fn home(&self, terminal: TerminalViewId, spot: &Spot) -> Option<MoveTo> {
-        let (from, _) = self.holding_terminal(terminal.view())?;
+        let (from, held) = self.holding_terminal(terminal.view())?;
+        if held.role().is_some() {
+            return None;
+        }
         match self.inside(spot) {
             Some((_, Within::Worktree(home))) if home != from.id => Some(MoveTo::Worktree(home)),
             Some((project, Within::Unmade(subfolder))) => Some(MoveTo::Made { project, subfolder }),
@@ -2705,6 +2780,82 @@ impl Projects {
     pub fn terminals(&self) -> impl Iterator<Item = (WorktreeRef<'_>, &Terminal)> {
         self.worktrees()
             .flat_map(|(_, worktree)| worktree.layout.terminals().map(move |it| (worktree, it)))
+    }
+
+    #[must_use]
+    pub fn project_named(&self, name: &str) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|project| project.name.as_str() == name)
+    }
+
+    #[must_use]
+    pub fn project_at(&self, dir: &Dir) -> Option<&Project> {
+        self.projects.iter().find(|project| project.dir == *dir)
+    }
+
+    #[must_use]
+    pub fn orchestrator_in(&self, project: ProjectId) -> Option<(WorktreeId, &Terminal)> {
+        let project = self.project_of(project)?;
+        project.worktrees().find_map(|worktree| {
+            worktree
+                .layout
+                .terminals()
+                .find(|terminal| terminal.role().is_some())
+                .map(|terminal| (worktree.id(), terminal))
+        })
+    }
+
+    #[must_use]
+    pub fn main_orchestrator(&self) -> Option<(&Project, WorktreeId, &Terminal)> {
+        self.projects.iter().find_map(|project| {
+            project.worktrees().find_map(|worktree| {
+                worktree
+                    .layout
+                    .terminals()
+                    .find(|terminal| terminal.role() == Some(Role::MainOrchestrator))
+                    .map(|terminal| (project, worktree.id(), terminal))
+            })
+        })
+    }
+
+    pub fn orchestrators(&self) -> impl Iterator<Item = (&Project, WorktreeId, &Terminal, Role)> {
+        self.projects.iter().flat_map(|project| {
+            project.worktrees().flat_map(move |worktree| {
+                worktree.layout.terminals().filter_map(move |terminal| {
+                    let role = terminal.role()?;
+                    Some((project, worktree.id(), terminal, role))
+                })
+            })
+        })
+    }
+
+    fn role_allowed(
+        &self,
+        project: ProjectId,
+        updating: Option<ViewId>,
+        role: Role,
+    ) -> Result<(), String> {
+        let same_project = self.project_of(project).and_then(|held| {
+            held.worktrees().find_map(|worktree| {
+                worktree.layout.terminals().find(|terminal| {
+                    terminal.role().is_some() && Some(terminal.id().view()) != updating
+                })
+            })
+        });
+        if same_project.is_some() {
+            let name = self
+                .project_of(project)
+                .map_or("this project", |held| held.name.as_str());
+            return Err(format!("project {name} already holds an orchestrator view"));
+        }
+        if role == Role::MainOrchestrator
+            && let Some((_, _, existing)) = self.main_orchestrator()
+            && Some(existing.id().view()) != updating
+        {
+            return Err("lune already holds a main orchestrator view".to_owned());
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -5789,5 +5940,113 @@ mod tests {
             .clone_target(&dir("/w/owned"), Some(&owned))
             .unwrap_err();
         assert!(holds_it.contains("/w/owned"), "{holds_it}");
+    }
+
+    #[test]
+    fn orchestrator_terminals_do_not_rehome_move_across_projects_or_revive_as_duplicates() {
+        let mut projects = Projects::default();
+        let first = clone(&mut projects, "/w/alpha", &["main", "feat"]);
+        let second = clone(&mut projects, "/w/beta", &["main"]);
+        let alpha_main = at(&projects, "/w/alpha/main").unwrap();
+        let alpha_feat = at(&projects, "/w/alpha/feat").unwrap();
+        let beta_main = at(&projects, "/w/beta/main").unwrap();
+        let screen = Size::of(80, 24).unwrap();
+
+        let alpha_orch = TerminalViewId::new(ViewId::of(201).unwrap());
+        let alpha_view = View::Terminal(
+            Terminal::new(alpha_orch, dir("/w/alpha/main"), Opens::Shell.runs())
+                .roled(Some(Role::ProjectOrchestrator)),
+        );
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: alpha_main,
+                view: alpha_view,
+                placed: Placed::Tab,
+                size: screen,
+            },
+        )
+        .unwrap();
+
+        let beta_orch = TerminalViewId::new(ViewId::of(202).unwrap());
+        let beta_view = View::Terminal(
+            Terminal::new(beta_orch, dir("/w/beta/main"), Opens::Shell.runs())
+                .roled(Some(Role::ProjectOrchestrator)),
+        );
+        (projects, _) = change(
+            &projects,
+            Change::Open {
+                worktree: beta_main,
+                view: beta_view,
+                placed: Placed::Tab,
+                size: screen,
+            },
+        )
+        .unwrap();
+
+        let beta_spot = Spot::in_clone(dir("/w/beta"), listing(&["main"]), Some(tree("main")));
+        assert_eq!(
+            projects.home(alpha_orch, &beta_spot),
+            None,
+            "orchestrator terminals stay pinned and never auto-rehome on cd"
+        );
+        let feat_spot = Spot::in_clone(
+            dir("/w/alpha"),
+            listing(&["main", "feat"]),
+            Some(tree("feat")),
+        );
+        assert_eq!(
+            projects.home(alpha_orch, &feat_spot),
+            None,
+            "orchestrator terminals do not rehome to another worktree either"
+        );
+
+        let cross_project = projects.moved(
+            alpha_orch,
+            MoveTo::Worktree(beta_main),
+            screen,
+            false,
+            counting(),
+        );
+        assert!(
+            cross_project
+                .unwrap_err()
+                .contains("cannot move to another project"),
+            "moving an orchestrator across projects returns Err instead of panicking"
+        );
+
+        let within_project = projects.moved(
+            alpha_orch,
+            MoveTo::Worktree(alpha_feat),
+            screen,
+            false,
+            counting(),
+        );
+        assert!(within_project.is_ok());
+
+        let dup_revive = projects.revive_worktree(
+            ReviveWorktree {
+                project: first,
+                listed: listing(&["main", "feat", "extra"]),
+                subfolder: tree("extra"),
+                name: None,
+                view: View::Terminal(
+                    Terminal::new(
+                        TerminalViewId::new(ViewId::of(203).unwrap()),
+                        dir("/w/alpha/extra"),
+                        Opens::Shell.runs(),
+                    )
+                    .roled(Some(Role::ProjectOrchestrator)),
+                ),
+            },
+            counting(),
+        );
+        assert!(
+            dup_revive
+                .unwrap_err()
+                .contains("already holds an orchestrator"),
+            "reviving a duplicate orchestrator returns Err instead of panicking"
+        );
+        assert_ne!(first, second);
     }
 }

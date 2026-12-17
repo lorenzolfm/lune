@@ -36,7 +36,7 @@
 
       <div class="install-actions">
         <div class="install-bar">
-          <code id="install-cmd" class="install-cmd">nix profile add github:lorenzolfm/lune</code>
+          <code id="install-cmd" class="install-cmd" tabindex="0" role="region" aria-label="Nix install command">nix profile add github:lorenzolfm/lune</code>
           <button id="copy-btn" class="btn-primary" type="button" aria-label="Copy Nix install command">Copy</button>
         </div>
         <a class="link-readme" href="https://github.com/lorenzolfm/lune#readme" target="_blank" rel="noopener noreferrer">
@@ -62,13 +62,21 @@
           <span class="chrome-spacer"></span>
         </div>
         <figure class="terminal-figure">
-          <img
-            src="assets/lune.png"
-            alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
-            width="1400"
-            height="760"
-            decoding="async"
-          >
+          <picture>
+            <source
+              type="image/webp"
+              srcset="assets/lune-700.webp 700w, assets/lune-980.webp 980w, assets/lune.webp 1400w"
+              sizes="(max-width: 480px) calc(100vw - 34px), (max-width: 1024px) calc(100vw - 50px), 974px"
+            >
+            <img
+              src="assets/lune.png"
+              alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
+              width="1400"
+              height="760"
+              decoding="async"
+              fetchpriority="high"
+            >
+          </picture>
         </figure>
       </div>
     </section>
@@ -119,48 +127,48 @@
           <p class="mode-description">
             lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
           </p>
-          <div class="mode-keys" aria-label="Keybindings for Normal mode">
-            <kbd>Esc</kbd>
-            <kbd>Space</kbd>
-            <kbd>Super k</kbd>
-            <kbd>s</kbd>
-          </div>
+          <ul class="mode-keys" role="list" aria-label="Keybindings for Normal mode">
+            <li><kbd>Esc</kbd></li>
+            <li><kbd>Space</kbd></li>
+            <li><kbd>Super k</kbd></li>
+            <li><kbd>s</kbd></li>
+          </ul>
         </div>
 
         <div id="panel-insert" class="mode-panel" role="tabpanel" aria-labelledby="tab-insert" hidden>
           <p class="mode-description">
             The focused terminal has the keys. lune takes only Esc, Alt l, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.
           </p>
-          <div class="mode-keys" aria-label="Keybindings for Insert mode">
-            <kbd>Esc Esc</kbd>
-            <kbd>Ctrl v</kbd>
-            <kbd>Alt r</kbd>
-            <kbd>Alt u</kbd>
-          </div>
+          <ul class="mode-keys" role="list" aria-label="Keybindings for Insert mode">
+            <li><kbd>Esc Esc</kbd></li>
+            <li><kbd>Ctrl v</kbd></li>
+            <li><kbd>Alt r</kbd></li>
+            <li><kbd>Alt u</kbd></li>
+          </ul>
         </div>
 
         <div id="panel-locked" class="mode-panel" role="tabpanel" aria-labelledby="tab-locked" hidden>
           <p class="mode-description">
             Per-view passthrough so the running program receives every Esc and shortcut, except Alt l and Super chords.
           </p>
-          <div class="mode-keys" aria-label="Keybindings for Locked mode">
-            <kbd>Alt l</kbd>
-            <kbd>Super k</kbd>
-            <kbd>Super j</kbd>
-            <kbd>Super o</kbd>
-          </div>
+          <ul class="mode-keys" role="list" aria-label="Keybindings for Locked mode">
+            <li><kbd>Alt l</kbd></li>
+            <li><kbd>Super k</kbd></li>
+            <li><kbd>Super j</kbd></li>
+            <li><kbd>Super o</kbd></li>
+          </ul>
         </div>
 
         <div id="panel-visual" class="mode-panel" role="tabpanel" aria-labelledby="tab-visual" hidden>
           <p class="mode-description">
             Move a cursor through terminal scrollback, select by character or line, and yank the selection over OSC52.
           </p>
-          <div class="mode-keys" aria-label="Keybindings for Visual mode">
-            <kbd>v</kbd>
-            <kbd>V</kbd>
-            <kbd>y</kbd>
-            <kbd>Esc</kbd>
-          </div>
+          <ul class="mode-keys" role="list" aria-label="Keybindings for Visual mode">
+            <li><kbd>v</kbd></li>
+            <li><kbd>V</kbd></li>
+            <li><kbd>y</kbd></li>
+            <li><kbd>Esc</kbd></li>
+          </ul>
         </div>
       </div>
     </section>

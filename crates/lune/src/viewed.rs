@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use lune_diff::viewer::CommentBuffer;
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -41,6 +42,7 @@ use crate::copied::Excerpt;
 use crate::dashboard::{self, Board, DashboardAction, DashboardPane};
 use crate::fuzzy::SingleLine;
 use crate::host::{Event, Events, NO_LUNED, RuntimeFolder};
+use crate::icons;
 use crate::machines::Machine;
 use crate::menu;
 use crate::moonlight;
@@ -158,6 +160,7 @@ pub struct Tab {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorktreeTabs {
+    pub active_agent: Option<(ViewId, Harness)>,
     pub project: ProjectId,
     pub tabs: Vec<Tab>,
 }
@@ -1579,13 +1582,18 @@ impl Layout {
             return Moused::Nothing;
         }
         if let Some((view, placed)) = self.laid().and_then(Laid::focused_at)
-            && view.found == Found::Review
+            && matches!(view.found, Found::Review | Found::Dashboard)
         {
             let inner = screen_rect(view_rect(Rect::default(), placed));
             if inner.contains(spot) {
                 let local = Position::new(spot.x - inner.x, spot.y - inner.y);
                 let id = view.id;
-                if let Some(pane) = self.reviews.get_mut(&id) {
+                let review = view.found == Found::Review;
+                if review {
+                    if let Some(pane) = self.reviews.get_mut(&id) {
+                        pane.mouse(mouse, local);
+                    }
+                } else if let Some(pane) = self.dashboards.get_mut(&id) {
                     pane.mouse(mouse, local);
                 }
             }
@@ -1725,6 +1733,21 @@ impl Layout {
         let worktree_tabs = self.worktree_tabs.as_ref();
         let colour = worktree_tabs.map_or(moonlight::GREEN, |it| colour_of(it.project));
         draw_tab_spans(buffer, bar, &spans, self.worktree, colour);
+        let active_agent = worktree_tabs.and_then(|tabs| tabs.active_agent);
+        let agent_tab = active_agent.and_then(|(view, harness)| {
+            let tab = self
+                .laid()?
+                .tabs()
+                .iter()
+                .find(|tab| tab.views.contains(&view))?;
+            let focused = self.focused()?;
+            let id = if tab.views.contains(&focused) {
+                focused
+            } else {
+                tab.focus
+            };
+            Some((id, harness))
+        });
         let focused = self.focused();
         let selection = self.pointer.selection();
         let pointed = hover.and_then(|at| self.pointed(at));
@@ -1783,11 +1806,24 @@ impl Layout {
             };
             let title = if tabs.is_empty() { titled.as_str() } else { "" };
             border(buffer, views, outer, title, Style::new().fg(edge), named);
+            if tabs.is_empty()
+                && let Some((active, harness)) = active_agent
+                && active == view_id
+                && outer.width > 2
+            {
+                let start = Position::new(outer.x + 1, outer.y);
+                if views.contains(start) {
+                    buffer[start]
+                        .set_symbol(icons::harness(harness))
+                        .set_fg(moonlight::TEXT);
+                }
+            }
             draw_view_tabs(
                 buffer,
                 views,
                 outer,
                 &tabs,
+                agent_tab,
                 focused.unwrap_or(view_id),
                 colour,
             );
@@ -1990,6 +2026,7 @@ fn draw_view_tabs(
     views: Rect,
     outer: Rect,
     tabs: &[TabSpan<ViewId>],
+    agent_tab: Option<(ViewId, Harness)>,
     focused: ViewId,
     colour: Color,
 ) {
@@ -2033,6 +2070,13 @@ fn draw_view_tabs(
             );
         }
         buffer.set_line(x, outer.y, &said, lit.width);
+        if let Some((id, harness)) = agent_tab
+            && id == span.id
+        {
+            buffer[(x, outer.y)]
+                .set_symbol(icons::harness(harness))
+                .set_fg(moonlight::TEXT);
+        }
     }
 }
 
@@ -2695,6 +2739,21 @@ impl Viewed {
     }
 
     #[must_use]
+    pub fn review_comments(&self) -> Option<&CommentBuffer> {
+        self.layout
+            .focused()
+            .and_then(|view| self.layout.reviews.get(&view))
+            .map(ReviewPane::local_comments)
+    }
+
+    pub fn set_review_comments(&mut self, comments: &CommentBuffer) {
+        assert!(self.layout.reviews.len() <= LAYOUT_VIEWS_MAX);
+        for pane in self.layout.reviews.values_mut() {
+            pane.set_local_comments(comments.clone());
+        }
+    }
+
+    #[must_use]
     pub fn review_findings_context(&self) -> ReviewFindingsContext {
         let Some(view) = self.layout.focused() else {
             return ReviewFindingsContext::None;
@@ -3275,7 +3334,12 @@ impl Viewed {
     }
 
     #[must_use]
-    pub fn key(&mut self, key: &KeyEvent, input: u64) -> (Heeded, ReviewAction) {
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        input: u64,
+        has_comment_capacity: bool,
+    ) -> (Heeded, ReviewAction) {
         let unselected = self.unselect();
         let plain = if unselected {
             Heeded::Changed
@@ -3408,7 +3472,9 @@ impl Viewed {
                 .layout
                 .reviews
                 .get_mut(&view)
-                .map_or(ReviewAction::None, |pane| pane.key(key));
+                .map_or(ReviewAction::None, |pane| {
+                    pane.key_with_capacity(key, has_comment_capacity)
+                });
             let heeded = if key.kind != KeyEventKind::Release || unselected {
                 Heeded::Changed
             } else {
@@ -4153,7 +4219,11 @@ mod tests {
         ];
         let project = ProjectId::of(2).unwrap();
         assert_eq!(colour_of(project), moonlight::MAUVE);
-        layout.worktree_tabs = Some(WorktreeTabs { project, tabs });
+        layout.worktree_tabs = Some(WorktreeTabs {
+            project,
+            tabs,
+            active_agent: None,
+        });
         layout.titles = [
             (terminal(11), "p1".to_owned()),
             (terminal(12), "p2".to_owned()),
@@ -4361,6 +4431,22 @@ mod tests {
             moonlight::MUTE,
             "a tab not focused is dim"
         );
+        let agent = Harness::Pi;
+        let original = row(&buffer, 1, 0, 20);
+        for (id, column) in [(11, 1), (12, 7)] {
+            buffer.reset();
+            layout.worktree_tabs.as_mut().unwrap().active_agent = Some((terminal(id), agent));
+            layout.draw(
+                Clean::of_empty(&mut buffer, Rect::new(0, 0, 20, 5)),
+                None,
+                None,
+            );
+            assert_eq!(buffer[(column, 1)].symbol(), icons::harness(agent));
+            assert_eq!(
+                row(&buffer, 1, 0, 20).replace(icons::harness(agent), " "),
+                original
+            );
+        }
         let down = mouse(MouseEventKind::Down(MouseButton::Left));
         assert_eq!(
             layout.moused(down, spot(1, 2), 20),
@@ -4376,6 +4462,68 @@ mod tests {
             layout.moused(down, spot(2, 3), 20),
             Moused::Focus(_)
         ));
+    }
+
+    #[test]
+    fn a_wheel_over_a_focused_dashboard_reaches_it_and_one_on_its_border_does_not() {
+        use show_response::laid::Shown as Said;
+        let mut layout = Layout::new(worktree(1), None);
+        let _ = layout.laid_out(
+            Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 30,
+                    rows: 9,
+                }),
+                views: vec![show_response::View {
+                    id: 11,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 30,
+                        rows: 9,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                }],
+                shown: Some(Said::Tiled(11)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let id = ViewId::of(11).unwrap();
+        let empty = dashboard::Work {
+            machines: Vec::new(),
+            github_budget: None,
+        };
+        let board = Board::new(
+            empty,
+            &crate::hardware::Poll::default(),
+            std::time::SystemTime::UNIX_EPOCH,
+        );
+        layout.dashboards.get_mut(&id).unwrap().show(board);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 10));
+        let _ = layout.draw(
+            Clean::of_empty(&mut buffer, Rect::new(0, 0, 30, 10)),
+            None,
+            None,
+        );
+        let unscrolled = layout.dashboards[&id].clone();
+        let wheel = mouse(MouseEventKind::ScrollDown);
+
+        for border in [spot(1, 4), spot(5, 0), spot(5, 29), spot(9, 4)] {
+            assert_eq!(layout.moused(wheel, border, 30), Moused::Nothing);
+            assert_eq!(
+                layout.dashboards[&id], unscrolled,
+                "a wheel on the border at {border:?} is not the dashboard's"
+            );
+        }
+        assert_eq!(layout.moused(wheel, spot(5, 4), 30), Moused::Nothing);
+        assert_ne!(
+            layout.dashboards[&id], unscrolled,
+            "a wheel inside the focused dashboard scrolls it"
+        );
     }
 
     #[test]
@@ -4645,9 +4793,33 @@ mod tests {
             Shows::Narrow(grapheme) | Shows::Wide(grapheme) => grapheme.as_str().as_ptr(),
             Shows::Blank => panic!("expected a grapheme"),
         };
+        let heap_line = |lead: &str, rest: &str| {
+            let mut glyphs = Vec::with_capacity(1 + rest.len());
+            glyphs.push(narrow(lead));
+            glyphs.extend(rest.chars().map(|it| narrow(&it.to_string())));
+            let columns = side(u16::try_from(glyphs.len()).unwrap());
+            Line::new(glyphs, Ending::Here, columns).unwrap()
+        };
+        let row0_lead = format!("a{}", "\u{0301}".repeat(12));
+        let row1_lead = format!("i{}", "\u{0301}".repeat(12));
+        let updated_lead = format!("Q{}", "\u{0301}".repeat(12));
         let mut layout = Layout::new(worktree(1), None);
         assert_eq!(layout.laid_out(laid(halves(), 11, false)), LaidOut::Shown);
-        let first = whole(1, &["abcdefgh", "ijklmnop"], None);
+        let size = frames::Size {
+            columns: side(8),
+            rows: side(2),
+        };
+        let first = Frame::new(
+            key(1),
+            size,
+            Rows::Whole(vec![
+                heap_line(&row0_lead, "bcdefgh"),
+                heap_line(&row1_lead, "jklmnop"),
+            ]),
+            None,
+            false,
+        )
+        .unwrap();
         let Rows::Whole(initial) = first.rows() else {
             unreachable!()
         };
@@ -4655,10 +4827,11 @@ mod tests {
         let row1_ptr = ptr_of(&initial[1].glyphs()[0].shows);
         layout.framed(first).unwrap();
         let screen = &layout.screens[&key(1)];
+        let row0_glyphs_ptr = screen.lines()[0].glyphs().as_ptr();
         assert_eq!(ptr_of(&screen.lines()[0].glyphs()[0].shows), row0_ptr);
         assert_eq!(ptr_of(&screen.lines()[1].glyphs()[0].shows), row1_ptr);
 
-        let updated = lines(&["QRSTUVWX"]).remove(0);
+        let updated = heap_line(&updated_lead, "RSTUVWX");
         let updated_ptr = ptr_of(&updated.glyphs()[0].shows);
         let cursor = Some(Cursor {
             row: 1,
@@ -4666,10 +4839,6 @@ mod tests {
             shape: frames::CursorShape::Bar,
             blinking: true,
         });
-        let size = frames::Size {
-            columns: side(8),
-            rows: side(2),
-        };
         let changed = Frame::new(
             key(1),
             size,
@@ -4679,6 +4848,11 @@ mod tests {
         );
         layout.framed(changed.unwrap()).unwrap();
         let screen = &layout.screens[&key(1)];
+        assert_eq!(
+            screen.lines()[0].glyphs().as_ptr(),
+            row0_glyphs_ptr,
+            "row 0 buffer stayed in place"
+        );
         assert_eq!(
             ptr_of(&screen.lines()[0].glyphs()[0].shows),
             row0_ptr,
@@ -4697,8 +4871,8 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(row(&buffer, 2, 1, 9), "abcdefgh");
-        assert_eq!(row(&buffer, 3, 1, 9), "QRSTUVWX");
+        assert_eq!(row(&buffer, 2, 1, 9), format!("{row0_lead}bcdefgh"));
+        assert_eq!(row(&buffer, 3, 1, 9), format!("{updated_lead}RSTUVWX"));
         assert_eq!(cursor_at, Some(Position::new(4, 3)));
     }
 
