@@ -2426,6 +2426,7 @@ message ListNeedsResponse {
 
 message TalkBriefRequest {
   On on = 1;
+  bool retry_failed = 2;
 }
 
 message TalkBriefResponse {
@@ -2433,6 +2434,7 @@ message TalkBriefResponse {
   optional google.protobuf.Timestamp briefed_at = 2;
   optional string brief = 3;
   bool preparing = 4;
+  optional string error = 5;
 }
 
 message NoteInputRequest {}

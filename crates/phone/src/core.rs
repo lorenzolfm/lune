@@ -521,6 +521,27 @@ impl Core {
         }
     }
 
+    async fn get_talk_brief(
+        &self,
+        on: Option<String>,
+        retry_failed: bool,
+    ) -> Result<TalkBrief, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::TalkBriefRequest {
+            on: self::on(on),
+            retry_failed,
+        };
+        self.on_runtime(async move {
+            let said = rpc
+                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+                    daemon.talk_brief(request).await
+                })
+                .await?;
+            Ok(said.map_or_else(TalkBrief::default, TalkBrief::of))
+        })
+        .await
+    }
+
     async fn changed(&self, on: Option<On>, change: Change) -> Result<(), Unanswered> {
         let rpc = self.rpc.clone();
         let request = api::ChangeProjectsRequest {
@@ -592,17 +613,11 @@ impl Core {
     }
 
     pub async fn talk_brief(&self, on: Option<String>) -> Result<TalkBrief, Unanswered> {
-        let rpc = self.rpc.clone();
-        let request = api::TalkBriefRequest { on: self::on(on) };
-        self.on_runtime(async move {
-            let said = rpc
-                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
-                    daemon.talk_brief(request).await
-                })
-                .await?;
-            Ok(said.map_or_else(TalkBrief::default, TalkBrief::of))
-        })
-        .await
+        self.get_talk_brief(on, false).await
+    }
+
+    pub async fn retry_talk_brief(&self, on: Option<String>) -> Result<TalkBrief, Unanswered> {
+        self.get_talk_brief(on, true).await
     }
 
     #[must_use]

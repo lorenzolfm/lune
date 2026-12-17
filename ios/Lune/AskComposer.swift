@@ -2,38 +2,59 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+struct LoadedBrief: Equatable {
+    let session: String?
+    let text: String
+    let briefedAt: Date?
+
+    init?(_ brief: TalkBrief) {
+        guard let text = brief.brief, !text.isEmpty else { return nil }
+        session = brief.session
+        self.text = text
+        briefedAt = brief.briefedAt
+    }
+}
+
+enum BriefRequest: Equatable {
+    case fetch
+    case retryFailed
+}
+
 enum BriefStatus: Equatable {
     case empty
-    case loading(existing: String?)
-    case preparing
-    case ready(String, preparing: Bool)
-    case failed(existing: String?, message: String)
+    case loading(existing: LoadedBrief?, request: BriefRequest, machine: String?)
+    case preparing(existing: LoadedBrief?)
+    case ready(LoadedBrief)
+    case failed(existing: LoadedBrief?, message: String, retry: BriefRequest = .fetch)
 
-    var text: String? {
+    var loaded: LoadedBrief? {
         switch self {
-        case .empty, .preparing: nil
-        case .loading(let existing), .failed(let existing, _): existing
-        case .ready(let text, _): text
+        case .empty: nil
+        case .loading(let existing, _, _), .preparing(let existing), .failed(let existing, _, _):
+            existing
+        case .ready(let loaded): loaded
         }
     }
 
     var isPreparing: Bool {
-        switch self {
-        case .preparing: true
-        case .ready(_, let preparing): preparing
-        case .empty, .loading, .failed: false
-        }
+        if case .preparing = self { return true }
+        return false
     }
 
     var isEmpty: Bool {
         self == .empty
     }
 
-    static func loaded(from brief: TalkBrief) -> BriefStatus {
-        if let text = brief.brief, !text.isEmpty {
-            return .ready(text, preparing: brief.preparing)
+    static func loaded(from brief: TalkBrief, existing: LoadedBrief?) -> BriefStatus {
+        let fresh = LoadedBrief(brief)
+        let retained = fresh ?? (existing?.session == brief.session ? existing : nil)
+        if brief.preparing {
+            return .preparing(existing: retained)
         }
-        return brief.preparing ? .preparing : .empty
+        if let error = brief.error {
+            return .failed(existing: retained, message: error, retry: .retryFailed)
+        }
+        return fresh.map(BriefStatus.ready) ?? .empty
     }
 }
 
@@ -42,11 +63,21 @@ struct TalkBriefContent: View {
     let retry: () -> Void
 
     var body: some View {
-        if let text = status.text {
+        if let loaded = status.loaded {
             Section {
-                Text(LocalizedStringKey(text)).textSelection(.enabled)
+                Text(LocalizedStringKey(loaded.text)).textSelection(.enabled)
             } header: {
-                Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+                AdaptiveRowHeader {
+                    Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+                } trailing: {
+                    if let briefedAt = loaded.briefedAt {
+                        Text(briefedAt, style: .relative)
+                            .textCase(nil)
+                            .font(.caption)
+                            .foregroundStyle(Palette.mute)
+                            .monospacedDigit()
+                    }
+                }
             }
         }
         switch status {
@@ -55,12 +86,12 @@ struct TalkBriefContent: View {
         case .loading:
             LabeledProgressView("Loading brief…")
                 .foregroundStyle(Palette.mute)
-        case .preparing, .ready(_, preparing: true):
+        case .preparing:
             LabeledProgressView("Preparing brief…")
                 .foregroundStyle(Palette.mute)
-        case .ready(_, preparing: false):
+        case .ready:
             EmptyView()
-        case .failed(_, let message):
+        case .failed(_, let message, _):
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     ErrorNotice(message)
