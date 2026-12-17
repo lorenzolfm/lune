@@ -14,75 +14,86 @@ struct ProjectView: View {
 
     var body: some View {
         let project = luned.project(at: seat)
-        MoonList {
+        Group {
             if let project {
-                if let why = project.holds.unlisted {
-                    Section {
-                        Label(why, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(Palette.mute)
-                    }
-                }
-                if let orchestrator = project.orchestrator {
-                    Section {
-                        ViewRow(view: orchestrator.view, failed: failedBinding)
-                    }
-                }
-                ForEach(project.holds.worktrees, id: \.id) { worktree in
-                    Section {
-                        ForEach(worktree.views, id: \.id) { view in
-                            ViewRow(view: view, failed: failedBinding)
+                MoonList {
+                    if let why = project.holds.unlisted {
+                        Section {
+                            Label(why, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(Palette.mute)
                         }
-                        if worktree.views.isEmpty {
-                            Text("No views").foregroundStyle(Palette.mute)
+                    }
+                    if let orchestrator = project.orchestrator {
+                        Section {
+                            ViewRow(view: orchestrator.view, failed: failedBinding)
                         }
-                    } header: {
-                        WorktreeHeader(
-                            worktree: worktree,
-                            ask: {
-                                asking = AskPlace(
-                                    machine: seat.machine, target: .folder(worktree.folder),
-                                    title: worktree.name)
-                            },
-                            flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { interactive in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                Task {
-                                    do {
-                                        let flow = try await luned.startFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            interactive: interactive)
-                                        if case .queued = flow.state {
-                                            alert = .queued(
-                                                flow.detail
-                                                    ?? "Flow queued until a running flow ends.")
+                    }
+                    ForEach(project.holds.worktrees, id: \.id) { worktree in
+                        Section {
+                            ForEach(worktree.views, id: \.id) { view in
+                                ViewRow(view: view, failed: failedBinding)
+                            }
+                            if worktree.views.isEmpty {
+                                ContentUnavailableView(
+                                    "No views open",
+                                    systemImage: "rectangle.on.rectangle.slash",
+                                    description: Text(
+                                        "Start an agent or open a terminal in this worktree."))
+                            }
+                        } header: {
+                            WorktreeHeader(
+                                worktree: worktree,
+                                ask: {
+                                    asking = AskPlace(
+                                        machine: seat.machine, target: .folder(worktree.folder),
+                                        title: worktree.name)
+                                },
+                                flowEnabled: !flowBusy.contains(worktree.id),
+                                startFlow: { interactive in
+                                    let (inserted, _) = flowBusy.insert(worktree.id)
+                                    precondition(inserted)
+                                    Task {
+                                        do {
+                                            let flow = try await luned.startFlow(
+                                                on: seat.machine, worktree: worktree.id,
+                                                interactive: interactive)
+                                            if case .queued = flow.state {
+                                                alert = .queued(
+                                                    flow.detail
+                                                        ?? "Flow queued until a running flow ends.")
+                                            }
+                                        } catch {
+                                            alert = .failed(reason(error))
                                         }
-                                    } catch {
-                                        alert = .failed(reason(error))
+                                        flowBusy.remove(worktree.id)
                                     }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
-                            controlFlow: { control in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                Task {
-                                    do {
-                                        try await luned.controlFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            control: control)
-                                    } catch {
-                                        alert = .failed(reason(error))
+                                },
+                                controlFlow: { control in
+                                    let (inserted, _) = flowBusy.insert(worktree.id)
+                                    precondition(inserted)
+                                    Task {
+                                        do {
+                                            try await luned.controlFlow(
+                                                on: seat.machine, worktree: worktree.id,
+                                                control: control)
+                                        } catch {
+                                            alert = .failed(reason(error))
+                                        }
+                                        flowBusy.remove(worktree.id)
                                     }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
-                            closes: !closings.contains(worktree.id),
-                            close: { closing = worktree })
+                                },
+                                closes: !closings.contains(worktree.id),
+                                close: { closing = worktree })
+                        }
                     }
                 }
             } else {
-                Text("luned no longer shows this project").foregroundStyle(Palette.mute)
+                ContentUnavailableView(
+                    "Project unavailable",
+                    systemImage: "folder.badge.questionmark",
+                    description: Text("This project is no longer available on \(seat.machine).")
+                )
+                .moonlit()
             }
         }
         .navigationTitle(project?.tag.name ?? "Project")

@@ -8,44 +8,46 @@ struct InboxView: View {
 
     var body: some View {
         NavigationStack {
-            InboxList(model: model, only: shown(in: model))
-                .moonlit()
-                .navigationTitle("Inbox")
-                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-                .toolbar {
-                    if model.machines.count > 1 {
-                        let machine = shown(in: model)
-                        Menu {
-                            Picker("Machine", selection: $only) {
-                                Text("Every machine").tag(String?.none)
-                                ForEach(model.machines, id: \.name) { machine in
-                                    Text(machine.name).tag(String?.some(machine.name))
-                                }
+            InboxList(model: model, only: shown(in: model)) {
+                only = nil
+            }
+            .moonlit()
+            .navigationTitle("Inbox")
+            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
+            .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
+            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+            .toolbar {
+                if model.machines.count > 1 {
+                    let machine = shown(in: model)
+                    Menu {
+                        Picker("Machine", selection: $only) {
+                            Text("Every machine").tag(String?.none)
+                            ForEach(model.machines, id: \.name) { machine in
+                                Text(machine.name).tag(String?.some(machine.name))
                             }
-                        } label: {
-                            Label(
-                                "Machine shown",
-                                systemImage: machine == nil
-                                    ? "line.3.horizontal.decrease.circle"
-                                    : "line.3.horizontal.decrease.circle.fill")
                         }
-                        .accessibilityValue(
-                            machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
+                    } label: {
+                        Label(
+                            "Machine shown",
+                            systemImage: machine == nil
+                                ? "line.3.horizontal.decrease.circle"
+                                : "line.3.horizontal.decrease.circle.fill")
                     }
-                    Button("Machines", systemImage: "desktopcomputer") { naming = true }
+                    .accessibilityValue(
+                        machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
                 }
-                .sheet(isPresented: $naming) {
-                    NavigationStack {
-                        MachineView()
-                            .toolbar {
-                                ToolbarItem(placement: .confirmationAction) {
-                                    Button("Done") { naming = false }
-                                }
+                Button("Machines", systemImage: "desktopcomputer") { naming = true }
+            }
+            .sheet(isPresented: $naming) {
+                NavigationStack {
+                    MachineView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { naming = false }
                             }
-                    }
+                        }
                 }
+            }
         }
     }
 
@@ -57,6 +59,8 @@ struct InboxView: View {
 private struct InboxList: View {
     let model: Model
     let only: String?
+    let clearFilter: () -> Void
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         let away = model.machines.filter { !$0.reached.isReached && shows($0.name) }
@@ -69,7 +73,10 @@ private struct InboxList: View {
                     ForEach(away, id: \.name) { machine in
                         VStack(alignment: .leading, spacing: 2) {
                             Label(machine.name, systemImage: "wifi.exclamationmark")
-                            ReachWords(reached: machine.reached).font(.subheadline)
+                            ReachWords(reached: machine.reached) {
+                                luned.reconnect(machine.at.via)
+                            }
+                            .font(.subheadline)
                         }
                     }
                 }
@@ -81,7 +88,20 @@ private struct InboxList: View {
             }
             Section("Waiting") {
                 if waiting.isEmpty {
-                    Text("No agent waits for you").foregroundStyle(Palette.mute)
+                    ContentUnavailableView {
+                        Label("No agents waiting", systemImage: "tray")
+                    } description: {
+                        if let only {
+                            Text("No agents on \(only) need your attention right now.")
+                        } else {
+                            Text("All watched agents are running or idle.")
+                        }
+                    } actions: {
+                        if only != nil {
+                            Button("Show every machine", action: clearFilter)
+                                .touchTarget()
+                        }
+                    }
                 }
                 ForEach(waiting, id: \.self) { AgentRow(agent: $0) }
             }
@@ -91,6 +111,7 @@ private struct InboxList: View {
                 }
             }
         }
+        .refreshable { await luned.refresh() }
     }
 
     private func shows(_ machine: String) -> Bool {

@@ -13,7 +13,11 @@ struct WorkView: View {
     var body: some View {
         MoonList {
             if let failed {
-                ErrorNotice(failed)
+                Section {
+                    ErrorNotice(failed) {
+                        Task { await load() }
+                    }
+                }
             }
             switch listing?.listed {
             case .work(let open, let shownPulls, let morePulls)?:

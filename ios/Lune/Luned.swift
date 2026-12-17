@@ -125,6 +125,16 @@ final class Luned {
         gather()
     }
 
+    func reconnect(_ host: String) {
+        guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
+        if case .watching(let core, _) = reaches[index].wire {
+            core.stop()
+        }
+        reaches[index] = reaching(host)
+        if watching { start(reaches[index]) }
+        gather()
+    }
+
     func unwatch() {
         watching = false
         watches += 1

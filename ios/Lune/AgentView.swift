@@ -32,17 +32,27 @@ struct AgentView: View {
                 }
             } else {
                 Section {
-                    Text("luned no longer shows this agent").foregroundStyle(Palette.mute)
+                    ContentUnavailableView(
+                        "Agent unavailable",
+                        systemImage: "person.crop.circle.badge.questionmark",
+                        description: Text(
+                            "This agent is no longer active on \(terminal.machine()).")
+                    )
                 }
             }
             if let unanswered {
                 Section {
-                    ErrorNotice(unanswered)
+                    ErrorNotice(
+                        unanswered,
+                        retry: { Task { await load() } },
+                        dismiss: { self.unanswered = nil })
                 }
             }
             if let unread {
                 Section {
-                    ErrorNotice(unread)
+                    ErrorNotice(unread) {
+                        Task { await load() }
+                    }
                 }
             }
             if let waiting {
