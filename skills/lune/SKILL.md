@@ -32,9 +32,12 @@ gh pr view          # the pull request of the branch you run on
 - "here", "this worktree", "this branch": the worktree you run in. "that PR":
   its pull request, or the one you were just talking about.
 - `lune agents` writes `terminal <id>` for an agent in a terminal of
-  lune-mux, and `-` for one in no terminal of lune's. No command takes the
-  id: it tells the agents apart, and yours is `$LUNE_MUX_TERMINAL`. It lists
-  this machine's agents alone: the sidebar shows the other machines'.
+  lune-mux, and `-` for one in no terminal of lune's. `lune term list` prints
+  every open terminal's `<id>@<made_at>` key, which `lune term` subcommands
+  accept via `--to <id>` or `--to <id>@<made_at>` (defaulting to
+  `$LUNE_MUX_TERMINAL` when run inside a lune terminal). `lune agents` lists
+  this machine's agents alone; pass `--on <machine>` to `lune term` to target
+  another machine watched by luned.
 - `lune agents` needs luned, which lune starts. Where none runs, it says
   so and exits 5.
 
@@ -53,6 +56,14 @@ lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
+lune term list [--on <machine>]
+lune term new [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
+lune term split [--right|--down] [--to <key>|--dir <dir>] [--name <name>] [--on <machine>] [-- <command>...]
+lune term close [--to <key>] [<key>] [--on <machine>]
+lune term rename <name> [--to <key>] [--on <machine>]
+lune term focus [--to <key>] [<key>] [--on <machine>]
+lune term send [--to <key>] [--key <key>...] [--enter] [--on <machine>] [<text>]
+lune term read [--to <key>] [<key>] [--full] [--on <machine>]
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
 lune journal note "<text>"
 lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machine>]
@@ -170,6 +181,22 @@ lune update [--mux]
   `lune forward ports [machine]` lists listening TCP ports detected inside remote
   terminals; `lune forward close <port|all>` stops forwards. In the TUI, `Forward`
   (`f`) opens the unified ports and forwards picker.
+- `term` controls any terminal managed by luned, locally or on a watched remote
+  machine with `--on <machine>`, without changing `lune ask`'s prompt checks.
+  `lune term list` prints each open terminal's `<id>@<made_at>` key, status,
+  `project/worktree`, and name. `lune term new` opens a new tab and `lune term
+  split` opens a `--right` (default) or `--down` split pane beside `--to` (or
+  `$LUNE_MUX_TERMINAL`), optionally naming it with `--name` and running a
+  command after `--`, and prints the new `<id>@<made_at>` key. Use `--dir` to
+  select a worktree by directory. With `--on`, give an absolute path on that
+  machine. Splitting requires an existing pane. `lune term rename`, `lune term
+  focus`, and `lune term close` update the canonical layout and sidebar.
+  `lune term send` accepts up to 64 events and 64 KiB of text. It sends text
+  first, then repeated `--key` values (such as `Enter`, `Escape`, `Ctrl+C`,
+  `Tab`, `Up`, `Down`, `Left`, `Right`), then an optional `--enter`. It reads
+  piped stdin when given no text, keys, or `--enter`. `lune term read` prints
+  the visible screen (or full scrollback with `--full`). Stale `<id>@<made_at>`
+  keys whose terminal was recreated are refused. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
   paused (with why), resumed, retried, taken over, aborted, landed and done, step
@@ -247,9 +274,10 @@ terminal instead.
 
 ## What the user does in lune
 
-Past what `start`, `review`, and `rebase` open, the worktrees `prune` deletes, and what
-`terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
-a worktree's row or a project, and only `start` and `review` take the user anywhere.
+Past what `start`, `review`, `rebase`, and `term` open, rename, focus, or close,
+the worktrees `prune` deletes, and what `terminate` ends and forgets, no command
+moves a terminal or renames or closes a worktree's row or a project, and only
+`start`, `review`, and `term focus` change what the TUI shows.
 The user does those in lune, whose which-key menu (`Space` in the sidebar —
 where `Esc` from Insert lands, opening the sidebar if collapsed — or in Normal
 on a view, review, diff panel or log) and two-step command palette (`Super k`)

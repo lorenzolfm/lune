@@ -98,6 +98,8 @@ impl std::fmt::Display for ReadyPrefix {
 pub const MUX_LISTENING: ReadyPrefix =
     ReadyPrefix::try_new("lune-mux: listening on ").expect("mux readiness prefix is valid");
 
+pub const MUX_PRESSED_MAX: usize = 64;
+
 pub const MUX_TERMINALS_MAX: usize = 1024;
 
 pub const MUX_ENV_VARS_MAX: usize = 32;

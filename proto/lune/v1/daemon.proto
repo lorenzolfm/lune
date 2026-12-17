@@ -75,6 +75,10 @@ service Daemon {
   rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
   rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
+  rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
+  rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
+  rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
+  rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
 }
 
 message On {
@@ -1150,6 +1154,7 @@ message ChangeProjectsRequest {
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
+    RenameByKey rename_by_key = 23;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1189,6 +1194,11 @@ message ChangeProjectsRequest {
 
   message RenameWorktree {
     fixed64 worktree = 1;
+    optional string to = 2;
+  }
+
+  message RenameByKey {
+    TerminalKey terminal = 1;
     optional string to = 2;
   }
 
@@ -2426,3 +2436,46 @@ message TalkBriefResponse {
 }
 
 message NoteInputRequest {}
+
+message OpenTerminalRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  Placement placement = 3;
+  TerminalKey beside_terminal = 4;
+  Opens opens = 5;
+  optional string name = 6;
+
+  enum Placement {
+    PLACEMENT_UNSPECIFIED = 0;
+    PLACEMENT_TAB = 1;
+    PLACEMENT_SPLIT_RIGHT = 2;
+    PLACEMENT_SPLIT_DOWN = 3;
+  }
+}
+
+message OpenTerminalResponse {
+  fixed64 view = 1;
+  TerminalKey terminal = 2;
+}
+
+message FocusViewRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+}
+
+message SendInputRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  repeated lune.mux.v1.Pressed pressed = 3;
+}
+
+message DumpTerminalRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  lune.mux.v1.Dumped dumped = 3;
+}
+
+message DumpTerminalResponse {
+  string text = 1;
+  lune.mux.v1.Size size = 2;
+}
