@@ -236,6 +236,10 @@ pub enum Command {
         folder: Dir,
         answer: Answering,
     },
+    FocusTerminal {
+        key: TerminalKey,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -256,6 +260,13 @@ pub enum Command {
         harness: Harness,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    OpenTerminal {
+        worktree: WorktreeId,
+        placement: TerminalPlacement,
+        opens: Opens,
+        name: Option<Name>,
+        answer: oneshot::Sender<Result<OpenedTerminal, String>>,
+    },
     MuxLooked {
         answer: oneshot::Sender<bool>,
     },
@@ -274,6 +285,21 @@ pub enum MergedRow {
     Ready,
     Gone,
     Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalPlacement {
+    Tab,
+    Split {
+        beside: Option<TerminalKey>,
+        towards: Towards,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenedTerminal {
+    pub view: ViewId,
+    pub key: TerminalKey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1223,6 +1249,9 @@ enum Opener {
         opened: crate::orchestrators::OpenedOrchestrator,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
+    Terminal {
+        answer: oneshot::Sender<Result<OpenedTerminal, String>>,
+    },
     Change(ChangeOpens, Answering),
 }
 
@@ -1269,7 +1298,12 @@ impl Restore {
 struct Aftercare {
     forget_home: bool,
     clear_resume: bool,
-    ran: Option<Ran>,
+    ran: Option<AftercareRan>,
+}
+
+enum AftercareRan {
+    Shell { folder: Dir },
+    Unrun { folder: Dir, line: Line },
 }
 
 enum Remaker {
@@ -1633,6 +1667,14 @@ impl Layouts {
                             None => Outcome::Untaken { opened: None },
                         })
                     }),
+                    Ask::RenameByKey { terminal, to } => {
+                        self.terminal_by_key(terminal).and_then(|id| {
+                            self.changed_opening(Change::RenameTerminal {
+                                terminal: id.view(),
+                                to,
+                            })
+                        })
+                    }
                     Ask::CloseView(key) => self.close_view(key),
                     Ask::ReviveView => self.revive_view(),
                     Ask::SleepView(view) => self.sleep_view(view),
@@ -1794,6 +1836,13 @@ impl Layouts {
                 let changing = self.close_merged_worktree(worktree, &folder);
                 self.changing(changing, answer);
             }
+            Command::FocusTerminal { key, answer } => {
+                let result = self
+                    .terminal_by_key(key)
+                    .map_err(Failed::said)
+                    .and_then(|id| self.focus_view(id.view()));
+                let _ = answer.send(result);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -1817,6 +1866,21 @@ impl Layouts {
                 Ok(OrchestratorOutcome::Opening { pending, opened }) => {
                     let opener = Opener::Orchestrator { opened, answer };
                     self.awaits_made(pending.call, OnMade::Open(pending.then, opener));
+                }
+                Err(why) => {
+                    let _ = answer.send(Err(why));
+                }
+            },
+            Command::OpenTerminal {
+                worktree,
+                placement,
+                opens,
+                name,
+                answer,
+            } => match self.open_terminal(worktree, placement, &opens, name) {
+                Ok(opening) => {
+                    let opener = Opener::Terminal { answer };
+                    self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
                 }
                 Err(why) => {
                     let _ = answer.send(Err(why));
@@ -2138,6 +2202,16 @@ impl Layouts {
             Opener::Orchestrator { opened, answer } => {
                 let _ = answer.send(made.map(|()| opened));
             }
+            Opener::Terminal { answer } => {
+                let result = made.map(|()| {
+                    let known = self.known.get(&terminal).expect("a made terminal is known");
+                    OpenedTerminal {
+                        view,
+                        key: known.key,
+                    }
+                });
+                let _ = answer.send(result);
+            }
             Opener::Change(ChangeOpens::Found(worktree), answer) => {
                 let said = match made {
                     Ok(()) => projects::Opened::View(view),
@@ -2283,9 +2357,16 @@ impl Layouts {
                 .say(format!("terminal {terminal}'s resume record: {why}"));
         }
         if let Some(ran) = ran {
-            let unkept = match ran.runs {
-                Runs::Unrun(_) => "line is not kept as unrun",
-                Runs::Shell | Runs::Command(_) | Runs::Agent { .. } => "shell state is not kept",
+            let (folder, runs, unkept) = match ran {
+                AftercareRan::Unrun { folder, line } => {
+                    (folder, Runs::Unrun(line), "line is not kept as unrun")
+                }
+                AftercareRan::Shell { folder } => (folder, Runs::Shell, "shell state is not kept"),
+            };
+            let ran = Ran {
+                terminal,
+                folder,
+                runs,
             };
             if let Err(why) = self.changed(Change::Ran(vec![ran])) {
                 self.troubles
@@ -3220,16 +3301,17 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
+    fn terminal_by_key(&self, key: TerminalKey) -> Result<TerminalViewId, Failed> {
+        self.known
+            .iter()
+            .find_map(|(&id, known)| (known.key == key).then_some(id))
+            .ok_or_else(|| Failed::Gone(format!("no view holds terminal {} made then", key.id)))
+    }
+
     fn close_view(&mut self, target: CloseTarget) -> Result<Changing, Failed> {
         match target {
             CloseTarget::Terminal(key) => {
-                let held = self.known.iter().find(|(_, known)| known.key == key);
-                let Some((&terminal, _)) = held else {
-                    let id = key.id;
-                    return Err(Failed::Gone(format!(
-                        "no view holds terminal {id} made then"
-                    )));
-                };
+                let terminal = self.terminal_by_key(key)?;
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
@@ -3515,6 +3597,64 @@ impl Layouts {
             env,
         };
         self.spawned_runs(terminal, &cwd, runs, inner)
+    }
+
+    fn open_terminal(
+        &mut self,
+        worktree: WorktreeId,
+        target_placement: TerminalPlacement,
+        opens: &Opens,
+        name: Option<Name>,
+    ) -> Result<Pending<MakeCall, Opening>, String> {
+        let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
+        let projects = self.kept()?;
+        let (project, found) = projects
+            .find(worktree)
+            .ok_or_else(|| format!("no worktree has the id {worktree}"))?;
+        let shown = self
+            .clients
+            .values()
+            .filter(|it| it.showing_worktree(worktree));
+        let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
+        let (focus, beside) = match target_placement {
+            TerminalPlacement::Tab => (arrival(found), BesideLaid::Tab),
+            TerminalPlacement::Split { beside, towards } => {
+                let view = match beside {
+                    Some(key) => self.terminal_by_key(key).map_err(Failed::said)?.view(),
+                    None => arrival(found).ok_or("the worktree has no view to split")?,
+                };
+                if !found.layout().holds(view) {
+                    return Err(format!("worktree {worktree} holds no view {view}"));
+                }
+                (Some(view), BesideLaid::Towards(towards))
+            }
+        };
+        let view = terminal.view();
+        let (placed, inner) = placement(found.layout(), focus, beside, view, size)?;
+        let home = project
+            .folder(worktree)
+            .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
+        let listed_cwd = focus
+            .and_then(|focus| projects.holding_terminal(focus))
+            .and_then(|(_, focused)| self.known.get(&focused.id()))
+            .and_then(|known| self.listed.get(&known.key))
+            .and_then(|listed| listed.cwd.as_ref().and_then(Cwd::folder).cloned())
+            .filter(|cwd| home.below(cwd).is_some());
+        let folder = listed_cwd.unwrap_or(home);
+        let cwd = folder.clone();
+        let made = Terminal::new(terminal, folder, opens.runs()).named(name);
+        self.changed(Change::Open {
+            worktree,
+            view: View::Terminal(made),
+            placed,
+            size,
+        })?;
+        assert_eq!(
+            self.layout(worktree).map(LayoutRef::last_focus),
+            Ok(Some(view))
+        );
+        self.focus_on(None, view);
+        self.spawned(terminal, &cwd, opens, inner)
     }
 
     fn is_orchestrator_live(&self, terminal: TerminalViewId) -> bool {
@@ -4848,79 +4988,26 @@ impl Layouts {
         }
 
         let cwd = folder.clone();
-        let mut reset_to_shell = false;
-        let own_shell = self.shell.clone();
-        let shell = || RunsOwned::Shell(own_shell.clone());
-        let (opened, restore) = match runs {
-            Runs::Shell => (shell(), None),
+        let opened = RunsOwned::Shell(self.shell.clone());
+        let restore = match runs {
+            Runs::Shell => None,
             Runs::Command(line) | Runs::Unrun(line) => {
-                let restore = if line.as_str().contains('\n') {
+                if line.as_str().contains('\n') {
                     let lines = format!("terminal {terminal}'s last command spans lines");
                     self.troubles
                         .say(format!("{lines}, and is kept, not typed"));
                     None
                 } else {
                     Some(Restore::Typing(line.clone()))
-                };
-                (shell(), restore)
-            }
-            Runs::Agent { harness, session } => {
-                let allowed = self.resume_store.unkept().is_none()
-                    && resume::allows_legacy_agent(
-                        &self.resume_config,
-                        *harness,
-                        session.as_str(),
-                        folder,
-                        resume::running_as_root(),
-                    );
-                if allowed {
-                    let plain = Ran {
-                        terminal,
-                        folder: folder.clone(),
-                        runs: Runs::Shell,
-                    };
-                    if let Err(why) = self.changed(Change::Ran(vec![plain])) {
-                        let program = escape_for_display(harness.program());
-                        log::say(&format!(
-                            "terminal {terminal}: not resuming saved program {program}, starting a shell (reason=store_unwritten: {why})"
-                        ));
-                        (shell(), None)
-                    } else {
-                        let args = vec![harness.resumes().to_owned(), session.as_str().to_owned()];
-                        let program = harness.program().to_owned();
-                        (
-                            RunsOwned::Command {
-                                program,
-                                args,
-                                env: MuxEnv::new(),
-                            },
-                            Some(Restore::Resuming),
-                        )
-                    }
-                } else {
-                    let program = escape_for_display(harness.program());
-                    log::say(&format!(
-                        "terminal {terminal}: not resuming saved program {program}, starting a shell (reason=not_trusted)"
-                    ));
-                    reset_to_shell = true;
-                    (shell(), None)
                 }
             }
         };
-        let ran = if reset_to_shell {
-            Some(Ran {
-                terminal,
+        let ran = match runs {
+            Runs::Command(line) => Some(AftercareRan::Unrun {
                 folder: folder.clone(),
-                runs: Runs::Shell,
-            })
-        } else if let Runs::Command(line) = runs {
-            Some(Ran {
-                terminal,
-                folder: folder.clone(),
-                runs: Runs::Unrun(line.clone()),
-            })
-        } else {
-            None
+                line: line.clone(),
+            }),
+            Runs::Shell | Runs::Unrun(_) => None,
         };
         let care = Aftercare {
             forget_home: changed_folder,
@@ -5020,10 +5107,8 @@ impl Layouts {
             },
         };
         let forget_home = changed_folder || spawn_folder != *folder;
-        let ran = (*runs != Runs::Shell).then_some(Ran {
-            terminal,
+        let ran = (*runs != Runs::Shell).then_some(AftercareRan::Shell {
             folder: spawn_folder,
-            runs: Runs::Shell,
         });
         let care = Aftercare {
             forget_home,
@@ -6358,10 +6443,8 @@ impl Layouts {
                     restoring.then.care.ran.is_none(),
                     "a terminal restored as a shell changes what it runs no more"
                 );
-                restoring.then.care.ran = Some(Ran {
-                    terminal,
+                restoring.then.care.ran = Some(AftercareRan::Shell {
                     folder: spawn_folder,
-                    runs: Runs::Shell,
                 });
             }
             return Ok(Revived::Later {

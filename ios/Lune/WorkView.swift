@@ -13,7 +13,7 @@ struct WorkView: View {
     var body: some View {
         MoonList {
             if let failed {
-                Text(failed).foregroundStyle(Palette.red)
+                ErrorNotice(failed)
             }
             switch listing?.listed {
             case .work(let open, let shownPulls, let morePulls)?:

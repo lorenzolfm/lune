@@ -57,7 +57,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(Palette.red)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
@@ -119,7 +119,7 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(explained.summary).foregroundStyle(Palette.red)
+                ErrorNotice(explained.summary)
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)
@@ -143,7 +143,7 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(Palette.mute)
+            .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Palette.lifted, in: Capsule())

@@ -25,13 +25,13 @@ pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{
     BARE, Bareness, CloneRoot, GIT, Listed, Spot, clone_root, porcelain, porcelain_git,
 };
+pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     Access, Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs,
-    Session, SplitAt, quoted,
+    SplitAt, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
-pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
 pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
@@ -1334,6 +1334,10 @@ pub enum Ask {
         from: TerminalKey,
     },
     CloseView(CloseTarget),
+    RenameByKey {
+        terminal: TerminalKey,
+        to: Option<Name>,
+    },
     ReviveView,
     SleepView(ViewId),
     WakeView(ViewId),
@@ -1499,6 +1503,13 @@ impl Ask {
                     }
                     (None, None) => Err("close_view: it names no view".to_owned()),
                 };
+            }
+            Asked::RenameByKey(asked::RenameByKey { terminal, to }) => {
+                let terminal = terminal.ok_or("terminal: it names no terminal")?;
+                return Ok(Ask::RenameByKey {
+                    terminal: TerminalKey::of(&terminal).map_err(field("terminal"))?,
+                    to: name(to).map_err(field("to"))?,
+                });
             }
             Asked::RenameTerminal(asked::RenameTerminal { terminal, to }) => {
                 Change::RenameTerminal {
