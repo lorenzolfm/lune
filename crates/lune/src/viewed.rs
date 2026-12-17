@@ -1142,9 +1142,7 @@ impl Layout {
         {
             self.pointer = Pointer::Free;
             self.visual = None;
-            if matches!(self.closing, Closing::Armed { .. }) {
-                self.closing = Closing::Unarmed;
-            }
+            self.disarm_close();
         }
         let empty = laid.is_empty();
         let review_ids: BTreeSet<ViewId> = laid
@@ -1190,6 +1188,9 @@ impl Layout {
             .is_some_and(|view| {
                 matches!(view.found, Found::Key { .. } | Found::Lost | Found::Looking)
             });
+        if focused_terminal {
+            self.disarm_close();
+        }
         if !focused_terminal || (focused_changed && self.awaiting.is_none()) {
             self.go_prefix = GoPrefix::Idle;
         }
@@ -6338,6 +6339,27 @@ diff --git a/src/lib.rs b/src/lib.rs
             Moused::Nothing,
             "clicking on lune's own host terminal does not hit an undrawn take-back button"
         );
+    }
+
+    #[test]
+    fn waking_disarms_a_pending_close_even_if_the_same_view_sleeps_again() {
+        use show_response::view::Found as Said;
+        let mut layout = Layout::new(worktree(1), None);
+        let sleeping = || {
+            let mut pane = view(11, (0, 0, 20, 4), None);
+            pane.found = Some(Said::Sleeping(show_response::view::Sleeping {
+                harness: luned::api::Harness::ClaudeCode.into(),
+            }));
+            laid(vec![pane], 11, false)
+        };
+        let d = KeyEvent::new(KeyCode::Char(CLOSE), KeyModifiers::NONE);
+        assert_eq!(layout.laid_out(sleeping()), LaidOut::Shown);
+        assert_eq!(layout.closes(&d, 1), None);
+        let live = laid(vec![view(11, (0, 0, 20, 4), Some(1))], 11, false);
+        assert_eq!(layout.laid_out(live), LaidOut::Shown);
+        assert_eq!(layout.laid_out(sleeping()), LaidOut::Shown);
+        assert_eq!(layout.closes(&d, 2), None);
+        assert_eq!(layout.closes(&d, 3), Some(terminal(11)));
     }
 
     #[test]

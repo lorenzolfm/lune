@@ -19,7 +19,7 @@ use lune_domain::flows::{FlowLabel, PauseReason};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Argv, Dir, Opens, ProjectId, Role, Used, ViewId};
-use lune_domain::projects::{Arranged, Grouped, ProjectName, WorktreeId};
+use lune_domain::projects::{Arranged, CloseTarget, Grouped, ProjectName, WorktreeId};
 use lune_domain::review_watch::{WATCHED_PRS_MAX, WatchedReviewRow};
 use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, Told};
 use lune_protocol::agent_status::AgentStatus;
@@ -4216,8 +4216,7 @@ enum ChordWait {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
-    View(ViewKey),
-    ViewById(ViewId),
+    View(CloseTarget),
     Worktree(WorktreeId),
 }
 
@@ -4230,12 +4229,8 @@ struct Closable {
 impl Closable {
     fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
         let closes = match focus {
-            Focus::View { view, .. } => Closes::View(view.view()),
-            Focus::Sleeping { view, .. } | Focus::NonTerminal { view, .. } => {
-                Closes::ViewById(*view)
-            }
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            Focus::Machine | Focus::Project(_) => return None,
+            _ => Closes::View(focus.close_target()?),
         };
         Some(Closable { spot, closes })
     }
@@ -4246,8 +4241,7 @@ impl Closable {
 
     fn action(&self) -> Action {
         let scope = match self.closes {
-            Closes::View(view) => Scope::View(view),
-            Closes::ViewById(view) => Scope::ViewById(view),
+            Closes::View(target) => Scope::from(target),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
         };
         scope.action()
@@ -4277,7 +4271,7 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) | Closes::ViewById(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
@@ -5539,6 +5533,12 @@ impl SidebarState {
 
     fn heard(&mut self, host: Host, wall: SystemTime) {
         self.shelve(&host);
+        if let Mode::Pending(Pending::Chord(Lead::Close(armed), _)) = self.modes.mode()
+            && let Some(Place::Sleeping(place)) = armed.spot.place()
+            && self.rest_at(&armed.spot.machine(), place) != Some(Rest::Asleep)
+        {
+            self.unpend();
+        }
         for shelf in &self.shelves {
             let Some(projects) = shelf.kept() else {
                 continue;
@@ -9759,6 +9759,12 @@ impl SidebarState {
         }
     }
 
+    fn rest_at(&self, machine: &Machine, place: &SleepingPlace) -> Option<Rest> {
+        let (_, known) = self.find_worktree(machine, place.worktree.worktree)?;
+        let sleeping = known.sleeping().find(|it| it.id == place.view)?;
+        Some(sleeping.rest)
+    }
+
     fn context_at(&self, machine: &Machine, place: Place, origin: Origin) -> Option<Context> {
         match place {
             Place::Session(session) => {
@@ -9787,6 +9793,10 @@ impl SidebarState {
             Place::Sleeping(place) => {
                 let project = self.project_target_of(machine, place.worktree.project.listed())?;
                 let worktree = self.worktree_row_of(machine, &place.worktree)?;
+                let rest = match origin {
+                    Origin::Views => Rest::Asleep,
+                    Origin::Sidebar => self.rest_at(machine, &place)?,
+                };
                 let watched = self.watched_pr_of(machine, &worktree);
                 Some(
                     Context::of_sleeping(
@@ -9794,6 +9804,7 @@ impl SidebarState {
                         project.dir,
                         worktree,
                         place.view,
+                        rest,
                         origin,
                     )
                     .with_watched_pr(watched),
@@ -18747,6 +18758,25 @@ mod tests {
 
         sidebar.hear(lost(three_views(), 1, 2));
         assert_eq!(lit_view(&sidebar), Some(3));
+    }
+
+    #[test]
+    fn a_waking_row_no_longer_offers_close_by_view_id() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jd");
+        assert_eq!(sidebar.holding(), Holding::Chord);
+        sidebar.hear(waking(three_views(), 1, 2));
+        assert_eq!(lit_view(&sidebar), Some(2));
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Nothing);
+        assert!(!sidebar.row_context().fits(Action::CloseTerminal));
+        sidebar.hear(three_views());
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), Asked::Nothing);
+        assert_eq!(sidebar.holding(), Holding::Chord);
     }
 
     #[test]

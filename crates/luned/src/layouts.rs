@@ -3303,12 +3303,17 @@ impl Layouts {
                 let Some((_, held)) = projects.holding_view(view) else {
                     return Err(Failed::Gone(format!("no layout holds the view {view}")));
                 };
-                if let Some(terminal) = held.terminal()
-                    && !self.is_asleep(terminal.id())
-                {
-                    return Err(Failed::Refused(format!(
-                        "view {view} is a terminal; close it by its terminal key"
-                    )));
+                if let Some(terminal) = held.terminal().map(Terminal::id) {
+                    if !self.is_asleep(terminal) {
+                        return Err(Failed::Refused(format!(
+                            "view {view} is a terminal; close it by its terminal key"
+                        )));
+                    }
+                    if self.awaiting.closes(terminal) {
+                        return Err(Failed::Stale(format!(
+                            "terminal {terminal} is already closing"
+                        )));
+                    }
                 }
                 self.close_now(view, Recall::Kept)?;
                 Ok(Changing::Done(Outcome::Done))
@@ -4155,10 +4160,10 @@ impl Layouts {
         self.store.relaid(relaid).map_err(Failed::said)
     }
 
-    fn followed(&mut self, change: Change) -> Result<(), String> {
+    fn followed(&mut self, change: Change) -> Result<(), Failed> {
         let before = self.worktree_folders();
         let before_clones = self.clone_roots();
-        if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
+        if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         self.untrust_dropped(&before, &before_clones);
@@ -5690,7 +5695,10 @@ impl Layouts {
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
         let forgotten = matches!(recalled, Recalled::Forgotten);
-        if let Some(why) = self.store.followed(Change::Close { view })? {
+        let close = Change::Close { view };
+        if heir.is_none() {
+            self.followed(close)?;
+        } else if let Some(why) = self.store.followed(close)? {
             self.unwritten(&why);
         }
         if let Recalled::Kept(snapshot) = recalled {
@@ -5992,7 +6000,9 @@ impl Layouts {
         why: &str,
     ) -> ReviveFailure {
         let unopened = match self.holding(terminal) {
-            Holding::Held => self.followed(Change::Unopen { terminal }),
+            Holding::Held => self
+                .followed(Change::Unopen { terminal })
+                .map_err(Failed::said),
             Holding::Unheld => Ok(()),
             Holding::Unkept(why) => Err(why),
         };
@@ -9987,6 +9997,98 @@ mod tests {
             .map(Terminal::id)
             .collect();
         assert_eq!(remaining, [original]);
+    }
+
+    fn sleeping_worktree(scratch: &Path) -> (Layouts, WorktreeId, ViewId) {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = core::start(core::Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(Dir::parse("/w").unwrap(), listed, Some(branch));
+        let made = layouts
+            .store
+            .change(Change::Start { spot, name: None })
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("starting in a clone makes a worktree: {made:?}");
+        };
+        let view = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .id()
+            .view();
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(view, asleep).unwrap();
+        (layouts, worktree, view)
+    }
+
+    #[test]
+    fn closing_the_last_sleeping_view_removes_only_its_worktree_trust() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let (mut layouts, worktree, view) = sleeping_worktree(home);
+        let config = home.join(".claude.json");
+        layouts.trust = crate::trust::TrustStore::for_test(
+            home.join("agy"),
+            home.join(".claude"),
+            config.clone(),
+            home.join("marker"),
+            None,
+        );
+        std::fs::write(&config, r#"{"projects":{"/w/topic":{},"/w/other":{}}}"#).unwrap();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Ok(Changing::Done(Outcome::Done))
+        ));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(kept["projects"], serde_json::json!({"/w/other": {}}));
+    }
+
+    #[test]
+    fn a_sleeping_view_cannot_leave_a_worktree_that_is_already_closing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, view) = sleeping_worktree(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree,
+                seen: BTreeSet::from([view]),
+            },
+            answer,
+        });
+        let (&call, _) = layouts.awaiting.shutting.first_key_value().unwrap();
+        let revision = layouts.store.revision();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Err(Failed::Stale(_))
+        ));
+        assert_eq!(layouts.store.revision(), revision);
+        assert!(layouts.sleep_store.contains(view));
+        layouts.heard_answer(Answer::Shut(call, Closed::All(vec![false])));
+        result.try_recv().unwrap().unwrap();
+        assert!(!layouts.sleep_store.contains(view));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        assert_eq!(layouts.closed_views.len(), 1);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::fmt;
 
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{CloseTarget, ProjectId, ViewId, WorktreeId};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::unread::Unplaced;
 use luned::api::Agent;
@@ -19,6 +19,15 @@ pub enum Scope {
     ViewById(ViewId),
     Worktree(WorktreeId),
     Project,
+}
+
+impl From<CloseTarget> for Scope {
+    fn from(target: CloseTarget) -> Self {
+        match target {
+            CloseTarget::Terminal(key) => Self::View(ViewKey::of(key)),
+            CloseTarget::ViewById(view) => Self::ViewById(view),
+        }
+    }
 }
 
 impl Scope {

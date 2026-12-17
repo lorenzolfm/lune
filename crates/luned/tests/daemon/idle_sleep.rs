@@ -20,7 +20,7 @@ use crate::agents::file_of_pid;
 use crate::host::{Host, PATIENT, folder_in};
 use crate::own::Owned;
 use crate::projects::asked;
-use crate::starts::{NORMAL, UNSHOWN, Window, mode, projects_of, shown, work_in};
+use crate::starts::{NORMAL, UNSHOWN, Window, in_sidebar, mode, projects_of, shown, work_in};
 
 const CLAUDE_UUID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
 const AGY_UUID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
@@ -675,21 +675,31 @@ fn wait_for_codex_resume(owned: &Owned, key: TerminalKey) {
     });
 }
 
-fn close_sleeping_worktree(before_sleep: &str, keys: &str) {
+#[derive(Clone, Copy)]
+enum CloseFrom {
+    FoldedWorktree,
+    SidebarView,
+    Pane,
+}
+
+fn close_sleeping_worktree(from: CloseFrom) {
     let owned = Owned::new();
     let resumed_args = install_codex(&owned);
     let dir = work_in(&owned, "work");
     let mut window = Window::open(&owned.host, &dir, &[]);
     window.seated("work/main");
     let work = eventually("first terminal opens", || shown(&owned, &dir.path));
-    let terminal = &work.terminals[0];
+    let [terminal] = work.terminals.as_slice() else {
+        panic!("the worktree starts with a single terminal");
+    };
     let Some(terminal::Found::Key(key)) = terminal.found else {
         panic!("the first terminal is live");
     };
     window.send("codex --model o3\r");
     wait_for_codex_resume(&owned, key);
-    if !before_sleep.is_empty() {
-        window.send(before_sleep);
+    let sidebar = matches!(from, CloseFrom::FoldedWorktree | CloseFrom::SidebarView);
+    if sidebar {
+        window.send(NORMAL);
         window.spot_of(&mode("NORMAL"));
     }
     asked(
@@ -702,7 +712,23 @@ fn close_sleeping_worktree(before_sleep: &str, keys: &str) {
         mux_has_no_terminals(&owned).then_some(())
     });
 
-    window.send(keys);
+    if sidebar {
+        eventually_or_stalled(
+            "the sleeping Codex row appears in the sidebar",
+            || {
+                window.screen().iter().find_map(|line| {
+                    let row = in_sidebar(line);
+                    (row.contains('☾') && row.contains("codex")).then_some(())
+                })
+            },
+            || window.screen().join("\n"),
+        );
+    }
+    window.send(match from {
+        CloseFrom::FoldedWorktree => "Ghdd",
+        CloseFrom::SidebarView => "Gdd",
+        CloseFrom::Pane => "dd",
+    });
     eventually_or_stalled(
         "the sleeping worktree closes",
         || {
@@ -712,22 +738,25 @@ fn close_sleeping_worktree(before_sleep: &str, keys: &str) {
         },
         || window.screen().join("\n"),
     );
-    assert!(!resumed_args.exists(), "closing must not wake the agent");
+    assert!(
+        !resumed_args.try_exists().unwrap(),
+        "closing must not wake the agent"
+    );
 }
 
 #[test]
 fn d_d_closes_a_folded_worktree_with_a_sleeping_agent() {
-    close_sleeping_worktree(NORMAL, "Ghdd");
+    close_sleeping_worktree(CloseFrom::FoldedWorktree);
 }
 
 #[test]
 fn d_d_closes_a_worktree_from_its_only_sleeping_view() {
-    close_sleeping_worktree(NORMAL, "Gdd");
+    close_sleeping_worktree(CloseFrom::SidebarView);
 }
 
 #[test]
 fn d_d_closes_the_focused_sleeping_pane() {
-    close_sleeping_worktree("", "dd");
+    close_sleeping_worktree(CloseFrom::Pane);
 }
 
 #[test]
