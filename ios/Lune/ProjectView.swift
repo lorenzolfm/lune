@@ -45,8 +45,7 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { startFlow(in: worktree, interactive: $0) },
-                            controlFlow: { controlFlow(in: worktree, $0) },
+                            performFlow: { performFlow($0, in: worktree) },
                             closes: !closings.contains(worktree.id),
                             close: { closing = worktree })
                     }
@@ -103,36 +102,39 @@ struct ProjectView: View {
         .sensoryCue(sensory)
     }
 
-    private func startFlow(in worktree: Worktree, interactive: Bool) {
-        let (inserted, _) = flowBusy.insert(worktree.id)
-        precondition(inserted)
-        sensory.fire(.impact(weight: .light))
+    private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        let id = worktree.id
+        guard flowBusy.insert(id).inserted else { return }
+        switch action {
+        case .start:
+            assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
+            sensory.fire(.impact(weight: .light))
+        case .control(let control):
+            assert(
+                worktree.flow.active?.controls.contains(control) == true,
+                "the worktree must offer this control")
+            sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
+        }
         Task {
+            defer {
+                let removed = flowBusy.remove(id)
+                assert(
+                    removed != nil, "the worktree must stay busy until the flow request finishes")
+            }
             do {
-                let flow = try await luned.startFlow(
-                    on: seat.machine, worktree: worktree.id, interactive: interactive)
-                if case .queued = flow.state {
-                    alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                switch action {
+                case .start(let interactive):
+                    let flow = try await luned.startFlow(
+                        on: seat.machine, worktree: id, interactive: interactive)
+                    if case .queued = flow.state {
+                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                    }
+                case .control(let control):
+                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
                 }
             } catch {
                 fail(reason(error))
             }
-            flowBusy.remove(worktree.id)
-        }
-    }
-
-    private func controlFlow(in worktree: Worktree, _ control: FlowControl) {
-        let (inserted, _) = flowBusy.insert(worktree.id)
-        precondition(inserted)
-        sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
-        Task {
-            do {
-                try await luned.controlFlow(
-                    on: seat.machine, worktree: worktree.id, control: control)
-            } catch {
-                fail(reason(error))
-            }
-            flowBusy.remove(worktree.id)
         }
     }
 
@@ -184,12 +186,16 @@ private enum ProjectAlert {
     }
 }
 
+private enum ProjectFlowAction {
+    case start(interactive: Bool)
+    case control(FlowControl)
+}
+
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
     let flowEnabled: Bool
-    let startFlow: (Bool) -> Void
-    let controlFlow: (FlowControl) -> Void
+    let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
 
@@ -233,7 +239,7 @@ private struct WorktreeHeader: View {
                                 systemImage: control.systemImage,
                                 role: control.isDestructive ? .destructive : nil
                             ) {
-                                controlFlow(control)
+                                performFlow(.control(control))
                             }
                             .disabled(!flowEnabled)
                         }
@@ -242,11 +248,11 @@ private struct WorktreeHeader: View {
                 if worktree.flow.canStartNew {
                     Section("Flow") {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
-                            startFlow(false)
+                            performFlow(.start(interactive: false))
                         }
                         .disabled(!flowEnabled)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                            startFlow(true)
+                            performFlow(.start(interactive: true))
                         }
                         .disabled(!flowEnabled)
                     }
