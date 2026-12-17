@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
@@ -320,6 +321,27 @@ enum StepDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FindingAnchorCacheKey {
+    diff_revision: NonZeroU64,
+    active_layout: ActiveLayout,
+    findings_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommentAnchorCacheKey {
+    diff_revision: NonZeroU64,
+    active_layout: ActiveLayout,
+    comments_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RibbonCellCacheKey {
+    diff_revision: NonZeroU64,
+    first_row: usize,
+    span_rows: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DisplayCacheKey {
     diff_revision: NonZeroU64,
     active_layout: ActiveLayout,
@@ -330,8 +352,6 @@ struct DisplayCacheKey {
 
 #[derive(Clone, Debug, Default)]
 struct DisplayPlan {
-    anchors: Vec<FindingAnchor>,
-    comment_anchors: Vec<FindingAnchor>,
     rows: Vec<DisplayRow>,
     boxes: Vec<RenderedBox>,
     diff_to_display: Vec<usize>,
@@ -349,8 +369,11 @@ pub struct ReviewPane {
     display_scroll: usize,
     last_area: Rect,
     tree_scroll: usize,
+    cached_finding_anchors: Option<(FindingAnchorCacheKey, Vec<FindingAnchor>)>,
+    cached_comment_anchors: Option<(CommentAnchorCacheKey, Vec<FindingAnchor>)>,
     cached_plan: Option<(DisplayCacheKey, DisplayPlan)>,
     cached_ribbon: Option<(RibbonCacheKey, Option<Arc<RibbonImage>>)>,
+    cached_ribbon_cells: Option<(RibbonCellCacheKey, RibbonBatch)>,
 }
 
 impl ReviewPane {
@@ -366,8 +389,11 @@ impl ReviewPane {
             display_scroll: 0,
             last_area: Rect::default(),
             tree_scroll: 0,
+            cached_finding_anchors: None,
+            cached_comment_anchors: None,
             cached_plan: None,
             cached_ribbon: None,
+            cached_ribbon_cells: None,
         }
     }
 
@@ -382,14 +408,27 @@ impl ReviewPane {
                 self.local_editor = None;
             }
             self.local_comments = comments;
-            self.invalidate_plan();
+            self.invalidate_local_comments();
         }
     }
 
-    fn invalidate_plan(&mut self) {
+    fn invalidate_findings(&mut self) {
         self.findings_revision = self.findings_revision.wrapping_add(1);
+        self.cached_finding_anchors = None;
+        self.cached_plan = None;
+    }
+
+    fn invalidate_local_comments(&mut self) {
+        self.cached_comment_anchors = None;
+        self.cached_plan = None;
+    }
+
+    fn invalidate_diff(&mut self) {
+        self.cached_finding_anchors = None;
+        self.cached_comment_anchors = None;
         self.cached_plan = None;
         self.cached_ribbon = None;
+        self.cached_ribbon_cells = None;
     }
 
     #[must_use]
@@ -414,8 +453,7 @@ impl ReviewPane {
         }
         match response {
             Ok(diff) => {
-                self.cached_ribbon = None;
-                self.cached_plan = None;
+                self.invalidate_diff();
                 let head_changed = self.head_oid != diff.head_oid;
                 self.head_oid.clone_from(&diff.head_oid);
                 if head_changed {
@@ -536,7 +574,7 @@ impl ReviewPane {
                     state.loaded.report = report;
                     state.loaded.pr_summary = pr_summary;
                 }
-                self.invalidate_plan();
+                self.invalidate_findings();
                 if mutation.keep_visible && !self.last_area.is_empty() {
                     let (_, diff_area, _) = self.sync_geometry(self.last_area);
                     self.keep_display_visible(diff_area, None);
@@ -567,7 +605,7 @@ impl ReviewPane {
                         state.editor = Some(*editor);
                     }
                 }
-                self.invalidate_plan();
+                self.invalidate_findings();
                 if mutation.keep_visible && !self.last_area.is_empty() {
                     let (_, diff_area, _) = self.sync_geometry(self.last_area);
                     self.keep_display_visible(diff_area, None);
@@ -614,7 +652,7 @@ impl ReviewPane {
         {
             state.selected_finding = None;
         }
-        self.invalidate_plan();
+        self.invalidate_findings();
         true
     }
 
@@ -625,7 +663,7 @@ impl ReviewPane {
         }
         self.findings = FindingsState::Unavailable(reason);
         self.display_scroll = 0;
-        self.invalidate_plan();
+        self.invalidate_findings();
         true
     }
 
@@ -654,7 +692,7 @@ impl ReviewPane {
                 self.findings = FindingsState::Absent;
                 self.display_scroll = 0;
                 if had {
-                    self.invalidate_plan();
+                    self.invalidate_findings();
                 }
                 had
             }
@@ -664,7 +702,7 @@ impl ReviewPane {
                     head_oid,
                     error,
                 };
-                self.invalidate_plan();
+                self.invalidate_findings();
                 true
             }
             LoadOutcome::Loaded(loaded) => {
@@ -688,7 +726,7 @@ impl ReviewPane {
                     selected_finding,
                     editor,
                 }));
-                self.invalidate_plan();
+                self.invalidate_findings();
                 true
             }
         }
@@ -1049,7 +1087,7 @@ impl ReviewPane {
                 CommentOutcome::Cancel => self.local_editor = None,
                 CommentOutcome::Changed => {
                     self.local_editor = None;
-                    self.invalidate_plan();
+                    self.invalidate_local_comments();
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
@@ -1273,16 +1311,26 @@ impl ReviewPane {
         None
     }
 
-    fn current_local_anchors(&self, viewer: &Viewer) -> Vec<FindingAnchor> {
-        if let PaneState::Loaded { revision, .. } = &self.state
-            && let Some((key, plan)) = &self.cached_plan
-            && key.diff_revision == *revision
-            && key.active_layout == viewer.active_layout()
-            && key.comments_revision == self.local_comments.revision()
-        {
-            return plan.comment_anchors.clone();
+    fn current_local_anchors(&self, viewer: &Viewer) -> Cow<'_, [FindingAnchor]> {
+        if self.local_comments.is_empty() {
+            return Cow::Borrowed(&[]);
         }
-        anchor_local_comments(viewer, self.local_comments.comments())
+        if let PaneState::Loaded { revision, .. } = &self.state {
+            let key = CommentAnchorCacheKey {
+                diff_revision: *revision,
+                active_layout: viewer.active_layout(),
+                comments_revision: self.local_comments.revision(),
+            };
+            if let Some((cached_key, anchors)) = &self.cached_comment_anchors
+                && *cached_key == key
+            {
+                return Cow::Borrowed(anchors.as_slice());
+            }
+        }
+        Cow::Owned(anchor_local_comments(
+            viewer,
+            self.local_comments.comments(),
+        ))
     }
 
     fn open_edit_local_comment_at_cursor(&mut self) -> bool {
@@ -1303,7 +1351,7 @@ impl ReviewPane {
         if !self.local_comments.delete(id) {
             return false;
         }
-        self.invalidate_plan();
+        self.invalidate_local_comments();
         if !body.is_empty() {
             self.keep_display_visible(body, None);
         }
@@ -1331,9 +1379,11 @@ impl ReviewPane {
         if loaded.is_none() && self.local_comments.is_empty() {
             return None;
         }
+        let diff_revision = *revision;
+        let active_layout = viewer.active_layout();
         let key = DisplayCacheKey {
-            diff_revision: *revision,
-            active_layout: viewer.active_layout(),
+            diff_revision,
+            active_layout,
             diff_width,
             findings_revision: self.findings_revision,
             comments_revision: self.local_comments.revision(),
@@ -1343,22 +1393,81 @@ impl ReviewPane {
             .as_ref()
             .is_some_and(|(cached_key, _)| *cached_key == key);
         if !hit {
-            let plan = build_display_plan(viewer, loaded, &self.local_comments, diff_width);
+            let findings = loaded.map_or(&[][..], |it| it.report.findings());
+            let finding_anchors = if findings.is_empty() {
+                &[][..]
+            } else {
+                let anchor_key = FindingAnchorCacheKey {
+                    diff_revision,
+                    active_layout,
+                    findings_revision: self.findings_revision,
+                };
+                let anchor_hit = self
+                    .cached_finding_anchors
+                    .as_ref()
+                    .is_some_and(|(cached_key, _)| *cached_key == anchor_key);
+                if !anchor_hit {
+                    let anchors = anchor_findings(viewer, findings);
+                    self.cached_finding_anchors = Some((anchor_key, anchors));
+                }
+                self.cached_finding_anchors
+                    .as_ref()
+                    .map_or(&[][..], |(_, anchors)| anchors.as_slice())
+            };
+            let comment_anchors = if self.local_comments.is_empty() {
+                &[][..]
+            } else {
+                let comment_key = CommentAnchorCacheKey {
+                    diff_revision,
+                    active_layout,
+                    comments_revision: self.local_comments.revision(),
+                };
+                let comment_hit = self
+                    .cached_comment_anchors
+                    .as_ref()
+                    .is_some_and(|(cached_key, _)| *cached_key == comment_key);
+                if !comment_hit {
+                    let anchors = anchor_local_comments(viewer, self.local_comments.comments());
+                    self.cached_comment_anchors = Some((comment_key, anchors));
+                }
+                self.cached_comment_anchors
+                    .as_ref()
+                    .map_or(&[][..], |(_, anchors)| anchors.as_slice())
+            };
+            let plan = build_display_plan(
+                viewer,
+                loaded,
+                &self.local_comments,
+                finding_anchors,
+                comment_anchors,
+                diff_width,
+            );
             self.cached_plan = Some((key, plan));
         }
         self.cached_plan.as_ref().map(|(_, plan)| plan)
     }
 
-    fn current_anchors(&self, viewer: &Viewer, loaded: &LoadedFindings) -> Vec<FindingAnchor> {
-        if let PaneState::Loaded { revision, .. } = &self.state
-            && let Some((key, plan)) = &self.cached_plan
-            && key.diff_revision == *revision
-            && key.active_layout == viewer.active_layout()
-            && key.findings_revision == self.findings_revision
-        {
-            return plan.anchors.clone();
+    fn current_anchors(
+        &self,
+        viewer: &Viewer,
+        loaded: &LoadedFindings,
+    ) -> Cow<'_, [FindingAnchor]> {
+        if loaded.report.findings().is_empty() {
+            return Cow::Borrowed(&[]);
         }
-        anchor_findings(viewer, loaded.report.findings())
+        if let PaneState::Loaded { revision, .. } = &self.state {
+            let key = FindingAnchorCacheKey {
+                diff_revision: *revision,
+                active_layout: viewer.active_layout(),
+                findings_revision: self.findings_revision,
+            };
+            if let Some((cached_key, anchors)) = &self.cached_finding_anchors
+                && *cached_key == key
+            {
+                return Cow::Borrowed(anchors.as_slice());
+            }
+        }
+        Cow::Owned(anchor_findings(viewer, loaded.report.findings()))
     }
 
     fn current_finding_id(&self) -> Option<FindingId> {
@@ -1502,7 +1611,11 @@ impl ReviewPane {
             return;
         }
         let viewport = usize::from(body.height).max(1);
-        let Some(plan) = self.ensure_display_plan(body.width) else {
+        if self.ensure_display_plan(body.width).is_none() {
+            self.display_scroll = viewer_scroll;
+            return;
+        }
+        let Some((_, plan)) = &self.cached_plan else {
             self.display_scroll = viewer_scroll;
             return;
         };
@@ -1510,6 +1623,10 @@ impl ReviewPane {
             self.display_scroll = viewer_scroll;
             return;
         }
+        let comment_anchors = self
+            .cached_comment_anchors
+            .as_ref()
+            .map_or(&[][..], |(_, anchors)| anchors.as_slice());
         let (focus_start, focus_end) = if let Some(idx) = focus_finding
             && let Some((box_start, box_end)) = plan.finding_box_span.get(idx).copied().flatten()
         {
@@ -1520,8 +1637,7 @@ impl ReviewPane {
                 .map_or(box_start, |d| d.min(box_start));
             (diff_start, box_end.saturating_sub(1).max(diff_start))
         } else if let Some(&disp) = plan.diff_to_display.get(cursor) {
-            let end = if plan
-                .comment_anchors
+            let end = if comment_anchors
                 .iter()
                 .any(|anchor| anchor.diff_row() == Some(cursor))
             {
@@ -1625,9 +1741,10 @@ impl ReviewPane {
                             Some(DisplayRow::CommentBox { box_index, .. }) => {
                                 match plan.boxes[box_index].content {
                                     BoxContent::Finding(idx) => Some(Err(idx)),
-                                    BoxContent::LocalComment(idx) => plan
-                                        .comment_anchors
-                                        .get(idx)
+                                    BoxContent::LocalComment(idx) => self
+                                        .cached_comment_anchors
+                                        .as_ref()
+                                        .and_then(|(_, anchors)| anchors.get(idx))
                                         .and_then(|a| a.diff_row())
                                         .map(Ok),
                                 }
@@ -1859,16 +1976,23 @@ impl ReviewPane {
                         }
                         _ => (None, None),
                     };
+                    let comment_anchors = self
+                        .cached_comment_anchors
+                        .as_ref()
+                        .map_or(&[][..], |(_, anchors)| anchors.as_slice());
                     draw_with_comment_boxes(
                         buffer,
                         diff_area,
                         viewer,
+                        *revision,
                         loaded_findings,
                         &self.local_comments,
+                        comment_anchors,
                         plan,
                         self.display_scroll,
                         selected_finding,
                         focused,
+                        &mut self.cached_ribbon_cells,
                     );
                     None
                 } else {
@@ -1881,6 +2005,7 @@ impl ReviewPane {
                             focused,
                             kitty_target,
                             &mut self.cached_ribbon,
+                            &mut self.cached_ribbon_cells,
                         ),
                         ActiveLayout::Unified => {
                             draw_unified(buffer, diff_area, viewer, focused);
@@ -1893,9 +2018,9 @@ impl ReviewPane {
 
         if has_selected_strip && let Some((idx, finding)) = self.selected_non_box_finding() {
             let off_diff = self
-                .cached_plan
+                .cached_finding_anchors
                 .as_ref()
-                .and_then(|(_, plan)| plan.anchors.get(idx))
+                .and_then(|(_, anchors)| anchors.get(idx))
                 .is_some_and(|anchor| anchor.is_out_of_diff());
             let strip_area = Rect::new(area.x, footer_y.saturating_sub(1), area.width, 1);
             draw_selected_finding_strip(buffer, strip_area, finding, off_diff);
@@ -2204,20 +2329,12 @@ fn build_display_plan(
     viewer: &Viewer,
     loaded: Option<&LoadedFindings>,
     local_comments: &CommentBuffer,
+    anchors: &[FindingAnchor],
+    comment_anchors: &[FindingAnchor],
     diff_width: u16,
 ) -> DisplayPlan {
     let findings = loaded.map_or(&[][..], |it| it.report.findings());
-    let anchors = if findings.is_empty() {
-        Vec::new()
-    } else {
-        anchor_findings(viewer, findings)
-    };
     assert_eq!(anchors.len(), findings.len());
-    let comment_anchors = if local_comments.is_empty() {
-        Vec::new()
-    } else {
-        anchor_local_comments(viewer, local_comments.comments())
-    };
     assert_eq!(comment_anchors.len(), local_comments.len());
     let inner_cols = comment_box_text_cols(diff_width);
     let mut boxes = Vec::new();
@@ -2308,8 +2425,6 @@ fn build_display_plan(
     assert_eq!(finding_box_span.len(), findings.len());
     assert!(rows.len() >= viewer.row_count());
     DisplayPlan {
-        anchors,
-        comment_anchors,
         rows,
         boxes,
         diff_to_display,
@@ -2766,17 +2881,17 @@ impl SplitColumns {
     }
 }
 
+#[derive(Debug)]
 struct RibbonBatch {
     first_row: usize,
     rows: Vec<Vec<RibbonCell>>,
 }
 
 impl RibbonBatch {
-    fn rasterize(
-        ribbons: &[Ribbon],
+    fn visible_diff_span(
         visible_plan_rows: &[DisplayRow],
         visible_rows: usize,
-    ) -> Option<RibbonBatch> {
+    ) -> Option<(usize, usize)> {
         assert!(
             visible_plan_rows.len() <= visible_rows,
             "visible display rows fit viewport height"
@@ -2803,13 +2918,34 @@ impl RibbonBatch {
             span_rows <= visible_rows,
             "visible diff rows fit in viewport"
         );
-        let rows = rasterize_cells(ribbons, first_row, span_rows, GUTTER_COLS, RIBBON_PALETTE);
-        assert_eq!(
-            rows.len(),
+        Some((first_row, span_rows))
+    }
+
+    fn cached<'a>(
+        cache: &'a mut Option<(RibbonCellCacheKey, RibbonBatch)>,
+        ribbons: &[Ribbon],
+        diff_revision: NonZeroU64,
+        first_row: usize,
+        span_rows: usize,
+    ) -> &'a RibbonBatch {
+        let key = RibbonCellCacheKey {
+            diff_revision,
+            first_row,
             span_rows,
-            "rasterized ribbon grid matches diff row span"
-        );
-        Some(RibbonBatch { first_row, rows })
+        };
+        let hit = cache
+            .as_ref()
+            .is_some_and(|(cached_key, _)| *cached_key == key);
+        if !hit {
+            let rows = rasterize_cells(ribbons, first_row, span_rows, GUTTER_COLS, RIBBON_PALETTE);
+            assert_eq!(
+                rows.len(),
+                span_rows,
+                "rasterized ribbon grid matches diff row span"
+            );
+            *cache = Some((key, RibbonBatch { first_row, rows }));
+        }
+        &cache.as_ref().expect("ribbon batch cached").1
     }
 
     fn row(&self, row_index: usize) -> &[RibbonCell] {
@@ -2826,13 +2962,13 @@ impl RibbonBatch {
     }
 }
 
-enum CommentDiffLayout {
+enum CommentDiffLayout<'a> {
     Unified,
     SplitTooNarrow,
     SplitCommentOnly,
     Split {
         columns: SplitColumns,
-        ribbons: RibbonBatch,
+        ribbons: &'a RibbonBatch,
     },
 }
 
@@ -2840,12 +2976,15 @@ fn draw_with_comment_boxes(
     buffer: &mut Buffer,
     area: Rect,
     viewer: &Viewer,
+    revision: NonZeroU64,
     loaded: Option<&LoadedFindings>,
     local_comments: &CommentBuffer,
+    comment_anchors: &[FindingAnchor],
     plan: &DisplayPlan,
     display_scroll: usize,
     selected_finding: Option<&FindingId>,
     focused: bool,
+    cached_ribbon_cells: &mut Option<(RibbonCellCacheKey, RibbonBatch)>,
 ) {
     if area.is_empty() {
         return;
@@ -2871,8 +3010,17 @@ fn draw_with_comment_boxes(
         }
         ActiveLayout::Split => {
             let columns = SplitColumns::of(area);
-            match RibbonBatch::rasterize(&viewer.split().ribbons, visible_plan_rows, visible_rows) {
-                Some(ribbons) => CommentDiffLayout::Split { columns, ribbons },
+            match RibbonBatch::visible_diff_span(visible_plan_rows, visible_rows) {
+                Some((first_row, span_rows)) => {
+                    let ribbons = RibbonBatch::cached(
+                        cached_ribbon_cells,
+                        &viewer.split().ribbons,
+                        revision,
+                        first_row,
+                        span_rows,
+                    );
+                    CommentDiffLayout::Split { columns, ribbons }
+                }
                 None => CommentDiffLayout::SplitCommentOnly,
             }
         }
@@ -2945,8 +3093,7 @@ fn draw_with_comment_boxes(
                         if let Some(comment) = local_comments.comments().get(comment_index) {
                             let active = focused
                                 && !viewer.is_tree_focused()
-                                && plan
-                                    .comment_anchors
+                                && comment_anchors
                                     .get(comment_index)
                                     .and_then(|anchor| anchor.diff_row())
                                     == Some(viewer.cursor());
@@ -3480,6 +3627,7 @@ fn draw_split(
     focused: bool,
     kitty: Option<KittyTarget>,
     cached_ribbon: &mut Option<(RibbonCacheKey, Option<Arc<RibbonImage>>)>,
+    cached_ribbon_cells: &mut Option<(RibbonCellCacheKey, RibbonBatch)>,
 ) -> Option<RibbonOverlay> {
     if area.is_empty() {
         return None;
@@ -3489,15 +3637,15 @@ fn draw_split(
     let selection = viewer.selection_range();
     let matcher = viewer.active_search_matcher();
     let search = matcher.as_ref();
-    let fallback_cells = if kitty.is_some() {
+    let fallback_batch = if kitty.is_some() {
         None
     } else {
-        Some(rasterize_cells(
+        Some(RibbonBatch::cached(
+            cached_ribbon_cells,
             &viewer.split().ribbons,
+            revision,
             viewer.scroll(),
             visible_rows,
-            GUTTER_COLS,
-            RIBBON_PALETTE,
         ))
     };
 
@@ -3512,10 +3660,7 @@ fn draw_split(
         let is_selected = selection
             .as_ref()
             .is_some_and(|range| range.contains(&row_index));
-        let ribbon_cells = fallback_cells
-            .as_ref()
-            .and_then(|grid| grid.get(offset))
-            .map(Vec::as_slice);
+        let ribbon_cells = fallback_batch.map(|batch| batch.row(row_index));
         draw_split_single_row(
             buffer,
             area,
@@ -4781,18 +4926,22 @@ diff --git a/src/lib.rs b/src/lib.rs
         let mut non_empty_cells = 0usize;
 
         let empty_comments = CommentBuffer::new();
+        let mut ribbon_cells_cache = None;
         for display_scroll in 0..plan.rows.len() {
             let mut buf = Buffer::empty(diff_area);
             draw_with_comment_boxes(
                 &mut buf,
                 diff_area,
                 viewer,
+                rev(1),
                 Some(&findings_state.loaded),
                 &empty_comments,
+                &[],
                 plan,
                 display_scroll,
                 None,
                 true,
+                &mut ribbon_cells_cache,
             );
 
             for offset in 0..usize::from(diff_area.height) {
@@ -4866,12 +5015,15 @@ diff --git a/src/lib.rs b/src/lib.rs
             &mut comment_only_buf,
             comment_only_area,
             viewer,
+            rev(1),
             Some(&findings_state.loaded),
             &empty_comments,
+            &[],
             plan,
             comment_scroll,
             None,
             true,
+            &mut ribbon_cells_cache,
         );
         let comment_screen = buffer_text(&comment_only_buf, comment_only_area);
         assert!(
@@ -5327,5 +5479,432 @@ rename to new/name.rs
                 FindingAnchor::OffDiffUnattached,
             ]
         );
+    }
+
+    #[test]
+    fn resizing_reuses_cached_anchors_and_produces_identical_display_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"a".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{
+  "head_sha": "{sha}",
+  "summary": "Resize cache check",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 2,
+      "side": "RIGHT",
+      "summary": "Check x",
+      "body": "should this value be extracted into a named constant for clarity across callers?"
+    }},
+    {{
+      "id": "f2",
+      "tag": "comment",
+      "skill": "illegal-states",
+      "path": "src/lib.rs",
+      "line": 99,
+      "side": "RIGHT",
+      "summary": "Off-diff check",
+      "body": "off-diff note that wraps differently at narrower widths"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+
+        let mut comments = CommentBuffer::new();
+        let anchor = lune_diff::viewer::CommentAnchor::new(
+            FilePath::parse("src/lib.rs").unwrap(),
+            lune_diff::viewer::LineRange::single(2),
+            CommentSide::Right,
+            lune_diff::viewer::ExcerptText::new("let x = 2;".to_owned()).unwrap(),
+        );
+        comments
+            .add(
+                anchor,
+                "local comment body that wraps differently across terminal widths",
+            )
+            .unwrap();
+        pane.set_local_comments(comments);
+
+        let initial_area = Rect::new(0, 0, 110, 24);
+        let mut buf = Buffer::empty(initial_area);
+        pane.draw(&mut buf, initial_area, true, None);
+
+        {
+            let PaneState::Loaded { ref viewer, .. } = pane.state else {
+                panic!("expected loaded pane");
+            };
+            let FindingsState::Loaded(ref state) = pane.findings else {
+                panic!("expected loaded findings");
+            };
+            assert!(matches!(
+                pane.current_anchors(viewer, &state.loaded),
+                Cow::Borrowed(_)
+            ));
+            assert!(matches!(
+                pane.current_local_anchors(viewer),
+                Cow::Borrowed(_)
+            ));
+        }
+
+        for width in [96u16, 110, 132] {
+            let area = Rect::new(0, 0, width, 24);
+            let mut b = Buffer::empty(area);
+            pane.draw(&mut b, area, true, None);
+            let PaneState::Loaded { ref viewer, .. } = pane.state else {
+                panic!("expected loaded pane");
+            };
+            let FindingsState::Loaded(ref state) = pane.findings else {
+                panic!("expected loaded findings");
+            };
+            let (key, plan) = pane.cached_plan.as_ref().expect("display plan cached");
+            let fresh_finding_anchors = anchor_findings(viewer, state.loaded.report.findings());
+            let fresh_comment_anchors =
+                anchor_local_comments(viewer, pane.local_comments.comments());
+            let expected = build_display_plan(
+                viewer,
+                Some(&state.loaded),
+                &pane.local_comments,
+                &fresh_finding_anchors,
+                &fresh_comment_anchors,
+                key.diff_width,
+            );
+            assert_eq!(plan.rows, expected.rows);
+            assert_eq!(plan.diff_to_display, expected.diff_to_display);
+            assert_eq!(plan.finding_box_span, expected.finding_box_span);
+            assert_eq!(plan.boxes.len(), expected.boxes.len());
+            for (actual_box, expected_box) in plan.boxes.iter().zip(&expected.boxes) {
+                assert_eq!(actual_box.content, expected_box.content);
+                assert_eq!(actual_box.out_of_diff, expected_box.out_of_diff);
+                assert_eq!(actual_box.body_lines, expected_box.body_lines);
+            }
+        }
+
+        pane.cached_finding_anchors.as_mut().unwrap().1[0] = FindingAnchor::OffDiffUnattached;
+        pane.cached_comment_anchors.as_mut().unwrap().1[0] = FindingAnchor::OffDiffUnattached;
+
+        for width in [96u16, 120, 140] {
+            let area = Rect::new(0, 0, width, 24);
+            let mut b = Buffer::empty(area);
+            pane.draw(&mut b, area, true, None);
+            assert_eq!(
+                pane.cached_finding_anchors.as_ref().unwrap().1[0],
+                FindingAnchor::OffDiffUnattached
+            );
+            assert_eq!(
+                pane.cached_comment_anchors.as_ref().unwrap().1[0],
+                FindingAnchor::OffDiffUnattached
+            );
+        }
+
+        let narrow_area = Rect::new(0, 0, 50, 24);
+        let mut narrow_buf = Buffer::empty(narrow_area);
+        pane.draw(&mut narrow_buf, narrow_area, true, None);
+        assert_eq!(
+            pane.cached_finding_anchors
+                .as_ref()
+                .unwrap()
+                .0
+                .active_layout,
+            ActiveLayout::Unified
+        );
+        assert_eq!(
+            pane.cached_comment_anchors
+                .as_ref()
+                .unwrap()
+                .0
+                .active_layout,
+            ActiveLayout::Unified
+        );
+        assert!(matches!(
+            pane.cached_finding_anchors.as_ref().unwrap().1[0],
+            FindingAnchor::InDiff { .. }
+        ));
+        assert!(matches!(
+            pane.cached_comment_anchors.as_ref().unwrap().1[0],
+            FindingAnchor::InDiff { .. }
+        ));
+    }
+
+    #[test]
+    fn local_comment_edits_preserve_finding_anchors_and_ribbon_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"b".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{
+  "head_sha": "{sha}",
+  "summary": "Local comment invalidation check",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 2,
+      "side": "RIGHT",
+      "summary": "Check x",
+      "body": "existing finding body"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+
+        let mut comments = CommentBuffer::new();
+        let anchor_a = lune_diff::viewer::CommentAnchor::new(
+            FilePath::parse("src/lib.rs").unwrap(),
+            lune_diff::viewer::LineRange::single(2),
+            CommentSide::Right,
+            lune_diff::viewer::ExcerptText::new("let x = 2;".to_owned()).unwrap(),
+        );
+        comments.add(anchor_a, "first local comment").unwrap();
+        pane.set_local_comments(comments.clone());
+
+        let area = Rect::new(0, 0, 110, 24);
+        let mut buf = Buffer::empty(area);
+        pane.draw(&mut buf, area, true, None);
+
+        let dummy_kitty_key = RibbonCacheKey {
+            rect: RibbonRect::from_rect(Rect::new(0, 0, 3, 10)).unwrap(),
+            scroll: 0,
+            revision: rev(1),
+            cell_px: (NonZeroU16::new(8).unwrap(), NonZeroU16::new(16).unwrap()),
+        };
+        pane.cached_ribbon = Some((dummy_kitty_key, None));
+
+        let initial_findings_rev = pane.findings_revision;
+        pane.cached_finding_anchors.as_mut().unwrap().1[0] = FindingAnchor::OffDiffUnattached;
+        let sentinel_cell = RibbonCell {
+            glyph: 'Z',
+            fg: None,
+            bg: None,
+        };
+        pane.cached_ribbon_cells.as_mut().unwrap().1.rows[0][0] = sentinel_cell;
+
+        let anchor_b = lune_diff::viewer::CommentAnchor::new(
+            FilePath::parse("src/lib.rs").unwrap(),
+            lune_diff::viewer::LineRange::single(2),
+            CommentSide::Right,
+            lune_diff::viewer::ExcerptText::new("let x = 2;".to_owned()).unwrap(),
+        );
+        comments.add(anchor_b, "second local comment").unwrap();
+        pane.set_local_comments(comments.clone());
+        let mut buf2 = Buffer::empty(area);
+        pane.draw(&mut buf2, area, true, None);
+
+        assert_eq!(pane.findings_revision, initial_findings_rev);
+        assert_eq!(
+            pane.cached_finding_anchors.as_ref().unwrap().1[0],
+            FindingAnchor::OffDiffUnattached
+        );
+        assert_eq!(pane.cached_comment_anchors.as_ref().unwrap().1.len(), 2);
+        assert!(pane.cached_ribbon.is_some());
+        assert_eq!(
+            pane.cached_ribbon_cells.as_ref().unwrap().1.rows[0][0],
+            sentinel_cell
+        );
+
+        let first_id = comments.comments()[0].id();
+        comments.edit(first_id, "updated local comment").unwrap();
+        pane.set_local_comments(comments.clone());
+        let mut buf3 = Buffer::empty(area);
+        pane.draw(&mut buf3, area, true, None);
+
+        assert_eq!(pane.findings_revision, initial_findings_rev);
+        assert_eq!(
+            pane.cached_finding_anchors.as_ref().unwrap().1[0],
+            FindingAnchor::OffDiffUnattached
+        );
+        assert!(pane.cached_ribbon.is_some());
+        assert_eq!(
+            pane.cached_ribbon_cells.as_ref().unwrap().1.rows[0][0],
+            sentinel_cell
+        );
+
+        let comment_row = pane.cached_comment_anchors.as_ref().unwrap().1[0]
+            .diff_row()
+            .unwrap();
+        if let PaneState::Loaded { viewer, .. } = &mut pane.state {
+            viewer.jump_to_row(comment_row, 20);
+        }
+        pane.key(&KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        let mut buf4 = Buffer::empty(area);
+        pane.draw(&mut buf4, area, true, None);
+
+        assert_eq!(pane.findings_revision, initial_findings_rev);
+        assert_eq!(
+            pane.cached_finding_anchors.as_ref().unwrap().1[0],
+            FindingAnchor::OffDiffUnattached
+        );
+        assert_eq!(pane.cached_comment_anchors.as_ref().unwrap().1.len(), 1);
+        assert!(pane.cached_ribbon.is_some());
+        assert_eq!(
+            pane.cached_ribbon_cells.as_ref().unwrap().1.rows[0][0],
+            sentinel_cell
+        );
+    }
+
+    #[test]
+    fn split_redraw_reuses_cached_ribbon_batch_for_unchanged_viewport_span() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,6 +1,8 @@
+ fn alpha() {
+-    let a = 1;
++    let a = 10;
++    let b = 20;
++    let c = 30;
+ }
+ fn beta() {
+     let keep = true;
+@@ -10,5 +12,4 @@
+ fn gamma() {
+-    let gone = 1;
+-    let also_gone = 2;
++    let replaced = 3;
+ }
+";
+        let dir = tempfile::tempdir().unwrap();
+        let sha = GitOid::parse(&"e".repeat(40)).unwrap();
+        let review_json = format!(
+            r#"{{
+  "head_sha": "{sha}",
+  "summary": "Ribbon cache check",
+  "findings": [
+    {{
+      "id": "f1",
+      "tag": "comment",
+      "skill": "thermo-nuclear",
+      "path": "src/lib.rs",
+      "line": 3,
+      "side": "RIGHT",
+      "summary": "Inline box",
+      "body": "inline comment"
+    }}
+  ]
+}}"#
+        );
+        std::fs::write(dir.path().join("review.json"), review_json).unwrap();
+
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(patch)), rev(1)));
+        assert!(sync_findings_from_disk(&mut pane, dir.path(), &sha, false));
+
+        let area = Rect::new(0, 0, 110, 14);
+        let mut buf1 = Buffer::empty(area);
+        pane.draw(&mut buf1, area, true, None);
+
+        let (key1, batch1) = pane
+            .cached_ribbon_cells
+            .as_ref()
+            .expect("ribbon cells cached for split comment-box view");
+        assert_eq!(key1.diff_revision, rev(1));
+        let first_pair_offset = {
+            let PaneState::Loaded { ref viewer, .. } = pane.state else {
+                panic!("expected loaded pane");
+            };
+            (0..batch1.rows.len())
+                .find(|&offset| {
+                    matches!(
+                        viewer.split().rows.get(batch1.first_row + offset),
+                        Some(SplitLine::Pair(_))
+                    )
+                })
+                .expect("visible span contains a split pair row")
+        };
+        let target_diff_row = batch1.first_row + first_pair_offset;
+
+        pane.cached_ribbon_cells.as_mut().unwrap().1.rows[first_pair_offset][0] = RibbonCell {
+            glyph: 'X',
+            fg: None,
+            bg: None,
+        };
+
+        let mut buf2 = Buffer::empty(area);
+        pane.draw(&mut buf2, area, true, None);
+        assert_eq!(
+            pane.cached_ribbon_cells.as_ref().unwrap().1.rows[first_pair_offset][0].glyph,
+            'X'
+        );
+        let (_, diff_area) = pane.split_areas(area);
+        let columns = SplitColumns::of(diff_area);
+        let disp_offset = pane
+            .cached_plan
+            .as_ref()
+            .unwrap()
+            .1
+            .rows
+            .iter()
+            .skip(pane.display_scroll)
+            .position(|row| *row == DisplayRow::Diff(target_diff_row))
+            .unwrap();
+        let y = diff_area.y + u16::try_from(disp_offset).unwrap();
+        assert_eq!(buf2[(columns.gutter_x, y)].symbol(), "X");
+
+        pane.display_scroll = pane.display_scroll.saturating_add(4);
+        let mut buf3 = Buffer::empty(area);
+        pane.draw(&mut buf3, area, true, None);
+        assert_ne!(pane.cached_ribbon_cells.as_ref().unwrap().0.first_row, 0);
+
+        assert!(pane.loaded(Ok(loaded_diff(patch)), rev(2)));
+        assert!(pane.cached_ribbon_cells.is_none());
+        let mut buf4 = Buffer::empty(area);
+        pane.draw(&mut buf4, area, true, None);
+        assert_eq!(
+            pane.cached_ribbon_cells.as_ref().unwrap().0.diff_revision,
+            rev(2)
+        );
+
+        let mut plain_pane = ReviewPane::loading();
+        assert!(plain_pane.loaded(Ok(loaded_diff(patch)), rev(1)));
+        let mut plain_buf1 = Buffer::empty(area);
+        assert!(plain_pane.draw(&mut plain_buf1, area, true, None).is_none());
+        let plain_pair_offset = {
+            let PaneState::Loaded { ref viewer, .. } = plain_pane.state else {
+                panic!("expected loaded pane");
+            };
+            let (_, batch) = plain_pane
+                .cached_ribbon_cells
+                .as_ref()
+                .expect("ribbon cells cached for non-Kitty draw_split");
+            (0..batch.rows.len())
+                .find(|&offset| {
+                    matches!(
+                        viewer.split().rows.get(batch.first_row + offset),
+                        Some(SplitLine::Pair(_))
+                    )
+                })
+                .expect("visible span contains a split pair row")
+        };
+        plain_pane.cached_ribbon_cells.as_mut().unwrap().1.rows[plain_pair_offset][0] =
+            RibbonCell {
+                glyph: 'Y',
+                fg: None,
+                bg: None,
+            };
+        let mut plain_buf2 = Buffer::empty(area);
+        assert!(plain_pane.draw(&mut plain_buf2, area, true, None).is_none());
+        assert_eq!(
+            plain_pane.cached_ribbon_cells.as_ref().unwrap().1.rows[plain_pair_offset][0].glyph,
+            'Y'
+        );
+        let (_, plain_diff_area) = plain_pane.split_areas(area);
+        let plain_columns = SplitColumns::of(plain_diff_area);
+        let plain_y = plain_diff_area.y + u16::try_from(plain_pair_offset).unwrap();
+        assert_eq!(plain_buf2[(plain_columns.gutter_x, plain_y)].symbol(), "Y");
     }
 }
