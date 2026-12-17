@@ -205,6 +205,13 @@ impl SessionFiles {
         &self.dir
     }
 
+    #[must_use]
+    pub fn has_torn(&self) -> bool {
+        self.seen
+            .values()
+            .any(|seen| matches!(seen, Seen::Torn { .. }))
+    }
+
     pub fn scan(&mut self) -> Scan {
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,

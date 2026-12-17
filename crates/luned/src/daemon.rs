@@ -584,11 +584,11 @@ fn follow(
             let mut files = claude::SessionFiles::new(claude_dir);
             let dir = files.dir().to_owned();
             let core = core.clone();
-            let read = move || files.scan();
+            let read = move || (files.scan(), files.has_torn());
             let tell = move |found| core.send(Command::Agents(found)).is_ok();
             let any = |_: &Path| true;
             let mode = RecursiveMode::NonRecursive;
-            watch::watch_ending(
+            watch::watch_ending_retry(
                 "claude",
                 dir,
                 mode,
@@ -608,7 +608,7 @@ fn follow(
         claude_folder.map(transcripts::Folder::into_path_buf),
     );
     let dir = claude_status_files.dir().to_owned();
-    let read = move || claude_status_files.scan();
+    let read = move || (claude_status_files.scan(), claude_status_files.has_torn());
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::ClaudeTelemetry(found)).is_ok()
@@ -619,7 +619,7 @@ fn follow(
             .map(|entry| entry.agent.pid().get())
             .collect()
     };
-    watch::watch_ending(
+    watch::watch_ending_retry(
         "claude-status",
         dir,
         mode,
@@ -646,12 +646,12 @@ fn follow(
     let mut files =
         agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
     let dir = files.dir().to_owned();
-    let read = move || files.scan();
+    let read = move || (files.scan(), files.has_torn());
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
-    watch::watch_ending("agy", dir, mode, any, SWEEP, read, pids, tell)?;
+    watch::watch_ending_retry("agy", dir, mode, any, SWEEP, read, pids, tell)?;
     let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());

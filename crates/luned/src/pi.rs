@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::num::NonZeroU64;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -303,10 +304,21 @@ struct Process {
     terminal: Option<TerminalKey>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    ino: u64,
+    len: u64,
+    mode: u32,
+    modified: Option<SystemTime>,
+}
+
 pub struct AgentFiles {
     lune: PathBuf,
     dir: PathBuf,
     pi: Option<PathBuf>,
+    installed: Option<FileStamp>,
+    #[cfg(test)]
+    install_calls: usize,
     processes: HashMap<AgentId, Process>,
     troubles: Troubles,
 }
@@ -324,6 +336,9 @@ impl AgentFiles {
             lune: lune.to_owned(),
             dir,
             pi,
+            installed: None,
+            #[cfg(test)]
+            install_calls: 0,
             processes: HashMap::new(),
             troubles: Troubles::default(),
         }
@@ -334,13 +349,32 @@ impl AgentFiles {
         &self.dir
     }
 
-    pub fn scan(&mut self) -> Scan {
-        if let Some(pi) = self.pi.as_ref().filter(|pi| pi.is_dir())
-            && let Err(error) = install(pi, &self.lune)
-        {
-            self.troubles
-                .say(format!("pi's extension in {}: {error}", pi.display()));
+    fn ensure_installed(&mut self) {
+        let Some(pi) = self.pi.as_ref().filter(|pi| pi.is_dir()) else {
+            self.installed = None;
+            return;
+        };
+        let file = pi.join("extensions").join(EXTENSION_FILE);
+        let current = file_stamp(&file);
+        if current.is_some() && self.installed == current {
+            return;
         }
+        #[cfg(test)]
+        {
+            self.install_calls += 1;
+        }
+        match install(pi, &self.lune) {
+            Ok(stamp) => self.installed = stamp,
+            Err(error) => {
+                self.installed = None;
+                self.troubles
+                    .say(format!("pi's extension in {}: {error}", pi.display()));
+            }
+        }
+    }
+
+    pub fn scan(&mut self) -> Scan {
+        self.ensure_installed();
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,
             Err(error) => {
@@ -447,19 +481,34 @@ pub fn extension(lune: &Path) -> io::Result<String> {
     Ok(EXTENSION.replacen(FOLDER_STRING, &serde_json::to_string(folder)?, 1))
 }
 
-fn install(pi: &Path, lune: &Path) -> io::Result<()> {
+fn file_stamp_of(meta: &Metadata) -> FileStamp {
+    FileStamp {
+        ino: meta.ino(),
+        len: meta.len(),
+        mode: meta.permissions().mode() & 0o777,
+        modified: meta.modified().ok(),
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(file_stamp_of(&meta))
+}
+
+fn install(pi: &Path, lune: &Path) -> io::Result<Option<FileStamp>> {
     let text = extension(lune)?;
     let extensions = pi.join("extensions");
     let file = extensions.join(EXTENSION_FILE);
     if fs::read(&file).is_ok_and(|there| there == text.as_bytes()) {
-        return Ok(());
+        return Ok(file_stamp(&file));
     }
     fs::create_dir_all(&extensions)?;
     let new = extensions.join(format!(".{EXTENSION_FILE}.{}.new", std::process::id()));
     fs::write(&new, text)?;
     fs::rename(&new, &file).inspect_err(|_| {
         let _ = fs::remove_file(&new);
-    })
+    })?;
+    Ok(file_stamp(&file))
 }
 
 #[expect(
@@ -805,5 +854,45 @@ mod tests {
         .unwrap();
         let parsed = File::parse(non_object).unwrap();
         assert_eq!(parsed.telemetry, None);
+    }
+
+    #[test]
+    fn agent_files_caches_extension_stamp_and_reinstalls_on_delete_or_edit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let lune = scratch.path().join("lune");
+        let pi = scratch.path().join("pi");
+        std::fs::create_dir(&lune).unwrap();
+        std::fs::create_dir(&pi).unwrap();
+        let expected = super::extension(&lune).unwrap();
+        let installed_path = pi.join("extensions").join(super::EXTENSION_FILE);
+
+        let mut files = super::AgentFiles::new(&lune, Some(pi));
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 1);
+        assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
+        let first_stamp = super::file_stamp(&installed_path).unwrap();
+
+        let _ = files.scan();
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 1);
+        assert_eq!(super::file_stamp(&installed_path), Some(first_stamp));
+
+        std::fs::remove_file(&installed_path).unwrap();
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 2);
+        assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
+        let after_delete_stamp = super::file_stamp(&installed_path).unwrap();
+
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 2);
+        assert_eq!(super::file_stamp(&installed_path), Some(after_delete_stamp));
+
+        std::fs::write(&installed_path, "tampered").unwrap();
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 3);
+        assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
+
+        let _ = files.scan();
+        assert_eq!(files.install_calls, 3);
     }
 }

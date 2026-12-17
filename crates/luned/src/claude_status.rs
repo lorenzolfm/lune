@@ -250,6 +250,13 @@ impl StatusFiles {
         &self.dir
     }
 
+    #[must_use]
+    pub fn has_torn(&self) -> bool {
+        self.processes
+            .values()
+            .any(|process| process.torn_since.is_some())
+    }
+
     fn ensure_installed(&mut self) {
         let Some(claude) = self.claude.as_ref().filter(|claude| claude.is_dir()) else {
             self.installed = None;

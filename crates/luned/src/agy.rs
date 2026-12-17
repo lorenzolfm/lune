@@ -215,6 +215,13 @@ impl AgentFiles {
         &self.dir
     }
 
+    #[must_use]
+    pub fn has_torn(&self) -> bool {
+        self.processes
+            .values()
+            .any(|process| process.torn_since.is_some())
+    }
+
     fn ensure_installed(&mut self) {
         let Some(agy) = self.agy.as_ref().filter(|agy| agy.is_dir()) else {
             self.installed = None;
