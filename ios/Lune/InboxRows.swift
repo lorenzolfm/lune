@@ -6,6 +6,14 @@ struct InboxSectionHeader: View {
     let count: Int
     let tint: Color
 
+    init(title: String, count: Int, tint: Color) {
+        precondition(!title.isEmpty, "inbox section header title must not be empty")
+        precondition(count >= 0, "inbox section header count must be non-negative")
+        self.title = title
+        self.count = count
+        self.tint = tint
+    }
+
     var body: some View {
         AdaptiveRowHeader(alignment: .firstTextBaseline) {
             Text(title)
@@ -43,12 +51,15 @@ private struct OnMachine<Place: View>: View {
 }
 
 struct FlowRow: View {
+    private static let swipeControlsMax = 3
+
     let alert: FlowAlert
     let isBusy: Bool
     let onControl: (FlowControl) -> Void
 
     var body: some View {
-        let hasDestructive = alert.flow.controls.contains(where: \.isDestructive)
+        let swipe = FlowRow.swipeControls(from: alert.flow.controls)
+        let primary = swipe.first { !$0.isDestructive }
         NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
             VStack(alignment: .leading, spacing: 2) {
                 AdaptiveRowHeader {
@@ -82,17 +93,14 @@ struct FlowRow: View {
                 }
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: !hasDestructive) {
-            ForEach(alert.flow.controls, id: \.self) { control in
-                Button(
-                    control.title,
-                    systemImage: control.systemImage,
-                    role: control.isDestructive ? .destructive : nil
-                ) {
-                    onControl(control)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !isBusy {
+                ForEach(swipe, id: \.self) { control in
+                    Button(control.title, systemImage: control.systemImage) {
+                        onControl(control)
+                    }
+                    .tint(FlowRow.swipeTint(for: control, primary: primary))
                 }
-                .tint(control.isDestructive ? Palette.red : Palette.accent)
-                .disabled(isBusy)
             }
         }
         .contextMenu {
@@ -110,31 +118,82 @@ struct FlowRow: View {
             }
         }
     }
+
+    private static func swipeControls(from controls: [FlowControl]) -> [FlowControl] {
+        precondition(
+            Set(controls).count == controls.count,
+            "flow alert must not offer duplicate controls")
+        guard !controls.isEmpty else { return [] }
+        let destructive = controls.first(where: \.isDestructive)
+        let nonDestructive = controls.filter { !$0.isDestructive }
+        let nonDestructiveLimit = destructive == nil ? swipeControlsMax : swipeControlsMax - 1
+        var chosen: [FlowControl] = []
+        chosen.reserveCapacity(min(controls.count, swipeControlsMax))
+        if let primary = nonDestructive.first {
+            chosen.append(primary)
+        }
+        if chosen.count < nonDestructiveLimit,
+            nonDestructive.contains(.dismissNotice),
+            !chosen.contains(.dismissNotice)
+        {
+            chosen.append(.dismissNotice)
+        }
+        for control in nonDestructive {
+            if chosen.count == nonDestructiveLimit {
+                break
+            }
+            if !chosen.contains(control) {
+                chosen.append(control)
+            }
+        }
+        if let destructive {
+            chosen.append(destructive)
+        }
+        assert(chosen.count <= swipeControlsMax, "swipe controls exceed portrait cap")
+        assert(Set(chosen).count == chosen.count, "swipe controls must be unique")
+        assert(
+            chosen.allSatisfy { controls.contains($0) },
+            "swipe controls must come from offered controls")
+        return chosen
+    }
+
+    private static func swipeTint(for control: FlowControl, primary: FlowControl?) -> Color {
+        if control.isDestructive {
+            return Palette.red
+        }
+        if control == primary {
+            return Palette.accent
+        }
+        if control == .dismissNotice {
+            return Palette.mute
+        }
+        return Palette.blue
+    }
 }
 
 private struct AgentStatusRow: View {
     let agent: Agent
 
     var body: some View {
-        let tint = Palette.status(waits: agent.waits)
+        let pillTint = agent.mark.tint
+        let detailTint = Palette.status(waits: agent.waits)
         let label = agent.mark.words
         let detail = agent.status.words
-        let showsDetail = detail.lowercased() != label.lowercased()
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                pill(label, tint: tint)
-                if showsDetail {
-                    summary(detail, tint: tint)
+        let showsDetail = !detail.isEmpty && detail.lowercased() != label.lowercased()
+        if showsDetail {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    pill(label, tint: pillTint)
+                    summary(detail, tint: detailTint)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    pill(label, tint: pillTint)
+                    summary(detail, tint: detailTint)
                 }
             }
-            VStack(alignment: .leading, spacing: 2) {
-                pill(label, tint: tint)
-                if showsDetail {
-                    summary(detail, tint: tint)
-                }
-            }
+        } else {
+            pill(label, tint: pillTint)
         }
-        .accessibilityElement(children: .combine)
     }
 
     private func pill(_ text: String, tint: Color) -> some View {
@@ -145,6 +204,7 @@ private struct AgentStatusRow: View {
             .padding(.vertical, 2)
             .foregroundStyle(tint)
             .background(tint.opacity(0.16), in: Capsule())
+            .accessibilityHidden(true)
     }
 
     private func summary(_ text: String, tint: Color) -> some View {

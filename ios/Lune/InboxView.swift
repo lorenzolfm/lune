@@ -6,14 +6,21 @@ private struct WorktreeSeat: Hashable {
     let worktree: UInt64
 }
 
-private struct PendingFlowAbort {
-    let alert: FlowAlert
-    let control: FlowControl
+extension FlowAlert {
+    fileprivate var seat: WorktreeSeat {
+        WorktreeSeat(machine: machine, worktree: worktree)
+    }
 }
 
-private struct FlowOutcome: Equatable {
-    let id: Int
-    let succeeded: Bool
+private enum FlowOutcome: Equatable {
+    case succeeded(UInt64)
+    case failed(UInt64)
+
+    var sequence: UInt64 {
+        switch self {
+        case .succeeded(let sequence), .failed(let sequence): sequence
+        }
+    }
 }
 
 struct InboxView: View {
@@ -24,10 +31,10 @@ struct InboxView: View {
     @State private var only: String?
     @State private var asking: AskPlace?
     @State private var flowBusy: Set<WorktreeSeat> = []
-    @State private var pendingAbort: PendingFlowAbort?
+    @State private var aborting: FlowAlert?
     @State private var flowFailed: String?
-    @State private var triageTriggers = 0
-    @State private var flowOutcome = FlowOutcome(id: 0, succeeded: true)
+    @State private var triageTriggers: UInt64 = 0
+    @State private var flowOutcome: FlowOutcome?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -80,31 +87,37 @@ struct InboxView: View {
                 NavigationStack { AskView(place: place, opening: nil) }
             }
             .confirmationDialog(
-                "Abort flow on \(pendingAbort?.alert.worktreeName ?? "this worktree")?",
-                isPresented: pendingAbortShown,
+                "Abort flow on \(aborting?.worktreeName ?? "this worktree")?",
+                isPresented: abortingShown,
                 titleVisibility: .visible,
-                presenting: pendingAbort
-            ) { pending in
-                Button(pending.control.title, role: .destructive) {
-                    runFlowControl(pending.control, on: pending.alert)
+                presenting: aborting
+            ) { alert in
+                Button(FlowControl.abort.title, role: .destructive) {
+                    runFlowControl(.abort, on: alert)
                 }
-            } message: { pending in
-                Text("This stops the active flow on \(pending.alert.worktreeName).")
+            } message: { alert in
+                Text("This stops the active flow on \(alert.worktreeName).")
             }
-            .alert("luned did not do it", isPresented: flowFailedShown, presenting: flowFailed) { _ in
+            .alert(
+                "luned did not do it", isPresented: flowFailedShown, presenting: flowFailed
+            ) { _ in
                 Button("OK") {}
             } message: { why in
                 Text(why)
             }
             .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
             .sensoryFeedback(trigger: flowOutcome) { _, outcome in
-                outcome.succeeded ? .success : .error
+                switch outcome {
+                case .succeeded: .success
+                case .failed: .error
+                case nil: nil
+                }
             }
         }
     }
 
-    private var pendingAbortShown: Binding<Bool> {
-        Binding(get: { pendingAbort != nil }, set: { if !$0 { pendingAbort = nil } })
+    private var abortingShown: Binding<Bool> {
+        Binding(get: { aborting != nil }, set: { if !$0 { aborting = nil } })
     }
 
     private var flowFailedShown: Binding<Bool> {
@@ -116,40 +129,65 @@ struct InboxView: View {
     }
 
     private func triggerFlowControl(_ control: FlowControl, on alert: FlowAlert) {
-        let seat = WorktreeSeat(machine: alert.machine, worktree: alert.worktree)
-        guard !flowBusy.contains(seat) else { return }
-        triageTriggers += 1
-        if control.isDestructive {
-            pendingAbort = PendingFlowAbort(alert: alert, control: control)
-        } else {
+        precondition(!alert.machine.isEmpty, "flow alert machine must not be empty")
+        precondition(
+            alert.flow.controls.contains(control),
+            "flow control must be offered by the alert")
+        guard !flowBusy.contains(alert.seat) else { return }
+        triageTriggers &+= 1
+        switch control {
+        case .abort:
+            assert(control.isDestructive, "abort must be marked destructive")
+            aborting = alert
+        case .advance, .autoRest, .pause, .resume, .retryStep, .skipStep, .takeOver,
+            .dismissNotice:
+            assert(!control.isDestructive, "non-abort control must not be marked destructive")
             runFlowControl(control, on: alert)
         }
     }
 
     private func runFlowControl(_ control: FlowControl, on alert: FlowAlert) {
-        let seat = WorktreeSeat(machine: alert.machine, worktree: alert.worktree)
+        precondition(!alert.machine.isEmpty, "flow alert machine must not be empty")
+        precondition(
+            alert.flow.controls.contains(control),
+            "flow control must be offered by the alert")
+        let seat = alert.seat
         let (inserted, _) = flowBusy.insert(seat)
         guard inserted else { return }
         Task {
+            defer {
+                let removed = flowBusy.remove(seat)
+                assert(
+                    removed != nil,
+                    "in-flight flow seat must remain tracked until control finishes")
+            }
             do {
                 try await luned.controlFlow(
                     on: alert.machine, worktree: alert.worktree, control: control)
-                flowOutcome = FlowOutcome(id: flowOutcome.id + 1, succeeded: true)
+                recordFlowOutcome(succeeded: true)
             } catch {
                 flowFailed = reason(error)
-                flowOutcome = FlowOutcome(id: flowOutcome.id + 1, succeeded: false)
+                recordFlowOutcome(succeeded: false)
             }
-            flowBusy.remove(seat)
         }
     }
 
+    private func recordFlowOutcome(succeeded: Bool) {
+        let next = (flowOutcome?.sequence ?? 0) &+ 1
+        let updated: FlowOutcome = succeeded ? .succeeded(next) : .failed(next)
+        assert(updated != flowOutcome, "new flow outcome must differ from previous for feedback")
+        flowOutcome = updated
+    }
+
     private func openTerminal(_ place: TerminalPlace) {
-        triageTriggers += 1
+        guard path.isEmpty else { return }
+        triageTriggers &+= 1
         path.append(place)
     }
 
     private func openAsk(_ place: AskPlace) {
-        triageTriggers += 1
+        guard asking == nil else { return }
+        triageTriggers &+= 1
         asking = place
     }
 }
@@ -181,11 +219,10 @@ private struct InboxList: View {
             }
             if !flows.isEmpty {
                 Section {
-                    ForEach(flows, id: \.self) { alert in
-                        let seat = WorktreeSeat(machine: alert.machine, worktree: alert.worktree)
+                    ForEach(flows, id: \.seat) { alert in
                         FlowRow(
                             alert: alert,
-                            isBusy: flowBusy.contains(seat),
+                            isBusy: flowBusy.contains(alert.seat),
                             onControl: { control in onFlowControl(control, alert) }
                         )
                     }
