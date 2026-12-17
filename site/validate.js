@@ -187,6 +187,46 @@ function parseHtmlDocument(htmlSource, partial = false) {
   return { document, elements };
 }
 
+function validateLandmarks(document, elements) {
+  for (const tagName of ["HEADER", "NAV", "MAIN", "FOOTER", "H1"]) {
+    assert(
+      elements.some((element) => element.tagName === tagName),
+      "missing required landmark or heading: " + tagName
+    );
+  }
+  assert.equal(
+    document.querySelectorAll(".capabilities-grid").length,
+    0,
+    "legacy .capabilities-grid must be removed"
+  );
+  const chapters = document.querySelectorAll(".story-chapter");
+  assert.equal(chapters.length, 4, "expected 4 scroll-driven narrative chapters");
+  const navLinks = document.querySelectorAll(".chapter-nav-link");
+  assert.equal(navLinks.length, 4, "expected 4 chapter navigation links");
+}
+
+function validateChapters(document, observerRecords) {
+  const chapters = document.querySelectorAll(".story-chapter");
+  const navLinks = document.querySelectorAll(".chapter-nav-link");
+  assert.equal(document.body.getAttribute("data-scroll-fallback"), "true");
+  assert.equal(observerRecords.observed.length, chapters.length);
+
+  for (let index = 0; index < chapters.length; index += 1) {
+    observerRecords.trigger(chapters[index], true);
+    assert.equal(chapters[index].getAttribute("data-visible"), "true");
+    assert.equal(navLinks[index].getAttribute("aria-current"), "true");
+    for (let other = 0; other < navLinks.length; other += 1) {
+      if (other !== index) {
+        assert.equal(navLinks[other].getAttribute("aria-current"), "false");
+      }
+    }
+  }
+
+  navLinks[0].dispatchEvent("click", {});
+  assert.equal(navLinks[0].getAttribute("aria-current"), "true");
+  assert.equal(navLinks[1].getAttribute("aria-current"), "false");
+}
+
 function assertModeState(tabs, panels, activeIndex) {
   for (let i = 0; i < tabs.length; i += 1) {
     const isActive = i === activeIndex;
@@ -407,6 +447,18 @@ function validateReferences(root, document, elements, appFile) {
   let appScript;
   for (const element of elements) {
     if (element === base) continue;
+    const srcset = element.getAttribute("srcset");
+    if (srcset !== null) {
+      assert(srcset.trim().length > 0, "empty srcset on " + element.tagName);
+      for (const candidate of srcset.split(",")) {
+        const entry = candidate.trim().split(/\s+/)[0];
+        assert(entry, "invalid srcset entry on " + element.tagName);
+        const url = new URL(entry, baseUrl);
+        if (url.origin === PAGE_URL.origin) {
+          siteFile(root, url.pathname);
+        }
+      }
+    }
     for (const attrName of ["src", "href"]) {
       const reference = element.getAttribute(attrName);
       if (reference === null) continue;
@@ -437,6 +489,7 @@ function validateSite(directory) {
   const html = fs.readFileSync(siteFile(root, PAGE_URL.pathname), "utf8");
   const { document, elements } = parseHtmlDocument(html);
   assert(document.body, "missing document body");
+  validateLandmarks(document, elements);
   validateCss(root);
   const appFile = siteFile(root, "/app.js");
   const appScript = validateReferences(root, document, elements, appFile);
@@ -445,9 +498,25 @@ function validateSite(directory) {
   const initialDocument = deferred && appScript.getAttribute("async") === null
     ? document
     : parseHtmlDocument(html.slice(0, appScript.startOffset), true).document;
+  const observerRecords = {
+    observed: [],
+    callback: null,
+    trigger(target, isIntersecting) {
+      assert.equal(typeof observerRecords.callback, "function");
+      observerRecords.callback([{ target, isIntersecting }]);
+    }
+  };
+  const windowStub = {
+    IntersectionObserver: function MockIntersectionObserver(callback) {
+      observerRecords.callback = callback;
+      this.observe = function (target) {
+        observerRecords.observed.push(target);
+      };
+    }
+  };
   const context = vm.createContext({
     document: initialDocument,
-    window: {},
+    window: windowStub,
     navigator: {}
   }, { microtaskMode: "afterEvaluate" });
   vm.runInContext(fs.readFileSync(appFile, "utf8"), context, {
@@ -455,6 +524,8 @@ function validateSite(directory) {
   });
   context.validateTabs = () => validateTabs(initialDocument);
   vm.runInContext("validateTabs()", context, { timeout: SCRIPT_TIMEOUT_MS });
+  context.validateChapters = () => validateChapters(initialDocument, observerRecords);
+  vm.runInContext("validateChapters()", context, { timeout: SCRIPT_TIMEOUT_MS });
   validateCopy(context, initialDocument);
 }
 

@@ -3,6 +3,7 @@
 
   const COPY_RESET_DELAY_MS = 1800;
   const MODE_TAB_COUNT = 4;
+  const STORY_CHAPTER_COUNT = 4;
 
   const COPY_STATES = Object.freeze({
     idle: Object.freeze({
@@ -246,6 +247,102 @@
     }
   }
 
+  function supportsCssScrollTimelines() {
+    return Boolean(
+      window.CSS &&
+      typeof window.CSS.supports === "function" &&
+      window.CSS.supports("animation-timeline", "view()")
+    );
+  }
+
+  function resolveStoryChapters() {
+    const chapters = Array.prototype.slice.call(document.querySelectorAll(".story-chapter"));
+    const navLinks = Array.prototype.slice.call(document.querySelectorAll(".chapter-nav-link"));
+    assert(chapters.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " story chapters");
+    assert(navLinks.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " chapter nav links");
+
+    const chapterById = new Map();
+    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
+      const chapter = chapters[index];
+      assert(chapter.id.length > 0, "story chapter must have a non-empty id");
+      assert(!chapterById.has(chapter.id), "duplicate story chapter id: " + chapter.id);
+      chapterById.set(chapter.id, chapter);
+    }
+
+    const linksByChapterId = new Map();
+    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
+      const link = navLinks[index];
+      const targetId = link.getAttribute("data-chapter");
+      assert(targetId !== null && chapterById.has(targetId), "chapter nav link must target an existing chapter");
+      linksByChapterId.set(targetId, link);
+    }
+
+    return Object.freeze({
+      chapters: Object.freeze(chapters),
+      navLinks: Object.freeze(navLinks),
+      linksByChapterId: linksByChapterId
+    });
+  }
+
+  function setActiveChapter(navLinks, targetId) {
+    assert(typeof targetId === "string" && targetId.length > 0, "targetId must be a non-empty string");
+    let activeCount = 0;
+    for (let index = 0; index < navLinks.length; index += 1) {
+      const link = navLinks[index];
+      const isCurrent = link.getAttribute("data-chapter") === targetId;
+      if (isCurrent) {
+        link.setAttribute("aria-current", "true");
+        activeCount += 1;
+      } else {
+        link.setAttribute("aria-current", "false");
+      }
+    }
+    assert(activeCount === 1, "exactly one chapter nav link must be active");
+  }
+
+  function bindScrollChapters() {
+    const story = resolveStoryChapters();
+    const useFallbackReveal = !supportsCssScrollTimelines();
+
+    for (let index = 0; index < story.navLinks.length; index += 1) {
+      const link = story.navLinks[index];
+      const targetId = link.getAttribute("data-chapter");
+      link.addEventListener("click", function () {
+        setActiveChapter(story.navLinks, targetId);
+      });
+    }
+
+    if (useFallbackReveal && document.body !== null) {
+      document.body.setAttribute("data-scroll-fallback", "true");
+    }
+
+    if (typeof window.IntersectionObserver === "function") {
+      const observer = new window.IntersectionObserver(function (entries) {
+        for (let index = 0; index < entries.length; index += 1) {
+          const entry = entries[index];
+          if (entry.isIntersecting) {
+            entry.target.setAttribute("data-visible", "true");
+            if (story.linksByChapterId.has(entry.target.id)) {
+              setActiveChapter(story.navLinks, entry.target.id);
+            }
+          }
+        }
+      }, {
+        rootMargin: "-12% 0px -30% 0px",
+        threshold: 0.15
+      });
+
+      for (let index = 0; index < story.chapters.length; index += 1) {
+        observer.observe(story.chapters[index]);
+      }
+    } else {
+      for (let index = 0; index < story.chapters.length; index += 1) {
+        story.chapters[index].setAttribute("data-visible", "true");
+      }
+    }
+  }
+
   bindCopyControl();
   bindModeTabs();
+  bindScrollChapters();
 })();

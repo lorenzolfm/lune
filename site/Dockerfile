@@ -5,8 +5,14 @@ WORKDIR /tmp/site
 COPY --chown=101:101 index.html styles.css app.js ./
 COPY --chown=101:101 assets/ assets/
 RUN set -eu; \
-    for asset in styles.css app.js assets/icon.svg assets/lune.png \
-        assets/lune-700.webp assets/lune-980.webp assets/lune.webp; do \
+    for asset in styles.css app.js assets/icon.svg \
+        assets/worktree-700.webp assets/worktree-1050.webp assets/worktree.webp \
+        assets/work-sidebar-360.webp assets/work-sidebar.webp \
+        assets/agent-claude-480.webp assets/agent-claude.webp \
+        assets/agent-codex-480.webp assets/agent-codex.webp \
+        assets/orchestrators-800.webp assets/orchestrators.webp \
+        assets/flows-sidebar-360.webp assets/flows-sidebar.webp \
+        assets/dashboard-720.webp assets/dashboard-1100.webp assets/dashboard.webp; do \
         checksum=$(sha256sum "$asset"); \
         versioned="$asset?v=${checksum%% *}"; \
         sed -i -E "s|([\" ])${asset%.*}[.]${asset##*.}([\" ])|\\1$versioned\\2|g" index.html; \

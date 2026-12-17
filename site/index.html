@@ -3,206 +3,443 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>lune — Worktree terminals and AI agents, always running</title>
-  <meta name="description" content="The terminals of a worktree beside a sidebar of every project, on this machine and on the others you watch, and what the agent in each terminal is doing.">
-  <meta name="theme-color" content="#1c1b29">
+  <title>lune — From issue to landed PR, always running</title>
+  <meta name="description" content="Lune keeps worktree terminals, autonomous agents, and multi-machine flows alive in one workspace so nothing stops when you switch context.">
+  <meta name="theme-color" content="#0f0f17">
   <link rel="canonical" href="https://lune.lorenzo.sh">
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body id="top">
   <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="scroll-progress" aria-hidden="true"></div>
 
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="lune home">
-        <img class="brand-icon" src="assets/icon.svg" alt="" width="28" height="28">
+        <span class="brand-badge">
+          <img class="brand-icon" src="assets/icon.svg" alt="" width="24" height="24">
+        </span>
         <span class="brand-name">lune</span>
       </a>
       <nav class="site-nav" aria-label="Primary">
         <a href="#install">Install</a>
-        <a href="#features">Features</a>
+        <a href="#workflow">Workflow</a>
+        <a href="#modes">Modes</a>
         <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main id="main-content" class="container" tabindex="-1">
-    <section class="hero" id="install" aria-labelledby="hero-heading">
-      <h1 id="hero-heading">Worktree terminals and AI agents, always running.</h1>
-      <p class="hero-lead">
-        The terminals of a worktree beside a sidebar of every project, on this machine and on the others you watch, and what the agent in each terminal is doing.
-      </p>
+  <main id="main-content" tabindex="-1">
+    <section class="hero-band" id="install" aria-labelledby="hero-heading">
+      <div class="container hero-grid">
+        <div class="hero-primary">
+          <h1 id="hero-heading">From issue to landed PR, always running.</h1>
+          <p class="hero-lead">
+            Lune keeps worktree terminals, autonomous agents, and multi-machine flows alive in one workspace&mdash;so nothing stops when you switch context.
+          </p>
 
-      <div class="install-actions">
-        <div class="install-bar">
-          <code id="install-cmd" class="install-cmd" tabindex="0" role="region" aria-label="Nix install command">nix profile add github:lorenzolfm/lune</code>
-          <button id="copy-btn" class="btn-primary" type="button" aria-label="Copy Nix install command">Copy</button>
-        </div>
-        <a class="link-readme" href="https://github.com/lorenzolfm/lune#readme" target="_blank" rel="noopener noreferrer">
-          Read README
-        </a>
-      </div>
-      <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
-
-      <p class="hero-meta">
-        Builds with Nix on <code>x86_64-linux</code>, <code>aarch64-linux</code>, and <code>aarch64-darwin</code> &mdash; includes <code>lune</code>, <code>luned</code>, and <code>lune-mux</code>.
-      </p>
-    </section>
-
-    <section class="preview-section" aria-label="lune terminal interface preview">
-      <div class="terminal-frame">
-        <div class="terminal-chrome" aria-hidden="true">
-          <div class="chrome-dots">
-            <span class="chrome-dot"></span>
-            <span class="chrome-dot"></span>
-            <span class="chrome-dot"></span>
+          <div class="install-actions">
+            <div class="install-bar">
+              <code id="install-cmd" class="install-cmd" tabindex="0" role="region" aria-label="Nix install command">nix profile add github:lorenzolfm/lune</code>
+              <button id="copy-btn" class="btn-primary" type="button" aria-label="Copy Nix install command">Copy</button>
+            </div>
+            <a class="link-readme" href="https://github.com/lorenzolfm/lune#readme" target="_blank" rel="noopener noreferrer">
+              Read README
+            </a>
           </div>
-          <span class="chrome-title">lune &mdash; NIXOS</span>
-          <span class="chrome-spacer"></span>
+          <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
+
+          <p class="hero-meta">
+            Builds with Nix on <code>x86_64-linux</code>, <code>aarch64-linux</code>, and <code>aarch64-darwin</code> &mdash; includes <code>lune</code>, <code>luned</code>, and <code>lune-mux</code>.
+          </p>
         </div>
-        <figure class="terminal-figure">
-          <picture>
-            <source
-              type="image/webp"
-              srcset="assets/lune-700.webp 700w, assets/lune-980.webp 980w, assets/lune.webp 1400w"
-              sizes="(max-width: 480px) calc(100vw - 34px), (max-width: 1024px) calc(100vw - 50px), 974px"
-            >
-            <img
-              src="assets/lune.png"
-              alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project's main worktree open in a fish shell"
-              width="1400"
-              height="760"
-              decoding="async"
-              fetchpriority="high"
-            >
-          </picture>
-        </figure>
+
+        <aside class="hero-chapters" aria-label="Workflow chapters">
+          <ol class="chapter-index">
+            <li>
+              <a class="chapter-nav-link" href="#chapter-worktrees" data-chapter="chapter-worktrees" aria-current="true">
+                <span class="chapter-dot" aria-hidden="true"></span>
+                <span class="chapter-num">01</span>
+                <span>Worktrees</span>
+              </a>
+            </li>
+            <li>
+              <a class="chapter-nav-link" href="#chapter-agents" data-chapter="chapter-agents">
+                <span class="chapter-dot" aria-hidden="true"></span>
+                <span class="chapter-num">02</span>
+                <span>Agents</span>
+              </a>
+            </li>
+            <li>
+              <a class="chapter-nav-link" href="#chapter-flows" data-chapter="chapter-flows">
+                <span class="chapter-dot" aria-hidden="true"></span>
+                <span class="chapter-num">03</span>
+                <span>Ship Flows</span>
+              </a>
+            </li>
+            <li>
+              <a class="chapter-nav-link" href="#chapter-dashboard" data-chapter="chapter-dashboard">
+                <span class="chapter-dot" aria-hidden="true"></span>
+                <span class="chapter-num">04</span>
+                <span>Dashboard</span>
+              </a>
+            </li>
+          </ol>
+        </aside>
       </div>
     </section>
 
-    <section class="modes-section" aria-labelledby="modes-heading">
-      <h2 id="modes-heading" class="sr-only">Interaction modes</h2>
-      <div class="modes-card">
-        <div class="mode-tabs" role="tablist" aria-label="lune input modes">
-          <button
-            class="mode-tab"
-            id="tab-normal"
-            role="tab"
-            type="button"
-            aria-selected="true"
-            aria-controls="panel-normal"
-            tabindex="0"
-          >Normal</button>
-          <button
-            class="mode-tab"
-            id="tab-insert"
-            role="tab"
-            type="button"
-            aria-selected="false"
-            aria-controls="panel-insert"
-            tabindex="-1"
-          >Insert</button>
-          <button
-            class="mode-tab"
-            id="tab-locked"
-            role="tab"
-            type="button"
-            aria-selected="false"
-            aria-controls="panel-locked"
-            tabindex="-1"
-          >Locked</button>
-          <button
-            class="mode-tab"
-            id="tab-visual"
-            role="tab"
-            type="button"
-            aria-selected="false"
-            aria-controls="panel-visual"
-            tabindex="-1"
-          >Visual</button>
-        </div>
+    <section class="narrative-section" id="workflow" aria-label="Product workflow">
+      <article class="story-chapter" id="chapter-worktrees" aria-labelledby="chapter-worktrees-heading">
+        <div class="container chapter-pin">
+          <div class="chapter-grid">
+            <div class="chapter-copy">
+              <p class="chapter-eyebrow">01 &middot; Issue to Worktree</p>
+              <h2 id="chapter-worktrees-heading">Every issue opens its own live workspace.</h2>
+              <p class="chapter-body">
+                Run <code>lune start '#42'</code> or paste a Linear issue to spin up an isolated git worktree, launch <code>claude</code>, <code>codex</code>, <code>pi</code>, or <code>agy</code>, and keep every terminal supervised by <code>luned</code> across tabs and split panes backed by <code>lune-mux</code>.
+              </p>
+              <dl class="chapter-facts">
+                <div class="fact-row">
+                  <dt>Daemon</dt>
+                  <dd><code>luned</code> outlives your window so shells and agents never stop</dd>
+                </div>
+                <div class="fact-row">
+                  <dt>Sidebar</dt>
+                  <dd>Projects, worktrees, and live agent states on every watched machine</dd>
+                </div>
+              </dl>
+            </div>
 
-        <div id="panel-normal" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
-          <p class="mode-description">
-            lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
-          </p>
-          <ul class="mode-keys" role="list" aria-label="Keybindings for Normal mode">
-            <li><kbd>Esc</kbd></li>
-            <li><kbd>Space</kbd></li>
-            <li><kbd>Super k</kbd></li>
-            <li><kbd>s</kbd></li>
-          </ul>
+            <div class="chapter-stage">
+              <div class="stage-surface stage-worktree">
+                <div class="stage-bar" aria-hidden="true">
+                  <span class="stage-path"><span class="stage-brand">lune</span> / worktrees</span>
+                  <span class="stage-status">luned: connected</span>
+                </div>
+                <figure class="stage-frame stage-primary">
+                  <img
+                    src="assets/worktree.webp"
+                    srcset="assets/worktree-700.webp 700w, assets/worktree-1050.webp 1050w, assets/worktree.webp 1400w"
+                    sizes="(max-width: 959px) calc(100vw - 48px), 760px"
+                    alt="lune terminal interface showing a sidebar of three projects (lune, notes, and dotfiles) on NIXOS beside the lune project main worktree open in a fish shell"
+                    width="1400"
+                    height="760"
+                    decoding="async"
+                    fetchpriority="high"
+                  >
+                </figure>
+                <figure class="stage-inset stage-inset-right">
+                  <img
+                    src="assets/work-sidebar.webp"
+                    srcset="assets/work-sidebar-360.webp 360w, assets/work-sidebar.webp 524w"
+                    sizes="(max-width: 959px) 220px, 240px"
+                    alt="lune Work sidebar tree listing search-index, offline-cache, quick-open, and dark-mode worktrees with active implement, review, queued, and merged states"
+                    width="524"
+                    height="547"
+                    decoding="async"
+                    loading="lazy"
+                  >
+                </figure>
+              </div>
+            </div>
+          </div>
         </div>
+      </article>
 
-        <div id="panel-insert" class="mode-panel" role="tabpanel" aria-labelledby="tab-insert" hidden>
-          <p class="mode-description">
-            The focused terminal has the keys. lune takes only Esc, Alt l, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.
-          </p>
-          <ul class="mode-keys" role="list" aria-label="Keybindings for Insert mode">
-            <li><kbd>Esc Esc</kbd></li>
-            <li><kbd>Ctrl v</kbd></li>
-            <li><kbd>Alt r</kbd></li>
-            <li><kbd>Alt u</kbd></li>
-          </ul>
-        </div>
+      <article class="story-chapter" id="chapter-agents" aria-labelledby="chapter-agents-heading">
+        <div class="container chapter-pin">
+          <div class="chapter-grid">
+            <div class="chapter-copy">
+              <p class="chapter-eyebrow">02 &middot; Autonomous Agents</p>
+              <h2 id="chapter-agents-heading">Agents implement, review, and verify in parallel.</h2>
+              <p class="chapter-body">
+                Run Claude Code, Codex, pi, and Antigravity side by side in separate worktrees. Delegate a sub-task with <code>lune ask</code>, or start <code>lune orchestrate</code> so paced orchestrators keep projects shipping and only ping you when human judgement is required.
+              </p>
+              <dl class="chapter-facts">
+                <div class="fact-row">
+                  <dt>Harnesses</dt>
+                  <dd><code>claude</code>, <code>codex</code>, <code>pi</code>, and <code>agy</code> tracked in real time</dd>
+                </div>
+                <div class="fact-row">
+                  <dt>Orchestrators</dt>
+                  <dd>Logged passes with <code>lune journal</code> and targeted <code>lune needs</code> prompts</dd>
+                </div>
+              </dl>
+            </div>
 
-        <div id="panel-locked" class="mode-panel" role="tabpanel" aria-labelledby="tab-locked" hidden>
-          <p class="mode-description">
-            Per-view passthrough so the running program receives every Esc and shortcut, except Alt l and Super chords.
-          </p>
-          <ul class="mode-keys" role="list" aria-label="Keybindings for Locked mode">
-            <li><kbd>Alt l</kbd></li>
-            <li><kbd>Super k</kbd></li>
-            <li><kbd>Super j</kbd></li>
-            <li><kbd>Super o</kbd></li>
-          </ul>
+            <div class="chapter-stage">
+              <div class="stage-surface stage-agents">
+                <div class="stage-bar" aria-hidden="true">
+                  <span class="stage-path"><span class="stage-brand">lune</span> / agents &amp; orchestrators</span>
+                  <span class="stage-status">4 harnesses</span>
+                </div>
+                <div class="agents-stack">
+                  <div class="agents-pair">
+                    <figure class="stage-frame agent-card">
+                      <img
+                        src="assets/agent-claude.webp"
+                        srcset="assets/agent-claude-480.webp 480w, assets/agent-claude.webp 874w"
+                        sizes="(max-width: 639px) calc(100vw - 64px), (max-width: 959px) 44vw, 360px"
+                        alt="Claude Code review step output in lune showing file reads, tool call status, and structured completion summary in 4 seconds"
+                        width="874"
+                        height="406"
+                        decoding="async"
+                        loading="lazy"
+                      >
+                    </figure>
+                    <figure class="stage-frame agent-card">
+                      <img
+                        src="assets/agent-codex.webp"
+                        srcset="assets/agent-codex-480.webp 480w, assets/agent-codex.webp 874w"
+                        sizes="(max-width: 639px) calc(100vw - 64px), (max-width: 959px) 44vw, 360px"
+                        alt="Codex review step output in lune verifying README.md and schedule.txt with completed tool call summary in 6 seconds"
+                        width="874"
+                        height="406"
+                        decoding="async"
+                        loading="lazy"
+                      >
+                    </figure>
+                  </div>
+                  <figure class="stage-frame orchestrator-strip">
+                    <img
+                      src="assets/orchestrators.webp"
+                      srcset="assets/orchestrators-800.webp 800w, assets/orchestrators.webp 1606w"
+                      sizes="(max-width: 959px) calc(100vw - 64px), 740px"
+                      alt="lune Orchestrators sidebar and pane showing Main Orchestrator waiting on user alongside working lune and idle garimpo orchestrators"
+                      width="1606"
+                      height="361"
+                      decoding="async"
+                      loading="lazy"
+                    >
+                  </figure>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
+      </article>
 
-        <div id="panel-visual" class="mode-panel" role="tabpanel" aria-labelledby="tab-visual" hidden>
-          <p class="mode-description">
-            Move a cursor through terminal scrollback, select by character or line, and yank the selection over OSC52.
-          </p>
-          <ul class="mode-keys" role="list" aria-label="Keybindings for Visual mode">
-            <li><kbd>v</kbd></li>
-            <li><kbd>V</kbd></li>
-            <li><kbd>y</kbd></li>
-            <li><kbd>Esc</kbd></li>
-          </ul>
+      <article class="story-chapter" id="chapter-flows" aria-labelledby="chapter-flows-heading">
+        <div class="container chapter-pin">
+          <div class="chapter-grid">
+            <div class="chapter-copy">
+              <p class="chapter-eyebrow">03 &middot; Ship Flows</p>
+              <h2 id="chapter-flows-heading">Unattended flows carry branches to merged PRs.</h2>
+              <p class="chapter-body">
+                Trigger <code>Ship</code> with <code>Space s</code>, <code>lune start --ship</code>, or <code>lune flow</code>. Each flow moves through implement, review, CI-fix, rebase, and merge&mdash;opening draft PRs until review finishes, queuing work past machine caps, and pruning merged worktrees automatically.
+              </p>
+              <dl class="chapter-facts">
+                <div class="fact-row">
+                  <dt>Controls</dt>
+                  <dd>Pause, take over interactively, retry, or skip any step mid-flight</dd>
+                </div>
+                <div class="fact-row">
+                  <dt>Cleanup</dt>
+                  <dd>Removes merged worktrees, branches, and build caches safely</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="chapter-stage">
+              <div class="stage-surface stage-flows">
+                <div class="stage-bar" aria-hidden="true">
+                  <span class="stage-path"><span class="stage-brand">lune</span> / ship flows</span>
+                  <span class="stage-status">running &middot; queued &middot; merged</span>
+                </div>
+                <div class="flows-composition">
+                  <figure class="stage-frame flows-sidebar-frame">
+                    <img
+                      src="assets/flows-sidebar.webp"
+                      srcset="assets/flows-sidebar-360.webp 360w, assets/flows-sidebar.webp 524w"
+                      sizes="(max-width: 959px) calc(100vw - 80px), 320px"
+                      alt="lune Flows sidebar showing offline-cache at 2/4 review, search-index at 1/4 implement, quick-open queued, and dark-mode merged at 4/4 land"
+                      width="524"
+                      height="547"
+                      decoding="async"
+                      loading="lazy"
+                    >
+                  </figure>
+                  <ol class="flow-pipeline" aria-label="Ship flow stages">
+                    <li class="flow-step">
+                      <span class="flow-step-index">1/4</span>
+                      <div class="flow-step-meta">
+                        <strong>Implement</strong>
+                        <span>Agent writes code in an isolated worktree and opens a draft PR</span>
+                      </div>
+                    </li>
+                    <li class="flow-step">
+                      <span class="flow-step-index">2/4</span>
+                      <div class="flow-step-meta">
+                        <strong>Review</strong>
+                        <span>Independent review pass audits the diff and resolves findings</span>
+                      </div>
+                    </li>
+                    <li class="flow-step">
+                      <span class="flow-step-index">3/4</span>
+                      <div class="flow-step-meta">
+                        <strong>CI &amp; Rebase</strong>
+                        <span>Watches checks, fixes failures, and rebases cleanly onto main</span>
+                      </div>
+                    </li>
+                    <li class="flow-step flow-step-done">
+                      <span class="flow-step-index">4/4</span>
+                      <div class="flow-step-meta">
+                        <strong>Land</strong>
+                        <span>Marks ready, merges, and cleans up the worktree and caches</span>
+                      </div>
+                    </li>
+                  </ol>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-      </div>
+      </article>
+
+      <article class="story-chapter" id="chapter-dashboard" aria-labelledby="chapter-dashboard-heading">
+        <div class="container chapter-pin">
+          <div class="chapter-grid">
+            <div class="chapter-copy">
+              <p class="chapter-eyebrow">04 &middot; Dashboard, Talk &amp; Review</p>
+              <h2 id="chapter-dashboard-heading">One surface for every machine, review, and brief.</h2>
+              <p class="chapter-body">
+                Open <code>Dashboard</code> (<code>Space l d</code>) to rank Needs you, Flows, Agents, Pull requests, Usage quotas, and Machines over SSH and Tailscale. Ask <code>Talk</code> (<code>Space k o</code>) to brief you by text or hands-free voice, and inspect changes in live split diffs with <code>lune review</code>.
+              </p>
+              <dl class="chapter-facts">
+                <div class="fact-row">
+                  <dt>Talk</dt>
+                  <dd>Lasting session with on-device dictation (<code>Alt r</code>) and spoken briefs (<code>Space k h</code>)</dd>
+                </div>
+                <div class="fact-row">
+                  <dt>Review</dt>
+                  <dd><code>Space r d</code> live split diffs, multi-skill Findings, and <code>ACK</code> follow-ups</dd>
+                </div>
+              </dl>
+            </div>
+
+            <div class="chapter-stage">
+              <div class="stage-surface stage-dashboard">
+                <div class="stage-bar" aria-hidden="true">
+                  <span class="stage-path"><span class="stage-brand">lune</span> / dashboard</span>
+                  <span class="stage-status">nixos &middot; mac &middot; homelab</span>
+                </div>
+                <figure class="stage-frame">
+                  <img
+                    src="assets/dashboard.webp"
+                    srcset="assets/dashboard-720.webp 720w, assets/dashboard-1100.webp 1100w, assets/dashboard.webp 1646w"
+                    sizes="(max-width: 959px) calc(100vw - 48px), 780px"
+                    alt="lune full-screen Dashboard TUI displaying Needs you items, 3 running ship flows, 4 working agents, 5 pull requests with check counts, Claude and Codex usage meters with spend, and 3 machines with CPU, memory, and disk graphs"
+                    width="1646"
+                    height="892"
+                    decoding="async"
+                    loading="lazy"
+                  >
+                </figure>
+              </div>
+            </div>
+          </div>
+        </div>
+      </article>
     </section>
 
-    <section class="capabilities-section" id="features" aria-labelledby="features-heading">
-      <h2 id="features-heading" class="sr-only">Features</h2>
-      <div class="capabilities-grid">
-        <article class="capability-card">
-          <h3>Sidebar, luned &amp; lune-mux</h3>
-          <p>
-            A persistent Rust daemon (<code>luned</code>) keeps projects, worktrees, and <code>lune-mux</code> terminals running after you close <code>lune</code>. Each worktree holds shells, agents, and review views across tabs and split panes backed by <code>libghostty-vt</code>.
-          </p>
-        </article>
+    <section class="modes-band" id="modes" aria-labelledby="modes-heading">
+      <div class="container">
+        <div class="modes-header">
+          <p class="chapter-eyebrow">Keyboard First</p>
+          <h2 id="modes-heading">Four input modes, zero ambiguity.</h2>
+        </div>
 
-        <article class="capability-card">
-          <h3>Agents (claude, pi, agy, codex)</h3>
-          <p>
-            Run Claude Code, pi, Antigravity, or Codex side by side in git worktrees. <code>luned</code> watches each agent's state for the sidebar, <code>lune start</code> opens an issue worktree, and <code>lune ask</code> runs a task in another agent and returns its answer.
-          </p>
-        </article>
+        <div class="modes-showcase">
+          <div class="mode-tabs" role="tablist" aria-label="lune input modes">
+            <button
+              class="mode-tab"
+              id="tab-normal"
+              role="tab"
+              type="button"
+              aria-selected="true"
+              aria-controls="panel-normal"
+              tabindex="0"
+            >Normal</button>
+            <button
+              class="mode-tab"
+              id="tab-insert"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-insert"
+              tabindex="-1"
+            >Insert</button>
+            <button
+              class="mode-tab"
+              id="tab-locked"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-locked"
+              tabindex="-1"
+            >Locked</button>
+            <button
+              class="mode-tab"
+              id="tab-visual"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-visual"
+              tabindex="-1"
+            >Visual</button>
+          </div>
 
-        <article class="capability-card">
-          <h3>Menu bar &amp; system tray (lune tray)</h3>
-          <p>
-            Puts a moon and waiting-agent count in the macOS menu bar or a Linux StatusNotifierItem tray (such as Waybar). Click any worktree or view in the menu to raise its Ghostty window or open a new <code>lune</code> session.
-          </p>
-        </article>
+          <div id="panel-normal" class="mode-panel" role="tabpanel" aria-labelledby="tab-normal">
+            <p class="mode-description">
+              lune has the keys in the sidebar and on views. Move between panes, jump with flash labels, or open the command menu and palette.
+            </p>
+            <ul class="mode-keys" role="list" aria-label="Keybindings for Normal mode">
+              <li><kbd>Esc</kbd></li>
+              <li><kbd>Space</kbd></li>
+              <li><kbd>Super k</kbd></li>
+              <li><kbd>s</kbd></li>
+            </ul>
+          </div>
 
-        <article class="capability-card">
-          <h3>Remote SSH &amp; iPhone over Tailscale</h3>
-          <p>
-            Watch <code>luned</code> on other machines over SSH alongside local projects in one sidebar. Connect from the iPhone app over Tailscale to watch hosts, view terminals, and check on running agents.
-          </p>
-        </article>
+          <div id="panel-insert" class="mode-panel" role="tabpanel" aria-labelledby="tab-insert" hidden>
+            <p class="mode-description">
+              The focused terminal has the keys. lune takes only Esc, Alt l, image paste (Ctrl v), dictation (Alt r), read aloud (Alt u), and Super chords.
+            </p>
+            <ul class="mode-keys" role="list" aria-label="Keybindings for Insert mode">
+              <li><kbd>Esc Esc</kbd></li>
+              <li><kbd>Ctrl v</kbd></li>
+              <li><kbd>Alt r</kbd></li>
+              <li><kbd>Alt u</kbd></li>
+            </ul>
+          </div>
+
+          <div id="panel-locked" class="mode-panel" role="tabpanel" aria-labelledby="tab-locked" hidden>
+            <p class="mode-description">
+              Per-view passthrough so the running program receives every Esc and shortcut, except Alt l and Super chords.
+            </p>
+            <ul class="mode-keys" role="list" aria-label="Keybindings for Locked mode">
+              <li><kbd>Alt l</kbd></li>
+              <li><kbd>Super k</kbd></li>
+              <li><kbd>Super j</kbd></li>
+              <li><kbd>Super o</kbd></li>
+            </ul>
+          </div>
+
+          <div id="panel-visual" class="mode-panel" role="tabpanel" aria-labelledby="tab-visual" hidden>
+            <p class="mode-description">
+              Move a cursor through terminal scrollback, select by character or line, and yank the selection over OSC52.
+            </p>
+            <ul class="mode-keys" role="list" aria-label="Keybindings for Visual mode">
+              <li><kbd>v</kbd></li>
+              <li><kbd>V</kbd></li>
+              <li><kbd>y</kbd></li>
+              <li><kbd>Esc</kbd></li>
+            </ul>
+          </div>
+        </div>
       </div>
     </section>
   </main>
@@ -212,7 +449,8 @@
       <p>lune &mdash; Open-source under the <a href="https://github.com/lorenzolfm/lune/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>.</p>
       <nav class="site-nav" aria-label="Footer">
         <a href="#install">Install</a>
-        <a href="#features">Features</a>
+        <a href="#workflow">Workflow</a>
+        <a href="#modes">Modes</a>
         <a href="https://github.com/lorenzolfm/lune/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
         <a href="https://github.com/lorenzolfm/lune" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
