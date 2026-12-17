@@ -11,7 +11,7 @@ use lune_protocol::forwards::Port;
 
 use super::AgentPid;
 use std::ptr;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::event::kqueue::{Event, EventFilter, EventFlags, ProcessEvents, kevent, kqueue};
@@ -27,8 +27,18 @@ use super::{
     Unread, Unreadable, open_files_over, program_named, readable_fd,
 };
 
+static SYSTEM: LazyLock<Mutex<System>> = LazyLock::new(|| Mutex::new(System::new()));
+
+fn process_name(process: &Process) -> Option<&str> {
+    process
+        .exe()
+        .and_then(Path::file_name)
+        .unwrap_or_else(|| process.name())
+        .to_str()
+}
+
 fn with<T>(pid: u32, refresh: ProcessRefreshKind, read: impl FnOnce(&Process) -> T) -> Option<T> {
-    let mut system = System::new();
+    let mut system = SYSTEM.lock().unwrap_or_else(PoisonError::into_inner);
     let pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh);
     system.process(pid).map(read)
@@ -365,35 +375,38 @@ fn unread(pid: u32, error: &io::Error) -> Unread {
 
 #[must_use]
 pub(super) fn listed<P: Copy>(programs: &[(P, &str)]) -> Mine<P> {
-    let mut system = System::new();
-    let refresh = ProcessRefreshKind::nothing().with_user(UpdateKind::Always);
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
     let uid = rustix::process::getuid().as_raw();
-    let mut seen = Mine::default();
-    for (pid, process) in system.processes() {
-        let Some(program) = process
-            .name()
-            .to_str()
-            .and_then(|name| program_named(programs, name))
-        else {
-            continue;
-        };
-        let mine = process.user_id().is_some_and(|it| **it == uid);
-        if !mine || process.status() == ProcessStatus::Zombie {
-            continue;
+    let mut candidates = Vec::new();
+    {
+        let mut system = SYSTEM.lock().unwrap_or_else(PoisonError::into_inner);
+        let refresh = ProcessRefreshKind::nothing()
+            .with_user(UpdateKind::Always)
+            .with_exe(UpdateKind::Always);
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        for (pid, process) in system.processes() {
+            let Some(program) =
+                process_name(process).and_then(|name| program_named(programs, name))
+            else {
+                continue;
+            };
+            let mine = process.user_id().is_some_and(|it| **it == uid);
+            if !mine || process.status() == ProcessStatus::Zombie {
+                continue;
+            }
+            let start = i64::try_from(process.start_time()).ok().map(lstart);
+            let Some(start) = start.and_then(Start::spelled) else {
+                continue;
+            };
+            candidates.push((pid.as_u32(), program, start));
         }
-        let start = i64::try_from(process.start_time()).ok().map(lstart);
-        let Some(start) = start.and_then(Start::spelled) else {
+    }
+    let mut seen = Mine::default();
+    for (pid, program, start) in candidates {
+        let Some(false) = forked(pid) else {
             continue;
         };
-        let Some(false) = forked(pid.as_u32()) else {
-            continue;
-        };
-        let id = Id {
-            pid: pid.as_u32(),
-            start,
-        };
-        let read = procargs(pid.as_u32()).and_then(|procargs| {
+        let id = Id { pid, start };
+        let read = procargs(pid).and_then(|procargs| {
             let laid = laid_in_procargs(&procargs).map_err(unparsed)?;
             let environ = laid.environ().map_err(unparsed)?;
             Ok((laid.argv, environ))
@@ -425,8 +438,9 @@ fn forked(pid: u32) -> Option<bool> {
 }
 
 pub(super) fn named(pid: u32) -> Option<String> {
-    let name = |process: &Process| process.name().to_str().map(str::to_owned);
-    with(pid, ProcessRefreshKind::nothing(), name)?
+    let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+    let name = |process: &Process| process_name(process).map(str::to_owned);
+    with(pid, refresh, name)?
 }
 
 fn living_start(pid: u32) -> Option<Start> {
