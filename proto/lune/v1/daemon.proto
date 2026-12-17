@@ -1823,6 +1823,7 @@ message ReviewSkillSelection {
 
 message FlowDefaults {
   repeated string ship_review_skills = 1;
+  optional ReviewSkillSelection review_skills = 2;
 }
 
 message StartFlowRequest {

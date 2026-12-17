@@ -27983,7 +27983,7 @@ mod tests {
         sidebar.place(framed);
 
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        for _ in 0..200 {
+        for _ in 0..300 {
             assert_eq!(sidebar.key(&char('j'), now), Asked::Nothing);
         }
         let note = "a long error note ".repeat(8);

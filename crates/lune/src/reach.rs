@@ -677,17 +677,6 @@ impl Luned {
         self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
     }
 
-    pub fn default_ship_skills(
-        &mut self,
-    ) -> Result<Option<Vec<lune_domain::flows::SkillName>>, String> {
-        let listed = self.list_flows()?;
-        let Some(defaults) = listed.flow_defaults else {
-            return Ok(None);
-        };
-        let parsed = lune_domain::flows::parse_skill_selection(&defaults.ship_review_skills)?;
-        Ok(Some(parsed))
-    }
-
     fn answer_of<T, F>(
         &mut self,
         late: Duration,

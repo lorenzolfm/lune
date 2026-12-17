@@ -2978,6 +2978,8 @@ impl Context {
             Action::ShrinkDown => Offer::Shortcut(Shortcut::ShrinkDown),
             Action::ShrinkUp => Offer::Shortcut(Shortcut::ShrinkUp),
             Action::ShrinkRight => Offer::Shortcut(Shortcut::ShrinkRight),
+            Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
+            Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
             Action::WorkSection => Offer::Section(Showing::Work),
             Action::FlowsSection => Offer::Section(Showing::Flows),

@@ -306,6 +306,8 @@ pub enum Shortcut {
     ShrinkDown,
     ShrinkUp,
     ShrinkRight,
+    WidenSidebar,
+    NarrowSidebar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,6 +461,8 @@ actions! {
     ShrinkDown,
     ShrinkUp,
     ShrinkRight,
+    WidenSidebar,
+    NarrowSidebar,
     Dashboard,
     WorkSection,
     FlowsSection,
@@ -1197,6 +1201,18 @@ impl Action {
                 "Shrink right border",
                 &["resize", "narrow", "pane"],
             ),
+            Action::WidenSidebar => sub(
+                Domain::Layout,
+                ']',
+                "Widen sidebar",
+                &["resize", "width", "wider", "grow"],
+            ),
+            Action::NarrowSidebar => sub(
+                Domain::Layout,
+                '[',
+                "Narrow sidebar",
+                &["resize", "width", "narrower", "shrink"],
+            ),
             Action::Dashboard => sub(
                 Domain::Layout,
                 'd',
@@ -1493,6 +1509,8 @@ impl Action {
             Action::ShrinkDown => Some(Shortcut::ShrinkDown),
             Action::ShrinkUp => Some(Shortcut::ShrinkUp),
             Action::ShrinkRight => Some(Shortcut::ShrinkRight),
+            Action::WidenSidebar => Some(Shortcut::WidenSidebar),
+            Action::NarrowSidebar => Some(Shortcut::NarrowSidebar),
             _ => None,
         }
     }

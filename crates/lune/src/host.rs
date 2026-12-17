@@ -8199,6 +8199,7 @@ impl App {
                     match ask.key(&pressed) {
                         Keyed::Nothing => {}
                         Keyed::Send => self.converse(),
+                        Keyed::Copy(excerpt) => self.copy_excerpt(excerpt),
                         Keyed::Dismiss => {
                             self.give(self.pane.side(), None, now.system);
                         }
@@ -8545,6 +8546,9 @@ impl App {
                     self.open_floating_menu();
                     return true;
                 }
+                if matches!(self.pane.right(), Some(Right::Home(_))) && chord == ask::COPY_KEY {
+                    return self.key_to_session(&pressed, now.system) | dirty;
+                }
                 if self
                     .viewed()
                     .is_some_and(|v| v.reviews() || v.showing_findings())
@@ -8831,9 +8835,20 @@ impl App {
         self.give(next, None, now);
     }
 
+    fn resize_sidebar(&mut self, change: Growth, now: SystemTime) {
+        if self.pane.collapsed() {
+            return;
+        }
+        if self.width.step(change, self.frame.width) {
+            self.sync_areas(now);
+            self.effects.keep_width = true;
+        }
+    }
+
     fn resize_view(&mut self, change: Growth, now: SystemTime) {
         if self.pane.is_sidebar() {
-            self.enter_normal(now);
+            self.resize_sidebar(change, now);
+            return;
         }
         let _ = self.pane.with_viewed_mut(|right| right.grow(change));
     }
@@ -8911,6 +8926,8 @@ impl App {
             Shortcut::ShrinkRight => {
                 self.resize_pane(Sides::One(Direction::Right), Growth::Shrink, wall);
             }
+            Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
+            Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
         }
     }
 
@@ -9016,6 +9033,10 @@ impl App {
             home::Keyed::Changed => true,
             home::Keyed::Send(pending) => {
                 self.queue_effect(Effect::Ask(pending));
+                true
+            }
+            home::Keyed::Copy(excerpt) => {
+                self.copy_excerpt(excerpt);
                 true
             }
             home::Keyed::Cancel(turn) => {
@@ -24462,11 +24483,23 @@ diff --git a/src/two.rs b/src/two.rs\n\
             Some(ViewId::of(2).unwrap())
         );
 
+        let width_before = app.width.columns();
         press_key(&mut app, &mut terminal, GROW.0, GROW.1, now);
         assert_eq!(
             app.pane.side(),
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            "Alt+= in the sidebar resizes the sidebar while keeping focus in the sidebar"
+        );
+        assert_eq!(
+            app.width.columns(),
+            width_before + crate::width::STEP,
+            "Alt+= widens the sidebar by one step"
+        );
+        press_key(&mut app, &mut terminal, RIGHT.0, RIGHT.1, now);
+        assert_eq!(
+            app.pane.side(),
             SplitSide::Session(ViewMode::Normal),
-            "resizing a view from the sidebar still focuses that view in Normal"
+            "moving into the right view with Ctrl l focuses that view in Normal"
         );
         press_key(&mut app, &mut terminal, LEFT.0, LEFT.1, now);
         assert_eq!(
@@ -30205,5 +30238,194 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .contains_key(&(Machine::Local, worktree)),
             "confirmed delivery must clear worktree comment buffer"
         );
+    }
+
+    #[test]
+    fn sidebar_resize_shortcuts_and_layout_actions_step_clamp_and_persist_without_breaking_splits()
+    {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment {
+            steady: Instant::now(),
+            system: SystemTime::UNIX_EPOCH + Duration::from_secs(160),
+        };
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, now.system);
+        let _ = app.take_effects();
+
+        let initial = app.width.columns();
+        press_key(&mut app, &mut terminal, GROW.0, GROW.1, now);
+        assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
+        assert_eq!(app.width.columns(), initial + crate::width::STEP);
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+
+        press_key(&mut app, &mut terminal, SHRINK.0, SHRINK.1, now);
+        assert_eq!(app.width.columns(), initial);
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+
+        app.run_shortcut(Shortcut::WidenSidebar, now.system);
+        assert_eq!(app.width.columns(), initial + crate::width::STEP);
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+
+        app.run_shortcut(Shortcut::NarrowSidebar, now.system);
+        assert_eq!(app.width.columns(), initial);
+        assert!(
+            app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Normal));
+        let _ = app.take_effects();
+        press_key(&mut app, &mut terminal, GROW.0, GROW.1, now);
+        assert_eq!(
+            app.width.columns(),
+            initial,
+            "Alt+= with right-pane focus must not change sidebar width"
+        );
+        assert!(
+            !app.take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::KeepWidth))
+        );
+    }
+
+    #[test]
+    fn floating_and_docked_ask_copy_via_alt_y_and_single_click_emit_osc52_and_toast() {
+        let (mut terminal, written) = test_terminal(100, 24);
+        let (mut app, _inbox, _state) = test_app(100, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let at = |ms| Moment {
+            steady: start + Duration::from_millis(ms),
+            system: system + Duration::from_millis(ms),
+        };
+
+        let ask = Ask::new(
+            AskId::of(1),
+            &menu::Context::of_machine(Machine::Local, Origin::Views),
+            Path::new("/w"),
+        );
+        app.give(
+            SplitSide::Sidebar(SidebarSide::Pinned),
+            Some(Over::Ask(ask)),
+            system,
+        );
+        app.draw_due(&mut terminal, at(0)).unwrap();
+        written.borrow_mut().clear();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            ask::COPY_KEY.0,
+            ask::COPY_KEY.1,
+            at(10),
+        );
+        drain_copies(&mut app, &mut terminal, at(10));
+        assert!(
+            osc52_texts(&written).is_empty(),
+            "Alt+y with no reply must not emit OSC 52"
+        );
+        assert_eq!(app.copies.excerpt(), None);
+
+        let Some(Over::Ask(open)) = &mut app.over else {
+            panic!("floating ask stays open");
+        };
+        let turn = open.in_a_turn(agents::Harness::ClaudeCode, None);
+        open.heard(
+            turn,
+            ask::Heard::Step(luned::asks::Step::Said("floating reply".to_owned())),
+        );
+        open.heard(turn, ask::Heard::Ended(Ok(())));
+        app.draw_due(&mut terminal, at(20)).unwrap();
+        written.borrow_mut().clear();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            ask::COPY_KEY.0,
+            ask::COPY_KEY.1,
+            at(30),
+        );
+        drain_copies(&mut app, &mut terminal, at(30));
+        app.draw_due(&mut terminal, at(40)).unwrap();
+        let after_key = painted_buffer(&mut app, 100, 24, at(40));
+        assert_eq!(osc52_texts(&written), ["floating reply"]);
+        assert_eq!(app.copies.excerpt(), Some("floating reply"));
+        let _ = find_text(&after_key, "copied \"floating reply\"");
+
+        written.borrow_mut().clear();
+        let (copy_x, copy_y) = find_text(&after_key, "Copy");
+        app.handle_at(
+            mouse_input(MouseEventKind::Down(MouseButton::Left), copy_x, copy_y),
+            at(50),
+        );
+        drain_copies(&mut app, &mut terminal, at(50));
+        assert_eq!(osc52_texts(&written), ["floating reply"]);
+
+        app.give(SplitSide::Sidebar(SidebarSide::Pinned), None, at(60).system);
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), at(60));
+        app.go_home(&Machine::Local, ProjectId::of(1).unwrap(), at(60).system);
+        app.give(SplitSide::Session(ViewMode::Insert), None, at(60).system);
+        let (number, turn) = home_ask_in_a_turn(&mut app);
+        app.handle_at(
+            Event::Heard {
+                number,
+                turn,
+                heard: ask::Heard::Step(luned::asks::Step::Said("docked reply".to_owned())),
+            },
+            at(70),
+        );
+        app.handle_at(
+            Event::Heard {
+                number,
+                turn,
+                heard: ask::Heard::Ended(Ok(())),
+            },
+            at(80),
+        );
+        app.draw_due(&mut terminal, at(90)).unwrap();
+        written.borrow_mut().clear();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            ask::COPY_KEY.0,
+            ask::COPY_KEY.1,
+            at(100),
+        );
+        drain_copies(&mut app, &mut terminal, at(100));
+        app.draw_due(&mut terminal, at(110)).unwrap();
+        let after_docked = painted_buffer(&mut app, 100, 24, at(110));
+        assert_eq!(osc52_texts(&written), ["docked reply"]);
+        assert_eq!(app.copies.excerpt(), Some("docked reply"));
+        let _ = find_text(&after_docked, "copied \"docked reply\"");
+
+        written.borrow_mut().clear();
+        let (docked_copy_x, docked_copy_y) = find_text(&after_docked, "Copy");
+        app.handle_at(
+            mouse_input(
+                MouseEventKind::Down(MouseButton::Left),
+                docked_copy_x,
+                docked_copy_y,
+            ),
+            at(120),
+        );
+        drain_copies(&mut app, &mut terminal, at(120));
+        assert_eq!(osc52_texts(&written), ["docked reply"]);
     }
 }
