@@ -33,6 +33,9 @@ struct AgentView: View {
     @State private var isVisible = false
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
+    @State private var choiceHaptic = 0
+    @State private var escapeHaptic = 0
+    @State private var errorHaptic = 0
 
     var body: some View {
         let agent = luned.agent(at: terminal)
@@ -94,6 +97,9 @@ struct AgentView: View {
         }
         .refreshable { await load() }
         .task(id: agent) { await load() }
+        .sensoryFeedback(.impact(weight: .light), trigger: choiceHaptic)
+        .sensoryFeedback(.warning, trigger: escapeHaptic)
+        .sensoryFeedback(.error, trigger: errorHaptic)
     }
 
     @ViewBuilder
@@ -122,6 +128,7 @@ struct AgentView: View {
             }
             Section("Actions") {
                 Button("Escape", systemImage: "escape", role: .destructive) {
+                    escapeHaptic += 1
                     answer(.escape, on: waiting.at)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -159,6 +166,7 @@ struct AgentView: View {
         case .menu(let choices, let chosen):
             Section("Answer") {
                 AgentMenuChoices(choices: choices, chosen: chosen) { index, label in
+                    choiceHaptic += 1
                     answer(.choice(index: index, label: label), on: waiting.at)
                 }
             }
@@ -225,6 +233,7 @@ struct AgentView: View {
             unread = nil
         case .failure(let error):
             unread = reason(error)
+            errorHaptic += 1
         }
     }
 
@@ -263,6 +272,7 @@ struct AgentView: View {
                 unanswered = nil
             } catch {
                 unanswered = reason(error)
+                errorHaptic += 1
             }
             await load()
             answering = false

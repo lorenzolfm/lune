@@ -97,8 +97,14 @@ extension View {
                     AccessibilityNotification.Announcement(told).post()
                 }
             }
-            .sensoryFeedback(.impact(weight: .light), trigger: outbox.outgoing) { _, now in
-                now.clears()
+            .sensoryFeedback(trigger: outbox.outgoing) { _, now in
+                if now.clears() {
+                    return .impact(weight: .light)
+                }
+                if case .failed = now {
+                    return .error
+                }
+                return nil
             }
     }
 }

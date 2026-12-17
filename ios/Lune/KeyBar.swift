@@ -36,6 +36,7 @@ struct KeyBar: View {
     @ScaledMetric(relativeTo: .body) private var scaledKeyPadding: CGFloat = KeyBar.keyPaddingMin
     @ScaledMetric(relativeTo: .body) private var scaledKeyboardWidth: CGFloat =
         KeyBar.keyboardWidthMin
+    @State private var tapHaptic = 0
 
     private var keyHeight: CGFloat {
         KeyBar.bounded(scaledKeyHeight, from: KeyBar.keyHeightMin, to: KeyBar.keyHeightMax)
@@ -86,6 +87,7 @@ struct KeyBar: View {
                     .accessibilityLabel(KeyBar.controlKey.accessibilityLabel)
                     .accessibilityInputLabels(["ctrl", "Control"])
                     .accessibilitySelected(ctrl)
+                    .sensoryFeedback(.selection, trigger: ctrl)
                     arrow("Left", "arrow.left", .left)
                     arrow("Up", "arrow.up", .up)
                     arrow("Down", "arrow.down", .down)
@@ -103,6 +105,7 @@ struct KeyBar: View {
                 typing ? "Hide the keyboard" : "Show the keyboard",
                 systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
             ) {
+                tapHaptic += 1
                 typing.toggle()
             }
             .labelStyle(.iconOnly)
@@ -112,19 +115,28 @@ struct KeyBar: View {
         .font(.system(.body, design: .monospaced))
         .padding(.vertical, 4)
         .background(Palette.surface)
+        .sensoryFeedback(.impact(weight: .light), trigger: tapHaptic)
     }
 
     private func key(_ spec: KeySpec, action: @escaping () -> Void) -> some View {
-        Button(action: action) { keyFace(spec.face) }
-            .accessibilityLabel(spec.accessibilityLabel)
+        Button {
+            tapHaptic += 1
+            action()
+        } label: {
+            keyFace(spec.face)
+        }
+        .accessibilityLabel(spec.accessibilityLabel)
     }
 
     private func arrow(_ label: LocalizedStringKey, _ systemImage: String, _ key: KeyName)
         -> some View
     {
-        Button(label, systemImage: systemImage) { press(key) }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: keyWidth, minHeight: keyHeight)
+        Button(label, systemImage: systemImage) {
+            tapHaptic += 1
+            press(key)
+        }
+        .labelStyle(.iconOnly)
+        .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {

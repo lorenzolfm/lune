@@ -5,6 +5,9 @@ struct MachineView: View {
     @Environment(Luned.self) private var luned
     @State private var typed = ""
     @State private var refused: String?
+    @State private var addedHaptic = 0
+    @State private var errorHaptic = 0
+    @State private var removedHaptic = 0
 
     var body: some View {
         MoonList {
@@ -28,6 +31,7 @@ struct MachineView: View {
                                 }
                                 .disabled(luned.reaches.last?.id == reach.id)
                                 Button("Remove", systemImage: "trash", role: .destructive) {
+                                    removedHaptic += 1
                                     luned.remove(reach.host)
                                 }
                             } label: {
@@ -38,6 +42,9 @@ struct MachineView: View {
                         }
                     }
                     .onDelete { offsets in
+                        if !offsets.isEmpty {
+                            removedHaptic += 1
+                        }
                         for host in offsets.map({ luned.hosts[$0] }) {
                             luned.remove(host)
                         }
@@ -73,6 +80,9 @@ struct MachineView: View {
                 EditButton()
             }
         }
+        .sensoryFeedback(.success, trigger: addedHaptic)
+        .sensoryFeedback(.error, trigger: errorHaptic)
+        .sensoryFeedback(.warning, trigger: removedHaptic)
     }
 
     private enum MoveDirection: Int {
@@ -97,8 +107,10 @@ struct MachineView: View {
             try luned.add(typed)
             typed = ""
             refused = nil
+            addedHaptic += 1
         } catch {
             refused = reason(error)
+            errorHaptic += 1
         }
     }
 }
