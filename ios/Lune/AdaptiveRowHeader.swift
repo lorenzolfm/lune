@@ -26,6 +26,7 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
                 title
                 trailing
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

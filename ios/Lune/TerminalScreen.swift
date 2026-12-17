@@ -16,8 +16,8 @@ struct Pull: Equatable {
 
 struct TerminalScreen: View {
     let grid: TerminalGrid
-    @Binding var manualSize: CGFloat?
-    let readableSize: CGFloat
+    let font: TerminalFont
+    @Binding var textSize: TerminalTextSize
     @Binding var typing: Bool
     @Binding var viewport: TerminalSize?
     let holdingSize: Bool
@@ -39,11 +39,9 @@ struct TerminalScreen: View {
 
     var body: some View {
         GeometryReader { outer in
-            let largest = TerminalFont.largest(for: readableSize)
-            let size = TerminalFont.clamped(manualSize ?? readableSize, upTo: largest)
-            let shown = TerminalFont.clamped(size * pinched, upTo: largest)
+            let size = font.points(for: textSize)
+            let shown = font.shownPoints(for: textSize, magnification: pinched)
             let cell = TerminalFont.cell(shown)
-            let fit = TerminalFont.fitting(grid.width, in: outer.size.width, upTo: largest)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
@@ -69,11 +67,9 @@ struct TerminalScreen: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        if holdingSize || abs(size - fit) < 0.5 {
-                            manualSize = nil
-                        } else {
-                            manualSize = fit
-                        }
+                        textSize = font.toggledFit(
+                            from: textSize, columns: grid.width, in: outer.size.width,
+                            holdingSize: holdingSize)
                     }
                     .onTapGesture { typing = input != nil }
                     .accessibilityRepresentation {
@@ -84,10 +80,13 @@ struct TerminalScreen: View {
                 .background(Color(grid.background))
                 .simultaneousGesture(
                     MagnifyGesture()
-                        .onChanged { pinched = $0.magnification }
+                        .onChanged { value in
+                            if value.magnification.isFinite, value.magnification > 0 {
+                                pinched = value.magnification
+                            }
+                        }
                         .onEnded { ended in
-                            manualSize = TerminalFont.clamped(
-                                size * ended.magnification, upTo: largest)
+                            textSize = font.pinched(from: textSize, by: ended.magnification)
                             pinched = 1
                         }
                 )
@@ -139,8 +138,7 @@ struct TerminalScreen: View {
             .overlay(alignment: .top) { scrolledBack }
             .toolbar {
                 TerminalControls(
-                    grid: grid, manualSize: $manualSize, readableSize: readableSize,
-                    scroll: input?.scroll)
+                    grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
             }
             .background {
                 if let input {

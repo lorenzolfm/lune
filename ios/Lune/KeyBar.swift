@@ -21,11 +21,52 @@ struct KeyBar: View {
         KeySpec(face: "|", accessibilityLabel: "Pipe"),
         KeySpec(face: "~", accessibilityLabel: "Tilde"),
     ]
-    @ScaledMetric(relativeTo: .body) private var keyHeight: CGFloat = 36
-    @ScaledMetric(relativeTo: .body) private var keyWidthMin: CGFloat = 40
-    @ScaledMetric(relativeTo: .body) private var keyPadding: CGFloat = 10
-    @ScaledMetric(relativeTo: .body) private var keyboardWidthMin: CGFloat = 48
-    @ScaledMetric(relativeTo: .body) private var dividerHeight: CGFloat = 21.6
+    private static let keyHeightMin: CGFloat = 36
+    private static let keyHeightMax: CGFloat = 64
+    private static let keyWidthMin: CGFloat = 40
+    private static let keyWidthMax: CGFloat = 64
+    private static let keyPaddingMin: CGFloat = 10
+    private static let keyPaddingMax: CGFloat = 16
+    private static let keyboardWidthMin: CGFloat = 48
+    private static let keyboardWidthMax: CGFloat = 72
+    private static let dividerRatio: CGFloat = 0.6
+
+    @ScaledMetric(relativeTo: .body) private var scaledKeyHeight: CGFloat = KeyBar.keyHeightMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyWidth: CGFloat = KeyBar.keyWidthMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyPadding: CGFloat = KeyBar.keyPaddingMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyboardWidth: CGFloat =
+        KeyBar.keyboardWidthMin
+
+    private var keyHeight: CGFloat {
+        KeyBar.bounded(scaledKeyHeight, from: KeyBar.keyHeightMin, to: KeyBar.keyHeightMax)
+    }
+
+    private var keyWidth: CGFloat {
+        KeyBar.bounded(scaledKeyWidth, from: KeyBar.keyWidthMin, to: KeyBar.keyWidthMax)
+    }
+
+    private var keyPadding: CGFloat {
+        KeyBar.bounded(scaledKeyPadding, from: KeyBar.keyPaddingMin, to: KeyBar.keyPaddingMax)
+    }
+
+    private var keyboardWidth: CGFloat {
+        KeyBar.bounded(
+            scaledKeyboardWidth, from: KeyBar.keyboardWidthMin, to: KeyBar.keyboardWidthMax)
+    }
+
+    private var dividerHeight: CGFloat {
+        keyHeight * KeyBar.dividerRatio
+    }
+
+    private static func bounded(_ value: CGFloat, from lower: CGFloat, to upper: CGFloat)
+        -> CGFloat
+    {
+        precondition(lower.isFinite, "key metric lower bound must be finite")
+        precondition(upper.isFinite, "key metric upper bound must be finite")
+        precondition(lower <= upper, "key metric lower bound exceeds upper bound")
+        guard value.isFinite else { return lower }
+        return min(max(value, lower), upper)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -65,7 +106,7 @@ struct KeyBar: View {
                 typing.toggle()
             }
             .labelStyle(.iconOnly)
-            .frame(minWidth: keyboardWidthMin, minHeight: keyHeight)
+            .frame(minWidth: keyboardWidth, minHeight: keyHeight)
         }
         .buttonStyle(.borderless)
         .font(.system(.body, design: .monospaced))
@@ -83,13 +124,13 @@ struct KeyBar: View {
     {
         Button(label, systemImage: systemImage) { press(key) }
             .labelStyle(.iconOnly)
-            .frame(minWidth: keyWidthMin, minHeight: keyHeight)
+            .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {
         Text(label)
             .fixedSize()
             .padding(.horizontal, keyPadding)
-            .frame(minWidth: keyWidthMin, minHeight: keyHeight)
+            .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 }

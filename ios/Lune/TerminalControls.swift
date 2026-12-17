@@ -3,33 +3,25 @@ import SwiftUI
 
 struct TerminalControls: View {
     let grid: TerminalGrid
-    @Binding var manualSize: CGFloat?
-    let readableSize: CGFloat
+    let font: TerminalFont
+    @Binding var textSize: TerminalTextSize
     let scroll: ((Int32) -> Void)?
-
-    private var largest: CGFloat {
-        TerminalFont.largest(for: readableSize)
-    }
-
-    private var size: CGFloat {
-        TerminalFont.clamped(manualSize ?? readableSize, upTo: largest)
-    }
 
     var body: some View {
         Menu("Terminal controls", systemImage: "ellipsis.circle") {
             Section("Text size") {
                 Button("Larger", systemImage: "plus.magnifyingglass") {
-                    manualSize = TerminalFont.zoomedIn(from: size, upTo: largest)
+                    textSize = font.zoomedIn(from: textSize)
                 }
-                .disabled(size >= largest)
+                .disabled(!font.canZoomIn(from: textSize))
                 Button("Smaller", systemImage: "minus.magnifyingglass") {
-                    manualSize = TerminalFont.zoomedOut(from: size, upTo: largest)
+                    textSize = font.zoomedOut(from: textSize)
                 }
-                .disabled(size <= TerminalFont.smallest)
+                .disabled(!font.canZoomOut(from: textSize))
                 Button("Readable", systemImage: "textformat.size") {
-                    manualSize = nil
+                    textSize = .automatic
                 }
-                .disabled(manualSize == nil)
+                .disabled(textSize.isAutomatic)
             }
             if let scroll {
                 Section("Scrollback") {

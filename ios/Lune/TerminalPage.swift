@@ -84,15 +84,15 @@ struct TerminalPage: View {
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
-    @State private var manualSize: CGFloat?
+    @State private var textSize = TerminalTextSize.automatic
     @State private var viewport: TerminalSize?
     @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
-    private var scaledReadable: CGFloat {
-        TerminalFont.readable(for: dynamicTypeSize)
+    private var font: TerminalFont {
+        TerminalFont(dynamicTypeSize: dynamicTypeSize)
     }
 
     var body: some View {
@@ -168,12 +168,12 @@ struct TerminalPage: View {
             ProgressView("Opening the terminal")
         case .shown(let grid, let view):
             TerminalScreen(
-                grid: grid, manualSize: $manualSize, readableSize: scaledReadable,
+                grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, input: input(into: view))
         case .paused(let grid):
             TerminalScreen(
-                grid: grid, manualSize: $manualSize, readableSize: scaledReadable,
+                grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: false, input: nil)
         case .closed:
