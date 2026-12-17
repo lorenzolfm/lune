@@ -97,22 +97,39 @@ jobs:
             skills/correctness-review/SKILL.md
             skills/state-invariants-review/SKILL.md
           )
+          code_markdown_max=64
+          if (( ${#code_markdown[@]} == 0 || ${#code_markdown[@]} > code_markdown_max )); then
+            echo "::error::code_markdown must hold 1..$code_markdown_max paths, got ${#code_markdown[@]}" >&2
+            exit 1
+          fi
           code_markdown_args=()
+          seen_code_markdown=()
           for file in "${code_markdown[@]}"; do
-            if [[ ! -f $file ]]; then
-              echo "::error::code markdown file missing: $file" >&2
+            if [[ -L $file || ! -f $file ]]; then
+              echo "::error::code markdown file missing or not a regular file: $file" >&2
               exit 1
             fi
             if [[ ! $file =~ ^\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*(/\.?[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$ ]]; then
               echo "::error::code markdown file is not a canonical relative path: $file" >&2
               exit 1
             fi
+            if [[ $file != *.md ]]; then
+              echo "::error::code markdown file must end in .md: $file" >&2
+              exit 1
+            fi
+            for prev in ${seen_code_markdown[@]+"${seen_code_markdown[@]}"}; do
+              if [[ $file == "$prev" ]]; then
+                echo "::error::duplicate code markdown file: $file" >&2
+                exit 1
+              fi
+            done
+            seen_code_markdown+=("$file")
             code_markdown_args+=(-e "$file")
           done
           non_docs=""
           if [[ -n $files ]]; then
             status=0
-            non_docs="$(grep -vxE '.*\.md' <<<"$files")" || status=$?
+            non_docs="$(grep -vxE -- '.*\.md' <<<"$files")" || status=$?
             case "$status" in
               0 | 1) ;;
               *) exit "$status" ;;

@@ -921,7 +921,14 @@
               );
             code-markdown =
               let
-                failures = import ./nix/code-markdown.nix { root = ./.; };
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
               in
               markerCheck "lune-code-markdown" { } (
                 if failures == [ ] then
