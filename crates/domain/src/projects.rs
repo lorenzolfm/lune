@@ -717,8 +717,9 @@ impl Project {
             .map(|(subfolder, _)| subfolder)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn worktree_at(&self, subfolder: &Subfolder) -> Option<WorktreeId> {
+    fn worktree_at(&self, subfolder: &Subfolder) -> Option<WorktreeId> {
         let Holds::Clone(rows) = &self.holds else {
             return None;
         };
@@ -928,16 +929,6 @@ impl Worktree<Laid> {
             id: self.id,
             renamed: self.renamed.as_ref(),
             layout: self.layout.as_layout(),
-            used: self.used,
-        }
-    }
-
-    #[must_use]
-    pub fn as_laid(&self) -> WorktreeRef<'_, &Laid> {
-        WorktreeRef {
-            id: self.id,
-            renamed: self.renamed.as_ref(),
-            layout: &self.layout,
             used: self.used,
         }
     }
@@ -2886,16 +2877,6 @@ impl Projects {
     #[must_use]
     pub fn find(&self, worktree: WorktreeId) -> Option<(&Project, WorktreeRef<'_>)> {
         self.worktrees().find(|(_, it)| it.id == worktree)
-    }
-
-    #[must_use]
-    pub fn existing_worktree_for(&self, spot: &Spot) -> Option<WorktreeId> {
-        let (project, within) = self.inside(spot)?;
-        match within {
-            Within::Worktree(worktree) => Some(worktree),
-            Within::Project => self.project_of(project).and_then(Project::last_used),
-            Within::Unmade(_) => None,
-        }
     }
 
     #[must_use]
