@@ -21150,7 +21150,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 220);
+        let every = screen(&mut sidebar, true, 56, 230);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))

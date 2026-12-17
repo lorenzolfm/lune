@@ -330,7 +330,9 @@ and `Space l d`. When they ask you for one, tell them which:
   quota pace markers and project spend bars, and Machines) showing each item in
   one place; `Tab` and `Shift Tab` switch sections, `PgUp` and `PgDn` scroll
   the focused section, and `Enter` opens a view, worktree or machine or unfolds
-  a `+ N` row.
+  a `+ N` row. **Layout** => "Widen sidebar" (`Space l ]`) and "Narrow sidebar"
+  (`Space l [`) step the sidebar width (`Alt =` and `Alt -` also resize the
+  sidebar when focused, or split views on the right).
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row
