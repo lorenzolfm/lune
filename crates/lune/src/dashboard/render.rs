@@ -17,7 +17,7 @@ use super::model::{
     PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
-    Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
+    Seg, format_age, meter, mute, pace_of, quota_meter, rule, spark_3m, spend_bar, step_tracker,
     text,
 };
 
@@ -804,7 +804,7 @@ fn draw_wide(
         let border = if is_focused {
             Style::new().fg(moonlight::ACCENT)
         } else {
-            lifted()
+            rule()
         };
         let (title, count) = &plan.titles[idx];
         draw_box_border(buffer, rect, title, count, border);
@@ -954,7 +954,7 @@ fn draw_narrow(
                 let rule_style = if is_focused {
                     Style::new().fg(moonlight::ACCENT)
                 } else {
-                    lifted()
+                    rule()
                 };
                 let (title, count) = &plan.titles[section.index()];
                 draw_heading_rule(

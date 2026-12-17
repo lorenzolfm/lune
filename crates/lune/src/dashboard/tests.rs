@@ -905,7 +905,7 @@ fn drawn_buffer_uses_only_scope_9_colors_and_never_colors_numbers_with_status() 
         moonlight::GREEN,
         moonlight::MUTE,
         moonlight::TEXT,
-        moonlight::LIFTED,
+        moonlight::RULE,
         moonlight::ACCENT,
     ];
     let permitted_bg = [Color::Reset, moonlight::SURFACE];

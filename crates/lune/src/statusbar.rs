@@ -630,7 +630,7 @@ pub fn draw(
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
                 RULE.repeat(gap - 2),
-                Style::new().fg(moonlight::LIFTED),
+                Style::new().fg(moonlight::RULE),
             ));
             spans.push(Span::raw(" "));
         } else if gap > 0 {

@@ -1769,7 +1769,7 @@ impl Layout {
             let edge = if mine {
                 moonlight::MUTE
             } else {
-                moonlight::LIFTED
+                moonlight::RULE
             };
             let named = if mine {
                 Style::new()
@@ -4317,7 +4317,7 @@ mod tests {
         assert_eq!(row(&buffer, 4, 2, 22), "╰────────╯╰────────╯");
         assert_eq!(
             (buffer[(2, 1)].fg, buffer[(12, 1)].fg),
-            (moonlight::MUTE, moonlight::LIFTED)
+            (moonlight::MUTE, moonlight::RULE)
         );
         assert_eq!(row(&buffer, 5, 2, 24), " ".repeat(22));
         assert_eq!(cursor, Some(Position::new(5, 3)));

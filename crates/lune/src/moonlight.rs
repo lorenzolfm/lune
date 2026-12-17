@@ -23,6 +23,8 @@ pub const MAUVE: Color = colour_of(moonlight::MAUVE);
 pub const CYAN: Color = colour_of(moonlight::CYAN);
 pub const PEACH: Color = colour_of(moonlight::PEACH);
 pub const MUTE: Color = colour_of(moonlight::MUTE);
+pub const RULE: Color = colour_of(moonlight::RULE);
+pub const EDGE: Color = colour_of(moonlight::EDGE);
 pub const ACCENT: Color = colour_of(moonlight::ACCENT);
 
 pub const DELETED: Color = colour_of(DARK_TINTS.deleted);
@@ -158,7 +160,7 @@ const HIGH_CONTRAST_LIGHT_TINTS: Tints = Tints {
     header: rgb(0xf6, 0xf5, 0xfb),
 };
 
-const TOKENS_LEN: usize = 21;
+const TOKENS_LEN: usize = 23;
 
 const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
     let colours = theme.all();
@@ -378,7 +380,7 @@ fn scheme_of_fgbg(said: &str) -> Option<ColorScheme> {
 }
 
 #[cfg(test)]
-pub fn all() -> [Color; 13] {
+pub fn all() -> [Color; 15] {
     moonlight::ALL.map(colour_of)
 }
 
@@ -500,6 +502,8 @@ mod tests {
             CYAN,
             PEACH,
             MUTE,
+            RULE,
+            EDGE,
             DELETED,
             DELETED_EMPHASIS,
             ADDED,
@@ -543,6 +547,14 @@ mod tests {
         let boxed = &buffer[(0, 0)];
         assert_eq!((boxed.fg, boxed.bg), (Color::Reset, Color::Reset));
         assert!(!boxed.modifier.contains(Modifier::REVERSED));
+
+        for stroke in [RULE, EDGE] {
+            let mut buffer = painted(Style::new().fg(stroke).bg(INK));
+            Look::Colourless.recolour(&mut buffer);
+            let cell = &buffer[(0, 0)];
+            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
+            assert!(!cell.modifier.contains(Modifier::REVERSED));
+        }
     }
 
     #[test]

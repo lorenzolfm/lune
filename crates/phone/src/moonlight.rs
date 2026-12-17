@@ -74,6 +74,8 @@ pub struct Moonlight {
     pub cyan: Rgb,
     pub peach: Rgb,
     pub mute: Rgb,
+    pub rule: Rgb,
+    pub edge: Rgb,
     pub accent: Rgb,
 }
 
@@ -93,6 +95,8 @@ impl From<Theme> for Moonlight {
             cyan: theme.cyan.into(),
             peach: theme.peach.into(),
             mute: theme.mute.into(),
+            rule: theme.rule.into(),
+            edge: theme.edge.into(),
             accent: theme.accent().into(),
         }
     }
@@ -146,10 +150,13 @@ mod tests {
             cyan,
             peach,
             mute,
+            rule,
+            edge,
             accent,
         } = moonlight(MoonlightScheme::Dark, MoonlightContrast::Standard);
         let named = [
             ink, text, surface, lifted, raised, red, green, yellow, blue, mauve, cyan, peach, mute,
+            rule, edge,
         ];
         assert_eq!(named, moonlight::ALL.map(Rgb::from));
         assert_eq!(accent, Rgb::from(moonlight::ACCENT));

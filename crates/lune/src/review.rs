@@ -1824,7 +1824,7 @@ impl ReviewPane {
                     draw_tree(buffer, tree_area, viewer, self.tree_scroll, focused);
                     let separator_x = tree_area.right();
                     if separator_x < area.right() {
-                        let separator_style = Style::new().fg(moonlight::LIFTED);
+                        let separator_style = Style::new().fg(moonlight::RULE);
                         for y in tree_area.top()..tree_area.bottom() {
                             buffer.set_string(separator_x, y, "│", separator_style);
                         }

@@ -12636,7 +12636,7 @@ impl SidebarState {
         if self.has_keys() {
             Style::new().fg(ACCENT)
         } else {
-            Style::new().fg(moonlight::LIFTED)
+            Style::new().fg(moonlight::RULE)
         }
     }
 
@@ -16584,7 +16584,7 @@ mod tests {
         let accent = ("│".to_owned(), ACCENT, Color::Reset, Modifier::empty());
         let dim = (
             "│".to_owned(),
-            moonlight::LIFTED,
+            moonlight::RULE,
             Color::Reset,
             Modifier::empty(),
         );
