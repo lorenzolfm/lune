@@ -177,6 +177,7 @@ struct ChatView: View {
             }
         } label: {
             Label("Recent chats and brief", systemImage: "clock.arrow.circlepath")
+                .foregroundStyle(Palette.text)
         }
     }
 

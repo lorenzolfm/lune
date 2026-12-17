@@ -230,7 +230,7 @@ extension Issue {
     }
 }
 
-extension Pull {
+extension LunePhone.Pull {
     fileprivate var badges: [WorkBadge] {
         var result: [WorkBadge] = []
         if mergeability == .conflicting {

@@ -110,7 +110,9 @@ struct AskView: View {
                 }
             }
             if !place.isTalk || opening != nil {
-                Button("Done") { dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
         .safeAreaInset(edge: .bottom) {
