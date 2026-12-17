@@ -54,6 +54,7 @@ pub fn on(foreground: Color, ground: Color) -> Style {
 
 #[must_use]
 pub fn line_on(mut line: Line<'_>, ground: Color) -> Line<'_> {
+    let inherited = line.style.fg;
     let line_bg = line.style.bg.unwrap_or(ground);
     line.style = line.style.bg(line_bg);
     if let Some(fg) = line.style.fg {
@@ -61,7 +62,7 @@ pub fn line_on(mut line: Line<'_>, ground: Color) -> Line<'_> {
     }
     for span in &mut line.spans {
         let effective_bg = span.style.bg.unwrap_or(line_bg);
-        if let Some(fg) = span.style.fg {
+        if let Some(fg) = span.style.fg.or(inherited) {
             span.style = span.style.fg(readable_on(fg, effective_bg));
         }
     }
@@ -634,6 +635,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn inherited_foregrounds_follow_the_span_background() {
+        let line = Line::from(vec![
+            ratatui::text::Span::styled("x", Style::new().bg(RAISED)),
+            ratatui::text::Span::styled("y", Style::new().bg(SURFACE)),
+        ])
+        .style(Style::new().fg(MUTE));
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        for ground in [SURFACE, LIFTED] {
+            buffer.set_line(0, 0, &line_on(line.clone(), ground), 2);
+            assert_eq!(buffer[(0, 0)].fg, TEXT);
+            assert_eq!(buffer[(1, 0)].fg, MUTE);
+            assert_buffer_contrast(&buffer, "inherited foreground");
         }
     }
 

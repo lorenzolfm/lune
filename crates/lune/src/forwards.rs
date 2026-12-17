@@ -840,7 +840,7 @@ impl ForwardsModal {
                 let selected = index == self.cursor;
                 if selected {
                     let highlight = Rect::new(box_rect.x + 1, row_y, box_rect.width - 2, 1);
-                    buffer.set_style(highlight, Style::new().bg(moonlight::SURFACE));
+                    buffer.set_style(highlight, Style::new().bg(menu::BOX_HIGHLIGHT));
                 }
                 let line = render_row(row, selected);
                 buffer.set_line(inner_x, row_y, &line, inner_width);
@@ -911,7 +911,7 @@ fn draw_border(buffer: &mut Buffer, rect: Rect) {
 
 fn render_row(row: &Row, selected: bool) -> Line<'static> {
     let row_bg = if selected {
-        moonlight::SURFACE
+        menu::BOX_HIGHLIGHT
     } else {
         moonlight::LIFTED
     };
@@ -1622,9 +1622,15 @@ mod tests {
         loading.draw(&mut failed_buf, area, wall);
         moonlight::assert_buffer_contrast(&failed_buf, "forwards modal failed");
 
-        loading.heard_ports(&destination("vps"), token, Ok(Vec::new()));
+        let retry = loading.begin_fetch();
+        loading.heard_ports(&destination("vps"), retry, Ok(Vec::new()));
         let mut empty_buf = Buffer::empty(area);
         loading.draw(&mut empty_buf, area, wall);
+        assert!(
+            buffer_lines(&empty_buf, area)
+                .iter()
+                .any(|line| line.contains("no listening ports detected"))
+        );
         moonlight::assert_buffer_contrast(&empty_buf, "forwards modal empty");
 
         let (mut populated, pop_token) = ForwardsModal::open(

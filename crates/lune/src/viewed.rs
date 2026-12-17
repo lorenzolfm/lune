@@ -2185,15 +2185,18 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
             .bg(moonlight::ACCENT)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::new().fg(moonlight::TEXT).bg(moonlight::LIFTED)
+        let background = match layout {
+            PhoneOverlayLayout::Card { .. } => menu::BOX_HIGHLIGHT,
+            PhoneOverlayLayout::Compact { .. } => moonlight::LIFTED,
+        };
+        moonlight::on(moonlight::TEXT, background)
     };
-    let title_style = Style::new()
-        .fg(if mine {
-            moonlight::ACCENT
-        } else {
-            moonlight::MUTE
-        })
-        .add_modifier(Modifier::BOLD);
+    let title = if mine {
+        moonlight::ACCENT
+    } else {
+        moonlight::MUTE
+    };
+    let title_style = Style::new().fg(title).add_modifier(Modifier::BOLD);
     let heading_style = Style::new()
         .fg(moonlight::TEXT)
         .add_modifier(Modifier::BOLD);
@@ -2216,7 +2219,10 @@ fn draw_phone_overlay(buffer: &mut Buffer, seen: Rect, phone_size: Size, mine: b
         let stretch = inner_width.saturating_sub(PHONE_TITLE.width() + PHONE_TITLE_CHROME);
         let rule = Line::from(vec![
             Span::styled("─ ", dim),
-            Span::styled(PHONE_TITLE, title_style),
+            Span::styled(
+                PHONE_TITLE,
+                title_style.patch(moonlight::on(title, moonlight::LIFTED)),
+            ),
             Span::raw(" "),
             Span::styled("─".repeat(stretch), dim),
         ]);
@@ -6141,6 +6147,19 @@ diff --git a/src/lib.rs b/src/lib.rs
             viewed.seen_copied(watcher + 1, copy(1, "stale watcher")),
             Heeded::Quiet
         ));
+    }
+
+    #[test]
+    fn unfocused_phone_card_keeps_its_title_readable_and_button_distinct() {
+        let area = Rect::new(0, 0, 60, 12);
+        let mut buffer = Buffer::empty(area);
+        draw_phone_overlay(&mut buffer, area, Size::of(30, 15).unwrap(), false);
+        let button = phone_take_back_area(area).unwrap();
+        moonlight::assert_buffer_contrast(&buffer, "unfocused phone card");
+        assert_ne!(
+            buffer[(button.x, button.y)].bg,
+            buffer[(button.x - 1, button.y)].bg
+        );
     }
 
     #[test]

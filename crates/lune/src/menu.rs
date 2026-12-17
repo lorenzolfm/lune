@@ -48,8 +48,7 @@ use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
-    self, ACCENT, LIT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey,
-    WorktreePlace,
+    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey, WorktreePlace,
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
@@ -5702,11 +5701,21 @@ pub fn boxed_lines(buffer: &mut Buffer, area: Rect, rule: &Line<'_>, lines: &[&L
     top.extend(rule.spans.iter().cloned());
     top.push(Span::styled(set.top_right, edge));
     buffer.set_line(area.x, area.y, &Line::from(top), area.width);
+    let right = area.right() - 1;
     for (&line, y) in lines.iter().zip(area.y + 1..last) {
         buffer.set_string(area.x, y, set.vertical_left, edge);
-        let safe = moonlight::line_on(line.clone(), moonlight::LIFTED);
-        buffer.set_line(area.x + 1, y, &safe, inner);
-        buffer.set_string(area.right() - 1, y, set.vertical_right, edge);
+        let mut x = area.x + 1;
+        for span in line {
+            if x == right {
+                break;
+            }
+            let style = line.style.patch(span.style);
+            let ground = style.bg.unwrap_or(moonlight::LIFTED);
+            let foreground = style.fg.unwrap_or(moonlight::TEXT);
+            let safe = style.patch(moonlight::on(foreground, ground));
+            (x, _) = buffer.set_stringn(x, y, &span.content, usize::from(right - x), safe);
+        }
+        buffer.set_string(right, y, set.vertical_right, edge);
     }
     buffer.set_string(
         area.x,
@@ -6323,6 +6332,7 @@ pub fn rule_fits(title: &str, right: &str, width: usize) -> bool {
     !right.is_empty() && head + title.width() + tail <= width
 }
 
+pub const BOX_HIGHLIGHT: Color = moonlight::SURFACE;
 pub const BOX_EDGE: Color = moonlight::MUTE;
 
 pub fn rule(title: &str, right: &str, width: usize) -> Line<'static> {
@@ -6646,7 +6656,7 @@ fn skill_check_line(
     }
     let line = Line::from(spans);
     if selected {
-        moonlight::line_on(line, LIT)
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -6697,7 +6707,7 @@ fn skill_line(
     }
     let line = Line::from(spans);
     if selected {
-        moonlight::line_on(line, LIT)
+        moonlight::line_on(line, BOX_HIGHLIGHT)
     } else {
         line
     }
@@ -8742,7 +8752,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [Some(LIT), None]);
+        assert_eq!(lit, [Some(BOX_HIGHLIGHT), None]);
         assert_eq!(
             text(&menu.lines(31, 6, SpinnerFrame::REST).0)[4],
             " \u{ec82} claude  <TAB> another agent"
@@ -8985,7 +8995,7 @@ mod tests {
             .iter()
             .map(|line| line.style.bg)
             .collect();
-        assert_eq!(lit, [None, Some(LIT)]);
+        assert_eq!(lit, [None, Some(BOX_HIGHLIGHT)]);
         let (menu, _) = stays(menu.key(&char('g')));
         let (menu, wants) = stays(menu.pick(&skill("code-review")));
         assert_eq!(wants, InteractiveWants::Nothing);
@@ -10973,6 +10983,30 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+    }
+
+    #[test]
+    fn boxed_skill_selection_stays_distinct_with_and_without_colour() {
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buffer = Buffer::empty(area);
+        let lines = [
+            skill_line("review", "", &[], true, 28),
+            skill_line("other", "", &[], false, 28),
+            skill_check_line("review", "", &[], true, true, 28),
+            skill_check_line("other", "", &[], true, false, 28),
+        ];
+        boxed(&mut buffer, area, &rule("Skills", "", 28), &lines);
+        for y in [1, 3] {
+            assert_ne!(buffer[(7, y)].bg, buffer[(7, y + 1)].bg);
+        }
+        moonlight::assert_buffer_contrast(&buffer, "skill selection");
+        moonlight::Look::Colourless.recolour(&mut buffer);
+        for y in [1, 3] {
+            assert_ne!(
+                buffer[(7, y)].modifier.contains(Modifier::REVERSED),
+                buffer[(7, y + 1)].modifier.contains(Modifier::REVERSED)
+            );
+        }
     }
 
     #[test]
