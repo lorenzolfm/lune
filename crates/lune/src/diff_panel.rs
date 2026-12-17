@@ -4911,15 +4911,13 @@ new mode 100755\n";
         panel.draw(&mut buffer, area);
         let rebuilds_after_first = panel.comment_cache_rebuilds;
 
-        let start = std::time::Instant::now();
         for _ in 0..100 {
             panel.draw(&mut buffer, area);
         }
-        let elapsed = start.elapsed();
 
         assert_eq!(
             panel.comment_cache_rebuilds, rebuilds_after_first,
-            "100 repeated frames with 64 comments must not rebuild comment cache (elapsed: {elapsed:?})"
+            "100 repeated frames with 64 comments must not rebuild comment cache"
         );
     }
 }
