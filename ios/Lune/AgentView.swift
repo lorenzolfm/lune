@@ -16,6 +16,16 @@ private enum ScreenDisclosure {
     }
 }
 
+extension Answer {
+    fileprivate var sensoryFeedback: SensoryFeedback {
+        switch self {
+        case .choice: .impact(weight: .light)
+        case .escape: .warning
+        case .text: preconditionFailure("text answers go through send(on:)")
+        }
+    }
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
     @Environment(Luned.self) private var luned
@@ -33,6 +43,7 @@ struct AgentView: View {
     @State private var isVisible = false
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = luned.agent(at: terminal)
@@ -56,12 +67,14 @@ struct AgentView: View {
         .toolbar { toolbarItems(for: agent) }
         .safeAreaInset(edge: .bottom) {
             if let waiting, acceptsWords(waiting) {
-                AgentComposer(
-                    outbox: outbox,
-                    dictation: dictation,
-                    typing: $typing,
-                    disabled: answering,
-                    onSend: { send(on: waiting.at) }
+                AskComposer(
+                    outbox: outbox, dictation: dictation, prompt: "Reply",
+                    enabled: !answering, typing: $typing,
+                    send: { send(on: waiting.at) },
+                    toggleDictation: {
+                        typing = false
+                        dictation.toggle(into: outbox)
+                    }
                 )
             }
         }
@@ -92,8 +105,9 @@ struct AgentView: View {
                 dictation.stop()
             }
         }
-        .refreshable { await load() }
+        .refreshable { await load(hapticOnError: true) }
         .task(id: agent) { await load() }
+        .sensoryCue(sensory)
     }
 
     @ViewBuilder
@@ -201,7 +215,7 @@ struct AgentView: View {
         if case .busy = luned.agent(at: terminal)?.status { true } else { false }
     }
 
-    private func load() async {
+    private func load(hapticOnError: Bool = false) async {
         loads += 1
         let load = loads
         let read: Result<Waiting, Error>
@@ -225,6 +239,9 @@ struct AgentView: View {
             unread = nil
         case .failure(let error):
             unread = reason(error)
+            if hapticOnError, !Task.isCancelled {
+                sensory.fire(.error)
+            }
         }
     }
 
@@ -254,6 +271,7 @@ struct AgentView: View {
     private func answer(_ answer: Answer, on screen: Screen) {
         precondition(!answering)
         precondition(!outbox.locked)
+        sensory.fire(answer.sensoryFeedback)
         dictation.stop()
         typing = false
         answering = true
@@ -263,6 +281,7 @@ struct AgentView: View {
                 unanswered = nil
             } catch {
                 unanswered = reason(error)
+                sensory.fire(.error)
             }
             await load()
             answering = false
