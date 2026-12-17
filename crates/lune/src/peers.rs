@@ -18,7 +18,7 @@ use luned::{FolderNames, folder};
 use rustix::fs::{Mode, OFlags};
 
 use crate::alerts::Key;
-use crate::aloud::NothingToRead;
+use crate::aloud::{Change, Control, NothingToRead, Percent};
 use crate::host::{Event, Events, ToLoop};
 use crate::machines::Machine;
 use crate::notices::{Level, Standing};
@@ -103,7 +103,7 @@ enum ToHolder {
 enum ToVoiceHolder {
     Selected(String),
     Brief(String),
-    Stopped,
+    Control(Control),
     Dictating(bool),
 }
 
@@ -155,9 +155,11 @@ enum FromHolder {
     Goes(Goes),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FromVoiceHolder {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromVoiceHolder {
     NothingToRead,
+    Speed(Percent),
+    SpeedUnsaved(Percent),
 }
 
 const SELECTION: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
@@ -224,7 +226,11 @@ impl ToVoiceHolder {
                 let brief = SELECTION.decode(words.next().unwrap_or_default()).ok()?;
                 ToVoiceHolder::Brief(String::from_utf8(brief).ok()?)
             }
-            "stopped" => ToVoiceHolder::Stopped,
+            "toggle" => ToVoiceHolder::Control(Control::Toggle),
+            "stopped" => ToVoiceHolder::Control(Control::Stop),
+            "faster" => ToVoiceHolder::Control(Control::Speed(Change::Faster)),
+            "slower" => ToVoiceHolder::Control(Control::Speed(Change::Slower)),
+            "normal" => ToVoiceHolder::Control(Control::Speed(Change::Normal)),
             "dictating" => ToVoiceHolder::Dictating(true),
             "dictated" => ToVoiceHolder::Dictating(false),
             _ => return None,
@@ -238,7 +244,14 @@ impl ToVoiceHolder {
                 format!("selected {}\n", SELECTION.encode(selected))
             }
             ToVoiceHolder::Brief(brief) => format!("brief {}\n", SELECTION.encode(brief)),
-            ToVoiceHolder::Stopped => "stopped\n".to_owned(),
+            ToVoiceHolder::Control(control) => match control {
+                Control::Toggle => "toggle\n",
+                Control::Stop => "stopped\n",
+                Control::Speed(Change::Faster) => "faster\n",
+                Control::Speed(Change::Slower) => "slower\n",
+                Control::Speed(Change::Normal) => "normal\n",
+            }
+            .to_owned(),
             ToVoiceHolder::Dictating(true) => "dictating\n".to_owned(),
             ToVoiceHolder::Dictating(false) => "dictated\n".to_owned(),
         }
@@ -250,14 +263,20 @@ impl FromVoiceHolder {
         let mut words = text.split_whitespace();
         let line = match words.next()? {
             "nothing-to-read" => FromVoiceHolder::NothingToRead,
+            "speed" => FromVoiceHolder::Speed(Percent::parse(words.next()?)?),
+            "speed-unsaved" => FromVoiceHolder::SpeedUnsaved(Percent::parse(words.next()?)?),
             _ => return None,
         };
         words.next().is_none().then_some(line)
     }
 
-    fn said(&self) -> String {
+    fn said(self) -> String {
         match self {
             FromVoiceHolder::NothingToRead => "nothing-to-read\n".to_owned(),
+            FromVoiceHolder::Speed(percent) => format!("speed {}\n", percent.value()),
+            FromVoiceHolder::SpeedUnsaved(percent) => {
+                format!("speed-unsaved {}\n", percent.value())
+            }
         }
     }
 }
@@ -508,7 +527,11 @@ fn hear_voice(voiced: Voiced, number: u64, stream: UnixStream, events: &ToLoop) 
                 from: number,
                 brief,
             },
-            ToVoiceHolder::Stopped => Event::StopAloud(voiced),
+            ToVoiceHolder::Control(control) => Event::ControlAloud {
+                voiced,
+                from: number,
+                control,
+            },
             ToVoiceHolder::Dictating(now) => Event::VoicePeers(VoiceHeard::Peer(
                 voiced,
                 number,
@@ -708,8 +731,8 @@ impl VoicePeers {
         self.peers.values().any(|peer| peer.dictating)
     }
 
-    pub fn nothing_to_read(&mut self, number: u64) {
-        let line = FromVoiceHolder::NothingToRead.said();
+    pub fn reply(&mut self, number: u64, reply: FromVoiceHolder) {
+        let line = reply.said();
         let told = (self.peers.get_mut(&number))
             .is_some_and(|peer| peer.stream.write_all(line.as_bytes()).is_ok());
         if !told {
@@ -752,15 +775,8 @@ impl Reaching {
 
 pub struct VoiceReaching {
     _voiced: Voiced,
-    told: Sender<VoiceTell>,
+    told: Sender<ToVoiceHolder>,
     dictating: bool,
-}
-
-enum VoiceTell {
-    Selected(String),
-    Brief(String),
-    Stopped,
-    Dictating(bool),
 }
 
 impl VoiceReaching {
@@ -778,22 +794,24 @@ impl VoiceReaching {
         let end = selected.floor_char_boundary(SELECTED_BYTES);
         let _ = self
             .told
-            .send(VoiceTell::Selected(selected[..end].to_owned()));
+            .send(ToVoiceHolder::Selected(selected[..end].to_owned()));
     }
 
     pub fn brief(&self, brief: &str) {
         let end = brief.floor_char_boundary(SELECTED_BYTES);
-        let _ = self.told.send(VoiceTell::Brief(brief[..end].to_owned()));
+        let _ = self
+            .told
+            .send(ToVoiceHolder::Brief(brief[..end].to_owned()));
     }
 
-    pub fn stopped(&self) {
-        let _ = self.told.send(VoiceTell::Stopped);
+    pub fn control(&self, control: Control) {
+        let _ = self.told.send(ToVoiceHolder::Control(control));
     }
 
     pub fn dictating(&mut self, dictating: bool) {
         if self.dictating != dictating {
             self.dictating = dictating;
-            let _ = self.told.send(VoiceTell::Dictating(dictating));
+            let _ = self.told.send(ToVoiceHolder::Dictating(dictating));
         }
     }
 }
@@ -881,7 +899,7 @@ fn talk(
     true
 }
 
-fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
+fn reach_voice(socket: &Path, telling: &Receiver<ToVoiceHolder>, events: &ToLoop) {
     let mut dictating = false;
     loop {
         if let Ok(stream) = UnixStream::connect(socket)
@@ -890,8 +908,8 @@ fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
             return;
         }
         match telling.recv_timeout(AGAIN) {
-            Ok(VoiceTell::Dictating(now)) => dictating = now,
-            Ok(VoiceTell::Selected(_) | VoiceTell::Brief(_) | VoiceTell::Stopped) => {
+            Ok(ToVoiceHolder::Dictating(now)) => dictating = now,
+            Ok(_) => {
                 if unreached(events) == Talk::Stop {
                     return;
                 }
@@ -904,7 +922,7 @@ fn reach_voice(socket: &Path, telling: &Receiver<VoiceTell>, events: &ToLoop) {
 
 fn talk_voice(
     stream: &UnixStream,
-    telling: &Receiver<VoiceTell>,
+    telling: &Receiver<ToVoiceHolder>,
     dictating: &mut bool,
     events: &ToLoop,
 ) -> Talk {
@@ -914,13 +932,18 @@ fn talk_voice(
         let (gone, events) = (Arc::clone(&gone), events.clone());
         thread::spawn(move || {
             for line in lines(reads, FromVoiceHolder::parse) {
-                let event = match line {
-                    FromVoiceHolder::NothingToRead => Event::Notice(
-                        Level::Info,
-                        Said::new(NothingToRead.to_string())
-                            .expect("nothing-to-read message is non-empty"),
+                let (level, message) = match line {
+                    FromVoiceHolder::NothingToRead => (Level::Info, NothingToRead.to_string()),
+                    FromVoiceHolder::Speed(percent) => (Level::Info, percent.notice()),
+                    FromVoiceHolder::SpeedUnsaved(percent) => (
+                        Level::Warn,
+                        format!("{}, could not save it for next time", percent.notice()),
                     ),
                 };
+                let event = Event::Notice(
+                    level,
+                    Said::new(message).expect("a voice reply is non-empty"),
+                );
                 if events.send(event).is_err() {
                     break;
                 }
@@ -934,25 +957,15 @@ fn talk_voice(
     } else {
         loop {
             match telling.recv_timeout(AGAIN) {
-                Ok(VoiceTell::Selected(selected)) => {
-                    if !tell(ToVoiceHolder::Selected(selected)) {
-                        break unreached(events);
-                    }
-                }
-                Ok(VoiceTell::Brief(brief)) => {
-                    if !tell(ToVoiceHolder::Brief(brief)) {
-                        break unreached(events);
-                    }
-                }
-                Ok(VoiceTell::Stopped) => {
-                    if !tell(ToVoiceHolder::Stopped) {
-                        break unreached(events);
-                    }
-                }
-                Ok(VoiceTell::Dictating(now)) => {
+                Ok(ToVoiceHolder::Dictating(now)) => {
                     *dictating = now;
                     if !tell(ToVoiceHolder::Dictating(now)) {
                         break Talk::Reconnect;
+                    }
+                }
+                Ok(line) => {
+                    if !tell(line) {
+                        break unreached(events);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -1094,7 +1107,11 @@ mod tests {
             ToVoiceHolder::Selected("two words\nand a line é".to_owned()),
             ToVoiceHolder::Brief(String::new()),
             ToVoiceHolder::Brief("You have 2 sessions open:\n- lune: done é".to_owned()),
-            ToVoiceHolder::Stopped,
+            ToVoiceHolder::Control(Control::Toggle),
+            ToVoiceHolder::Control(Control::Stop),
+            ToVoiceHolder::Control(Control::Speed(Change::Faster)),
+            ToVoiceHolder::Control(Control::Speed(Change::Slower)),
+            ToVoiceHolder::Control(Control::Speed(Change::Normal)),
             ToVoiceHolder::Dictating(true),
             ToVoiceHolder::Dictating(false),
         ];
@@ -1114,8 +1131,11 @@ mod tests {
             Some(FromVoiceHolder::NothingToRead)
         );
         for text in [
-            ToVoiceHolder::Stopped.said().as_str(),
+            ToVoiceHolder::Control(Control::Stop).said().as_str(),
             "nothing-to-read x",
+            "speed 42",
+            "speed 100 125",
+            "speed-unsaved 0",
             "voiceless",
         ] {
             assert_eq!(FromVoiceHolder::parse(text), None, "{text:?}");
@@ -1292,16 +1312,40 @@ mod tests {
 
     #[cfg(feature = "voice")]
     #[test]
-    fn the_key_that_stops_reaches_the_lune_that_holds_the_voice_lock() {
+    fn playback_controls_reach_the_lune_that_holds_the_voice_lock() {
         let folder = tempfile::tempdir().expect("a folder");
         let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
         listen_voice(voiced(), &socket, events.to_loop()).expect("it listens");
-        let (clicks, _clicked) = crate::host::events();
+        let (clicks, clicked) = crate::host::events();
         let reaching = VoiceReaching::to(voiced(), socket, clicks.to_loop());
-        reaching.stopped();
-        let stops = |event| matches!(event, Event::StopAloud(_)).then_some(());
-        let () = heard.wait_first(Patience::begun(), "the key that stops", stops);
+        let mut peers = VoicePeers::default();
+        let number = voice_came(&heard, &mut peers);
+        let patience = Patience::begun();
+        for control in [
+            Control::Toggle,
+            Control::Speed(Change::Faster),
+            Control::Stop,
+        ] {
+            reaching.control(control);
+            let received = heard.wait_first(patience, "a playback command", |event| match event {
+                Event::ControlAloud { from, control, .. } => Some((from, control)),
+                _ => None,
+            });
+            assert_eq!(received, (number, control));
+        }
+        let percent = Percent::parse("125").unwrap();
+        peers.reply(number, FromVoiceHolder::Speed(percent));
+        assert_eq!(note(&clicked), "Reading speed 1.25x");
+        peers.reply(number, FromVoiceHolder::SpeedUnsaved(percent));
+        let warning = clicked.wait_first(patience, "speed warning", |event| match event {
+            Event::Notice(Level::Warn, note) => Some(String::from(note)),
+            _ => None,
+        });
+        assert_eq!(
+            warning,
+            "Reading speed 1.25x, could not save it for next time"
+        );
     }
 
     #[cfg(feature = "voice")]
@@ -1346,7 +1390,7 @@ mod tests {
         let socket = folder.path().join(VOICE_SOCKET);
         let (events, heard) = crate::host::events();
         let reaching = VoiceReaching::to(voiced(), socket.clone(), events.to_loop());
-        reaching.stopped();
+        reaching.control(Control::Stop);
         assert_eq!(standing(&heard), Standing::NoReader);
         reaching.selected("words");
         assert_eq!(standing(&heard), Standing::NoReader);
@@ -1356,7 +1400,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).expect("it listens");
         let (stream, _) = listener.accept().expect("the other comes");
         drop((stream, listener));
-        reaching.stopped();
+        reaching.control(Control::Stop);
         assert_eq!(standing(&heard), Standing::NoReader);
     }
 
@@ -1402,7 +1446,7 @@ mod tests {
 
         asker.selected("");
         assert_eq!(read_aloud(&heard), (asker_number, String::new()));
-        peers.nothing_to_read(asker_number);
+        peers.reply(asker_number, FromVoiceHolder::NothingToRead);
         assert_eq!(note(&asker_heard), NothingToRead.to_string());
         never("the other lune is told something", || {
             other_heard.try_recv().ok().map(drop)

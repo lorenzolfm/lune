@@ -969,6 +969,14 @@
                   ${pkgs.lib.getExe workflows}
                   touch "$out"
                 '';
+            site =
+              let
+                site = import ./nix/site.nix { inherit pkgs; };
+              in
+              markerCheck "lune-site" { } ''
+                ${pkgs.lib.getExe site} ${./site}
+                touch "$out"
+              '';
           };
 
           crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (

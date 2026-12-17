@@ -21,6 +21,7 @@ let
   bashNames = [
     ".envrc"
     ".gitignore"
+    "*.conf"
   ];
   dockerfileNames = [
     "Dockerfile"
@@ -32,6 +33,7 @@ let
     "*.md"
     "*.png"
     "*.svg"
+    "*.webp"
   ];
   suppression = "ast-grep" + "-ignore";
   runBlock = {

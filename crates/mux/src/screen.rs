@@ -298,6 +298,8 @@ pub struct Screen {
     epoch: u64,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
+    scratch_text: String,
+    scratch_cells: Vec<Cell>,
     input: input::Encoders,
 }
 
@@ -344,6 +346,8 @@ impl Screen {
             epoch: 1,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
+            scratch_text: String::new(),
+            scratch_cells: Vec::new(),
             input: input::Encoders::new()?,
         })
     }
@@ -535,9 +539,17 @@ impl Screen {
                     assert!(y < row_count, "row {y} of the screen's {row_count}");
                     y_min = y + 1;
                     let wraps = row.raw_row()?.is_wrapped()?;
-                    let line = line(&mut self.cells.update(row)?, column_count, wraps)?;
-                    if kept.view.lines[y] != line {
-                        kept.view.lines[y] = line;
+                    let ending = line(
+                        &mut self.cells.update(row)?,
+                        column_count,
+                        wraps,
+                        &mut self.scratch_text,
+                        &mut self.scratch_cells,
+                    )?;
+                    let existing = &mut kept.view.lines[y];
+                    if existing.ending != ending || existing.cells != self.scratch_cells {
+                        std::mem::swap(&mut existing.cells, &mut self.scratch_cells);
+                        existing.ending = ending;
                         kept.changed_draws[y] = draw;
                         changed = true;
                     }
@@ -554,7 +566,13 @@ impl Screen {
             None => Kept {
                 view: View {
                     size: self.size,
-                    lines: lines(&mut iteration, &mut self.cells, column_count, row_count)?,
+                    lines: lines(
+                        &mut iteration,
+                        &mut self.cells,
+                        &mut self.scratch_text,
+                        column_count,
+                        row_count,
+                    )?,
                     cursor,
                 },
                 changed_draws: vec![draw; row_count],
@@ -563,6 +581,8 @@ impl Screen {
                 reread: Reread::DirtyRows,
             },
         };
+        self.scratch_text.clear();
+        self.scratch_cells.clear();
         snapshot.clean()?;
         assert_eq!(kept.changed_draws.len(), kept.view.lines.len());
         assert!(kept.draw_whole <= kept.draw);
@@ -601,9 +621,11 @@ impl Screen {
         let lines = lines(
             &mut self.rows.update(&snapshot)?,
             &mut self.cells,
+            &mut self.scratch_text,
             column_count,
             row_count,
         )?;
+        self.scratch_text.clear();
         snapshot.clean()?;
         Ok(View {
             size: self.size,
@@ -822,6 +844,7 @@ fn cursor(
 fn lines(
     rows: &mut RowIteration<'static, '_>,
     cells: &mut CellIterator<'static>,
+    scratch_text: &mut String,
     column_count: usize,
     row_count: usize,
 ) -> Result<Vec<Line>, Error> {
@@ -832,7 +855,18 @@ fn lines(
             "more lines than the screen's {row_count}"
         );
         let wraps = row.raw_row()?.is_wrapped()?;
-        lines.push(line(&mut cells.update(row)?, column_count, wraps)?);
+        let mut kept = Vec::with_capacity(column_count);
+        let ending = line(
+            &mut cells.update(row)?,
+            column_count,
+            wraps,
+            scratch_text,
+            &mut kept,
+        )?;
+        lines.push(Line {
+            cells: kept,
+            ending,
+        });
     }
     assert_eq!(lines.len(), row_count);
     Ok(lines)
@@ -860,7 +894,7 @@ fn cell_style(cell: &CellIteration<'static, '_>) -> Result<Style, Error> {
 
 fn classify_cell(
     wide: CellWide,
-    text: String,
+    text: &str,
     column: usize,
     column_count: usize,
     spacer_owed: bool,
@@ -872,36 +906,36 @@ fn classify_cell(
         "{wide:?} in column {column}"
     );
     match wide {
-        CellWide::Narrow => match Grapheme::sanitized(text) {
+        CellWide::Narrow => match Grapheme::sanitized_str(text) {
             None => CellGlyph::One(Glyph::Blank),
             Some(grapheme) => CellGlyph::One(Glyph::Narrow(grapheme)),
         },
         CellWide::Wide => {
-            assert!(!text.is_empty(), "a wide cell that shows nothing");
-            match Grapheme::sanitized(text) {
+            assert_ne!(text, "", "a wide cell that shows nothing");
+            match Grapheme::sanitized_str(text) {
                 None => CellGlyph::TwoBlanks,
                 Some(grapheme) => CellGlyph::One(Glyph::Wide(grapheme)),
             }
         }
         CellWide::SpacerTail => {
-            assert!(text.is_empty(), "a spacer that shows {text:?}");
+            assert_eq!(text, "", "a spacer that shows {text:?}");
             CellGlyph::None
         }
         CellWide::SpacerHead => {
             assert_eq!(column + 1, column_count, "padding in column {column}");
-            assert!(text.is_empty(), "padding that shows {text:?}");
+            assert_eq!(text, "", "padding that shows {text:?}");
             CellGlyph::Padding
         }
     }
 }
 
-fn finish_line(
-    kept: Vec<Cell>,
+fn finish_ending(
+    kept: &[Cell],
     column: usize,
     column_count: usize,
     wraps: bool,
     padded: bool,
-) -> Line {
+) -> Ending {
     assert_eq!(column, column_count);
     assert!(
         wraps || !padded,
@@ -917,6 +951,17 @@ fn finish_line(
             + usize::from(ending == Ending::WrapsWide),
         column_count,
     );
+    ending
+}
+
+fn finish_line(
+    kept: Vec<Cell>,
+    column: usize,
+    column_count: usize,
+    wraps: bool,
+    padded: bool,
+) -> Line {
+    let ending = finish_ending(&kept, column, column_count, wraps, padded);
     Line {
         cells: kept,
         ending,
@@ -948,26 +993,28 @@ fn read_row(terminal: &Terminal<'_, '_>, columns: u16, row: RowPoint) -> Result<
     let mut padded = false;
     let mut wraps = false;
     let mut stack_buffer = ['\0'; 16];
+    let mut text = String::new();
     for x in 0..columns {
         let grid_ref = terminal.grid_ref(row.at(x))?;
         if x == 0 {
             wraps = grid_ref.row()?.is_wrapped()?;
         }
         let wide = grid_ref.cell()?.wide()?;
-        let text = match grid_ref.graphemes(&mut stack_buffer) {
-            Ok(0) => String::new(),
-            Ok(len) => stack_buffer[..len].iter().collect(),
+        text.clear();
+        match grid_ref.graphemes(&mut stack_buffer) {
+            Ok(0) => {}
+            Ok(len) => text.extend(stack_buffer[..len].iter().copied()),
             Err(Error::OutOfSpace { required }) => {
                 if required > GRAPHEME_CHARS_MAX {
                     return Err(Error::InvalidValue);
                 }
                 let mut heap_buffer = vec!['\0'; required];
                 let len = grid_ref.graphemes(&mut heap_buffer)?;
-                heap_buffer[..len].iter().collect()
+                text.extend(heap_buffer[..len].iter().copied());
             }
             Err(error) => return Err(error),
-        };
-        let glyph = classify_cell(wide, text, visited, column_count, spacer_owed);
+        }
+        let glyph = classify_cell(wide, &text, visited, column_count, spacer_owed);
         spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
@@ -997,32 +1044,35 @@ fn line(
     cells: &mut CellIteration<'static, '_>,
     column_count: usize,
     wraps: bool,
-) -> Result<Line, Error> {
-    let mut kept = Vec::with_capacity(column_count);
+    scratch_text: &mut String,
+    scratch_cells: &mut Vec<Cell>,
+) -> Result<Ending, Error> {
+    scratch_cells.clear();
+    scratch_cells.reserve(column_count);
     let mut column = 0;
     let mut spacer_owed = false;
     let mut padded = false;
     while let Some(cell) = cells.next() {
         assert!(column < column_count, "more cells than {column_count}");
-        let mut text = String::new();
-        cell.graphemes_utf8(&mut text)?;
+        scratch_text.clear();
+        cell.graphemes_utf8(scratch_text)?;
         let wide = cell.raw_cell()?.wide()?;
-        let glyph = classify_cell(wide, text, column, column_count, spacer_owed);
+        let glyph = classify_cell(wide, scratch_text, column, column_count, spacer_owed);
         spacer_owed = wide == CellWide::Wide;
         match glyph {
             CellGlyph::None => {}
             CellGlyph::Padding => padded = true,
             CellGlyph::One(glyph) => {
                 let style = cell_style(cell)?;
-                kept.push(Cell { glyph, style });
+                scratch_cells.push(Cell { glyph, style });
             }
             CellGlyph::TwoBlanks => {
                 let style = cell_style(cell)?;
-                kept.push(Cell {
+                scratch_cells.push(Cell {
                     glyph: Glyph::Blank,
                     style,
                 });
-                kept.push(Cell {
+                scratch_cells.push(Cell {
                     glyph: Glyph::Blank,
                     style,
                 });
@@ -1031,7 +1081,13 @@ fn line(
         column += 1;
     }
     assert!(!spacer_owed, "line ends with an unresolved wide spacer");
-    Ok(finish_line(kept, column, column_count, wraps, padded))
+    Ok(finish_ending(
+        scratch_cells,
+        column,
+        column_count,
+        wraps,
+        padded,
+    ))
 }
 
 #[cfg(test)]
@@ -2044,5 +2100,56 @@ mod tests {
         assert!(!screen.write(b"after\r\n").unwrap().resized);
         assert!(screen.write(b"\x1b[?3l").unwrap().resized);
         assert!(!screen.write(b"done\r\n").unwrap().resized);
+    }
+
+    #[test]
+    fn drawn_and_scrolled_preserve_spaces_wide_combining_long_clusters_and_reread_every_row() {
+        let mut screen = scrolling(14, 4);
+        let long_cluster = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let payload =
+            format!("r0\r\nr1\r\na b e\u{0301} 中👍🏽\r\n{long_cluster} z\r\n1234567890123👍");
+        assert_eq!(answered(&mut screen, payload.as_bytes()), b"");
+
+        let first_drawn = screen.drawn().unwrap();
+        let first_draw = first_drawn.draw();
+        let first_view = first_drawn.view().clone();
+
+        let scrolled_view = screen.scrolled(2).unwrap();
+        assert_eq!(scrolled_view.size(), size(14, 4));
+        assert_eq!(
+            glyphs(&scrolled_view.lines()[0])[..2],
+            [narrow("r"), narrow("0")]
+        );
+        assert_eq!(
+            glyphs(&scrolled_view.lines()[2])[..8],
+            [
+                narrow("a"),
+                narrow(" "),
+                narrow("b"),
+                narrow(" "),
+                narrow("e\u{0301}"),
+                narrow(" "),
+                wide("中"),
+                wide("👍🏽"),
+            ]
+        );
+
+        let after_reread = screen.drawn().unwrap();
+        assert_eq!(after_reread.view(), &first_view);
+        assert_eq!(after_reread.draw(), first_draw);
+        assert_eq!(after_reread.since(first_draw), Since::Changed(Vec::new()));
+
+        assert_eq!(answered(&mut screen, b"\x1b[1;1H!"), b"");
+        let updated = screen.drawn().unwrap();
+        assert_eq!(updated.since(first_draw), Since::Changed(vec![0]));
+        assert_eq!(updated.view().lines()[0].cells()[0].glyph, narrow("!"));
+        assert_eq!(updated.view().lines()[1], first_view.lines()[1]);
+        assert_eq!(updated.view().lines()[2], first_view.lines()[2]);
+        assert_eq!(updated.view().lines()[3], first_view.lines()[3]);
+        assert_eq!(
+            updated.view().lines()[1].cells()[0].glyph,
+            wide(long_cluster)
+        );
+        assert_eq!(updated.view().lines()[2].ending(), Ending::WrapsWide);
     }
 }

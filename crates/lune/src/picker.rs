@@ -10394,6 +10394,27 @@ mod tests {
     }
 
     #[test]
+    fn the_voice_palette_runs_playback_controls() {
+        for (word, action) in [
+            ("pause", Action::PauseAloud),
+            ("resume", Action::PauseAloud),
+            ("faster", Action::ReadFaster),
+            ("slower", Action::ReadSlower),
+            ("normal", Action::NormalSpeed),
+        ] {
+            let mut picker = palette(Origin::Views);
+            typed(&mut picker, "voice");
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            assert_eq!(picker.active_domain(), Some(Domain::Voice));
+            typed(&mut picker, word);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Shortcut(action.shortcut().unwrap())
+            );
+        }
+    }
+
+    #[test]
     fn the_palette_opens_talk_and_a_fresh_talk_from_anywhere() {
         let context = Context::of_machine(Machine::Local, Origin::Views);
         let unplaced = || {

@@ -67,10 +67,8 @@ struct AskView: View {
                 }
             }
             if place.isTalk, isPreparingBrief {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Preparing brief…").foregroundStyle(Palette.mute)
-                }
+                LabeledProgressView("Preparing brief…")
+                    .foregroundStyle(Palette.mute)
             }
             if showEmptyHint {
                 Text(
