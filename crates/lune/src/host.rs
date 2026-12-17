@@ -5862,6 +5862,9 @@ struct WorkerPool<W, const MAX: usize> {
 
 impl<W, const MAX: usize> Default for WorkerPool<W, MAX> {
     fn default() -> Self {
+        const {
+            assert!(MAX > 0);
+        }
         Self {
             slots: HashMap::new(),
         }
@@ -5870,34 +5873,53 @@ impl<W, const MAX: usize> Default for WorkerPool<W, MAX> {
 
 impl<W: MachineWorker, const MAX: usize> WorkerPool<W, MAX> {
     fn len(&self) -> usize {
+        assert!(self.slots.len() <= MAX);
         self.slots.len()
     }
 
     fn has_remote(&self) -> bool {
+        assert!(self.slots.len() <= MAX);
         self.slots
             .keys()
             .any(|machine| matches!(machine, Machine::Remote(_)))
     }
 
     fn reap_finished(&mut self) {
+        assert!(self.slots.len() <= MAX);
+        let before = self.slots.len();
         self.slots
             .retain(|_, slot| !matches!(slot, WorkerSlot::Draining(job) if job.is_finished()));
+        assert!(self.slots.len() <= before);
+        assert!(self.slots.len() <= MAX);
+    }
+
+    fn stop_active(&mut self, machine: Machine, worker: W) {
+        assert!(self.slots.len() < MAX);
+        let job = worker.stopped();
+        if !job.is_finished() {
+            let replaced = self.slots.insert(machine, WorkerSlot::Draining(job));
+            assert!(replaced.is_none());
+        }
+        assert!(self.slots.len() <= MAX);
     }
 
     fn retire(&mut self, on: &Machine) {
+        assert!(self.slots.len() <= MAX);
         self.reap_finished();
-        if matches!(self.slots.get(on), Some(WorkerSlot::Active(_)))
-            && let Some(WorkerSlot::Active(worker)) = self.slots.remove(on)
-        {
-            let job = worker.stopped();
-            if !job.is_finished() {
-                self.slots.insert(on.clone(), WorkerSlot::Draining(job));
+        if let Some((machine, slot)) = self.slots.remove_entry(on) {
+            match slot {
+                WorkerSlot::Active(worker) => self.stop_active(machine, worker),
+                WorkerSlot::Draining(job) => {
+                    let replaced = self.slots.insert(machine, WorkerSlot::Draining(job));
+                    assert!(replaced.is_none());
+                }
             }
         }
         assert!(self.slots.len() <= MAX);
     }
 
     fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
+        assert!(self.slots.len() <= MAX);
         self.reap_finished();
         let gone: Vec<Machine> = self
             .slots
@@ -5911,6 +5933,7 @@ impl<W: MachineWorker, const MAX: usize> WorkerPool<W, MAX> {
                 _ => None,
             })
             .collect();
+        assert!(gone.len() <= MAX);
         for machine in gone {
             self.retire(&machine);
         }
@@ -5924,42 +5947,63 @@ impl<W: MachineWorker, const MAX: usize> WorkerPool<W, MAX> {
         events: &Events,
         message: W::Message,
     ) -> Result<(), (W::Message, WorkerRefused)> {
-        self.reap_finished();
-        match self.slots.get(on) {
-            Some(WorkerSlot::Draining(_)) => return Err((message, WorkerRefused::Draining)),
-            None if self.slots.len() == MAX => {
-                return Err((message, WorkerRefused::AtCapacity));
-            }
-            Some(WorkerSlot::Active(_)) | None => {}
+        const {
+            assert!(MAX > 0);
         }
-        assert!(
-            self.slots.contains_key(on) || self.slots.len() < MAX,
-            "lune keeps at most {MAX} active {}",
-            W::KIND
-        );
-        let entry = self
-            .slots
-            .entry(on.clone())
-            .or_insert_with(|| WorkerSlot::Active(W::on(luned, on, events)));
-        let WorkerSlot::Active(worker) = entry else {
-            unreachable!("draining entries return early above");
-        };
-        let sent = worker.try_send(message);
         assert!(self.slots.len() <= MAX);
-        match sent {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(message)) => Err((message, WorkerRefused::Full)),
-            Err(TrySendError::Disconnected(message)) => {
-                if let Some(WorkerSlot::Active(worker)) = self.slots.remove(on) {
-                    self.slots
-                        .insert(on.clone(), WorkerSlot::Draining(worker.stopped()));
+        self.reap_finished();
+        let outcome = match self.slots.get(on) {
+            Some(WorkerSlot::Draining(_)) => Err((message, WorkerRefused::Draining)),
+            Some(WorkerSlot::Active(worker)) => match worker.try_send(message) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(message)) => Err((message, WorkerRefused::Full)),
+                Err(TrySendError::Disconnected(message)) => {
+                    let Some((machine, WorkerSlot::Active(worker))) = self.slots.remove_entry(on)
+                    else {
+                        unreachable!("disconnected worker was active above");
+                    };
+                    self.stop_active(machine, worker);
+                    Err((message, WorkerRefused::Disconnected))
                 }
-                Err((message, WorkerRefused::Disconnected))
+            },
+            None => {
+                if self.slots.len() < MAX {
+                    let worker = W::on(luned, on, events);
+                    match worker.try_send(message) {
+                        Ok(()) => {
+                            let replaced =
+                                self.slots.insert(on.clone(), WorkerSlot::Active(worker));
+                            assert!(replaced.is_none());
+                            Ok(())
+                        }
+                        Err(TrySendError::Full(message)) => {
+                            let replaced =
+                                self.slots.insert(on.clone(), WorkerSlot::Active(worker));
+                            assert!(replaced.is_none());
+                            Err((message, WorkerRefused::Full))
+                        }
+                        Err(TrySendError::Disconnected(message)) => {
+                            self.stop_active(on.clone(), worker);
+                            Err((message, WorkerRefused::Disconnected))
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        self.slots.len(),
+                        MAX,
+                        "lune keeps at most {MAX} active {}",
+                        W::KIND
+                    );
+                    Err((message, WorkerRefused::AtCapacity))
+                }
             }
-        }
+        };
+        assert!(self.slots.len() <= MAX);
+        outcome
     }
 
     fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
+        assert!(self.slots.len() <= MAX);
         self.slots.drain().map(|(_, slot)| match slot {
             WorkerSlot::Active(worker) => worker.stopped(),
             WorkerSlot::Draining(job) => job,
@@ -5968,6 +6012,7 @@ impl<W: MachineWorker, const MAX: usize> WorkerPool<W, MAX> {
 }
 
 const RENAMES_MAX: usize = 16;
+const _: () = assert!(RENAMES_MAX > 0);
 
 struct Renamer {
     renames: SyncSender<Rename>,
@@ -17015,7 +17060,7 @@ mod tests {
             }),
         );
 
-        let disconnected = renamers.send(Path::new("/tmp"), &dead_machine, &events, rename);
+        let disconnected = renamers.send(Path::new("/tmp"), &dead_machine, &events, rename.clone());
         assert!(matches!(
             disconnected,
             Err((_, WorkerRefused::Disconnected))
@@ -17030,6 +17075,30 @@ mod tests {
             assert_eq!(job.wait(), Ok(()));
         }
         assert_eq!(renamers.len(), 0);
+
+        let finished_machine = Machine::Remote("host-finished".parse().expect("a destination"));
+        let (finished_tx, finished_rx) = mpsc::sync_channel::<Rename>(1);
+        drop(finished_rx);
+        let finished_handle = thread::spawn(|| {});
+        lune_waits::eventually("finished worker thread exits", || {
+            finished_handle.is_finished().then_some(())
+        });
+        renamers.slots.insert(
+            finished_machine.clone(),
+            WorkerSlot::Active(Renamer {
+                renames: finished_tx,
+                renaming: finished_handle,
+            }),
+        );
+
+        let finished_disconnected =
+            renamers.send(Path::new("/tmp"), &finished_machine, &events, rename);
+        assert!(matches!(
+            finished_disconnected,
+            Err((_, WorkerRefused::Disconnected))
+        ));
+        assert_eq!(renamers.len(), 0);
+        assert!(!renamers.has_remote());
     }
 
     #[test]
