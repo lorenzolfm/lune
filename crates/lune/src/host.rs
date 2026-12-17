@@ -8748,11 +8748,7 @@ impl App {
         if self.pane.collapsed() {
             return;
         }
-        let delta = match change {
-            Growth::Grow => crate::width::STEP.cast_signed(),
-            Growth::Shrink => -crate::width::STEP.cast_signed(),
-        };
-        if self.width.step(delta, self.frame.width) {
+        if self.width.step(change, self.frame.width) {
             self.sync_areas(now);
             self.effects.keep_width = true;
         }

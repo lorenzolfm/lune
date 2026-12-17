@@ -332,6 +332,9 @@ impl ShownBody {
 enum DrawnAsk {
     #[default]
     Unshown,
+    FooterOnly {
+        footer_spots: Spots<KeyEvent>,
+    },
     Shown {
         body: ShownBody,
         selecting: Selecting,
@@ -958,7 +961,8 @@ impl Ask {
     pub fn mouse(&mut self, mouse: MouseEvent) -> Mouse {
         let at = Position::new(mouse.column, mouse.row);
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && let DrawnAsk::Shown { footer_spots, .. } = &self.drawn
+            && let DrawnAsk::Shown { footer_spots, .. } | DrawnAsk::FooterOnly { footer_spots } =
+                &self.drawn
             && footer_spots
                 .at(at)
                 .is_some_and(|key| (key.code, key.modifiers) == COPY_KEY)
@@ -1124,15 +1128,7 @@ impl Ask {
         let box_area = box_room.draw(buffer, TITLE, &right, body.lines().chain(&footer));
         assert!(box_area.width >= 2, "a drawn ask box has border columns");
         assert!(box_area.height >= 2, "a drawn ask box has border rows");
-        let footer_spots = if room >= 2 {
-            let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
-            let footer_y = box_area.y + 1 + body_rows + 1;
-            let footer_area = Rect::new(box_area.x + 1, footer_y, box_area.width - 2, 1);
-            spots.placed(footer_area)
-        } else {
-            Spots::default()
-        };
-        self.finish_draw(buffer, box_area, body, footer_spots);
+        self.finish_draw(buffer, box_area, body, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
@@ -1174,15 +1170,7 @@ impl Ask {
         let asked = Rect::new(area.x, area.bottom() - rows, area.width, rows);
         let lines: Vec<&Line<'_>> = body.lines().chain(&footer).collect();
         menu::boxed_lines(buffer, asked, &menu::rule(TITLE, right, inner), &lines);
-        let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
-        let footer_spots = if body_rows < asked.height.saturating_sub(2) {
-            let footer_y = asked.y + 1 + body_rows;
-            let footer_area = Rect::new(asked.x + 1, footer_y, asked.width - 2, 1);
-            spots.placed(footer_area)
-        } else {
-            Spots::default()
-        };
-        self.finish_draw(buffer, asked, body, footer_spots);
+        self.finish_draw(buffer, asked, body, footer.len(), spots);
         if kept_spinner {
             cadence.spin();
         }
@@ -1194,17 +1182,25 @@ impl Ask {
         buffer: &mut Buffer,
         box_area: Rect,
         body: Body,
-        footer_spots: Spots<KeyEvent>,
+        footer_rows: usize,
+        spots: Spots<KeyEvent>,
     ) {
         let body_rows = u16::try_from(body.rows.len()).expect("body lines fit in box height");
         let inner = box_area.width.saturating_sub(2);
+        let footer_spots =
+            if body.rows.len() + footer_rows <= usize::from(box_area.height.saturating_sub(2)) {
+                let footer_y = box_area.bottom() - 2;
+                spots.placed(Rect::new(box_area.x + 1, footer_y, inner, 1))
+            } else {
+                Spots::default()
+            };
         let Some(text) = NonEmptyRect::of(Rect::new(
             box_area.x + 2,
             box_area.y + 1,
             inner.saturating_sub(1),
             body_rows,
         )) else {
-            self.unshown();
+            self.drawn = DrawnAsk::FooterOnly { footer_spots };
             return;
         };
         assert!(
@@ -1213,7 +1209,7 @@ impl Ask {
         );
         let shown = ShownBody::new(body.into_page(text), self.body_version());
         let selecting = match std::mem::take(&mut self.drawn) {
-            DrawnAsk::Unshown => Selecting::Still,
+            DrawnAsk::Unshown | DrawnAsk::FooterOnly { .. } => Selecting::Still,
             DrawnAsk::Shown { selecting, .. } => match selecting {
                 Selecting::Still => Selecting::Still,
                 Selecting::Pressed { ref snapshot, .. }
@@ -2655,6 +2651,41 @@ mod tests {
             ask.key(&alt_y),
             Keyed::Copy(Excerpt::of("latest answer".to_owned()).unwrap())
         );
+    }
+
+    #[test]
+    fn copy_stays_clickable_when_only_the_footer_fits() {
+        let mut ask = Ask::new(AskId::of(1), &view_row(), Path::new("/w"));
+        ask.talk.push(Said::Agent("reply".to_owned()));
+        let wall = SystemTime::UNIX_EPOCH;
+        for (height, docked) in [(4, false), (3, true)] {
+            let area = Rect::new(5, 2, 100, height);
+            let mut buffer = Buffer::empty(area);
+            if docked {
+                ask.draw_docked(
+                    &mut buffer,
+                    area,
+                    height,
+                    "",
+                    &[(Hint::Alt('y'), "Copy")],
+                    true,
+                    wall,
+                );
+            } else {
+                ask.draw(&mut buffer, area, wall);
+            }
+            let y = area.bottom() - 2;
+            let x = (area.left()..area.right() - 1)
+                .find(|&x| buffer[(x, y)].symbol() == "C" && buffer[(x + 1, y)].symbol() == "o")
+                .expect("Copy is visible");
+            let down = mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+            assert_eq!(
+                ask.mouse(down),
+                Mouse::Copied(Excerpt::of("reply".to_owned()).unwrap())
+            );
+            ask.unshown();
+            assert_eq!(ask.mouse(down), Mouse::Ignored);
+        }
     }
 
     #[test]
