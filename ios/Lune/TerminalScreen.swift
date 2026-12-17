@@ -2,59 +2,6 @@ import LunePhone
 import SwiftUI
 import UIKit
 
-struct TerminalFont {
-    static let readable: CGFloat = 11
-    static let largest: CGFloat = 28
-    static let smallest: CGFloat = 2
-    static let step: CGFloat = 2
-    static let sideMax: UInt16 = terminalSideMax()
-
-    private static let measured: CGFloat = 100
-    private static let measuring = UIFont.monospacedSystemFont(ofSize: measured, weight: .regular)
-    static let advance = ("M" as NSString).size(withAttributes: [.font: measuring]).width / measured
-    static let leading = measuring.lineHeight / measured
-
-    static func cell(_ size: CGFloat) -> CGSize {
-        CGSize(width: size * advance, height: size * leading)
-    }
-
-    static func clamped(_ size: CGFloat) -> CGFloat {
-        min(max(size, smallest), largest)
-    }
-
-    static func zoomedIn(from size: CGFloat) -> CGFloat {
-        clamped(size + step)
-    }
-
-    static func zoomedOut(from size: CGFloat) -> CGFloat {
-        clamped(size - step)
-    }
-
-    static func fitting(_ columns: UInt16, in width: CGFloat) -> CGFloat {
-        let fit = width / (CGFloat(max(columns, 1)) * advance)
-        return clamped(fit)
-    }
-
-    static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
-        guard bounds.width.isFinite, bounds.height.isFinite, fontSize.isFinite,
-            bounds.width > 0, bounds.height > 0, fontSize > 0
-        else {
-            return nil
-        }
-        let cell = cell(fontSize)
-        guard cell.width.isFinite, cell.height.isFinite, cell.width > 0, cell.height > 0 else {
-            return nil
-        }
-        let limit = CGFloat(sideMax)
-        let rawColumns = floor(bounds.width / cell.width)
-        let rawRows = floor(bounds.height / cell.height)
-        guard rawColumns >= 1, rawRows >= 1 else { return nil }
-        let columns = UInt16(min(rawColumns, limit))
-        let rows = UInt16(min(rawRows, limit))
-        return try? TerminalSize(columns: columns, rows: rows)
-    }
-}
-
 struct TerminalInput {
     let typed: (String) -> Void
     let deleted: () -> Void
@@ -69,7 +16,8 @@ struct Pull: Equatable {
 
 struct TerminalScreen: View {
     let grid: TerminalGrid
-    @Binding var size: CGFloat
+    let font: TerminalFont
+    @Binding var textSize: TerminalTextSize
     @Binding var typing: Bool
     @Binding var viewport: TerminalSize?
     let holdingSize: Bool
@@ -91,9 +39,9 @@ struct TerminalScreen: View {
 
     var body: some View {
         GeometryReader { outer in
-            let shown = TerminalFont.clamped(size * pinched)
+            let size = font.points(for: textSize)
+            let shown = font.shownPoints(for: textSize, magnification: pinched)
             let cell = TerminalFont.cell(shown)
-            let fit = TerminalFont.fitting(grid.width, in: outer.size.width)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
@@ -119,11 +67,9 @@ struct TerminalScreen: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        if holdingSize {
-                            size = TerminalFont.readable
-                        } else {
-                            size = abs(size - fit) < 0.5 ? TerminalFont.readable : fit
-                        }
+                        textSize = font.toggledFit(
+                            from: textSize, columns: grid.width, in: outer.size.width,
+                            holdingSize: holdingSize)
                     }
                     .onTapGesture { typing = input != nil }
                     .accessibilityRepresentation {
@@ -134,9 +80,13 @@ struct TerminalScreen: View {
                 .background(Color(grid.background))
                 .simultaneousGesture(
                     MagnifyGesture()
-                        .onChanged { pinched = $0.magnification }
+                        .onChanged { value in
+                            if value.magnification.isFinite, value.magnification > 0 {
+                                pinched = value.magnification
+                            }
+                        }
                         .onEnded { ended in
-                            size = TerminalFont.clamped(size * ended.magnification)
+                            textSize = font.pinched(from: textSize, by: ended.magnification)
                             pinched = 1
                         }
                 )
@@ -187,7 +137,8 @@ struct TerminalScreen: View {
             }
             .overlay(alignment: .top) { scrolledBack }
             .toolbar {
-                TerminalControls(grid: grid, size: $size, scroll: input?.scroll)
+                TerminalControls(
+                    grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
             }
             .background {
                 if let input {

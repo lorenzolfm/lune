@@ -146,7 +146,7 @@ struct MachineChip: View {
             .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Palette.lifted, in: Capsule())
-            .fixedSize()
+            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 8))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
