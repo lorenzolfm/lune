@@ -463,6 +463,21 @@ enum Left {
     Unfinished(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterStart {
+    TakeFocus,
+    Stay,
+}
+
+impl AfterStart {
+    const fn of(how: &Mode) -> AfterStart {
+        match how {
+            Mode::Open { .. } => AfterStart::TakeFocus,
+            Mode::Ship(_) => AfterStart::Stay,
+        }
+    }
+}
+
 pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
     let started = started(what, how, path);
     let started = match (how, started) {
@@ -473,7 +488,7 @@ pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
         }
         (_, started) => started,
     };
-    finish_started(started, path)
+    finish_started(started, path, AfterStart::of(how))
 }
 
 fn limit_hint(why: String) -> String {
@@ -513,10 +528,14 @@ pub fn review(
     skills: Option<&str>,
     path: &Path,
 ) -> ExitCode {
-    finish_started(started_review(link, harness, skills, path), path)
+    finish_started(
+        started_review(link, harness, skills, path),
+        path,
+        AfterStart::TakeFocus,
+    )
 }
 
-fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
+fn finish_started(result: Result<Started, String>, path: &Path, after: AfterStart) -> ExitCode {
     let started = match result {
         Ok(started) => started,
         Err(why) => {
@@ -546,7 +565,10 @@ fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
                     false
                 }
             };
-            let went = went(path, *worktree);
+            let went = match after {
+                AfterStart::TakeFocus => went(path, *worktree),
+                AfterStart::Stay => true,
+            };
             (folder, done && went)
         }
     };
@@ -1163,5 +1185,18 @@ mod tests {
             .expect_err("unauthenticated gh should fail");
         assert!(unauth.contains("not authenticated"), "{unauth}");
         assert!(unauth.contains("gh auth login"), "{unauth}");
+    }
+
+    #[test]
+    fn after_start_stays_for_ship_and_takes_focus_for_open() {
+        assert_eq!(AfterStart::of(&Mode::open(None)), AfterStart::TakeFocus);
+        assert_eq!(
+            AfterStart::of(&Mode::open(Some(StartHarness::Claude))),
+            AfterStart::TakeFocus
+        );
+        for mode in [FlowMode::Unattended, FlowMode::Interactive] {
+            let ship = Mode::ship(None, mode, Some(StartHarness::Claude), None).unwrap();
+            assert_eq!(AfterStart::of(&ship), AfterStart::Stay, "{mode:?}");
+        }
     }
 }

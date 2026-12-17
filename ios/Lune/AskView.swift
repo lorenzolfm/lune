@@ -85,7 +85,7 @@ struct AskView: View {
                         StepRow(step: step)
                     }
                     if let failed = turn.failed {
-                        Text(failed).foregroundStyle(Palette.red)
+                        ErrorNotice(failed)
                     }
                 } header: {
                     Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
@@ -287,7 +287,7 @@ private struct StepRow: View {
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(Palette.mute)
         case .denied:
-            Text("A command was denied").font(.caption).foregroundStyle(Palette.red)
+            ErrorNotice("A command was denied").font(.caption)
         }
     }
 }

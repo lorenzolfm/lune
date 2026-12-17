@@ -1064,7 +1064,7 @@ pub fn badge_style() -> Style {
 
 #[must_use]
 pub fn prefix_done_style() -> Style {
-    Style::new().fg(moonlight::MUTE).bg(moonlight::RAISED)
+    moonlight::on(moonlight::MUTE, moonlight::RAISED)
 }
 
 #[must_use]
@@ -1542,5 +1542,29 @@ mod tests {
             top, "─ a ──────",
             "control-only title paints no trailing padding"
         );
+    }
+
+    #[test]
+    fn flash_prefix_done_badge_keeps_readable_contrast_in_every_theme() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 4));
+        let line = ratatui::text::Line::from(gutter_spans(Badge::Second {
+            first: letter('a'),
+            second: letter('b'),
+        }));
+        buffer.set_line(0, 0, &line, 3);
+        draw_tile_badge(
+            &mut buffer,
+            TileBadgeArea {
+                views: Rect::new(0, 1, 20, 3),
+                outer: Rect::new(0, 1, 20, 3),
+            },
+            "claude",
+            Badge::Second {
+                first: letter('a'),
+                second: letter('b'),
+            },
+            true,
+        );
+        moonlight::assert_buffer_contrast(&buffer, "flash prefix_done_style");
     }
 }

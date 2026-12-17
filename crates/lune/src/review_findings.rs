@@ -2,6 +2,9 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use lune_diff::viewer::{
+    CommentAnchor, CommentBuffer, InlineComment, LOCAL_COMMENT_BODY_BYTES_MAX,
+};
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
     DraftAck, DraftAckKind, FINDING_BODY_BYTES_MAX, FINDINGS_MAX, FindingId, FindingTag,
@@ -222,18 +225,39 @@ impl DraftPurpose {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalDraft {
+    Create(CommentAnchor),
+    Edit(InlineComment),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftTarget {
     Finding(FindingId),
     Reply(FindingId),
     DraftAck(DraftAckKind),
+    LocalComment(Box<LocalDraft>),
 }
 
 impl DraftTarget {
     #[must_use]
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match self {
-            DraftTarget::Finding(id) | DraftTarget::Reply(id) => id.as_str(),
-            DraftTarget::DraftAck(kind) => kind.tag(),
+            DraftTarget::Finding(id) | DraftTarget::Reply(id) => id.as_str().to_owned(),
+            DraftTarget::DraftAck(kind) => kind.tag().to_owned(),
+            DraftTarget::LocalComment(draft) => match draft.as_ref() {
+                LocalDraft::Create(_) => "note".to_owned(),
+                LocalDraft::Edit(comment) => comment.id().to_string(),
+            },
+        }
+    }
+
+    #[must_use]
+    const fn max_bytes(&self) -> usize {
+        match self {
+            DraftTarget::Finding(_) | DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => {
+                FINDING_BODY_BYTES_MAX
+            }
+            DraftTarget::LocalComment(_) => LOCAL_COMMENT_BODY_BYTES_MAX,
         }
     }
 }
@@ -294,6 +318,132 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
     (out, truncated)
 }
 
+#[derive(Debug)]
+pub enum CommentDialog {
+    Browse {
+        snapshot: CommentBuffer,
+        cursor: usize,
+    },
+    Draft(Box<DraftEditor>),
+}
+
+pub enum CommentOutcome {
+    Continue,
+    Cancel,
+    Changed,
+}
+
+impl CommentDialog {
+    pub fn browse(comments: &CommentBuffer) -> Option<Self> {
+        (!comments.is_empty()).then(|| Self::Browse {
+            snapshot: comments.clone(),
+            cursor: 0,
+        })
+    }
+
+    pub fn draft(draft: LocalDraft) -> Self {
+        Self::Draft(Box::new(DraftEditor::local_comment(draft)))
+    }
+
+    pub fn paste(&mut self, text: &str) -> bool {
+        match self {
+            Self::Browse { .. } => false,
+            Self::Draft(editor) => editor.paste(text),
+        }
+    }
+
+    pub fn key(
+        &mut self,
+        key: &KeyEvent,
+        comments: &mut CommentBuffer,
+        has_capacity: bool,
+    ) -> CommentOutcome {
+        match self {
+            Self::Draft(editor) => editor.local_key(key, comments, has_capacity),
+            Self::Browse { snapshot, cursor } => {
+                if !comments.same_snapshot(snapshot) {
+                    return CommentOutcome::Cancel;
+                }
+                assert!(*cursor < snapshot.len());
+                if !key.modifiers.is_empty() || key.kind == KeyEventKind::Release {
+                    return CommentOutcome::Continue;
+                }
+                let selected = &snapshot.comments()[*cursor];
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return CommentOutcome::Cancel,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        *cursor = (*cursor + 1).min(snapshot.len() - 1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => *cursor = cursor.saturating_sub(1),
+                    KeyCode::Enter | KeyCode::Char('i') => {
+                        *self = Self::draft(LocalDraft::Edit(selected.clone()));
+                    }
+                    KeyCode::Delete if key.kind == KeyEventKind::Press => {
+                        let removed = comments.delete(selected.id());
+                        assert!(removed);
+                        return CommentOutcome::Changed;
+                    }
+                    _ => {}
+                }
+                CommentOutcome::Continue
+            }
+        }
+    }
+
+    pub fn draw(&mut self, buffer: &mut Buffer, area: Rect) {
+        match self {
+            Self::Draft(editor) => editor.draw(buffer, area),
+            Self::Browse { snapshot, cursor } => {
+                let Some(room) = BoxRoom::of(area) else {
+                    return;
+                };
+                assert!(*cursor < snapshot.len());
+                let count = room.room().saturating_sub(1).max(1);
+                let start = (*cursor + 1).saturating_sub(count);
+                let mut lines = Vec::new();
+                for (index, note) in snapshot
+                    .comments()
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(count)
+                {
+                    let marker = if index == *cursor { "▸" } else { " " };
+                    let style = if index == *cursor {
+                        Style::new().fg(ACCENT).bg(moonlight::LIFTED)
+                    } else {
+                        Style::new().fg(moonlight::TEXT)
+                    };
+                    let label = format!(
+                        "{marker} {} {} · {}",
+                        note.id(),
+                        note.anchor().location_label(),
+                        note.body()
+                    );
+                    lines.push(Line::styled(
+                        sidebar::cut(&sanitize_display(&label), room.inner()),
+                        style,
+                    ));
+                }
+                lines.push(menu::keys_line(
+                    room.inner(),
+                    &[
+                        (Hint::Enter, "Edit"),
+                        (Hint::Delete, "Delete"),
+                        (Hint::Esc, "Cancel"),
+                    ],
+                ));
+                room.draw(
+                    buffer,
+                    "Pending comments",
+                    &format!("{}/{}", *cursor + 1, snapshot.len()),
+                    &lines,
+                );
+            }
+        }
+    }
+}
+
 impl DraftEditor {
     #[must_use]
     pub fn edit(finding: &ReviewFinding, mode: ReviewMode) -> DraftEditor {
@@ -311,7 +461,78 @@ impl DraftEditor {
     pub fn finding_id(&self) -> Option<&FindingId> {
         match &self.target {
             DraftTarget::Finding(id) => Some(id),
-            DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => None,
+            DraftTarget::Reply(_) | DraftTarget::DraftAck(_) | DraftTarget::LocalComment(_) => None,
+        }
+    }
+
+    #[must_use]
+    fn local_comment(draft: LocalDraft) -> DraftEditor {
+        let (anchor, body) = match &draft {
+            LocalDraft::Create(anchor) => (anchor, ""),
+            LocalDraft::Edit(comment) => (comment.anchor(), comment.body()),
+        };
+        let snippet = anchor.snippet().as_str();
+        let first = snippet
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or(snippet);
+        let (text, truncated) = sanitize_draft_input(
+            body,
+            LOCAL_COMMENT_BODY_BYTES_MAX,
+            LOCAL_COMMENT_BODY_BYTES_MAX,
+        );
+        assert!(!truncated);
+        assert!(text.len() <= LOCAL_COMMENT_BODY_BYTES_MAX);
+        DraftEditor {
+            location: sanitize_display(&anchor.location_label()),
+            summary: sidebar::cut(&sanitize_display(first.trim()), 96),
+            target: DraftTarget::LocalComment(Box::new(draft)),
+            purpose: DraftPurpose::Edit {
+                requires_non_empty: true,
+            },
+            cursor: text.len(),
+            text,
+            scroll: 0,
+            error: None,
+        }
+    }
+
+    fn local_key(
+        &mut self,
+        key: &KeyEvent,
+        comments: &mut CommentBuffer,
+        has_capacity: bool,
+    ) -> CommentOutcome {
+        let body = match self.key(key) {
+            EditorOutcome::Continue => return CommentOutcome::Continue,
+            EditorOutcome::Cancel => return CommentOutcome::Cancel,
+            EditorOutcome::Save(body) => body,
+        };
+        if !has_capacity {
+            self.error = Some(
+                "Worktree limit reached. Send or delete notes in another worktree first."
+                    .to_owned(),
+            );
+            return CommentOutcome::Continue;
+        }
+        let DraftTarget::LocalComment(draft) = &self.target else {
+            unreachable!("local editor always targets a local comment");
+        };
+        let result = match draft.as_ref() {
+            LocalDraft::Create(anchor) => comments.add(anchor.clone(), &body).map(|_| ()),
+            LocalDraft::Edit(original) if comments.get(original.id()) == Some(original) => {
+                comments.edit(original.id(), &body)
+            }
+            LocalDraft::Edit(original) => {
+                comments.add(original.anchor().clone(), &body).map(|_| ())
+            }
+        };
+        match result {
+            Ok(()) => CommentOutcome::Changed,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                CommentOutcome::Continue
+            }
         }
     }
 
@@ -390,7 +611,8 @@ impl DraftEditor {
 
     pub fn paste(&mut self, pasted: &str) -> bool {
         let before = self.text.len();
-        let remaining_budget = FINDING_BODY_BYTES_MAX.saturating_sub(self.text.len());
+        let max_bytes = self.target.max_bytes();
+        let remaining_budget = max_bytes.saturating_sub(self.text.len());
         let (insert, truncated) =
             sanitize_draft_input(pasted, remaining_budget, PASTE_SCAN_BYTES_MAX);
         if !insert.is_empty() {
@@ -400,11 +622,9 @@ impl DraftEditor {
             self.error = None;
         }
         if truncated {
-            self.error = Some(format!(
-                "paste truncated at {FINDING_BODY_BYTES_MAX} byte limit"
-            ));
+            self.error = Some(format!("paste truncated at {max_bytes} byte limit"));
         }
-        assert!(self.text.len() <= FINDING_BODY_BYTES_MAX);
+        assert!(self.text.len() <= max_bytes);
         assert!(self.text.is_char_boundary(self.cursor));
         self.text.len() != before
     }
@@ -505,12 +725,19 @@ impl DraftEditor {
     }
 
     fn try_save(&mut self) -> EditorOutcome {
+        let max_bytes = self.target.max_bytes();
         if self.purpose.requires_non_empty() && self.text.trim().is_empty() {
-            self.error = Some("comment finding requires a non-empty draft".to_owned());
+            let message = match self.target {
+                DraftTarget::LocalComment(_) => "comment text cannot be empty",
+                DraftTarget::Finding(_) | DraftTarget::Reply(_) | DraftTarget::DraftAck(_) => {
+                    "comment finding requires a non-empty draft"
+                }
+            };
+            self.error = Some(message.to_owned());
             return EditorOutcome::Continue;
         }
-        if self.text.len() > FINDING_BODY_BYTES_MAX {
-            self.error = Some(format!("draft exceeds {FINDING_BODY_BYTES_MAX} bytes"));
+        if self.text.len() > max_bytes {
+            self.error = Some(format!("draft exceeds {max_bytes} bytes"));
             return EditorOutcome::Continue;
         }
         if self.text.as_bytes().contains(&0) {
@@ -521,8 +748,9 @@ impl DraftEditor {
     }
 
     fn insert_char(&mut self, ch: char) {
-        if self.text.len().saturating_add(ch.len_utf8()) > FINDING_BODY_BYTES_MAX {
-            self.error = Some(format!("draft reached {FINDING_BODY_BYTES_MAX} byte limit"));
+        let max_bytes = self.target.max_bytes();
+        if self.text.len().saturating_add(ch.len_utf8()) > max_bytes {
+            self.error = Some(format!("draft reached {max_bytes} byte limit"));
             return;
         }
         assert!(self.text.is_char_boundary(self.cursor));
@@ -598,9 +826,13 @@ impl DraftEditor {
             return;
         }
         let dim = Style::new().fg(moonlight::MUTE);
-        let title = match self.purpose {
-            DraftPurpose::Edit { .. } => "Edit note / draft",
-            DraftPurpose::PickWithDraft => "Draft comment to pick",
+        let title = match (&self.target, self.purpose) {
+            (DraftTarget::LocalComment(draft), _) => match draft.as_ref() {
+                LocalDraft::Create(_) => "Add inline comment",
+                LocalDraft::Edit(_) => "Edit inline comment",
+            },
+            (_, DraftPurpose::Edit { .. }) => "Edit note / draft",
+            (_, DraftPurpose::PickWithDraft) => "Draft comment to pick",
         };
         let label = self.target.label();
         let right = format!("{label} · {}", self.location);
@@ -1463,6 +1695,9 @@ impl FindingsPane {
                         (DraftTarget::DraftAck(kind), _) => {
                             ReviewMutationOp::EditDraftAck { kind, note: draft }
                         }
+                        (DraftTarget::LocalComment(_), _) => {
+                            return FindingsAction::Redraw;
+                        }
                     };
                     return FindingsAction::Mutate(Box::new(ReviewMutation {
                         origin: ReviewMutationOrigin::FindingsPane,
@@ -1953,7 +2188,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
         ),
         Span::styled(
             format!("· {short_reviewed} · {mode_badge} "),
-            Style::new().fg(moonlight::MUTE).bg(moonlight::LIFTED),
+            moonlight::on(moonlight::MUTE, moonlight::LIFTED),
         ),
     ];
     let filed_segment = if counts.filed > 0 {
@@ -2074,7 +2309,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
             for wrapped in wrap_box_text(note, note_width).into_iter().take(4) {
                 rows.push(Line::from(vec![
                     Span::styled("         ", Style::new().bg(row_bg)),
-                    Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                    Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                 ]));
             }
         }
@@ -2117,7 +2352,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                 for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
                     rows.push(Line::from(vec![
                         Span::styled("         ", Style::new().bg(row_bg)),
-                        Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                        Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                     ]));
                 }
             }
@@ -2174,7 +2409,7 @@ fn draw_loaded_pane(buffer: &mut Buffer, area: Rect, view: &mut LoadedFindingsVi
                     for wrapped in wrap_box_text(body, note_width).into_iter().take(4) {
                         rows.push(Line::from(vec![
                             Span::styled("         ", Style::new().bg(row_bg)),
-                            Span::styled(wrapped, Style::new().fg(body_fg).bg(row_bg)),
+                            Span::styled(wrapped, moonlight::on(body_fg, row_bg)),
                         ]));
                     }
                 }
@@ -2385,28 +2620,24 @@ fn format_thread_reply_row(reply: &ThreadReply, active: bool, width: usize) -> L
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             checkbox,
-            Style::new()
-                .fg(check_color)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+            moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             loc,
-            Style::new()
-                .fg(if active { ACCENT } else { moonlight::BLUE })
-                .bg(bg)
-                .add_modifier(if active {
+            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
+                if active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
-                }),
+                },
+            ),
         ),
     ];
     for (badge, color) in outcome_badges {
-        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
+        spans.push(Span::styled(badge, moonlight::on(color, bg)));
     }
     if !reason.is_empty() {
-        spans.push(Span::styled(reason, Style::new().fg(text_fg).bg(bg)));
+        spans.push(Span::styled(reason, moonlight::on(text_fg, bg)));
     }
     Line::from(spans)
 }
@@ -2480,34 +2711,30 @@ fn format_finding_header_row(finding: &ReviewFinding, active: bool, width: usize
         Span::styled(marker, Style::new().fg(ACCENT).bg(bg)),
         Span::styled(
             checkbox,
-            Style::new()
-                .fg(check_color)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+            moonlight::on(check_color, bg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             loc,
-            Style::new()
-                .fg(if active { ACCENT } else { moonlight::BLUE })
-                .bg(bg)
-                .add_modifier(if active {
+            moonlight::on(if active { ACCENT } else { moonlight::BLUE }, bg).add_modifier(
+                if active {
                     Modifier::BOLD
                 } else {
                     Modifier::empty()
-                }),
+                },
+            ),
         ),
     ];
     if !skill_badge.is_empty() {
         spans.push(Span::styled(
             skill_badge,
-            Style::new().fg(moonlight::MUTE).bg(bg),
+            moonlight::on(moonlight::MUTE, bg),
         ));
     }
     for (badge, color) in outcome_badges {
-        spans.push(Span::styled(badge, Style::new().fg(color).bg(bg)));
+        spans.push(Span::styled(badge, moonlight::on(color, bg)));
     }
     if !summary.is_empty() {
-        spans.push(Span::styled(summary, Style::new().fg(text_fg).bg(bg)));
+        spans.push(Span::styled(summary, moonlight::on(text_fg, bg)));
     }
     Line::from(spans)
 }
@@ -2747,10 +2974,7 @@ impl PastReviewsPicker {
                     ),
                 ];
                 if !summary.is_empty() {
-                    spans.push(Span::styled(
-                        summary,
-                        Style::new().fg(moonlight::MUTE).bg(bg),
-                    ));
+                    spans.push(Span::styled(summary, moonlight::on(moonlight::MUTE, bg)));
                 }
                 lines.push(Line::from(spans));
             }
@@ -3395,5 +3619,31 @@ mod tests {
             matches!(edit_filed, FindingsAction::Notice(ref msg) if msg.contains("already filed")),
             "{edit_filed:?}"
         );
+    }
+
+    #[test]
+    fn loaded_findings_pane_keeps_readable_contrast_in_every_theme() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").expect("pr");
+        let head = GitOid::parse(&"e".repeat(40)).expect("oid");
+        let raw = format!(
+            r#"{{"head_sha":"{head}","mode":"own-pr","summary":"Summary","findings":[
+                {{"id":"f1","tag":"fix","skill":"thermo-nuclear","path":"src/lib.rs","line":4,"side":"RIGHT","summary":"cap shift","body":"use checked_shl"}}
+            ]}}"#
+        );
+        let report = ReviewReport::parse(&raw).expect("report");
+        review_store::save_review_dir(dir.path(), &report, Some("Summary")).expect("save");
+        let target = FindingsSyncTarget::Available {
+            pr,
+            dir: dir.path().to_path_buf(),
+            head_sha: head.clone(),
+            worktree_head: Some(head),
+        };
+        let mut pane = FindingsPane::empty();
+        assert!(sync_from_disk(&mut pane, target, false));
+        let area = Rect::new(0, 0, 110, 24);
+        let mut buffer = Buffer::empty(area);
+        pane.draw(&mut buffer, area);
+        moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
     }
 }

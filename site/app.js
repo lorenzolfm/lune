@@ -7,14 +7,17 @@
   const COPY_STATES = Object.freeze({
     idle: Object.freeze({
       label: "Copy",
+      ariaLabel: "Copy Nix install command",
       announcement: ""
     }),
     copied: Object.freeze({
       label: "Copied",
+      ariaLabel: "Copied Nix install command",
       announcement: "Copied install command to clipboard."
     }),
     failed: Object.freeze({
       label: "Failed",
+      ariaLabel: "Failed to copy Nix install command",
       announcement: "Select and copy the command manually."
     })
   });
@@ -45,8 +48,11 @@
     }
 
     control.button.textContent = state.label;
+    control.button.setAttribute("aria-label", state.ariaLabel);
     control.status.textContent = state.announcement;
     assert(control.button.textContent === state.label, "copy button label mismatch");
+    assert(control.button.getAttribute("aria-label") === state.ariaLabel, "copy button aria-label mismatch");
+    assert(control.button.getAttribute("aria-label").startsWith(state.label), "copy button aria-label must start with visible label");
 
     if (stateName === "idle") {
       assert(control.resetTimerId === null, "idle copy state must not hold a timer");
@@ -126,6 +132,7 @@
 
     assert(control.command.textContent.trim().length > 0, "install command text must be non-empty");
     assert(control.button.textContent === COPY_STATES.idle.label, "copy button must start in idle state");
+    assert(control.button.getAttribute("aria-label") === COPY_STATES.idle.ariaLabel, "copy button aria-label must start in idle state");
 
     control.button.addEventListener("click", function () {
       copyInstallCommand(control);

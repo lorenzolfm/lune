@@ -20,6 +20,7 @@ enum Palette {
     static let text = adapting(\.text)
     static let surface = adapting(\.surface)
     static let lifted = adapting(\.lifted)
+    static let textOnLifted = adapting(\.text)
     static let red = adapting(\.red)
     static let green = adapting(\.green)
     static let yellow = adapting(\.yellow)
