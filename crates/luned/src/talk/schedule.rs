@@ -4,7 +4,7 @@ use lune_protocol::talk::BriefError;
 use serde::{Deserialize, Serialize};
 
 use super::config::BriefAt;
-use super::tz::{LocalDate, LocalDateTime};
+use super::tz::{self, LocalDate, LocalDateTime};
 
 pub const AWAY: Duration = Duration::from_hours(4);
 
@@ -181,7 +181,8 @@ impl Scheduler {
         }
 
         let delta = Duration::from_secs(delta_secs.cast_unsigned());
-        let slot_utc = now.utc.checked_sub(delta).unwrap_or(SystemTime::UNIX_EPOCH);
+        let slot_secs = tz::system_time_to_unix_secs(now.utc).saturating_sub(delta_secs);
+        let slot_utc = tz::unix_secs_to_system_time(slot_secs);
         if self.state.last_briefed_at.is_some_and(|at| at >= slot_utc) {
             self.state.last_scheduled_day = Some(today);
             self.slot_attempts = None;
@@ -500,6 +501,26 @@ mod tests {
         sched.sync_last_brief(Some(clock.now().utc));
         assert_eq!(sched.brief_error(), None);
         assert_eq!(sched.retry_failed(), None);
+    }
+
+    #[test]
+    fn phone_retry_in_the_first_second_satisfies_the_scheduled_brief() {
+        let mut now = FakeClock::at_local(2026, 12, 15, 7, 30, 0, -3 * 3600).now();
+        let brief_at = Some(BriefAt::parse("07:30").unwrap());
+        let mut sched = Scheduler::new(SchedulerState::default(), now.utc);
+        let scheduled = sched.tick(now, brief_at).unwrap();
+        sched.on_brief_finished(
+            scheduled,
+            now.utc,
+            BriefFinish::Failed(BriefError::for_failure("failed")),
+        );
+
+        let retry = sched.retry_failed().unwrap();
+        now.utc += Duration::from_millis(100);
+        sched.on_brief_finished(retry, now.utc, BriefFinish::Completed);
+        now.utc += Duration::from_millis(1);
+        assert_eq!(sched.tick(now, brief_at), None);
+        assert_eq!(sched.state().last_scheduled_day, Some(now.local.date));
     }
 
     #[test]

@@ -51,3 +51,24 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate prompts and replies from your phone.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Transcribe your voice into prompts and replies on device.
+  ChatTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: ChatTests
+    dependencies:
+      - target: Lune
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lorenzolfm.lune.tests
+        GENERATE_INFOPLIST_FILE: true
+        TEST_TARGET_NAME: Lune
+schemes:
+  Lune:
+    build:
+      targets:
+        Lune: all
+        ChatTests: [test]
+    test:
+      targets:
+        - ChatTests

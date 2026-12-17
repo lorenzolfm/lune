@@ -110,14 +110,16 @@ struct AskView: View {
                 }
             }
             if !place.isTalk || opening != nil {
-                Button("Done") { dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
         .safeAreaInset(edge: .bottom) {
             AskComposer(
                 outbox: outbox,
                 dictation: dictation,
-                resumes: conversation?.resumes() == true,
+                prompt: conversation?.resumes() == true ? "Answer" : "Ask",
                 enabled: asking == nil,
                 typing: $typing,
                 send: send,
