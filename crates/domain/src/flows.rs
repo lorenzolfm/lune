@@ -755,6 +755,7 @@ impl MergeMethod {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSpec {
+    pub effort_override: Option<Effort>,
     pub name: String,
     pub stages: Vec<StageSpec>,
     pub policy: FlowPolicy,
@@ -995,17 +996,21 @@ impl FlowSpec {
     #[must_use]
     pub fn default_spec() -> FlowSpec {
         FlowSpec {
+            effort_override: None,
             name: FLOW_NAME_DEFAULT.to_owned(),
             stages: vec![
                 StageSpec {
+                    effort: None,
                     label: "implement".to_owned(),
                     kind: StageKind::Implement,
                 },
                 StageSpec {
+                    effort: None,
                     label: "review".to_owned(),
                     kind: StageKind::ReviewSkill(default_review_skills()),
                 },
                 StageSpec {
+                    effort: None,
                     label: "land".to_owned(),
                     kind: StageKind::Land,
                 },
@@ -1061,6 +1066,7 @@ impl FlowSpec {
                     "review".to_owned()
                 };
                 let replacement = StageSpec {
+                    effort: None,
                     label,
                     kind: StageKind::ReviewSkill(skills.clone()),
                 };
@@ -1069,7 +1075,10 @@ impl FlowSpec {
                     match &stage.kind {
                         StageKind::ReviewSkill(_) => {
                             if !inserted {
-                                stages.push(replacement.clone());
+                                stages.push(StageSpec {
+                                    effort: stage.effort,
+                                    ..replacement.clone()
+                                });
                                 inserted = true;
                             }
                         }
@@ -1089,6 +1098,7 @@ impl FlowSpec {
             }
         }
         let updated = FlowSpec {
+            effort_override: self.effort_override,
             name: self.name.clone(),
             stages,
             policy: self.policy.clone(),
@@ -1140,6 +1150,9 @@ impl FlowSpec {
                 implement.map_or("implement", |stage| stage.label.as_str()),
             )?;
             stages.push(RunStage {
+                effort: self
+                    .effort_override
+                    .or_else(|| implement.and_then(|stage| stage.effort)),
                 label,
                 kind: RunStageKind::Agent(AgentStage::Implement {
                     prompt,
@@ -1156,6 +1169,7 @@ impl FlowSpec {
                 StageKind::Land => RunStageKind::Land,
             };
             stages.push(RunStage {
+                effort: self.effort_override.or(stage.effort),
                 label: FlowLabel::parse("stage label", &stage.label)?,
                 kind,
             });
@@ -1223,12 +1237,14 @@ pub fn review_stages_for(skills: &ReviewSkills, include_audits: bool) -> Vec<Run
             let label = FlowLabel::parse("stage label", artifact.stage_label())
                 .expect("valid skill name yields valid stage label");
             stages.push(RunStage {
+                effort: None,
                 label,
                 kind: RunStageKind::Review(ReviewStage::Audit(artifact)),
             });
         }
     }
     stages.push(RunStage {
+        effort: None,
         label: FlowLabel::parse("stage label", "triage").expect("built-in stage label"),
         kind: RunStageKind::Review(ReviewStage::Triage),
     });
@@ -1240,6 +1256,7 @@ pub fn review_stages_for(skills: &ReviewSkills, include_audits: bool) -> Vec<Run
 pub fn review_fix_stages() -> Vec<RunStage> {
     let label = FlowLabel::parse("stage label", "fix").expect("built-in stage label");
     vec![RunStage {
+        effort: None,
         label,
         kind: RunStageKind::ReviewFix,
     }]
@@ -1384,8 +1401,90 @@ fn validate_prompt(prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Effort(&'static str);
+
+impl Effort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    const fn levels(harness: FlowHarness) -> &'static [&'static str] {
+        match harness {
+            FlowHarness::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Codex => &[
+                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+            ],
+        }
+    }
+
+    pub fn validate(self, harness: FlowHarness) -> Result<(), String> {
+        let levels = Self::levels(harness);
+        if !levels.contains(&self.0) {
+            return Err(format!(
+                "{} does not support effort {:?}. Choose from {}",
+                harness.program(),
+                self.0,
+                levels.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn args(self, harness: FlowHarness) -> [String; 2] {
+        match harness {
+            FlowHarness::Codex => [
+                "-c".to_owned(),
+                format!("model_reasoning_effort={}", self.0),
+            ],
+            FlowHarness::ClaudeCode | FlowHarness::Antigravity => {
+                ["--effort".to_owned(), self.0.to_owned()]
+            }
+            FlowHarness::Pi => ["--thinking".to_owned(), self.0.to_owned()],
+        }
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        FlowHarness::ALL
+            .into_iter()
+            .flat_map(Self::levels)
+            .find(|&&level| level == raw)
+            .map(|level| Effort(level))
+            .ok_or_else(|| format!("unknown reasoning effort {raw:?}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Effort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_efforts(harness: FlowHarness, stages: &[RunStage]) -> Result<(), String> {
+    for stage in stages {
+        if let Some(effort) = stage.effort {
+            effort
+                .validate(harness)
+                .map_err(|why| format!("stage {}: {why}", stage.label))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     pub label: String,
     pub kind: StageKind,
 }
@@ -1400,6 +1499,8 @@ pub enum StageKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunStage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     pub label: FlowLabel,
     pub kind: RunStageKind,
 }
@@ -1923,6 +2024,7 @@ pub fn start_request(
     flow_name: Option<String>,
     prompt: Option<String>,
     review_skills: &ShipReviewSkills,
+    effort: Option<Effort>,
 ) -> api::StartFlowRequest {
     let entry = match prompt {
         Some(prompt) => api::start_flow_request::Entry::ImplementPrompt(prompt),
@@ -1936,6 +2038,7 @@ pub fn start_request(
         harness: harness.harness().to_api().into(),
         entry: Some(entry),
         review_skills: review_skills.to_api(),
+        effort: effort.map(|level| level.as_str().to_owned()),
     }
 }
 
@@ -5821,6 +5924,7 @@ pub fn step_and_skill(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
+    pub effort: Option<Effort>,
     pub worktree: WorktreeId,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
@@ -6245,6 +6349,7 @@ impl FlowRun {
             FlowEntry::PullRequest => PrOpening::Ready,
         };
         let mut stages = spec.effective_stages(entry)?;
+        validate_efforts(harness, &stages)?;
         let opening = PrOpening::for_run(asked, mode, &stages);
         if let Some(RunStage {
             kind: RunStageKind::Agent(AgentStage::Implement { pr, .. }),
@@ -6555,6 +6660,7 @@ impl FlowRun {
         self.policy.validate(self.flow_name.as_str())?;
         let kind = self.context.kind();
         validate_run_stages(self.flow_name.as_str(), &self.stages, kind)?;
+        validate_efforts(self.harness, &self.stages)?;
         let expected_name = match kind {
             FlowKind::Ship => None,
             FlowKind::Review | FlowKind::ReviewFollowUp => Some(FLOW_NAME_REVIEW),
@@ -7551,6 +7657,7 @@ impl FlowRun {
                 resume_session: self.resume_session().cloned(),
                 controls: self.available_controls(),
                 past_steps: self.past_steps.clone(),
+                effort: stage.effort,
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
             };
@@ -7677,6 +7784,7 @@ impl FlowRun {
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
             past_steps: self.past_steps.clone(),
+            effort: stage.effort,
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
         }
@@ -13285,27 +13393,33 @@ mod tests {
 
     fn three_review_spec() -> FlowSpec {
         FlowSpec {
+            effort_override: None,
             name: "three-review".to_owned(),
             stages: vec![
                 StageSpec {
+                    effort: None,
                     label: "implement".to_owned(),
                     kind: StageKind::Implement,
                 },
                 StageSpec {
+                    effort: None,
                     label: "tigerstyle".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
                 },
                 StageSpec {
+                    effort: None,
                     label: "illegal-states".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill(
                         "make-illegal-states-unrepresentable",
                     )),
                 },
                 StageSpec {
+                    effort: None,
                     label: "thermo-nuclear".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill("thermo-nuclear-review")),
                 },
                 StageSpec {
+                    effort: None,
                     label: "land".to_owned(),
                     kind: StageKind::Land,
                 },
@@ -14214,6 +14328,7 @@ mod tests {
     fn interactive_land_supports_both_stop_ready_and_confirm_merge() {
         let mut stop_spec = FlowSpec::default_spec();
         stop_spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14231,6 +14346,7 @@ mod tests {
 
         let mut confirm_spec = FlowSpec::default_spec();
         confirm_spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14285,6 +14401,7 @@ mod tests {
     fn land_evaluates_all_nine_priority_rules_in_strict_order() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14570,6 +14687,7 @@ mod tests {
     fn merge_race_repolls_once_and_rebases_within_budget() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14622,6 +14740,7 @@ mod tests {
     fn retry_caps_pause_safely_and_daemon_restart_pauses_in_flight() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14915,6 +15034,7 @@ mod tests {
     fn repeated_merge_race_pauses_after_merge_race_repoll_max() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14977,10 +15097,12 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -15009,6 +15131,7 @@ mod tests {
         );
 
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15069,6 +15192,7 @@ mod tests {
     fn unstable_merge_state_without_failing_checks_pauses() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15307,6 +15431,7 @@ mod tests {
         late.insert(
             1,
             RunStage {
+                effort: None,
                 label: FlowLabel::parse("stage label", "implement").unwrap(),
                 kind: RunStageKind::Agent(AgentStage::Implement {
                     prompt: ImplementPrompt::parse("late".to_owned()).unwrap(),
@@ -15403,6 +15528,7 @@ mod tests {
     fn land_only(mode: FlowMode) -> FlowRun {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15427,6 +15553,7 @@ mod tests {
     fn landing_in(registry: &mut FlowRegistry, worktree: u64, mode: FlowMode, head: char) {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15577,6 +15704,7 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         if land_only {
             spec.stages = vec![StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             }];
@@ -18215,6 +18343,7 @@ mod tests {
         run.stages.insert(
             0,
             RunStage {
+                effort: None,
                 label: FlowLabel::parse("stage label", "tigerstyle").unwrap(),
                 kind: RunStageKind::Agent(AgentStage::ReviewSkill(single_review_skill(
                     "tigerstyle",
@@ -19335,6 +19464,7 @@ mod tests {
         assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, FlowKind::Review).is_err());
 
         let triage_only = vec![RunStage {
+            effort: None,
             label: FlowLabel::parse("stage label", "triage").unwrap(),
             kind: RunStageKind::Review(ReviewStage::Triage),
         }];
@@ -19412,6 +19542,40 @@ mod tests {
                 .is_err(),
             "two worktrees cannot concurrently review the same PR head"
         );
+    }
+
+    #[test]
+    fn ship_effort_follows_the_stage_through_skill_selection_and_implicit_implementation() {
+        let mut spec = FlowSpec::default_spec();
+        spec.stages.remove(0);
+        let high = Some("high".parse().unwrap());
+        let low = Some("low".parse().unwrap());
+        spec.stages[0].effort = high;
+        spec.stages[1].effort = low;
+        let mut picked = spec
+            .with_review_skills(&ShipReviewSkills::Selected(single_review_skill(
+                "tigerstyle",
+            )))
+            .unwrap();
+        let entry = FlowEntry::Implement {
+            prompt: "build it".to_owned(),
+            pr: PrOpening::Ready,
+        };
+        let stages = picked.effective_stages(entry.clone()).unwrap();
+        assert_eq!(stages[0].effort, None);
+        assert_eq!(stages[1].effort, high);
+        assert_eq!(stages[2].effort, low);
+        let saved = serde_json::to_value(&stages).unwrap();
+        assert!(saved[0].get("effort").is_none());
+        assert_eq!(
+            serde_json::from_value::<Vec<RunStage>>(saved).unwrap(),
+            stages
+        );
+
+        picked.effort_override = Some("medium".parse().unwrap());
+        for stage in picked.effective_stages(entry).unwrap() {
+            assert_eq!(stage.effort, picked.effort_override);
+        }
     }
 
     #[test]
@@ -20590,6 +20754,7 @@ mod tests {
         let project = ProjectId::of(1).unwrap();
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -20975,6 +21140,7 @@ mod tests {
         let mut cross_reg = FlowRegistry::default();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21179,6 +21345,7 @@ mod tests {
         let project = ProjectId::of(1).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21609,6 +21776,7 @@ mod tests {
     fn push_and_lease_push_wait_out_connection_failures_and_land_with_no_pause() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21765,6 +21933,7 @@ mod tests {
     fn refused_key_stale_lease_and_rejected_push_pause_at_once() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21973,6 +22142,7 @@ mod tests {
         let project = ProjectId::of(7).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -22043,6 +22213,7 @@ mod tests {
         let project = ProjectId::of(9).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];

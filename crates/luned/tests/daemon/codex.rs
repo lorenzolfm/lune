@@ -180,6 +180,7 @@ fn luned_accepts_codex_as_a_flow_harness() {
             mode: api::FlowMode::Unattended.into(),
             harness: harness.into(),
             entry: Some(api::start_flow_request::Entry::PullRequest(())),
+            effort: None,
             review_skills: None,
         };
         owned.block_on(async move {

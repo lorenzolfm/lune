@@ -1301,6 +1301,7 @@ mod tests {
             stage_skill: Some("tigerstyle".to_owned()),
             stage_skills: vec!["tigerstyle".to_owned()],
             status: Some(api::flow_summary::Status::Running(())),
+            effort: None,
             step_limits: None,
             landing: false,
             since_secs: None,

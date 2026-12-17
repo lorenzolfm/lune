@@ -46,11 +46,11 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -131,7 +131,11 @@ lune update [--mux]
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
-  (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
+  (passing `--skills ""` skips the review stage). Both start commands accept
+  `--effort <level>` to override each stage's reasoning effort for this run.
+  Otherwise each stage uses its `effort` in `config.toml` or the harness default.
+  `flow status` shows the current setting, which survives resume and retry.
+  Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
   the branch's pull request open. An unattended `--prompt` flow on a branch

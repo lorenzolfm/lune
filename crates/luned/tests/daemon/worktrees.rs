@@ -603,10 +603,20 @@ fn start_ship_harness_overrides_kept_harness_without_changing_it() {
         said(&started_args(
             host,
             &main,
-            &["start", "#12", "--ship", "--harness", "agy"]
+            &[
+                "start",
+                "#12",
+                "--ship",
+                "--harness",
+                "agy",
+                "--effort",
+                "high"
+            ]
         )),
         shown(&issue)
     );
+    let status = said(&started_args(host, &issue, &["flow", "status"]));
+    assert!(status.contains("effort: high"), "{status}");
     let dir = issue.display().to_string();
     let flow_said = |what: &str| format!("flow {dir}: {what}");
     let log_path = state.join("lune.log");

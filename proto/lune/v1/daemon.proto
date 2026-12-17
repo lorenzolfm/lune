@@ -1822,6 +1822,7 @@ message FlowSummary {
   repeated string stage_skills = 29;
   bool landing = 30;
   optional uint64 since_secs = 31;
+  optional string effort = 33;
   reserved 9, 10, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1851,6 +1852,7 @@ message StartFlowRequest {
     google.protobuf.Empty pull_request = 7;
   }
   optional ReviewSkillSelection review_skills = 8;
+  optional string effort = 9;
 }
 
 message StartReviewFlowRequest {

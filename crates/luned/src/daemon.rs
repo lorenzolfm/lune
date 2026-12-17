@@ -2723,6 +2723,7 @@ impl Daemon for Host {
             harness,
             entry,
             review_skills,
+            effort,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
@@ -2741,6 +2742,15 @@ impl Daemon for Host {
                 return Err(InvalidRequest::new("harness: unknown harness").into());
             }
         };
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let parsed_effort = effort
+            .as_deref()
+            .map(str::parse::<lune_domain::flows::Effort>)
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        if let Some(level) = parsed_effort {
+            level.validate(flow_harness).map_err(InvalidRequest::new)?;
+        }
         let parsed_entry = match &entry {
             Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
                 prompt: prompt.clone(),
@@ -2771,10 +2781,10 @@ impl Daemon for Host {
                     harness,
                     entry,
                     review_skills,
+                    effort,
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
@@ -2789,6 +2799,7 @@ impl Daemon for Host {
                 harness: flow_harness,
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
+                effort: parsed_effort,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -4879,6 +4890,7 @@ mod tests {
                     mode: api::FlowMode::Interactive.into(),
                     harness: api::Harness::ClaudeCode.into(),
                     entry: Some(api::start_flow_request::Entry::PullRequest(())),
+                    effort: None,
                     review_skills: None,
                 }))
                 .await

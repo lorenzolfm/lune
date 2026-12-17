@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
-    CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
+    CI_SETTLE_SECS_DEFAULT, Effort, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
     REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
     STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
@@ -74,6 +74,7 @@ impl Default for ReviewConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
     pub specs: BTreeMap<String, FlowSpec>,
+    errors: BTreeMap<String, String>,
     pub slots: LoadedSlots,
     pub review: ReviewConfig,
     pub warnings: Vec<String>,
@@ -85,6 +86,7 @@ impl Default for LoadedFlows {
         specs.insert(FLOW_NAME_DEFAULT.to_owned(), FlowSpec::default_spec());
         LoadedFlows {
             specs,
+            errors: BTreeMap::new(),
             slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
             review: ReviewConfig::default(),
             warnings: Vec::new(),
@@ -96,6 +98,14 @@ impl LoadedFlows {
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&FlowSpec> {
         self.specs.get(name)
+    }
+
+    pub fn for_start(&self, name: &str) -> Result<&FlowSpec, String> {
+        if let Some(why) = self.errors.get(name) {
+            return Err(format!("flow {name:?}: {why}"));
+        }
+        self.get(name)
+            .ok_or_else(|| format!("unknown flow {name:?}"))
     }
 
     #[must_use]
@@ -272,6 +282,7 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             }
             Err(why) => {
                 push_warning(&mut loaded.warnings, format!("flow {name:?}: {why}"));
+                loaded.errors.insert(name.clone(), why);
             }
         }
     }
@@ -389,6 +400,7 @@ fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
         },
     };
     let spec = FlowSpec {
+        effort_override: None,
         name: name.to_owned(),
         stages,
         policy: FlowPolicy {
@@ -427,6 +439,7 @@ fn parse_stages(value: &Value) -> Result<Vec<StageSpec>, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StageTableOnDisk {
+    effort: Option<Effort>,
     kind: Option<StageKindName>,
     label: Option<String>,
     skill: Option<String>,
@@ -456,10 +469,12 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
     let label = stage.label.as_deref().map(str::trim);
     match (stage.kind, stage.skill, stage.skills) {
         (Some(StageKindName::Implement), None, None) => Ok(StageSpec {
+            effort: stage.effort,
             label: label.unwrap_or("implement").to_owned(),
             kind: StageKind::Implement,
         }),
         (Some(StageKindName::Land), None, None) => Ok(StageSpec {
+            effort: stage.effort,
             label: label.unwrap_or("land").to_owned(),
             kind: StageKind::Land,
         }),
@@ -467,6 +482,7 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
             let skill = parse_config_skill(&skill_raw)?;
             let fallback = default_skill_label(skill.as_str());
             Ok(StageSpec {
+                effort: stage.effort,
                 label: label.unwrap_or(fallback).to_owned(),
                 kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })
@@ -479,6 +495,7 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
                 "review"
             };
             Ok(StageSpec {
+                effort: stage.effort,
                 label: label.unwrap_or(fallback).to_owned(),
                 kind: StageKind::ReviewSkill(skills),
             })
@@ -519,16 +536,19 @@ fn stage_from_shorthand(raw: &str) -> Result<StageSpec, String> {
     let trimmed = raw.trim().trim_start_matches('/');
     match trimmed {
         "implement" => Ok(StageSpec {
+            effort: None,
             label: "implement".to_owned(),
             kind: StageKind::Implement,
         }),
         "land" => Ok(StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }),
         skill => {
             let skill = SkillName::parse(skill)?;
             Ok(StageSpec {
+                effort: None,
                 label: default_skill_label(skill.as_str()).to_owned(),
                 kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })

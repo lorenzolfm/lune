@@ -786,6 +786,7 @@ impl Core {
             mode: mode.into(),
             harness: api::Harness::Unspecified.into(),
             entry: Some(entry),
+            effort: None,
             review_skills: None,
         };
         self.on_runtime(async move {
