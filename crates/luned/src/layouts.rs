@@ -3298,12 +3298,14 @@ impl Layouts {
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
-            CloseTarget::NonTerminal(view) => {
+            CloseTarget::ViewById(view) => {
                 let projects = self.kept().map_err(Failed::NotKept)?;
                 let Some((_, held)) = projects.holding_view(view) else {
                     return Err(Failed::Gone(format!("no layout holds the view {view}")));
                 };
-                if held.terminal().is_some() {
+                if let Some(terminal) = held.terminal()
+                    && !self.is_asleep(terminal.id())
+                {
                     return Err(Failed::Refused(format!(
                         "view {view} is a terminal; close it by its terminal key"
                     )));
@@ -5557,16 +5559,18 @@ impl Layouts {
         self.close_as(view, Recall::Kept)
     }
 
+    fn is_asleep(&self, terminal: TerminalViewId) -> bool {
+        self.sleep_store.contains(terminal.view())
+            && !self.known.contains_key(&terminal)
+            && !self.awaiting.sleeps(terminal)
+    }
+
     fn close_as(&mut self, view: ViewId, recall: Recall) -> Result<Closes, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         match held.terminal().map(Terminal::id) {
-            Some(terminal)
-                if self.sleep_store.contains(view)
-                    && !self.known.contains_key(&terminal)
-                    && !self.awaiting.sleeps(terminal) =>
-            {
+            Some(terminal) if self.is_asleep(terminal) => {
                 self.close_now(view, recall).map(|()| Closes::Now)
             }
             Some(terminal) => self.close_terminal(terminal, recall).map(Closes::Later),

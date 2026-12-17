@@ -186,6 +186,7 @@ pub enum Heeded {
     Followed,
     Edged(Across),
     Sent(WorktreeId),
+    CloseSleeping(ViewId),
     Note(String),
     Copy(Excerpt),
     Emptied,
@@ -827,15 +828,17 @@ impl Layout {
 
     fn closes(&mut self, key: &KeyEvent, input: u64) -> Option<ViewId> {
         assert!(
-            self.welcomes()
-                || self.reviews()
-                || self.showing_findings()
-                || self.showing_dashboard(),
-            "only a welcome, review, findings or dashboard view is closed by its keys"
+            matches!(
+                self.focused_kind(),
+                FocusedKind::Welcome
+                    | FocusedKind::Review { .. }
+                    | FocusedKind::Findings { .. }
+                    | FocusedKind::Dashboard
+                    | FocusedKind::Sleeping
+            ),
+            "only a focused view without a running terminal handles d d"
         );
-        let focused = self
-            .focused()
-            .expect("a welcome, review, findings or dashboard view is focused");
+        let focused = self.focused().expect("the view handling d d is focused");
         let closing = std::mem::replace(&mut self.closing, Closing::Unarmed);
         let pressed = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
         if !pressed || key.code != KeyCode::Char(CLOSE) {
@@ -1880,7 +1883,10 @@ impl Layout {
                 Found::Lost => LOST,
                 Found::Looking => LOOKING,
                 Found::Sleeping { harness } => {
-                    let message = format!("sleeping ({}) — press Enter to wake", harness.program());
+                    let message = format!(
+                        "sleeping ({}) — Enter to wake · d d to close",
+                        harness.program()
+                    );
                     let style = Style::new().fg(moonlight::MUTE);
                     buffer.set_stringn(seen.x, seen.y, &message, usize::from(seen.width), style);
                     continue;
@@ -3362,6 +3368,13 @@ impl Viewed {
                 return (Heeded::Changed, ReviewAction::None);
             }
             return (plain, ReviewAction::None);
+        }
+        if self.layout.focused_kind() == FocusedKind::Sleeping {
+            let heeded = self
+                .layout
+                .closes(key, input)
+                .map_or(plain, Heeded::CloseSleeping);
+            return (heeded, ReviewAction::None);
         }
         if self.layout.welcomes() {
             if let Some(view) = self.layout.closes(key, input) {
@@ -6362,7 +6375,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            rendered.contains("sleeping (claude) — press Enter to wake"),
+            rendered.contains("sleeping (claude) — Enter to wake · d d to close"),
             "rendered:\n{rendered}"
         );
     }

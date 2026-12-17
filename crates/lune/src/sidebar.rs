@@ -4217,7 +4217,7 @@ enum ChordWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closes {
     View(ViewKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
     Worktree(WorktreeId),
 }
 
@@ -4231,9 +4231,11 @@ impl Closable {
     fn of(spot: Spot, focus: &Focus) -> Option<Closable> {
         let closes = match focus {
             Focus::View { view, .. } => Closes::View(view.view()),
-            Focus::NonTerminal { view, .. } => Closes::NonTerminal(*view),
+            Focus::Sleeping { view, .. } | Focus::NonTerminal { view, .. } => {
+                Closes::ViewById(*view)
+            }
             Focus::Worktree { worktree, .. } => Closes::Worktree(worktree.place.worktree),
-            Focus::Machine | Focus::Project(_) | Focus::Sleeping { .. } => return None,
+            Focus::Machine | Focus::Project(_) => return None,
         };
         Some(Closable { spot, closes })
     }
@@ -4245,7 +4247,7 @@ impl Closable {
     fn action(&self) -> Action {
         let scope = match self.closes {
             Closes::View(view) => Scope::View(view),
-            Closes::NonTerminal(view) => Scope::NonTerminal(view),
+            Closes::ViewById(view) => Scope::ViewById(view),
             Closes::Worktree(worktree) => Scope::Worktree(worktree),
         };
         scope.action()
@@ -4275,7 +4277,7 @@ impl Lead {
             Lead::Go => (GO, &GO_KEYS),
             Lead::Fold => (FOLD, &FOLD_KEYS),
             Lead::Close(closable) => match closable.closes {
-                Closes::View(_) | Closes::NonTerminal(_) => (CLOSE, &CLOSE_VIEW_KEYS),
+                Closes::View(_) | Closes::ViewById(_) => (CLOSE, &CLOSE_VIEW_KEYS),
                 Closes::Worktree(_) => (CLOSE, &CLOSE_WORKTREE_KEYS),
             },
             Lead::Yank => (YANK, &YANK_KEYS),
@@ -11085,7 +11087,7 @@ impl SidebarState {
         }
         let act = match scope {
             Scope::View(view) => Act::View(view),
-            Scope::NonTerminal(view) => Act::NonTerminal(view),
+            Scope::ViewById(view) => Act::ViewById(view),
             Scope::Worktree(worktree) => self.worktree_closes(on, worktree)?,
             Scope::Project => self.project_closes(on, listed)?,
         };
@@ -18730,6 +18732,36 @@ mod tests {
             view(3, 0, "/w/a", "nvim src/main.rs"),
         ];
         host(vec![own_session("s", 1, views)], Vec::new())
+    }
+
+    #[test]
+    fn d_d_on_a_sleeping_view_targets_only_that_view() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jd");
+        assert_eq!(lit_view(&sidebar), Some(2));
+        let asked = sidebar.key(&char('d'), moment(160_000));
+        assert_eq!(asked, close_here(Act::ViewById(view_id_in(1, 2)), 1));
+
+        sidebar.hear(lost(three_views(), 1, 2));
+        assert_eq!(lit_view(&sidebar), Some(3));
+    }
+
+    #[test]
+    fn d_d_on_a_folded_worktree_includes_sleeping_views_in_the_seen_set() {
+        let mut sidebar = fresh();
+        sidebar.hear(asleep(three_views(), 1, 2));
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.light(Spot::Local(own_view_of("s", 1, 1)));
+        type_in(&mut sidebar, "jhd");
+        let act = Act::Worktree {
+            worktree: tab_of(1, 0),
+            views: vec![terminal_key(1, 1), terminal_key(1, 3)],
+            seen: vec![view_id_in(1, 1), view_id_in(1, 2), view_id_in(1, 3)],
+        };
+        assert_eq!(sidebar.key(&char('d'), moment(160_000)), close_here(act, 1));
     }
 
     #[test]
@@ -29543,7 +29575,7 @@ mod tests {
             sidebar.key(&char('d'), moment(160_050)),
             Asked::Close {
                 on: Machine::Local,
-                act: Act::NonTerminal(review_id),
+                act: Act::ViewById(review_id),
                 ticket: 2,
             },
             "d d closes a review view without prompting even when a sibling agent is working"

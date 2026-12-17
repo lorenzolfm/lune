@@ -2222,14 +2222,14 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
 #[derive(Clone, Copy)]
 enum CloseViewOffer<'t> {
     Terminal(ViewAt<'t>),
-    NonTerminal(&'t Listed, ViewId),
+    ViewById(&'t Listed, ViewId),
 }
 
 impl<'t> CloseViewOffer<'t> {
     fn into_scope(self) -> (&'t Listed, Scope) {
         match self {
             CloseViewOffer::Terminal(at) => (at.listed(), Scope::View(at.view_key())),
-            CloseViewOffer::NonTerminal(listed, view) => (listed, Scope::NonTerminal(view)),
+            CloseViewOffer::ViewById(listed, view) => (listed, Scope::ViewById(view)),
         }
     }
 }
@@ -2656,13 +2656,11 @@ impl Context {
                 Focus::View { worktree, view, .. } => {
                     Offer::CloseView(CloseViewOffer::Terminal(ViewAt { worktree, view }))
                 }
-                Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
-                    CloseViewOffer::NonTerminal(worktree.place.project.listed(), *view),
+                Focus::Sleeping { worktree, view, .. }
+                | Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
+                    CloseViewOffer::ViewById(worktree.place.project.listed(), *view),
                 ),
-                Focus::Machine
-                | Focus::Project(_)
-                | Focus::Worktree { .. }
-                | Focus::Sleeping { .. } => return None,
+                Focus::Machine | Focus::Project(_) | Focus::Worktree { .. } => return None,
             },
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
