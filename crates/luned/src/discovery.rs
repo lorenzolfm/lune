@@ -275,7 +275,7 @@ mod tests {
 
     use super::*;
     use crate::custom_agents::parse_agents_toml;
-    use crate::process::{AgentId, AgentPid, Found, Id, Mine};
+    use crate::process::{AgentPid, Found, Id, Mine};
     use crate::statuses::ActiveStatus;
     use crate::statuses::tests::decided;
 
@@ -385,6 +385,8 @@ program = "aider"
     fn wrapped_codex_resolves_thread_with_single_scan_call() {
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::{Command, Stdio};
+
+        use crate::process::AgentId;
 
         let home = tempfile::tempdir().unwrap();
         let codex = home.path().canonicalize().unwrap();
