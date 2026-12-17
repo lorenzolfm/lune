@@ -211,7 +211,7 @@ in
 {
   name = "ios";
   usage = "[build|run|phone|clean|fmt]";
-  help = "the iPhone app, on a Mac with Xcode ${xcode.xcodeVersion}: build for the simulator (the default), run it on this checkout's simulator, phone to install it on the paired iPhone (LUNE_TEAM names the signing team, LUNE_PHONE the device when more than one is paired), clean to drop ios/build and the simulator, fmt to format the Swift (on Linux too)";
+  help = "the iPhone app, on a Mac with Xcode ${xcode.xcodeVersion} or a later release of its major version: build for the simulator (the default), run it on this checkout's simulator, phone to install it on the paired iPhone (LUNE_TEAM names the signing team, LUNE_PHONE the device when more than one is paired), clean to drop ios/build and the simulator, fmt to format the Swift (on Linux too)";
   tools = [
     pkgs.git
     pkgs.findutils

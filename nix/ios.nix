@@ -1,6 +1,8 @@
 { pkgs }:
 let
   xcodeVersion = "27.2";
+  xcodeMajor = builtins.elemAt (builtins.splitVersion xcodeVersion) 0;
+  xcodeMinor = builtins.elemAt (builtins.splitVersion xcodeVersion) 1;
   deviceType = "com.apple.CoreSimulator.SimDeviceType.iPhone-17";
 
   system =
@@ -33,8 +35,8 @@ let
         exit 2
       fi
       version="$(printf '%s\n' "$output" | sed -n '/^Xcode /{s///p;q}')"
-      if [ "$version" != ${xcodeVersion} ]; then
-        echo "dev ios: this is Xcode ''${version:-of no version}, and lune's app is built with ${xcodeVersion}: select that one with xcode-select --switch, or name it in DEVELOPER_DIR" >&2
+      if ! [[ "$version" =~ ^${xcodeMajor}\.([0-9]+)(\.[0-9]+)*$ ]] || ((10#''${BASH_REMATCH[1]} < ${xcodeMinor})); then
+        echo "dev ios: this is Xcode ''${version:-of no version}, and lune's app is built with ${xcodeVersion} or a later ${xcodeMajor}: select one with xcode-select --switch, or name it in DEVELOPER_DIR" >&2
         exit 2
       fi
     '';
