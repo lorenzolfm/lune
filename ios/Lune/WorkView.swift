@@ -24,7 +24,7 @@ struct WorkView: View {
                             Marking(
                                 number: issue.number,
                                 title: issue.title,
-                                subtitle: "",
+                                subtitle: nil,
                                 badges: issue.badges,
                                 marked: marks(\.issues)
                             )
@@ -87,7 +87,8 @@ struct WorkView: View {
         }
         .safeAreaInset(edge: .bottom) {
             TackleBar(selectedCount: listing?.selectedCount ?? 0) {
-                tackling = listing?.marked
+                guard let marked = listing?.marked else { return }
+                tackling = marked
             }
         }
         .navigationDestination(item: $tackling) { marked in
@@ -123,6 +124,12 @@ private struct TackleBar: View {
     let selectedCount: Int
     let action: () -> Void
 
+    init(selectedCount: Int, action: @escaping () -> Void) {
+        precondition(selectedCount >= 0, "selected count must be non-negative")
+        self.selectedCount = selectedCount
+        self.action = action
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Button(action: action) {
@@ -152,8 +159,9 @@ private struct Listing {
 
     var selectedCount: Int { issues.count + pulls.count }
 
-    var marked: Marked {
-        Marked(
+    var marked: Marked? {
+        guard selectedCount > 0 else { return nil }
+        return Marked(
             issues: issues.sorted { $0.raw() < $1.raw() },
             pulls: pulls.sorted { $0.raw() < $1.raw() })
     }
@@ -168,6 +176,7 @@ extension PullNumber: WorkItemNumber {}
 
 extension Marked {
     fileprivate var asked: String {
+        precondition(!issues.isEmpty || !pulls.isEmpty, "tackle requires at least one item")
         let named = issues.map { $0.label() } + pulls.map { $0.label() }
         return "Tackle \(named.joined(separator: ", "))"
     }
@@ -237,7 +246,7 @@ extension Pull {
 private struct Marking<Number: WorkItemNumber>: View {
     let number: Number
     let title: String
-    let subtitle: String
+    let subtitle: String?
     let badges: [WorkBadge]
     @Binding var marked: Set<Number>
 
@@ -256,10 +265,13 @@ private struct Marking<Number: WorkItemNumber>: View {
                         Text(number.label())
                             .font(.subheadline.monospaced())
                             .foregroundStyle(Palette.mute)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text(title)
                             .foregroundStyle(Palette.text)
+                            .multilineTextAlignment(.leading)
                     }
-                    if !subtitle.isEmpty {
+                    if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(Palette.mute)
@@ -291,32 +303,20 @@ private struct Marking<Number: WorkItemNumber>: View {
 private struct BadgeWrapLayout: Layout {
     let spacing: CGFloat
 
+    init(spacing: CGFloat) {
+        precondition(spacing >= 0, "badge wrap spacing must be non-negative")
+        self.spacing = spacing
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
         cache: inout ()
     ) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var lineWidth: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var totalHeight: CGFloat = 0
-        var maxLineWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if lineWidth > 0, lineWidth + spacing + size.width > maxWidth {
-                totalHeight += lineHeight + spacing
-                maxLineWidth = max(maxLineWidth, lineWidth)
-                lineWidth = size.width
-                lineHeight = size.height
-            } else {
-                lineWidth = lineWidth == 0 ? size.width : lineWidth + spacing + size.width
-                lineHeight = max(lineHeight, size.height)
-            }
-        }
-        maxLineWidth = max(maxLineWidth, lineWidth)
-        totalHeight += lineHeight
-        return CGSize(width: maxLineWidth, height: totalHeight)
+        let arranged = arrange(subviews: subviews, proposedWidth: proposal.width)
+        assert(arranged.size.width >= 0, "badge wrap width must be non-negative")
+        assert(arranged.size.height >= 0, "badge wrap height must be non-negative")
+        return arranged.size
     }
 
     func placeSubviews(
@@ -325,23 +325,45 @@ private struct BadgeWrapLayout: Layout {
         subviews: Subviews,
         cache: inout ()
     ) {
-        var originX = bounds.minX
-        var originY = bounds.minY
+        let arranged = arrange(subviews: subviews, proposedWidth: bounds.width)
+        assert(arranged.frames.count == subviews.count, "every badge must receive a frame")
+        for (subview, frame) in zip(subviews, arranged.frames) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func arrange(
+        subviews: Subviews,
+        proposedWidth: CGFloat?
+    ) -> (frames: [CGRect], size: CGSize) {
+        let maxWidth = proposedWidth ?? .infinity
+        let itemProposal = ProposedViewSize(width: proposedWidth, height: nil)
+        var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+        var lineWidth: CGFloat = 0
         var lineHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
 
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if originX > bounds.minX, originX + size.width > bounds.maxX {
-                originX = bounds.minX
-                originY += lineHeight + spacing
+            let size = subview.sizeThatFits(itemProposal)
+            if lineWidth > 0, lineWidth + spacing + size.width > maxWidth {
+                totalHeight += lineHeight + spacing
+                maxLineWidth = max(maxLineWidth, lineWidth)
+                lineWidth = 0
                 lineHeight = 0
             }
-            subview.place(
-                at: CGPoint(x: originX, y: originY),
-                proposal: ProposedViewSize(size)
-            )
-            originX += size.width + spacing
+            let originX = lineWidth == 0 ? 0 : lineWidth + spacing
+            frames.append(CGRect(origin: CGPoint(x: originX, y: totalHeight), size: size))
+            lineWidth = originX + size.width
             lineHeight = max(lineHeight, size.height)
         }
+        maxLineWidth = max(maxLineWidth, lineWidth)
+        totalHeight += lineHeight
+        let width = proposedWidth.map { min(maxLineWidth, $0) } ?? maxLineWidth
+        return (frames, CGSize(width: max(0, width), height: max(0, totalHeight)))
     }
 }

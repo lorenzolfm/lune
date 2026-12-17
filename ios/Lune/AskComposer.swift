@@ -1,26 +1,148 @@
+import Foundation
+import LunePhone
 import SwiftUI
 
+enum BriefStatus: Equatable {
+    case empty
+    case loading(existing: String?)
+    case preparing
+    case ready(String, preparing: Bool)
+    case failed(existing: String?, message: String)
+
+    var text: String? {
+        switch self {
+        case .empty, .preparing: nil
+        case .loading(let existing), .failed(let existing, _): existing
+        case .ready(let text, _): text
+        }
+    }
+
+    var isPreparing: Bool {
+        switch self {
+        case .preparing: true
+        case .ready(_, let preparing): preparing
+        case .empty, .loading, .failed: false
+        }
+    }
+
+    var isEmpty: Bool {
+        self == .empty
+    }
+
+    static func loaded(from brief: TalkBrief) -> BriefStatus {
+        if let text = brief.brief, !text.isEmpty {
+            return .ready(text, preparing: brief.preparing)
+        }
+        return brief.preparing ? .preparing : .empty
+    }
+}
+
+struct TalkBriefContent: View {
+    let status: BriefStatus
+    let retry: () -> Void
+
+    var body: some View {
+        if let text = status.text {
+            Section {
+                Text(LocalizedStringKey(text)).textSelection(.enabled)
+            } header: {
+                Text("Brief").textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+            }
+        }
+        switch status {
+        case .empty:
+            EmptyView()
+        case .loading:
+            LabeledProgressView("Loading brief…")
+                .foregroundStyle(Palette.mute)
+        case .preparing, .ready(_, preparing: true):
+            LabeledProgressView("Preparing brief…")
+                .foregroundStyle(Palette.mute)
+        case .ready(_, preparing: false):
+            EmptyView()
+        case .failed(_, let message):
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    ErrorNotice(message)
+                    Button("Retry", systemImage: "arrow.clockwise", action: retry)
+                        .touchTarget()
+                }
+            }
+        }
+    }
+}
+
+struct AskTurn: Identifiable {
+    let id = UUID()
+    let words: String
+    var steps: [Step] = []
+    var failed: String?
+}
+
+struct TurnSection: View {
+    let turn: AskTurn
+
+    var body: some View {
+        Section {
+            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
+                StepRow(step: step)
+            }
+            if let failed = turn.failed {
+                ErrorNotice(failed)
+            }
+        } header: {
+            Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
+        }
+    }
+}
+
+private struct StepRow: View {
+    let step: Step
+
+    var body: some View {
+        switch step {
+        case .said(let text):
+            Text(LocalizedStringKey(text)).textSelection(.enabled)
+        case .ran(_, let command):
+            Text("$ \(command)")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(Palette.mute)
+        case .denied:
+            ErrorNotice("A command was denied").font(.caption)
+        }
+    }
+}
+
 struct TalkHostMenu: View {
-    let hosts: [String]
-    let current: String?
+    let machines: [String]
+    let current: String
     let select: (String) -> Void
+
+    init(machines: [String], current: String, select: @escaping (String) -> Void) {
+        precondition(machines.count > 1, "talk host menu requires multiple machines")
+        precondition(
+            machines.contains(current), "current machine must be among available machines")
+        self.machines = machines
+        self.current = current
+        self.select = select
+    }
 
     var body: some View {
         Menu {
             Picker(
                 "Machine",
                 selection: Binding(
-                    get: { current ?? "" },
+                    get: { current },
                     set: { select($0) }
                 )
             ) {
-                ForEach(hosts, id: \.self) { host in
-                    Text(host).tag(host)
+                ForEach(machines, id: \.self) { machine in
+                    Text(machine).tag(machine)
                 }
             }
         } label: {
             HStack(spacing: 4) {
-                Text(current ?? "Machine")
+                Text(current)
                     .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
@@ -29,7 +151,8 @@ struct TalkHostMenu: View {
             .font(.subheadline.weight(.medium))
             .touchTarget()
         }
-        .accessibilityLabel("Select machine, current \(current ?? "none")")
+        .accessibilityLabel("Machine")
+        .accessibilityValue(Text(verbatim: current))
     }
 }
 
@@ -46,10 +169,7 @@ struct AskComposer: View {
         VStack(alignment: .leading, spacing: 8) {
             OutboxNote(outbox: outbox, enabled: enabled, retry: send)
             if let notice = dictation.notice {
-                Label(notice, systemImage: "mic.slash")
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .accessibilityElement(children: .combine)
+                dictationNotice(notice)
             }
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
@@ -88,7 +208,7 @@ struct AskComposer: View {
                     .foregroundStyle(dictation.isActive ? Palette.red : Palette.accent)
                     .touchTarget()
                 }
-                .disabled(outbox.locked || !enabled)
+                .disabled(!dictation.isActive && (outbox.locked || !enabled))
                 .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
                 SendButton(
                     title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
@@ -106,5 +226,23 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.surface)
+    }
+
+    private func dictationNotice(_ notice: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Label(notice, systemImage: "mic.slash")
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+            Spacer()
+            Button {
+                dictation.clearNotice()
+            } label: {
+                Label("Dismiss notice", systemImage: "xmark")
+                    .labelStyle(.iconOnly)
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                    .touchTarget()
+            }
+        }
     }
 }
