@@ -10,7 +10,9 @@ use lune_protocol::forwards::{
 };
 use luned::Destination;
 use luned::api::ActiveForward;
-use luned::forwards::{CloseTarget, ForwardEntry, ForwardHealth, OpenSpec, OpenedForward};
+use luned::forwards::{
+    CloseTarget, ForwardEntry, ForwardHealth, ForwardReason, OpenSpec, OpenedForward,
+};
 use luned::log;
 use luned::ports::ListeningPort;
 use ratatui::buffer::Buffer;
@@ -201,7 +203,7 @@ impl SelectedRemotes {
 enum PortsState {
     Loading(FetchToken),
     Loaded(Vec<ListeningPort>),
-    Failed(String),
+    Failed(ForwardReason),
 }
 
 #[derive(Clone, Debug)]
@@ -344,7 +346,11 @@ impl ForwardsModal {
                 assert!(list.len() <= LISTENING_PORTS_MAX);
                 PortsState::Loaded(list)
             }
-            Err(why) => PortsState::Failed(why),
+            Err(why) => PortsState::Failed(
+                ForwardReason::clean(&why)
+                    .or_else(|| ForwardReason::clean("unknown error"))
+                    .expect("non-empty fallback"),
+            ),
         };
         let row_count = self.rows().len();
         self.clamp_cursor_to(row_count);
@@ -920,19 +926,19 @@ fn render_row(row: &Row, selected: bool) -> Line<'static> {
                 forward.local_port
             );
             let remote = forward.remote_label();
-            let (glyph, glyph_style, status_span) = match forward.health {
+            let (glyph, glyph_style, status_span) = match &forward.health {
                 ForwardHealth::Healthy => ("⇄ ", accent, None),
-                ForwardHealth::Disconnected => {
+                ForwardHealth::Disconnected(reason) => {
                     let warn = base.fg(WAITING).add_modifier(Modifier::BOLD);
-                    let text = match forward.error.as_ref() {
+                    let text = match reason {
                         Some(why) => format!("  disconnected: {why}"),
                         None => "  disconnected".to_owned(),
                     };
                     ("⚠ ", warn, Some(Span::styled(text, base.fg(WAITING))))
                 }
-                ForwardHealth::Error => {
+                ForwardHealth::Error(reason) => {
                     let err = base.fg(ERROR).add_modifier(Modifier::BOLD);
-                    let text = match forward.error.as_ref() {
+                    let text = match reason {
                         Some(why) => format!("  error: {why}"),
                         None => "  error".to_owned(),
                     };
@@ -1122,7 +1128,6 @@ mod tests {
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
                 health: ForwardHealth::Healthy,
-                error: None,
             }],
         )
         .unwrap();
@@ -1297,7 +1302,6 @@ mod tests {
                 process_name: None,
                 terminal: None,
                 health: ForwardHealth::Healthy,
-                error: None,
             },
             already_open: false,
         };
@@ -1429,7 +1433,6 @@ mod tests {
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
                 health: ForwardHealth::Healthy,
-                error: None,
             }],
         )
         .unwrap();
@@ -1508,7 +1511,6 @@ mod tests {
                 process_name: SafeLabel::clean("node"),
                 terminal: None,
                 health: ForwardHealth::Healthy,
-                error: None,
             }],
         )
         .unwrap();
@@ -1680,8 +1682,7 @@ mod tests {
                     remote_port: Port::new(3000).unwrap(),
                     process_name: SafeLabel::clean("node"),
                     terminal: None,
-                    health: ForwardHealth::Disconnected,
-                    error: lune_protocol::said::Said::new("ssh lost".to_owned()),
+                    health: ForwardHealth::Disconnected(ForwardReason::clean("ssh lost")),
                 },
                 ForwardEntry {
                     id: ForwardId::new(2).unwrap(),
@@ -1692,8 +1693,7 @@ mod tests {
                     remote_port: Port::new(5173).unwrap(),
                     process_name: SafeLabel::clean("vite"),
                     terminal: None,
-                    health: ForwardHealth::Error,
-                    error: lune_protocol::said::Said::new("connection refused".to_owned()),
+                    health: ForwardHealth::Error(ForwardReason::clean("connection refused")),
                 },
             ],
         )

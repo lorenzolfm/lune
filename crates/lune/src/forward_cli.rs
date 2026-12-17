@@ -450,13 +450,13 @@ fn format_active_row(forward: &ForwardEntry) -> String {
         }
         None => format!("{}  {url} -> {target}", forward.destination),
     };
-    match forward.health {
+    match &forward.health {
         ForwardHealth::Healthy => base,
-        ForwardHealth::Disconnected => match forward.error.as_ref() {
+        ForwardHealth::Disconnected(reason) => match reason {
             Some(why) => format!("{base}  [disconnected: {why}]"),
             None => format!("{base}  [disconnected]"),
         },
-        ForwardHealth::Error => match forward.error.as_ref() {
+        ForwardHealth::Error(reason) => match reason {
             Some(why) => format!("{base}  [error: {why}]"),
             None => format!("{base}  [error]"),
         },
@@ -536,7 +536,6 @@ mod tests {
             process_name: SafeLabel::clean("node"),
             terminal: None,
             health: ForwardHealth::Healthy,
-            error: None,
         };
         assert_eq!(
             format_active_row(&forward),
@@ -544,8 +543,9 @@ mod tests {
         );
 
         let disconnected = ForwardEntry {
-            health: ForwardHealth::Disconnected,
-            error: lune_protocol::said::Said::new("tunnel stream closed".to_owned()),
+            health: ForwardHealth::Disconnected(luned::forwards::ForwardReason::clean(
+                "tunnel stream closed",
+            )),
             ..forward.clone()
         };
         assert_eq!(
@@ -554,8 +554,9 @@ mod tests {
         );
 
         let errored = ForwardEntry {
-            health: ForwardHealth::Error,
-            error: lune_protocol::said::Said::new("connection refused".to_owned()),
+            health: ForwardHealth::Error(luned::forwards::ForwardReason::clean(
+                "connection refused",
+            )),
             ..forward.clone()
         };
         assert_eq!(

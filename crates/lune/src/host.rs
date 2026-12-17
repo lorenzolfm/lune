@@ -2940,7 +2940,6 @@ pub struct App {
     luned: Option<RuntimeFolder>,
     configured_remotes: HashSet<Destination>,
     active_forwards: Vec<luned::forwards::ForwardEntry>,
-    notified_forward_health: HashMap<luned::forwards::ForwardId, luned::forwards::ForwardHealth>,
     sidebar: Sidebar,
     frame: Rect,
     width: Width,
@@ -5174,7 +5173,6 @@ impl App {
             luned,
             configured_remotes: HashSet::new(),
             active_forwards: Vec::new(),
-            notified_forward_health: HashMap::new(),
             sidebar,
             frame,
             width,
@@ -7467,7 +7465,9 @@ impl App {
                 .active_forwards
                 .iter()
                 .filter(|forward| forward.destination == *destination)
-                .map(|forward| statusbar::ForwardBadge::new(forward.local_port, forward.health))
+                .map(|forward| {
+                    statusbar::ForwardBadge::new(forward.local_port, forward.health.clone())
+                })
                 .collect();
         }
         snapshot
@@ -7476,35 +7476,19 @@ impl App {
     fn notify_forward_health_transitions(&mut self, previous: &[luned::forwards::ForwardEntry]) {
         use luned::forwards::ForwardHealth;
 
-        let active_ids: HashSet<luned::forwards::ForwardId> = self
-            .active_forwards
-            .iter()
-            .map(|forward| forward.id)
-            .collect();
-        self.notified_forward_health
-            .retain(|id, _| active_ids.contains(id));
-
         for forward in &self.active_forwards {
-            if forward.health == ForwardHealth::Healthy {
-                self.notified_forward_health.remove(&forward.id);
-                continue;
-            }
-            let previous_health = previous
-                .iter()
-                .find(|entry| entry.id == forward.id)
-                .map_or(ForwardHealth::Healthy, |entry| entry.health);
-            if previous_health != ForwardHealth::Healthy {
-                continue;
-            }
-            if self.notified_forward_health.get(&forward.id) == Some(&forward.health) {
-                continue;
-            }
             let (level, state_label) = match forward.health {
-                ForwardHealth::Disconnected => (Level::Warn, "disconnected"),
-                ForwardHealth::Error => (Level::Error, "failed"),
+                ForwardHealth::Disconnected(_) => (Level::Warn, "disconnected"),
+                ForwardHealth::Error(_) => (Level::Error, "failed"),
                 ForwardHealth::Healthy => continue,
             };
-            let message = match forward.error.as_ref() {
+            if previous
+                .iter()
+                .any(|entry| entry.id == forward.id && entry.health != ForwardHealth::Healthy)
+            {
+                continue;
+            }
+            let message = match forward.health.reason() {
                 Some(why) => format!(
                     "forward {} :{} {state_label}: {why}",
                     forward.destination, forward.local_port
@@ -7515,8 +7499,6 @@ impl App {
                 ),
             };
             self.sidebar.notify(level, message);
-            self.notified_forward_health
-                .insert(forward.id, forward.health);
         }
     }
 

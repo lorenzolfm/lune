@@ -4968,7 +4968,6 @@ osc_7501_app = "opencode"
             process_name: None,
             terminal: None,
             health: crate::forwards::ForwardHealth::Healthy,
-            error: None,
         };
         core.send(Command::Forwards(ForwardsSnapshot::new(
             ForwardsRevision::new(2).unwrap(),

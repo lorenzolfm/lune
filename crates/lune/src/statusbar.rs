@@ -289,7 +289,7 @@ impl BarFocus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardBadge {
     pub port: Port,
     pub health: ForwardHealth,
@@ -1169,13 +1169,13 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
     let colour = if snapshot
         .forwards
         .iter()
-        .any(|forward| forward.health == ForwardHealth::Error)
+        .any(|forward| matches!(forward.health, ForwardHealth::Error(_)))
     {
         ERROR
     } else if snapshot
         .forwards
         .iter()
-        .any(|forward| forward.health == ForwardHealth::Disconnected)
+        .any(|forward| matches!(forward.health, ForwardHealth::Disconnected(_)))
     {
         sidebar::WAITING
     } else {
@@ -2654,7 +2654,7 @@ mod tests {
             machine: Some("vps".to_owned()),
             forwards: vec![ForwardBadge::new(
                 Port::new(3000).unwrap(),
-                ForwardHealth::Disconnected,
+                ForwardHealth::Disconnected(None),
             )],
             ..Snapshot::default()
         };
@@ -2668,8 +2668,8 @@ mod tests {
         let errored = Snapshot {
             machine: Some("vps".to_owned()),
             forwards: vec![
-                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Disconnected),
-                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Error),
+                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Disconnected(None)),
+                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Error(None)),
             ],
             ..Snapshot::default()
         };
