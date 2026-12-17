@@ -11,7 +11,7 @@
   --border-interactive: #7c77a3;
 
   --ink-deep: #14131e;
-  --header-bg: rgba(28, 27, 41, 0.86);
+  --header-bg: rgba(28, 27, 41, 0.92);
   --header-border: rgba(76, 72, 106, 0.35);
   --frame-border: var(--raised);
   --brand-icon-border: transparent;
@@ -36,7 +36,7 @@
     --border-interactive: #7c77a3;
 
     --ink-deep: #1c1b29;
-    --header-bg: rgba(248, 247, 252, 0.86);
+    --header-bg: rgba(248, 247, 252, 0.92);
     --header-border: rgba(212, 208, 230, 0.85);
     --frame-border: rgba(28, 27, 41, 0.14);
     --brand-icon-border: rgba(28, 27, 41, 0.16);
