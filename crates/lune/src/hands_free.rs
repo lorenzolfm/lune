@@ -72,12 +72,24 @@ impl Talking {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Hush,
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heard {
     Nothing,
     Send(String),
     Hush,
     Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlMatch {
+    Exact,
+    Suffix,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,32 +194,38 @@ impl Loop {
         next != stage
     }
 
-    pub fn hearing(&mut self, said: &str, mic: Mic) -> Heard {
+    #[must_use]
+    pub fn hearing(&mut self, said: &str, mic: Mic) -> Option<Control> {
         assert_ne!(mic, Mic::Closed, "only an open mic hears");
         if self.stage.is_none() || mic != Mic::Controls {
-            return Heard::Nothing;
+            return None;
         }
-        match control(said, mic) {
-            Some(Heard::Off) => {
-                self.stage = None;
-                Heard::Off
-            }
-            Some(heard) => heard,
-            None => Heard::Nothing,
+        let heard = control(said, ControlMatch::Suffix);
+        if heard == Some(Control::Off) {
+            self.stage = None;
+            assert!(!self.on());
         }
+        heard
     }
 
+    #[must_use]
     pub fn heard(&mut self, said: &str, mic: Mic) -> Heard {
         assert_ne!(mic, Mic::Closed, "only an open mic hears");
         if self.stage.is_none() {
             return Heard::Nothing;
         }
-        match control(said, mic) {
-            Some(Heard::Off) => {
+        let mode = match mic {
+            Mic::Turn => ControlMatch::Exact,
+            Mic::Controls | Mic::Over => ControlMatch::Suffix,
+            Mic::Closed => unreachable!("only an open mic hears"),
+        };
+        match control(said, mode) {
+            Some(Control::Off) => {
                 self.stage = None;
+                assert!(!self.on());
                 return Heard::Off;
             }
-            Some(control) => return control,
+            Some(Control::Hush) => return Heard::Hush,
             None => {}
         }
         let said = said.trim();
@@ -233,27 +251,26 @@ impl Loop {
     }
 }
 
-fn control(said: &str, mic: Mic) -> Option<Heard> {
+fn control(said: &str, mode: ControlMatch) -> Option<Control> {
     let lowered: String = said
         .chars()
         .flat_map(char::to_lowercase)
         .map(|c| if c.is_alphanumeric() { c } else { ' ' })
         .collect();
     let words: Vec<&str> = lowered.split_whitespace().collect();
-    match mic {
-        Mic::Closed => None,
-        Mic::Turn => match words.as_slice() {
+    match mode {
+        ControlMatch::Exact => match words.as_slice() {
             ["stop", "listening"] | ["hands", "free", "off"] | ["handsfree", "off"] => {
-                Some(Heard::Off)
+                Some(Control::Off)
             }
-            ["stop" | "quiet"] => Some(Heard::Hush),
+            ["stop" | "quiet"] => Some(Control::Hush),
             _ => None,
         },
-        Mic::Controls | Mic::Over => match words.as_slice() {
+        ControlMatch::Suffix => match words.as_slice() {
             [.., "stop", "listening"] | [.., "hands", "free", "off"] | [.., "handsfree", "off"] => {
-                Some(Heard::Off)
+                Some(Control::Off)
             }
-            [.., "stop" | "quiet"] => Some(Heard::Hush),
+            [.., "stop" | "quiet"] => Some(Control::Hush),
             _ => None,
         },
     }
@@ -446,15 +463,16 @@ mod tests {
             "Stop.",
             "Quiet",
         ] {
-            assert_eq!(talk.hearing(said, Mic::Controls), Heard::Hush, "{said}");
+            assert_eq!(
+                talk.hearing(said, Mic::Controls),
+                Some(Control::Hush),
+                "{said}"
+            );
             assert_eq!(talk.heard(said, Mic::Controls), Heard::Hush, "{said}");
             assert!(talk.on());
         }
-        assert_eq!(
-            talk.hearing("Two PRs need you.", Mic::Controls),
-            Heard::Nothing
-        );
-        assert_eq!(talk.hearing("Stop the flow", Mic::Controls), Heard::Nothing);
+        assert_eq!(talk.hearing("Two PRs need you.", Mic::Controls), None);
+        assert_eq!(talk.hearing("Stop the flow", Mic::Controls), None);
         for said in [
             "Two PRs need you. Stop listening.",
             "echoed answer hands-free off",
@@ -462,7 +480,11 @@ mod tests {
         ] {
             let mut talk = listening();
             assert!(talk.seen(true, Talking::Ended, Instant::now()));
-            assert_eq!(talk.hearing(said, Mic::Controls), Heard::Off, "{said}");
+            assert_eq!(
+                talk.hearing(said, Mic::Controls),
+                Some(Control::Off),
+                "{said}"
+            );
             assert!(!talk.on());
             assert_eq!(talk.mic(false), Mic::Closed);
         }
@@ -470,12 +492,12 @@ mod tests {
         let mut talk = listening();
         assert_eq!(
             talk.hearing("Stop", Mic::Turn),
-            Heard::Nothing,
+            None,
             "partial words during a turn never trigger controls"
         );
         assert_eq!(
             talk.hearing("Stop listening", Mic::Turn),
-            Heard::Nothing,
+            None,
             "partial words during a turn never turn hands-free off"
         );
         assert_eq!(

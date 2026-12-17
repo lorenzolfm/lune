@@ -482,8 +482,10 @@ const _: () = {
         index += 1;
     }
     assert!(FitTier::NoContext.show_lock_hint());
+    assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
+    assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
 };

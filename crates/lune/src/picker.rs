@@ -4694,11 +4694,11 @@ impl Picker {
                 })
                 .collect();
         };
-        let mut found: Vec<(Tier, Fit, Row)> = fitting
+        let mut found: Vec<(Tier, HitKind, Fit, Row)> = fitting
             .into_iter()
             .filter_map(|action| found_action(finder, action, &self.palette.context))
             .collect();
-        found.sort_by_key(|(tier, fit, _)| (*tier, Reverse(*fit)));
+        found.sort_by_key(|(tier, kind, fit, _)| (*tier, *kind, Reverse(*fit)));
         found.into_iter().map(|(.., row)| row).collect()
     }
 
@@ -6573,12 +6573,15 @@ enum DomainHit {
     Sub(Tier),
 }
 
-fn titled(action: Action, context: &menu::Context) -> String {
-    let name = context.action_label(action);
+fn titled_name(name: &str) -> String {
     let mut chars = name.chars();
     chars
         .next()
         .map_or_default(|first| first.to_uppercase().chain(chars).collect())
+}
+
+fn titled(action: Action, context: &menu::Context) -> String {
+    titled_name(context.action_label(action))
 }
 
 fn tier(finder: &Finder, text: &str, own: Option<&str>) -> Option<(Tier, Fit, Vec<usize>)> {
@@ -6605,6 +6608,12 @@ fn tier_of(finder: &Finder, text: &str, own: Option<&str>) -> Tier {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HitKind {
+    Name,
+    Keyword,
+}
+
 enum ActionHit {
     Name {
         title: String,
@@ -6617,6 +6626,15 @@ enum ActionHit {
     },
 }
 
+impl ActionHit {
+    const fn kind(&self) -> HitKind {
+        match self {
+            ActionHit::Name { .. } => HitKind::Name,
+            ActionHit::Keyword { .. } => HitKind::Keyword,
+        }
+    }
+}
+
 fn best_action_match(
     finder: &Finder,
     action: Action,
@@ -6624,7 +6642,25 @@ fn best_action_match(
 ) -> Option<(Tier, Fit, ActionHit)> {
     let Spec { keywords, .. } = action.spec();
     let title = titled(action, context);
-    let named = tier(finder, &title, Some(title.trim_start_matches('/')));
+    let mut named = tier(finder, &title, Some(title.trim_start_matches('/')));
+    let label = context.action_label(action);
+    if label != action.name() {
+        let base = titled_name(action.name());
+        assert!(
+            title.starts_with(&base),
+            "dynamic action label extends canonical name"
+        );
+        if let Some(canonical) = tier(finder, &base, Some(base.trim_start_matches('/'))) {
+            named = match named {
+                Some(existing)
+                    if (existing.0, Reverse(existing.1)) <= (canonical.0, Reverse(canonical.1)) =>
+                {
+                    Some(existing)
+                }
+                _ => Some(canonical),
+            };
+        }
+    }
     let keyword = keywords
         .iter()
         .filter_map(|it| Some((tier(finder, it, None)?, *it)))
@@ -6655,8 +6691,9 @@ fn found_action(
     finder: &Finder,
     action: Action,
     context: &menu::Context,
-) -> Option<(Tier, Fit, Row)> {
+) -> Option<(Tier, HitKind, Fit, Row)> {
     let (tier, fit, hit) = best_action_match(finder, action, context)?;
+    let kind = hit.kind();
     let key = Key::Action(action);
     let row = match hit {
         ActionHit::Name { title, hits } => Row::named(key, label::Named::whole(title), hits),
@@ -6671,7 +6708,7 @@ fn found_action(
             Row::named(key, label::Named::whole(format!("{lead}{keyword})")), hits)
         }
     };
-    Some((tier, fit, row))
+    Some((tier, kind, fit, row))
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -12715,7 +12752,7 @@ mod tests {
             let mut picker = palette_on(
                 works(),
                 Palette {
-                    context,
+                    context: context.clone(),
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 },
             );
@@ -12723,6 +12760,18 @@ mod tests {
             press(&mut picker, KeyCode::Enter);
             let shown = said(&picker);
             assert!(shown.contains(expected), "{shown}");
+
+            let mut search = palette_on(
+                works(),
+                Palette {
+                    context,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
+            typed(&mut search, "talk");
+            press(&mut search, KeyCode::Enter);
+            typed(&mut search, "hands-free");
+            assert_eq!(lit_in_palette(&search), expected);
         }
     }
 }
