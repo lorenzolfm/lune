@@ -4169,6 +4169,7 @@ pub struct SidebarState {
     told: told::Told<Topic>,
     image_going: Option<Destination>,
     aloud: Option<aloud::Shown>,
+    hands_free: bool,
     making: BTreeMap<MenuId, ActiveMaking>,
     making_here: Option<MakingHere>,
     filing: BTreeMap<u64, String>,
@@ -5074,6 +5075,10 @@ impl Sidebar {
         self.edit_if(|state| state.aloud(shown))
     }
 
+    pub fn hands_free(&mut self, on: bool) {
+        self.edit_without_layout(|state| state.hands_free = on);
+    }
+
     pub fn aloud_buttons(&self) -> &Spots<aloud::Button> {
         self.state().aloud_buttons()
     }
@@ -5468,6 +5473,7 @@ impl SidebarState {
             told: told::Told::default(),
             image_going: None,
             aloud: None,
+            hands_free: false,
             making: BTreeMap::new(),
             making_here: None,
             filing: BTreeMap::new(),
@@ -9615,7 +9621,7 @@ impl SidebarState {
     }
 
     fn open_menu(&mut self) -> Asked {
-        let context = self.row_context();
+        let context = self.row_context().with_hands_free(self.hands_free);
         self.open_menu_for(context);
         Asked::Nothing
     }

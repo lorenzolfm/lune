@@ -422,6 +422,10 @@ impl FitTier {
     const fn show_forwards(self) -> bool {
         (self as u8) <= (Self::NoProject as u8)
     }
+
+    const fn show_talk_word(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -478,8 +482,10 @@ const _: () = {
         index += 1;
     }
     assert!(FitTier::NoContext.show_lock_hint());
+    assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
+    assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
 };
@@ -1102,7 +1108,7 @@ fn build_view(
 
 fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     let mark = snapshot.talk?;
-    let shown = if policy.tier().show_forwards() {
+    let shown = if policy.tier().show_talk_word() {
         format!("{} {}", mark.icon(), mark.word())
     } else {
         mark.icon().to_owned()
@@ -2558,6 +2564,29 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn build_talk_keeps_its_word_on_narrow_tiers_above_minimal() {
+        let mark = hands_free::Mark::Listening;
+        let snapshot = Snapshot {
+            talk: Some(mark),
+            ..Snapshot::default()
+        };
+        let expected = format!("{} {}", mark.icon(), mark.word());
+        for tier in [
+            FitTier::NoWorktree,
+            FitTier::NoModel,
+            FitTier::ContextOnly,
+            FitTier::NoContext,
+        ] {
+            let spans = build_talk(&snapshot, FitPolicy::Tier(tier)).expect("talk shown");
+            let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(text, expected, "{tier:?}");
+        }
+        let minimal = build_talk(&snapshot, FitPolicy::Tier(FitTier::Minimal)).expect("talk shown");
+        let text: String = minimal.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, mark.icon());
     }
 
     #[test]

@@ -227,12 +227,12 @@ lune update [--mux]
   one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, whether it is hands-free (**Talk**
-  => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
-  and listens again once the answer is read), whether speaking over a reading
+  Code session, whether it speaks its answers, whether speaking over a reading
   interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
-  echo cancellation is available), and its folder; `--briefed`
-  keeps now as the last brief, which
+  echo cancellation is available), and its folder (session-scoped hands-free is
+  toggled in the TUI with **Talk** => "Hands-free", `k h`: lune listens, sends
+  what was said when the user stops, and listens again once the answer is read);
+  `--briefed` keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the

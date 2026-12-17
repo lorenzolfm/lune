@@ -1463,16 +1463,11 @@ struct Ear {
     _listening: Listening,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandsTurn {
-    Over,
-    Off,
-}
-
 #[derive(Debug)]
 struct HandsFree {
     talk: hands_free::Loop,
     ear: Option<Ear>,
+    saw_talk: bool,
     looked: Option<Instant>,
     interrupts: bool,
 }
@@ -1482,6 +1477,7 @@ impl Default for HandsFree {
         Self {
             talk: hands_free::Loop::default(),
             ear: None,
+            saw_talk: false,
             looked: None,
             interrupts: voiced::ECHO_CANCELLATION,
         }
@@ -2680,10 +2676,7 @@ enum Effect {
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
     TalkSpeaks(PathBuf),
-    TalkHandsFree {
-        root: PathBuf,
-        turn: HandsTurn,
-    },
+    TalkSpeakOn(PathBuf),
     TalkInterrupt(PathBuf),
     TalkSend {
         key: TerminalKey,
@@ -4326,13 +4319,15 @@ impl Runner {
                 let (level, said) = talk_speaks(&talk::Folder::at(root));
                 app.notice_at(level, said, now);
             }
-            Effect::TalkHandsFree { root, turn } => {
+            Effect::TalkSpeakOn(root) => {
                 let folder = talk::Folder::at(root);
-                let freed = match turn {
-                    HandsTurn::Over => folder.free_hands_otherwise(),
-                    HandsTurn::Off => folder.free_hands(false).map(|()| false),
-                };
-                app.hands_free_turned(&folder, turn, freed, now);
+                if let Err(error) = folder.speak(true) {
+                    let why = format!(
+                        "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                        folder.root().display()
+                    );
+                    app.notice_at(Level::Error, why, now);
+                }
             }
             Effect::TalkInterrupt(root) => {
                 let folder = talk::Folder::at(root);
@@ -5678,7 +5673,7 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } | Effect::TalkInterrupt(_) => {
+            Effect::TalkSpeaks(_) | Effect::TalkSpeakOn(_) | Effect::TalkInterrupt(_) => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
             }
             Effect::TalkSend { .. } => {
@@ -8796,7 +8791,7 @@ impl App {
     }
 
     fn context(&self) -> menu::Context {
-        match self.pane.side() {
+        let context = match self.pane.side() {
             SplitSide::Sidebar(_) => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
@@ -8821,7 +8816,8 @@ impl App {
                 }
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
-        }
+        };
+        context.with_hands_free(self.hands_free.talk.on())
     }
 
     fn palette(&self) -> Palette {
@@ -10231,17 +10227,7 @@ impl App {
                 self.open_dashboard(&on, worktree, wall);
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
-            Asked::TalkHandsFree => match self.sidebar.talk() {
-                Ok(at) => {
-                    let root = PathBuf::from(at.as_str());
-                    let turn = HandsTurn::Over;
-                    self.queue_effect(Effect::TalkHandsFree { root, turn });
-                }
-                Err(why) => {
-                    let why = format!("talk: {why}");
-                    self.sidebar.notify(Level::Error, why);
-                }
-            },
+            Asked::TalkHandsFree => self.toggle_hands_free(now),
             Asked::TalkInterrupt => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -12773,55 +12759,63 @@ impl App {
         }
     }
 
+    fn talk_status(&self) -> Talking {
+        let status = self.sidebar.talk_agent().map(|(_, status)| status);
+        Talking::of(status.as_ref())
+    }
+
     fn sync_echo(&self) {
         self.echo
             .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
     }
 
-    fn hands_free_turned(
-        &mut self,
-        folder: &talk::Folder,
-        turn: HandsTurn,
-        freed: io::Result<bool>,
-        now: Moment,
-    ) {
-        let (level, said) = match freed {
-            Ok(true) => {
-                let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
-                self.hands_free.looked = Some(now.steady);
-                self.sync_echo();
-                let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
-                    (Err(voiced::NoVoice), _) => format!(
-                        "talk: hands-free is on, for a lune with a voice: {}",
-                        voiced::NoVoice::TEXT
-                    ),
-                    (Ok(_), true) => "talk: hands-free is on: talk, and what you say goes to \
-                        Talk when you stop. Its answers are read aloud. Say \"stop listening\" \
-                        to turn it off"
-                        .to_owned(),
-                    (Ok(_), false) => "talk: hands-free is on: the lune that reads aloud \
-                        listens. Say \"stop listening\" to turn it off"
-                        .to_owned(),
-                };
-                (Level::Info, said)
+    fn toggle_hands_free(&mut self, now: Moment) {
+        if self.hands_free.talk.on() {
+            self.hands_free_off();
+            self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+            return;
+        }
+        let at = match self.sidebar.talk() {
+            Ok(at) => at.clone(),
+            Err(why) => {
+                let why = format!("talk: {why}");
+                self.sidebar.notify(Level::Error, why);
+                return;
             }
-            Ok(false) => {
-                let _ = self.hands_free.talk.turn(false);
-                self.hands_free.ear = None;
-                self.hands_free.looked = Some(now.steady);
-                self.sync_echo();
-                if turn == HandsTurn::Off {
-                    return;
-                }
-                (Level::Info, "talk: hands-free is off".to_owned())
-            }
-            Err(error) => (
-                Level::Error,
+        };
+        let (level, said) = match (voiced::VOICE, self.desktop.reads_aloud()) {
+            (Err(voiced::NoVoice), _) => (
+                Level::Warn,
                 format!(
-                    "talk: hands-free stays as it was: {}: {error}",
-                    folder.root().display()
+                    "talk: hands-free needs a lune with a voice: {}",
+                    voiced::NoVoice::TEXT
                 ),
             ),
+            (Ok(_), false) => (
+                Level::Info,
+                "talk: hands-free listens only in the lune that reads aloud".to_owned(),
+            ),
+            (Ok(_), true) => {
+                let has_talk = self.talk_status() != Talking::Gone;
+                assert!(
+                    self.hands_free.talk.turn(true),
+                    "hands-free was off before arming"
+                );
+                self.hands_free.saw_talk = has_talk;
+                self.sidebar.hands_free(true);
+                self.sync_echo();
+                let root = PathBuf::from(at.as_str());
+                self.queue_effect(Effect::TalkSpeakOn(root));
+                if !has_talk {
+                    self.open_talk(talk::Asked::Open, now.system);
+                }
+                (
+                    Level::Info,
+                    "talk: hands-free is on: talk, and what you say goes to Talk when you stop. \
+                     Its answers are read aloud. Say \"stop listening\" to turn it off"
+                        .to_owned(),
+                )
+            }
         };
         self.notice_at(level, said, now);
     }
@@ -12870,103 +12864,143 @@ impl App {
 
     #[must_use]
     fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
-        if matches!(spoken, Spoken::CutIn) {
-            let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
-                if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
-                    ear.mic = Mic::Turn;
-                    true
-                } else {
-                    false
+        match spoken {
+            Spoken::CutIn => {
+                let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
+                    if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
+                        ear.mic = Mic::Turn;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if promoted {
+                    self.hush();
                 }
-            });
-            if promoted {
-                self.hush();
+                promoted
             }
-            return promoted;
-        }
-        let Spoken::Ended(ended) = spoken else {
-            return false;
-        };
-        let ear = self
-            .hands_free
-            .ear
-            .take()
-            .expect("a hands-free ear heard it");
-        let said = match ended {
-            Ok(said) => said,
-            Err(why) => {
-                self.hands_free_off();
-                let why = format!("talk: hands-free is off: {why}");
-                self.notice_at(Level::Error, why, now);
-                return true;
-            }
-        };
-        match self.hands_free.talk.heard(&said, ear.mic) {
-            hands_free::Heard::Nothing => false,
-            hands_free::Heard::Hush => {
-                self.hush();
-                false
-            }
-            hands_free::Heard::Off => {
-                self.hands_free_off();
-                self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
-                true
-            }
-            hands_free::Heard::Send(said) => {
-                if let Some((key, _)) = self.sidebar.talk_agent() {
-                    self.queue_effect(Effect::TalkSend { key, said });
-                } else {
-                    self.hands_free.talk.sent(false, now.steady);
-                    self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+            Spoken::Words(partial) => {
+                let mic = self
+                    .hands_free
+                    .ear
+                    .as_ref()
+                    .expect("a hands-free ear heard it")
+                    .mic;
+                if mic != Mic::Controls {
+                    return false;
                 }
-                true
+                match self.hands_free.talk.hearing(&partial, mic) {
+                    Some(hands_free::Control::Hush) => {
+                        self.hush();
+                        self.hands_free.ear = None;
+                        true
+                    }
+                    Some(hands_free::Control::Off) => {
+                        self.hands_free_off();
+                        self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                        true
+                    }
+                    None => false,
+                }
             }
+            Spoken::Ended(ended) => {
+                let ear = self
+                    .hands_free
+                    .ear
+                    .take()
+                    .expect("a hands-free ear heard it");
+                let said = match ended {
+                    Ok(said) => said,
+                    Err(why) => {
+                        self.hands_free_off();
+                        let why = format!("talk: hands-free is off: {why}");
+                        self.notice_at(Level::Error, why, now);
+                        return true;
+                    }
+                };
+                match self.hands_free.talk.heard(&said, ear.mic) {
+                    hands_free::Heard::Nothing => false,
+                    hands_free::Heard::Hush => {
+                        self.hush();
+                        true
+                    }
+                    hands_free::Heard::Off => {
+                        self.hands_free_off();
+                        self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                        true
+                    }
+                    hands_free::Heard::Send(said) => {
+                        if let Some((key, _)) = self.sidebar.talk_agent() {
+                            self.queue_effect(Effect::TalkSend { key, said });
+                        } else {
+                            self.hands_free.talk.sent(false, now.steady);
+                            self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+                        }
+                        true
+                    }
+                }
+            }
+            Spoken::Loading | Spoken::Listening | Spoken::Level(_) => false,
         }
     }
 
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.hands_free.saw_talk = false;
+        self.sidebar.hands_free(false);
         self.sync_echo();
-        if let Ok(at) = self.sidebar.talk() {
-            let root = PathBuf::from(at.as_str());
-            self.queue_effect(Effect::TalkHandsFree {
-                root,
-                turn: HandsTurn::Off,
-            });
-        }
+        assert!(!self.hands_free.talk.on());
+        assert!(self.hands_free.ear.is_none());
+        assert!(!self.hands_free.saw_talk);
     }
 
     #[must_use]
     fn sync_hands_free(&mut self, now: Moment) -> bool {
         let holds = self.desktop.reads_aloud();
         let mut dirty = false;
+        if !holds {
+            if self.hands_free.talk.on() {
+                self.hands_free_off();
+                dirty = true;
+            }
+            self.sidebar.hands_free(false);
+            assert!(!self.hands_free.talk.on());
+            assert!(self.hands_free.ear.is_none());
+            assert!(!self.hands_free.saw_talk);
+            return dirty;
+        }
         let look = self
             .hands_free
             .looked
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let (free, interrupts) =
-                self.sidebar
-                    .talk()
-                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
-                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                        let free = folder.hands_free().unwrap_or(false);
-                        let interrupts = folder
-                            .interrupts(voiced::ECHO_CANCELLATION)
-                            .unwrap_or(voiced::ECHO_CANCELLATION);
-                        (free, interrupts)
-                    });
+            let interrupts = self.sidebar.talk().map_or(voiced::ECHO_CANCELLATION, |at| {
+                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                folder
+                    .interrupts(voiced::ECHO_CANCELLATION)
+                    .unwrap_or(voiced::ECHO_CANCELLATION)
+            });
             self.hands_free.interrupts = interrupts;
-            dirty |= self.hands_free.talk.turn(holds && free);
-        } else if !holds {
-            dirty |= self.hands_free.talk.turn(false);
         }
+        self.sidebar.hands_free(self.hands_free.talk.on());
         self.sync_echo();
         let reading = self.aloud_shown().is_some();
-        let status = self.sidebar.talk_agent().map(|(_, status)| status);
-        let talking = Talking::of(status.as_ref());
+        let talking = self.talk_status();
+        if self.hands_free.talk.on() {
+            if talking != Talking::Gone {
+                self.hands_free.saw_talk = true;
+            } else if self.hands_free.saw_talk {
+                self.hands_free_off();
+                self.notice_at(
+                    Level::Info,
+                    "talk: hands-free is off because Talk closed".to_owned(),
+                    now,
+                );
+                return true;
+            }
+        }
         dirty |= self.hands_free.talk.seen(reading, talking, now.steady);
         let dictating = matches!(self.over, Some(Over::Dictation(..)));
         let wanted = if dictating || self.aloud.as_ref().is_some_and(Aloud::paused) {
@@ -24648,8 +24682,131 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    #[cfg(feature = "voice")]
+    fn hold_voice(app: &mut App, state: &tempfile::TempDir, now: Moment) {
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let runtime = luned::folder::make(&state.path().join("voice")).expect("a folder");
+        let lock = std::fs::File::create(runtime.path().join("voice.lock")).expect("a lock");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Holding(
+                voiced,
+                peers::Held::Folder(lock, runtime),
+            )),
+            now,
+        );
+        assert!(app.desktop.reads_aloud());
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
-    fn hands_free_turns_on_from_the_menu_with_speak_answers_and_keeps_it() {
+    fn hands_free_is_session_scoped_opens_talk_and_disarms_when_talk_closes() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        hold_voice(&mut app, &state, now);
+        let root = state.path().join("Talk");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hands-free"), "").unwrap();
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.tick(now);
+        assert!(
+            !app.hands_free.talk.on(),
+            "a fresh launch never arms hands-free from disk"
+        );
+        assert!(app.hands_free.ear.is_none());
+
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let context = app.context();
+        assert!(!context.hands_free());
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        assert_eq!(asked, Asked::TalkHandsFree);
+        app.follow(asked, now);
+        assert!(app.hands_free.talk.on());
+        assert!(app.context().hands_free());
+        let sidebar_talk_menu = |app: &mut App| {
+            let (mut terminal, written) = test_terminal(120, 30);
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                now,
+            );
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char('k'),
+                KeyModifiers::NONE,
+                now,
+            );
+            written.borrow_mut().clear();
+            app.draw_at(&mut terminal, now).unwrap();
+            let bytes: Vec<u8> = written.borrow().iter().flatten().copied().collect();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            press_key(app, &mut terminal, KeyCode::Esc, KeyModifiers::NONE, now);
+            text
+        };
+        let shown = sidebar_talk_menu(&mut app);
+        assert!(shown.contains("Hands-free (on)"), "{shown}");
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::TalkSpeakOn(path) if *path == root)),
+            "{effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    ..
+                })
+            )),
+            "enabling hands-free without Talk opens Talk: {effects:?}"
+        );
+        for effect in effects {
+            if matches!(effect, Effect::TalkSpeakOn(_)) {
+                app.queue_effect(effect);
+            }
+        }
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert!(
+            talk::Folder::at(root.clone()).speaks().unwrap(),
+            "hands-free enables Speak answers"
+        );
+
+        app.handle_at(
+            Event::Daemon(Ok(talk_host(root.to_str().unwrap(), 200))),
+            now,
+        );
+        let _ = app.sync_hands_free(now);
+        assert!(app.hands_free.talk.on());
+        assert!(app.hands_free.saw_talk);
+
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        assert!(app.sync_hands_free(now));
+        assert!(
+            !app.hands_free.talk.on(),
+            "closing Talk disarms hands-free instead of discarding turns"
+        );
+        assert!(app.hands_free.ear.is_none());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("Talk closed"), "{told}");
+        let shown = sidebar_talk_menu(&mut app);
+        assert!(shown.contains("Hands-free (off)"), "{shown}");
+    }
+
+    #[test]
+    fn hands_free_does_not_arm_without_holding_the_voice() {
         use crate::actions::Action;
 
         let (mut app, _inbox, state) = test_app(120, 30);
@@ -24658,28 +24815,18 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.sidebar
             .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
         app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
-        let (events, _heard) = events();
-        let mut runner = Runner::new(None, events, None, Vec::new());
-        let mut out = Vec::new();
-        for (free, said) in [(true, "hands-free is on"), (false, "hands-free is off")] {
-            let context = app.sidebar.worktree_context();
-            let agent = app.sidebar.agent_for(&context);
-            let asked = app
-                .sidebar
-                .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
-            assert_eq!(asked, Asked::TalkHandsFree);
-            app.follow(asked, now);
-            runner.perform(&mut app, &mut out, now).unwrap();
-            let folder = talk::Folder::at(root.clone());
-            assert_eq!(folder.hands_free().unwrap(), free);
-            assert!(folder.speaks().unwrap(), "hands-free speaks its answers");
-            let told = app.sidebar.notices().newest().unwrap_or_default();
-            assert!(told.contains(said), "{told}");
-        }
+        let context = app.context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        assert_eq!(asked, Asked::TalkHandsFree);
+        app.follow(asked, now);
         assert!(
             !app.hands_free.talk.on(),
             "a lune that does not hold the voice does not listen"
         );
+        assert!(app.take_effects().is_empty());
     }
 
     #[test]
@@ -24983,14 +25130,44 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert!(!app.hands_free.talk.on());
         assert!(app.hands_free.ear.is_none());
-        let effects = app.take_effects();
+        assert!(app.take_effects().is_empty());
+    }
+
+    #[test]
+    fn hands_free_interrupts_on_streaming_words_during_controls_only() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+
+        let number = hands_free_listening(&mut app, Mic::Controls);
+        assert!(app.hands_free_spoken(Spoken::Words("Two PRs need you. Stop".to_owned()), now));
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
-            ),
-            "{effects:?}"
+            app.hands_free.ear.is_none(),
+            "streaming hush clears the ear immediately without waiting for Ended"
         );
+        assert!(app.hands_free.talk.on());
+        assert!(!app.hears_hands_free(number));
+
+        let number = hands_free_listening_again(&mut app, Mic::Controls);
+        assert!(app.hands_free_spoken(
+            Spoken::Words("Two PRs need you. Stop listening".to_owned()),
+            now
+        ));
+        assert!(!app.hands_free.talk.on());
+        assert!(app.hands_free.ear.is_none());
+        assert!(!app.hears_hands_free(number));
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("hands-free is off"), "{told}");
+
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        assert!(!app.hands_free_spoken(Spoken::Words("Stop".to_owned()), now));
+        assert!(
+            app.hears_hands_free(number),
+            "partial words during Mic::Turn never clear the ear"
+        );
+        assert!(app.hands_free.talk.on());
     }
 
     #[test]
@@ -25012,25 +25189,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .to_owned();
         assert!(told.contains("hands-free is off"), "{told}");
         assert!(told.contains("offline"), "{told}");
-        let effects = app.take_effects();
-        assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
-            ),
-            "{effects:?}"
-        );
-        let (events, _heard) = events();
-        let mut runner = Runner::new(None, events, None, Vec::new());
-        for effect in effects {
-            app.queue_effect(effect);
-        }
-        runner.perform(&mut app, &mut Vec::new(), now).unwrap();
-        assert_eq!(
-            app.sidebar.notices().newest().unwrap_or_default(),
-            told,
-            "the turn off is told once"
-        );
+        assert!(app.take_effects().is_empty());
     }
 
     fn hands_free_listening_again(app: &mut App, mic: Mic) -> NonZeroU64 {
