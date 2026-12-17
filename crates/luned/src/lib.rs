@@ -74,6 +74,7 @@ pub mod theme;
 mod titles;
 mod topics;
 pub mod transcripts;
+pub mod tray_config;
 pub mod trust;
 mod watch;
 pub mod work;

@@ -3232,9 +3232,9 @@ impl Viewed {
         !self.layout.dashboards.is_empty()
     }
 
-    pub fn show_board(&mut self, board: &Board) {
+    pub fn show_board(&mut self, board: &Arc<Board>) {
         for pane in self.layout.dashboards.values_mut() {
-            pane.show(board.clone());
+            pane.show(Arc::clone(board));
         }
     }
 
@@ -4508,7 +4508,11 @@ mod tests {
             &crate::hardware::Poll::default(),
             std::time::SystemTime::UNIX_EPOCH,
         );
-        layout.dashboards.get_mut(&id).unwrap().show(board);
+        layout
+            .dashboards
+            .get_mut(&id)
+            .unwrap()
+            .show(Arc::new(board));
         let mut buffer = Buffer::empty(Rect::new(0, 0, 30, 10));
         let _ = layout.draw(
             Clean::of_empty(&mut buffer, Rect::new(0, 0, 30, 10)),
