@@ -782,6 +782,27 @@ mod tests {
             ("Join", Some(Change::Join(change::Join::default()))),
             ("Pull", Some(Change::Pull(change::Pull::default()))),
             (
+                "Start",
+                Some(Change::Start(change::Start {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Join",
+                Some(Change::Join(change::Join {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Pull",
+                Some(Change::Pull(change::Pull {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
                 "ForgetProject",
                 Some(Change::ForgetProject(change::ForgetProject::default())),
             ),

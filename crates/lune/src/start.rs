@@ -653,42 +653,47 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
         StartPlan::Folder { dir, ship } => {
             let folder = worktrees::real(&dir)?;
             let at = Dir::parse(utf8(&folder)?)?;
-            Ok(
-                match worktrees::made_at(path, &Machine::Local, &(&at).into())? {
-                    Landing::Worktree(landed) => {
-                        let worktree = landed.worktree();
-                        let there = worktrees::folder_of(path, worktree);
-                        let there = there.unwrap_or_else(|_| folder.clone());
-                        let folder = if folder.starts_with(&there) {
-                            folder
-                        } else {
-                            there
-                        };
-                        let left = ship.map_or(Left::Done, |opts| {
-                            start_ship_flow(path, worktree, opts, None, &folder)
-                        });
-                        Started::Worktree {
-                            worktree,
-                            folder,
-                            left,
-                        }
+            let landing = match ship {
+                Some(_) => worktrees::ship_at(path, &at)?,
+                None => worktrees::made_at(path, &Machine::Local, &(&at).into())?,
+            };
+            Ok(match landing {
+                Landing::Worktree(landed) => {
+                    let worktree = landed.worktree();
+                    let there = worktrees::folder_of(path, worktree);
+                    let there = there.unwrap_or_else(|_| folder.clone());
+                    let folder = if folder.starts_with(&there) {
+                        folder
+                    } else {
+                        there
+                    };
+                    let left = ship.map_or(Left::Done, |opts| {
+                        start_ship_flow(path, worktree, opts, None, &folder)
+                    });
+                    Started::Worktree {
+                        worktree,
+                        folder,
+                        left,
                     }
-                    Landing::Unopened(_) if ship.is_some() => {
-                        return Err(format!(
-                            "{} is a clone with no worktree: start a branch in it",
-                            folder.display()
-                        ));
-                    }
-                    Landing::Unopened(_) => Started::Project { folder },
-                },
-            )
+                }
+                Landing::Unopened(_) if ship.is_some() => {
+                    return Err(format!(
+                        "{} is a clone with no worktree: start a branch in it",
+                        folder.display()
+                    ));
+                }
+                Landing::Unopened(_) => Started::Project { folder },
+            })
         }
         StartPlan::Branch { branch, ship } => {
             let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
             let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = PathBuf::from(at.as_str());
-            let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
+            let landed = match ship {
+                Some(_) => worktrees::join_ship(path, &at, branch.as_str())?,
+                None => worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?,
+            };
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
                 start_ship_flow(path, worktree, opts, None, &folder)
@@ -788,7 +793,11 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         )
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
-    let landed = worktrees::joined_as(path, &ready.folder, &tab, &agent)?;
+    let landed = if matches!(resolved, ResolvedLink::Ship { .. }) && off.is_none() {
+        worktrees::join_ship(path, &ready.folder, &tab)?
+    } else {
+        worktrees::joined_as(path, &ready.folder, &tab, &agent)?
+    };
     let worktree = landed.worktree();
     let left = match &resolved {
         ResolvedLink::Ship { link, options } => {

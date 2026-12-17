@@ -1175,17 +1175,20 @@ message ChangeProjectsRequest {
   message Start {
     string folder = 1;
     optional string name = 2;
+    bool prepare_ship = 3;
   }
 
   message Join {
     string folder = 1;
     Opens opens = 2;
+    bool prepare_ship = 3;
   }
 
   message Pull {
     string folder = 1;
     string name = 2;
     Argv agent = 3;
+    bool prepare_ship = 4;
   }
 
   message RenameProject {

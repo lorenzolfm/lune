@@ -527,15 +527,9 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     );
 }
 
-#[test]
-fn start_ship_harness_overrides_kept_harness_without_changing_it() {
-    let mut owned = Owned::new();
-    owned.spawn_mux(|_| {});
-    let host = &owned.host;
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
+fn ship_clone(scratch: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
+    cloned_as_wt(scratch, &up, &clone);
     let (bare, main) = (clone.join(".bare"), clone.join("main"));
     let github = "git@github.com:o/n.git";
     git(&bare, &["remote", "add", "upstream", github]);
@@ -543,6 +537,55 @@ fn start_ship_harness_overrides_kept_harness_without_changing_it() {
         &bare,
         &["config", &format!("url.{}.insteadOf", up.display()), github],
     );
+    (clone, main)
+}
+
+#[test]
+fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let (clone, main) = ship_clone(&fs::canonicalize(scratch.path()).unwrap());
+    let issue = clone.join("issue-12");
+    host.gh.issue(12, "https://github.com/o/n/issues/12");
+    script(&host.bin().join("claude"), "exec sleep 600\n");
+
+    let start = || {
+        assert_eq!(
+            said(&started_args(host, &main, &["start", "#12", "--ship"])),
+            shown(&issue)
+        );
+        let (row, active) = eventually("the ship step has its view", || {
+            let kept = projects(host);
+            let row = kept.first()?.worktrees()?.first()?;
+            let view = row.flow.as_ref()?.active_view?;
+            Some((row.clone(), view))
+        });
+        assert_eq!(row.listed_views.len(), 1, "{row:?}");
+        assert_eq!(row.listed_views[0].id, active);
+        assert_eq!(row.terminals.len(), 1);
+        assert_eq!(row.terminals[0].id, active);
+        row.id
+    };
+    let id = start();
+    said(&started_args(host, &issue, &["flow", "abort"]));
+    eventually("the ship worktree stays open without a step", || {
+        let kept = projects(host);
+        let row = kept.first()?.worktrees()?.first()?;
+        (row.id == id && row.terminals.is_empty() && row.listed_views.len() == 1).then_some(())
+    });
+    assert_eq!(start(), id);
+}
+
+#[test]
+fn start_ship_harness_overrides_kept_harness_without_changing_it() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (clone, main) = ship_clone(&scratch);
     let state = host.home.path().join(".local/state/lune");
     fs::create_dir_all(&state).unwrap();
     let agent_file = state.join("agent");
