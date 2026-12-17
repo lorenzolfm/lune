@@ -50,33 +50,23 @@ pub struct Flags {
     pub scrollback: Scrollback,
 }
 
-#[must_use]
-pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
-    let size = view.size();
-    let rows = match since {
-        Since::Changed(rows) => {
-            assert!(rows.is_sorted_by(|above, below| above < below));
-            assert!(
-                rows.last()
-                    .is_none_or(|&last| usize::from(last) < view.lines().len())
-            );
-            api::frame::Rows::Changed(api::Changed {
-                rows: rows
-                    .iter()
-                    .map(|&index| api::Row {
-                        index: index.into(),
-                        line: Some(line_said(&view.lines()[usize::from(index)])),
-                    })
-                    .collect(),
-            })
-        }
-        Since::Whole => api::frame::Rows::Whole(api::Whole {
-            lines: view.lines().iter().map(line_said).collect(),
-        }),
-    };
+fn assert_changed_rows(rows: &[u16], row_count: usize) {
+    assert!(rows.is_sorted_by(|above, below| above < below));
+    assert!(
+        rows.last()
+            .is_none_or(|&last| usize::from(last) < row_count)
+    );
+}
+
+fn frame_said(
+    terminal: TerminalKey,
+    view: &View,
+    rows: api::frame::Rows,
+    flags: Flags,
+) -> api::Frame {
     api::Frame {
         terminal: Some(terminal.said()),
-        size: Some(size.said()),
+        size: Some(view.size().said()),
         rows: Some(rows),
         cursor: view.cursor().map(cursor_said),
         clusters: flags.clusters,
@@ -84,6 +74,93 @@ pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> 
         scrolled_back: flags.scrollback.back(),
         scrollback: flags.scrollback.total(),
     }
+}
+
+#[derive(Default)]
+struct CachedLine {
+    remaining: usize,
+    encoded: Option<api::Line>,
+}
+
+impl CachedLine {
+    fn take(&mut self, line: &Line) -> api::Line {
+        assert!(self.remaining > 0);
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.encoded.take().unwrap_or_else(|| line_said(line))
+        } else {
+            self.encoded.get_or_insert_with(|| line_said(line)).clone()
+        }
+    }
+}
+
+pub fn batch<'a>(
+    terminal: TerminalKey,
+    view: &View,
+    diffs: impl ExactSizeIterator<Item = &'a Since> + Clone,
+    flags: Flags,
+) -> impl Iterator<Item = api::Frame> {
+    let mut cache = Vec::<CachedLine>::new();
+    if diffs.len() > 1 {
+        cache.resize_with(view.lines().len(), CachedLine::default);
+        for since in diffs.clone() {
+            match since {
+                Since::Changed(rows) => {
+                    assert_changed_rows(rows, cache.len());
+                    for &index in rows {
+                        cache[usize::from(index)].remaining += 1;
+                    }
+                }
+                Since::Whole => {
+                    for line in &mut cache {
+                        line.remaining += 1;
+                    }
+                }
+            }
+        }
+    }
+    diffs.map(move |since| {
+        if cache.is_empty() {
+            return said(terminal, view, since, flags);
+        }
+        said_with(terminal, view, since, flags, |index| {
+            cache[index].take(&view.lines()[index])
+        })
+    })
+}
+
+#[must_use]
+pub fn said(terminal: TerminalKey, view: &View, since: &Since, flags: Flags) -> api::Frame {
+    if let Since::Changed(rows) = since {
+        assert_changed_rows(rows, view.lines().len());
+    }
+    said_with(terminal, view, since, flags, |index| {
+        line_said(&view.lines()[index])
+    })
+}
+
+fn said_with(
+    terminal: TerminalKey,
+    view: &View,
+    since: &Since,
+    flags: Flags,
+    mut line: impl FnMut(usize) -> api::Line,
+) -> api::Frame {
+    let rows = match since {
+        Since::Changed(rows) => api::frame::Rows::Changed(api::Changed {
+            rows: rows
+                .iter()
+                .map(|&index| api::Row {
+                    index: index.into(),
+                    line: Some(line(usize::from(index))),
+                })
+                .collect(),
+        }),
+        Since::Whole => api::frame::Rows::Whole(api::Whole {
+            lines: (0..view.lines().len()).map(line).collect(),
+        }),
+    };
+    frame_said(terminal, view, rows, flags)
 }
 
 #[must_use]
@@ -171,7 +248,10 @@ fn cursor_said(cursor: Cursor) -> api::Cursor {
 
 #[cfg(test)]
 mod tests {
-    use super::{MUX_SCROLLBACK_ROWS_MAX, Scrollback};
+    use super::{Flags, MUX_SCROLLBACK_ROWS_MAX, Scrollback, batch, said};
+    use crate::api;
+    use crate::asked::TerminalKey;
+    use crate::screen::{SCROLLBACK_BYTES_NONE, Screen, Since, Size};
 
     #[test]
     fn scrollback_rejects_back_beyond_total_and_overflow() {
@@ -192,5 +272,46 @@ mod tests {
 
         let scrolled = Scrollback::scrolled(5, 10).unwrap();
         assert_eq!((scrolled.back(), scrolled.total()), (5, 10));
+    }
+
+    #[test]
+    fn line_cache_matches_said_across_whole_and_overlapping_changed_rows() {
+        let mut screen = Screen::new(Size::new(16, 4).unwrap(), SCROLLBACK_BYTES_NONE).unwrap();
+        screen
+            .write(
+                b"row0 a b\r\nrow1 \xe4\xb8\xad\r\nrow2 \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd\r\nrow3",
+            )
+            .unwrap();
+        let drawn = screen.drawn().unwrap();
+        let view = drawn.view();
+        let key = TerminalKey::parse(
+            "terminal",
+            Some(api::TerminalKey {
+                id: 7,
+                made_at: Some(prost_types::Timestamp {
+                    seconds: 60,
+                    nanos: 0,
+                }),
+            }),
+        )
+        .unwrap();
+        let flags = Flags {
+            clusters: true,
+            tracks: false,
+            scrollback: Scrollback::at_bottom(0).unwrap(),
+        };
+
+        let diffs = [
+            Since::Changed(vec![0, 2]),
+            Since::Changed(vec![1, 2, 3]),
+            Since::Whole,
+            Since::Changed(Vec::new()),
+        ];
+
+        for count in 0..=diffs.len() {
+            let diffs = &diffs[..count];
+            let frames = batch(key, view, diffs.iter(), flags);
+            assert!(frames.eq(diffs.iter().map(|diff| said(key, view, diff, flags))));
+        }
     }
 }

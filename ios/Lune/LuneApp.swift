@@ -5,6 +5,7 @@ import UIKit
 @main
 struct LuneApp: App {
     @State private var luned = Luned()
+    @State private var sensory = SensoryBus()
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -15,23 +16,19 @@ struct LuneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
+            ZStack {
                 if let model = luned.model {
                     TabView {
                         Tab("Inbox", systemImage: "tray") {
                             InboxView(model: model)
                         }
-                        .badge(model.inbox.filter(\.waits).count)
-                        Tab("Tree", systemImage: "list.bullet.indent") {
+                        .badge(model.inbox.filter(\.waits).count + model.flows.count)
+                        Tab("Work", systemImage: "folder") {
                             TreeView(model: model)
                         }
-                        Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
+                        Tab("Chat", systemImage: "bubble.left.and.bubble.right") {
                             NavigationStack {
-                                AskView(
-                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"),
-                                    opening: nil
-                                )
-                                .id(luned.reaches.first?.host)
+                                ChatView(machines: model.machines.map(\.name))
                             }
                         }
                     }
@@ -42,6 +39,8 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
+            .environment(sensory)
+            .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
         }

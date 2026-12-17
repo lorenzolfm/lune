@@ -26,6 +26,7 @@ pub mod shell;
 pub mod socket;
 pub mod status;
 pub mod tag;
+pub mod talk;
 pub mod telemetry;
 pub mod turn;
 pub mod unread;
@@ -97,6 +98,8 @@ impl std::fmt::Display for ReadyPrefix {
 
 pub const MUX_LISTENING: ReadyPrefix =
     ReadyPrefix::try_new("lune-mux: listening on ").expect("mux readiness prefix is valid");
+
+pub const MUX_PRESSED_MAX: usize = 64;
 
 pub const MUX_TERMINALS_MAX: usize = 1024;
 

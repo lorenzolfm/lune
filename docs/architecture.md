@@ -121,12 +121,15 @@ luned as a saying (as `lune say` does) while the folder holds `speaks`; the
 lune that holds the voice reads it. A UserPromptSubmit hook, `lune talk
 --asked`, adds a line to every turn while the folder holds `speaks`, telling
 the agent its answer will be heard, so it answers as the skill's "When heard"
-says. While the folder holds `hands-free`, the lune that holds the voice also
-runs the listen loop (`hands_free.rs`): it listens until the words pause, types
-what it heard into Talk's terminal through luned's Answer, keeps the mic closed
-while Talk's agent works, listens for "stop" or (when `interrupt` is on, by
-default on macOS with echo cancellation) your voice cutting over the reading to
-stop it and take the next turn, and listens again once the reading ends.
+says. When hands-free is toggled on for the current session (`Space k h`), the
+lune that holds the voice also runs the listen loop (`hands_free.rs`): it
+listens until the words pause, types what it heard into Talk's terminal through
+luned's Answer, keeps the mic closed while Talk's agent works, listens for
+trailing "stop", "quiet", "stop listening", or "hands-free off" controls (or,
+when `interrupt` is on, by default on macOS with echo cancellation, your voice
+cutting over the reading to stop it and take the next turn), and listens again
+once the reading ends. Hands-free stays in memory for that lune session and
+turns off if Talk closes or voice leadership is lost.
 A manual pause drops the hands-free listener immediately, so events from
 that listener cannot interrupt a resumed reading. Playback keeps the queued
 samples until both the pause and any dictation have ended. On macOS the

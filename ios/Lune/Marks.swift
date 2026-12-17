@@ -112,6 +112,21 @@ struct BadgeMark: View {
     }
 }
 
+struct ErrorNotice: View {
+    let message: String
+
+    init(_ message: String) {
+        self.message = message
+    }
+
+    var body: some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(Palette.red)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Error: \(message)")
+    }
+}
+
 extension Mark {
     var isNews: Bool { markIsNews(mark: self) }
 

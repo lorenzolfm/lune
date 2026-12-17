@@ -269,14 +269,22 @@ extension Luned {
         return core.converse(on: far, cwd: cwd)
     }
 
+    func send(_ words: String, to chat: LunePhone.Chat, on machine: String) throws -> Asking {
+        let (core, far) = try route(to: machine)
+        return try chat.ask(core: core, on: far, words: words)
+    }
+
     func talk(on machine: String?) throws -> Conversation {
         let (core, far) = try route(toOptional: machine)
         return core.talk(on: far)
     }
 
-    func talkBrief(on machine: String?) async throws -> TalkBrief {
+    func talkBrief(on machine: String?, request: BriefRequest) async throws -> TalkBrief {
         let (core, far) = try route(toOptional: machine)
-        return try await core.talkBrief(on: far)
+        switch request {
+        case .fetch: return try await core.talkBrief(on: far)
+        case .retryFailed: return try await core.retryTalkBrief(on: far)
+        }
     }
 
     func work(on machine: String, project: UInt64) async throws -> Listed {
@@ -284,11 +292,14 @@ extension Luned {
         return try await core.work(on: far, project: project)
     }
 
-    func newAgent(on machine: String, project: UInt64, branch: String, words: String)
+    func newAgent(
+        on machine: String, project: UInt64, branch: String, harness: Harness, words: String
+    )
         async throws -> Landed
     {
         let (core, far) = try route(to: machine)
-        return try await core.newAgent(on: far, project: project, branch: branch, words: words)
+        return try await core.newAgent(
+            on: far, project: project, branch: branch, harness: harness, words: words)
     }
 
     func close(_ view: TerminalKey) async throws {
@@ -315,9 +326,9 @@ extension Luned {
 
     func startFlow(
         on machine: String, worktree: UInt64, interactive: Bool, prompt: String? = nil
-    ) async throws {
+    ) async throws -> Flow {
         let (core, far) = try route(to: machine)
-        try await core.startFlow(
+        return try await core.startFlow(
             on: far, worktree: worktree, interactive: interactive, prompt: prompt)
     }
 

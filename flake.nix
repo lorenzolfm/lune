@@ -127,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
@@ -219,6 +219,8 @@
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
             ./skills/lune-orchestrator/SKILL.md
+            ./skills/correctness-review/SKILL.md
+            ./skills/state-invariants-review/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -917,6 +919,26 @@
                     exit 1
                   ''
               );
+            code-markdown =
+              let
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
+              in
+              markerCheck "lune-code-markdown" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
             comments =
               let
                 comments = import ./nix/comments.nix { inherit pkgs; };
@@ -969,6 +991,14 @@
                   ${pkgs.lib.getExe workflows}
                   touch "$out"
                 '';
+            site =
+              let
+                site = import ./nix/site.nix { inherit pkgs; };
+              in
+              markerCheck "lune-site" { } ''
+                ${pkgs.lib.getExe site} ${./site}
+                touch "$out"
+              '';
           };
 
           crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
@@ -1189,27 +1219,6 @@
           gateChecks = {
             inherit advisories dev;
             release-eval = releaseEval;
-          }
-          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            site =
-              markerCheck "lune-site"
-                {
-                  nativeBuildInputs = [ pkgs.nodejs ];
-                  src = pkgs.lib.fileset.toSource {
-                    root = ./site;
-                    fileset = pkgs.lib.fileset.unions [
-                      ./site/index.html
-                      ./site/styles.css
-                      ./site/app.js
-                      ./site/assets
-                    ];
-                  };
-                }
-                ''
-                  node --check "$src/app.js"
-                  node ${./site/validate.js} "$src"
-                  touch "$out"
-                '';
           };
 
           workflowChecks = cachedChecks // {

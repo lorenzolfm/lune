@@ -1,9 +1,10 @@
 use std::time::{Duration, SystemTime};
 
+use lune_protocol::talk::BriefError;
 use serde::{Deserialize, Serialize};
 
 use super::config::BriefAt;
-use super::tz::{LocalDate, LocalDateTime};
+use super::tz::{self, LocalDate, LocalDateTime};
 
 pub const AWAY: Duration = Duration::from_hours(4);
 
@@ -31,6 +32,7 @@ pub struct Now {
 pub enum BriefTrigger {
     Scheduled { day: LocalDate },
     PhoneOpened,
+    PhoneRetry,
     LuneReturned,
 }
 
@@ -40,16 +42,17 @@ impl BriefTrigger {
         match self {
             BriefTrigger::Scheduled { .. } => "scheduled",
             BriefTrigger::PhoneOpened => "phone opened",
+            BriefTrigger::PhoneRetry => "phone retry",
             BriefTrigger::LuneReturned => "return after idle",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BriefFinish {
     Completed,
     Deferred,
-    Failed,
+    Failed(BriefError),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +82,7 @@ struct SlotAttempts {
 pub struct Scheduler {
     state: SchedulerState,
     phase: Phase,
+    last_failure: Option<(SystemTime, BriefError)>,
     last_seen_local: Option<LocalDateTime>,
     retry_after: Option<SystemTime>,
     slot_attempts: Option<SlotAttempts>,
@@ -93,6 +97,7 @@ impl Scheduler {
         Scheduler {
             state,
             phase: Phase::Idle,
+            last_failure: None,
             last_seen_local: None,
             retry_after: None,
             slot_attempts: None,
@@ -109,10 +114,29 @@ impl Scheduler {
         matches!(self.phase, Phase::Preparing { .. })
     }
 
+    pub(super) fn brief_error(&self) -> Option<&BriefError> {
+        if self.is_preparing() {
+            return None;
+        }
+        self.last_failure.as_ref().map(|(_, error)| error)
+    }
+
+    pub(super) fn retry_failed(&mut self) -> Option<BriefTrigger> {
+        self.brief_error()?;
+        let trigger = BriefTrigger::PhoneRetry;
+        self.begin(trigger);
+        Some(trigger)
+    }
+
     pub fn sync_last_brief(&mut self, external: Option<SystemTime>) {
         let Some(external) = external else {
             return;
         };
+        if let Some((failed_at, _)) = &self.last_failure
+            && external > *failed_at
+        {
+            self.last_failure = None;
+        }
         let newer = self
             .state
             .last_briefed_at
@@ -157,7 +181,8 @@ impl Scheduler {
         }
 
         let delta = Duration::from_secs(delta_secs.cast_unsigned());
-        let slot_utc = now.utc.checked_sub(delta).unwrap_or(SystemTime::UNIX_EPOCH);
+        let slot_secs = tz::system_time_to_unix_secs(now.utc).saturating_sub(delta_secs);
+        let slot_utc = tz::unix_secs_to_system_time(slot_secs);
         if self.state.last_briefed_at.is_some_and(|at| at >= slot_utc) {
             self.state.last_scheduled_day = Some(today);
             self.slot_attempts = None;
@@ -226,6 +251,7 @@ impl Scheduler {
         self.phase = Phase::Idle;
         match finish {
             BriefFinish::Completed => {
+                self.last_failure = None;
                 self.retry_after = None;
                 self.slot_attempts = None;
                 if self.state.last_briefed_at.is_none_or(|prev| at > prev) {
@@ -253,7 +279,8 @@ impl Scheduler {
                     self.slot_attempts = Some(next);
                 }
             }
-            BriefFinish::Failed => {
+            BriefFinish::Failed(error) => {
+                self.last_failure = Some((at, error));
                 self.retry_after = at.checked_add(RETRY_BACKOFF);
                 if let BriefTrigger::Scheduled { day } = trigger {
                     let next = match self.slot_attempts {
@@ -417,7 +444,11 @@ mod tests {
 
         clock.advance(Duration::from_mins(7 * 60 + 15));
         let first = sched.tick(clock.now(), brief_at).unwrap();
-        sched.on_brief_finished(first, clock.now().utc, BriefFinish::Failed);
+        sched.on_brief_finished(
+            first,
+            clock.now().utc,
+            BriefFinish::Failed(BriefError::for_failure("failed")),
+        );
 
         clock.advance(RETRY_BACKOFF);
         let retry = sched.tick(clock.now(), brief_at);
@@ -427,6 +458,69 @@ mod tests {
                 day: day(2026, 12, 15)
             })
         );
+    }
+
+    #[test]
+    fn only_an_accepted_failure_can_be_retried_and_a_later_brief_clears_it() {
+        let mut clock = FakeClock::at_local(2026, 12, 15, 7, 30, 0, 0);
+        let mut sched = Scheduler::new(SchedulerState::default(), clock.now().utc);
+        let error = BriefError::for_failure("failed");
+        let failure = BriefFinish::Failed(error.clone());
+        assert_eq!(sched.retry_failed(), None);
+        let opened = sched.on_phone_opened(clock.now()).unwrap();
+        sched.on_brief_finished(BriefTrigger::LuneReturned, clock.now().utc, failure.clone());
+        assert!(sched.is_preparing());
+        sched.on_brief_finished(opened, clock.now().utc, failure.clone());
+        assert_eq!(sched.brief_error(), Some(&error));
+        assert_eq!(sched.on_phone_opened(clock.now()), None);
+        assert_eq!(sched.retry_failed(), Some(BriefTrigger::PhoneRetry));
+        assert_eq!(sched.brief_error(), None);
+        assert_eq!(sched.retry_failed(), None);
+        sched.on_brief_finished(
+            BriefTrigger::PhoneRetry,
+            clock.now().utc,
+            BriefFinish::Deferred,
+        );
+        assert_eq!(sched.brief_error(), Some(&error));
+        assert_eq!(sched.retry_failed(), Some(BriefTrigger::PhoneRetry));
+        sched.on_brief_finished(
+            BriefTrigger::PhoneRetry,
+            clock.now().utc,
+            BriefFinish::Completed,
+        );
+        sched.on_brief_finished(opened, clock.now().utc, failure.clone());
+        assert_eq!(sched.brief_error(), None);
+        assert_eq!(sched.retry_failed(), None);
+
+        clock.advance(AWAY);
+        assert_eq!(sched.on_phone_opened(clock.now()), Some(opened));
+        sched.on_brief_finished(opened, clock.now().utc, failure);
+        sched.sync_last_brief(Some(clock.now().utc - AWAY));
+        assert_eq!(sched.brief_error(), Some(&error));
+        clock.advance(Duration::from_secs(1));
+        sched.sync_last_brief(Some(clock.now().utc));
+        assert_eq!(sched.brief_error(), None);
+        assert_eq!(sched.retry_failed(), None);
+    }
+
+    #[test]
+    fn phone_retry_in_the_first_second_satisfies_the_scheduled_brief() {
+        let mut now = FakeClock::at_local(2026, 12, 15, 7, 30, 0, -3 * 3600).now();
+        let brief_at = Some(BriefAt::parse("07:30").unwrap());
+        let mut sched = Scheduler::new(SchedulerState::default(), now.utc);
+        let scheduled = sched.tick(now, brief_at).unwrap();
+        sched.on_brief_finished(
+            scheduled,
+            now.utc,
+            BriefFinish::Failed(BriefError::for_failure("failed")),
+        );
+
+        let retry = sched.retry_failed().unwrap();
+        now.utc += Duration::from_millis(100);
+        sched.on_brief_finished(retry, now.utc, BriefFinish::Completed);
+        now.utc += Duration::from_millis(1);
+        assert_eq!(sched.tick(now, brief_at), None);
+        assert_eq!(sched.state().last_scheduled_day, Some(now.local.date));
     }
 
     #[test]
@@ -521,7 +615,11 @@ mod tests {
         for attempt in 0..SCHEDULED_RETRIES_MAX {
             let trigger = sched.tick(clock.now(), brief_at);
             assert!(trigger.is_some(), "attempt {attempt}");
-            sched.on_brief_finished(trigger.unwrap(), clock.now().utc, BriefFinish::Failed);
+            sched.on_brief_finished(
+                trigger.unwrap(),
+                clock.now().utc,
+                BriefFinish::Failed(BriefError::for_failure("failed")),
+            );
             clock.advance(RETRY_BACKOFF.saturating_sub(Duration::from_secs(1)));
             assert_eq!(sched.tick(clock.now(), brief_at), None);
             clock.advance(Duration::from_secs(1));

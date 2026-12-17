@@ -9,8 +9,6 @@ use crate::agent::Harness;
 
 pub const LINE_BYTES_MAX: usize = 1024;
 
-pub const SESSION_BYTES_MAX: usize = 128;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TerminalViewId(ViewId);
 
@@ -159,7 +157,6 @@ pub enum Runs {
     Shell,
     Command(Line),
     Unrun(Line),
-    Agent { harness: Harness, session: Session },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,33 +373,6 @@ impl Line {
             return Err("a command line holds a control character".to_owned());
         }
         Ok(Line(text.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Session(String);
-
-impl Session {
-    pub fn parse(text: &str) -> Result<Session, String> {
-        if text.is_empty() || text.len() > SESSION_BYTES_MAX {
-            return Err(format!(
-                "an agent's session is 1 to {SESSION_BYTES_MAX} bytes"
-            ));
-        }
-        if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(format!(
-                "the agent's session {text:?} holds more than letters and marks"
-            ));
-        }
-        if text.starts_with('-') {
-            return Err(format!("the agent's session {text:?} reads as an option"));
-        }
-        Ok(Session(text.to_owned()))
     }
 
     #[must_use]
@@ -1482,14 +1452,6 @@ fn read_rule(file: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_agent_s_session_is_one_word_that_reads_as_no_option() {
-        assert_eq!(Session::parse("7c22-ab").unwrap().as_str(), "7c22-ab");
-        for refused in ["", "-7c22", "--debug", "7c22 ab", "7c22\n"] {
-            assert!(Session::parse(refused).is_err(), "{refused:?}");
-        }
-    }
 
     #[test]
     fn a_bare_agent_is_the_argv_its_program_alone_parses_to() {

@@ -23,13 +23,13 @@ pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
+pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     Access, Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs,
-    Session, SplitAt, quoted,
+    SplitAt, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
-pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
 pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
@@ -1295,7 +1295,7 @@ pub enum Closing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
     Terminal(TerminalKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
 }
 
 #[derive(Debug)]
@@ -1315,6 +1315,10 @@ pub enum Ask {
         from: TerminalKey,
     },
     CloseView(CloseTarget),
+    RenameByKey {
+        terminal: TerminalKey,
+        to: Option<Name>,
+    },
     ReviveView,
     SleepView(ViewId),
     WakeView(ViewId),
@@ -1512,13 +1516,20 @@ impl Ask {
                         .map(Ask::CloseView),
                     (None, Some(view)) => id("view", view)
                         .map(ViewId)
-                        .map(CloseTarget::NonTerminal)
+                        .map(CloseTarget::ViewById)
                         .map(Ask::CloseView),
                     (Some(_), Some(_)) => {
                         Err("close_view: it names both a terminal and a view".to_owned())
                     }
                     (None, None) => Err("close_view: it names no view".to_owned()),
                 };
+            }
+            Asked::RenameByKey(asked::RenameByKey { terminal, to }) => {
+                let terminal = terminal.ok_or("terminal: it names no terminal")?;
+                return Ok(Ask::RenameByKey {
+                    terminal: TerminalKey::of(&terminal).map_err(field("terminal"))?,
+                    to: name(to).map_err(field("to"))?,
+                });
             }
             Asked::RenameTerminal(asked::RenameTerminal { terminal, to }) => {
                 Change::RenameTerminal {
@@ -5889,7 +5900,7 @@ mod tests {
         let ask = Ask::of_api(by_view, |_| panic!("spot must not run")).unwrap();
         assert!(matches!(
             ask,
-            Ask::CloseView(CloseTarget::NonTerminal(v)) if v == ViewId::of(9).unwrap()
+            Ask::CloseView(CloseTarget::ViewById(v)) if v == ViewId::of(9).unwrap()
         ));
 
         let both = Asked::CloseView(CloseView {

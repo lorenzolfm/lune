@@ -20,7 +20,7 @@ pub const SIDE_MAX: u16 = 1000;
 
 pub const SHOWN_MAX: usize = 1024;
 
-pub const PRESSED_MAX: usize = 64;
+pub use lune_protocol::MUX_PRESSED_MAX as PRESSED_MAX;
 
 pub const READ_ROWS_MAX: u32 = lune_protocol::MUX_READ_ROWS_MAX;
 

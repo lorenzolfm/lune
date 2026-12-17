@@ -434,7 +434,7 @@ pub fn closed_view(path: &Path, machine: &Machine, terminal: TerminalKey) -> Res
     changed_on(path, on(machine), change).map(drop)
 }
 
-pub fn closed_non_terminal(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
+pub fn closed_view_by_id(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
     let change = Change::CloseView(CloseView {
         terminal: None,
         view: Some(view.get()),

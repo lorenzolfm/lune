@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MachineView: View {
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var typed = ""
     @State private var refused: String?
 
@@ -11,15 +12,40 @@ struct MachineView: View {
             if !luned.reaches.isEmpty {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(reach.host)
-                            ReachWords(reached: reach.reached)
-                                .font(.caption)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(reach.host)
+                                ReachWords(reached: reach.reached)
+                                    .font(.caption)
+                            }
+                            Spacer()
+                            Menu {
+                                Button("Move up", systemImage: "arrow.up") {
+                                    move(reach.host, .upward)
+                                }
+                                .disabled(luned.reaches.first?.id == reach.id)
+                                Button("Move down", systemImage: "arrow.down") {
+                                    move(reach.host, .downward)
+                                }
+                                .disabled(luned.reaches.last?.id == reach.id)
+                                Button("Remove", systemImage: "trash", role: .destructive) {
+                                    luned.remove(reach.host)
+                                    sensory.fire(.warning)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                                    .accessibilityLabel("Actions for \(reach.host)")
+                                    .touchTarget()
+                            }
                         }
                     }
                     .onDelete { offsets in
-                        for host in offsets.map({ luned.hosts[$0] }) {
+                        let hosts = offsets.map { luned.hosts[$0] }
+                        for host in hosts {
                             luned.remove(host)
+                        }
+                        if !hosts.isEmpty {
+                            sensory.fire(.warning)
                         }
                     }
                     .onMove { moved, before in
@@ -37,7 +63,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(Palette.red)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
@@ -49,10 +75,26 @@ struct MachineView: View {
         }
         .navigationTitle("Machines")
         .toolbar {
-            if luned.reaches.count > 1 {
+            if !luned.reaches.isEmpty {
                 EditButton()
             }
         }
+    }
+
+    private enum MoveDirection: Int {
+        case upward = -1
+        case downward = 1
+    }
+
+    private func move(_ host: String, _ direction: MoveDirection) {
+        var hosts = luned.hosts
+        guard let index = hosts.firstIndex(of: host) else { return }
+        let target = index + direction.rawValue
+        guard hosts.indices.contains(target) else { return }
+        assert(hosts[index] != hosts[target])
+        hosts.swapAt(index, target)
+        luned.order(hosts)
+        assert(luned.hosts == hosts)
     }
 
     private func add() {
@@ -61,8 +103,10 @@ struct MachineView: View {
             try luned.add(typed)
             typed = ""
             refused = nil
+            sensory.fire(.success)
         } catch {
             refused = reason(error)
+            sensory.fire(.error)
         }
     }
 }
@@ -83,7 +127,7 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(explained.summary).foregroundStyle(Palette.red)
+                ErrorNotice(explained.summary)
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)
@@ -107,10 +151,10 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(Palette.mute)
+            .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Palette.lifted, in: Capsule())
-            .fixedSize()
+            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 8))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
