@@ -12,7 +12,7 @@ mod unanswered;
 mod verbs;
 pub mod waits;
 
-pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tailnet_name};
+pub use crate::core::{Asking, Backoff, Chat, Conversation, Core, Observer, TACKLE, tailnet_name};
 pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
 pub use crate::marks::{
     Badge, Mark, Stamp, Tally, VISITS_MAX, Visit, Visits, badge_of, mark_is_news,

@@ -3,7 +3,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 
 use lune_phone::{
-    At, Core, Explained, Found, Framed, Grid, Harness, Held, HoldEnd, HoldResize, HoldStart,
+    At, Chat, Core, Explained, Found, Framed, Grid, Harness, Held, HoldEnd, HoldResize, HoldStart,
     KeyName, Landed, Listed, Marked, Model, NonZeroDuration, Observer, Reached, Refusals, Step,
     Telling, TerminalSize, TerminalView, Unanswered, View, Visits, Watched, Worktree, gathered,
     waits,
@@ -2076,7 +2076,7 @@ fn phone_chat_keeps_each_agent_and_its_session_across_the_bridge() {
         (
             Harness::Pi,
             "pi",
-            "--session-id",
+            "--session",
             "dd44",
             r#"{"type":"session","version":3,"id":"dd44"}
 {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pi"}],"stopReason":"stop"}}
@@ -2097,13 +2097,24 @@ echo '{output}'
     let _here = start(here.vars()).unwrap();
     reached(&here, "far", |_| true);
     let phone = Phone::of(&here);
+    let direct = Phone::of(&far);
     for (harness, program, resume, id, _) in cases {
-        let chat = phone.core.clone().chat(Some("far".to_owned()), harness);
-        for (message, follows) in [("hello", false), ("continue", true)] {
+        let chat = Chat::new(harness);
+        for (message, follows, route, on) in [
+            ("hello", false, &phone, Some("far".to_owned())),
+            ("continue", true, &phone, Some("far".to_owned())),
+            ("direct", true, &direct, None),
+        ] {
             assert_eq!(chat.resumes(), follows);
-            let turn = chat.clone().ask(message.to_owned()).unwrap();
+            let turn = chat
+                .ask(route.core.clone(), on, message.to_owned())
+                .unwrap();
+            assert!(
+                chat.ask(direct.core.clone(), None, "overlap".to_owned())
+                    .is_err()
+            );
             assert_eq!(
-                phone.steps(&turn).unwrap(),
+                route.steps(&turn).unwrap(),
                 [Step::Said {
                     text: program.to_owned()
                 }]
@@ -2111,6 +2122,20 @@ echo '{output}'
             let (args, words) = told(&far);
             assert!(words.contains(message), "{program}: {words}");
             assert!(!args.iter().any(|s| s == "--model"), "{args:?}");
+            match harness {
+                Harness::ClaudeCode => {
+                    assert!(args.iter().any(|s| s == "--disable-slash-commands"));
+                    assert!(args.windows(2).any(|pair| pair == ["--tools", ""]));
+                }
+                Harness::Pi => assert!(args.iter().any(|s| s == "--no-tools")),
+                Harness::Antigravity => {
+                    assert!(args.iter().any(|s| s == luned::headless::AGY_STRICT));
+                }
+                Harness::Codex => assert!(
+                    args.windows(2)
+                        .any(|pair| pair == ["--sandbox", "read-only"])
+                ),
+            }
             assert_eq!(
                 args.windows(2).any(|pair| pair == [resume, id]),
                 follows,
@@ -2118,4 +2143,74 @@ echo '{output}'
             );
         }
     }
+}
+
+#[test]
+fn chat_does_not_fall_back_or_switch_sessions_on_a_bad_reply() {
+    let host = Host::new();
+    let claude = host.home.path().join("started-claude");
+    script(
+        &host.bin().join("claude"),
+        r#"touch "$HOME/started-claude""#,
+    );
+    let codex = host.bin().join("codex");
+    script(
+        &codex,
+        r"echo 'codex unavailable' >&2
+exit 1",
+    );
+    let _daemon = start(host.vars()).unwrap();
+    let phone = Phone::of(&host);
+    let chat = Chat::new(Harness::Codex);
+    let ask = || {
+        let turn = chat
+            .ask(phone.core.clone(), None, "hello".to_owned())
+            .unwrap();
+        phone.steps(&turn)
+    };
+    assert!(refused(ask()).contains("codex unavailable"));
+    assert!(!chat.resumes());
+    assert!(!claude.exists());
+
+    let reply = r#"{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}
+{"type":"turn.completed"}"#;
+    script(&codex, &format!("echo '{reply}'"));
+    assert!(ask().unwrap_err().why().contains("session"));
+    assert!(!chat.resumes());
+    let identify = |id: &str| {
+        script(
+            &codex,
+            &format!(
+                r#"printf '%s\n' "$@" > "$HOME/told"
+cat > "$HOME/words"
+echo '{{"type":"thread.started","thread_id":"{id}"}}
+{reply}'"#
+            ),
+        );
+    };
+    identify("1234");
+    assert!(ask().is_ok());
+    assert!(chat.resumes());
+    identify("5678");
+    assert!(ask().unwrap_err().why().contains("changed chat sessions"));
+    let fresh = Chat::new(Harness::Codex);
+    let turn = fresh
+        .ask(phone.core.clone(), None, "new".to_owned())
+        .unwrap();
+    assert!(
+        phone.steps(&turn).is_ok(),
+        "a rejected session was not recorded"
+    );
+    assert!(fresh.resumes());
+    identify("1234");
+    let collision = Chat::new(Harness::Codex);
+    let turn = collision
+        .ask(phone.core.clone(), None, "other".to_owned())
+        .unwrap();
+    assert!(refused(phone.steps(&turn)).contains("reused"));
+    assert!(!collision.resumes());
+    assert!(ask().is_ok());
+    let (args, _) = told(&host);
+    assert!(args.windows(2).any(|pair| pair == ["resume", "1234"]));
+    assert!(!claude.exists());
 }

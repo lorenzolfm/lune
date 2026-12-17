@@ -269,9 +269,9 @@ extension Luned {
         return core.converse(on: far, cwd: cwd)
     }
 
-    func chat(on machine: String, with harness: Harness) throws -> Conversation {
+    func send(_ words: String, to chat: LunePhone.Chat, on machine: String) throws -> Asking {
         let (core, far) = try route(to: machine)
-        return core.chat(on: far, harness: harness)
+        return try chat.ask(core: core, on: far, words: words)
     }
 
     func talk(on machine: String?) throws -> Conversation {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
-use lune_protocol::turn::Turn;
+use lune_protocol::turn::{SessionId, Turn};
 use lune_protocol::watch::{HostVersion, VersionedHost, WatchedAfter};
 use tokio::net::UnixStream;
 use tokio::runtime::{Handle, Runtime};
@@ -592,7 +592,7 @@ impl Core {
 
     #[must_use]
     pub fn converse(self: Arc<Self>, on: Option<String>, cwd: Option<String>) -> Arc<Conversation> {
-        let talked = Mutex::new(Talked::At(Rest::Fresh));
+        let talked = Arc::new(Mutex::new(Talked::At(Rest::Fresh)));
         Arc::new(Conversation {
             core: self,
             on,
@@ -602,18 +602,8 @@ impl Core {
     }
 
     #[must_use]
-    pub fn chat(self: Arc<Self>, on: Option<String>, harness: Harness) -> Arc<Conversation> {
-        Arc::new(Conversation {
-            core: self,
-            on,
-            kind: ConversationKind::Chat(harness),
-            talked: Mutex::new(Talked::At(Rest::Fresh)),
-        })
-    }
-
-    #[must_use]
     pub fn talk(self: Arc<Self>, on: Option<String>) -> Arc<Conversation> {
-        let talked = Mutex::new(Talked::At(Rest::Fresh));
+        let talked = Arc::new(Mutex::new(Talked::At(Rest::Fresh)));
         Arc::new(Conversation {
             core: self,
             on,
@@ -1100,6 +1090,44 @@ fn chance() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
+#[derive(uniffi::Object)]
+pub struct Chat {
+    harness: Harness,
+    talked: Arc<Mutex<Talked>>,
+}
+
+#[uniffi::export]
+impl Chat {
+    #[uniffi::constructor]
+    #[must_use]
+    pub fn new(harness: Harness) -> Arc<Self> {
+        Arc::new(Self {
+            harness,
+            talked: Arc::new(Mutex::new(Talked::At(Rest::Fresh))),
+        })
+    }
+
+    pub fn ask(
+        &self,
+        core: Arc<Core>,
+        on: Option<String>,
+        words: String,
+    ) -> Result<Arc<Asking>, Unanswered> {
+        Arc::new(Conversation {
+            core,
+            on,
+            kind: ConversationKind::Chat(self.harness),
+            talked: Arc::clone(&self.talked),
+        })
+        .ask(words)
+    }
+
+    #[must_use]
+    pub fn resumes(&self) -> bool {
+        held(&self.talked).session().is_some()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ConversationKind {
     Chat(Harness),
@@ -1112,7 +1140,7 @@ pub struct Conversation {
     core: Arc<Core>,
     on: Option<String>,
     kind: ConversationKind,
-    talked: Mutex<Talked>,
+    talked: Arc<Mutex<Talked>>,
 }
 
 impl Conversation {
@@ -1152,7 +1180,14 @@ impl Conversation {
             rpc: self.core.rpc.clone(),
             tell,
         };
-        self.core.handle.spawn(talk.steps(request));
+        let reply = match self.kind {
+            ConversationKind::Chat(harness) => Some(ChatReply::Awaiting {
+                harness,
+                resumed: request.resumed.clone(),
+            }),
+            ConversationKind::General { .. } | ConversationKind::Talk => None,
+        };
+        self.core.handle.spawn(talk.steps(request, reply));
         let listening = tokio::sync::Mutex::new(Listening {
             told,
             accepted: false,
@@ -1199,13 +1234,77 @@ enum Told {
     Failed(Unanswered),
 }
 
+enum ChatReply {
+    Awaiting {
+        harness: Harness,
+        resumed: Option<String>,
+    },
+    Receiving {
+        steps: usize,
+        bytes: usize,
+    },
+}
+
+impl ChatReply {
+    const STEPS_MAX: usize = 1024;
+    const BYTES_MAX: usize = 1024 * 1024;
+
+    fn read(&mut self, said: api::AskResponse) -> Result<Heard, Unanswered> {
+        let runner = said.runner;
+        let heard = Heard::of(said)?;
+        match (&mut *self, &heard) {
+            (Self::Awaiting { harness, resumed }, Heard::Session(id)) => {
+                if runner != Some(api::Harness::from(*harness).into()) {
+                    return Err(Unanswered::unread("a different agent answered the chat"));
+                }
+                if SessionId::parse(id).is_none() {
+                    return Err(Unanswered::unread("invalid chat session"));
+                }
+                if resumed.as_ref().is_some_and(|expected| expected != id) {
+                    return Err(Unanswered::unread("the agent changed chat sessions"));
+                }
+            }
+            (Self::Awaiting { .. }, Heard::Step(_)) => {
+                return Err(Unanswered::unread(
+                    "the agent did not identify the chat session",
+                ));
+            }
+            (Self::Receiving { .. }, Heard::Session(_)) => {
+                return Err(Unanswered::unread("the agent named a second chat session"));
+            }
+            (Self::Receiving { steps, bytes }, Heard::Step(Step::Said { text })) => {
+                if text.trim().is_empty() {
+                    return Err(Unanswered::unread("the agent sent an empty chat message"));
+                }
+                if *steps == Self::STEPS_MAX || text.len() > Self::BYTES_MAX - *bytes {
+                    return Err(Unanswered::unread(
+                        "the chat reply exceeded the phone's display limit",
+                    ));
+                }
+                *steps += 1;
+                *bytes += text.len();
+                assert!(*steps <= Self::STEPS_MAX);
+                assert!(*bytes <= Self::BYTES_MAX);
+                return Ok(heard);
+            }
+            (Self::Receiving { .. }, Heard::Step(Step::Ran { .. } | Step::Denied { .. })) => {
+                return Err(Unanswered::unread(
+                    "the agent attempted a tool in a message-only chat",
+                ));
+            }
+        }
+        *self = Self::Receiving { steps: 0, bytes: 0 };
+        Ok(heard)
+    }
+}
+
 struct Talk {
     rpc: Rpc,
     tell: mpsc::Sender<Told>,
 }
 
 impl Talk {
-    async fn steps(self, request: api::AskRequest) {
+    async fn steps(self, request: api::AskRequest, mut chat: Option<ChatReply>) {
         let within = self.rpc.patience().saturating_add(positive::TURN_WAIT);
         let deadline = Instant::now() + within.get();
         let asked = tokio::select! {
@@ -1227,7 +1326,20 @@ impl Talk {
                 said = timeout_at(deadline, steps.message()) => said,
             };
             let said = match said {
-                Ok(Ok(Some(said))) => Heard::of(said),
+                Ok(Ok(Some(said))) => match &mut chat {
+                    Some(chat) => chat.read(said),
+                    None => Heard::of(said),
+                },
+                Ok(Ok(None))
+                    if matches!(
+                        chat,
+                        Some(ChatReply::Awaiting { .. } | ChatReply::Receiving { steps: 0, .. })
+                    ) =>
+                {
+                    Err(Unanswered::unread(
+                        "the agent ended the chat without a reply",
+                    ))
+                }
                 Ok(Ok(None)) => return self.last(Told::Ended).await,
                 Ok(Err(status)) => Err(Unanswered::of(&status, Refusals::Others)),
                 Err(_) => Err(Unanswered::late(within.get())),
@@ -1345,6 +1457,67 @@ impl Drop for Asking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_only_accepts_text_after_the_expected_agent_identifies_its_session() {
+        use api::ask_response::Step as Wire;
+        let message = |step| api::AskResponse {
+            step: Some(step),
+            runner: None,
+        };
+        let session = |runner, id: &str| api::AskResponse {
+            step: Some(Wire::Session(id.to_owned())),
+            runner: Some(api::Harness::from(runner).into()),
+        };
+        let mut reply = ChatReply::Awaiting {
+            harness: Harness::Codex,
+            resumed: Some("abcd".to_owned()),
+        };
+        let text = message(Wire::Said("hello".to_owned()));
+        for invalid in [
+            text.clone(),
+            message(Wire::Session("abcd".to_owned())),
+            session(Harness::Pi, "abcd"),
+            session(Harness::Codex, "1234"),
+        ] {
+            assert!(reply.read(invalid).is_err());
+        }
+        let valid = session(Harness::Codex, "abcd");
+        assert!(matches!(reply.read(valid.clone()), Ok(Heard::Session(id)) if id == "abcd"));
+        assert!(reply.read(valid).is_err());
+        assert!(reply.read(message(Wire::Said(" ".to_owned()))).is_err());
+        assert!(
+            reply
+                .read(message(Wire::Ran(api::ask_response::Ran::default())))
+                .is_err()
+        );
+        assert!(
+            matches!(reply.read(text), Ok(Heard::Step(Step::Said { text })) if text == "hello")
+        );
+
+        let mut fresh = ChatReply::Awaiting {
+            harness: Harness::Pi,
+            resumed: None,
+        };
+        assert!(fresh.read(session(Harness::Pi, "../invalid")).is_err());
+        assert!(fresh.read(session(Harness::Pi, "1234")).is_ok());
+    }
+
+    #[test]
+    fn chat_limits_both_the_number_of_messages_and_the_bytes_of_a_reply() {
+        let message = |bytes| api::AskResponse {
+            step: Some(api::ask_response::Step::Said("a".repeat(bytes))),
+            runner: None,
+        };
+        let mut reply = ChatReply::Receiving { steps: 0, bytes: 0 };
+        assert!(reply.read(message(ChatReply::BYTES_MAX)).is_ok());
+        assert!(reply.read(message(1)).is_err());
+        let mut reply = ChatReply::Receiving { steps: 0, bytes: 0 };
+        for _ in 0..ChatReply::STEPS_MAX {
+            assert!(reply.read(message(1)).is_ok());
+        }
+        assert!(reply.read(message(1)).is_err());
+    }
 
     #[test]
     fn a_machine_is_reached_on_lune_s_port_of_the_tailnet() {

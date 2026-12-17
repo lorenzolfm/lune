@@ -27,62 +27,14 @@ struct HarnessPicker: View {
     }
 }
 
-@Observable
-private final class ChatThread: Identifiable {
-    let id = UUID()
-    let machine: String
-    let harness: Harness
-    let outbox = Outbox()
-    private var conversation: Conversation?
-    private(set) var turns: [AskTurn] = []
-    private(set) var busy = false
-
-    init(machine: String, harness: Harness) {
-        self.machine = machine
-        self.harness = harness
-    }
-
-    var empty: Bool { turns.isEmpty && outbox.typed.isEmpty && !busy }
-
-    func send(using luned: Luned) {
-        guard !busy, outbox.ready else { return }
-        busy = true
-        Task { await deliver(using: luned) }
-    }
-
-    private func deliver(using luned: Luned) async {
-        defer { busy = false }
-        var accepted: Asking?
-        await outbox.send { [self] words in
-            let thread = try conversation ?? luned.chat(on: machine, with: harness)
-            let turn = try thread.ask(words: words)
-            try await turn.arrived()
-            conversation = thread
-            turns.append(AskTurn(words: words))
-            accepted = turn
-        }
-        guard let accepted else { return }
-        outbox.movedOn()
-        let index = turns.count - 1
-        do {
-            while let step = try await accepted.next() {
-                turns[index].steps.append(step)
-            }
-        } catch {
-            turns[index].failed = reason(error)
-        }
-    }
-}
-
 struct ChatView: View {
     let machines: [String]
-    @State private var thread: ChatThread?
-    @State private var recent: [ChatThread] = []
+    @State private var chats = ChatHistory()
     @State private var brief: AskPlace?
 
     var body: some View {
         Group {
-            if let thread {
+            if let thread = chats.current {
                 ChatTranscript(thread: thread, pick: pick)
                     .id(thread.id)
                     .toolbar { controls(thread) }
@@ -93,13 +45,23 @@ struct ChatView: View {
         .navigationTitle("Chat")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: machines, initial: true) { _, names in
-            if let thread, names.contains(thread.machine) { return }
+            if let thread = chats.current, names.contains(thread.machine) { return }
             if let first = names.first {
-                pick(first, thread?.harness ?? .claudeCode)
-            } else if let old = thread {
-                remember(old)
-                thread = nil
+                pick(first, chats.current?.harness ?? .claudeCode)
             }
+        }
+        .alert("Recent chats are full", isPresented: $chats.full) {
+            if let thread = chats.current, !thread.busy, let first = machines.first {
+                Button("Discard current chat", role: .destructive) {
+                    let machine = machines.contains(thread.machine) ? thread.machine : first
+                    chats.discard(thread, on: machine)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "All recent chats have drafts or pending replies. Clear a draft or wait for a reply to make room."
+            )
         }
         .sheet(item: $brief) { place in
             NavigationStack {
@@ -153,7 +115,7 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button("New chat", systemImage: "square.and.pencil") {
-                show(ChatThread(machine: current.machine, harness: current.harness))
+                chats.show(ChatThread(machine: current.machine, harness: current.harness))
             }
             .disabled(current.empty)
         }
@@ -165,11 +127,13 @@ struct ChatView: View {
                 brief = AskPlace(machine: current.machine, target: .talk, title: "Talk")
             }
             Section("Recent chats") {
-                ForEach(recent) { chat in
+                ForEach(chats.recent) { chat in
                     Button {
-                        show(chat)
+                        chats.show(chat)
                     } label: {
-                        Text(String((chat.turns.first?.words ?? "Draft").prefix(72)))
+                        Text(
+                            verbatim: String(
+                                (chat.turns.first?.words ?? chat.outbox.typed).prefix(72)))
                         Text("\(chat.harness.title) · \(chat.machine)")
                     }
                     .disabled(!machines.contains(chat.machine))
@@ -182,25 +146,7 @@ struct ChatView: View {
     }
 
     private func pick(_ machine: String, _ harness: Harness) {
-        if thread?.machine == machine && thread?.harness == harness { return }
-        let existing = recent.first { $0.machine == machine && $0.harness == harness }
-        show(existing ?? ChatThread(machine: machine, harness: harness))
-    }
-
-    private func show(_ next: ChatThread) {
-        recent.removeAll { $0 === next }
-        if let thread { remember(thread) }
-        thread = next
-    }
-
-    private func remember(_ old: ChatThread) {
-        guard !old.empty else { return }
-        recent.insert(old, at: 0)
-        if recent.count > 24,
-            let index = recent.lastIndex(where: { !$0.busy && $0.outbox.typed.isEmpty })
-        {
-            recent.remove(at: index)
-        }
+        chats.pick(machine, harness)
     }
 }
 
@@ -217,6 +163,10 @@ private struct ChatTranscript: View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 26) {
+                    if thread.trimmed {
+                        Text("Showing the most recent messages")
+                            .font(.footnote).foregroundStyle(Palette.mute)
+                    }
                     ForEach(thread.turns) { turn in
                         ChatExchange(turn: turn, harness: thread.harness)
                     }
@@ -231,7 +181,7 @@ private struct ChatTranscript: View {
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: thread.turns.count) { _, _ in
+            .onChange(of: thread.turns.last?.id) { _, _ in
                 reader.scrollTo("end", anchor: .bottom)
             }
             .onScrollGeometryChange(for: Bool.self) { geometry in

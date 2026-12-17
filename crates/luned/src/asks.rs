@@ -457,35 +457,25 @@ impl SessionEntries {
             session.as_str().len() <= SESSION_ID_BYTES_MAX,
             "session id stays within SESSION_ID_BYTES_MAX"
         );
-        self.modes.insert(session.clone(), mode);
         let queue = match mode {
             AskMode::Review => &mut self.review,
             AskMode::General => &mut self.general,
             AskMode::Talk => &mut self.talk,
             AskMode::Chat(_) => &mut self.chat,
         };
-        queue.push_back(session);
-        while queue.len() > SESSIONS_PER_MODE_MAX {
-            if let Some(evicted) = queue.pop_front() {
-                self.modes.remove(&evicted);
-            }
+        if queue.len() == SESSIONS_PER_MODE_MAX {
+            let evicted = queue.pop_front().expect("a full queue holds a session");
+            let removed = self.modes.remove(&evicted);
+            assert!(removed.is_some());
         }
+        let previous = self.modes.insert(session.clone(), mode);
+        assert!(previous.is_none());
+        queue.push_back(session);
+        assert!(queue.len() <= SESSIONS_PER_MODE_MAX);
         assert_eq!(
             self.modes.len(),
             self.review.len() + self.general.len() + self.talk.len() + self.chat.len(),
             "session ledger map and queues stay in sync"
-        );
-        assert!(
-            self.review.len() <= SESSIONS_PER_MODE_MAX,
-            "review session ledger stays within SESSIONS_PER_MODE_MAX"
-        );
-        assert!(
-            self.general.len() <= SESSIONS_PER_MODE_MAX,
-            "general session ledger stays within SESSIONS_PER_MODE_MAX"
-        );
-        assert!(
-            self.talk.len() <= SESSIONS_PER_MODE_MAX,
-            "talk session ledger stays within SESSIONS_PER_MODE_MAX"
         );
     }
 
@@ -612,6 +602,18 @@ impl SessionModes {
     }
 
     pub fn record(&self, session: SessionId, mode: AskMode) {
+        self.insert(session, mode);
+    }
+
+    pub(crate) fn start_chat(&self, session: &SessionId, harness: Harness) -> Result<(), String> {
+        if self.insert(session.clone(), AskMode::Chat(harness)) {
+            Ok(())
+        } else {
+            Err("the agent reused an existing session for a new chat".to_owned())
+        }
+    }
+
+    fn insert(&self, session: SessionId, mode: AskMode) -> bool {
         let should_persist = {
             let mut ledger = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = ledger.entries.get(&session) {
@@ -621,7 +623,7 @@ impl SessionModes {
                         session.as_str()
                     ));
                 }
-                return;
+                return false;
             }
             ledger.entries.insert(session, mode);
             ledger.generation = ledger
@@ -631,7 +633,7 @@ impl SessionModes {
             matches!(ledger.storage, SessionStorage::Writable { .. })
         };
         if !should_persist {
-            return;
+            return true;
         }
         let _writing = self
             .write_lock
@@ -661,6 +663,7 @@ impl SessionModes {
                 }
             }
         }
+        true
     }
 }
 
@@ -1563,7 +1566,12 @@ impl Asked {
                 gate: None,
             }),
             Harness::Pi => {
-                let session_dir = pi_sessions_folder()?;
+                let session_dir = if matches!(self.kind, AskKind::Chat { .. }) {
+                    headless::runtime_subfolder("pi-chats")
+                        .map_err(|error| format!("pi's chat folder could not be made: {error}"))?
+                } else {
+                    pi_sessions_folder()?
+                };
                 let bare = bare_folder()?;
                 Ok(Run {
                     command: self.pi_without_tools(resumed, &session_dir, &bare, instruction),
@@ -1656,6 +1664,7 @@ impl Asked {
             claude.args(["--resume", session.as_str()]);
         }
         if chat {
+            claude.arg("--disable-slash-commands");
             self.placed_in(&mut claude, &bare_folder()?);
         } else {
             self.placed(&mut claude);
@@ -1703,7 +1712,11 @@ impl Asked {
         pi.arg("--no-tools");
         pi.arg("--system-prompt").arg(instruction);
         if let Some(session) = resumed {
-            pi.args(["--session-id", session.as_str()]);
+            let flag = match self.kind {
+                AskKind::Chat { .. } => "--session",
+                _ => "--session-id",
+            };
+            pi.args([flag, session.as_str()]);
         }
         self.placed_in(&mut pi, bare);
         pi
@@ -4407,7 +4420,9 @@ console.log(JSON.stringify({ entries, results }));
         let sessions = SessionModes::at(path.clone());
         let id = session("1234");
         assert!(sessions.check_resume(&id, chat.mode()).is_err());
-        sessions.record(id.clone(), chat.mode());
+        assert!(sessions.start_chat(&id, Harness::Codex).is_ok());
+        assert!(sessions.start_chat(&id, Harness::Codex).is_err());
+        assert!(sessions.start_chat(&id, Harness::Pi).is_err());
         let restored = SessionModes::at(path);
         assert!(restored.check_resume(&id, chat.mode()).is_ok());
         for mode in [

@@ -111,8 +111,10 @@ and on the others you watch, and what the agent in each terminal is doing.
   agy, Codex or Pi for a chat or a new worktree agent. Chat uses the selected
   CLI’s default model and has no project tools. Switch agents or machines
   from the title, or use the history menu to return to a recent conversation
-  or open the shared Claude Talk brief. Recent chats live in memory. Update
-  luned on the phone’s host and any remote host before using Chat.
+  or open the shared Claude Talk brief. The phone keeps up to 24 recent chats
+  in memory alongside the current one. Each shows up to 100 recent turns,
+  with fewer for long replies. Update luned on the phone’s host and any
+  remote host before using Chat.
 
 ## Install
 

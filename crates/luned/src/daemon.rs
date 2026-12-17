@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -1285,9 +1286,12 @@ impl Daemon for Host {
         self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
         let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(sessions, mode, move |wanted, hear| {
-            asked.talk_with_gate(wanted, turn_gate.as_ref(), hear)
-        });
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
         Ok(Response::new(self.counted(steps)))
     }
 
@@ -1310,7 +1314,7 @@ impl Daemon for Host {
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
         self.trust_ask(asked.trust_target()).await;
-        let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
+        let steps = talked(sessions, AskMode::Review, None, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
         Ok(Response::new(self.counted(steps)))
@@ -3615,6 +3619,7 @@ fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
+    resumed: Option<SessionId>,
     talk: T,
 ) -> ReceiverStream<Result<AskResponse, Status>>
 where
@@ -3641,11 +3646,31 @@ where
     });
     let failed = heard.clone();
     let talking = task::spawn_blocking(move || {
+        let first = Cell::new(true);
         let hear = |step: Step| {
-            if let Step::Session { id, .. } = &step {
-                sessions.record(id.clone(), mode);
-            }
-            match heard.blocking_send(Ok(step.answer())) {
+            let initial = first.replace(false);
+            let recorded = match (&step, mode) {
+                (Step::Session { id, runner }, AskMode::Chat(harness))
+                    if initial && *runner == harness =>
+                {
+                    match &resumed {
+                        None => sessions.start_chat(id, harness),
+                        Some(expected) if expected == id => Ok(()),
+                        Some(_) => Err("the agent changed chat sessions".to_owned()),
+                    }
+                }
+                (Step::Said(_), AskMode::Chat(_)) if !initial => Ok(()),
+                (_, AskMode::Chat(_)) => Err("unexpected reply for the chat session".to_owned()),
+                (Step::Session { id, .. }, _) => {
+                    sessions.record(id.clone(), mode);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            let answer = recorded
+                .map(|()| step.answer())
+                .map_err(|why| Status::from(PreconditionFailed::new(why)));
+            match heard.blocking_send(answer) {
                 Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
             }
         };
@@ -4396,6 +4421,7 @@ mod tests {
             let steps = talked(
                 Arc::new(SessionModes::in_memory()),
                 AskMode::General,
+                None,
                 |_, hear| {
                     hear(Step::Said("Looking.".to_owned()));
                     panic!("the runner of the turn fails");
