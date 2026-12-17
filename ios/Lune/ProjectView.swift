@@ -11,9 +11,7 @@ struct ProjectView: View {
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
     @State private var alert: ProjectAlert?
-    @State private var flowHaptic = 0
-    @State private var destructiveHaptic = 0
-    @State private var errorHaptic = 0
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -48,9 +46,9 @@ struct ProjectView: View {
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
                             startFlow: { interactive in
-                                flowHaptic += 1
                                 let (inserted, _) = flowBusy.insert(worktree.id)
                                 precondition(inserted)
+                                sensory.fire(.impact(weight: .light))
                                 Task {
                                     do {
                                         let flow = try await luned.startFlow(
@@ -68,13 +66,10 @@ struct ProjectView: View {
                                 }
                             },
                             controlFlow: { control in
-                                if control.isDestructive {
-                                    destructiveHaptic += 1
-                                } else {
-                                    flowHaptic += 1
-                                }
                                 let (inserted, _) = flowBusy.insert(worktree.id)
                                 precondition(inserted)
+                                sensory.fire(
+                                    control.isDestructive ? .warning : .impact(weight: .light))
                                 Task {
                                     do {
                                         try await luned.controlFlow(
@@ -121,9 +116,9 @@ struct ProjectView: View {
             titleVisibility: .visible, presenting: closing
         ) { worktree in
             Button("Close the worktree and its views", role: .destructive) {
-                destructiveHaptic += 1
                 let (closed, _) = closings.insert(worktree.id)
                 precondition(closed)
+                sensory.fire(.warning)
                 Task {
                     do {
                         try await luned.close(worktree, on: seat.machine)
@@ -139,9 +134,7 @@ struct ProjectView: View {
         } message: { shown in
             Text(shown.message)
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: flowHaptic)
-        .sensoryFeedback(.warning, trigger: destructiveHaptic)
-        .sensoryFeedback(.error, trigger: errorHaptic)
+        .sensoryCue(sensory)
     }
 
     private var closingShown: Binding<Bool> {
@@ -165,7 +158,7 @@ struct ProjectView: View {
 
     private func fail(_ why: String) {
         alert = .failed(why)
-        errorHaptic += 1
+        sensory.fire(.error)
     }
 
     private var alertShown: Binding<Bool> {
@@ -276,7 +269,7 @@ struct ViewRow: View {
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
     @State private var closing = false
-    @State private var closeHaptic = 0
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -316,12 +309,12 @@ struct ViewRow: View {
                 .disabled(closing)
             }
         }
-        .sensoryFeedback(.warning, trigger: closeHaptic)
+        .sensoryCue(sensory)
     }
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
-        closeHaptic += 1
+        sensory.fire(.warning)
         closing = true
         Task {
             do {

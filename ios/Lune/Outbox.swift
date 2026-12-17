@@ -98,13 +98,11 @@ extension View {
                 }
             }
             .sensoryFeedback(trigger: outbox.outgoing) { _, now in
-                if now.clears() {
-                    return .impact(weight: .light)
+                switch now {
+                case .sent: .impact(weight: .light)
+                case .failed: .error
+                case .typing, .sending: nil
                 }
-                if case .failed = now {
-                    return .error
-                }
-                return nil
             }
     }
 }

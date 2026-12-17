@@ -3,11 +3,9 @@ import SwiftUI
 
 struct MachineView: View {
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var typed = ""
     @State private var refused: String?
-    @State private var addedHaptic = 0
-    @State private var errorHaptic = 0
-    @State private var removedHaptic = 0
 
     var body: some View {
         MoonList {
@@ -31,8 +29,8 @@ struct MachineView: View {
                                 }
                                 .disabled(luned.reaches.last?.id == reach.id)
                                 Button("Remove", systemImage: "trash", role: .destructive) {
-                                    removedHaptic += 1
                                     luned.remove(reach.host)
+                                    sensory.fire(.warning)
                                 }
                             } label: {
                                 Image(systemName: "ellipsis.circle")
@@ -42,11 +40,12 @@ struct MachineView: View {
                         }
                     }
                     .onDelete { offsets in
-                        if !offsets.isEmpty {
-                            removedHaptic += 1
-                        }
-                        for host in offsets.map({ luned.hosts[$0] }) {
+                        let hosts = offsets.map { luned.hosts[$0] }
+                        for host in hosts {
                             luned.remove(host)
+                        }
+                        if !hosts.isEmpty {
+                            sensory.fire(.warning)
                         }
                     }
                     .onMove { moved, before in
@@ -80,9 +79,6 @@ struct MachineView: View {
                 EditButton()
             }
         }
-        .sensoryFeedback(.success, trigger: addedHaptic)
-        .sensoryFeedback(.error, trigger: errorHaptic)
-        .sensoryFeedback(.warning, trigger: removedHaptic)
     }
 
     private enum MoveDirection: Int {
@@ -107,10 +103,10 @@ struct MachineView: View {
             try luned.add(typed)
             typed = ""
             refused = nil
-            addedHaptic += 1
+            sensory.fire(.success)
         } catch {
             refused = reason(error)
-            errorHaptic += 1
+            sensory.fire(.error)
         }
     }
 }

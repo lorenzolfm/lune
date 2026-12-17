@@ -16,6 +16,16 @@ private enum ScreenDisclosure {
     }
 }
 
+extension Answer {
+    fileprivate var sensoryFeedback: SensoryFeedback {
+        switch self {
+        case .choice: .impact(weight: .light)
+        case .escape: .warning
+        case .text: preconditionFailure("text answers go through send(on:)")
+        }
+    }
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
     @Environment(Luned.self) private var luned
@@ -33,9 +43,7 @@ struct AgentView: View {
     @State private var isVisible = false
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
-    @State private var choiceHaptic = 0
-    @State private var escapeHaptic = 0
-    @State private var errorHaptic = 0
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = luned.agent(at: terminal)
@@ -95,11 +103,9 @@ struct AgentView: View {
                 dictation.stop()
             }
         }
-        .refreshable { await load() }
+        .refreshable { await load(hapticOnError: true) }
         .task(id: agent) { await load() }
-        .sensoryFeedback(.impact(weight: .light), trigger: choiceHaptic)
-        .sensoryFeedback(.warning, trigger: escapeHaptic)
-        .sensoryFeedback(.error, trigger: errorHaptic)
+        .sensoryCue(sensory)
     }
 
     @ViewBuilder
@@ -128,7 +134,6 @@ struct AgentView: View {
             }
             Section("Actions") {
                 Button("Escape", systemImage: "escape", role: .destructive) {
-                    escapeHaptic += 1
                     answer(.escape, on: waiting.at)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -166,7 +171,6 @@ struct AgentView: View {
         case .menu(let choices, let chosen):
             Section("Answer") {
                 AgentMenuChoices(choices: choices, chosen: chosen) { index, label in
-                    choiceHaptic += 1
                     answer(.choice(index: index, label: label), on: waiting.at)
                 }
             }
@@ -209,7 +213,7 @@ struct AgentView: View {
         if case .busy = luned.agent(at: terminal)?.status { true } else { false }
     }
 
-    private func load() async {
+    private func load(hapticOnError: Bool = false) async {
         loads += 1
         let load = loads
         let read: Result<Waiting, Error>
@@ -233,7 +237,9 @@ struct AgentView: View {
             unread = nil
         case .failure(let error):
             unread = reason(error)
-            errorHaptic += 1
+            if hapticOnError, !Task.isCancelled {
+                sensory.fire(.error)
+            }
         }
     }
 
@@ -263,6 +269,7 @@ struct AgentView: View {
     private func answer(_ answer: Answer, on screen: Screen) {
         precondition(!answering)
         precondition(!outbox.locked)
+        sensory.fire(answer.sensoryFeedback)
         dictation.stop()
         typing = false
         answering = true
@@ -272,7 +279,7 @@ struct AgentView: View {
                 unanswered = nil
             } catch {
                 unanswered = reason(error)
-                errorHaptic += 1
+                sensory.fire(.error)
             }
             await load()
             answering = false
