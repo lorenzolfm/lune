@@ -1,8 +1,45 @@
+use std::borrow::Borrow;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::process::Command;
 
 pub const TURN_VAR: &str = "LUNE_TURN";
 pub const BEFORE_VAR: &str = "LUNE_TURN_BEFORE";
+
+pub const SESSION_ID_BYTES_MAX: usize = 128;
+
+const _: () = assert!(SESSION_ID_BYTES_MAX >= 36);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    #[must_use]
+    pub fn parse(id: &str) -> Option<Self> {
+        if id.len() > SESSION_ID_BYTES_MAX {
+            return None;
+        }
+        let first = id
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_hexdigit());
+        let uuid = first
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
+        uuid.then(|| SessionId(id.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SessionId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Turn {

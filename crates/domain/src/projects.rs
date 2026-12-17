@@ -1258,7 +1258,7 @@ pub enum Closing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
     Terminal(TerminalKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
 }
 
 #[derive(Debug)]
@@ -1440,7 +1440,7 @@ impl Ask {
                         .map(Ask::CloseView),
                     (None, Some(view)) => id("view", view)
                         .map(ViewId)
-                        .map(CloseTarget::NonTerminal)
+                        .map(CloseTarget::ViewById)
                         .map(Ask::CloseView),
                     (Some(_), Some(_)) => {
                         Err("close_view: it names both a terminal and a view".to_owned())
@@ -5631,7 +5631,7 @@ mod tests {
         let ask = Ask::of_api(by_view, |_| panic!("spot must not run")).unwrap();
         assert!(matches!(
             ask,
-            Ask::CloseView(CloseTarget::NonTerminal(v)) if v == ViewId::of(9).unwrap()
+            Ask::CloseView(CloseTarget::ViewById(v)) if v == ViewId::of(9).unwrap()
         ));
 
         let both = Asked::CloseView(CloseView {

@@ -45,26 +45,7 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { interactive in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                sensory.fire(.impact(weight: .light))
-                                Task {
-                                    do {
-                                        let flow = try await luned.startFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            interactive: interactive)
-                                        if case .queued = flow.state {
-                                            alert = .queued(
-                                                flow.detail
-                                                    ?? "Flow queued until a running flow ends.")
-                                        }
-                                    } catch {
-                                        fail(reason(error))
-                                    }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
+                            startFlow: { startFlow(in: worktree, interactive: $0) },
                             controlFlow: { control in
                                 let (inserted, _) = flowBusy.insert(worktree.id)
                                 precondition(inserted)
@@ -135,6 +116,27 @@ struct ProjectView: View {
             Text(shown.message)
         }
         .sensoryCue(sensory)
+    }
+
+    private func startFlow(in worktree: Worktree, interactive: Bool) {
+        let (inserted, _) = flowBusy.insert(worktree.id)
+        precondition(inserted)
+        sensory.fire(.impact(weight: .light))
+        Task {
+            do {
+                let flow = try await luned.startFlow(
+                    on: seat.machine, worktree: worktree.id,
+                    interactive: interactive)
+                if case .queued = flow.state {
+                    alert = .queued(
+                        flow.detail
+                            ?? "Flow queued until a running flow ends.")
+                }
+            } catch {
+                fail(reason(error))
+            }
+            flowBusy.remove(worktree.id)
+        }
     }
 
     private var closingShown: Binding<Bool> {

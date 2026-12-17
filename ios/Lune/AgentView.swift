@@ -64,12 +64,14 @@ struct AgentView: View {
         )
         .safeAreaInset(edge: .bottom) {
             if isActive, let waiting, acceptsWords(waiting) {
-                AgentComposer(
-                    outbox: outbox,
-                    dictation: dictation,
-                    typing: $typing,
-                    disabled: answering,
-                    onSend: { send(on: waiting.at) }
+                AskComposer(
+                    outbox: outbox, dictation: dictation, prompt: "Reply",
+                    enabled: !answering, typing: $typing,
+                    send: { send(on: waiting.at) },
+                    toggleDictation: {
+                        typing = false
+                        dictation.toggle(into: outbox)
+                    }
                 )
             }
         }
