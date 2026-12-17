@@ -58,7 +58,7 @@ lune ssh <destination>
 lune forward <open|ls|ports|close> ...
 lune term list [--on <machine>]
 lune term new [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
-lune term split [--right|--down] [--to <key>] [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
+lune term split [--right|--down] [--to <key>|--dir <dir>] [--name <name>] [--on <machine>] [-- <command>...]
 lune term close [--to <key>] [<key>] [--on <machine>]
 lune term rename <name> [--to <key>] [--on <machine>]
 lune term focus [--to <key>] [<key>] [--on <machine>]
@@ -187,14 +187,16 @@ lune update [--mux]
   `project/worktree`, and name. `lune term new` opens a new tab and `lune term
   split` opens a `--right` (default) or `--down` split pane beside `--to` (or
   `$LUNE_MUX_TERMINAL`), optionally naming it with `--name` and running a
-  command after `--`, and prints the new `<id>@<made_at>` key. `lune term
-  rename`, `lune term focus`, and `lune term close` update the canonical layout
-  and sidebar. `lune term send` delivers literal text (or piped stdin), named
-  control keys via repeatable `--key` (such as `Enter`, `Escape`, `Ctrl+C`,
-  `Tab`, `Up`, `Down`, `Left`, `Right`), and optional trailing `--enter` to any
-  shell or agent terminal; `lune term read` prints the visible screen (or full
-  scrollback with `--full`). Stale `<id>@<made_at>` keys whose terminal was
-  recreated are refused. Exits 5 where no luned runs.
+  command after `--`, and prints the new `<id>@<made_at>` key. Use `--dir` to
+  select a worktree by directory. With `--on`, give an absolute path on that
+  machine. Splitting requires an existing pane. `lune term rename`, `lune term
+  focus`, and `lune term close` update the canonical layout and sidebar.
+  `lune term send` accepts up to 64 events and 64 KiB of text. It sends text
+  first, then repeated `--key` values (such as `Enter`, `Escape`, `Ctrl+C`,
+  `Tab`, `Up`, `Down`, `Left`, `Right`), then an optional `--enter`. It reads
+  piped stdin when given no text, keys, or `--enter`. `lune term read` prints
+  the visible screen (or full scrollback with `--full`). Stale `<id>@<made_at>`
+  keys whose terminal was recreated are refused. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
   paused (with why), resumed, retried, taken over, aborted, landed and done, step

@@ -236,6 +236,10 @@ pub enum Command {
         folder: Dir,
         answer: Answering,
     },
+    FocusTerminal {
+        key: TerminalKey,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
     FocusView {
         view: ViewId,
         answer: oneshot::Sender<Result<(), String>>,
@@ -259,7 +263,6 @@ pub enum Command {
     OpenTerminal {
         worktree: WorktreeId,
         placement: TerminalPlacement,
-        beside_view: Option<ViewId>,
         opens: Opens,
         name: Option<Name>,
         answer: oneshot::Sender<Result<OpenedTerminal, String>>,
@@ -287,8 +290,10 @@ pub enum MergedRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPlacement {
     Tab,
-    SplitRight,
-    SplitDown,
+    Split {
+        beside: Option<TerminalKey>,
+        towards: Towards,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1640,6 +1645,14 @@ impl Layouts {
                             None => Outcome::Untaken { opened: None },
                         })
                     }),
+                    Ask::RenameByKey { terminal, to } => {
+                        self.terminal_by_key(terminal).and_then(|id| {
+                            self.changed_opening(Change::RenameTerminal {
+                                terminal: id.view(),
+                                to,
+                            })
+                        })
+                    }
                     Ask::CloseView(key) => self.close_view(key),
                     Ask::ReviveView => self.revive_view(),
                     Ask::SleepView(view) => self.sleep_view(view),
@@ -1801,6 +1814,13 @@ impl Layouts {
                 let changing = self.close_merged_worktree(worktree, &folder);
                 self.changing(changing, answer);
             }
+            Command::FocusTerminal { key, answer } => {
+                let result = self
+                    .terminal_by_key(key)
+                    .map_err(Failed::said)
+                    .and_then(|id| self.focus_view(id.view()));
+                let _ = answer.send(result);
+            }
             Command::FocusView { view, answer } => {
                 let _ = answer.send(self.focus_view(view));
             }
@@ -1832,11 +1852,10 @@ impl Layouts {
             Command::OpenTerminal {
                 worktree,
                 placement,
-                beside_view,
                 opens,
                 name,
                 answer,
-            } => match self.open_terminal(worktree, placement, beside_view, &opens, name) {
+            } => match self.open_terminal(worktree, placement, &opens, name) {
                 Ok(opening) => {
                     let opener = Opener::Terminal { answer };
                     self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
@@ -2145,7 +2164,6 @@ impl Layouts {
     ) {
         let Opening { terminal, inner } = opening;
         let view = terminal.view();
-        let terminal_key = key.as_ref().copied().ok();
         let made = self.heard_made(terminal, inner, key, at, None);
         if made.is_err() {
             self.unopened(terminal);
@@ -2163,10 +2181,12 @@ impl Layouts {
                 let _ = answer.send(made.map(|()| opened));
             }
             Opener::Terminal { answer } => {
-                let result = made.and_then(|()| {
-                    terminal_key
-                        .map(|key| OpenedTerminal { view, key })
-                        .ok_or_else(|| "luned opened a terminal with no key".to_owned())
+                let result = made.map(|()| {
+                    let known = self.known.get(&terminal).expect("a made terminal is known");
+                    OpenedTerminal {
+                        view,
+                        key: known.key,
+                    }
                 });
                 let _ = answer.send(result);
             }
@@ -3252,16 +3272,17 @@ impl Layouts {
         self.forget_closed(&terminals);
     }
 
+    fn terminal_by_key(&self, key: TerminalKey) -> Result<TerminalViewId, Failed> {
+        self.known
+            .iter()
+            .find_map(|(&id, known)| (known.key == key).then_some(id))
+            .ok_or_else(|| Failed::Gone(format!("no view holds terminal {} made then", key.id)))
+    }
+
     fn close_view(&mut self, target: CloseTarget) -> Result<Changing, Failed> {
         match target {
             CloseTarget::Terminal(key) => {
-                let held = self.known.iter().find(|(_, known)| known.key == key);
-                let Some((&terminal, _)) = held else {
-                    let id = key.id;
-                    return Err(Failed::Gone(format!(
-                        "no view holds terminal {id} made then"
-                    )));
-                };
+                let terminal = self.terminal_by_key(key)?;
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
@@ -3552,7 +3573,6 @@ impl Layouts {
         &mut self,
         worktree: WorktreeId,
         target_placement: TerminalPlacement,
-        beside_view: Option<ViewId>,
         opens: &Opens,
         name: Option<Name>,
     ) -> Result<Pending<MakeCall, Opening>, String> {
@@ -3566,15 +3586,18 @@ impl Layouts {
             .values()
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let focus = match beside_view {
-            Some(view) if found.layout().holds(view) => Some(view),
-            Some(view) => return Err(format!("worktree {worktree} holds no view {view}")),
-            None => arrival(found),
-        };
-        let beside = match target_placement {
-            TerminalPlacement::Tab => BesideLaid::Tab,
-            TerminalPlacement::SplitRight => BesideLaid::Towards(Towards::Right),
-            TerminalPlacement::SplitDown => BesideLaid::Towards(Towards::Down),
+        let (focus, beside) = match target_placement {
+            TerminalPlacement::Tab => (arrival(found), BesideLaid::Tab),
+            TerminalPlacement::Split { beside, towards } => {
+                let view = match beside {
+                    Some(key) => self.terminal_by_key(key).map_err(Failed::said)?.view(),
+                    None => arrival(found).ok_or("the worktree has no view to split")?,
+                };
+                if !found.layout().holds(view) {
+                    return Err(format!("worktree {worktree} holds no view {view}"));
+                }
+                (Some(view), BesideLaid::Towards(towards))
+            }
         };
         let view = terminal.view();
         let (placed, inner) = placement(found.layout(), focus, beside, view, size)?;
@@ -3589,22 +3612,17 @@ impl Layouts {
             .filter(|cwd| home.below(cwd).is_some());
         let folder = listed_cwd.unwrap_or(home);
         let cwd = folder.clone();
-        let made = Terminal::new(terminal, folder, opens.runs());
+        let made = Terminal::new(terminal, folder, opens.runs()).named(name);
         self.changed(Change::Open {
             worktree,
             view: View::Terminal(made),
             placed,
             size,
         })?;
-        if let Some(parsed_name) = name
-            && let Err(why) = self.changed(Change::RenameTerminal {
-                terminal: view,
-                to: Some(parsed_name),
-            })
-        {
-            self.troubles
-                .say(format!("terminal view {view} could not be renamed: {why}"));
-        }
+        assert_eq!(
+            self.layout(worktree).map(LayoutRef::last_focus),
+            Ok(Some(view))
+        );
         self.focus_on(None, view);
         self.spawned(terminal, &cwd, opens, inner)
     }

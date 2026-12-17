@@ -1154,6 +1154,7 @@ message ChangeProjectsRequest {
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
+    RenameByKey rename_by_key = 23;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1193,6 +1194,11 @@ message ChangeProjectsRequest {
 
   message RenameWorktree {
     fixed64 worktree = 1;
+    optional string to = 2;
+  }
+
+  message RenameByKey {
+    TerminalKey terminal = 1;
     optional string to = 2;
   }
 
@@ -2435,7 +2441,7 @@ message OpenTerminalRequest {
   On on = 1;
   fixed64 worktree = 2;
   Placement placement = 3;
-  optional fixed64 beside_view = 4;
+  TerminalKey beside_terminal = 4;
   Opens opens = 5;
   optional string name = 6;
 
@@ -2454,7 +2460,7 @@ message OpenTerminalResponse {
 
 message FocusViewRequest {
   On on = 1;
-  fixed64 view = 2;
+  TerminalKey terminal = 2;
 }
 
 message SendInputRequest {

@@ -62,6 +62,7 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         Some(Change::Pull(_)) => unserved_change("Pull"),
         Some(Change::ForgetProject(_)) => unserved_change("ForgetProject"),
         Some(Change::CloseProject(_)) => unserved_change("CloseProject"),
+        Some(Change::RenameByKey(_)) => unserved_change("RenameByKey"),
         Some(Change::Bring(_)) => unserved_change("Bring"),
         Some(Change::ReviveView(_)) => unserved_change("ReviveView"),
     }
@@ -766,6 +767,10 @@ mod tests {
         }
         let unserved = [
             (
+                "RenameByKey",
+                Some(Change::RenameByKey(change::RenameByKey::default())),
+            ),
+            (
                 "AddProject",
                 Some(Change::AddProject(change::AddProject::default())),
             ),
@@ -941,6 +946,34 @@ mod tests {
             let mut device = DaemonClient::new(channel);
             let refused = [
                 ("Info", device.info(()).await.map(drop)),
+                (
+                    "OpenTerminal",
+                    device
+                        .open_terminal(api::OpenTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "FocusView",
+                    device
+                        .focus_view(api::FocusViewRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "SendInput",
+                    device
+                        .send_input(api::SendInputRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "DumpTerminal",
+                    device
+                        .dump_terminal(api::DumpTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
                 ("ListAgents", device.list_agents(()).await.map(drop)),
                 (
                     "ListSkills",

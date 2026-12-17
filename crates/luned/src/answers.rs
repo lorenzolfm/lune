@@ -444,50 +444,56 @@ pub fn deliver_prompt(key: TerminalKey, harness: Harness, text: &str) -> Result<
     Err(Unanswered::Changed)
 }
 
-pub fn validate_send_input(pressed: Vec<mux::Pressed>) -> Result<Vec<pressed::Event>, String> {
-    if pressed.is_empty() {
-        return Err("it gives no input to send".to_owned());
-    }
-    if pressed.len() > SEND_PRESSES_MAX {
-        return Err(format!(
-            "it gives {} inputs, over the {SEND_PRESSES_MAX} luned sends at once",
-            pressed.len()
-        ));
-    }
-    let mut events = Vec::with_capacity(pressed.len());
-    let mut bytes = 0usize;
-    for item in pressed {
-        let Some(event) = item.event else {
-            return Err("an input event is missing".to_owned());
-        };
-        match &event {
-            pressed::Event::Paste(paste) => {
-                bytes = bytes.saturating_add(paste.text.len());
-            }
-            pressed::Event::Key(key) => {
-                bytes = bytes.saturating_add(key.text.len());
-            }
+pub struct SendInput(Vec<pressed::Event>);
+
+impl SendInput {
+    pub fn parse(pressed: Vec<mux::Pressed>) -> Result<Self, String> {
+        if pressed.is_empty() {
+            return Err("it gives no input to send".to_owned());
         }
-        if bytes > ANSWER_BYTES_MAX {
+        if pressed.len() > SEND_PRESSES_MAX {
             return Err(format!(
-                "the input payload is over {ANSWER_BYTES_MAX} bytes"
+                "it gives {} inputs, over the {SEND_PRESSES_MAX} luned sends at once",
+                pressed.len()
             ));
         }
-        events.push(event);
-    }
-    Ok(events)
-}
-
-pub fn send_input(key: TerminalKey, events: &[pressed::Event]) -> Result<(), Unanswered> {
-    assert!(!events.is_empty() && events.len() <= SEND_PRESSES_MAX);
-    for _ in 0..MOVED_LOOKS_MAX {
-        let looked = Terminals.looked(key)?;
-        match Terminals.send_pressed(key, looked.shown, events.to_vec())? {
-            Pressed::Done => return Ok(()),
-            Pressed::Changed => thread::sleep(MOVED_LOOK),
+        let count = pressed.len();
+        let mut events = Vec::with_capacity(count);
+        let mut bytes = 0usize;
+        for item in pressed {
+            let Some(event) = item.event else {
+                return Err("an input event is missing".to_owned());
+            };
+            match &event {
+                pressed::Event::Paste(paste) => {
+                    bytes = bytes.saturating_add(paste.text.len());
+                }
+                pressed::Event::Key(key) => {
+                    bytes = bytes.saturating_add(key.text.len());
+                }
+            }
+            if bytes > ANSWER_BYTES_MAX {
+                return Err(format!(
+                    "the input payload is over {ANSWER_BYTES_MAX} bytes"
+                ));
+            }
+            events.push(event);
         }
+        assert_eq!(events.len(), count);
+        assert!((1..=SEND_PRESSES_MAX).contains(&events.len()));
+        Ok(Self(events))
     }
-    Err(Unanswered::Changed)
+
+    pub fn send(&self, key: TerminalKey) -> Result<(), Unanswered> {
+        for _ in 0..MOVED_LOOKS_MAX {
+            let looked = Terminals.looked(key)?;
+            match Terminals.send_pressed(key, looked.shown, self.0.clone())? {
+                Pressed::Done => return Ok(()),
+                Pressed::Changed => thread::sleep(MOVED_LOOK),
+            }
+        }
+        Err(Unanswered::Changed)
+    }
 }
 
 pub fn dump_terminal(key: TerminalKey, dumped: mux::Dumped) -> Result<mux::DumpResponse, Failure> {
@@ -714,22 +720,22 @@ mod tests {
 
     #[test]
     fn send_input_validation_enforces_bounds() {
-        assert!(validate_send_input(Vec::new()).is_err());
-        assert!(validate_send_input(vec![mux::Pressed { event: None }]).is_err());
+        assert!(SendInput::parse(Vec::new()).is_err());
+        assert!(SendInput::parse(vec![mux::Pressed { event: None }]).is_err());
 
         let too_many: Vec<mux::Pressed> = (0..=SEND_PRESSES_MAX)
             .map(|_| mux::Pressed {
                 event: Some(named_key(Named::Enter)),
             })
             .collect();
-        assert!(validate_send_input(too_many).is_err());
+        assert!(SendInput::parse(too_many).is_err());
 
         let oversized = vec![mux::Pressed {
             event: Some(pressed::Event::Paste(mux::Paste {
                 text: "a".repeat(ANSWER_BYTES_MAX + 1),
             })),
         }];
-        assert!(validate_send_input(oversized).is_err());
+        assert!(SendInput::parse(oversized).is_err());
 
         let valid = vec![
             mux::Pressed {
@@ -741,7 +747,7 @@ mod tests {
                 event: Some(named_key(Named::Enter)),
             },
         ];
-        let parsed = validate_send_input(valid).expect("valid send input");
-        assert_eq!(parsed.len(), 2);
+        let parsed = SendInput::parse(valid).expect("valid send input");
+        assert_eq!(parsed.0.len(), 2);
     }
 }

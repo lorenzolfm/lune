@@ -89,7 +89,7 @@ const _: () = assert!(LISTEN_CHECKS_MAX as u128 > MAKING.as_millis() / AGAIN.as_
 
 pub const PRESSES_MAX: usize = crate::choices::CHOICES_MAX - 1;
 
-pub const SEND_PRESSES_MAX: usize = 64;
+pub use lune_protocol::MUX_PRESSED_MAX as SEND_PRESSES_MAX;
 
 const _: () = assert!(
     SEND_PRESSES_MAX >= PRESSES_MAX,

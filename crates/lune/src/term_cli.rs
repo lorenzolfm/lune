@@ -6,10 +6,12 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{Argv, Opens, ViewId, WorktreeId};
-use lune_domain::rows::{self, Found, Project, Terminal, Worktree};
+use lune_domain::projects::{Argv, Dir, Opens, ViewId, WorktreeId};
+use lune_domain::rows::{self, Found, Project, Terminal};
+use lune_protocol::MUX_PRESSED_MAX as SEND_PRESSES_MAX;
 use lune_protocol::mux::v1 as mux;
-use luned::api::change_projects_request::{Change, CloseView, RenameTerminal};
+use lune_protocol::program_resume::escape_for_display;
+use luned::api::change_projects_request::{Change, CloseView, RenameByKey};
 use luned::api::open_terminal_request::Placement;
 use luned::api::projects::Held;
 use luned::api::remote::Reached;
@@ -23,7 +25,7 @@ use luned::{Destination, LocalWatch, Shared};
 use crate::daemon;
 use crate::handoff::Named;
 
-const SEND_PRESSES_MAX: usize = 64;
+const CHORD_BYTES_MAX: usize = 64;
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -92,6 +94,7 @@ pub enum Action {
         #[arg(
             long,
             value_name = "DIR",
+            conflicts_with = "to",
             help = "Directory inside the target worktree when `--to` is omitted outside a lune terminal"
         )]
         dir: Option<PathBuf>,
@@ -225,7 +228,6 @@ pub enum Action {
 
 struct ResolvedTerminal {
     worktree: WorktreeId,
-    view: ViewId,
     key: TerminalKey,
 }
 
@@ -363,8 +365,8 @@ fn snapshot_from_host(host: &api::Host, on: Option<&Destination>) -> Result<Snap
     let Some(Held::Kept(kept)) = projects_api else {
         return Err("luned keeps no projects".to_owned());
     };
-    let names = terminal_names(&kept.projects);
     let projects = rows::listed(&kept.projects)?;
+    let names = terminal_names(&kept.projects);
     Ok(Snapshot { projects, names })
 }
 
@@ -423,7 +425,6 @@ fn resolve_terminal(projects: &[Project], target: Named) -> Result<ResolvedTermi
                 if target.names(key) {
                     return Ok(ResolvedTerminal {
                         worktree: worktree.id,
-                        view: terminal.id,
                         key,
                     });
                 }
@@ -443,24 +444,46 @@ fn resolve_terminal(projects: &[Project], target: Named) -> Result<ResolvedTermi
     }
 }
 
-fn resolve_worktree_by_dir(projects: &[Project], dir: &Path) -> Option<WorktreeId> {
-    let target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let mut best: Option<(usize, WorktreeId)> = None;
-    for project in projects {
-        for worktree in project.worktrees() {
-            let wt_path = Path::new(worktree.folder.as_str());
-            let canonical = wt_path
-                .canonicalize()
-                .unwrap_or_else(|_| wt_path.to_path_buf());
-            if target.starts_with(&canonical) {
-                let depth = canonical.as_os_str().len();
-                if best.is_none_or(|(best_depth, _)| depth > best_depth) {
-                    best = Some((depth, worktree.id));
-                }
+fn resolve_worktree_by_dir(
+    projects: &[Project],
+    dir: &Path,
+    remote: bool,
+) -> Result<WorktreeId, String> {
+    let target = if remote {
+        Dir::parse_normalized(dir.to_str().ok_or("remote directory is not UTF-8")?)?
+            .as_path()
+            .to_owned()
+    } else {
+        let path = dir
+            .canonicalize()
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+        if !path.is_dir() {
+            return Err(format!("{} is not a directory", dir.display()));
+        }
+        path
+    };
+    let mut best = None;
+    for worktree in projects.iter().flat_map(Project::worktrees) {
+        let folder = worktree.folder.as_path();
+        let canonical;
+        let root = if remote {
+            folder
+        } else {
+            let Ok(path) = folder.canonicalize() else {
+                continue;
+            };
+            canonical = path;
+            &canonical
+        };
+        if target.starts_with(root) {
+            let depth = root.as_os_str().len();
+            if best.is_none_or(|(length, _)| depth > length) {
+                best = Some((depth, worktree.id));
             }
         }
     }
     best.map(|(_, id)| id)
+        .ok_or_else(|| format!("no open worktree matches directory {}", dir.display()))
 }
 
 fn resolve_open_target(
@@ -468,43 +491,39 @@ fn resolve_open_target(
     to: Option<Named>,
     dir: Option<&Path>,
     on: Option<&Destination>,
-) -> Result<(WorktreeId, Option<ViewId>), String> {
+) -> Result<(WorktreeId, Option<TerminalKey>), String> {
     if let Some(target) = to {
         let resolved = resolve_terminal(projects, target)?;
-        return Ok((resolved.worktree, Some(resolved.view)));
+        return Ok((resolved.worktree, Some(resolved.key)));
     }
     if let Some(dir) = dir {
-        let worktree = resolve_worktree_by_dir(projects, dir)
-            .ok_or_else(|| format!("no open worktree matches directory {}", dir.display()))?;
+        let worktree = resolve_worktree_by_dir(projects, dir, on.is_some())?;
         return Ok((worktree, None));
     }
-    if on.is_none()
-        && let Some(here) = terminal_here()?
-        && let Ok(resolved) = resolve_terminal(projects, Named::Key(here))
-    {
-        return Ok((resolved.worktree, Some(resolved.view)));
+    if on.is_none() {
+        if let Some(here) = terminal_here()? {
+            let resolved = resolve_terminal(projects, Named::Key(here))?;
+            return Ok((resolved.worktree, Some(resolved.key)));
+        }
+        let cwd = env::current_dir().map_err(|error| format!("current directory: {error}"))?;
+        return resolve_worktree_by_dir(projects, &cwd, false).map(|id| (id, None));
     }
-    if on.is_none()
-        && let Ok(cwd) = env::current_dir()
-        && let Some(worktree) = resolve_worktree_by_dir(projects, &cwd)
-    {
-        return Ok((worktree, None));
-    }
-    let worktrees: Vec<&Worktree> = projects.iter().flat_map(Project::worktrees).collect();
-    if let [only] = worktrees.as_slice() {
+    let mut worktrees = projects.iter().flat_map(Project::worktrees);
+    if let (Some(only), None) = (worktrees.next(), worktrees.next()) {
         return Ok((only.id, None));
     }
-    Err(
-        "cannot determine target worktree: pass `--dir <path>`, `--to <terminal>`, or run inside a lune worktree"
-            .to_owned(),
-    )
+    Err("cannot determine remote worktree: pass `--dir <absolute path>`".to_owned())
 }
 
 fn list_rows(snapshot: &Snapshot) -> Vec<String> {
     let mut entries: Vec<(String, String, String, String)> = Vec::new();
     for project in &snapshot.projects {
         for worktree in project.worktrees() {
-            let where_label = format!("{}/{}", project.name.as_str(), worktree.name.as_str());
+            let where_label = escape_for_display(&format!(
+                "{}/{}",
+                project.name.as_str(),
+                worktree.name.as_str()
+            ));
             for terminal in worktree.terminals() {
                 let Some(key) = terminal.key() else {
                     continue;
@@ -512,7 +531,12 @@ fn list_rows(snapshot: &Snapshot) -> Vec<String> {
                 let key_str = format_key(key);
                 let status = terminal_status(terminal);
                 let label = terminal_label(terminal, snapshot.names.get(&terminal.id));
-                entries.push((key_str, status.to_owned(), where_label.clone(), label));
+                entries.push((
+                    key_str,
+                    status.to_owned(),
+                    where_label.clone(),
+                    escape_for_display(&label),
+                ));
             }
         }
     }
@@ -570,8 +594,9 @@ fn terminal_label(terminal: &Terminal, name: Option<&String>) -> String {
 
 async fn run_list(daemon: &Shared, on: Option<&Destination>) -> Result<(), String> {
     let snapshot = snapshot_for(daemon, on).await?;
+    let mut stdout = io::stdout().lock();
     for line in list_rows(&snapshot) {
-        println!("{line}");
+        writeln!(stdout, "{line}").map_err(|error| format!("writing output failed: {error}"))?;
     }
     Ok(())
 }
@@ -586,7 +611,7 @@ async fn run_open(
     command: &[String],
 ) -> Result<(), String> {
     let snapshot = snapshot_for(daemon, on).await?;
-    let (worktree, beside_view) = resolve_open_target(&snapshot.projects, to, dir, on)?;
+    let (worktree, beside_terminal) = resolve_open_target(&snapshot.projects, to, dir, on)?;
     let opens = if command.is_empty() {
         Opens::Shell
     } else {
@@ -596,10 +621,10 @@ async fn run_open(
         on: on_api(on),
         worktree: worktree.get(),
         placement: placement.into(),
-        beside_view: if placement == Placement::Tab {
+        beside_terminal: if placement == Placement::Tab {
             None
         } else {
-            beside_view.map(ViewId::get)
+            beside_terminal.map(Into::into)
         },
         opens: Some(opens.to_api()),
         name: name.map(str::to_owned),
@@ -613,8 +638,8 @@ async fn run_open(
         .as_ref()
         .ok_or_else(|| "luned returned no terminal key".to_owned())?;
     let key = TerminalKey::of(terminal)?;
-    println!("{}", format_key(key));
-    Ok(())
+    writeln!(io::stdout().lock(), "{}", format_key(key))
+        .map_err(|error| format!("terminal opened, writing its key failed: {error}"))
 }
 
 async fn run_close(
@@ -655,8 +680,8 @@ async fn run_rename(
     };
     let request = ChangeProjectsRequest {
         on: on_api(on),
-        change: Some(Change::RenameTerminal(RenameTerminal {
-            terminal: resolved.view.get(),
+        change: Some(Change::RenameByKey(RenameByKey {
+            terminal: Some(resolved.key.into()),
             to: to_name,
         })),
     };
@@ -677,7 +702,7 @@ async fn run_focus(
     let resolved = resolve_terminal(&snapshot.projects, named)?;
     let request = FocusViewRequest {
         on: on_api(on),
-        view: resolved.view.get(),
+        terminal: Some(resolved.key.into()),
     };
     daemon
         .focus_view(luned::ANSWER, request)
@@ -696,16 +721,11 @@ async fn run_send(
 ) -> Result<(), String> {
     let named = default_target(target, on)?;
     let stdin_text = if text.is_none() && keys.is_empty() && !enter && !io::stdin().is_terminal() {
-        let mut buf = String::new();
-        io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|error| format!("reading stdin failed: {error}"))?;
-        Some(buf)
+        Some(read_input(io::stdin().lock())?)
     } else {
         None
     };
-    let paste_text = text.map(str::to_owned).or(stdin_text);
-    let pressed = build_pressed(paste_text.as_deref(), keys, enter)?;
+    let pressed = build_pressed(text.or(stdin_text.as_deref()), keys, enter)?;
     let snapshot = snapshot_for(daemon, on).await?;
     let resolved = resolve_terminal(&snapshot.projects, named)?;
     let request = SendInputRequest {
@@ -758,23 +778,39 @@ async fn run_read(
     Ok(())
 }
 
+fn read_input(input: impl io::Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    input
+        .take(luned::ANSWER_BYTES_MAX as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("reading stdin failed: {error}"))?;
+    if bytes.len() > luned::ANSWER_BYTES_MAX {
+        return Err(format!(
+            "input payload is over {} bytes",
+            luned::ANSWER_BYTES_MAX
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| format!("stdin is not UTF-8: {error}"))
+}
+
 fn build_pressed(
     text: Option<&str>,
     keys: &[String],
     enter: bool,
 ) -> Result<Vec<mux::Pressed>, String> {
-    let mut pressed = Vec::new();
-    let mut payload_bytes = 0usize;
-    if let Some(text) = text
-        && !text.is_empty()
-    {
-        payload_bytes = payload_bytes.saturating_add(text.len());
-        if payload_bytes > luned::ANSWER_BYTES_MAX {
-            return Err(format!(
-                "input payload is {payload_bytes} bytes, over the {} byte limit",
-                luned::ANSWER_BYTES_MAX
-            ));
-        }
+    let text = text.filter(|text| !text.is_empty());
+    let count = keys.len() + usize::from(text.is_some()) + usize::from(enter);
+    if count == 0 {
+        return Err("nothing to send: pass text, `--key <KEY>`, or `--enter`".to_owned());
+    }
+    if count > SEND_PRESSES_MAX {
+        return Err(format!(
+            "too many input events ({count}): maximum is {SEND_PRESSES_MAX}"
+        ));
+    }
+    let mut pressed = Vec::with_capacity(count);
+    let mut payload_bytes = text.map_or(0, str::len);
+    if let Some(text) = text {
         pressed.push(mux::Pressed {
             event: Some(mux::pressed::Event::Paste(mux::Paste {
                 text: text.to_owned(),
@@ -783,6 +819,7 @@ fn build_pressed(
     }
     for key_spec in keys {
         let key = parse_key(key_spec)?;
+        payload_bytes += key.text.len();
         pressed.push(mux::Pressed {
             event: Some(mux::pressed::Event::Key(key)),
         });
@@ -795,15 +832,13 @@ fn build_pressed(
             ))),
         });
     }
-    if pressed.is_empty() {
-        return Err("nothing to send: pass text, `--key <KEY>`, or `--enter`".to_owned());
-    }
-    if pressed.len() > SEND_PRESSES_MAX {
+    if payload_bytes > luned::ANSWER_BYTES_MAX {
         return Err(format!(
-            "too many input events ({}): maximum is {SEND_PRESSES_MAX}",
-            pressed.len()
+            "input payload is {payload_bytes} bytes, over the {} byte limit",
+            luned::ANSWER_BYTES_MAX
         ));
     }
+    assert_eq!(pressed.len(), count);
     Ok(pressed)
 }
 
@@ -820,6 +855,9 @@ fn parse_key(spec: &str) -> Result<mux::Key, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("key name is empty".to_owned());
+    }
+    if trimmed.len() > CHORD_BYTES_MAX {
+        return Err(format!("a key chord exceeds {CHORD_BYTES_MAX} bytes"));
     }
     let parts: Vec<&str> = if trimmed.contains('+') {
         trimmed.split('+').collect()
@@ -923,8 +961,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     use lune_domain::mux::OwnMade;
-    use lune_domain::projects::{Dir, ProjectId, ProjectName, Seen};
-    use lune_domain::rows::{Holds, Told};
+    use lune_domain::projects::{ProjectId, ProjectName, Seen};
+    use lune_domain::rows::{Holds, Told, Worktree};
     use lune_protocol::said::Said;
 
     use super::*;
@@ -1029,6 +1067,34 @@ mod tests {
     }
 
     #[test]
+    fn input_limits_include_key_text_and_stop_reading_at_the_first_excess_byte() {
+        let full = "a".repeat(luned::ANSWER_BYTES_MAX);
+        assert_eq!(read_input(full.as_bytes()).unwrap(), full);
+        let mut excess = io::Cursor::new(vec![b'a'; luned::ANSWER_BYTES_MAX + 10]);
+        assert!(read_input(&mut excess).is_err());
+        assert_eq!(excess.position(), luned::ANSWER_BYTES_MAX as u64 + 1);
+        assert!(build_pressed(Some(&full), &["x".to_owned()], false).is_err());
+        assert!(build_pressed(Some(&full), &[], true).is_ok());
+        let keys = vec!["Tab".to_owned(); SEND_PRESSES_MAX];
+        assert!(build_pressed(None, &keys, false).is_ok());
+        assert!(build_pressed(None, &keys, true).is_err());
+    }
+
+    #[test]
+    fn remote_directories_are_absolute_and_cannot_escape_a_worktree() {
+        let key = TerminalKey {
+            id: NonZeroU32::MIN,
+            made: OwnMade::from_nanos(42),
+        };
+        let projects = sample_projects(key);
+        let remote = |path: &str| resolve_worktree_by_dir(&projects, Path::new(path), true);
+        assert_eq!(remote("/tmp/demo/src").unwrap().get(), 10);
+        assert!(remote("/tmp/demo/../other").is_err());
+        assert!(remote("src").is_err());
+        assert!(remote("/tmp/demolition").is_err());
+    }
+
+    #[test]
     fn resolve_terminal_matches_id_or_exact_key_and_rejects_stale_key() {
         let key = TerminalKey {
             id: NonZeroU32::new(7).expect("non-zero"),
@@ -1038,7 +1104,7 @@ mod tests {
 
         let by_id = resolve_terminal(&projects, Named::Id(key.id)).expect("resolves by id");
         assert_eq!(by_id.key, key);
-        assert_eq!(by_id.view, ViewId::of(20).expect("non-zero"));
+        assert_eq!(by_id.worktree, WorktreeId::of(10).expect("non-zero"));
 
         let by_key = resolve_terminal(&projects, Named::Key(key)).expect("resolves by exact key");
         assert_eq!(by_key.key, key);
@@ -1068,8 +1134,15 @@ mod tests {
         let projects = sample_projects(key);
         let mut names = HashMap::new();
         names.insert(ViewId::of(20).expect("non-zero"), "tests".to_owned());
-        let snapshot = Snapshot { projects, names };
+        let mut snapshot = Snapshot { projects, names };
         let rows = list_rows(&snapshot);
         assert_eq!(rows, vec!["3@42  running  demo/main  tests"]);
+        snapshot
+            .names
+            .insert(ViewId::of(20).unwrap(), "a\n\x1b[31m".to_owned());
+        assert_eq!(
+            list_rows(&snapshot),
+            vec![r"3@42  running  demo/main  a\x0a\x1b[31m"]
+        );
     }
 }

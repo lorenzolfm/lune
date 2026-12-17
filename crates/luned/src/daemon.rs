@@ -17,7 +17,7 @@ use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    AskedFolder, CloneTarget, Dir, Holders, Name, Opens, OwnedFolder, ProjectName, ViewId,
+    AskedFolder, CloneTarget, Dir, Holders, Name, Opens, OwnedFolder, ProjectName,
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
@@ -1996,7 +1996,7 @@ impl Daemon for Host {
             on,
             worktree,
             placement,
-            beside_view,
+            beside_terminal,
             opens,
             name,
         } = request.into_inner();
@@ -2006,7 +2006,7 @@ impl Daemon for Host {
                     on: None,
                     worktree,
                     placement,
-                    beside_view,
+                    beside_terminal,
                     opens,
                     name,
                 })
@@ -2015,13 +2015,29 @@ impl Daemon for Host {
         let worktree = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
+        let beside = beside_terminal
+            .as_ref()
+            .map(TerminalKey::of)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("beside_terminal: {why}")))?;
         let placement = match api::open_terminal_request::Placement::try_from(placement) {
-            Ok(api::open_terminal_request::Placement::Tab) => layouts::TerminalPlacement::Tab,
+            Ok(api::open_terminal_request::Placement::Tab) if beside.is_none() => {
+                layouts::TerminalPlacement::Tab
+            }
+            Ok(api::open_terminal_request::Placement::Tab) => {
+                return Err(InvalidRequest::new("a tab takes no split target").into());
+            }
             Ok(api::open_terminal_request::Placement::SplitRight) => {
-                layouts::TerminalPlacement::SplitRight
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Right,
+                }
             }
             Ok(api::open_terminal_request::Placement::SplitDown) => {
-                layouts::TerminalPlacement::SplitDown
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Down,
+                }
             }
             Ok(api::open_terminal_request::Placement::Unspecified) | Err(_) => {
                 return Err(InvalidRequest::new(
@@ -2030,10 +2046,6 @@ impl Daemon for Host {
                 .into());
             }
         };
-        let beside_view = beside_view
-            .map(|view| layouts::id("beside_view", view).map(ViewId::new))
-            .transpose()
-            .map_err(InvalidRequest::new)?;
         let opens = match opens {
             None => Opens::Shell,
             some @ Some(_) => {
@@ -2048,7 +2060,6 @@ impl Daemon for Host {
             let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
                 worktree,
                 placement,
-                beside_view,
                 opens,
                 name,
                 answer,
@@ -2063,17 +2074,17 @@ impl Daemon for Host {
     }
 
     async fn focus_view(&self, request: Request<FocusViewRequest>) -> Result<Response<()>, Status> {
-        let FocusViewRequest { on, view } = request.into_inner();
+        let FocusViewRequest { on, terminal } = request.into_inner();
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
-            return daemon.focus_view(FocusViewRequest { on: None, view }).await;
+            return daemon
+                .focus_view(FocusViewRequest { on: None, terminal })
+                .await;
         }
-        let view = layouts::id("view", view)
-            .map(ViewId::new)
-            .map_err(InvalidRequest::new)?;
+        let (key, _) = terminal_named(terminal)?;
         let layouts = self.layouts.clone();
         blocking(move || -> Result<_, DaemonError> {
-            let focused = ask_layouts(&layouts, |answer| layouts::Command::FocusView {
-                view,
+            let focused = ask_layouts(&layouts, |answer| layouts::Command::FocusTerminal {
+                key,
                 answer,
             })?;
             focused.map_err(|why| PreconditionFailed::new(why).into())
@@ -2098,8 +2109,8 @@ impl Daemon for Host {
                 .await;
         }
         let (key, _) = terminal_named(terminal)?;
-        let events = answers::validate_send_input(pressed).map_err(InvalidRequest::new)?;
-        blocking(move || answers::send_input(key, &events)).await??;
+        let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
+        blocking(move || input.send(key)).await??;
         Ok(Response::new(()))
     }
 
