@@ -31,7 +31,7 @@ extension FlowEntry {
 }
 
 struct FlowsView: View {
-    let entries: [FlowEntry]
+    let model: Model
     @Environment(Luned.self) private var luned
     @State private var busy: Set<WorktreeSeat> = []
     @State private var aborting: FlowEntry?
@@ -40,12 +40,38 @@ struct FlowsView: View {
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
-            let visible = entries.filter { entry in
+            let away = model.machines.filter { !$0.reached.isReached }
+            let visible = model.flows.filter { entry in
                 guard entry.group == .done, let since = entry.flow.since else { return true }
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
             let groups = Dictionary(grouping: visible, by: \.group)
             MoonList {
+                OfflineMachinesSection(
+                    machines: away,
+                    staleFooter: visible.isEmpty
+                        ? nil
+                        : "Flows from offline machines may be out of date until they reconnect."
+                )
+                if visible.isEmpty {
+                    Section {
+                        ContentUnavailableView {
+                            if away.isEmpty {
+                                Label("No recent flows", systemImage: "arrow.triangle.branch")
+                            } else {
+                                Label(
+                                    "Flow status incomplete",
+                                    systemImage: "wifi.exclamationmark")
+                            }
+                        } description: {
+                            if away.isEmpty {
+                                Text("Start a flow from a worktree in Work.")
+                            } else {
+                                Text("Active flows will appear here when machines reconnect.")
+                            }
+                        }
+                    }
+                }
                 ForEach(FlowGroup.allCases, id: \.self) { group in
                     if let rows = groups[group] {
                         Section {
@@ -64,13 +90,7 @@ struct FlowsView: View {
                     }
                 }
             }
-            .overlay {
-                if visible.isEmpty {
-                    ContentUnavailableView(
-                        "No recent flows", systemImage: "arrow.triangle.branch",
-                        description: Text("Start a flow from a worktree in Work."))
-                }
-            }
+            .refreshable { await luned.refresh() }
         }
         .confirmationDialog(
             "Abort flow on \(aborting?.worktreeName ?? "this worktree")?",

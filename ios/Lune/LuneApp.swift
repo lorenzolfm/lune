@@ -45,6 +45,7 @@ struct LuneApp: App {
 private struct MainTabs: View {
     let model: Model
     @State private var asking = false
+    @State private var machines = false
     @State private var chats = ChatHistory()
 
     var body: some View {
@@ -57,7 +58,7 @@ private struct MainTabs: View {
                 root("Work") { TreeView(model: model) }
             }
             Tab("Flows", systemImage: "arrow.triangle.branch") {
-                root("Flows") { FlowsView(entries: model.flows) }
+                root("Flows") { FlowsView(model: model) }
             }
             .badge(model.flows.count { $0.flow.state.waits() })
             Tab("Usage", systemImage: "chart.bar") {
@@ -74,6 +75,16 @@ private struct MainTabs: View {
                     }
             }
         }
+        .sheet(isPresented: $machines) {
+            NavigationStack {
+                MachineView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { machines = false }
+                        }
+                    }
+            }
+        }
     }
 
     private func root<Content: View>(_ title: String, @ViewBuilder content: () -> Content)
@@ -86,6 +97,9 @@ private struct MainTabs: View {
                 .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
                 .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Machines", systemImage: "desktopcomputer") { machines = true }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Ask", systemImage: "square.and.pencil") { asking = true }
                     }
