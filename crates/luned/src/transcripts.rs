@@ -1,4 +1,4 @@
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use lune_domain::agent::Harness;
 use lune_domain::projects::PATH_BYTES_MAX;
 use lune_protocol::said::Said;
+pub use lune_protocol::turn::{SESSION_ID_BYTES_MAX, SessionId};
 use serde_json::Value;
 
 use crate::agent::Agent;
@@ -20,8 +21,6 @@ const WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 pub const TAILS_BYTES: usize = 512 * 1024;
 
 pub const IDS_MAX: usize = 32;
-
-pub const SESSION_ID_BYTES_MAX: usize = 128;
 
 pub const STEPS_MAX: usize = 64;
 
@@ -98,7 +97,6 @@ const _: () = assert!(WINDOW_BYTES < u64::MAX);
 const _: () = assert!(WINDOW_BYTES < usize::MAX as u64);
 const _: () = assert!(TAILS_BYTES > 0);
 const _: () = assert!(TAILS_BYTES as u64 <= WINDOW_BYTES);
-const _: () = assert!(SESSION_ID_BYTES_MAX >= 36);
 const _: () = assert!(PATH_BYTES_MAX > 1);
 const _: () = assert!(STEPS_MAX > 0);
 const _: () = assert!(TURN_CALLS_MAX > 0);
@@ -451,38 +449,6 @@ impl TranscriptEnd {
         let reader =
             TranscriptHarness::of(harness).expect("a harness with transcript topics has a reader");
         Ok(TranscriptEnd::of(reader, lines))
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SessionId(String);
-
-impl SessionId {
-    #[must_use]
-    pub fn parse(id: &str) -> Option<Self> {
-        if id.len() > SESSION_ID_BYTES_MAX {
-            return None;
-        }
-        let first = id
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_hexdigit());
-        let uuid = first
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-');
-        uuid.then(|| SessionId(id.to_owned()))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Borrow<str> for SessionId {
-    fn borrow(&self) -> &str {
-        &self.0
     }
 }
 

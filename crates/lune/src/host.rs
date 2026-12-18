@@ -46,6 +46,7 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
@@ -117,9 +118,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingFirst, MakingFocus, Place, Reorder,
-    RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay, SidebarView,
-    Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
+    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
+    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -128,7 +129,6 @@ use crate::state;
 use crate::statusbar;
 use crate::subscriptions;
 use crate::talk;
-use crate::toasts;
 use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
@@ -138,6 +138,8 @@ use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 use luned::flows::review_store::SavedReview;
+#[cfg(test)]
+use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
     Worktree {
@@ -1547,16 +1549,11 @@ struct Ear {
     _listening: Listening,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandsTurn {
-    Over,
-    Off,
-}
-
 #[derive(Debug)]
 struct HandsFree {
     talk: hands_free::Loop,
     ear: Option<Ear>,
+    saw_talk: bool,
     looked: Option<Instant>,
     interrupts: bool,
 }
@@ -1566,6 +1563,7 @@ impl Default for HandsFree {
         Self {
             talk: hands_free::Loop::default(),
             ear: None,
+            saw_talk: false,
             looked: None,
             interrupts: voiced::ECHO_CANCELLATION,
         }
@@ -2404,17 +2402,38 @@ impl Pacing {
 }
 
 fn queued_note(flow: &luned::api::FlowSummary) -> Option<Said> {
-    if !matches!(
-        flow.status,
-        Some(luned::api::flow_summary::Status::Queued(()))
-    ) {
+    if lune_domain::flows::FlowStatus::of_api_summary(flow)
+        != Ok(lune_domain::flows::FlowStatus::Queued)
+    {
         return None;
     }
-    let waits = flow
-        .detail
+    let clean = flow.detail.as_deref().map(|detail| {
+        detail
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+    });
+    let waits = clean
         .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
         .unwrap_or("it starts once a running flow ends");
     Some(Said::new(format!("flow queued, {waits}")).expect("a queued flow says so"))
+}
+
+fn review_fix_notice(
+    flow: Option<&luned::api::FlowSummary>,
+    count: usize,
+    harness: FlowHarness,
+) -> Said {
+    assert!(count > 0);
+    flow.and_then(queued_note).unwrap_or_else(|| {
+        Said::new(format!(
+            "fix started for {count} finding(s) on {}",
+            harness.program()
+        ))
+        .expect("a fix start notice says what")
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2525,6 +2544,12 @@ enum MakeWorktree {
     Clone {
         on: Machine,
         repository: NameWithOwner,
+        opens: Opens,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
+        opens: Opens,
     },
     Pulled {
         menu: MenuId,
@@ -2557,6 +2582,7 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
+            | MakeWorktree::New { .. }
             | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
@@ -2764,10 +2790,7 @@ enum Effect {
     RaiseWindow(Option<String>),
     ReadAlert(alerts::Due),
     TalkSpeaks(PathBuf),
-    TalkHandsFree {
-        root: PathBuf,
-        turn: HandsTurn,
-    },
+    TalkSpeakOn(PathBuf),
     TalkInterrupt(PathBuf),
     TalkSend {
         key: TerminalKey,
@@ -3011,6 +3034,49 @@ impl Effects {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BoardKey {
+    work_revision: u64,
+    hardware_revision: u64,
+    wall_secs: i128,
+}
+
+struct CachedBoard {
+    key: BoardKey,
+    board: Arc<dashboard::Board>,
+}
+
+#[derive(Default)]
+struct WorkSnapshot {
+    work: dashboard::Work,
+    revision: u64,
+}
+
+impl WorkSnapshot {
+    fn get(&self) -> &dashboard::Work {
+        &self.work
+    }
+
+    const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn replace(&mut self, work: dashboard::Work) {
+        self.work = work;
+        self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+fn wall_secs(wall: SystemTime) -> i128 {
+    match wall.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(after) => i128::from(after.as_secs()),
+        Err(before) => {
+            let delta = before.duration();
+            -i128::from(delta.as_secs()) - i128::from(delta.subsec_nanos() > 0)
+        }
+    }
+}
+
 pub struct App {
     pane: Pane,
     window_move: WindowMove,
@@ -3045,7 +3111,8 @@ pub struct App {
     updates: update::Updates,
     restart: Option<update::Restart>,
     mux_when_idle: Option<(Machine, update::Plan)>,
-    work: dashboard::Work,
+    work: WorkSnapshot,
+    cached_board: Option<CachedBoard>,
     here_name: String,
     pointer: Option<Position>,
     clip_pending: Option<Clip>,
@@ -3181,6 +3248,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             unkept,
             colours: answers.colours,
             theme: luned::theme::load(),
+            keys: luned::keys::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3393,6 +3461,7 @@ struct Arriving {
     unkept: Option<String>,
     colours: Colours,
     theme: luned::theme::Setting,
+    keys: luned::keys::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -4410,13 +4479,15 @@ impl Runner {
                 let (level, said) = talk_speaks(&talk::Folder::at(root));
                 app.notice_at(level, said, now);
             }
-            Effect::TalkHandsFree { root, turn } => {
+            Effect::TalkSpeakOn(root) => {
                 let folder = talk::Folder::at(root);
-                let freed = match turn {
-                    HandsTurn::Over => folder.free_hands_otherwise(),
-                    HandsTurn::Off => folder.free_hands(false).map(|()| false),
-                };
-                app.hands_free_turned(&folder, turn, freed, now);
+                if let Err(error) = folder.speak(true) {
+                    let why = format!(
+                        "talk: whether Talk speaks its answers stays as it was: {}: {error}",
+                        folder.root().display()
+                    );
+                    app.notice_at(Level::Error, why, now);
+                }
             }
             Effect::TalkInterrupt(root) => {
                 let folder = talk::Folder::at(root);
@@ -4746,7 +4817,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
-                Act::NonTerminal(view) => worktrees::closed_non_terminal(&luned, &on, *view),
+                Act::ViewById(view) => worktrees::closed_view_by_id(&luned, &on, *view),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -4790,6 +4861,7 @@ impl Runner {
         };
         let events = self.events.to_loop();
         self.keep_change(slot.run(move || {
+            let mut flow_notice: Option<(Level, Said)> = None;
             let made = match asked {
                 MakeWorktree::Branch {
                     on,
@@ -4828,10 +4900,21 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
-                MakeWorktree::Clone { on, repository } => {
+                MakeWorktree::Clone {
+                    on,
+                    repository,
+                    opens,
+                } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        worktrees::cloned(&luned, &on, &repository)
+                        worktrees::cloned(&luned, &on, &repository, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::New { on, folder, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_new(&luned, &on, &folder, &opens)
                     });
                     Made::Worktree { on, made }
                 }
@@ -4874,7 +4957,14 @@ impl Runner {
                 } => {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
+                        let pulled = match start {
+                            FlowStart::Ship { .. } => {
+                                worktrees::pull_ship(&luned, &on, &cwd, &name)?
+                            }
+                            FlowStart::Review { .. } => {
+                                worktrees::pulled(&luned, &on, &cwd, &name, None)?
+                            }
+                        };
                         let worktree = match &pulled {
                             worktrees::Pulled::Went(worktree)
                             | worktrees::Pulled::Opened { worktree, .. }
@@ -4882,12 +4972,20 @@ impl Runner {
                         };
                         let started = Luned::at(&luned, &on, reach::ANSWER)
                             .and_then(|mut client| start.send(&mut client, worktree, harness));
-                        if let Err(why) = started {
-                            let notice = Said::new(format!(
-                                "flow: {name} was made, but no flow started: {why}"
-                            ))
-                            .expect("a flow start failure says why");
-                            events.deliver(Event::Notice(Level::Error, notice));
+                        match started {
+                            Ok(Some(flow)) => {
+                                if let Some(note) = queued_note(&flow) {
+                                    flow_notice = Some((Level::Info, note));
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(why) => {
+                                let notice = Said::new(format!(
+                                    "flow: {name} was made, but no flow started: {why}"
+                                ))
+                                .expect("a flow start failure says why");
+                                flow_notice = Some((Level::Error, notice));
+                            }
                         }
                         Ok(Pulled { on, pulled })
                     });
@@ -4895,6 +4993,9 @@ impl Runner {
                 }
             };
             events.deliver(Event::Named(made));
+            if let Some((level, notice)) = flow_notice {
+                events.deliver(Event::Notice(level, notice));
+            }
         }));
     }
 
@@ -4975,12 +5076,8 @@ impl Runner {
                 client.start_review_fix_flow(request)
             });
             match result {
-                Ok(_) => {
-                    let note = Said::new(format!(
-                        "fix started for {count} finding(s) on {}",
-                        harness.program()
-                    ))
-                    .expect("a fix start notice says what");
+                Ok(flow) => {
+                    let note = review_fix_notice(flow.as_ref(), count, harness);
                     events.deliver(Event::Notice(Level::Info, note));
                 }
                 Err(why) => {
@@ -5278,7 +5375,8 @@ impl App {
             updates: update::Updates::default(),
             restart: None,
             mux_when_idle: None,
-            work: dashboard::Work::default(),
+            work: WorkSnapshot::default(),
+            cached_board: None,
             here_name: machines::local_name(),
             pointer: None,
             clip_pending: None,
@@ -5362,6 +5460,7 @@ impl App {
             unkept,
             colours,
             theme,
+            keys,
             releases,
             graphics,
             desktop,
@@ -5412,6 +5511,10 @@ impl App {
         }
         app.appearance = moonlight::Appearance::of_env(theme.chosen());
         if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
+        }
+        app.sidebar.set_single_key_shortcuts(keys.mode());
+        if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
@@ -5750,7 +5853,7 @@ impl App {
                 self.sidebar.notify(Level::Error, notice);
                 self.pacing.mark_dirty();
             }
-            Effect::TalkSpeaks(_) | Effect::TalkHandsFree { .. } | Effect::TalkInterrupt(_) => {
+            Effect::TalkSpeaks(_) | Effect::TalkSpeakOn(_) | Effect::TalkInterrupt(_) => {
                 self.notice_at(Level::Error, format!("talk: {why}"), now);
             }
             Effect::TalkSend { .. } => {
@@ -5849,15 +5952,196 @@ fn gone(projected: &Projected, home: &Home) -> bool {
     home.known() && projected.lacks(home.machine(), home.project())
 }
 
+trait MachineWorker: Sized {
+    type Message;
+    const KIND: &'static str;
+
+    fn on(luned: &Path, on: &Machine, events: &Events) -> Self;
+    fn try_send(&self, message: Self::Message) -> Result<(), TrySendError<Self::Message>>;
+    fn stopped(self) -> Job;
+}
+
+enum WorkerSlot<W> {
+    Active(W),
+    Draining(Job),
+}
+
+#[derive(Clone, Copy)]
+enum WorkerRefused {
+    Full,
+    Disconnected,
+    Draining,
+    AtCapacity,
+}
+
+struct WorkerPool<W, const MAX: usize> {
+    slots: HashMap<Machine, WorkerSlot<W>>,
+}
+
+impl<W, const MAX: usize> Default for WorkerPool<W, MAX> {
+    fn default() -> Self {
+        const {
+            assert!(MAX > 0);
+        }
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<W: MachineWorker, const MAX: usize> WorkerPool<W, MAX> {
+    fn len(&self) -> usize {
+        assert!(self.slots.len() <= MAX);
+        self.slots.len()
+    }
+
+    fn has_remote(&self) -> bool {
+        assert!(self.slots.len() <= MAX);
+        self.slots
+            .keys()
+            .any(|machine| matches!(machine, Machine::Remote(_)))
+    }
+
+    fn reap_finished(&mut self) {
+        assert!(self.slots.len() <= MAX);
+        let before = self.slots.len();
+        self.slots
+            .retain(|_, slot| !matches!(slot, WorkerSlot::Draining(job) if job.is_finished()));
+        assert!(self.slots.len() <= before);
+        assert!(self.slots.len() <= MAX);
+    }
+
+    fn stop_active(&mut self, machine: Machine, worker: W) {
+        assert!(self.slots.len() < MAX);
+        let job = worker.stopped();
+        if !job.is_finished() {
+            let replaced = self.slots.insert(machine, WorkerSlot::Draining(job));
+            assert!(replaced.is_none());
+        }
+        assert!(self.slots.len() <= MAX);
+    }
+
+    fn retire(&mut self, on: &Machine) {
+        assert!(self.slots.len() <= MAX);
+        self.reap_finished();
+        if let Some((machine, slot)) = self.slots.remove_entry(on) {
+            match slot {
+                WorkerSlot::Active(worker) => self.stop_active(machine, worker),
+                WorkerSlot::Draining(job) => {
+                    let replaced = self.slots.insert(machine, WorkerSlot::Draining(job));
+                    assert!(replaced.is_none());
+                }
+            }
+        }
+        assert!(self.slots.len() <= MAX);
+    }
+
+    fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
+        assert!(self.slots.len() <= MAX);
+        self.reap_finished();
+        let gone: Vec<Machine> = self
+            .slots
+            .iter()
+            .filter_map(|(machine, slot)| match (machine, slot) {
+                (Machine::Remote(destination), WorkerSlot::Active(_))
+                    if !configured.contains(destination) =>
+                {
+                    Some(machine.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(gone.len() <= MAX);
+        for machine in gone {
+            self.retire(&machine);
+        }
+        assert!(self.slots.len() <= MAX);
+    }
+
+    fn send(
+        &mut self,
+        luned: &Path,
+        on: &Machine,
+        events: &Events,
+        message: W::Message,
+    ) -> Result<(), (W::Message, WorkerRefused)> {
+        const {
+            assert!(MAX > 0);
+        }
+        assert!(self.slots.len() <= MAX);
+        self.reap_finished();
+        let outcome = match self.slots.get(on) {
+            Some(WorkerSlot::Draining(_)) => Err((message, WorkerRefused::Draining)),
+            Some(WorkerSlot::Active(worker)) => match worker.try_send(message) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(message)) => Err((message, WorkerRefused::Full)),
+                Err(TrySendError::Disconnected(message)) => {
+                    let Some((machine, WorkerSlot::Active(worker))) = self.slots.remove_entry(on)
+                    else {
+                        unreachable!("disconnected worker was active above");
+                    };
+                    self.stop_active(machine, worker);
+                    Err((message, WorkerRefused::Disconnected))
+                }
+            },
+            None => {
+                if self.slots.len() < MAX {
+                    let worker = W::on(luned, on, events);
+                    match worker.try_send(message) {
+                        Ok(()) => {
+                            let replaced =
+                                self.slots.insert(on.clone(), WorkerSlot::Active(worker));
+                            assert!(replaced.is_none());
+                            Ok(())
+                        }
+                        Err(TrySendError::Full(message)) => {
+                            let replaced =
+                                self.slots.insert(on.clone(), WorkerSlot::Active(worker));
+                            assert!(replaced.is_none());
+                            Err((message, WorkerRefused::Full))
+                        }
+                        Err(TrySendError::Disconnected(message)) => {
+                            self.stop_active(on.clone(), worker);
+                            Err((message, WorkerRefused::Disconnected))
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        self.slots.len(),
+                        MAX,
+                        "lune keeps at most {MAX} active {}",
+                        W::KIND
+                    );
+                    Err((message, WorkerRefused::AtCapacity))
+                }
+            }
+        };
+        assert!(self.slots.len() <= MAX);
+        outcome
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
+        assert!(self.slots.len() <= MAX);
+        self.slots.drain().map(|(_, slot)| match slot {
+            WorkerSlot::Active(worker) => worker.stopped(),
+            WorkerSlot::Draining(job) => job,
+        })
+    }
+}
+
 const RENAMES_MAX: usize = 16;
+const _: () = assert!(RENAMES_MAX > 0);
 
 struct Renamer {
     renames: SyncSender<Rename>,
     renaming: JoinHandle<()>,
 }
 
-impl Renamer {
-    fn on(luned: &Path, on: &Machine, events: &Events) -> Renamer {
+impl MachineWorker for Renamer {
+    type Message = Rename;
+    const KIND: &'static str = "renamers";
+
+    fn on(luned: &Path, on: &Machine, events: &Events) -> Self {
         let (renames, asked) = mpsc::sync_channel::<Rename>(RENAMES_MAX);
         let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
         let renaming = thread::spawn(move || {
@@ -5883,127 +6167,17 @@ impl Renamer {
         Renamer { renames, renaming }
     }
 
+    fn try_send(&self, message: Rename) -> Result<(), TrySendError<Rename>> {
+        self.renames.try_send(message)
+    }
+
     fn stopped(self) -> Job {
         drop(self.renames);
         Job::from_thread(self.renaming)
     }
 }
 
-enum RenamerSlot {
-    Active(Renamer),
-    Draining(Job),
-}
-
-#[derive(Clone, Copy)]
-enum RenameRefused {
-    Full,
-    Disconnected,
-    Draining,
-    AtCapacity,
-}
-
-#[derive(Default)]
-struct Renamers {
-    slots: HashMap<Machine, RenamerSlot>,
-}
-
-impl Renamers {
-    fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn has_remote(&self) -> bool {
-        self.slots
-            .keys()
-            .any(|machine| matches!(machine, Machine::Remote(_)))
-    }
-
-    fn reap_finished(&mut self) {
-        self.slots
-            .retain(|_, slot| !matches!(slot, RenamerSlot::Draining(job) if job.is_finished()));
-    }
-
-    fn retire(&mut self, on: &Machine) {
-        self.reap_finished();
-        if matches!(self.slots.get(on), Some(RenamerSlot::Active(_)))
-            && let Some(RenamerSlot::Active(renamer)) = self.slots.remove(on)
-        {
-            let job = renamer.stopped();
-            if !job.is_finished() {
-                self.slots.insert(on.clone(), RenamerSlot::Draining(job));
-            }
-        }
-        assert!(self.slots.len() <= RENAMERS_MAX);
-    }
-
-    fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
-        self.reap_finished();
-        let gone: Vec<Machine> = self
-            .slots
-            .iter()
-            .filter_map(|(machine, slot)| match (machine, slot) {
-                (Machine::Remote(destination), RenamerSlot::Active(_))
-                    if !configured.contains(destination) =>
-                {
-                    Some(machine.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for machine in gone {
-            self.retire(&machine);
-        }
-        assert!(self.slots.len() <= RENAMERS_MAX);
-    }
-
-    fn send(
-        &mut self,
-        luned: &Path,
-        on: &Machine,
-        events: &Events,
-        rename: Rename,
-    ) -> Result<(), (Rename, RenameRefused)> {
-        self.reap_finished();
-        match self.slots.get(on) {
-            Some(RenamerSlot::Draining(_)) => return Err((rename, RenameRefused::Draining)),
-            None if self.slots.len() == RENAMERS_MAX => {
-                return Err((rename, RenameRefused::AtCapacity));
-            }
-            Some(RenamerSlot::Active(_)) | None => {}
-        }
-        assert!(
-            self.slots.contains_key(on) || self.slots.len() < RENAMERS_MAX,
-            "lune keeps at most {RENAMERS_MAX} active renamers"
-        );
-        let entry = self
-            .slots
-            .entry(on.clone())
-            .or_insert_with(|| RenamerSlot::Active(Renamer::on(luned, on, events)));
-        let RenamerSlot::Active(renamer) = entry else {
-            unreachable!("draining entries return early above");
-        };
-        let sent = renamer.renames.try_send(rename);
-        assert!(self.slots.len() <= RENAMERS_MAX);
-        match sent {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(rename)) => Err((rename, RenameRefused::Full)),
-            Err(TrySendError::Disconnected(rename)) => {
-                if let Some(RenamerSlot::Active(renamer)) = self.slots.remove(on) {
-                    self.slots
-                        .insert(on.clone(), RenamerSlot::Draining(renamer.stopped()));
-                }
-                Err((rename, RenameRefused::Disconnected))
-            }
-        }
-    }
-
-    fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
-        self.slots.drain().map(|(_, slot)| match slot {
-            RenamerSlot::Active(renamer) => renamer.stopped(),
-            RenamerSlot::Draining(job) => job,
-        })
-    }
-}
+type Renamers = WorkerPool<Renamer, RENAMERS_MAX>;
 
 struct Move {
     ticket: u64,
@@ -6017,8 +6191,11 @@ struct Mover {
     moving: JoinHandle<()>,
 }
 
-impl Mover {
-    fn on(luned: &Path, on: &Machine, events: &Events) -> Mover {
+impl MachineWorker for Mover {
+    type Message = Move;
+    const KIND: &'static str = "movers";
+
+    fn on(luned: &Path, on: &Machine, events: &Events) -> Self {
         let (moves, asked) = mpsc::sync_channel::<Move>(sidebar::MOVES_MAX);
         let (luned, on, events) = (luned.to_owned(), on.clone(), events.to_loop());
         let moving = thread::spawn(move || {
@@ -6048,127 +6225,17 @@ impl Mover {
         Mover { moves, moving }
     }
 
+    fn try_send(&self, message: Move) -> Result<(), TrySendError<Move>> {
+        self.moves.try_send(message)
+    }
+
     fn stopped(self) -> Job {
         drop(self.moves);
         Job::from_thread(self.moving)
     }
 }
 
-enum MoverSlot {
-    Active(Mover),
-    Draining(Job),
-}
-
-#[derive(Clone, Copy)]
-enum MoveRefused {
-    Full,
-    Disconnected,
-    Draining,
-    AtCapacity,
-}
-
-#[derive(Default)]
-struct Movers {
-    slots: HashMap<Machine, MoverSlot>,
-}
-
-impl Movers {
-    fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    fn has_remote(&self) -> bool {
-        self.slots
-            .keys()
-            .any(|machine| matches!(machine, Machine::Remote(_)))
-    }
-
-    fn reap_finished(&mut self) {
-        self.slots
-            .retain(|_, slot| !matches!(slot, MoverSlot::Draining(job) if job.is_finished()));
-    }
-
-    fn retire(&mut self, on: &Machine) {
-        self.reap_finished();
-        if matches!(self.slots.get(on), Some(MoverSlot::Active(_)))
-            && let Some(MoverSlot::Active(mover)) = self.slots.remove(on)
-        {
-            let job = mover.stopped();
-            if !job.is_finished() {
-                self.slots.insert(on.clone(), MoverSlot::Draining(job));
-            }
-        }
-        assert!(self.slots.len() <= MOVERS_MAX);
-    }
-
-    fn retain_remotes(&mut self, configured: &HashSet<Destination>) {
-        self.reap_finished();
-        let gone: Vec<Machine> = self
-            .slots
-            .iter()
-            .filter_map(|(machine, slot)| match (machine, slot) {
-                (Machine::Remote(destination), MoverSlot::Active(_))
-                    if !configured.contains(destination) =>
-                {
-                    Some(machine.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        for machine in gone {
-            self.retire(&machine);
-        }
-        assert!(self.slots.len() <= MOVERS_MAX);
-    }
-
-    fn send(
-        &mut self,
-        luned: &Path,
-        on: &Machine,
-        events: &Events,
-        movement: Move,
-    ) -> Result<(), (Move, MoveRefused)> {
-        self.reap_finished();
-        match self.slots.get(on) {
-            Some(MoverSlot::Draining(_)) => return Err((movement, MoveRefused::Draining)),
-            None if self.slots.len() == MOVERS_MAX => {
-                return Err((movement, MoveRefused::AtCapacity));
-            }
-            Some(MoverSlot::Active(_)) | None => {}
-        }
-        assert!(
-            self.slots.contains_key(on) || self.slots.len() < MOVERS_MAX,
-            "lune keeps at most {MOVERS_MAX} active movers"
-        );
-        let entry = self
-            .slots
-            .entry(on.clone())
-            .or_insert_with(|| MoverSlot::Active(Mover::on(luned, on, events)));
-        let MoverSlot::Active(mover) = entry else {
-            unreachable!("draining entries return early above");
-        };
-        let sent = mover.moves.try_send(movement);
-        assert!(self.slots.len() <= MOVERS_MAX);
-        match sent {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(movement)) => Err((movement, MoveRefused::Full)),
-            Err(TrySendError::Disconnected(movement)) => {
-                if let Some(MoverSlot::Active(mover)) = self.slots.remove(on) {
-                    self.slots
-                        .insert(on.clone(), MoverSlot::Draining(mover.stopped()));
-                }
-                Err((movement, MoveRefused::Disconnected))
-            }
-        }
-    }
-
-    fn drain(&mut self) -> impl Iterator<Item = Job> + '_ {
-        self.slots.drain().map(|(_, slot)| match slot {
-            MoverSlot::Active(mover) => mover.stopped(),
-            MoverSlot::Draining(job) => job,
-        })
-    }
-}
+type Movers = WorkerPool<Mover, MOVERS_MAX>;
 
 #[derive(Default)]
 struct Stopped {
@@ -6577,7 +6644,9 @@ impl App {
                 );
                 self.notify_forward_health_transitions(&previous_forwards);
                 self.updates.refused(update::remote_refused(&host.remotes));
-                self.work = dashboard::Work::of(&host, &self.projected, &self.here_name);
+                self.work
+                    .replace(dashboard::Work::of(&host, &self.projected, &self.here_name));
+                self.cached_board = None;
                 self.update_once_idle();
                 let review_status = self.review_git_status(&host);
                 let panel_status = self.diff_panel_git_status(&host);
@@ -7410,7 +7479,9 @@ impl App {
     fn home_focus(&self) -> home::Focus {
         match self.holder() {
             Holder::Terminal(ViewMode::Insert) => home::Focus::Insert,
-            Holder::Terminal(ViewMode::Normal) => home::Focus::Normal,
+            Holder::Terminal(ViewMode::Normal) => {
+                home::Focus::Normal(self.sidebar.single_key_shortcuts())
+            }
             Holder::Sidebar(_) | Holder::Log(_) | Holder::DiffPanel(_) | Holder::Box(_) => {
                 home::Focus::Unfocused
             }
@@ -7865,7 +7936,7 @@ impl App {
 
     fn ask_builds(&mut self, now: Instant) {
         let mut wanted = vec![Machine::Local];
-        let reached = self.work.reached().into_iter();
+        let reached = self.work.get().reached().into_iter();
         wanted.extend(reached.filter(|on| *on != Machine::Local));
         for on in self.updates.ask(&wanted, now) {
             self.queue_effect(Effect::Builds { on });
@@ -7882,7 +7953,7 @@ impl App {
     }
 
     fn no_agent_works(&self, on: &Machine) -> bool {
-        let machine = self.work.machines.iter().find(|work| work.on == *on);
+        let machine = self.work.get().machines.iter().find(|work| work.on == *on);
         machine.is_some_and(|work| {
             work.agents
                 .iter()
@@ -7991,7 +8062,7 @@ impl App {
         let target = self.right_target();
         let mut wanted = vec![target.machine().clone()];
         if self.viewed().is_some_and(Viewed::has_dashboard) {
-            let reached = self.work.reached().into_iter();
+            let reached = self.work.get().reached().into_iter();
             wanted.extend(reached.filter(|on| on != target.machine()));
         }
         for on in self.hardware.ask(&wanted, now) {
@@ -8529,6 +8600,9 @@ impl App {
                 match action {
                     DiffPanelAction::None => {}
                     DiffPanelAction::Close => self.close_diff_panel(now.system),
+                    DiffPanelAction::Reload => {
+                        let _ = self.fetch_diff_panel();
+                    }
                     DiffPanelAction::Notice(message) => {
                         self.sidebar.notify(Level::Warn, message);
                     }
@@ -8561,12 +8635,14 @@ impl App {
                         || right.focused_sleeping().is_some()
                 }) || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
-                    if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
+                    if self.single_key_matches(key.modifiers, false)
+                        && key.code == KeyCode::Char(flash::KEY)
+                    {
                         self.open_flash(now.system);
                         return true;
                     }
                     if self.viewed().is_some_and(Viewed::showing_dashboard)
-                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.single_key_matches(key.modifiers, true)
                         && key.code == KeyCode::Char(menu::ALL_KEYS)
                     {
                         self.open_all_keys(now.system);
@@ -8574,24 +8650,37 @@ impl App {
                     }
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
-                if key.modifiers.is_empty() {
-                    match key.code {
-                        KeyCode::Char('i' | 'a') | KeyCode::Enter
-                            if press_kind == PressKind::Press =>
-                        {
-                            self.enter_insert(now.system);
-                            return true;
+                if press_kind == PressKind::Press {
+                    if key.modifiers.is_empty() && key.code == KeyCode::Enter {
+                        self.enter_insert(now.system);
+                        return true;
+                    }
+                    if self.single_key_matches(key.modifiers, false) {
+                        match key.code {
+                            KeyCode::Char('i' | 'a') => {
+                                self.enter_insert(now.system);
+                                return true;
+                            }
+                            KeyCode::Char(flash::KEY) => {
+                                self.open_flash(now.system);
+                                return true;
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char(flash::KEY) if press_kind == PressKind::Press => {
-                            self.open_flash(now.system);
-                            return true;
-                        }
-                        _ => {}
                     }
                 }
                 self.visual_key(key) | dirty
             }
         }
+    }
+
+    fn single_key_matches(&self, modifiers: KeyModifiers, allow_shift: bool) -> bool {
+        let mods = if allow_shift {
+            modifiers.difference(KeyModifiers::SHIFT)
+        } else {
+            modifiers
+        };
+        menu::shortcut_modifiers(self.sidebar.single_key_shortcuts()) == Some(mods)
     }
 
     #[must_use]
@@ -8932,7 +9021,7 @@ impl App {
     }
 
     fn context(&self) -> menu::Context {
-        match self.pane.side() {
+        let context = match self.pane.side() {
             SplitSide::Sidebar(_) => self.sidebar.row_context(),
             SplitSide::Session(_) | SplitSide::Collapsed(_) => match self.pane.right() {
                 Some(Right::Home(shown)) => self.sidebar.home_context(&shown.on, shown.project),
@@ -8957,7 +9046,8 @@ impl App {
                 }
                 None => menu::Context::of_machine(Machine::Local, Origin::Views),
             },
-        }
+        };
+        context.with_hands_free(self.hands_free.talk.on())
     }
 
     fn palette(&self) -> Palette {
@@ -9188,7 +9278,31 @@ impl App {
         if !self.viewed().is_some_and(Viewed::has_dashboard) {
             return;
         }
-        let board = dashboard::Board::new(self.work.clone(), &self.hardware, wall);
+        let key = BoardKey {
+            work_revision: self.work.revision(),
+            hardware_revision: self.hardware.revision(),
+            wall_secs: wall_secs(wall),
+        };
+        let board = match &self.cached_board {
+            Some(cached) if cached.key == key => Arc::clone(&cached.board),
+            _ => {
+                let board = Arc::new(dashboard::Board::new(
+                    self.work.get().clone(),
+                    &self.hardware,
+                    wall,
+                ));
+                self.cached_board = Some(CachedBoard {
+                    key,
+                    board: Arc::clone(&board),
+                });
+                board
+            }
+        };
+        assert!(
+            self.cached_board
+                .as_ref()
+                .is_some_and(|cached| cached.key == key)
+        );
         let _ = self.pane.with_viewed_mut(|right| right.show_board(&board));
     }
 
@@ -10367,17 +10481,7 @@ impl App {
                 self.open_dashboard(&on, worktree, wall);
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
-            Asked::TalkHandsFree => match self.sidebar.talk() {
-                Ok(at) => {
-                    let root = PathBuf::from(at.as_str());
-                    let turn = HandsTurn::Over;
-                    self.queue_effect(Effect::TalkHandsFree { root, turn });
-                }
-                Err(why) => {
-                    let why = format!("talk: {why}");
-                    self.sidebar.notify(Level::Error, why);
-                }
-            },
+            Asked::TalkHandsFree => self.toggle_hands_free(now),
             Asked::TalkInterrupt => match self.sidebar.talk() {
                 Ok(at) => {
                     let root = PathBuf::from(at.as_str());
@@ -10515,8 +10619,15 @@ impl App {
                 };
                 self.queue_effect(Effect::Pull { menu, asking });
             }
-            Asked::Making { menu, then } => {
-                self.show_making(menu, MakingFocus::TakeRight, wall);
+            Asked::Making {
+                menu,
+                display,
+                then,
+            } => {
+                match display {
+                    MakingDisplay::Show => self.show_making(menu, MakingFocus::TakeRight, wall),
+                    MakingDisplay::Background => {}
+                }
                 match then {
                     MakingFirst::Pull(asking) => self.queue_effect(Effect::Pull { menu, asking }),
                     MakingFirst::ResolveIssue { on, dir, number } => {
@@ -10673,23 +10784,23 @@ impl App {
         &mut self,
         ticket: u64,
         order: &Reorder,
-        refused: MoveRefused,
+        refused: WorkerRefused,
         wall: SystemTime,
     ) {
         match refused {
-            MoveRefused::Full => {
+            WorkerRefused::Full => {
                 let why = format!("{} moves are on their way already", sidebar::MOVES_MAX);
                 self.sidebar.unsent(ticket, order, &why, wall);
             }
-            MoveRefused::Disconnected => {
+            WorkerRefused::Disconnected => {
                 let why = "the moves have stopped: move it again";
                 self.sidebar.unsent(ticket, order, why, wall);
             }
-            MoveRefused::Draining => {
+            WorkerRefused::Draining => {
                 let why = "previous moves for this machine are still finishing";
                 self.sidebar.unsent(ticket, order, why, wall);
             }
-            MoveRefused::AtCapacity => {
+            WorkerRefused::AtCapacity => {
                 let why = format!("lune moves on at most {MOVERS_MAX} machines at once");
                 self.sidebar.unsent(ticket, order, &why, wall);
             }
@@ -10708,14 +10819,14 @@ impl App {
         }
     }
 
-    fn rename_refused(&mut self, rename: &Rename, refused: RenameRefused) {
+    fn rename_refused(&mut self, rename: &Rename, refused: WorkerRefused) {
         let why = match refused {
-            RenameRefused::Full => format!("{RENAMES_MAX} renames are on their way already"),
-            RenameRefused::Disconnected => "the renames have stopped: rename it again".to_owned(),
-            RenameRefused::Draining => {
+            WorkerRefused::Full => format!("{RENAMES_MAX} renames are on their way already"),
+            WorkerRefused::Disconnected => "the renames have stopped: rename it again".to_owned(),
+            WorkerRefused::Draining => {
                 "previous renames for this machine are still finishing".to_owned()
             }
-            RenameRefused::AtCapacity => {
+            WorkerRefused::AtCapacity => {
                 format!("lune renames on at most {RENAMERS_MAX} machines at once")
             }
         };
@@ -11765,7 +11876,7 @@ impl App {
     }
 
     fn offer_fresh_talk(&mut self, worktree: WorktreeId, view: ViewId) {
-        let Some(used) = self.work.context_of(&Machine::Local, worktree, view) else {
+        let Some(used) = self.work.get().context_of(&Machine::Local, worktree, view) else {
             return;
         };
         if used.get() < talk::FULL.get() {
@@ -12408,6 +12519,7 @@ impl App {
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
+                    opens: self.first_agent(),
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12420,6 +12532,23 @@ impl App {
                             repository.name_with_owner(),
                             repository.target()
                         ),
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::New { on, folder } => {
+                let target = folder.target();
+                if self.make_worktree(MakeWorktree::New {
+                    on: on.clone(),
+                    folder,
+                    opens: self.first_agent(),
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("making {target}"),
+                        Machine::Remote(destination) => {
+                            format!("making {target} on {destination}")
+                        }
                     };
                     self.sidebar.notify(Level::Info, notice);
                 }
@@ -12485,6 +12614,10 @@ impl App {
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
         }
+    }
+
+    fn first_agent(&self) -> Opens {
+        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
     }
 
     fn converse(&mut self) {
@@ -12902,55 +13035,63 @@ impl App {
         }
     }
 
+    fn talk_status(&self) -> Talking {
+        let status = self.sidebar.talk_agent().map(|(_, status)| status);
+        Talking::of(status.as_ref())
+    }
+
     fn sync_echo(&self) {
         self.echo
             .set_cancel(self.hands_free.talk.on() && self.hands_free.interrupts);
     }
 
-    fn hands_free_turned(
-        &mut self,
-        folder: &talk::Folder,
-        turn: HandsTurn,
-        freed: io::Result<bool>,
-        now: Moment,
-    ) {
-        let (level, said) = match freed {
-            Ok(true) => {
-                let _ = self.hands_free.talk.turn(self.desktop.reads_aloud());
-                self.hands_free.looked = Some(now.steady);
-                self.sync_echo();
-                let said = match (voiced::VOICE, self.desktop.reads_aloud()) {
-                    (Err(voiced::NoVoice), _) => format!(
-                        "talk: hands-free is on, for a lune with a voice: {}",
-                        voiced::NoVoice::TEXT
-                    ),
-                    (Ok(_), true) => "talk: hands-free is on: talk, and what you say goes to \
-                        Talk when you stop. Its answers are read aloud. Say \"stop listening\" \
-                        to turn it off"
-                        .to_owned(),
-                    (Ok(_), false) => "talk: hands-free is on: the lune that reads aloud \
-                        listens. Say \"stop listening\" to turn it off"
-                        .to_owned(),
-                };
-                (Level::Info, said)
+    fn toggle_hands_free(&mut self, now: Moment) {
+        if self.hands_free.talk.on() {
+            self.hands_free_off();
+            self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+            return;
+        }
+        let at = match self.sidebar.talk() {
+            Ok(at) => at.clone(),
+            Err(why) => {
+                let why = format!("talk: {why}");
+                self.sidebar.notify(Level::Error, why);
+                return;
             }
-            Ok(false) => {
-                let _ = self.hands_free.talk.turn(false);
-                self.hands_free.ear = None;
-                self.hands_free.looked = Some(now.steady);
-                self.sync_echo();
-                if turn == HandsTurn::Off {
-                    return;
-                }
-                (Level::Info, "talk: hands-free is off".to_owned())
-            }
-            Err(error) => (
-                Level::Error,
+        };
+        let (level, said) = match (voiced::VOICE, self.desktop.reads_aloud()) {
+            (Err(voiced::NoVoice), _) => (
+                Level::Warn,
                 format!(
-                    "talk: hands-free stays as it was: {}: {error}",
-                    folder.root().display()
+                    "talk: hands-free needs a lune with a voice: {}",
+                    voiced::NoVoice::TEXT
                 ),
             ),
+            (Ok(_), false) => (
+                Level::Info,
+                "talk: hands-free listens only in the lune that reads aloud".to_owned(),
+            ),
+            (Ok(_), true) => {
+                let has_talk = self.talk_status() != Talking::Gone;
+                assert!(
+                    self.hands_free.talk.turn(true),
+                    "hands-free was off before arming"
+                );
+                self.hands_free.saw_talk = has_talk;
+                self.sidebar.hands_free(true);
+                self.sync_echo();
+                let root = PathBuf::from(at.as_str());
+                self.queue_effect(Effect::TalkSpeakOn(root));
+                if !has_talk {
+                    self.open_talk(talk::Asked::Open, now.system);
+                }
+                (
+                    Level::Info,
+                    "talk: hands-free is on: talk, and what you say goes to Talk when you stop. \
+                     Its answers are read aloud. Say \"stop listening\" to turn it off"
+                        .to_owned(),
+                )
+            }
         };
         self.notice_at(level, said, now);
     }
@@ -12999,103 +13140,143 @@ impl App {
 
     #[must_use]
     fn hands_free_spoken(&mut self, spoken: Spoken, now: Moment) -> bool {
-        if matches!(spoken, Spoken::CutIn) {
-            let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
-                if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
-                    ear.mic = Mic::Turn;
-                    true
-                } else {
-                    false
+        match spoken {
+            Spoken::CutIn => {
+                let promoted = self.hands_free.ear.as_mut().is_some_and(|ear| {
+                    if ear.mic == Mic::Over && self.hands_free.talk.cut_in() {
+                        ear.mic = Mic::Turn;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if promoted {
+                    self.hush();
                 }
-            });
-            if promoted {
-                self.hush();
+                promoted
             }
-            return promoted;
-        }
-        let Spoken::Ended(ended) = spoken else {
-            return false;
-        };
-        let ear = self
-            .hands_free
-            .ear
-            .take()
-            .expect("a hands-free ear heard it");
-        let said = match ended {
-            Ok(said) => said,
-            Err(why) => {
-                self.hands_free_off();
-                let why = format!("talk: hands-free is off: {why}");
-                self.notice_at(Level::Error, why, now);
-                return true;
-            }
-        };
-        match self.hands_free.talk.heard(&said, ear.mic) {
-            hands_free::Heard::Nothing => false,
-            hands_free::Heard::Hush => {
-                self.hush();
-                false
-            }
-            hands_free::Heard::Off => {
-                self.hands_free_off();
-                self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
-                true
-            }
-            hands_free::Heard::Send(said) => {
-                if let Some((key, _)) = self.sidebar.talk_agent() {
-                    self.queue_effect(Effect::TalkSend { key, said });
-                } else {
-                    self.hands_free.talk.sent(false, now.steady);
-                    self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+            Spoken::Words(partial) => {
+                let mic = self
+                    .hands_free
+                    .ear
+                    .as_ref()
+                    .expect("a hands-free ear heard it")
+                    .mic;
+                if mic != Mic::Controls {
+                    return false;
                 }
-                true
+                match self.hands_free.talk.hearing(&partial, mic) {
+                    Some(hands_free::Control::Hush) => {
+                        self.hush();
+                        self.hands_free.ear = None;
+                        true
+                    }
+                    Some(hands_free::Control::Off) => {
+                        self.hands_free_off();
+                        self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                        true
+                    }
+                    None => false,
+                }
             }
+            Spoken::Ended(ended) => {
+                let ear = self
+                    .hands_free
+                    .ear
+                    .take()
+                    .expect("a hands-free ear heard it");
+                let said = match ended {
+                    Ok(said) => said,
+                    Err(why) => {
+                        self.hands_free_off();
+                        let why = format!("talk: hands-free is off: {why}");
+                        self.notice_at(Level::Error, why, now);
+                        return true;
+                    }
+                };
+                match self.hands_free.talk.heard(&said, ear.mic) {
+                    hands_free::Heard::Nothing => false,
+                    hands_free::Heard::Hush => {
+                        self.hush();
+                        true
+                    }
+                    hands_free::Heard::Off => {
+                        self.hands_free_off();
+                        self.notice_at(Level::Info, "talk: hands-free is off".to_owned(), now);
+                        true
+                    }
+                    hands_free::Heard::Send(said) => {
+                        if let Some((key, _)) = self.sidebar.talk_agent() {
+                            self.queue_effect(Effect::TalkSend { key, said });
+                        } else {
+                            self.hands_free.talk.sent(false, now.steady);
+                            self.notice_at(Level::Error, UNSENT_TO_TALK.to_owned(), now);
+                        }
+                        true
+                    }
+                }
+            }
+            Spoken::Loading | Spoken::Listening | Spoken::Level(_) => false,
         }
     }
 
     fn hands_free_off(&mut self) {
         let _ = self.hands_free.talk.turn(false);
         self.hands_free.ear = None;
+        self.hands_free.saw_talk = false;
+        self.sidebar.hands_free(false);
         self.sync_echo();
-        if let Ok(at) = self.sidebar.talk() {
-            let root = PathBuf::from(at.as_str());
-            self.queue_effect(Effect::TalkHandsFree {
-                root,
-                turn: HandsTurn::Off,
-            });
-        }
+        assert!(!self.hands_free.talk.on());
+        assert!(self.hands_free.ear.is_none());
+        assert!(!self.hands_free.saw_talk);
     }
 
     #[must_use]
     fn sync_hands_free(&mut self, now: Moment) -> bool {
         let holds = self.desktop.reads_aloud();
         let mut dirty = false;
+        if !holds {
+            if self.hands_free.talk.on() {
+                self.hands_free_off();
+                dirty = true;
+            }
+            self.sidebar.hands_free(false);
+            assert!(!self.hands_free.talk.on());
+            assert!(self.hands_free.ear.is_none());
+            assert!(!self.hands_free.saw_talk);
+            return dirty;
+        }
         let look = self
             .hands_free
             .looked
             .is_none_or(|looked| now.steady.saturating_duration_since(looked) >= HANDS_FREE_LOOK);
         if look {
             self.hands_free.looked = Some(now.steady);
-            let (free, interrupts) =
-                self.sidebar
-                    .talk()
-                    .map_or((false, voiced::ECHO_CANCELLATION), |at| {
-                        let folder = talk::Folder::at(PathBuf::from(at.as_str()));
-                        let free = folder.hands_free().unwrap_or(false);
-                        let interrupts = folder
-                            .interrupts(voiced::ECHO_CANCELLATION)
-                            .unwrap_or(voiced::ECHO_CANCELLATION);
-                        (free, interrupts)
-                    });
+            let interrupts = self.sidebar.talk().map_or(voiced::ECHO_CANCELLATION, |at| {
+                let folder = talk::Folder::at(PathBuf::from(at.as_str()));
+                folder
+                    .interrupts(voiced::ECHO_CANCELLATION)
+                    .unwrap_or(voiced::ECHO_CANCELLATION)
+            });
             self.hands_free.interrupts = interrupts;
-            dirty |= self.hands_free.talk.turn(holds && free);
-        } else if !holds {
-            dirty |= self.hands_free.talk.turn(false);
         }
+        self.sidebar.hands_free(self.hands_free.talk.on());
         self.sync_echo();
         let reading = self.aloud_shown().is_some();
-        let status = self.sidebar.talk_agent().map(|(_, status)| status);
-        let talking = Talking::of(status.as_ref());
+        let talking = self.talk_status();
+        if self.hands_free.talk.on() {
+            if talking != Talking::Gone {
+                self.hands_free.saw_talk = true;
+            } else if self.hands_free.saw_talk {
+                self.hands_free_off();
+                self.notice_at(
+                    Level::Info,
+                    "talk: hands-free is off because Talk closed".to_owned(),
+                    now,
+                );
+                return true;
+            }
+        }
         dirty |= self.hands_free.talk.seen(reading, talking, now.steady);
         let dictating = matches!(self.over, Some(Over::Dictation(..)));
         let wanted = if dictating || self.aloud.as_ref().is_some_and(Aloud::paused) {
@@ -13668,6 +13849,15 @@ impl App {
                 };
                 let on = right.machine().clone();
                 self.go_worktree(&on, worktree, None, now);
+                true
+            }
+            Heeded::CloseSleeping(view) => {
+                let Some(right) = self.viewed() else {
+                    return false;
+                };
+                let on = right.machine().clone();
+                let ticket = self.sidebar.ticket();
+                self.project_act(on, Act::ViewById(view), ticket);
                 true
             }
             Heeded::Note(note) => {
@@ -14500,7 +14690,6 @@ impl App {
         if let Some(open) = &mut self.diff_panel {
             open.panel.draw(buffer, diff_area);
         }
-        toasts::draw(buffer, right, self.sidebar.notices().toasts());
         let beside = match &mut self.log {
             Some(open) => {
                 cadence.merge(
@@ -15204,6 +15393,7 @@ mod tests {
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -15774,17 +15964,17 @@ mod tests {
         let context = app.sidebar.row_context().with_origin(origin);
         let work = luned::links::Work::parse(url, None).expect("valid GitHub link");
         let pulls = menu::Pulls::of(pull, app.sidebar.kept_harness()).expect("supported harness");
-        let Asked::Making { menu, then } = app.sidebar.pull_in_menu(context, work, pulls) else {
-            panic!("a pull makes a worktree");
+        let asked = app.sidebar.pull_in_menu(context, work, pulls);
+        let Asked::Making {
+            menu,
+            then: MakingFirst::Pull(_),
+            ..
+        } = &asked
+        else {
+            panic!("a pull makes a worktree: {asked:?}");
         };
-        assert!(matches!(then, MakingFirst::Pull(_)), "{then:?}");
-        app.follow(
-            Asked::ShowMaking {
-                menu,
-                focus: MakingFocus::TakeRight,
-            },
-            now,
-        );
+        let menu = *menu;
+        app.follow(asked, now);
         menu
     }
 
@@ -15990,6 +16180,88 @@ mod tests {
         assert!(app.sidebar.making(menu).is_none());
         let listed = sidebar_text(&mut app, now);
         assert!(!listed.contains("#921"), "{listed}");
+    }
+
+    #[test]
+    fn starting_a_ship_from_a_link_in_an_agent_session_keeps_focus_on_that_session() {
+        use crate::menu::Pull;
+
+        let (mut terminal, _written) = test_terminal(80, 24);
+        let (mut app, _inbox, _state) = test_app(80, 24);
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_secs(160);
+        let mut tick = 0u64;
+        let mut next = || {
+            tick += 1;
+            let offset = Duration::from_secs(tick);
+            Moment {
+                steady: start + offset,
+                system: system + offset,
+            }
+        };
+
+        let now = next();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let agent_worktree = WorktreeId::of(1).unwrap();
+        app.go_worktree(&Machine::Local, agent_worktree, None, now.system);
+        app.give(SplitSide::Session(ViewMode::Insert), None, now.system);
+
+        let url = "https://github.com/lorenzolfm/lune/issues/1350";
+        let menu = start_test_pull(&mut app, url, Pull::Ship, Origin::Views, next());
+        assert_eq!(making_shown(&app), None);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+
+        let asked = opened(&mut app, menu, url);
+        assert!(
+            matches!(asked, Asked::MakeAndStartFlow { menu: of, .. } if of == menu),
+            "{asked:?}"
+        );
+        let now = next();
+        made(&mut app, &mut terminal, menu, now);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown after ship starts");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert!(app.sidebar.making(menu).is_none());
+
+        let existing_url = "https://github.com/lorenzolfm/lune/issues/1351";
+        let menu_existing =
+            start_test_pull(&mut app, existing_url, Pull::Ship, Origin::Views, next());
+        assert_eq!(making_shown(&app), None);
+        let link = pull::Link::parse(existing_url).unwrap();
+        let there = pull::At::There(crate::sidebar::TerminalPlace::new_in("work", 100, 1, 2));
+        let found = Ok(pull::Found {
+            on: Machine::Local,
+            ready: pull::Ready {
+                at: there,
+                folder: Dir::parse("/w/lune/issue-1351").unwrap(),
+                branch: None,
+                moved_off: false,
+                head_sha: None,
+                work: pull::Readied::Link(link),
+            },
+        });
+        let asked_existing = app.sidebar.pulled(menu_existing, found, Room::Free);
+        assert!(
+            matches!(asked_existing, Asked::MakeAndStartFlow { menu: of, .. } if of == menu_existing),
+            "{asked_existing:?}"
+        );
+        let now = next();
+        made(&mut app, &mut terminal, menu_existing, now);
+        let Some(Right::Worktree(viewed)) = app.pane.right() else {
+            panic!("the agent session worktree remains shown for existing worktree ship");
+        };
+        assert_eq!(viewed.worktree(), agent_worktree);
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+        assert!(matches!(app.holder(), Holder::Terminal(_)));
+        assert!(app.sidebar.making(menu_existing).is_none());
     }
 
     #[test]
@@ -16858,7 +17130,7 @@ mod tests {
         let busy_machine = Machine::Remote("host-0".parse().expect("a destination"));
         movers
             .slots
-            .insert(busy_machine.clone(), MoverSlot::Draining(draining));
+            .insert(busy_machine.clone(), WorkerSlot::Draining(draining));
 
         let id = ProjectId::of(1).unwrap();
         let order = Reorder::Projects {
@@ -16874,7 +17146,7 @@ mod tests {
                 order: order.clone(),
             },
         );
-        assert!(matches!(blocked, Err((_, MoveRefused::Draining))));
+        assert!(matches!(blocked, Err((_, WorkerRefused::Draining))));
 
         for idx in 1..MOVERS_MAX {
             let machine = Machine::Remote(format!("host-{idx}").parse().expect("a destination"));
@@ -16882,7 +17154,7 @@ mod tests {
             let handle = thread::spawn(|| {});
             movers.slots.insert(
                 machine,
-                MoverSlot::Active(Mover {
+                WorkerSlot::Active(Mover {
                     moves: tx,
                     moving: handle,
                 }),
@@ -16900,7 +17172,7 @@ mod tests {
                 order: order.clone(),
             },
         );
-        assert!(matches!(at_cap, Err((_, MoveRefused::AtCapacity))));
+        assert!(matches!(at_cap, Err((_, WorkerRefused::AtCapacity))));
         assert_eq!(movers.len(), MOVERS_MAX);
 
         drop(release_tx);
@@ -16918,7 +17190,7 @@ mod tests {
             let handle = thread::spawn(move || while rx.recv().is_ok() {});
             movers.slots.insert(
                 machine,
-                MoverSlot::Active(Mover {
+                WorkerSlot::Active(Mover {
                     moves: tx,
                     moving: handle,
                 }),
@@ -16944,7 +17216,7 @@ mod tests {
         });
         assert!(matches!(
             movers.slots.get(&Machine::Local),
-            Some(MoverSlot::Active(_))
+            Some(WorkerSlot::Active(_))
         ));
         assert!(movers.has_remote());
 
@@ -16952,6 +17224,111 @@ mod tests {
             assert_eq!(job.wait(), Ok(()));
         }
         assert_eq!(movers.len(), 0);
+    }
+
+    #[test]
+    fn renamers_refuse_full_disconnected_and_draining_retirement() {
+        let (events, _heard) = events();
+        let rename = Rename::Terminal(ViewId::of(1).unwrap(), None);
+
+        let mut renamers = Renamers::default();
+        let full_machine = Machine::Remote("host-full".parse().expect("a destination"));
+        let (full_tx, full_rx) = mpsc::sync_channel::<Rename>(1);
+        let (release_full_tx, release_full_rx) = mpsc::channel::<()>();
+        let (started_full_tx, started_full_rx) = mpsc::channel::<()>();
+        let full_handle = thread::spawn(move || {
+            let _keep_rx = full_rx;
+            let _ = started_full_tx.send(());
+            let _ = release_full_rx.recv();
+        });
+        started_full_rx.recv().unwrap();
+        renamers.slots.insert(
+            full_machine.clone(),
+            WorkerSlot::Active(Renamer {
+                renames: full_tx,
+                renaming: full_handle,
+            }),
+        );
+
+        assert!(
+            renamers
+                .send(Path::new("/tmp"), &full_machine, &events, rename.clone())
+                .is_ok()
+        );
+        let full = renamers.send(Path::new("/tmp"), &full_machine, &events, rename.clone());
+        assert!(matches!(full, Err((_, WorkerRefused::Full))));
+
+        renamers.retire(&full_machine);
+        assert!(matches!(
+            renamers.slots.get(&full_machine),
+            Some(WorkerSlot::Draining(_))
+        ));
+        let draining = renamers.send(Path::new("/tmp"), &full_machine, &events, rename.clone());
+        assert!(matches!(draining, Err((_, WorkerRefused::Draining))));
+
+        drop(release_full_tx);
+        lune_waits::eventually("retired draining renamer finishes and reaps", || {
+            renamers.reap_finished();
+            (renamers.len() == 0).then_some(())
+        });
+
+        let dead_machine = Machine::Remote("host-dead".parse().expect("a destination"));
+        let (dead_tx, dead_rx) = mpsc::sync_channel::<Rename>(1);
+        drop(dead_rx);
+        let (release_dead_tx, release_dead_rx) = mpsc::channel::<()>();
+        let (started_dead_tx, started_dead_rx) = mpsc::channel::<()>();
+        let dead_handle = thread::spawn(move || {
+            let _ = started_dead_tx.send(());
+            let _ = release_dead_rx.recv();
+        });
+        started_dead_rx.recv().unwrap();
+        renamers.slots.insert(
+            dead_machine.clone(),
+            WorkerSlot::Active(Renamer {
+                renames: dead_tx,
+                renaming: dead_handle,
+            }),
+        );
+
+        let disconnected = renamers.send(Path::new("/tmp"), &dead_machine, &events, rename.clone());
+        assert!(matches!(
+            disconnected,
+            Err((_, WorkerRefused::Disconnected))
+        ));
+        assert!(matches!(
+            renamers.slots.get(&dead_machine),
+            Some(WorkerSlot::Draining(_))
+        ));
+
+        drop(release_dead_tx);
+        for job in renamers.drain() {
+            assert_eq!(job.wait(), Ok(()));
+        }
+        assert_eq!(renamers.len(), 0);
+
+        let finished_machine = Machine::Remote("host-finished".parse().expect("a destination"));
+        let (finished_tx, finished_rx) = mpsc::sync_channel::<Rename>(1);
+        drop(finished_rx);
+        let finished_handle = thread::spawn(|| {});
+        lune_waits::eventually("finished worker thread exits", || {
+            finished_handle.is_finished().then_some(())
+        });
+        renamers.slots.insert(
+            finished_machine.clone(),
+            WorkerSlot::Active(Renamer {
+                renames: finished_tx,
+                renaming: finished_handle,
+            }),
+        );
+
+        let finished_disconnected =
+            renamers.send(Path::new("/tmp"), &finished_machine, &events, rename);
+        assert!(matches!(
+            finished_disconnected,
+            Err((_, WorkerRefused::Disconnected))
+        ));
+        assert_eq!(renamers.len(), 0);
+        assert!(!renamers.has_remote());
     }
 
     #[test]
@@ -18880,11 +19257,16 @@ mod tests {
     }
 
     #[test]
-    fn notices_toast_over_the_views_top_right_corner_and_fade_by_level() {
+    fn notices_render_in_the_status_bar_and_fade_by_level() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
         let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
+        app.open_diff_panel(Machine::Local, WorktreeId::of(100).unwrap(), now.system);
+        let layout = app.layout();
+        assert!(!layout.views.is_empty());
+        assert!(!layout.diff.is_empty());
+        let baseline = painted_buffer(&mut app, 100, 24, now);
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
         noticed_at(
             &mut app,
@@ -18893,31 +19275,39 @@ mod tests {
             "nothing needs you",
             now,
         );
-        let (sidebar, right, _) = app.areas();
+        assert_eq!(app.layout(), layout);
 
         let buffer = painted_buffer(&mut app, 100, 24, now);
-        let (info_x, info_y) = find_text(&buffer, "─ info ");
-        let (error_x, error_y) = find_text(&buffer, "─ error ");
-        assert_eq!(info_y, right.y, "the newest toast is on top");
-        assert!(error_y > info_y, "older toasts stack below");
-        let (said_x, _) = find_text(&buffer, "width: denied");
-        assert!(said_x > sidebar.right(), "no notice shows in the sidebar");
-        assert!(
-            info_x > right.x + right.width / 2 && error_x > right.x + right.width / 2,
-            "toasts sit in the right half of the views"
+        let (info_x, info_y) = find_text(&buffer, "info nothing needs you +1 more");
+        assert_eq!(info_y, layout.bar.y, "notices dock in the status bar");
+        assert_eq!(
+            buffer[(info_x, info_y)].fg,
+            Level::Info.colour(),
+            "notice level uses its severity colour"
         );
+        for area in [layout.views, layout.diff] {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    assert_eq!(
+                        buffer[(x, y)],
+                        baseline[(x, y)],
+                        "notice overwrote ({x}, {y})"
+                    );
+                }
+            }
+        }
 
         app.tick(now + Level::Info.shows() - Duration::from_millis(1));
         let text = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
         assert!(text.contains("nothing needs you"), "{text}");
         let faded = now + Level::Info.shows();
         app.tick(faded);
-        let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
+        let after_info = painted_buffer(&mut app, 100, 24, faded);
+        let text = painted_text(&after_info).join("\n");
         assert!(!text.contains("nothing needs you"), "info fades: {text}");
-        assert!(
-            text.contains("width: denied"),
-            "an error shows longer: {text}"
-        );
+        let (error_x, error_y) = find_text(&after_info, "error width: denied");
+        assert_eq!(error_y, layout.bar.y, "error notice stays in status bar");
+        assert_eq!(after_info[(error_x, error_y)].fg, Level::Error.colour());
         let faded = now + Level::Error.shows();
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
@@ -19033,7 +19423,7 @@ mod tests {
         assert!(app.log.is_none(), "no log opens where it cannot show");
         assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
         let text = painted_text(&painted_buffer(&mut app, 40, 24, now)).join("\n");
-        assert!(text.contains("─ info "), "the toast says why: {text}");
+        assert!(text.contains("info log:"), "the notice says why: {text}");
     }
 
     #[test]
@@ -19116,6 +19506,7 @@ mod tests {
                         notice_dismissed: false,
                     },
                 )),
+                effort: None,
                 step_limits: None,
                 landing: false,
                 since_secs: None,
@@ -21316,6 +21707,73 @@ diff --git a/src/two.rs b/src/two.rs\n\
                 [Effect::WatchDiffPanel(PanelWatch::Unwatch)]
             ),
             "closing the panel stops its watch: {effects:?}"
+        );
+    }
+
+    #[test]
+    fn diff_panel_reload_key_queues_fetch_and_coalesces_in_flight() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), now);
+        let on = Machine::Local;
+        let worktree = WorktreeId::of(100).unwrap();
+        let _ = app.take_effects();
+
+        app.toggle_diff_panel(on.clone(), worktree, now.system);
+        let first_revision = app.diff_panel_revision.expect("opening fetches a revision");
+        let _ = app.take_effects();
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.take_effects().is_empty(),
+            "pressing r while fetch is in flight coalesces instead of duplicating effects"
+        );
+        assert!(
+            matches!(
+                app.diff_panel.as_ref().map(|open| &open.flight),
+                Some(PanelFlight::InFlight { refetch: true, .. })
+            ),
+            "pressing r while in flight marks refetch"
+        );
+
+        app.diff_panel_refused(on, worktree, first_revision, "rpc timeout".to_owned(), now);
+        let _ = app.take_effects();
+        assert_eq!(
+            app.diff_panel
+                .as_ref()
+                .and_then(|open| open.panel.failed_reason()),
+            Some("rpc timeout")
+        );
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            now,
+        );
+        let second_revision = app
+            .diff_panel_revision
+            .expect("retry advances diff panel revision");
+        assert!(second_revision > first_revision);
+        let effects = app.take_effects();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::DiffPanel {
+                    worktree: asked_worktree,
+                    revision: asked_revision,
+                    ..
+                }] if *asked_worktree == worktree && *asked_revision == second_revision
+            ),
+            "pressing r from Failed state queues a fresh DiffPanel fetch: {effects:?}"
         );
     }
 
@@ -24695,8 +25153,131 @@ diff --git a/src/two.rs b/src/two.rs\n\
         }
     }
 
+    #[cfg(feature = "voice")]
+    fn hold_voice(app: &mut App, state: &tempfile::TempDir, now: Moment) {
+        let voiced = voiced::VOICE.expect("voice feature is enabled");
+        let runtime = luned::folder::make(&state.path().join("voice")).expect("a folder");
+        let lock = std::fs::File::create(runtime.path().join("voice.lock")).expect("a lock");
+        app.handle_at(
+            Event::VoicePeers(peers::VoiceHeard::Holding(
+                voiced,
+                peers::Held::Folder(lock, runtime),
+            )),
+            now,
+        );
+        assert!(app.desktop.reads_aloud());
+    }
+
+    #[cfg(feature = "voice")]
     #[test]
-    fn hands_free_turns_on_from_the_menu_with_speak_answers_and_keeps_it() {
+    fn hands_free_is_session_scoped_opens_talk_and_disarms_when_talk_closes() {
+        use crate::actions::Action;
+
+        let (mut app, _inbox, state) = test_app(120, 30);
+        let now = Moment::now();
+        hold_voice(&mut app, &state, now);
+        let root = state.path().join("Talk");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hands-free"), "").unwrap();
+        app.sidebar
+            .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        app.tick(now);
+        assert!(
+            !app.hands_free.talk.on(),
+            "a fresh launch never arms hands-free from disk"
+        );
+        assert!(app.hands_free.ear.is_none());
+
+        let (events, _heard) = events();
+        let mut runner = Runner::new(None, events, None, Vec::new());
+        let mut out = Vec::new();
+        let context = app.context();
+        assert!(!context.hands_free());
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        assert_eq!(asked, Asked::TalkHandsFree);
+        app.follow(asked, now);
+        assert!(app.hands_free.talk.on());
+        assert!(app.context().hands_free());
+        let sidebar_talk_menu = |app: &mut App| {
+            let (mut terminal, written) = test_terminal(120, 30);
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char(' '),
+                KeyModifiers::NONE,
+                now,
+            );
+            press_key(
+                app,
+                &mut terminal,
+                KeyCode::Char('k'),
+                KeyModifiers::NONE,
+                now,
+            );
+            written.borrow_mut().clear();
+            app.draw_at(&mut terminal, now).unwrap();
+            let bytes: Vec<u8> = written.borrow().iter().flatten().copied().collect();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            press_key(app, &mut terminal, KeyCode::Esc, KeyModifiers::NONE, now);
+            text
+        };
+        let shown = sidebar_talk_menu(&mut app);
+        assert!(shown.contains("Hands-free (on)"), "{shown}");
+        let effects = app.take_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::TalkSpeakOn(path) if *path == root)),
+            "{effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::Make(MakeWorktree::Talk {
+                    asked: talk::Asked::Open,
+                    ..
+                })
+            )),
+            "enabling hands-free without Talk opens Talk: {effects:?}"
+        );
+        for effect in effects {
+            if matches!(effect, Effect::TalkSpeakOn(_)) {
+                app.queue_effect(effect);
+            }
+        }
+        runner.perform(&mut app, &mut out, now).unwrap();
+        assert!(
+            talk::Folder::at(root.clone()).speaks().unwrap(),
+            "hands-free enables Speak answers"
+        );
+
+        app.handle_at(
+            Event::Daemon(Ok(talk_host(root.to_str().unwrap(), 200))),
+            now,
+        );
+        let _ = app.sync_hands_free(now);
+        assert!(app.hands_free.talk.on());
+        assert!(app.hands_free.saw_talk);
+
+        app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
+        assert!(app.sync_hands_free(now));
+        assert!(
+            !app.hands_free.talk.on(),
+            "closing Talk disarms hands-free instead of discarding turns"
+        );
+        assert!(app.hands_free.ear.is_none());
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("Talk closed"), "{told}");
+        let shown = sidebar_talk_menu(&mut app);
+        assert!(shown.contains("Hands-free (off)"), "{shown}");
+    }
+
+    #[test]
+    fn hands_free_does_not_arm_without_holding_the_voice() {
         use crate::actions::Action;
 
         let (mut app, _inbox, state) = test_app(120, 30);
@@ -24705,28 +25286,18 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.sidebar
             .talk_at(Dir::parse(root.to_str().unwrap()).unwrap());
         app.handle_at(Event::Daemon(Ok(busy_host(1, "work"))), now);
-        let (events, _heard) = events();
-        let mut runner = Runner::new(None, events, None, Vec::new());
-        let mut out = Vec::new();
-        for (free, said) in [(true, "hands-free is on"), (false, "hands-free is off")] {
-            let context = app.sidebar.worktree_context();
-            let agent = app.sidebar.agent_for(&context);
-            let asked = app
-                .sidebar
-                .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
-            assert_eq!(asked, Asked::TalkHandsFree);
-            app.follow(asked, now);
-            runner.perform(&mut app, &mut out, now).unwrap();
-            let folder = talk::Folder::at(root.clone());
-            assert_eq!(folder.hands_free().unwrap(), free);
-            assert!(folder.speaks().unwrap(), "hands-free speaks its answers");
-            let told = app.sidebar.notices().newest().unwrap_or_default();
-            assert!(told.contains(said), "{told}");
-        }
+        let context = app.context();
+        let agent = app.sidebar.agent_for(&context);
+        let asked = app
+            .sidebar
+            .act_in_menu(&context, Action::TalkHandsFree, agent, now.system);
+        assert_eq!(asked, Asked::TalkHandsFree);
+        app.follow(asked, now);
         assert!(
             !app.hands_free.talk.on(),
             "a lune that does not hold the voice does not listen"
         );
+        assert!(app.take_effects().is_empty());
     }
 
     #[test]
@@ -25030,14 +25601,44 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
         assert!(!app.hands_free.talk.on());
         assert!(app.hands_free.ear.is_none());
-        let effects = app.take_effects();
+        assert!(app.take_effects().is_empty());
+    }
+
+    #[test]
+    fn hands_free_interrupts_on_streaming_words_during_controls_only() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        app.sidebar.talk_at(Dir::parse("/s/lune/Talk").unwrap());
+        app.handle_at(Event::Daemon(Ok(talk_host("/s/lune/Talk", 100))), now);
+        let _ = app.take_effects();
+
+        let number = hands_free_listening(&mut app, Mic::Controls);
+        assert!(app.hands_free_spoken(Spoken::Words("Two PRs need you. Stop".to_owned()), now));
         assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
-            ),
-            "{effects:?}"
+            app.hands_free.ear.is_none(),
+            "streaming hush clears the ear immediately without waiting for Ended"
         );
+        assert!(app.hands_free.talk.on());
+        assert!(!app.hears_hands_free(number));
+
+        let number = hands_free_listening_again(&mut app, Mic::Controls);
+        assert!(app.hands_free_spoken(
+            Spoken::Words("Two PRs need you. Stop listening".to_owned()),
+            now
+        ));
+        assert!(!app.hands_free.talk.on());
+        assert!(app.hands_free.ear.is_none());
+        assert!(!app.hears_hands_free(number));
+        let told = app.sidebar.notices().newest().unwrap_or_default();
+        assert!(told.contains("hands-free is off"), "{told}");
+
+        let number = hands_free_listening(&mut app, Mic::Turn);
+        assert!(!app.hands_free_spoken(Spoken::Words("Stop".to_owned()), now));
+        assert!(
+            app.hears_hands_free(number),
+            "partial words during Mic::Turn never clear the ear"
+        );
+        assert!(app.hands_free.talk.on());
     }
 
     #[test]
@@ -25059,25 +25660,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
             .to_owned();
         assert!(told.contains("hands-free is off"), "{told}");
         assert!(told.contains("offline"), "{told}");
-        let effects = app.take_effects();
-        assert!(
-            matches!(
-                effects.as_slice(),
-                [Effect::TalkHandsFree { root: off, turn: HandsTurn::Off }] if *off == root
-            ),
-            "{effects:?}"
-        );
-        let (events, _heard) = events();
-        let mut runner = Runner::new(None, events, None, Vec::new());
-        for effect in effects {
-            app.queue_effect(effect);
-        }
-        runner.perform(&mut app, &mut Vec::new(), now).unwrap();
-        assert_eq!(
-            app.sidebar.notices().newest().unwrap_or_default(),
-            told,
-            "the turn off is told once"
-        );
+        assert!(app.take_effects().is_empty());
     }
 
     fn hands_free_listening_again(app: &mut App, mic: Mic) -> NonZeroU64 {
@@ -25481,6 +26064,162 @@ diff --git a/src/two.rs b/src/two.rs\n\
             WorktreeId::of(200),
             "Tab/PgDn/PgUp/Shift-Tab stayed on the dashboard and returned to Needs you, then Enter jumped"
         );
+    }
+
+    #[test]
+    fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
+        use luned::api::{show_request, show_response};
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        app.here_name = "workstation".to_owned();
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let base_steady = Moment::now().steady;
+        let at = |offset: Duration| Moment {
+            steady: base_steady + offset,
+            system: base_wall + offset,
+        };
+
+        let host = busy_host(2, "work");
+        app.handle_at(Event::Daemon(Ok(host.clone())), at(Duration::ZERO));
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, base_wall);
+        app.with_shown(Viewed::dashboard);
+
+        let shown_number = app.viewed().unwrap().number();
+        let single_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 100,
+                    rows: 28,
+                }),
+                found: Some(show_response::view::Found::Dashboard(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: single_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            at(Duration::ZERO),
+        );
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::ZERO));
+        let first = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_millis(500)));
+        let same_second = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(Arc::ptr_eq(&first, &same_second));
+
+        let dual_laid = luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![
+                show_response::View {
+                    id: 9,
+                    rect: Some(show_response::Rect {
+                        column: 0,
+                        row: 0,
+                        columns: 50,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                },
+                show_response::View {
+                    id: 10,
+                    rect: Some(show_response::Rect {
+                        column: 50,
+                        row: 0,
+                        columns: 50,
+                        rows: 28,
+                    }),
+                    found: Some(show_response::view::Found::Dashboard(())),
+                    phone_size: None,
+                },
+            ],
+            shown: Some(show_response::laid::Shown::Tiled(10)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: dual_laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            at(Duration::from_millis(750)),
+        );
+        let shown_dual = painted_text(&painted_buffer(
+            &mut app,
+            140,
+            30,
+            at(Duration::from_millis(750)),
+        ))
+        .join("\n");
+        assert!(!shown_dual.contains("reading…"), "{shown_dual}");
+        let still_same = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(Arc::ptr_eq(&first, &still_same));
+
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let next_second = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(!Arc::ptr_eq(&first, &next_second));
+
+        app.tick(at(Duration::from_secs(1)));
+        let permille = |value| lune_protocol::telemetry::UsedPermille::try_new(value).unwrap();
+        let used = luned::hardware::Use {
+            cpu: permille(430),
+            memory: permille(610),
+            disk: Some(permille(300)),
+        };
+        app.handle_at(
+            Event::Hardware {
+                on: Machine::Local,
+                used: Ok(used),
+            },
+            at(Duration::from_secs(1)),
+        );
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let after_hardware = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(!Arc::ptr_eq(&next_second, &after_hardware));
+
+        let _ = app.hardware.ask(&[], at(Duration::from_secs(1)).steady);
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let after_evict = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(!Arc::ptr_eq(&after_hardware, &after_evict));
+
+        app.handle_at(Event::Daemon(Ok(host)), at(Duration::from_secs(1)));
+        assert!(app.cached_board.is_none());
+        let _ = painted_buffer(&mut app, 140, 30, at(Duration::from_secs(1)));
+        let after_daemon = Arc::clone(&app.cached_board.as_ref().expect("board cached").board);
+        assert!(!Arc::ptr_eq(&after_evict, &after_daemon));
+
+        let pre_epoch_a = SystemTime::UNIX_EPOCH - Duration::from_millis(1500);
+        let pre_epoch_b = SystemTime::UNIX_EPOCH - Duration::from_millis(500);
+        assert_eq!(wall_secs(pre_epoch_a), -2);
+        assert_eq!(wall_secs(pre_epoch_b), -1);
+        assert_eq!(wall_secs(SystemTime::UNIX_EPOCH), 0);
     }
 
     #[test]
@@ -30427,5 +31166,279 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
         drain_copies(&mut app, &mut terminal, at(120));
         assert_eq!(osc52_texts(&written), ["docked reply"]);
+    }
+
+    #[test]
+    fn review_fix_notice_reports_queued_state_when_flow_is_queued() {
+        let queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("#1 in the queue: this machine runs 1 flow, at its limit of 1".to_owned()),
+            ..Default::default()
+        };
+        let queued_msg = review_fix_notice(Some(&queued), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            queued_msg.as_str(),
+            "flow queued, #1 in the queue: this machine runs 1 flow, at its limit of 1"
+        );
+
+        let running = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Running(())),
+            ..Default::default()
+        };
+        let started_msg = review_fix_notice(Some(&running), 2, FlowHarness::ClaudeCode);
+        assert_eq!(
+            started_msg.as_str(),
+            "fix started for 2 finding(s) on claude"
+        );
+
+        let blank_queued = luned::api::FlowSummary {
+            status: Some(luned::api::flow_summary::Status::Queued(())),
+            detail: Some("  \n\t ".to_owned()),
+            ..Default::default()
+        };
+        let blank_msg = review_fix_notice(Some(&blank_queued), 1, FlowHarness::ClaudeCode);
+        assert_eq!(
+            blank_msg.as_str(),
+            "flow queued, it starts once a running flow ends"
+        );
+    }
+
+    #[test]
+    fn alt_sidebar_shortcuts_cover_every_action_without_shadowing_voice_or_navigation() {
+        use crate::menu::{BareKey, Top};
+
+        let mut reached = Vec::new();
+        for c in '!'..='~' {
+            let code = KeyCode::Char(c);
+            let plain = KeyEvent::from(code);
+            for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                assert_eq!(BareKey::shortcut(&plain, mode), None, "{mode:?} {c}");
+            }
+            let alt = KeyEvent::new(code, KeyModifiers::ALT);
+            if let Some(shortcut) = BareKey::shortcut(&alt, SingleKeyShortcuts::Alt) {
+                let chord = (alt.code, alt.modifiers);
+                assert_ne!(chord, aloud::KEY);
+                assert_ne!(chord, dictation::KEY);
+                assert!(normal_always_chord(chord).is_none(), "{c}");
+                assert!(normal_nav_chord(chord).is_none(), "{c}");
+                assert!(!reached.contains(&shortcut.code()), "{c}");
+                reached.push(shortcut.code());
+            }
+        }
+        for c in ('!'..='~').filter(|&c| Top::of(c).is_some()) {
+            assert!(reached.contains(&KeyCode::Char(c)), "unreachable {c}");
+        }
+
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
+        assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn single_key_shortcuts_disabled_suppresses_bare_normal_shortcuts_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "bare {c} does not leave Normal mode when disabled"
+            );
+            assert!(
+                app.sidebar.flash().is_none(),
+                "bare {c} does not open flash when disabled"
+            );
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "Enter still enters Insert mode when disabled"
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.sidebar.floating().is_some(),
+            "Space leader still opens floating menu when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.sidebar.floating().is_none());
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            crate::actions::PALETTE.0,
+            crate::actions::PALETTE.1,
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Picker(_))),
+            "Super+k command palette still opens when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none());
+    }
+
+    #[test]
+    fn single_key_shortcuts_alt_requires_alt_modifier_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+            assert!(app.sidebar.flash().is_none());
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+i enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+a enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert!(app.sidebar.flash().is_some(), "Alt+s opens flash");
+    }
+
+    #[test]
+    fn invalid_keys_setting_warns_and_keeps_single_key_shortcuts_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            folder: Ok(dir.path().to_owned()),
+            dir: dir.path().to_owned(),
+            columns: 120,
+            rows: 40,
+        };
+        let (events, _inbox) = events();
+        let arriving = Arriving {
+            start: None,
+            runs_in: None,
+            news: News::within(dir.path()),
+            unkept: None,
+            colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
+            releases: false,
+            graphics: Graphics::Plain,
+            desktop: Desktop::unserved(&events),
+        };
+        let state_folder = state::Folder::at(state.path().to_owned());
+        let (app, _runtime) = App::opened(launch, &state_folder, arriving, events);
+        assert_eq!(
+            app.sidebar.single_key_shortcuts(),
+            SingleKeyShortcuts::Enabled
+        );
+        assert!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|notice| notice.level() == Level::Warn
+                    && notice.text().contains("single_key_shortcuts")),
+            "invalid [keys] config surfaces a warning notice"
+        );
     }
 }

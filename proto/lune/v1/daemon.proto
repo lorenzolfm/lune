@@ -19,6 +19,7 @@ service Daemon {
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
   rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
+  rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
@@ -75,6 +76,10 @@ service Daemon {
   rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
   rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
+  rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
+  rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
+  rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
+  rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
 }
 
 message On {
@@ -178,6 +183,7 @@ message CloneRepositoryRequest {
   On on = 1;
   string owner = 2;
   string name = 3;
+  Opens opens = 4;
 }
 
 message CloneRepositoryResponse {
@@ -185,6 +191,16 @@ message CloneRepositoryResponse {
     uint64 worktree = 1;
     uint64 project = 2;
   }
+}
+
+message NewProjectRequest {
+  On on = 1;
+  string name = 2;
+  Opens opens = 3;
+}
+
+message NewProjectResponse {
+  uint64 worktree = 1;
 }
 
 message ListContentsRequest {
@@ -226,6 +242,7 @@ message AskRequest {
   bool review_only = 10;
   optional Harness harness = 11;
   bool talk = 12;
+  optional string chat_words = 13;
 }
 
 message AskReviewRequest {
@@ -1150,6 +1167,7 @@ message ChangeProjectsRequest {
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
+    RenameByKey rename_by_key = 23;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1169,17 +1187,20 @@ message ChangeProjectsRequest {
   message Start {
     string folder = 1;
     optional string name = 2;
+    bool prepare_ship = 3;
   }
 
   message Join {
     string folder = 1;
     Opens opens = 2;
+    bool prepare_ship = 3;
   }
 
   message Pull {
     string folder = 1;
     string name = 2;
     Argv agent = 3;
+    bool prepare_ship = 4;
   }
 
   message RenameProject {
@@ -1189,6 +1210,11 @@ message ChangeProjectsRequest {
 
   message RenameWorktree {
     fixed64 worktree = 1;
+    optional string to = 2;
+  }
+
+  message RenameByKey {
+    TerminalKey terminal = 1;
     optional string to = 2;
   }
 
@@ -1808,6 +1834,7 @@ message FlowSummary {
   repeated string stage_skills = 29;
   bool landing = 30;
   optional uint64 since_secs = 31;
+  optional string effort = 33;
   reserved 9, 10, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1835,8 +1862,14 @@ message StartFlowRequest {
   oneof entry {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
+    ImplementWithEffort implement_with_effort = 9;
+    string pull_request_with_effort = 10;
   }
   optional ReviewSkillSelection review_skills = 8;
+  message ImplementWithEffort {
+    string prompt = 1;
+    string effort = 2;
+  }
 }
 
 message StartReviewFlowRequest {
@@ -2416,6 +2449,7 @@ message ListNeedsResponse {
 
 message TalkBriefRequest {
   On on = 1;
+  bool retry_failed = 2;
 }
 
 message TalkBriefResponse {
@@ -2423,6 +2457,50 @@ message TalkBriefResponse {
   optional google.protobuf.Timestamp briefed_at = 2;
   optional string brief = 3;
   bool preparing = 4;
+  optional string error = 5;
 }
 
 message NoteInputRequest {}
+
+message OpenTerminalRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  Placement placement = 3;
+  TerminalKey beside_terminal = 4;
+  Opens opens = 5;
+  optional string name = 6;
+
+  enum Placement {
+    PLACEMENT_UNSPECIFIED = 0;
+    PLACEMENT_TAB = 1;
+    PLACEMENT_SPLIT_RIGHT = 2;
+    PLACEMENT_SPLIT_DOWN = 3;
+  }
+}
+
+message OpenTerminalResponse {
+  fixed64 view = 1;
+  TerminalKey terminal = 2;
+}
+
+message FocusViewRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+}
+
+message SendInputRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  repeated lune.mux.v1.Pressed pressed = 3;
+}
+
+message DumpTerminalRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  lune.mux.v1.Dumped dumped = 3;
+}
+
+message DumpTerminalResponse {
+  string text = 1;
+  lune.mux.v1.Size size = 2;
+}

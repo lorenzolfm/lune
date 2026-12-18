@@ -3,64 +3,84 @@ import SwiftUI
 
 struct InboxView: View {
     let model: Model
+    @State private var terminal: TerminalPlace?
     @State private var naming = false
     @State private var only: String?
+    @State private var asking: AskPlace?
+    @State private var triageTriggers: UInt64 = 0
 
     var body: some View {
-        NavigationStack {
-            InboxList(model: model, only: shown(in: model))
-                .moonlit()
-                .navigationTitle("Inbox")
-                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-                .toolbar {
-                    if model.machines.count > 1 {
-                        let machine = shown(in: model)
-                        Menu {
-                            Picker("Machine", selection: $only) {
-                                Text("Every machine").tag(String?.none)
-                                ForEach(model.machines, id: \.name) { machine in
-                                    Text(machine.name).tag(String?.some(machine.name))
-                                }
-                            }
-                        } label: {
-                            Label(
-                                "Machine shown",
-                                systemImage: machine == nil
-                                    ? "line.3.horizontal.decrease.circle"
-                                    : "line.3.horizontal.decrease.circle.fill")
+        InboxList(
+            model: model,
+            only: shown(in: model),
+            onOpenTerminal: openTerminal,
+            onAsk: openAsk
+        )
+        .navigationDestination(item: $terminal) { TerminalPage(place: $0) }
+        .toolbar {
+            if model.machines.count > 1 {
+                let machine = shown(in: model)
+                Menu {
+                    Picker("Machine", selection: $only) {
+                        Text("Every machine").tag(String?.none)
+                        ForEach(model.machines, id: \.name) { machine in
+                            Text(machine.name).tag(String?.some(machine.name))
                         }
-                        .accessibilityValue(
-                            machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
                     }
-                    Button("Machines", systemImage: "desktopcomputer") { naming = true }
+                } label: {
+                    Label(
+                        "Machine shown",
+                        systemImage: machine == nil
+                            ? "line.3.horizontal.decrease.circle"
+                            : "line.3.horizontal.decrease.circle.fill")
                 }
-                .sheet(isPresented: $naming) {
-                    NavigationStack {
-                        MachineView()
-                            .toolbar {
-                                ToolbarItem(placement: .confirmationAction) {
-                                    Button("Done") { naming = false }
-                                }
-                            }
-                    }
-                }
+                .accessibilityValue(
+                    machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
+            }
+            Button("Machines", systemImage: "desktopcomputer") { naming = true }
         }
+        .sheet(isPresented: $naming) {
+            NavigationStack {
+                MachineView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { naming = false }
+                        }
+                    }
+            }
+        }
+        .sheet(item: $asking) { place in
+            NavigationStack { AskView(place: place, opening: nil) }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
     }
 
     private func shown(in model: Model) -> String? {
         model.machines.contains { $0.name == only } ? only : nil
+    }
+
+    private func openTerminal(_ place: TerminalPlace) {
+        guard terminal == nil else { return }
+        triageTriggers &+= 1
+        terminal = place
+    }
+
+    private func openAsk(_ place: AskPlace) {
+        guard asking == nil else { return }
+        triageTriggers &+= 1
+        asking = place
     }
 }
 
 private struct InboxList: View {
     let model: Model
     let only: String?
+    let onOpenTerminal: (TerminalPlace) -> Void
+    let onAsk: (AskPlace) -> Void
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         let away = model.machines.filter { !$0.reached.isReached && shows($0.name) }
-        let flows = model.flows.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
         MoonList {
@@ -74,111 +94,44 @@ private struct InboxList: View {
                     }
                 }
             }
-            if !flows.isEmpty {
-                Section("Flows") {
-                    ForEach(flows, id: \.self) { FlowRow(alert: $0) }
-                }
-            }
-            Section("Waiting") {
+            Section {
                 if waiting.isEmpty {
                     Text("No agent waits for you").foregroundStyle(Palette.mute)
                 }
-                ForEach(waiting, id: \.self) { AgentRow(agent: $0) }
-            }
-            if !others.isEmpty {
-                Section("The rest") {
-                    ForEach(others, id: \.self) { AgentRow(agent: $0) }
+                ForEach(waiting, id: \.identity) { agent in
+                    row(agent, showProject: true)
                 }
+            } header: {
+                InboxSectionHeader(
+                    title: "Waiting",
+                    count: waiting.count,
+                    tint: waiting.isEmpty ? Palette.mute : Palette.accent
+                )
+            }
+            ProjectSections(agents: others) { agent in
+                row(agent, showProject: false)
             }
         }
+    }
+
+    private func row(_ agent: Agent, showProject: Bool) -> some View {
+        AgentRow(
+            agent: agent, showProject: showProject, askPlace: askPlace(for: agent),
+            onOpenTerminal: onOpenTerminal, onAsk: onAsk)
     }
 
     private func shows(_ machine: String) -> Bool {
         only == nil || only == machine
     }
-}
 
-private struct OnMachine<Place: View>: View {
-    let machine: String
-    @ViewBuilder let place: Place
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                MachineChip(name: machine)
-                place
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                MachineChip(name: machine)
-                place
-            }
-        }
-    }
-}
-
-private struct FlowRow: View {
-    let alert: FlowAlert
-
-    var body: some View {
-        NavigationLink(value: ProjectSeat(machine: alert.machine, project: alert.project.id)) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(alert.worktreeName).font(.headline)
-                FlowBadge(flow: alert.flow)
-                OnMachine(machine: alert.machine) {
-                    ProjectLabel(project: alert.project)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
-                        .lineLimit(1)
-                }
-                if let detail = alert.flow.detail {
-                    Text(detail)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
-                        .lineLimit(2)
-                }
-            }
-        }
-    }
-}
-
-private struct AgentRow: View {
-    let agent: Agent
-
-    var body: some View {
-        if let terminal = agent.terminal {
-            NavigationLink(value: terminal) { row }
-        } else {
-            row
-        }
-    }
-
-    private var row: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline) {
-                MarkColumns(mark: agent.mark)
-                Text(agent.name)
-                    .font(.headline)
-                    .foregroundStyle(agent.waits ? Palette.accent : Palette.text)
-                    .lineLimit(1)
-                Spacer()
-                if let since = agent.since {
-                    Text(since, style: .relative)
-                        .font(.caption)
-                        .foregroundStyle(Palette.mute)
-                        .monospacedDigit()
-                }
-            }
-            OnMachine(machine: agent.machine) {
-                if let placed = agent.placed {
-                    ProjectLabel(project: placed.project, worktree: placed.worktreeName)
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.mute)
-                        .lineLimit(1)
-                }
-            }
-            Text(agent.status.words)
-                .font(.subheadline)
-                .foregroundStyle(Palette.status(waits: agent.waits))
-        }
+    private func askPlace(for agent: Agent) -> AskPlace? {
+        guard let placed = agent.placed,
+            let worktree = luned.worktree(placed.worktree, on: agent.machine)
+        else { return nil }
+        return AskPlace(
+            machine: agent.machine,
+            target: .folder(worktree.folder),
+            title: worktree.name
+        )
     }
 }

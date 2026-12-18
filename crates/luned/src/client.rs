@@ -800,6 +800,17 @@ impl Shared {
         .await
     }
 
+    pub async fn new_project(
+        &self,
+        answer: Answer,
+        request: api::NewProjectRequest,
+    ) -> Result<Held<Streaming<api::NewProjectResponse>>, Unasked> {
+        self.hold_stream(answer, |mut daemon| async move {
+            daemon.new_project(request).await
+        })
+        .await
+    }
+
     pub async fn list_contents(
         &self,
         answer: Answer,
@@ -1181,6 +1192,50 @@ impl Shared {
     pub async fn note_input(&self, answer: Answer) -> Result<(), Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.note_input(api::NoteInputRequest {}).await
+        })
+        .await
+    }
+
+    pub async fn open_terminal(
+        &self,
+        answer: Answer,
+        request: api::OpenTerminalRequest,
+    ) -> Result<api::OpenTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.open_terminal(request).await
+        })
+        .await
+    }
+
+    pub async fn focus_view(
+        &self,
+        answer: Answer,
+        request: api::FocusViewRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.focus_view(request).await
+        })
+        .await
+    }
+
+    pub async fn send_input(
+        &self,
+        answer: Answer,
+        request: api::SendInputRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.send_input(request).await
+        })
+        .await
+    }
+
+    pub async fn dump_terminal(
+        &self,
+        answer: Answer,
+        request: api::DumpTerminalRequest,
+    ) -> Result<api::DumpTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.dump_terminal(request).await
         })
         .await
     }
@@ -2346,6 +2401,8 @@ mod tests {
         type AskStream = Pin<Box<dyn Stream<Item = Result<AskResponse, Status>> + Send>>;
         type CloneRepositoryStream =
             Pin<Box<dyn Stream<Item = Result<CloneRepositoryResponse, Status>> + Send>>;
+        type NewProjectStream =
+            Pin<Box<dyn Stream<Item = Result<api::NewProjectResponse, Status>> + Send>>;
         type CreateIssueStream =
             Pin<Box<dyn Stream<Item = Result<FileIssueResponse, Status>> + Send>>;
         type DraftIssueStream =
@@ -2567,6 +2624,13 @@ mod tests {
             Err(unserved())
         }
 
+        async fn new_project(
+            &self,
+            _: GrpcRequest<api::NewProjectRequest>,
+        ) -> Result<GrpcResponse<Self::NewProjectStream>, Status> {
+            Err(unserved())
+        }
+
         async fn waiting(
             &self,
             _: GrpcRequest<WaitingRequest>,
@@ -2747,6 +2811,34 @@ mod tests {
             &self,
             _: GrpcRequest<api::NoteInputRequest>,
         ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn open_terminal(
+            &self,
+            _: GrpcRequest<api::OpenTerminalRequest>,
+        ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn focus_view(
+            &self,
+            _: GrpcRequest<api::FocusViewRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn send_input(
+            &self,
+            _: GrpcRequest<api::SendInputRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn dump_terminal(
+            &self,
+            _: GrpcRequest<api::DumpTerminalRequest>,
+        ) -> Result<GrpcResponse<api::DumpTerminalResponse>, Status> {
             Err(unserved())
         }
 
