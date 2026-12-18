@@ -6,6 +6,7 @@ struct ProjectView: View {
     @Environment(Luned.self) private var luned
     @State private var asking: AskPlace?
     @State private var startingAgent = false
+    @State private var openedDestination: NewAgentDestination?
     @State private var tackling = false
     @State private var closing: Worktree?
     @State private var closings: Set<UInt64> = []
@@ -79,7 +80,20 @@ struct ProjectView: View {
         }
         .sheet(isPresented: $startingAgent) {
             if let project {
-                NavigationStack { NewAgentView(machine: seat.machine, project: project) }
+                NavigationStack {
+                    NewAgentView(machine: seat.machine, project: project) { destination in
+                        startingAgent = false
+                        openedDestination = destination
+                    }
+                }
+            }
+        }
+        .navigationDestination(item: $openedDestination) { destination in
+            switch destination {
+            case .agent(let terminal):
+                AgentView(terminal: terminal)
+            case .terminal(let place):
+                TerminalPage(place: place)
             }
         }
         .sheet(isPresented: $tackling) {

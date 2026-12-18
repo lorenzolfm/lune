@@ -154,11 +154,18 @@ extension Found {
 }
 
 extension Landed {
+    var worktreeID: UInt64 {
+        switch self {
+        case .started(let worktree), .found(let worktree), .shell(let worktree):
+            worktree
+        }
+    }
+
     var words: String {
         switch self {
         case .started: "The agent starts in a new worktree."
         case .found: "The branch had a worktree already, and the agent opens there."
-        case .shell: "luned made the worktree with a shell in it."
+        case .shell: "Created the worktree with a shell instead of an agent."
         }
     }
 }
