@@ -71,6 +71,15 @@ pub enum Listed {
     Ended(Ending),
 }
 
+impl Listed {
+    fn held_mut(&mut self) -> &mut Vec<api::Terminal> {
+        match self {
+            Listed::Holds(listing) => &mut listing.terminals,
+            Listed::Ended(_) => unreachable!("an ended listing hears of no terminal"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ending {
     Emptied,
@@ -193,28 +202,11 @@ impl Mux {
         key: TerminalKey,
         started: Result<(Terminal, Placing), Status>,
     ) -> Result<TerminalKey, Status> {
-        let mut model = self.model.write();
-        let was_bounded = model.is_bounded();
-        let result = model.place(key, started);
-        model.settle();
-        match &result {
-            Ok(_) => {
-                if !was_bounded && !model.is_bounded() {
-                    let entry = model
-                        .terminal_said(key.id)
-                        .expect("placed terminal has cached entry");
-                    self.publish_upsert(key.id, entry);
-                } else {
-                    self.publish_full(&model);
-                }
-            }
-            Err(_) => {
-                if let Some(ending) = model.ended_state() {
-                    self.publish_ended(ending);
-                }
-            }
-        }
-        result
+        self.change_terminal(key.id, |model| {
+            let placed = model.place(key, started);
+            let changed = placed.is_ok() || model.ended_state().is_some();
+            (placed, changed)
+        })
     }
 
     fn unreserve_terminal(&self, terminal: TerminalId) {
@@ -225,12 +217,30 @@ impl Mux {
     }
 
     fn abandon_terminal(&self, key: TerminalKey) {
+        self.change_terminal(key.id, |model| ((), model.abandon(key)));
+    }
+
+    fn change_terminal<T>(
+        &self,
+        terminal: TerminalId,
+        change: impl FnOnce(&mut Model) -> (T, bool),
+    ) -> T {
         let mut model = self.model.write();
         let was_bounded = model.is_bounded();
-        if model.abandon(key) {
-            model.settle();
-            self.publish_after_close(&model, key.id, was_bounded);
+        let (answer, changed) = change(&mut model);
+        if changed {
+            let viewer_updates = model.settle();
+            assert!(
+                viewer_updates.is_empty(),
+                "a change to terminal {terminal} moves no viewer count"
+            );
+            self.publish_terminal(&model, terminal, was_bounded);
         }
+        assert!(
+            model.is_settled(),
+            "a change to terminal {terminal} is settled before the model is let go"
+        );
+        answer
     }
 
     fn change_viewers<T>(
@@ -246,17 +256,23 @@ impl Mux {
         changed
     }
 
-    fn publish_full(&self, model: &Model) {
-        let listed = model.listed();
-        self.listing.send_if_modified(|said| {
-            let modified = *said != listed;
-            *said = listed;
-            modified
-        });
+    fn publish_terminal(&self, model: &Model, terminal: TerminalId, was_bounded: bool) {
+        if let Some(ending) = model.ended_state() {
+            self.publish_ended(ending);
+        } else if was_bounded || model.is_bounded() {
+            self.publish_listed(model.listed());
+        } else if let Some(entry) = model.terminal_said(terminal) {
+            self.publish_upsert(terminal, entry);
+        } else {
+            self.publish_remove(terminal);
+        }
     }
 
     fn publish_ended(&self, ending: Ending) {
-        let listed = Listed::Ended(ending);
+        self.publish_listed(Listed::Ended(ending));
+    }
+
+    fn publish_listed(&self, listed: Listed) {
         self.listing.send_if_modified(|said| {
             let modified = *said != listed;
             *said = listed;
@@ -265,66 +281,35 @@ impl Mux {
     }
 
     fn publish_upsert(&self, id: TerminalId, entry: api::Terminal) {
-        let target = id.said();
         self.listing.send_if_modified(|said| {
-            let Listed::Holds(listing) = said else {
-                unreachable!("live terminal update publishes into Holds listing");
-            };
-            match listing
-                .terminals
-                .binary_search_by_key(&target, |t| t.key.expect("listed terminal has key").id)
-            {
-                Ok(index) => listing.terminals[index] = entry,
-                Err(index) => listing.terminals.insert(index, entry),
+            let terminals = said.held_mut();
+            match listed_at(terminals, id) {
+                Ok(index) if terminals[index] == entry => return false,
+                Ok(index) => terminals[index] = entry,
+                Err(index) => terminals.insert(index, entry),
             }
             true
         });
     }
 
     fn publish_remove(&self, id: TerminalId) {
-        let target = id.said();
         self.listing.send_if_modified(|said| {
-            let Listed::Holds(listing) = said else {
-                unreachable!("live terminal removal publishes into Holds listing");
-            };
-            let index = listing
-                .terminals
-                .binary_search_by_key(&target, |t| t.key.expect("listed terminal has key").id)
-                .expect("removed terminal exists in Holds listing");
-            listing.terminals.remove(index);
+            let terminals = said.held_mut();
+            let index = listed_at(terminals, id).expect("a removed terminal was listed");
+            terminals.remove(index);
             true
         });
     }
 
     fn publish_viewers(&self, updates: &[(TerminalId, u32)]) {
         self.listing.send_if_modified(|said| {
-            let Listed::Holds(listing) = said else {
-                unreachable!("viewer count update publishes into Holds listing");
-            };
+            let terminals = said.held_mut();
             for &(id, count) in updates {
-                let target = id.said();
-                let index = listing
-                    .terminals
-                    .binary_search_by_key(&target, |t| t.key.expect("listed terminal has key").id)
-                    .expect("viewed terminal exists in Holds listing");
-                if let Some(api::terminal::Program::Runs(runs)) =
-                    &mut listing.terminals[index].program
-                {
-                    runs.viewers = count;
-                }
+                let index = listed_at(terminals, id).expect("a viewed terminal is listed");
+                model::said_running(&mut terminals[index]).viewers = count;
             }
             true
         });
-    }
-
-    fn publish_after_close(&self, model: &Model, id: TerminalId, was_bounded: bool) {
-        if let Some(ending) = model.ended_state() {
-            self.publish_ended(ending);
-        } else if !was_bounded && !model.is_bounded() {
-            self.publish_remove(id);
-        } else {
-            self.publish_full(model);
-        }
     }
 
     pub async fn new_terminal(
@@ -362,46 +347,35 @@ impl Mux {
     }
 
     pub fn close_terminal(&self, key: TerminalKey) -> Result<(), Status> {
-        let mut model = self.model.write();
-        model.terminal(key)?;
-        let was_bounded = model.is_bounded();
-        let closed = model.close_placed(key.id);
-        assert!(closed, "checked terminal {} closes", key.id);
-        model.settle();
-        self.publish_after_close(&model, key.id, was_bounded);
-        Ok(())
+        self.change_terminal(key.id, |model| {
+            if let Err(refusal) = model.terminal(key) {
+                return (Err(refusal), false);
+            }
+            let closed = model.close_placed(key.id);
+            assert!(closed, "checked terminal {} closes", key.id);
+            (Ok(()), true)
+        })
     }
 
     pub fn size_terminal(&self, key: TerminalKey, size: Size) -> Result<(), Status> {
-        let mut model = self.model.write();
-        if model.size_terminal(key, size)? {
-            model.settle();
-            if model.is_bounded() {
-                self.publish_full(&model);
-            } else {
-                let entry = model
-                    .terminal_said(key.id)
-                    .expect("resized terminal has cached entry");
-                self.publish_upsert(key.id, entry);
-            }
-        }
-        Ok(())
+        self.change_terminal_by_key(key, |model| model.size_terminal(key, size))
     }
 
     pub fn tag_terminal(&self, key: TerminalKey, tag: Tag) -> Result<(), Status> {
-        let mut model = self.model.write();
-        let was_bounded = model.is_bounded();
-        if model.mutate_meta_by_key(key, |meta| meta.set_tag(tag))? {
-            if !was_bounded && !model.is_bounded() {
-                let entry = model
-                    .terminal_said(key.id)
-                    .expect("tagged terminal has cached entry");
-                self.publish_upsert(key.id, entry);
-            } else {
-                self.publish_full(&model);
-            }
-        }
-        Ok(())
+        self.change_terminal_by_key(key, |model| {
+            model.mutate_meta_by_key(key, |meta| meta.set_tag(tag))
+        })
+    }
+
+    fn change_terminal_by_key(
+        &self,
+        key: TerminalKey,
+        change: impl FnOnce(&mut Model) -> Result<bool, Status>,
+    ) -> Result<(), Status> {
+        self.change_terminal(key.id, |model| match change(model) {
+            Ok(changed) => (Ok(()), changed),
+            Err(refusal) => (Err(refusal), false),
+        })
     }
 
     pub fn terminal(&self, key: TerminalKey) -> Result<TerminalSender, Status> {
@@ -435,7 +409,12 @@ impl Mux {
         self.change_viewers(|_| {}, |holding| holding.unview(client));
     }
 
+    fn wait_for_changes_under_way_to_publish(&self) {
+        drop(self.model.read());
+    }
+
     pub fn listing(&self) -> api::Listing {
+        self.wait_for_changes_under_way_to_publish();
         match &*self.listing.borrow() {
             Listed::Holds(listing) => listing.clone(),
             Listed::Ended(_) => api::Listing::default(),
@@ -443,12 +422,7 @@ impl Mux {
     }
 
     pub fn lost(&self, terminal: TerminalId) {
-        let mut model = self.model.write();
-        let was_bounded = model.is_bounded();
-        if model.close_placed(terminal) {
-            model.settle();
-            self.publish_after_close(&model, terminal, was_bounded);
-        }
+        self.change_terminal(terminal, |model| ((), model.close_placed(terminal)));
     }
 
     fn change_terminal_meta_by_id(
@@ -456,18 +430,9 @@ impl Mux {
         terminal: TerminalId,
         change: impl FnOnce(&mut MetaMut<'_>),
     ) {
-        let mut model = self.model.write();
-        let was_bounded = model.is_bounded();
-        if model.mutate_meta_by_id(terminal, change) {
-            if !was_bounded && !model.is_bounded() {
-                let entry = model
-                    .terminal_said(terminal)
-                    .expect("mutated terminal has cached entry");
-                self.publish_upsert(terminal, entry);
-            } else {
-                self.publish_full(&model);
-            }
-        }
+        self.change_terminal(terminal, |model| {
+            ((), model.mutate_meta_by_id(terminal, change))
+        });
     }
 
     pub fn titled(&self, terminal: TerminalId, update: MetaUpdate) {
@@ -504,31 +469,22 @@ impl Mux {
         statuses: EndedProgramStatuses,
         final_meta: FinalMeta,
     ) -> AfterExit {
-        let mut model = self.model.write();
-        let was_bounded = model.is_bounded();
-        let outcome = model.ended(terminal, exit, statuses, final_meta);
-        match outcome {
-            EndedOutcome::Missing => AfterExit::Closed,
-            EndedOutcome::AlreadyEnded => AfterExit::Holds,
-            EndedOutcome::Closed => {
-                model.settle();
-                self.publish_after_close(&model, terminal, was_bounded);
-                AfterExit::Closed
+        self.change_terminal(terminal, |model| {
+            match model.ended(terminal, exit, statuses, final_meta) {
+                EndedOutcome::Missing => (AfterExit::Closed, false),
+                EndedOutcome::Closed => (AfterExit::Closed, true),
+                EndedOutcome::Held => (AfterExit::Holds, true),
+                EndedOutcome::AlreadyEnded => (AfterExit::Holds, false),
             }
-            EndedOutcome::Held => {
-                model.settle();
-                if !was_bounded && !model.is_bounded() {
-                    let entry = model
-                        .terminal_said(terminal)
-                        .expect("ended held terminal has cached entry");
-                    self.publish_upsert(terminal, entry);
-                } else {
-                    self.publish_full(&model);
-                }
-                AfterExit::Holds
-            }
-        }
+        })
     }
+}
+
+fn listed_at(terminals: &[api::Terminal], id: TerminalId) -> Result<usize, usize> {
+    let id = id.said();
+    terminals.binary_search_by_key(&id, |terminal| {
+        terminal.key.expect("a listed terminal has its key").id
+    })
 }
 
 mod model {
@@ -572,12 +528,14 @@ mod model {
         AlreadyEnded,
     }
 
+    type ShownBy = BTreeMap<TerminalKey, BTreeMap<ClientId, Arrival>>;
+
     #[derive(Default)]
     pub(super) struct Holding {
         terminals: Terminals,
         viewers: Viewers,
-        by_terminal: BTreeMap<TerminalKey, BTreeMap<ClientId, Arrival>>,
-        dirty: BTreeSet<TerminalId>,
+        by_terminal: ShownBy,
+        dirty: BTreeSet<TerminalKey>,
     }
 
     #[derive(Default)]
@@ -815,7 +773,7 @@ mod model {
     }
 
     pub(super) struct Terminal {
-        made: Made,
+        key: TerminalKey,
         tag: Tag,
         size: Size,
         title: String,
@@ -933,30 +891,34 @@ mod model {
         statuses.filter(|s| s.root.is_some() || !s.children.is_empty())
     }
 
+    pub(super) fn said_running(said: &mut api::Terminal) -> &mut api::Running {
+        match &mut said.program {
+            Some(api::terminal::Program::Runs(runs)) => runs,
+            Some(api::terminal::Program::Ended(_)) | None => {
+                unreachable!("a running terminal is said to run")
+            }
+        }
+    }
+
+    fn child_bytes(child: &api::ChildProgramStatus) -> usize {
+        child.encoded_len().saturating_add(16)
+    }
+
+    fn record_bytes(record: &api::ResumeRecord) -> usize {
+        record.encoded_len().saturating_add(16)
+    }
+
     fn children_bytes_of(statuses: Option<&api::ProgramStatuses>) -> usize {
         statuses.map_or(0, |statuses| {
-            statuses
-                .children
-                .iter()
-                .map(|child| child.encoded_len().saturating_add(16))
-                .sum()
+            statuses.children.iter().map(child_bytes).sum()
         })
     }
 
     fn resumes_bytes_of(resumes: Option<&api::TerminalResumes>) -> usize {
-        let Some(resumes) = resumes else {
-            return 0;
-        };
-        let chosen = resumes
-            .chosen
-            .as_ref()
-            .map_or(0, |record| record.encoded_len().saturating_add(16));
-        let others: usize = resumes
-            .others
-            .iter()
-            .map(|record| record.encoded_len().saturating_add(16))
-            .sum();
-        chosen.saturating_add(others)
+        resumes.map_or(0, |resumes| {
+            let records = resumes.chosen.iter().chain(&resumes.others);
+            records.map(record_bytes).sum()
+        })
     }
 
     impl MetaMut<'_> {
@@ -1001,10 +963,9 @@ mod model {
                 return;
             }
             (*was, *said) = (foreground, ran);
-            if let Some(api::terminal::Program::Runs(runs)) = &mut self.terminal.said.program {
-                runs.foreground = was.as_ref().map(Foreground::said);
-                runs.ran = said.as_ref().map(Doing::to_mux);
-            }
+            let runs = said_running(&mut self.terminal.said);
+            runs.foreground = was.as_ref().map(Foreground::said);
+            runs.ran = said.as_ref().map(Doing::to_mux);
             self.modified = true;
         }
 
@@ -1018,9 +979,9 @@ mod model {
             *was = statuses;
             let said_statuses = normalize_statuses(was.to_mux());
             self.terminal.children_bytes = children_bytes_of(said_statuses.as_ref());
-            if let Some(api::terminal::Program::Runs(runs)) = &mut self.terminal.said.program {
-                runs.statuses.clone_from(&said_statuses);
-            }
+            said_running(&mut self.terminal.said)
+                .statuses
+                .clone_from(&said_statuses);
             self.terminal.said.statuses = said_statuses;
             self.modified = true;
         }
@@ -1036,9 +997,7 @@ mod model {
             *was = resumes;
             let said_resumes = was.as_deref().map(TerminalResumes::to_mux);
             self.terminal.resumes_bytes = resumes_bytes_of(said_resumes.as_ref());
-            if let Some(api::terminal::Program::Runs(runs)) = &mut self.terminal.said.program {
-                runs.resumes = said_resumes;
-            }
+            said_running(&mut self.terminal.said).resumes = said_resumes;
             self.modified = true;
         }
 
@@ -1053,9 +1012,7 @@ mod model {
                 return;
             }
             *was = Some(at);
-            if let Some(api::terminal::Program::Runs(runs)) = &mut self.terminal.said.program {
-                runs.last_input_at = Some(at.into());
-            }
+            said_running(&mut self.terminal.said).last_input_at = Some(at.into());
             self.modified = true;
         }
     }
@@ -1088,7 +1045,7 @@ mod model {
                 statuses: None,
             };
             Terminal {
-                made: key.made,
+                key,
                 tag,
                 size,
                 title: String::new(),
@@ -1123,14 +1080,7 @@ mod model {
             true
         }
 
-        fn key(&self, id: TerminalId) -> TerminalKey {
-            TerminalKey {
-                id,
-                made: self.made,
-            }
-        }
-
-        fn rebuild_said(&mut self, id: TerminalId) {
+        fn rebuild_said(&mut self) {
             let (program, statuses, resumes_cost) = match &self.program {
                 Program::Runs {
                     pid,
@@ -1169,7 +1119,7 @@ mod model {
             self.children_bytes = children_bytes_of(statuses.as_ref());
             self.resumes_bytes = resumes_cost;
             self.said = api::Terminal {
-                key: Some(self.key(id).said()),
+                key: Some(self.key.said()),
                 tag: self.tag.said(),
                 size: Some(self.size.said()),
                 title: self.title.clone(),
@@ -1206,9 +1156,17 @@ mod model {
             holding.terminals.placed_get(id).map(|t| t.said.clone())
         }
 
-        pub(super) fn settle(&mut self) {
-            if let Model::Holds(holding) = self {
-                let _ = holding.settle();
+        pub(super) fn settle(&mut self) -> Vec<(TerminalId, u32)> {
+            match self {
+                Model::Holds(holding) => holding.settle(),
+                Model::Ended(_) => Vec::new(),
+            }
+        }
+
+        pub(super) fn is_settled(&self) -> bool {
+            match self {
+                Model::Holds(holding) => holding.dirty.is_empty(),
+                Model::Ended(_) => true,
             }
         }
 
@@ -1245,10 +1203,10 @@ mod model {
             let found = holding
                 .terminals
                 .placed_mut(key.id)
-                .filter(|found| found.made == key.made)
+                .filter(|found| found.key == key)
                 .ok_or_else(|| unmade(key))?;
             if found.set_size(size) {
-                holding.dirty.insert(key.id);
+                holding.dirty.insert(key);
                 Ok(true)
             } else {
                 Ok(false)
@@ -1307,7 +1265,7 @@ mod model {
                 }
             };
             let holding = self.holding()?;
-            assert_eq!(terminal.made, key.made);
+            assert_eq!(terminal.key, key, "terminal {} is placed as itself", key.id);
             let added_children = terminal.children_bytes;
             let added_resumes = terminal.resumes_bytes;
             let slots = std::mem::take(&mut holding.terminals.slots);
@@ -1324,7 +1282,7 @@ mod model {
                         .total_resumes_bytes
                         .checked_add(added_resumes)
                         .expect("total resumes bytes fits usize");
-                    holding.dirty.insert(key.id);
+                    holding.dirty.insert(key);
                     placing.placed();
                     Ok(key)
                 }
@@ -1371,7 +1329,7 @@ mod model {
                             unreachable!("terminal {} is abandoned once", key.id)
                         }
                         Slot::Placed(placed) => {
-                            assert_eq!(placed.made, key.made, "terminal {} keeps its key", key.id);
+                            assert_eq!(placed.key, key, "terminal {} keeps its key", key.id);
                             let closed = self.close_placed(key.id);
                             assert!(closed, "placed terminal {} closes", key.id);
                             true
@@ -1437,7 +1395,7 @@ mod model {
                 holding.terminals.slots = remaining.expect("unremoved slots stay intact");
                 return false;
             };
-            let key = closed.key(terminal);
+            let key = closed.key;
             holding.terminals.total_children_bytes = holding
                 .terminals
                 .total_children_bytes
@@ -1462,7 +1420,7 @@ mod model {
                     told_closed(*client, &viewing.out, key);
                 }
             }
-            holding.dirty.insert(terminal);
+            holding.dirty.insert(key);
             match remaining {
                 Some(next) => holding.terminals.slots = next,
                 None => *self = Model::Ended(Ending::Emptied),
@@ -1503,7 +1461,7 @@ mod model {
                         found.cwd = cwd;
                     }
                     found.program = Program::Ended { exit, statuses };
-                    found.rebuild_said(terminal);
+                    found.rebuild_said();
                     let new_children = found.children_bytes;
                     let new_resumes = found.resumes_bytes;
                     holding.terminals.adjust_totals(
@@ -1574,7 +1532,7 @@ mod model {
                 return Err(unmade(key));
             };
             match active.get(key.id) {
-                Some(Slot::Placed(terminal)) if terminal.made == key.made => Ok(terminal),
+                Some(Slot::Placed(terminal)) if terminal.key == key => Ok(terminal),
                 Some(Slot::Placed(_) | Slot::Starting | Slot::Abandoned) | None => Err(unmade(key)),
             }
         }
@@ -1607,7 +1565,7 @@ mod model {
         ) -> Result<bool, Status> {
             let found = self
                 .placed_mut(key.id)
-                .filter(|found| found.made == key.made)
+                .filter(|found| found.key == key)
                 .ok_or_else(|| unmade(key))?;
             let old_children = found.children_bytes;
             let old_resumes = found.resumes_bytes;
@@ -1640,8 +1598,7 @@ mod model {
         }
 
         fn is_bounded(&self) -> bool {
-            let children_budget = LISTING_CHILDREN_BYTES_MAX / LISTING_CHILDREN_DUAL_WRITE_COPIES;
-            self.total_children_bytes > children_budget
+            self.total_children_bytes > LISTING_CHILDREN_BUDGET
                 || self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX
         }
 
@@ -1651,9 +1608,8 @@ mod model {
                 .map(|(_, terminal)| terminal.said.clone())
                 .collect();
             assert!(terminals.len() <= TERMINALS_MAX);
-            let children_budget = LISTING_CHILDREN_BYTES_MAX / LISTING_CHILDREN_DUAL_WRITE_COPIES;
-            if self.total_children_bytes > children_budget {
-                bound_listing_children(&mut terminals, children_budget);
+            if self.total_children_bytes > LISTING_CHILDREN_BUDGET {
+                bound_listing_children(&mut terminals, LISTING_CHILDREN_BUDGET);
             }
             if self.total_resumes_bytes > LISTING_RESUMES_BYTES_MAX {
                 bound_listing_resumes(&mut terminals, LISTING_RESUMES_BYTES_MAX);
@@ -1664,6 +1620,9 @@ mod model {
 
     const LISTING_CHILDREN_DUAL_WRITE_COPIES: usize = 2;
 
+    const LISTING_CHILDREN_BUDGET: usize =
+        LISTING_CHILDREN_BYTES_MAX / LISTING_CHILDREN_DUAL_WRITE_COPIES;
+
     pub(super) fn bound_listing_children(terminals: &mut [api::Terminal], budget: usize) {
         bound_fair(
             terminals,
@@ -1673,7 +1632,7 @@ mod model {
                     .as_mut()
                     .map(|statuses| &mut statuses.children)
             },
-            |child| child.encoded_len().saturating_add(16),
+            child_bytes,
             budget,
         );
         for terminal in terminals {
@@ -1726,12 +1685,7 @@ mod model {
                 (!records.is_empty()).then_some(records)
             })
             .collect();
-        bound_fair(
-            &mut lists,
-            Option::as_mut,
-            |record| record.encoded_len().saturating_add(16),
-            budget,
-        );
+        bound_fair(&mut lists, Option::as_mut, record_bytes, budget);
         for (terminal, records) in terminals.iter_mut().zip(lists) {
             let Some(api::terminal::Program::Runs(runs)) = &mut terminal.program else {
                 continue;
@@ -1747,6 +1701,17 @@ mod model {
                 chosen: Some(chosen),
                 others: records,
             });
+        }
+    }
+
+    fn untrack(by_terminal: &mut ShownBy, key: TerminalKey, client: ClientId) {
+        let clients = by_terminal
+            .get_mut(&key)
+            .expect("a shown terminal tracks its viewers");
+        let removed = clients.remove(&client);
+        assert!(removed.is_some(), "shown terminal tracks its viewer");
+        if clients.is_empty() {
+            by_terminal.remove(&key);
         }
     }
 
@@ -1790,14 +1755,8 @@ mod model {
             })?;
             for &key in previous.keys() {
                 if !viewing.shows.contains(&key) {
-                    if let Some(clients) = self.by_terminal.get_mut(&key) {
-                        let removed = clients.remove(&client);
-                        assert!(removed.is_some(), "shown terminal tracks its viewer");
-                        if clients.is_empty() {
-                            self.by_terminal.remove(&key);
-                        }
-                    }
-                    self.dirty.insert(key.id);
+                    untrack(&mut self.by_terminal, key, client);
+                    self.dirty.insert(key);
                 }
             }
             for (&key, &came) in viewing.shows.iter() {
@@ -1808,7 +1767,7 @@ mod model {
                         .or_default()
                         .insert(client, came);
                     assert!(previous_entry.is_none(), "viewer added once per terminal");
-                    self.dirty.insert(key.id);
+                    self.dirty.insert(key);
                 }
             }
             Ok(gone)
@@ -1819,14 +1778,8 @@ mod model {
                 return;
             };
             for (&key, _) in viewing.shows.iter() {
-                if let Some(clients) = self.by_terminal.get_mut(&key) {
-                    let removed = clients.remove(&client);
-                    assert!(removed.is_some(), "shown terminal tracks its viewer");
-                    if clients.is_empty() {
-                        self.by_terminal.remove(&key);
-                    }
-                }
-                self.dirty.insert(key.id);
+                untrack(&mut self.by_terminal, key, client);
+                self.dirty.insert(key);
             }
         }
 
@@ -1869,11 +1822,15 @@ mod model {
             }
             let dirty = std::mem::take(&mut self.dirty);
             let mut viewer_updates = Vec::new();
-            for id in dirty {
-                let Some(terminal) = self.terminals.placed_mut(id) else {
+            for key in dirty {
+                let placed = self.terminals.placed_mut(key.id);
+                let Some(terminal) = placed.filter(|placed| placed.key == key) else {
+                    assert!(
+                        !self.by_terminal.contains_key(&key),
+                        "every shown terminal is the model's"
+                    );
                     continue;
                 };
-                let key = terminal.key(id);
                 let viewers: Vec<Viewer> = match self.by_terminal.get(&key) {
                     Some(clients) => {
                         let last_arrival = self
@@ -1908,10 +1865,8 @@ mod model {
                     && *held != count
                 {
                     *held = count;
-                    if let Some(api::terminal::Program::Runs(runs)) = &mut terminal.said.program {
-                        runs.viewers = count;
-                    }
-                    viewer_updates.push((id, count));
+                    said_running(&mut terminal.said).viewers = count;
+                    viewer_updates.push((key.id, count));
                 }
                 terminal.control.want(Wanted {
                     size: terminal.size,
@@ -2155,6 +2110,11 @@ pub(crate) mod tests {
 
     fn tag() -> Tag {
         Tag::parse(b"t".to_vec()).unwrap()
+    }
+
+    fn assert_published_as_rebuilt(mux: &Mux) {
+        let rebuilt = mux.model.read().listed();
+        assert_eq!(*mux.watched().borrow(), rebuilt);
     }
 
     fn listed(mux: &Mux) -> Vec<u32> {
@@ -2796,68 +2756,213 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn crossing_children_budget_bounds_and_recovers_identically() {
-        use lune_protocol::LISTING_CHILDREN_BYTES_MAX;
-
+    fn heavy_children() -> crate::program_status::Snapshot {
         use crate::program_status::{
             AppName, ChildId, ChildProgramStatus, Message, ProgramPhase, ProgramStatus,
-            Snapshot as ProgramStatuses, Title,
+            RECORDS_MAX, Snapshot, Title,
         };
+
+        let text = vec![b'x'; 256];
+        let children = (0..RECORDS_MAX)
+            .map(|index| ChildProgramStatus {
+                id: ChildId::parse(&format!("c{index:02}")).unwrap(),
+                status: ProgramStatus {
+                    phase: ProgramPhase::Done {
+                        message: Message::from_raw_bytes(&text),
+                    },
+                    app: Some(AppName::parse("agent").unwrap()),
+                    title: Title::from_raw_bytes(&text),
+                    at: None,
+                },
+            })
+            .collect();
+        Snapshot::new(None, children).unwrap()
+    }
+
+    fn heavy_resumes() -> lune_protocol::program_resume::TerminalResumes {
+        use lune_protocol::program_resume::{
+            ProcStart, ProcessName, ProcessPid, ProcessPlacement, RECORDS_PER_TERMINAL_MAX,
+            ReportedAt, ResumeArgv, ResumeRecord, TerminalResumes,
+        };
+
+        let mut records = (1..=u32::try_from(RECORDS_PER_TERMINAL_MAX).unwrap()).map(|pid| {
+            ResumeRecord::new(
+                ProcessPid::new(pid).unwrap(),
+                ProcStart::parse("100".to_owned()).unwrap(),
+                1000,
+                ProcessName::parse("nvim".to_owned()).unwrap(),
+                None,
+                None,
+                ProcessPlacement::ShellHosted,
+                ResumeArgv::parse(vec!["nvim".to_owned(), "x".repeat(8 * 1024)]).unwrap(),
+                None,
+                ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+            )
+        });
+        let chosen = records.next().unwrap();
+        TerminalResumes::new(chosen, records.collect()).unwrap()
+    }
+
+    fn children_listed(listing: &Listing) -> Vec<&api::ChildProgramStatus> {
+        let statuses = listing.terminals.iter().filter_map(|t| t.statuses.as_ref());
+        statuses.flat_map(|statuses| &statuses.children).collect()
+    }
+
+    fn resumes_listed(listing: &Listing) -> Vec<&api::ResumeRecord> {
+        let programs = listing.terminals.iter().map(|t| t.program.as_ref());
+        programs
+            .filter_map(|program| match program {
+                Some(api::terminal::Program::Runs(runs)) => runs.resumes.as_ref(),
+                Some(api::terminal::Program::Ended(_)) | None => None,
+            })
+            .flat_map(|resumes| resumes.chosen.iter().chain(&resumes.others))
+            .collect()
+    }
+
+    fn fill_past_the_budget(
+        mux: &std::sync::Arc<Mux>,
+        wake: &StandInWake,
+        weigh: impl Fn(&Mux, TerminalKey),
+    ) -> Vec<(TerminalKey, StandIn)> {
+        let mut placed = Vec::new();
+        while !mux.model.read().is_bounded() {
+            assert!(placed.len() < super::TERMINALS_MAX);
+            let terminal = place_stand_in(mux, wake, Ends::Holds);
+            weigh(mux, terminal.0);
+            assert_published_as_rebuilt(mux);
+            placed.push(terminal);
+        }
+        placed
+    }
+
+    fn change_each_way_past_the_budget(
+        mux: &std::sync::Arc<Mux>,
+        wake: &StandInWake,
+        first: TerminalKey,
+    ) {
+        use std::collections::BTreeSet;
+
+        use tokio::sync::oneshot;
+
+        use crate::asked::{Colours, Greeting};
+
+        mux.titled(first.id, MetaUpdate::Title("over".to_owned()));
+        assert_eq!(mux.listing().terminals[0].title, "over");
+        assert_published_as_rebuilt(mux);
+        mux.size_terminal(first, Size::new(100, 30).unwrap())
+            .unwrap();
+        assert_published_as_rebuilt(mux);
+
+        let (out, _going) = crate::terminal::viewer_channel();
+        let (gone, _let_go) = oneshot::channel();
+        let greeting = Greeting {
+            colours: Colours::default(),
+            runs_in: None,
+        };
+        let client = mux.view(greeting, out, gone).unwrap();
+        let shown = ShownKeys::try_from_set(BTreeSet::from([first])).unwrap();
+        assert!(mux.show(client, &shown).unwrap().is_empty());
+        assert_published_as_rebuilt(mux);
+        mux.unview(client);
+        assert_published_as_rebuilt(mux);
+
+        let (light, _stand_in) = place_stand_in(mux, wake, Ends::Holds);
+        assert_published_as_rebuilt(mux);
+        mux.close_terminal(light).unwrap();
+        assert_published_as_rebuilt(mux);
+        assert!(mux.model.read().is_bounded());
+    }
+
+    #[test]
+    fn a_listing_past_its_children_budget_is_published_as_rebuilt_and_recovers() {
+        use lune_protocol::LISTING_CHILDREN_BYTES_MAX;
+
+        use crate::program_status::{RECORDS_MAX, Snapshot};
 
         let mux = Mux::new();
         let wake = StandInWake::new();
-        let big_msg = vec![b'x'; 256];
-        let make_heavy = |child_count: usize| {
-            let children: Vec<ChildProgramStatus> = (0..child_count)
-                .map(|idx| ChildProgramStatus {
-                    id: ChildId::parse(&format!("c{idx:02}")).unwrap(),
-                    status: ProgramStatus {
-                        phase: ProgramPhase::Done {
-                            message: Message::from_raw_bytes(&big_msg),
-                        },
-                        app: Some(AppName::parse("agent").unwrap()),
-                        title: Title::from_raw_bytes(&big_msg),
-                        at: None,
-                    },
-                })
-                .collect();
-            ProgramStatuses::new(None, children).unwrap()
-        };
-        let heavy = make_heavy(32);
-
-        let mut keys = Vec::new();
-        let mut stand_ins = Vec::new();
-        while !mux.model.read().is_bounded() {
-            let (key, stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
-            mux.program_statuses(key.id, heavy.clone());
-            keys.push(key);
-            stand_ins.push(stand_in);
-        }
-        assert_eq!(stand_ins.len(), keys.len());
-        assert!(mux.model.read().is_bounded());
-
+        let placed = fill_past_the_budget(&mux, &wake, |mux, key| {
+            mux.program_statuses(key.id, heavy_children());
+        });
+        let all = placed.len() * RECORDS_MAX;
         let bounded = mux.listing();
-        let total_kept_bytes: usize = bounded
-            .terminals
-            .iter()
-            .filter_map(|t| t.statuses.as_ref())
-            .flat_map(|s| s.children.iter())
-            .map(|c| c.encoded_len().saturating_add(16))
-            .sum();
-        assert!(total_kept_bytes <= LISTING_CHILDREN_BYTES_MAX / 2);
+        let kept = children_listed(&bounded);
+        assert!(kept.len() < all);
+        let bytes: usize = kept.iter().map(|child| child.encoded_len() + 16).sum();
+        assert!(bytes <= LISTING_CHILDREN_BYTES_MAX / 2);
+        change_each_way_past_the_budget(&mux, &wake, placed[0].0);
 
-        let last = keys.pop().unwrap();
-        mux.close_terminal(last).unwrap();
+        let last = placed.last().unwrap().0;
+        mux.program_statuses(last.id, Snapshot::default());
         assert!(!mux.model.read().is_bounded());
+        assert_published_as_rebuilt(&mux);
+        assert_eq!(children_listed(&mux.listing()).len(), all - RECORDS_MAX);
 
-        let recovered = mux.listing();
-        assert_eq!(recovered.terminals.len(), keys.len());
-        for terminal in &recovered.terminals {
-            assert_eq!(
-                terminal.statuses.as_ref().map(|s| s.children.len()),
-                Some(32)
-            );
-        }
+        mux.program_statuses(last.id, heavy_children());
+        assert!(mux.model.read().is_bounded());
+        assert_published_as_rebuilt(&mux);
+        let exit = mux.ended(
+            last.id,
+            Exit::Code(0),
+            EndedProgramStatuses::default(),
+            FinalMeta::default(),
+        );
+        assert_eq!(exit, AfterExit::Holds);
+        assert!(!mux.model.read().is_bounded());
+        assert_published_as_rebuilt(&mux);
+        assert_eq!(children_listed(&mux.listing()).len(), all - RECORDS_MAX);
+
+        mux.close_terminal(placed[0].0).unwrap();
+        assert_published_as_rebuilt(&mux);
+        assert_eq!(children_listed(&mux.listing()).len(), all - 2 * RECORDS_MAX);
+    }
+
+    #[test]
+    fn a_listing_past_its_resumes_budget_is_published_as_rebuilt_and_recovers() {
+        use lune_protocol::LISTING_RESUMES_BYTES_MAX;
+        use lune_protocol::program_resume::RECORDS_PER_TERMINAL_MAX;
+
+        let mux = Mux::new();
+        let wake = StandInWake::new();
+        let placed = fill_past_the_budget(&mux, &wake, |mux, key| {
+            mux.program_resumes(key.id, Some(heavy_resumes()));
+        });
+        let all = placed.len() * RECORDS_PER_TERMINAL_MAX;
+        let bounded = mux.listing();
+        let kept = resumes_listed(&bounded);
+        assert!(kept.len() < all);
+        let bytes: usize = kept.iter().map(|record| record.encoded_len() + 16).sum();
+        assert!(bytes <= LISTING_RESUMES_BYTES_MAX);
+        change_each_way_past_the_budget(&mux, &wake, placed[0].0);
+
+        mux.close_terminal(placed.last().unwrap().0).unwrap();
+        assert!(!mux.model.read().is_bounded());
+        assert_published_as_rebuilt(&mux);
+        let recovered = resumes_listed(&mux.listing()).len();
+        assert_eq!(recovered, all - RECORDS_PER_TERMINAL_MAX);
+    }
+
+    #[test]
+    fn a_listing_asked_for_once_a_terminal_is_closed_waits_to_be_without_it() {
+        let mux = Mux::new();
+        let wake = StandInWake::new();
+        let (keeper, _keeper_stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
+        let (closing, closing_stand_in) = place_stand_in(&mux, &wake, Ends::Holds);
+        let (said, heard) = std_mpsc::channel();
+
+        let mut model = mux.model.write();
+        assert!(model.close_placed(closing.id));
+        assert!(closing_stand_in.is_closed());
+        let asking = std::thread::spawn({
+            let mux = std::sync::Arc::clone(&mux);
+            move || said.send(listed(&mux)).unwrap()
+        });
+        lune_waits::never("a listing from before the close", || heard.try_recv().ok());
+        assert_eq!(model.settle(), []);
+        mux.publish_terminal(&model, closing.id, false);
+        drop(model);
+
+        assert_eq!(lune_waits::heard("the listing", &heard), [keeper.id.said()]);
+        asking.join().unwrap();
     }
 }
