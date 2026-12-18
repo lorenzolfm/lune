@@ -14,18 +14,60 @@ struct KeyBar: View {
 
     private static let escapeKey = KeySpec(face: "esc", accessibilityLabel: "Escape")
     private static let tabKey = KeySpec(face: "tab", accessibilityLabel: "Tab")
-    private static let controlKey = KeySpec(face: "ctrl", accessibilityLabel: "Control")
+    private static let controlKey = KeySpec(face: "ctrl", accessibilityLabel: "ctrl, Control")
     private static let symbols = [
         KeySpec(face: "/", accessibilityLabel: "Slash"),
         KeySpec(face: "-", accessibilityLabel: "Hyphen"),
         KeySpec(face: "|", accessibilityLabel: "Pipe"),
         KeySpec(face: "~", accessibilityLabel: "Tilde"),
     ]
-    private static let keyHeight: CGFloat = 36
+    private static let keyHeightMin: CGFloat = 36
+    private static let keyHeightMax: CGFloat = 64
     private static let keyWidthMin: CGFloat = 40
-    private static let keyPadding: CGFloat = 10
+    private static let keyWidthMax: CGFloat = 64
+    private static let keyPaddingMin: CGFloat = 10
+    private static let keyPaddingMax: CGFloat = 16
     private static let keyboardWidthMin: CGFloat = 48
-    private static let dividerHeight = keyHeight * 0.6
+    private static let keyboardWidthMax: CGFloat = 72
+    private static let dividerRatio: CGFloat = 0.6
+
+    @ScaledMetric(relativeTo: .body) private var scaledKeyHeight: CGFloat = KeyBar.keyHeightMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyWidth: CGFloat = KeyBar.keyWidthMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyPadding: CGFloat = KeyBar.keyPaddingMin
+    @ScaledMetric(relativeTo: .body) private var scaledKeyboardWidth: CGFloat =
+        KeyBar.keyboardWidthMin
+    @State private var sensory = SensoryCue()
+
+    private var keyHeight: CGFloat {
+        KeyBar.bounded(scaledKeyHeight, from: KeyBar.keyHeightMin, to: KeyBar.keyHeightMax)
+    }
+
+    private var keyWidth: CGFloat {
+        KeyBar.bounded(scaledKeyWidth, from: KeyBar.keyWidthMin, to: KeyBar.keyWidthMax)
+    }
+
+    private var keyPadding: CGFloat {
+        KeyBar.bounded(scaledKeyPadding, from: KeyBar.keyPaddingMin, to: KeyBar.keyPaddingMax)
+    }
+
+    private var keyboardWidth: CGFloat {
+        KeyBar.bounded(
+            scaledKeyboardWidth, from: KeyBar.keyboardWidthMin, to: KeyBar.keyboardWidthMax)
+    }
+
+    private var dividerHeight: CGFloat {
+        keyHeight * KeyBar.dividerRatio
+    }
+
+    private static func bounded(_ value: CGFloat, from lower: CGFloat, to upper: CGFloat)
+        -> CGFloat
+    {
+        precondition(lower.isFinite, "key metric lower bound must be finite")
+        precondition(upper.isFinite, "key metric upper bound must be finite")
+        precondition(lower <= upper, "key metric lower bound exceeds upper bound")
+        guard value.isFinite else { return lower }
+        return min(max(value, lower), upper)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,6 +76,7 @@ struct KeyBar: View {
                     key(KeyBar.escapeKey) { press(.escape) }
                     key(KeyBar.tabKey) { press(.tab) }
                     Button {
+                        sensory.fire(.selection)
                         ctrl.toggle()
                     } label: {
                         keyFace(KeyBar.controlKey.face)
@@ -43,6 +86,7 @@ struct KeyBar: View {
                                 in: RoundedRectangle(cornerRadius: 8))
                     }
                     .accessibilityLabel(KeyBar.controlKey.accessibilityLabel)
+                    .accessibilityInputLabels(["ctrl", "Control"])
                     .accessibilitySelected(ctrl)
                     arrow("Left", "arrow.left", .left)
                     arrow("Up", "arrow.up", .up)
@@ -56,40 +100,49 @@ struct KeyBar: View {
             }
             .scrollIndicators(.hidden)
             Divider()
-                .frame(height: KeyBar.dividerHeight)
+                .frame(height: dividerHeight)
             Button(
                 typing ? "Hide the keyboard" : "Show the keyboard",
                 systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
             ) {
+                sensory.fire(.impact(weight: .light))
                 typing.toggle()
             }
             .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyboardWidthMin, minHeight: KeyBar.keyHeight)
+            .frame(minWidth: keyboardWidth, minHeight: keyHeight)
         }
         .buttonStyle(.borderless)
         .font(.system(.body, design: .monospaced))
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .padding(.vertical, 4)
         .background(Palette.surface)
+        .sensoryCue(sensory)
     }
 
     private func key(_ spec: KeySpec, action: @escaping () -> Void) -> some View {
-        Button(action: action) { keyFace(spec.face) }
-            .accessibilityLabel(spec.accessibilityLabel)
+        Button {
+            sensory.fire(.impact(weight: .light))
+            action()
+        } label: {
+            keyFace(spec.face)
+        }
+        .accessibilityLabel(spec.accessibilityLabel)
     }
 
     private func arrow(_ label: LocalizedStringKey, _ systemImage: String, _ key: KeyName)
         -> some View
     {
-        Button(label, systemImage: systemImage) { press(key) }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
+        Button(label, systemImage: systemImage) {
+            sensory.fire(.impact(weight: .light))
+            press(key)
+        }
+        .labelStyle(.iconOnly)
+        .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {
         Text(label)
             .fixedSize()
-            .padding(.horizontal, KeyBar.keyPadding)
-            .frame(minWidth: KeyBar.keyWidthMin, minHeight: KeyBar.keyHeight)
+            .padding(.horizontal, keyPadding)
+            .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 }

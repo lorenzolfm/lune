@@ -8,6 +8,7 @@ use lune_protocol::git::GitOid;
 use lune_protocol::github::{
     GitHubIssuePage, GitHubPullPage, ISSUE_PAGE_BYTES_MAX, IssueNumber, NameWithOwner,
 };
+use lune_protocol::sha256::{Sha256, digest_to_hex};
 use serde::{Deserialize, Serialize};
 
 use crate::flows::{NAME_BYTES_MAX, STAGE_SKILLS_MAX, SkillName, default_skill_label};
@@ -209,14 +210,6 @@ impl ReviewMode {
     }
 
     #[must_use]
-    pub const fn primary_tag(self) -> FindingTag {
-        match self {
-            ReviewMode::OthersPr => FindingTag::Comment,
-            ReviewMode::OwnPr => FindingTag::Fix,
-        }
-    }
-
-    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             ReviewMode::OthersPr => "others-pr",
@@ -341,12 +334,6 @@ impl FindingSkill {
             .join(", ");
         assert!(canonical.len() <= FINDING_SKILL_BYTES_MAX);
         Ok(FindingSkill(canonical))
-    }
-
-    #[must_use]
-    pub fn from_skill(skill: &SkillName) -> FindingSkill {
-        assert!(!skill.as_str().contains(','));
-        FindingSkill(skill.as_str().to_owned())
     }
 
     #[must_use]
@@ -1474,11 +1461,6 @@ impl ReviewFinding {
     }
 
     #[must_use]
-    pub const fn is_fixable(&self) -> bool {
-        self.state.is_picked()
-    }
-
-    #[must_use]
     pub fn needs_draft_to_pick(&self, mode: ReviewMode) -> bool {
         if mode != ReviewMode::OthersPr || self.is_picked() || self.is_terminal() {
             return false;
@@ -2556,26 +2538,6 @@ impl ReviewReport {
         )
     }
 
-    pub fn new_with_mode(
-        head_sha: GitOid,
-        mode: ReviewMode,
-        summary: Option<ReportSummary>,
-        findings: Vec<ReviewFinding>,
-    ) -> Result<ReviewReport, String> {
-        ReviewReport::build(
-            head_sha,
-            None,
-            mode,
-            0,
-            summary,
-            None,
-            findings,
-            Vec::new(),
-            None,
-            None,
-        )
-    }
-
     #[expect(clippy::too_many_arguments, reason = "internal validated constructor")]
     fn build(
         head_sha: GitOid,
@@ -2692,11 +2654,6 @@ impl ReviewReport {
     #[must_use]
     pub fn thread_replies(&self) -> &[ThreadReply] {
         &self.thread_replies
-    }
-
-    #[must_use]
-    pub fn thread_reply(&self, id: &FindingId) -> Option<&ThreadReply> {
-        self.thread_replies.iter().find(|reply| reply.id == *id)
     }
 
     #[must_use]
@@ -3380,29 +3337,32 @@ impl ReviewReport {
     #[must_use]
     pub fn postable_digest(&self) -> ReportDigest {
         let mut hasher = Sha256::new();
-        hasher.update_field(self.head_sha.as_str().as_bytes());
+        update_hash_field(&mut hasher, self.head_sha.as_str().as_bytes());
         for finding in self.postable_comments() {
             let body = finding
                 .comment_body()
                 .expect("every postable finding has a body");
-            hasher.update_field(finding.id().as_str().as_bytes());
-            hasher.update_field(finding.path().as_str().as_bytes());
+            update_hash_field(&mut hasher, finding.id().as_str().as_bytes());
+            update_hash_field(&mut hasher, finding.path().as_str().as_bytes());
             match finding.start_line() {
-                Some(start) => hasher.update_field(&start.get().to_be_bytes()),
-                None => hasher.update_field(&[]),
+                Some(start) => update_hash_field(&mut hasher, &start.get().to_be_bytes()),
+                None => update_hash_field(&mut hasher, &[]),
             }
-            hasher.update_field(&finding.line().get().to_be_bytes());
-            hasher.update_field(finding.side().as_str().as_bytes());
-            hasher.update_field(body.as_str().as_bytes());
+            update_hash_field(&mut hasher, &finding.line().get().to_be_bytes());
+            update_hash_field(&mut hasher, finding.side().as_str().as_bytes());
+            update_hash_field(&mut hasher, body.as_str().as_bytes());
         }
         for reply in self.postable_replies() {
             let body = reply.body().expect("every postable reply has a body");
-            hasher.update_field(b"reply");
-            hasher.update_field(reply.id().as_str().as_bytes());
-            hasher.update_field(&reply.comment_id().get().to_be_bytes());
-            hasher.update_field(body.as_str().as_bytes());
+            update_hash_field(&mut hasher, b"reply");
+            update_hash_field(&mut hasher, reply.id().as_str().as_bytes());
+            update_hash_field(&mut hasher, &reply.comment_id().get().to_be_bytes());
+            update_hash_field(&mut hasher, body.as_str().as_bytes());
         }
-        ReportDigest(hasher.finish_hex())
+        let hex = digest_to_hex(&hasher.finalize());
+        let hex = String::from_utf8(hex.to_vec()).expect("sha256 hex digest is ascii");
+        assert_eq!(hex.len(), REPORT_DIGEST_HEX_LEN);
+        ReportDigest(hex)
     }
 
     #[must_use]
@@ -3423,14 +3383,6 @@ impl ReviewReport {
             already_posted,
             skipped,
         }
-    }
-
-    pub fn set_comment_skipped(&mut self, id: &FindingId, skipped: bool) -> Result<(), String> {
-        self.set_finding_picked(id, !skipped)
-    }
-
-    pub fn begin_post(&mut self, finding_ids: Vec<FindingId>) -> Result<(), String> {
-        self.begin_post_items(finding_ids, Vec::new())
     }
 
     pub fn begin_post_items(
@@ -4346,146 +4298,10 @@ fn merge_preserved_finding(
     false
 }
 
-struct Sha256 {
-    state: [u32; 8],
-    buffer: [u8; 64],
-    buffer_len: usize,
-    total_bytes: u64,
-}
-
-impl Sha256 {
-    const INIT: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Sha256 {
-        Sha256 {
-            state: Sha256::INIT,
-            buffer: [0; 64],
-            buffer_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn update_field(&mut self, bytes: &[u8]) {
-        let len = u64::try_from(bytes.len()).expect("usize fits u64");
-        self.update(&len.to_be_bytes());
-        self.update(bytes);
-    }
-
-    fn update(&mut self, mut input: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
-        if self.buffer_len > 0 {
-            let take = (64 - self.buffer_len).min(input.len());
-            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&input[..take]);
-            self.buffer_len += take;
-            input = &input[take..];
-            if self.buffer_len == 64 {
-                let block = self.buffer;
-                self.compress(&block);
-                self.buffer_len = 0;
-            }
-        }
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress(&block);
-            input = &input[64..];
-        }
-        if !input.is_empty() {
-            self.buffer[..input.len()].copy_from_slice(input);
-            self.buffer_len = input.len();
-        }
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut schedule = [0u32; 64];
-        for (slot, chunk) in schedule.iter_mut().zip(block.as_chunks::<4>().0) {
-            *slot = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = schedule[i - 15].rotate_right(7)
-                ^ schedule[i - 15].rotate_right(18)
-                ^ (schedule[i - 15] >> 3);
-            let s1 = schedule[i - 2].rotate_right(17)
-                ^ schedule[i - 2].rotate_right(19)
-                ^ (schedule[i - 2] >> 10);
-            schedule[i] = schedule[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(schedule[i - 7])
-                .wrapping_add(s1);
-        }
-        let [
-            mut v0,
-            mut v1,
-            mut v2,
-            mut v3,
-            mut v4,
-            mut v5,
-            mut v6,
-            mut v7,
-        ] = self.state;
-        for (&round_k, &word) in Sha256::K.iter().zip(&schedule) {
-            let s1 = v4.rotate_right(6) ^ v4.rotate_right(11) ^ v4.rotate_right(25);
-            let ch = (v4 & v5) ^ ((!v4) & v6);
-            let temp1 = v7
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(round_k)
-                .wrapping_add(word);
-            let s0 = v0.rotate_right(2) ^ v0.rotate_right(13) ^ v0.rotate_right(22);
-            let maj = (v0 & v1) ^ (v0 & v2) ^ (v1 & v2);
-            let temp2 = s0.wrapping_add(maj);
-
-            v7 = v6;
-            v6 = v5;
-            v5 = v4;
-            v4 = v3.wrapping_add(temp1);
-            v3 = v2;
-            v2 = v1;
-            v1 = v0;
-            v0 = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in self.state.iter_mut().zip([v0, v1, v2, v3, v4, v5, v6, v7]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-
-    fn finish_hex(mut self) -> String {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buffer_len > 56 {
-            let pad = [0u8; 64];
-            let rem = 64 - self.buffer_len;
-            self.update(&pad[..rem]);
-        }
-        let pad = [0u8; 56];
-        let rem = 56 - self.buffer_len;
-        self.update(&pad[..rem]);
-        self.update(&bit_len.to_be_bytes());
-        assert_eq!(self.buffer_len, 0);
-
-        let mut out = String::with_capacity(REPORT_DIGEST_HEX_LEN);
-        for word in self.state {
-            let _ = write!(out, "{word:08x}");
-        }
-        assert_eq!(out.len(), REPORT_DIGEST_HEX_LEN);
-        out
-    }
+fn update_hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("usize fits u64");
+    hasher.update(&len.to_be_bytes());
+    hasher.update(bytes);
 }
 
 #[cfg(test)]
@@ -4629,11 +4445,8 @@ mod tests {
             }))
             .is_err()
         );
-        let from_skill = FindingSkill::from_skill(artifact.skill());
-        assert_eq!(
-            FindingSkill::parse(from_skill.as_str()).unwrap(),
-            from_skill
-        );
+        let parsed_skill = FindingSkill::parse(artifact.skill().as_str()).unwrap();
+        assert_eq!(parsed_skill.as_str(), artifact.skill().as_str());
 
         let expected = GitOid::parse(SHA_A).unwrap();
         assert_eq!(report.validate_for_head(&expected), Ok(()));
@@ -5187,22 +5000,12 @@ mod tests {
     }
 
     #[test]
-    fn sha256_matches_standard_test_vectors() {
-        assert_eq!(
-            Sha256::new().finish_hex(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let mut abc = Sha256::new();
-        abc.update(b"abc");
-        assert_eq!(
-            abc.finish_hex(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn digest_changes_when_postable_comment_body_changes() {
+    fn postable_digest_preserves_comment_framing_and_tracks_body_edits() {
         let a = ReviewReport::parse(&valid_json()).unwrap();
+        assert_eq!(
+            a.postable_digest().as_str(),
+            "7b3e98181e04bb7ed23a4018656c60a8712134c8c20988a9cfe31ac85a850ac2"
+        );
         let edited = valid_json().replace("saturating_mul", "checked_mul");
         let b = ReviewReport::parse(&edited).unwrap();
         assert_ne!(a.postable_digest(), b.postable_digest());
@@ -5252,9 +5055,9 @@ mod tests {
         ))
         .unwrap();
         let f1 = FindingId::parse("f1").unwrap();
-        next.begin_post(vec![f1.clone()]).unwrap();
+        next.begin_post_items(vec![f1.clone()], Vec::new()).unwrap();
         assert!(
-            next.set_comment_skipped(&f1, true).is_err(),
+            next.set_finding_picked(&f1, false).is_err(),
             "cannot skip finding while in pending_post"
         );
         assert!(next.mark_posted(&BTreeMap::new()).is_err());
@@ -5360,6 +5163,10 @@ mod tests {
         );
 
         let before_digest = report.postable_digest();
+        assert_eq!(
+            before_digest.as_str(),
+            "5338d67248c00fafa1a0ef3506f5e6ab28b7f9463f212a88c54940155f998260"
+        );
         let r1 = FindingId::parse("r1").unwrap();
         let r2 = FindingId::parse("r2").unwrap();
         let r3 = FindingId::parse("r3").unwrap();
@@ -5594,7 +5401,9 @@ mod tests {
         ))
         .unwrap();
         let f3 = FindingId::parse("f3").unwrap();
-        others_report.begin_post(vec![f2.clone()]).unwrap();
+        others_report
+            .begin_post_items(vec![f2.clone()], Vec::new())
+            .unwrap();
         assert_eq!(
             others_report.check_finding_fileable(&f2),
             Err(FollowUpBlocked::PendingPost)

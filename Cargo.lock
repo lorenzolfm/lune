@@ -1584,6 +1584,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libsonic"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12144df92e273c46ee8e85aa84470319379d9d019db0bd490e6f77f5606e6b64"
+
+[[package]]
 name = "line-clipping"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1697,6 +1703,7 @@ dependencies = [
  "libc",
  "libghostty-vt",
  "libghostty-vt-sys",
+ "lune-domain",
  "lune-macos-proc",
  "lune-protocol",
  "lune-waits",
@@ -1708,6 +1715,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "toml 0.8.23",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1754,6 +1762,7 @@ version = "0.3.0"
 dependencies = [
  "alsa",
  "cpal",
+ "libsonic",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
  "ptts",
@@ -4240,7 +4249,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wt"
 version = "0.3.0"
-source = "git+https://github.com/lorenzolfm/wt?rev=b73f7d36d8f6f6c9301da9568de82ec8bd917cce#b73f7d36d8f6f6c9301da9568de82ec8bd917cce"
+source = "git+https://github.com/lorenzolfm/wt?rev=fe96448fa53bedc3d46fe804318a66dbba5461df#fe96448fa53bedc3d46fe804318a66dbba5461df"
 dependencies = [
  "anyhow",
  "clap",

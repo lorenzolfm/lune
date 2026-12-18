@@ -235,6 +235,48 @@ impl Link {
     }
 }
 
+#[must_use]
+pub fn repository_typed(text: &str) -> Option<NameWithOwner> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = text
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+        .map_or((None, text), |(scheme, rest)| (Some(scheme), rest));
+    if let Some(scheme) = scheme {
+        if scheme.eq_ignore_ascii_case("ssh") {
+            return github_repository_of(text, |_| None);
+        }
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.eq_ignore_ascii_case(GITHUB) || host.eq_ignore_ascii_case("www.github.com") {
+        let path = path.split(['?', '#']).next()?;
+        let mut parts = path.split('/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let parent = |part: &str| {
+            ["..", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|up| part.eq_ignore_ascii_case(up))
+        };
+        if path.contains('\\') || parts.any(parent) {
+            return None;
+        }
+        return NameWithOwner::parse(owner, name.strip_suffix(".git").unwrap_or(name)).ok();
+    }
+    if scheme.is_some() {
+        return None;
+    }
+    if host.contains(':') {
+        return github_repository_of(text, |_| None);
+    }
+    NameWithOwner::parse(host, path).ok()
+}
+
 pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
     url_is_of(url, repository, ssh_host)
 }
@@ -1880,11 +1922,33 @@ pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
     remote_keys_in(dir, r"^remote\..*\.(url|gh-resolved)$")
 }
 
+pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
+    r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
+
+pub(crate) fn repository_config(dir: &Dir) -> Remotes {
+    read_remotes(dir, |mut git| {
+        git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
+        match Remotes::of(git.run(ANSWER)) {
+            Remotes::Listed(text)
+                if !text
+                    .split_terminator('\0')
+                    .any(|entry| entry.starts_with("remote.")) =>
+            {
+                Remotes::Unlisted
+            }
+            other => other,
+        }
+    })
+}
+
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
-    let listed = |mut git: Git| {
+    read_remotes(dir, |mut git| {
         git.args(["--get-regexp", keys]);
         Remotes::of(git.run(ANSWER))
-    };
+    })
+}
+
+fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
     match listed(Git::at(dir, "config")) {
         Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
@@ -4200,6 +4264,44 @@ mod tests {
         );
         assert_eq!(ready(At::There(2)).placed(&views), Err(2));
         assert_eq!(ready(At::Unopened).placed(&views), Ok(ready(At::Unopened)));
+    }
+
+    #[test]
+    fn a_repository_is_typed_as_owner_and_name_or_as_a_link_to_github() {
+        let cdk = NameWithOwner::parse("cashubtc", "cdk").unwrap();
+        for typed in [
+            "cashubtc/cdk",
+            " cashubtc/cdk ",
+            "https://github.com/cashubtc/cdk",
+            "https://www.github.com/cashubtc/cdk.git",
+            "HTTPS://GitHub.com/CashuBTC/cdk/tree/main",
+            "GitHub.com/cashubtc/cdk?link=https://example.com",
+            "github.com/cashubtc/cdk/pull/12",
+            "http://github.com/cashubtc/cdk?tab=readme",
+            "git@github.com:cashubtc/cdk.git",
+            "ssh://git@github.com/cashubtc/cdk",
+        ] {
+            assert_eq!(repository_typed(typed), Some(cdk.clone()), "{typed}");
+        }
+        for typed in [
+            "",
+            "cdk",
+            "~/code/cdk",
+            "/srv/cdk",
+            "code/app/src",
+            "cashubtc/cdk extra",
+            "-flag/cdk",
+            "https://gitlab.com/cashubtc/cdk",
+            "git@gitlab.com:cashubtc/cdk.git",
+            "https://github.com/cashubtc",
+            "file://github.com/cashubtc/cdk",
+            "https://github.com.example.org/cashubtc/cdk",
+            "https://github.com/cashubtc/cdk/../../other/repo",
+            "https://github.com/cashubtc/cdk/%2E%2e/other",
+            r"https://github.com/cashubtc/cdk/tree\..\..\other",
+        ] {
+            assert_eq!(repository_typed(typed), None, "{typed}");
+        }
     }
 
     #[test]

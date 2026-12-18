@@ -15,16 +15,19 @@ pub mod linear;
 pub mod machine;
 pub mod made;
 pub mod moonlight;
+pub mod needs;
 pub mod process;
 pub mod program_resume;
 pub mod program_status;
 pub mod project_colour;
 pub mod release;
 pub mod said;
+pub mod sha256;
 pub mod shell;
 pub mod socket;
 pub mod status;
 pub mod tag;
+pub mod talk;
 pub mod telemetry;
 pub mod turn;
 pub mod unread;
@@ -96,6 +99,8 @@ impl std::fmt::Display for ReadyPrefix {
 
 pub const MUX_LISTENING: ReadyPrefix =
     ReadyPrefix::try_new("lune-mux: listening on ").expect("mux readiness prefix is valid");
+
+pub const MUX_PRESSED_MAX: usize = 64;
 
 pub const MUX_TERMINALS_MAX: usize = 1024;
 

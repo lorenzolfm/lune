@@ -515,13 +515,67 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     });
     assert_eq!(
         agent,
-        "--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n"
+        format!(
+            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\n--dangerously-bypass-approvals-and-sandbox\n--\nTackle https://github.com/o/n/issues/11\n",
+            serde_json::to_string(issue.to_str().unwrap()).unwrap()
+        )
     );
     assert_eq!(
         fs::read_to_string(&agent_file).unwrap(),
         "claude\n",
         "CLI --harness applies to this start only"
     );
+}
+
+fn ship_clone(scratch: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(scratch, &up, &clone);
+    let (bare, main) = (clone.join(".bare"), clone.join("main"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    (clone, main)
+}
+
+#[test]
+fn a_default_ship_opens_only_its_step_and_keeps_the_worktree_between_runs() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let (clone, main) = ship_clone(&fs::canonicalize(scratch.path()).unwrap());
+    let issue = clone.join("issue-12");
+    host.gh.issue(12, "https://github.com/o/n/issues/12");
+    script(&host.bin().join("claude"), "exec sleep 600\n");
+
+    let start = || {
+        assert_eq!(
+            said(&started_args(host, &main, &["start", "#12", "--ship"])),
+            shown(&issue)
+        );
+        let (row, active) = eventually("the ship step has its view", || {
+            let kept = projects(host);
+            let row = kept.first()?.worktrees()?.first()?;
+            let view = row.flow.as_ref()?.active_view?;
+            Some((row.clone(), view))
+        });
+        assert_eq!(row.listed_views.len(), 1, "{row:?}");
+        assert_eq!(row.listed_views[0].id, active);
+        assert_eq!(row.terminals.len(), 1);
+        assert_eq!(row.terminals[0].id, active);
+        row.id
+    };
+    let id = start();
+    said(&started_args(host, &issue, &["flow", "abort"]));
+    eventually("the ship worktree stays open without a step", || {
+        let kept = projects(host);
+        let row = kept.first()?.worktrees()?.first()?;
+        (row.id == id && row.terminals.is_empty() && row.listed_views.len() == 1).then_some(())
+    });
+    assert_eq!(start(), id);
 }
 
 #[test]
@@ -531,15 +585,7 @@ fn start_ship_harness_overrides_kept_harness_without_changing_it() {
     let host = &owned.host;
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
-    let (bare, main) = (clone.join(".bare"), clone.join("main"));
-    let github = "git@github.com:o/n.git";
-    git(&bare, &["remote", "add", "upstream", github]);
-    git(
-        &bare,
-        &["config", &format!("url.{}.insteadOf", up.display()), github],
-    );
+    let (clone, main) = ship_clone(&scratch);
     let state = host.home.path().join(".local/state/lune");
     fs::create_dir_all(&state).unwrap();
     let agent_file = state.join("agent");
@@ -557,10 +603,20 @@ fn start_ship_harness_overrides_kept_harness_without_changing_it() {
         said(&started_args(
             host,
             &main,
-            &["start", "#12", "--ship", "--harness", "agy"]
+            &[
+                "start",
+                "#12",
+                "--ship",
+                "--harness",
+                "agy",
+                "--effort",
+                "high"
+            ]
         )),
         shown(&issue)
     );
+    let status = said(&started_args(host, &issue, &["flow", "status"]));
+    assert!(status.contains("effort: high"), "{status}");
     let dir = issue.display().to_string();
     let flow_said = |what: &str| format!("flow {dir}: {what}");
     let log_path = state.join("lune.log");
@@ -759,4 +815,118 @@ fn a_linear_issue_starts_in_a_worktree_named_after_its_key_with_an_agent_on_it()
         canonical,
         "existing stored issue is untouched after collision refusal"
     );
+}
+
+#[test]
+fn starting_a_ship_from_an_agent_session_leaves_focus_on_that_session() {
+    const DRAIN_MAX: usize = 1024;
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (bare, main, feat) = (clone.join(".bare"), clone.join("main"), clone.join("feat"));
+    let github = "git@github.com:o/n.git";
+    git(&bare, &["remote", "add", "upstream", github]);
+    git(
+        &bare,
+        &["config", &format!("url.{}.insteadOf", up.display()), github],
+    );
+    let made = project(host, &main, None);
+    worktree(host, made, &main);
+    let here = WorktreeId::of(projects(host)[0].worktrees().unwrap()[0].id).unwrap();
+
+    let folder = folder_in(host.runtime.path()).unwrap();
+    let (heard, hearing) = mpsc::channel();
+    let size = Size::of(80, 24).unwrap();
+    let at = Where::Here { runs_in: None };
+    let mut show = luned::show(folder, at, here, size, false, move |it| {
+        drop(heard.send(it));
+    });
+    let _ = show.ask_focus(FocusAsked::Open {
+        beside: Beside::Alone,
+        opens: command(&["sleep", "600"]),
+    });
+    let laid = eventually(
+        "the layout lays out the agent session terminal",
+        || match hearing.try_recv() {
+            Ok(Heard::Laid { laid, .. }) if !laid.is_empty() => Some(laid),
+            Ok(_) | Err(_) => None,
+        },
+    );
+    let key = laid
+        .focused()
+        .and_then(luned::View::key)
+        .expect("a terminal of the mux's");
+    let inside = [
+        ("LUNE_MUX_TERMINAL", key.id.to_string()),
+        ("LUNE_MUX_TERMINAL_MADE", key.made.nanos().to_string()),
+    ];
+
+    host.gh.issue(1350, "https://github.com/o/n/issues/1350");
+    let agy = concat!(
+        "printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"conv-1350\",\"init\":{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}'\n",
+        "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-1350\",\"status\":\"SUCCESS\",\"response\":\"Done\\n\"}}'\n",
+    );
+    script(&host.bin().join("agy"), agy);
+
+    let issue = clone.join("issue-1350");
+    let mut ship = host.vars().command(&LUNE);
+    luned::local_git(&mut ship);
+    ship.current_dir(&main)
+        .args(["start", "#1350", "--ship", "--harness", "agy"])
+        .envs(inside.iter().map(|(name, value)| (*name, value)));
+    let shipped = ship.output().unwrap();
+    assert_eq!(said(&shipped), shown(&issue));
+    let stderr = String::from_utf8_lossy(&shipped.stderr);
+    assert!(
+        !stderr.contains("no lune is on this terminal"),
+        "ship does not try to bring focus: {stderr}"
+    );
+
+    let state = host.home.path().join(".local/state/lune");
+    let log_path = state.join("lune.log");
+    let dir = issue.display().to_string();
+    let flow_said = format!("flow {dir}: default starts unattended from a prompt, on agy");
+    eventually("the ship flow starts on the issue worktree", || {
+        let log = fs::read_to_string(&log_path).unwrap_or_default();
+        log.contains(&flow_said).then_some(())
+    });
+
+    let mut sent_during_ship = Vec::new();
+    let mut drained = false;
+    for _ in 0..DRAIN_MAX {
+        match hearing.try_recv() {
+            Ok(Heard::Sent(to)) => sent_during_ship.push(to),
+            Ok(_) => {}
+            Err(_) => {
+                drained = true;
+                break;
+            }
+        }
+    }
+    assert!(drained, "mux events drain within {DRAIN_MAX} messages");
+    assert!(
+        sent_during_ship.is_empty(),
+        "starting a ship must not move focus away from the agent session: {sent_during_ship:?}"
+    );
+
+    assert_eq!(said(&started(host, &main, "feat", &inside)), shown(&feat));
+    let feat_id = projects(host)[0]
+        .worktrees()
+        .unwrap()
+        .iter()
+        .find(|wt| wt.folder == feat.display().to_string())
+        .and_then(|wt| WorktreeId::of(wt.id))
+        .expect("feat worktree is kept");
+    let sent = eventually(
+        "non-ship lune start still takes the focused client",
+        || match hearing.try_recv() {
+            Ok(Heard::Sent(to)) => Some(to),
+            Ok(_) | Err(_) => None,
+        },
+    );
+    assert_eq!(sent, feat_id);
 }

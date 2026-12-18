@@ -2,7 +2,6 @@ use std::ffi::c_void;
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -403,34 +402,18 @@ unsafe extern "C-unwind" fn render_proc(
         return 0;
     }
     let out = unsafe { slice::from_raw_parts_mut(data, frames) };
-    let mut sum_sq = 0.0f32;
     let output_guard = ctx
         .shared
         .output
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(slot) = output_guard.as_ref() {
-        let silent =
-            slot.quiet.cut.load(Ordering::Relaxed) || slot.quiet.held.load(Ordering::Relaxed);
-        let mut waiting = slot
-            .feed
-            .samples
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut taken = 0u64;
-        for sample in out.iter_mut() {
-            let next = if silent { None } else { waiting.pop_front() };
-            taken += u64::from(next.is_some());
-            let value = next.unwrap_or(0.0);
-            *sample = value;
-            sum_sq += value * value;
-        }
-        slot.feed.taken.fetch_add(taken, Ordering::Relaxed);
+    let rms = if let Some(slot) = output_guard.as_ref() {
+        slot.feed.render(&slot.quiet, out)
     } else {
         out.fill(0.0);
-    }
+        0.0
+    };
     drop(output_guard);
-    let rms = (sum_sq / frames as f32).sqrt();
     ctx.shared.meter.record_rms(rms);
     0
 }

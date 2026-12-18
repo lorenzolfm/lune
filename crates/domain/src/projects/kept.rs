@@ -3,10 +3,9 @@ use serde::{Deserialize, Serialize};
 use super::layout::{NODES_MAX, Preordered, Towards};
 use super::{Dir, Holds, Line, Name, Project, ProjectName, Projects};
 use super::{Focus, KeptTab, Laid, Layout, Worktree, WorktreeId};
-use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX, SESSION_BYTES_MAX};
+use super::{LINE_BYTES_MAX, NAME_CHARS_MAX, PATH_BYTES_MAX, PROJECTS_MAX};
 use super::{Role, VIEWS_MAX, WORKTREES_MAX};
-use super::{Runs, Session, Subfolder, Terminal, TerminalViewId, Used, View};
-use crate::agent::Harness;
+use super::{Runs, Subfolder, Terminal, TerminalViewId, Used, View};
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
@@ -63,9 +62,8 @@ const NAME_BYTES_MAX: usize = CHAR_BYTES_MAX * NAME_CHARS_MAX;
 
 const ENTRY_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE * (PATH_BYTES_MAX + NAME_BYTES_MAX) + 256;
 
-const TERMINAL_BYTES_MAX: usize = ESCAPED_BYTES_PER_BYTE
-    * (PATH_BYTES_MAX + LINE_BYTES_MAX + SESSION_BYTES_MAX + NAME_BYTES_MAX)
-    + 256;
+const TERMINAL_BYTES_MAX: usize =
+    ESCAPED_BYTES_PER_BYTE * (PATH_BYTES_MAX + LINE_BYTES_MAX + NAME_BYTES_MAX) + 256;
 
 const SPLIT_BYTES_MAX: usize = 128;
 
@@ -235,23 +233,6 @@ enum KeptRuns {
     Shell,
     Command(String),
     Unrun(String),
-    Agent(KeptAgent),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptAgent {
-    harness: KeptHarness,
-    session: String,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum KeptHarness {
-    ClaudeCode,
-    Pi,
-    Antigravity,
-    Codex,
 }
 
 pub fn parse(text: &str) -> Result<Projects, String> {
@@ -555,10 +536,6 @@ impl KeptTerminal {
             KeptRuns::Shell => Runs::Shell,
             KeptRuns::Command(line) => Runs::Command(Line::parse(&line).map_err(why)?),
             KeptRuns::Unrun(line) => Runs::Unrun(Line::parse(&line).map_err(why)?),
-            KeptRuns::Agent(KeptAgent { harness, session }) => Runs::Agent {
-                harness: harness.read(),
-                session: Session::parse(&session).map_err(why)?,
-            },
         };
         let role = self.role.map(KeptRole::read);
         Ok(Terminal::new(id, folder, runs).named(name).roled(role))
@@ -569,10 +546,6 @@ impl KeptTerminal {
             Runs::Shell => KeptRuns::Shell,
             Runs::Command(line) => KeptRuns::Command(line.as_str().to_owned()),
             Runs::Unrun(line) => KeptRuns::Unrun(line.as_str().to_owned()),
-            Runs::Agent { harness, session } => KeptRuns::Agent(KeptAgent {
-                harness: KeptHarness::of(*harness),
-                session: session.as_str().to_owned(),
-            }),
         };
         KeptTerminal {
             id: terminal.id().to_string(),
@@ -596,26 +569,6 @@ impl KeptRole {
         match role {
             Role::ProjectOrchestrator => KeptRole::ProjectOrchestrator,
             Role::MainOrchestrator => KeptRole::MainOrchestrator,
-        }
-    }
-}
-
-impl KeptHarness {
-    fn read(self) -> Harness {
-        match self {
-            KeptHarness::ClaudeCode => Harness::ClaudeCode,
-            KeptHarness::Pi => Harness::Pi,
-            KeptHarness::Antigravity => Harness::Antigravity,
-            KeptHarness::Codex => Harness::Codex,
-        }
-    }
-
-    fn of(harness: Harness) -> KeptHarness {
-        match harness {
-            Harness::ClaudeCode => KeptHarness::ClaudeCode,
-            Harness::Pi => KeptHarness::Pi,
-            Harness::Antigravity => KeptHarness::Antigravity,
-            Harness::Codex => KeptHarness::Codex,
         }
     }
 }
@@ -682,21 +635,6 @@ mod tests {
 
     fn spot_at(root: &str, at: &str) -> Spot {
         Spot::in_clone(dir(root), listing(&[at]), Some(tree(at)))
-    }
-
-    #[test]
-    fn each_harness_is_kept_under_a_name_of_its_own_and_read_back() {
-        let mut names = std::collections::BTreeSet::new();
-        for harness in Harness::ALL {
-            let kept = KeptHarness::of(harness);
-            assert_eq!(kept.read(), harness);
-            let name = serde_json::to_string(&kept).unwrap();
-            let read: KeptHarness = serde_json::from_str(&name).unwrap();
-            assert_eq!(read.read(), harness, "{name}");
-            assert!(names.insert(name), "{harness:?}");
-        }
-        assert!(names.contains("\"codex\""), "{names:?}");
-        assert!(names.contains("\"claude-code\""), "{names:?}");
     }
 
     #[test]
@@ -856,7 +794,7 @@ mod tests {
         (projects, _) = projects.changed(top, None, &mut draw).unwrap();
         let worktree = WorktreeId::new(ids[1]);
         let size = super::super::Size::of(80, 24).unwrap();
-        let [shell, vim, agent] = [3, 5, 6].map(|id| ViewId::of(id).unwrap());
+        let [shell, vim, unrun] = [3, 5, 6].map(|id| ViewId::of(id).unwrap());
         let runs = [
             (
                 vim,
@@ -867,11 +805,8 @@ mod tests {
                 },
             ),
             (
-                agent,
-                Runs::Agent {
-                    harness: Harness::ClaudeCode,
-                    session: Session::parse("7c22-ab").unwrap(),
-                },
+                unrun,
+                Runs::Unrun(Line::parse("cargo test").unwrap()),
                 Placed::Beside {
                     at: vim,
                     towards: Towards::Down,
@@ -952,10 +887,7 @@ mod tests {
                         "id": "0000000000000006",
                         "folder": "/w/lune/top",
                         "runs": {
-                          "agent": {
-                            "harness": "claude-code",
-                            "session": "7c22-ab"
-                          }
+                          "unrun": "cargo test"
                         }
                       }
                     }
@@ -1136,6 +1068,24 @@ mod tests {
         assert_eq!(parse(&written(&unrun)), Ok(unrun.clone()));
         let command = parse(&text(r#"{"command": "make test"}"#)).unwrap();
         assert_ne!(command, unrun, "a command run is not a line left unrun");
+    }
+
+    #[test]
+    fn legacy_agent_runs_are_refused() {
+        for version in [15, 16, 17, 18] {
+            let text = format!(
+                r#"{{"version": {version}, "projects": [{{"id": "0000000000000001", "name": "a",
+                "dir": "/a", "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "b",
+                "layout": {{"tabs": [{{"focus": {{"last": "0000000000000003"}},
+                "tree": [{{"terminal": {{"id": "0000000000000003", "folder": "/a",
+                "runs": {{"agent": {{"harness": "claude-code", "session": "7c22-ab"}}}}}}}}]}}]}}}}]}}}}]}}"#
+            );
+            let refused = parse(&text).unwrap_err();
+            assert!(
+                refused.contains("unknown variant `agent`"),
+                "version {version}: {refused}"
+            );
+        }
     }
 
     #[test]

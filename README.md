@@ -33,8 +33,8 @@ and on the others you watch, and what the agent in each terminal is doing.
   `Talk` › `Speak answers` (`Space k s`) on, each answer is read aloud as it
   finishes, without its links and long ids. Talk's agent is told so on every
   turn and answers for listening: short, the most important thing first. A
-  long answer is read up to about 55 seconds, then "the rest is on screen". A
-  key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
+  long answer is cut off after about 55 seconds at normal speed with "the rest
+  is on screen". A key in Talk, or `Alt r`, stops the reading. `Talk` › `Hands-free`
   (`Space k h`) talks back and forth with no keys, whatever view is on screen:
   the lune that reads aloud listens, sends what you said to Talk when you stop,
   closes the mic while Talk works, and listens again once its answer is read.
@@ -74,10 +74,15 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
+  An unattended flow that implements a prompt on a branch without a pull
+  request opens it as a draft, so CI waits for the review, and marks it ready
+  for review once land starts. A draft the flow did not open still pauses land.
   After a merge, luned removes the linked worktree, its local branch and its
-  sidebar row. It keeps changed or occupied worktrees, including those with
-  ignored local files or a terminal running a command.
-  Flows run on `claude`, `pi` and `agy` (not `codex` yet). `[running_flows]`
+  sidebar row, clearing ignored build caches such as `target/` with
+  `CACHEDIR.TAG`, `node_modules`, `.direnv` and Nix `result` links. It keeps
+  changed or occupied worktrees, including those with other ignored local files
+  or a terminal running a command.
+  Flows run on `claude`, `pi`, `agy` and `codex`. `[running_flows]`
   in `config.toml` caps how many run at once on the machine (`machine_max`)
   and in one project (`project_max`); flows past a cap wait, `queued`, and
   start oldest first as running ones end.
@@ -101,8 +106,19 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
-- **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
-  agents), `Tree` and `Ask`, talking to luned over Tailscale.
+- **iPhone app**: The SwiftUI app (`ios/`) talks to luned over Tailscale.
+  `Inbox` puts waiting agents first. `Work` lists projects and worktrees.
+  `Flows` groups flows by state. Tap a flow to open its agent, or swipe left
+  to pause, resume or take over when available. The Inbox and Flows badges
+  count what waits on you. `Usage` shows subscription windows by harness,
+  reset times and session costs. Tap the compose button (`Ask`) on any tab
+  to open Chat. Choose Claude, agy, Codex or Pi for a chat or a new worktree
+  agent. Chat uses the selected CLI’s default model and has no project tools.
+  Switch agents or machines from the title. Use the history menu to return
+  to a recent conversation or open the shared Claude Talk brief. The phone
+  keeps up to 24 recent chats in memory alongside the current one. Each
+  shows up to 100 recent turns, with fewer for long replies. Update luned
+  on the phone’s host and any remote host before using Chat.
 
 ## Install
 
@@ -126,13 +142,18 @@ lune calls these programs when it finds them on the `PATH`:
 | `gh`, logged in | pull requests, issues and their checks |
 | `zoxide` | the folders you work in, to open as projects |
 | `eza` | listing a folder's contents |
-| `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model; no ship runs on `codex` yet) |
+| `claude`, `pi`, `agy`, `codex` | the agents a terminal runs; the one picked last in lune's menu or palette also answers its ask box, writes its briefs and the issues it files (with `agy` or `codex` picked, the ask box that runs lune's commands is `claude`'s, as nothing holds either to them; `codex` answers and writes without your `config.toml`, on its default model) |
 | `ssh` | watching another machine, which needs lune installed there too |
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
 in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
 clone with a folder per worktree, as lune expects of a project with several
 worktrees.
+
+When Lune opens or resumes interactive Codex in a managed worktree, it can
+supply folder trust for that launch. Lune defers to folder trust decisions in
+the local user, selected profile, and system configuration files. When Lune
+supplies trust, Codex 0.177.3 uses its embedded server for the session.
 
 ## Run
 
@@ -146,6 +167,35 @@ lune --help          # every command
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
 terminal.
+
+### Reasoning effort in ship flows
+
+Set `effort` on a stage in `~/.config/lune/config.toml` to choose how much
+reasoning the agent uses. For example, this flow spends more effort on review
+and leaves the harness default in place for CI fixes and rebases during land.
+
+```toml
+[flows.default]
+stages = [
+  { kind = "implement", effort = "medium" },
+  { skills = ["correctness-review", "state-invariants-review"], effort = "high" },
+  "land",
+]
+```
+
+Use `lune start --ship --effort high '#42'` or `lune flow start --effort high`
+to override every stage for one run. `lune flow status` shows the current
+stage's effort. Resuming or retrying a step keeps its original setting, even
+after you edit the configuration.
+
+All four harnesses accept `low`, `medium`, `high`, `xhigh` and `max`. Pi also
+accepts `off` and `minimal`, Antigravity accepts `none`, and Codex accepts
+`none`, `minimal`, `ultra` and `persistent`. Lune checks the harness before
+starting the flow. The chosen model may support fewer levels.
+
+Update luned before using stage effort, including on remote machines. Older
+daemons reject starts with `--effort` as missing the flow entry and cannot
+read stages saved with an explicit effort.
 
 ### Modes
 
@@ -167,6 +217,50 @@ Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 second `Esc` within 300 ms goes to the view you just left and puts you back in
 Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
 
+### Single-key shortcuts
+
+To change the Normal-mode shortcuts, set `single_key_shortcuts` in
+`$XDG_CONFIG_HOME/lune/config.toml` (usually `~/.config/lune/config.toml`)
+and restart lune.
+
+```toml
+[keys]
+single_key_shortcuts = "alt"
+```
+
+- `"enabled"` is the default. The keys below work as written.
+- `"disabled"` turns off sidebar character shortcuts, flash jump, the dashboard
+  help shortcut and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`,
+  `Esc`, the `Space` menu or the command palette. Click **Keys** in the sidebar
+  or press `Space ?` there to see the available bindings.
+- `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
+  chord. Use `Alt f` to filter projects and `Alt m` to toggle unread so that
+  `Alt p` and `Alt u` remain available for reading aloud.
+
+Text entry, menu choices and keys specific to the focused component, such as
+scrollback navigation and review commands, keep their usual bindings. An
+invalid setting shows a warning and leaves single-key shortcuts enabled.
+
+### Reading aloud
+
+Use `Alt u` to read a selection or the brief. During a reading, `Alt u` pauses
+and resumes it. The **Voice** menu (`Space v`) and **Voice** in `Cmd+K` also
+control Talk answers and anything queued with `lune say`.
+
+| Command | Menu keys | Normal mode shortcut |
+| --- | --- | --- |
+| Read aloud | `Space v r` | `Alt u` (also in Insert) |
+| Pause or resume reading | `Space v p` | `Alt p` |
+| Stop reading | `Space v s` | `Alt Shift u` |
+| Read faster | `Space v f` | |
+| Read slower | `Space v l` | |
+| Normal reading speed | `Space v n` | |
+
+Pause keeps your place and closes the hands-free mic until you resume or
+stop. Stop clears the queue. Speed changes in steps of 0.25× from 0.75× to
+2× without changing pitch. The new speed applies during the current reading
+and lune remembers it after a restart.
+
 ### Navigation and selection
 
 In Normal, `Ctrl w h/j/k/l` and `Ctrl h/j/k/l` move between views and the
@@ -179,6 +273,10 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
 rows, `y y` yanks the row's link (its pull request's, else its issue's) over
 OSC52, and `?` lists every key.
+
+Press `d d` on a sidebar view or worktree to close it. You can also press
+`d d` in a sleeping agent’s pane to close it without waking the agent.
+Closing the last view of a Git worktree removes its row from the sidebar.
 
 A strip of tabs under the sidebar's title splits it into sections: **Work**
 (the tree of machines, projects, worktrees and views), **Flows** (every flow on
@@ -234,11 +332,12 @@ the next one (the one before when it was last). `Layout` › `Show as tabs` puts
 each view in a tab of its own, and `Show as panes` gathers them all into one
 tab.
 
-Notices pop up as toasts in the top-right corner of the views. Info fades after
-3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or
-`Log` › `Dismiss notice`) dismisses the newest sooner. `Log` › `Open` shows
-every notice of this lune, faded ones too, newest first, and `Log` › `Yank`
-copies the one under the cursor, or the whole log when the window is closed.
+The status bar shows the newest notice and counts other active notices.
+Info fades after 3 seconds, warnings after 10 and errors after 15. Press `x`
+in the sidebar or choose `Log` › `Dismiss notice` to dismiss the newest sooner.
+`Log` › `Open` shows the full text of recent notices, including faded ones,
+newest first. `Log` › `Yank` copies the one under the cursor, or the whole log
+when the window is closed.
 
 ### The menu bar and system tray
 
@@ -254,6 +353,15 @@ or view and raises its window (or opens Ghostty on a new lune). See
 commands, and is the best tour of what they do.
 
 ## Develop
+
+Garimpo runs the pull request checks. For a contribution from a fork, a
+maintainer needs to review the changes, push them to a branch in this
+repository, and open a pull request from that branch so Garimpo can run.
+Garimpo skips drafts. If you mark a draft ready for review and the check
+is missing, push another commit or close and reopen the pull request.
+The merge requires a passing `garimpo / all`. GitHub Actions builds for ARM
+and macOS, checks the iOS app when its inputs change, and builds the release
+on pushes to `main`.
 
 ```sh
 nix develop          # the pinned toolchain, and `dev`

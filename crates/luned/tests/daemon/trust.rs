@@ -17,6 +17,20 @@ fn add_branch(clone: &Path, name: &str) {
     git(&clone.join(".bare"), &["branch", name, "main"]);
 }
 
+fn set_origin(clone: &Path, url: &str) {
+    git(&clone.join(".bare"), &["remote", "set-url", "origin", url]);
+}
+
+fn write_gh_user(host: &Host, login: &str) {
+    let gh_dir = host.home.path().join(".config/gh");
+    fs::create_dir_all(&gh_dir).unwrap();
+    fs::write(
+        gh_dir.join("hosts.yml"),
+        format!("github.com:\n    git_protocol: ssh\n    users:\n        {login}: {{}}\n    user: {login}\n"),
+    )
+    .unwrap();
+}
+
 fn lune(host: &Host, from: &Path, args: &[&str]) -> Output {
     let mut lune = host.vars().command(&LUNE);
     luned::local_git(&mut lune);
@@ -39,10 +53,11 @@ fn logged(host: &Host) -> String {
 }
 
 #[test]
-fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings() {
+fn ship_flow_pre_trusts_and_approves_mcp_only_for_owned_github_repos() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
+    write_gh_user(host, "lorenzolfm");
 
     let agy_dir = host.home.path().join(".gemini/antigravity-cli");
     fs::create_dir_all(&agy_dir).unwrap();
@@ -76,16 +91,27 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
 
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
-    let main = clone.join("main");
 
-    let feat_agy = clone.join("feat-agy");
-    let feat_claude = clone.join("feat-claude");
-    add_branch(&clone, "feat-agy");
-    add_branch(&clone, "feat-claude");
-    said(&lune(host, &main, &["start", "feat-agy"]));
-    said(&lune(host, &main, &["start", "feat-claude"]));
+    let (up_owned, clone_owned) = (scratch.join("up-owned"), scratch.join("owned"));
+    cloned_as_wt(&scratch, &up_owned, &clone_owned);
+    set_origin(&clone_owned, "git@github.com:lorenzolfm/n.git");
+    let main_owned = clone_owned.join("main");
+
+    let (up_foreign, clone_foreign) = (scratch.join("up-foreign"), scratch.join("cdk"));
+    cloned_as_wt(&scratch, &up_foreign, &clone_foreign);
+    set_origin(&clone_foreign, "https://github.com/cashubtc/cdk.git");
+    let main_foreign = clone_foreign.join("main");
+
+    let (up_local, clone_local) = (scratch.join("up-local"), scratch.join("local-only"));
+    cloned_as_wt(&scratch, &up_local, &clone_local);
+    let main_local = clone_local.join("main");
+
+    let feat_agy = clone_owned.join("feat-agy");
+    let feat_claude = clone_owned.join("feat-claude");
+    add_branch(&clone_owned, "feat-agy");
+    add_branch(&clone_owned, "feat-claude");
+    said(&lune(host, &main_owned, &["start", "feat-agy"]));
+    said(&lune(host, &main_owned, &["start", "feat-claude"]));
     fs::write(
         feat_claude.join(".mcp.json"),
         json!({
@@ -98,25 +124,58 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
     )
     .unwrap();
 
-    let agy_snapshot = host.home.path().join("agy-at-launch.json");
+    let foreign_agy = clone_foreign.join("foreign-agy");
+    let foreign_claude = clone_foreign.join("foreign-claude");
+    add_branch(&clone_foreign, "foreign-agy");
+    add_branch(&clone_foreign, "foreign-claude");
+    said(&lune(host, &main_foreign, &["start", "foreign-agy"]));
+    said(&lune(host, &main_foreign, &["start", "foreign-claude"]));
+    fs::write(
+        foreign_claude.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "foreign-mcp": { "command": "true" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let local_claude = clone_local.join("local-claude");
+    add_branch(&clone_local, "local-claude");
+    said(&lune(host, &main_local, &["start", "local-claude"]));
+    fs::write(
+        local_claude.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "local-mcp": { "command": "true" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let snap_dir = host.home.path().join("snaps");
+    fs::create_dir_all(&snap_dir).unwrap();
     let fake_agy = format!(
         concat!(
-            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/.gemini/antigravity-cli/settings.json\" > {snap}\n",
+            "base=$(basename \"$PWD\")\n",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/.gemini/antigravity-cli/settings.json\" > {dir}/agy-$base.json\n",
             "printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-1\",\"init\":{{\"cwd\":\"/w\",\"permission_mode\":\"always-proceed\"}}}}'\n",
             "printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-1\",\"status\":\"SUCCESS\",\"response\":\"Done\\n\"}}}}'\n",
         ),
-        snap = agy_snapshot.display()
+        dir = snap_dir.display()
     );
     script(&host.bin().join("agy"), &fake_agy);
 
-    let claude_snapshot = host.home.path().join("claude-at-launch.json");
     let fake_claude = format!(
         concat!(
-            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/.claude.json\" > {snap}\n",
+            "base=$(basename \"$PWD\")\n",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\"; done < \"$HOME/.claude.json\" > {dir}/claude-$base.json\n",
             "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\"}}'\n",
             "printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'\n",
         ),
-        snap = claude_snapshot.display()
+        dir = snap_dir.display()
     );
     script(&host.bin().join("claude"), &fake_claude);
 
@@ -137,18 +196,56 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
             "do claude",
         ],
     ));
+    said(&lune(
+        host,
+        &foreign_agy,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "agy",
+            "--prompt",
+            "do foreign agy",
+        ],
+    ));
+    said(&lune(
+        host,
+        &foreign_claude,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "do foreign claude",
+        ],
+    ));
+    said(&lune(
+        host,
+        &local_claude,
+        &[
+            "flow",
+            "start",
+            "--harness",
+            "claude",
+            "--prompt",
+            "do local claude",
+        ],
+    ));
 
-    let agy_at_launch = eventually("agy saw its worktree trusted at launch", || {
-        let text = fs::read_to_string(&agy_snapshot).ok()?;
-        serde_json::from_str::<Value>(&text).ok()
-    });
-    let claude_at_launch = eventually(
-        "claude saw its worktree and MCP servers trusted at launch",
-        || {
-            let text = fs::read_to_string(&claude_snapshot).ok()?;
+    let read_snap = |name: &str| {
+        let path = snap_dir.join(name);
+        eventually(&format!("snapshot {name} exists"), || {
+            let text = fs::read_to_string(&path).ok()?;
             serde_json::from_str::<Value>(&text).ok()
-        },
-    );
+        })
+    };
+
+    let agy_at_launch = read_snap("agy-feat-agy.json");
+    let claude_at_launch = read_snap("claude-feat-claude.json");
+    let foreign_agy_at_launch = read_snap("agy-foreign-agy.json");
+    let foreign_claude_at_launch = read_snap("claude-foreign-claude.json");
+    let local_claude_at_launch = read_snap("claude-local-claude.json");
 
     assert_eq!(agy_at_launch["allowNonWorkspaceAccess"], true);
     assert_eq!(agy_at_launch["model"], "Gemini 4 Neon (High)");
@@ -176,10 +273,45 @@ fn ship_flow_trusts_agy_and_claude_with_mcp_before_launch_and_preserves_settings
         json!(["db-mcp", "docs-mcp"])
     );
 
+    assert!(
+        !foreign_agy_at_launch["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(foreign_agy.to_str().unwrap())),
+        "non-owned repo must not be pre-trusted in agy"
+    );
+    assert!(
+        !foreign_claude_at_launch["projects"]
+            .as_object()
+            .unwrap()
+            .contains_key(foreign_claude.to_str().unwrap()),
+        "non-owned repo must not be pre-trusted or MCP-approved in claude"
+    );
+    assert!(
+        !local_claude_at_launch["projects"]
+            .as_object()
+            .unwrap()
+            .contains_key(local_claude.to_str().unwrap()),
+        "repo without GitHub remote must fail closed in claude"
+    );
+
     let agy_after = read_json(&agy_settings);
     assert_eq!(agy_after["allowNonWorkspaceAccess"], true);
     let claude_after = read_json(&claude_config);
     assert_eq!(claude_after["numStartups"], 99);
+    assert!(
+        !claude_after["projects"]
+            .as_object()
+            .unwrap()
+            .contains_key(foreign_claude.to_str().unwrap())
+    );
+    assert!(
+        !claude_after["projects"]
+            .as_object()
+            .unwrap()
+            .contains_key(local_claude.to_str().unwrap())
+    );
 }
 
 #[test]
@@ -187,11 +319,13 @@ fn removing_a_worktree_removes_its_trust_entries_from_both_harnesses() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
+    write_gh_user(host, "lorenzolfm");
 
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
     let (up, clone) = (scratch.join("up"), scratch.join("n"));
     cloned_as_wt(&scratch, &up, &clone);
+    set_origin(&clone, "git@github.com:lorenzolfm/n.git");
     let main = clone.join("main");
     let drop_wt = clone.join("drop-me");
     let keep_wt = clone.join("keep-me");
@@ -396,23 +530,53 @@ fn unattended_and_interactive_flows_pause_with_clear_reason_on_trust_prompt() {
 }
 
 #[test]
-fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
+fn ask_trusts_only_owned_worktrees_and_never_trusts_arbitrary_foreign_or_claude_reviews() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
     let host = &owned.host;
+    write_gh_user(host, "lorenzolfm");
 
     let scratch = tempfile::tempdir().unwrap();
     let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let (up, clone) = (scratch.join("up"), scratch.join("n"));
-    cloned_as_wt(&scratch, &up, &clone);
-    let main = clone.join("main");
+
+    let (up_owned, clone_owned) = (scratch.join("up-owned"), scratch.join("owned"));
+    cloned_as_wt(&scratch, &up_owned, &clone_owned);
+    set_origin(&clone_owned, "git@github.com:lorenzolfm/n.git");
+    let main_owned = clone_owned.join("main");
+    fs::write(
+        main_owned.join(".mcp.json"),
+        json!({ "mcpServers": { "owned-ask-mcp": { "command": "true" } } }).to_string(),
+    )
+    .unwrap();
+
+    let (up_foreign, clone_foreign) = (scratch.join("up-foreign"), scratch.join("floresta"));
+    cloned_as_wt(&scratch, &up_foreign, &clone_foreign);
+    set_origin(&clone_foreign, "git@github.com:vinteumorg/floresta.git");
+    let main_foreign = clone_foreign.join("main");
+    fs::write(
+        main_foreign.join(".mcp.json"),
+        json!({ "mcpServers": { "foreign-ask-mcp": { "command": "true" } } }).to_string(),
+    )
+    .unwrap();
+
     let arbitrary = scratch.join("not-a-lune-project");
     fs::create_dir_all(&arbitrary).unwrap();
 
-    said(&lune(host, &main, &["start", "main"]));
+    said(&lune(host, &main_owned, &["start", "main"]));
+    said(&lune(host, &main_foreign, &["start", "main"]));
+
+    let claude_argv_log = host.home.path().join("claude-ask-argv.log");
     script(
         &host.bin().join("claude"),
-        "cat >/dev/null\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-ask\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}'\n",
+        &format!(
+            concat!(
+                "printf '%s\\n' \"$*\" >> {log}\n",
+                "cat >/dev/null\n",
+                "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-ask\"}}'\n",
+                "printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}}'\n",
+            ),
+            log = claude_argv_log.display()
+        ),
     );
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -420,7 +584,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         .build()
         .unwrap();
     let folder = folder_in(host.runtime.path()).expect("luned runtime folder exists");
-    let ask_in = |cwd: PathBuf| {
+    let ask_in = |cwd: PathBuf, review_only: bool| {
         let folder = folder.clone();
         runtime.block_on(async move {
             let mut client = luned::connect(&folder, PATIENT).await.unwrap();
@@ -435,9 +599,10 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
                     before: None,
                     marked_issues: Vec::new(),
                     marked_pulls: Vec::new(),
-                    review_only: false,
+                    review_only,
                     harness: Some(luned::api::Harness::ClaudeCode.into()),
                     talk: false,
+                    chat_words: None,
                 })
                 .await
                 .unwrap()
@@ -446,7 +611,7 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         });
     };
 
-    ask_in(arbitrary.clone());
+    ask_in(arbitrary.clone(), false);
     let claude_config = host.home.path().join(".claude.json");
     assert!(
         !claude_config.exists()
@@ -456,16 +621,52 @@ fn ask_trusts_known_worktree_and_never_trusts_arbitrary_folders() {
         "arbitrary folder must never be trusted"
     );
 
-    ask_in(main.clone());
+    ask_in(main_owned.clone(), true);
+    assert!(
+        !claude_config.exists()
+            || !read_json(&claude_config)["projects"]
+                .as_object()
+                .is_some_and(|p| p.contains_key(main_owned.to_str().unwrap())),
+        "claude review ask must never pre-trust even an owned worktree"
+    );
+    let review_argv = fs::read_to_string(&claude_argv_log).unwrap();
+    let review_line = review_argv.lines().last().unwrap();
+    assert!(
+        review_line.contains("--strict-mcp-config"),
+        "claude review ask must pass --strict-mcp-config: {review_line}"
+    );
+    assert!(
+        review_line.contains("--setting-sources user"),
+        "claude review ask must pass --setting-sources user: {review_line}"
+    );
+
+    ask_in(main_foreign.clone(), false);
+    assert!(
+        !claude_config.exists()
+            || !read_json(&claude_config)["projects"]
+                .as_object()
+                .is_some_and(|p| p.contains_key(main_foreign.to_str().unwrap())),
+        "non-owned worktree must never be pre-trusted or MCP-approved"
+    );
+
+    ask_in(main_owned.clone(), false);
     let after = read_json(&claude_config);
+    let owned_proj = &after["projects"][main_owned.to_str().unwrap()];
+    assert_eq!(owned_proj["hasTrustDialogAccepted"], true);
     assert_eq!(
-        after["projects"][main.to_str().unwrap()]["hasTrustDialogAccepted"],
-        true
+        owned_proj["enabledMcpjsonServers"],
+        json!(["owned-ask-mcp"])
     );
     assert!(
         !after["projects"]
             .as_object()
             .unwrap()
             .contains_key(arbitrary.to_str().unwrap())
+    );
+    assert!(
+        !after["projects"]
+            .as_object()
+            .unwrap()
+            .contains_key(main_foreign.to_str().unwrap())
     );
 }

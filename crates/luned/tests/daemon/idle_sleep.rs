@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::projects::Opens;
-use lune_waits::{Patience, eventually};
-use luned::api::change_projects_request::{AddProject, Change, SleepView, WakeView};
+use lune_waits::{Patience, eventually, eventually_or_stalled};
+use luned::api::change_projects_request::{AddProject, Change, CloseView, SleepView, WakeView};
 use luned::api::show_request::{self, Event, Hello, Size, open};
 use luned::api::show_response::{self, Laid, view::Found};
 use luned::api::{
@@ -20,6 +20,7 @@ use crate::agents::file_of_pid;
 use crate::host::{Host, PATIENT, folder_in};
 use crate::own::Owned;
 use crate::projects::asked;
+use crate::starts::{NORMAL, UNSHOWN, Window, in_sidebar, mode, projects_of, shown, work_in};
 
 const CLAUDE_UUID: &str = "015d3962-6f9e-45c3-92bc-c7cef5068215";
 const AGY_UUID: &str = "9c696c75-660f-4097-934f-e1cc290e4bd1";
@@ -633,17 +634,11 @@ fn agy_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
     assert_eq!(got, format!("--resume\0{AGY_UUID}\0--model\0gemini"));
 }
 
-#[test]
-fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
-    let owned = Owned::new();
-    reload_config(&owned, "[sleep]\nafter_secs = 1\n");
-
+fn install_codex(owned: &Owned) -> PathBuf {
     let locks = owned.host.home.path().join(".codex/thread-writer-locks");
     fs::create_dir_all(&locks).unwrap();
     let lock = locks.join(format!("{CODEX_UUID}.lock"));
 
-    let work = owned.host.home.path().join("work");
-    fs::create_dir_all(&work).unwrap();
     let resumed_args = owned.host.home.path().join("codex_resumed_args");
 
     let node = installed_node();
@@ -653,7 +648,7 @@ fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
         "#!{node}\n\
          import fs from 'node:fs';\n\
          const args = process.argv.slice(2);\n\
-         if (args[0] === 'resume') {{\n\
+         if (args.includes('resume')) {{\n\
            fs.writeFileSync('{resumed}.tmp', args.join('\\0'));\n\
            fs.renameSync('{resumed}.tmp', '{resumed}');\n\
          }} else {{\n\
@@ -669,17 +664,117 @@ fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
     fs::write(&fake_codex, codex_js).unwrap();
     fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
 
+    resumed_args
+}
+
+fn wait_for_codex_resume(owned: &Owned, key: TerminalKey) {
+    eventually("codex resume record saved", || {
+        let listed = list_resume(owned, Some(key.id));
+        let rec = listed.terminals.first()?.records.first()?;
+        (trusted_rule(rec) == Some("codex") && is_saved(rec)).then_some(())
+    });
+}
+
+#[derive(Clone, Copy)]
+enum CloseFrom {
+    FoldedWorktree,
+    SidebarView,
+    Pane,
+}
+
+fn close_sleeping_worktree(from: CloseFrom) {
+    let owned = Owned::new();
+    let resumed_args = install_codex(&owned);
+    let dir = work_in(&owned, "work");
+    let mut window = Window::open(&owned.host, &dir, &[]);
+    window.seated("work/main");
+    let work = eventually("first terminal opens", || shown(&owned, &dir.path));
+    let [terminal] = work.terminals.as_slice() else {
+        panic!("the worktree starts with a single terminal");
+    };
+    let Some(terminal::Found::Key(key)) = terminal.found else {
+        panic!("the first terminal is live");
+    };
+    window.send("codex --model o3\r");
+    wait_for_codex_resume(&owned, key);
+    let sidebar = matches!(from, CloseFrom::FoldedWorktree | CloseFrom::SidebarView);
+    if sidebar {
+        window.send(NORMAL);
+        window.spot_of(&mode("NORMAL"));
+    }
+    asked(
+        &owned.host,
+        Change::SleepView(SleepView { view: terminal.id }),
+    )
+    .unwrap();
+    window.spot_of("sleeping (codex)");
+    eventually("the agent is asleep", || {
+        mux_has_no_terminals(&owned).then_some(())
+    });
+
+    if sidebar {
+        eventually_or_stalled(
+            "the sleeping Codex row appears in the sidebar",
+            || {
+                window.screen().iter().find_map(|line| {
+                    let row = in_sidebar(line);
+                    (row.contains('☾') && row.contains("codex")).then_some(())
+                })
+            },
+            || window.screen().join("\n"),
+        );
+    }
+    window.send(match from {
+        CloseFrom::FoldedWorktree => "Ghdd",
+        CloseFrom::SidebarView => "Gdd",
+        CloseFrom::Pane => "dd",
+    });
+    eventually_or_stalled(
+        "the sleeping worktree closes",
+        || {
+            let projects = projects_of(&owned);
+            let project = projects.first()?;
+            (project.worktrees()?.is_empty() && window.shows(UNSHOWN)).then_some(())
+        },
+        || window.screen().join("\n"),
+    );
+    assert!(
+        !resumed_args.try_exists().unwrap(),
+        "closing must not wake the agent"
+    );
+}
+
+#[test]
+fn d_d_closes_a_folded_worktree_with_a_sleeping_agent() {
+    close_sleeping_worktree(CloseFrom::FoldedWorktree);
+}
+
+#[test]
+fn d_d_closes_a_worktree_from_its_only_sleeping_view() {
+    close_sleeping_worktree(CloseFrom::SidebarView);
+}
+
+#[test]
+fn d_d_closes_the_focused_sleeping_pane() {
+    close_sleeping_worktree(CloseFrom::Pane);
+}
+
+#[test]
+fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
+    let owned = Owned::new();
+    reload_config(&owned, "[sleep]\nafter_secs = 1\n");
+
+    let work = owned.host.home.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let resumed_args = install_codex(&owned);
+
     let wt = open_worktree(&owned, &work);
     let mut shown = Shown::new(&owned.host, &owned.runtime, wt);
     let (view_id, key) = shown.open_shell();
 
     run_in_shell(&owned, key, "codex --last --model o3 --full-auto");
 
-    eventually("codex resume record saved", || {
-        let listed = list_resume(&owned, Some(key.id));
-        let rec = listed.terminals.first()?.records.first()?;
-        (trusted_rule(rec) == Some("codex") && is_saved(rec)).then_some(())
-    });
+    wait_for_codex_resume(&owned, key);
 
     shown.close();
 
@@ -701,7 +796,10 @@ fn codex_auto_sleeps_when_out_of_view_and_wakes_with_resume_flags() {
     });
     assert_eq!(
         got,
-        format!("resume\0{CODEX_UUID}\0--model\0o3\0--full-auto")
+        format!(
+            "-c=projects={{{}={{trust_level=\"trusted\"}}}}\0resume\0{CODEX_UUID}\0--model\0o3\0--full-auto",
+            serde_json::to_string(fs::canonicalize(&work).unwrap().to_str().unwrap()).unwrap()
+        )
     );
 }
 
@@ -802,6 +900,15 @@ fn manual_sleep_persists_across_daemon_restart_and_wakes_on_command() {
     );
 
     asked(&owned.host, Change::WakeView(WakeView { view: view_id })).unwrap();
+    let stale = asked(
+        &owned.host,
+        Change::CloseView(CloseView {
+            terminal: None,
+            view: Some(view_id),
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::InvalidArgument, "{stale:?}");
     let got = eventually("manual wake runs resume command", || {
         fs::read_to_string(&resumed_args).ok()
     });
