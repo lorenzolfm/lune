@@ -11,7 +11,19 @@ private enum Seeing {
     case shown(TerminalGrid, through: TerminalView)
     case paused(TerminalGrid)
     case closed
-    case ended(String)
+    case ended(String, last: TerminalGrid?)
+
+    var grid: TerminalGrid? {
+        switch self {
+        case .shown(let grid, _), .paused(let grid): grid
+        case .ended(_, let last): last
+        case .opening, .closed: nil
+        }
+    }
+
+    var isEnded: Bool {
+        if case .ended = self { true } else { false }
+    }
 
     mutating func apply(_ delta: GridDelta, from view: TerminalView) {
         guard case .shown(var grid, let shownBy) = self, shownBy === view else {
@@ -91,6 +103,10 @@ struct TerminalPage: View {
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
+    private var hostReached: Bool {
+        luned.isReached(for: place.terminal)
+    }
+
     private var font: TerminalFont {
         TerminalFont(dynamicTypeSize: dynamicTypeSize)
     }
@@ -111,32 +127,7 @@ struct TerminalPage: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .top) {
-                VStack(spacing: 0) {
-                    if let failed {
-                        ErrorBanner(failed) {
-                            self.failed = nil
-                        }
-                    }
-                    if let notice = sizeMode.notice {
-                        HStack {
-                            Text(notice)
-                                .font(.caption)
-                                .foregroundStyle(Palette.mute)
-                            Spacer()
-                            Button {
-                                sizeMode = .wantPhone
-                            } label: {
-                                Text("Fit phone")
-                                    .font(.caption.bold())
-                                    .touchTarget()
-                            }
-                        }
-                        .padding(.horizontal)
-                        .background(Palette.surface)
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top) { topBanner }
             .safeAreaInset(edge: .bottom) {
                 if case .shown(_, let view) = seeing {
                     KeyBar(
@@ -150,6 +141,11 @@ struct TerminalPage: View {
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
+            }
+            .onChange(of: hostReached) { wasReached, isReached in
+                if !wasReached, isReached, phase == .active, seeing.isEnded {
+                    retry()
+                }
             }
             .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
             .task(
@@ -169,7 +165,7 @@ struct TerminalPage: View {
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, input: input(into: view))
-        case .paused(let grid):
+        case .paused(let grid), .ended(_, let grid?):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
@@ -178,18 +174,65 @@ struct TerminalPage: View {
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
                 description: Text("Its program ended, or the desktop closed it."))
-        case .ended(let why):
+        case .ended(let why, nil):
             ContentUnavailableView {
                 Label("The terminal is not shown", systemImage: "terminal")
             } description: {
                 Text(why)
             } actions: {
-                Button("Retry") {
-                    sizeMode = sizeMode.retried
-                    opens += 1
-                }
+                Button("Retry", action: retry)
             }
         }
+    }
+
+    @ViewBuilder
+    private var topBanner: some View {
+        VStack(spacing: 0) {
+            if let failed {
+                ErrorBanner(failed) { self.failed = nil }
+            }
+            if case .ended(let why, .some) = seeing {
+                HStack(spacing: 8) {
+                    Label(why, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(Palette.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Disconnected: \(why)")
+                    Button(action: retry) {
+                        Text("Retry").font(.caption.bold()).touchTarget()
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 4)
+                .background(Palette.surface)
+            }
+            if let notice = sizeMode.notice {
+                HStack {
+                    Text(notice).font(.caption).foregroundStyle(Palette.mute)
+                    Spacer()
+                    Button {
+                        sizeMode = .wantPhone
+                    } label: {
+                        Text("Fit phone").font(.caption.bold()).touchTarget()
+                    }
+                }
+                .padding(.horizontal)
+                .background(Palette.surface)
+            }
+        }
+    }
+}
+
+extension TerminalPage {
+    private func retry() {
+        if seeing.grid == nil {
+            seeing = .opening
+        }
+        sizeMode = sizeMode.retried
+        opens += 1
     }
 
     private func holdSize() async {
@@ -266,7 +309,7 @@ struct TerminalPage: View {
         do {
             view = try luned.terminal(place.terminal)
         } catch {
-            seeing = .ended(reason(error))
+            seeing = .ended(reason(error), last: seeing.grid)
             return
         }
         failed = nil
@@ -290,7 +333,7 @@ struct TerminalPage: View {
                 seeing = .closed
                 return
             case .lost(let why), .refused(let why):
-                seeing = .ended(why)
+                seeing = .ended(why, last: seeing.grid)
                 return
             }
         }
@@ -299,6 +342,7 @@ struct TerminalPage: View {
     private func input(into view: TerminalView) -> TerminalInput {
         TerminalInput(
             typed: { type($0, into: view) },
+            pasted: { paste($0, into: view) },
             deleted: { press(.backspace, into: view) },
             scroll: { back in said { try view.scroll(back: back) } },
             keystrokes: keystrokes)
@@ -306,6 +350,12 @@ struct TerminalPage: View {
 
     private func type(_ text: String, into view: TerminalView) {
         send { try view.typed(text: text, ctrl: ctrl) }
+    }
+
+    private func paste(_ text: String, into view: TerminalView) {
+        if said({ try view.typed(text: text, ctrl: false) }) {
+            keystrokes &+= 1
+        }
     }
 
     private func press(_ key: KeyName, into view: TerminalView) {

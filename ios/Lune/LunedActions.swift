@@ -114,4 +114,10 @@ extension Luned {
         let (core, far) = try route(to: terminal.machine())
         return core.holdSize(on: far, terminal: terminal, size: size)
     }
+
+    func isReached(for terminal: TerminalKey) -> Bool {
+        let machine = terminal.machine()
+        let host = model?.machines.first { $0.name == machine }?.at.via ?? machine
+        return reaches.first { $0.host == host }?.reached.isReached == true
+    }
 }

@@ -96,9 +96,18 @@ struct KeyBar: View {
                         key(symbol) { type(symbol.face) }
                     }
                 }
-                .padding(.horizontal, 4)
+                .padding(.leading, 4)
+                .padding(.trailing, 16)
             }
             .scrollIndicatorsFlash(onAppear: true)
+            .overlay(alignment: .trailing) {
+                LinearGradient(
+                    colors: [Palette.surface.opacity(0), Palette.surface],
+                    startPoint: .leading, endPoint: .trailing
+                )
+                .frame(width: 16)
+                .allowsHitTesting(false)
+            }
             Divider()
                 .frame(height: dividerHeight)
             Button {
