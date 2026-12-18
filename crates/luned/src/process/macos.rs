@@ -44,19 +44,22 @@ fn start_at(seconds: u64) -> Option<Start> {
     Start::spelled(lstart(i64::try_from(seconds).ok()?))
 }
 
-#[must_use]
-pub fn start(pid: u32) -> Option<Start> {
+fn start_seconds(pid: u32) -> Option<u64> {
     let native = Pid::from_raw(i32::try_from(pid).ok()?)?;
     match bsd_info_including_zombie(native) {
-        Ok(Some(bsd)) if bsd.pbi_status != libc::SZOMB => start_at(bsd.pbi_start_tvsec),
+        Ok(Some(bsd)) if bsd.pbi_status != libc::SZOMB => Some(bsd.pbi_start_tvsec),
         Err(ProcessStateError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let seconds = with(pid, ProcessRefreshKind::nothing(), |process| {
+            with(pid, ProcessRefreshKind::nothing(), |process| {
                 process.user_id().is_none().then(|| process.start_time())
-            })??;
-            start_at(seconds)
+            })?
         }
         Ok(_) | Err(_) => None,
     }
+}
+
+#[must_use]
+pub fn start(pid: u32) -> Option<Start> {
+    start_at(start_seconds(pid)?)
 }
 
 #[must_use]
@@ -74,7 +77,7 @@ pub fn cpu_spent(pid: AgentPid) -> Option<CpuSpent> {
 
 #[must_use]
 pub fn started(pid: u32) -> Option<SystemTime> {
-    let secs = bsd_info(pid)?.pbi_start_tvsec;
+    let secs = start_seconds(pid)?;
     UNIX_EPOCH.checked_add(Duration::from_secs(secs.checked_add(1)?))
 }
 
