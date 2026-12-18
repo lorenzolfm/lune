@@ -455,7 +455,7 @@ unsafe extern "C-unwind" fn input_proc(
     }
     let input_guard = ctx.shared.input.load();
     if let Some(slot) = input_guard.as_ref() {
-        slot.ring.push_slice(&ctx.scratch[..rendered]);
+        slot.ring.push(&ctx.scratch[..rendered]);
     }
     0
 }

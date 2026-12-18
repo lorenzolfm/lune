@@ -1763,7 +1763,6 @@ dependencies = [
  "alsa",
  "arc-swap",
  "cpal",
- "crossbeam-queue",
  "libsonic",
  "objc2-audio-toolbox",
  "objc2-core-audio-types",

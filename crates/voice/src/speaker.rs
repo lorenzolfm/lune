@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,17 +8,15 @@ use cpal::{
     Device, ErrorKind, FromSample, Sample as _, SampleFormat, SizedSample, Stream,
     SupportedStreamConfig,
 };
-use crossbeam_queue::ArrayQueue;
 
 use crate::echo::{CpalGuard, Echo, PlaybackMeter};
+use crate::ring::Ring;
 
 const LOOK: Duration = Duration::from_millis(10);
 
 const STALLED: Duration = Duration::from_secs(5);
 
-const DEFAULT_PLAYBACK_CAPACITY: usize = 131_072;
-
-const DEFAULT_SCRATCH_CAPACITY: usize = 4_096;
+const PLAYBACK_SAMPLES: usize = 131_072;
 
 #[derive(Clone, Debug, Default)]
 pub struct Quiet {
@@ -58,88 +56,41 @@ impl Quiet {
 
 #[derive(Debug)]
 pub(crate) struct Feed {
-    samples: ArrayQueue<f32>,
+    samples: Ring,
     taken: AtomicU64,
     callback_samples_max: AtomicU64,
-    has_failed: AtomicBool,
-    pub(crate) failed: Mutex<Option<String>>,
-    waiter_sleeping: AtomicBool,
-    wake_lock: Mutex<()>,
-    wake_cond: Condvar,
-}
-
-impl Default for Feed {
-    fn default() -> Self {
-        Self::with_capacity(DEFAULT_PLAYBACK_CAPACITY)
-    }
+    failed: Mutex<Option<String>>,
 }
 
 impl Feed {
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
+    fn new(channels: u16) -> Self {
+        Self::holding(PLAYBACK_SAMPLES, channels)
+    }
+
+    fn holding(samples: usize, channels: u16) -> Self {
         Self {
-            samples: ArrayQueue::new(capacity.max(1)),
+            samples: Ring::new(samples, channels),
             taken: AtomicU64::new(0),
             callback_samples_max: AtomicU64::new(0),
-            has_failed: AtomicBool::new(false),
             failed: Mutex::new(None),
-            waiter_sleeping: AtomicBool::new(false),
-            wake_lock: Mutex::new(()),
-            wake_cond: Condvar::new(),
         }
     }
 
-    pub(crate) fn push_sample(&self, sample: f32) -> Result<(), f32> {
-        self.samples.push(sample)
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    pub(crate) fn record_failure(&self, why: String) {
-        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
-        self.has_failed.store(true, Ordering::Release);
-        self.wake_cond.notify_one();
-    }
-
-    pub(crate) fn take_failure(&self) -> Option<String> {
-        if !self.has_failed.load(Ordering::Acquire) {
-            return None;
+    fn pour(
+        &self,
+        samples: &[f32],
+        mut drained: impl FnMut() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let mut left = samples;
+        loop {
+            left = &left[self.samples.push(left, |sample| sample)..];
+            if left.is_empty() {
+                return Ok(true);
+            }
+            if !drained()? {
+                return Ok(false);
+            }
         }
-        self.failed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-
-    fn wait_for_change(&self, quiet: &Quiet, held: bool, ahead_samples: u64) {
-        let guard = self
-            .wake_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.waiter_sleeping.store(true, Ordering::SeqCst);
-        let still_waiting = !self.has_failed.load(Ordering::Acquire)
-            && quiet.playback() != Playback::Cut
-            && (held || self.samples.len() as u64 > ahead_samples);
-        if still_waiting {
-            let _ = self.wake_cond.wait_timeout(guard, LOOK);
-        }
-        self.waiter_sleeping.store(false, Ordering::Release);
-    }
-
-    fn wait_for_space(&self, quiet: &Quiet) {
-        let guard = self
-            .wake_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.waiter_sleeping.store(true, Ordering::SeqCst);
-        let still_full = !self.has_failed.load(Ordering::Acquire)
-            && quiet.playback() != Playback::Cut
-            && self.samples.is_full();
-        if still_full {
-            let _ = self.wake_cond.wait_timeout(guard, LOOK);
-        }
-        self.waiter_sleeping.store(false, Ordering::Release);
     }
 
     fn ahead_samples(&self, rate: u64, ahead: Duration) -> u64 {
@@ -161,23 +112,13 @@ impl Feed {
             samples.fill(0.0_f32.to_sample::<T>());
             return 0.0;
         }
-        let mut taken = 0usize;
         let mut sum_sq = 0.0f32;
-        for sample in samples.iter_mut() {
-            let Some(value) = self.samples.pop() else {
-                break;
-            };
+        let taken = self.samples.pop(samples, |value| {
             sum_sq += value * value;
-            *sample = value.to_sample::<T>();
-            taken += 1;
-        }
+            value.to_sample::<T>()
+        });
+        self.taken.fetch_add(taken as u64, Ordering::Relaxed);
         samples[taken..].fill(0.0_f32.to_sample::<T>());
-        if taken > 0 {
-            self.taken.fetch_add(taken as u64, Ordering::Relaxed);
-            if self.waiter_sleeping.load(Ordering::SeqCst) {
-                self.wake_cond.notify_one();
-            }
-        }
         if samples.is_empty() {
             0.0
         } else {
@@ -207,7 +148,6 @@ pub struct Speaker {
     feed: Arc<Feed>,
     quiet: Quiet,
     up: Up,
-    scratch: Vec<f32>,
     rate: u64,
 }
 
@@ -217,28 +157,29 @@ pub fn speakers_there() -> Result<(), String> {
 
 impl Speaker {
     pub fn open(rate: u32, quiet: Quiet, echo: &Echo) -> Result<Speaker, String> {
-        let feed = Arc::new(Feed::default());
         #[cfg(target_os = "macos")]
-        if echo.wants_cancel()
-            && let Ok((lease, out_rate)) =
+        if echo.wants_cancel() {
+            let feed = Arc::new(Feed::new(1));
+            if let Ok((lease, out_rate)) =
                 echo.attach_vpio_output(Arc::clone(&feed), quiet.clone(), None)
-        {
-            let up = Up::new(rate, out_rate, 1);
-            return Ok(Speaker {
-                stream: SpeakerStream::Vpio {
-                    echo: echo.clone(),
-                    lease: Some(lease),
-                },
-                feed,
-                quiet,
-                up,
-                scratch: Vec::with_capacity(DEFAULT_SCRATCH_CAPACITY),
-                rate: u64::from(out_rate),
-            });
+            {
+                let up = Up::new(rate, out_rate, 1);
+                return Ok(Speaker {
+                    stream: SpeakerStream::Vpio {
+                        echo: echo.clone(),
+                        lease: Some(lease),
+                    },
+                    feed,
+                    quiet,
+                    up,
+                    rate: u64::from(out_rate),
+                });
+            }
         }
         let guard = echo.cpal_guard();
         let device = default_output()?;
         let config = chosen(&device, rate)?;
+        let feed = Arc::new(Feed::new(config.channels()));
         let meter = echo.meter();
         let stream = match config.sample_format() {
             SampleFormat::F32 => stream::<f32>(&device, &config, &feed, &quiet, &meter),
@@ -266,39 +207,24 @@ impl Speaker {
             feed,
             quiet,
             up,
-            scratch: Vec::with_capacity(DEFAULT_SCRATCH_CAPACITY),
             rate,
         })
     }
 
-    pub fn play(&mut self, samples: &[f32]) {
-        self.scratch.clear();
-        self.up.push(samples, &mut self.scratch);
-        let (mut last, mut moved) = (self.feed.taken.load(Ordering::Relaxed), Instant::now());
-        let mut index = 0;
-        while index < self.scratch.len() {
-            let sample = self.scratch[index];
-            if self.feed.push_sample(sample).is_ok() {
-                index += 1;
-                continue;
-            }
-            if self.quiet.playback() == Playback::Cut
-                || self.feed.has_failed.load(Ordering::Acquire)
-            {
-                return;
-            }
-            let taken = self.feed.taken.load(Ordering::Relaxed);
-            let held = self.quiet.playback() == Playback::Held;
-            if taken != last || held {
-                (last, moved) = (taken, Instant::now());
-            } else if moved.elapsed() >= STALLED {
-                return;
-            }
-            self.feed.wait_for_space(&self.quiet);
-        }
+    pub fn play(&mut self, samples: &[f32]) -> Result<bool, String> {
+        let mut made = Vec::new();
+        self.up.push(samples, &mut made);
+        let feed = Arc::clone(&self.feed);
+        let half = feed.samples.capacity() as u64 / 2;
+        feed.pour(&made, || self.drained(|_| half))
     }
 
     pub fn wait(&mut self, ahead: Duration) -> Result<bool, String> {
+        let rate = self.rate;
+        self.drained(|feed| feed.ahead_samples(rate, ahead))
+    }
+
+    fn drained(&mut self, samples_max: impl Fn(&Feed) -> u64) -> Result<bool, String> {
         let (mut last, mut moved) = (self.feed.taken.load(Ordering::Relaxed), Instant::now());
         loop {
             let held = match self.quiet.playback() {
@@ -306,7 +232,13 @@ impl Speaker {
                 Playback::Held => true,
                 Playback::Playing => false,
             };
-            if let Some(why) = self.feed.take_failure() {
+            let failed = self
+                .feed
+                .failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(why) = failed {
                 return Err(why);
             }
             #[cfg(target_os = "macos")]
@@ -320,9 +252,8 @@ impl Speaker {
                     .map(|(output, _)| output)
                 })?;
             }
-            let ahead_samples = self.feed.ahead_samples(self.rate, ahead);
-            let left = self.feed.len();
-            if !held && left as u64 <= ahead_samples {
+            let left = self.feed.samples.len();
+            if !held && left as u64 <= samples_max(&self.feed) {
                 return Ok(true);
             }
             let taken = self.feed.taken.load(Ordering::Relaxed);
@@ -331,7 +262,7 @@ impl Speaker {
             } else if moved.elapsed() >= STALLED {
                 return Err("the speakers have stopped taking sound".to_owned());
             }
-            self.feed.wait_for_change(&self.quiet, held, ahead_samples);
+            thread::sleep(LOOK);
         }
     }
 }
@@ -405,7 +336,11 @@ where
             if matches!(error.kind(), ErrorKind::Xrun | ErrorKind::DeviceChanged) {
                 return;
             }
-            failing.record_failure(format!("the speakers stopped: {error}"));
+            let why = format!("the speakers stopped: {error}");
+            *failing
+                .failed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(why);
         },
         None,
     );
@@ -448,6 +383,10 @@ impl Up {
 mod tests {
     use super::*;
 
+    fn pour(feed: &Feed, samples: &[f32]) {
+        assert_eq!(feed.pour(samples, || unreachable!()), Ok(true));
+    }
+
     #[test]
     fn a_hold_releases_the_shared_audio_unit_until_resume() {
         let output = Arc::new(());
@@ -464,11 +403,11 @@ mod tests {
 
     #[test]
     fn the_queue_covers_a_large_device_callback_but_drains_to_zero_at_the_end() {
-        let feed = Feed::default();
+        let feed = Feed::new(1);
         let quiet = Quiet::default();
         let ahead = Duration::from_millis(60);
         assert_eq!(feed.ahead_samples(48_000, ahead), 2_880);
-        feed.push_sample(0.5).unwrap();
+        pour(&feed, &[0.5]);
         let mut out = [0.5_f32; 4096];
         let rms = feed.render(&quiet, &mut out);
         assert_eq!(rms.to_bits(), (0.5_f32 / 64.0).to_bits());
@@ -481,8 +420,8 @@ mod tests {
 
     #[test]
     fn releasing_a_hold_cannot_restart_a_stopped_reading() {
-        let feed = Feed::default();
-        feed.push_sample(0.75).unwrap();
+        let feed = Feed::new(1);
+        pour(&feed, &[0.75]);
         let quiet = Quiet::default();
         quiet.held.store(true, Ordering::Release);
         assert_eq!(quiet.playback(), Playback::Held);
@@ -498,11 +437,9 @@ mod tests {
 
     #[test]
     fn a_hold_outputs_silence_and_resumes_on_the_very_next_sample() {
-        let feed = Feed::default();
+        let feed = Feed::new(1);
         let quiet = Quiet::default();
-        for sample in [0.5, 0.25, -0.5, -0.25] {
-            feed.push_sample(sample).unwrap();
-        }
+        pour(&feed, &[0.5, 0.25, -0.5, -0.25]);
         let mut out = [0.0_f32; 2];
         let _ = feed.render(&quiet, &mut out);
         assert_eq!(out, [0.5, 0.25]);
@@ -564,13 +501,11 @@ mod tests {
     }
 
     #[test]
-    fn feed_render_performs_zero_heap_allocations() {
-        let feed = Feed::with_capacity(8_192);
+    fn rendering_makes_no_allocation() {
+        let feed = Feed::holding(4_096, 1);
         let quiet = Quiet::default();
         let mut out = [0.0_f32; 512];
-        for i in 0..4_096 {
-            feed.push_sample((i as f32 * 0.01).sin()).unwrap();
-        }
+        pour(&feed, &[0.5; 4_096]);
         let ((), allocations) = crate::count_allocations(|| {
             for _ in 0..20 {
                 let _ = feed.render(&quiet, &mut out);
@@ -585,21 +520,30 @@ mod tests {
     }
 
     #[test]
-    fn feed_render_does_not_block_or_allocate_while_control_locks_are_held() {
-        let feed = Feed::with_capacity(1_024);
+    fn more_than_the_queue_holds_plays_whole_once_it_drains() {
+        let feed = Feed::holding(8, 2);
         let quiet = Quiet::default();
-        for sample in [0.5_f32, -0.5, 0.25, -0.25] {
-            feed.push_sample(sample).unwrap();
-        }
-        let failed_guard = feed.failed.lock().unwrap();
-        let wake_guard = feed.wake_lock.lock().unwrap();
-        let mut out = [0.0_f32; 4];
-        let (rms, allocations) = crate::count_allocations(|| feed.render(&quiet, &mut out));
-        drop(wake_guard);
-        drop(failed_guard);
-        assert_eq!(allocations, 0);
-        assert_eq!(out, [0.5, -0.5, 0.25, -0.25]);
-        assert!(rms > 0.0);
-        assert_eq!(feed.taken.load(Ordering::Relaxed), 4);
+        let samples: Vec<f32> = (0..50).map(|at| at as f32 / 100.0).collect();
+        let mut played = Vec::new();
+        let mut render = || {
+            let mut out = [0.0_f32; 6];
+            let before = feed.taken.load(Ordering::Relaxed);
+            let _ = feed.render(&quiet, &mut out);
+            let taken = feed.taken.load(Ordering::Relaxed) - before;
+            played.extend_from_slice(&out[..taken as usize]);
+            Ok(true)
+        };
+        assert_eq!(feed.pour(&samples, &mut render), Ok(true));
+        render().unwrap();
+        render().unwrap();
+        assert_eq!(played, samples);
+    }
+
+    #[test]
+    fn a_full_queue_says_why_the_rest_was_not_played() {
+        let feed = Feed::holding(8, 1);
+        assert_eq!(feed.pour(&[0.5; 9], || Ok(false)), Ok(false));
+        let why = "the speakers have stopped taking sound".to_owned();
+        assert_eq!(feed.pour(&[0.5], || Err(why.clone())), Err(why));
     }
 }

@@ -50,13 +50,6 @@ impl<T> SlotCell<T> {
             retired.push(old);
         }
     }
-
-    #[cfg(test)]
-    fn reclaim(&self) -> usize {
-        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
-        retired.retain(|old| Arc::strong_count(old) > 1);
-        retired.len()
-    }
 }
 
 pub const AVAILABLE: bool = cfg!(target_os = "macos");
@@ -225,27 +218,27 @@ impl<U> VpioPool<U> {
         }
     }
 
-    fn attach_input(
+    fn attach_input<R>(
         &mut self,
         start: impl FnOnce() -> Result<U, String>,
-        attach: impl FnOnce(&U),
-    ) -> Result<LeaseId, String> {
+        attach: impl FnOnce(&U) -> R,
+    ) -> Result<(LeaseId, R), String> {
         let id = self.alloc_id();
         match &mut self.state {
             VpioState::Stopped => {
                 let unit = start()?;
-                attach(&unit);
+                let result = attach(&unit);
                 self.state = VpioState::Running {
                     unit,
                     leases: VpioLeases::InputOnly(id),
                 };
-                Ok(id)
+                Ok((id, result))
             }
             VpioState::Running { unit, leases } => match *leases {
                 VpioLeases::OutputOnly(output) => {
-                    attach(unit);
+                    let result = attach(unit);
                     *leases = VpioLeases::Both { output, input: id };
-                    Ok(id)
+                    Ok((id, result))
                 }
                 VpioLeases::InputOnly(_) | VpioLeases::Both { .. } => {
                     Err("voice processing input is already in use".to_owned())
@@ -420,28 +413,25 @@ impl Echo {
             .vpio
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut attached = None;
-        let id = pool.attach_input(
+        let (id, (ring, rate)) = pool.attach_input(
             || vpio::Unit::start(Arc::clone(&self.inner.meter)),
             |unit| {
-                let in_rate = unit.in_rate();
-                let ring = Arc::new(CaptureRing::for_format(1, in_rate));
+                let rate = unit.in_rate();
+                let ring = Arc::new(CaptureRing::new(1, rate));
                 unit.set_input(Some(CaptureSlot {
                     ring: Arc::clone(&ring),
                 }));
-                attached = Some((ring, in_rate));
+                (ring, rate)
             },
         )?;
         drop(pool);
-        let (ring, in_rate) =
-            attached.ok_or_else(|| "voice processing input did not attach".to_owned())?;
         Ok((
             InputLease {
                 inner: Arc::clone(&self.inner),
                 id,
             },
             ring,
-            in_rate,
+            rate,
         ))
     }
 }
@@ -563,7 +553,7 @@ mod tests {
             "a second output lease cannot clobber the active output"
         );
 
-        let in_id = pool
+        let (in_id, ()) = pool
             .attach_input(
                 || {
                     starts += 1;
@@ -637,7 +627,7 @@ mod tests {
         drop(rt_guard);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-        assert_eq!(cell.reclaim(), 0);
+        cell.store(None);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

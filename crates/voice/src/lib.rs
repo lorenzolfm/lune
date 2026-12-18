@@ -2,6 +2,7 @@ mod echo;
 mod hush;
 mod mic;
 mod over;
+mod ring;
 mod speaker;
 mod speech;
 mod voice;
