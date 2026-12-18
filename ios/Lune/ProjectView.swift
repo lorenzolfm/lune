@@ -36,7 +36,7 @@ struct ProjectView: View {
                             }
                             if worktree.views.isEmpty {
                                 ContentUnavailableView(
-                                    "No views open",
+                                    "No views listed",
                                     systemImage: "rectangle.on.rectangle.slash",
                                     description: Text(
                                         "Start an agent or open a terminal in this worktree."))
@@ -60,7 +60,7 @@ struct ProjectView: View {
                 ContentUnavailableView(
                     "Project unavailable",
                     systemImage: "folder.badge.questionmark",
-                    description: Text("This project is no longer available on \(seat.machine).")
+                    description: Text("Lune can’t find this project on \(seat.machine).")
                 )
                 .moonlit()
             }

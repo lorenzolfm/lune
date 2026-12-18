@@ -51,13 +51,18 @@ struct AgentView: View {
             AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
                 Section {
-                    ErrorNotice(
-                        unanswered, retry: { Task { await load() } },
-                        dismiss: { self.unanswered = nil })
+                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
                 }
             }
             if let unread {
-                Section { ErrorNotice(unread) { Task { await load() } } }
+                Section {
+                    ErrorNotice(
+                        unread,
+                        retry: {
+                            self.unread = nil
+                            Task { await load(hapticOnError: true) }
+                        })
+                }
             }
             waitingSections
         }
@@ -315,7 +320,7 @@ private struct AgentStatusHeader: View {
                 ContentUnavailableView(
                     "Agent unavailable",
                     systemImage: "person.crop.circle.badge.questionmark",
-                    description: Text("This agent is no longer active on \(machine).")
+                    description: Text("Lune can’t find this agent on \(machine).")
                 )
             }
         }

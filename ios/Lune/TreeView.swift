@@ -35,21 +35,18 @@ struct TreeView: View {
 private struct MachineSection: View {
     let machine: Machine
     @Binding var failed: String?
-    @Environment(Luned.self) private var luned
 
     var body: some View {
         Section {
             if !machine.reached.isReached {
-                ReachWords(reached: machine.reached) {
-                    luned.reconnect(machine.at.via)
-                }
+                ReachWords(reached: machine.reached, via: machine.at.via)
             }
             if let orchestrator = machine.mainOrchestrator {
                 ViewRow(view: orchestrator.view, failed: $failed)
             }
             switch machine.held {
             case .kept(let projects):
-                if projects.isEmpty {
+                if projects.isEmpty && machine.reached.isReached {
                     ContentUnavailableView(
                         "No projects yet",
                         systemImage: "folder",
@@ -90,10 +87,9 @@ private struct MachineSection: View {
             case .untold:
                 if machine.reached.isReached {
                     ContentUnavailableView(
-                        "No projects yet",
-                        systemImage: "folder",
-                        description: Text(
-                            "Open a project in Lune on \(machine.name) to see it here.")
+                        "Project list unavailable",
+                        systemImage: "folder.badge.questionmark",
+                        description: Text("\(machine.name) didn’t send a project list.")
                     )
                 }
             }

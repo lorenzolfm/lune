@@ -1,4 +1,3 @@
-import LunePhone
 import SwiftUI
 
 struct ErrorNotice: View {
@@ -74,18 +73,5 @@ struct ErrorBanner: View {
         .padding(.horizontal)
         .padding(.vertical, 4)
         .background(Palette.surface)
-    }
-}
-
-extension Luned {
-    func refresh() async {
-        let away = reaches.filter { !$0.reached.isReached }.map(\.host)
-        if away.isEmpty {
-            watch()
-        } else {
-            for host in away {
-                reconnect(host)
-            }
-        }
     }
 }

@@ -113,10 +113,8 @@ private struct InboxList: View {
                     ForEach(away, id: \.name) { machine in
                         VStack(alignment: .leading, spacing: 2) {
                             Label(machine.name, systemImage: "wifi.exclamationmark")
-                            ReachWords(reached: machine.reached) {
-                                luned.reconnect(machine.at.via)
-                            }
-                            .font(.subheadline)
+                            ReachWords(reached: machine.reached, via: machine.at.via)
+                                .font(.subheadline)
                         }
                     }
                 }
@@ -133,12 +131,18 @@ private struct InboxList: View {
             Section {
                 if waiting.isEmpty {
                     ContentUnavailableView {
-                        Label("No agents waiting", systemImage: "tray")
-                    } description: {
-                        if let only {
-                            Text("No agents on \(only) need your attention right now.")
+                        if away.isEmpty {
+                            Label("No agents waiting", systemImage: "tray")
                         } else {
-                            Text("All watched agents are running or idle.")
+                            Label("Waiting status incomplete", systemImage: "wifi.exclamationmark")
+                        }
+                    } description: {
+                        if !away.isEmpty {
+                            Text("Waiting agents will appear here when machines reconnect.")
+                        } else if let only {
+                            Text("No agents on \(only) are waiting for a reply.")
+                        } else {
+                            Text("Agents that need a reply will appear here.")
                         }
                     } actions: {
                         if only != nil {

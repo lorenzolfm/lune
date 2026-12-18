@@ -36,10 +36,8 @@ struct MachineView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(reach.host)
-                                ReachWords(reached: reach.reached) {
-                                    luned.reconnect(reach.host)
-                                }
-                                .font(.caption)
+                                ReachWords(reached: reach.reached, via: reach.host)
+                                    .font(.caption)
                             }
                             Spacer()
                             Menu {
@@ -60,6 +58,7 @@ struct MachineView: View {
                                     .accessibilityLabel("Actions for \(reach.host)")
                                     .touchTarget()
                             }
+                            .buttonStyle(.borderless)
                         }
                     }
                     .onDelete { offsets in
@@ -136,13 +135,9 @@ struct MachineView: View {
 
 struct ReachWords: View {
     let reached: Reached
-    let retry: (() -> Void)?
+    let via: String
+    @Environment(Luned.self) private var luned
     @State private var showingDetails = false
-
-    init(reached: Reached, retry: (() -> Void)? = nil) {
-        self.reached = reached
-        self.retry = retry
-    }
 
     var body: some View {
         switch reached {
@@ -163,7 +158,13 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                ErrorNotice(explained.summary, retry: retry)
+                if case .unreached? = luned.reaches.first(where: { $0.host == via })?.reached {
+                    ErrorNotice(explained.summary, retry: { luned.reconnect(via) })
+                } else {
+                    ErrorNotice(explained.summary)
+                    Text("\(via) manages this connection and retries automatically.")
+                        .foregroundStyle(Palette.mute)
+                }
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)

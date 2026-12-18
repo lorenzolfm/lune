@@ -30,9 +30,7 @@ struct LabeledProgressView: View {
     }
 
     var body: some View {
-        VStack(spacing: 8) {
-            ProgressView()
-                .accessibilityHidden(true)
+        ProgressView {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(Palette.mute)
@@ -41,7 +39,6 @@ struct LabeledProgressView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
-        .accessibilityElement(children: .combine)
     }
 }
 
