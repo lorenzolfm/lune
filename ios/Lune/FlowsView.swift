@@ -206,7 +206,10 @@ private struct FlowRow: View {
                 }
             }
             if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {
-                Text(detail).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(2)
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.mute)
+                    .adaptiveLineLimit(2)
             }
             Text("\(entry.project.name) · \(entry.machine)")
                 .font(.caption).foregroundStyle(Palette.mute)

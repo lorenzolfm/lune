@@ -42,8 +42,25 @@ struct LabeledProgressView: View {
     }
 }
 
+struct AdaptiveLineLimit: ViewModifier {
+    let standard: Int?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    static func resolved(_ standard: Int?, for size: DynamicTypeSize) -> Int? {
+        size.isAccessibilitySize ? nil : standard
+    }
+
+    func body(content: Content) -> some View {
+        content.lineLimit(Self.resolved(standard, for: dynamicTypeSize))
+    }
+}
+
 extension View {
     func accessibilitySelected(_ isSelected: Bool) -> some View {
         accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    func adaptiveLineLimit(_ standard: Int?) -> some View {
+        modifier(AdaptiveLineLimit(standard: standard))
     }
 }

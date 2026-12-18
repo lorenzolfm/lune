@@ -208,7 +208,7 @@ struct AgentRow: View {
             HStack(spacing: 7) {
                 StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                     .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words).lineLimit(2)
+                Text(agent.status.words).adaptiveLineLimit(2)
                 if agent.mark.isNews { NewDot() }
             }
             .font(.subheadline)

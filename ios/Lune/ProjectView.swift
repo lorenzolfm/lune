@@ -231,13 +231,13 @@ private struct WorktreeHeader: View {
                         .font(.caption2)
                         .foregroundStyle(Palette.flow(flow.state))
                         .textCase(nil)
-                        .lineLimit(2)
+                        .adaptiveLineLimit(2)
                 } else if let why = worktree.flow.unread {
                     Label(why, systemImage: "exclamationmark.triangle")
                         .font(.caption2)
                         .foregroundStyle(Palette.mute)
                         .textCase(nil)
-                        .lineLimit(2)
+                        .adaptiveLineLimit(2)
                 }
             }
             Spacer()
