@@ -535,6 +535,7 @@ a {
   border: 1px solid var(--frame-border);
   box-shadow: var(--shadow-stage);
   overflow: hidden;
+  overflow: clip;
 }
 
 .stage-bar {
@@ -926,14 +927,14 @@ a {
 
 @keyframes stage-inset-drift {
   from {
-    transform: translateY(18px);
+    transform: translateY(12px);
   }
   to {
     transform: translateY(-8px);
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
+@media screen and (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: scroll()) {
     .scroll-progress {
       animation: progress-grow linear both;

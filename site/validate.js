@@ -9,6 +9,10 @@ const vm = require("node:vm");
 
 const PAGE_URL = new URL("https://lune.lorenzo.sh/index.html");
 const SCRIPT_TIMEOUT_MS = 5000;
+const VIEWPORT_HEIGHT = 600;
+const HERO_HEIGHT = 900;
+const SCROLL_STEP = 50;
+const CHAPTER_HEIGHTS = [600, 6000];
 const RAW_TEXT_TAGS = new Set(["script", "style", "textarea", "title", "noscript"]);
 const VOID_TAGS = new Set([
   "area",
@@ -205,26 +209,114 @@ function validateLandmarks(document, elements) {
   assert.equal(navLinks.length, 4, "expected 4 chapter navigation links");
 }
 
-function validateChapters(document, observerRecords) {
-  const chapters = document.querySelectorAll(".story-chapter");
-  const navLinks = document.querySelectorAll(".chapter-nav-link");
-  assert.equal(document.body.getAttribute("data-scroll-fallback"), "true");
-  assert.equal(observerRecords.observed.length, chapters.length);
+function createScrollStub(chapterHeight) {
+  const observers = [];
+  let scrollTop = 0;
 
-  for (let index = 0; index < chapters.length; index += 1) {
-    observerRecords.trigger(chapters[index], true);
-    assert.equal(chapters[index].getAttribute("data-visible"), "true");
-    assert.equal(navLinks[index].getAttribute("aria-current"), "true");
-    for (let other = 0; other < navLinks.length; other += 1) {
-      if (other !== index) {
-        assert.equal(navLinks[other].getAttribute("aria-current"), "false");
+  function parseMargins(rootMargin) {
+    const values = rootMargin.split(" ");
+    assert.equal(values.length, 4, "expected four rootMargin values");
+    return values.map((value) => {
+      const match = /^(-?\d+)(px|%)$/.exec(value);
+      assert(match, "invalid rootMargin value: " + value);
+      return match[2] === "%" ? Number(match[1]) * VIEWPORT_HEIGHT / 100 : Number(match[1]);
+    });
+  }
+
+  class IntersectionObserver {
+    constructor(callback, { rootMargin, threshold }) {
+      const [marginTop, , marginBottom] = parseMargins(rootMargin);
+      this.callback = callback;
+      this.rootTop = -marginTop;
+      this.rootBottom = VIEWPORT_HEIGHT + marginBottom;
+      this.threshold = threshold;
+      this.targets = [];
+      this.intersecting = new Map();
+      observers.push(this);
+    }
+
+    observe(target) {
+      this.targets.push(target);
+    }
+
+    unobserve(target) {
+      this.targets = this.targets.filter((observed) => observed !== target);
+      this.intersecting.delete(target);
+    }
+  }
+
+  function deliver(chapters) {
+    for (const observer of observers) {
+      const entries = [];
+      for (const target of observer.targets) {
+        const top = HERO_HEIGHT + chapters.indexOf(target) * chapterHeight - scrollTop;
+        const overlap = Math.min(top + chapterHeight, observer.rootBottom) - Math.max(top, observer.rootTop);
+        const isIntersecting = overlap >= 0 && overlap / chapterHeight >= observer.threshold;
+        if (observer.intersecting.get(target) !== isIntersecting) {
+          observer.intersecting.set(target, isIntersecting);
+          entries.push({ target, isIntersecting });
+        }
+      }
+      if (entries.length > 0) {
+        observer.callback(entries);
       }
     }
   }
 
-  navLinks[0].dispatchEvent("click", {});
-  assert.equal(navLinks[0].getAttribute("aria-current"), "true");
-  assert.equal(navLinks[1].getAttribute("aria-current"), "false");
+  return {
+    IntersectionObserver,
+    scrollTo(chapters, position) {
+      scrollTop = position;
+      deliver(chapters);
+    }
+  };
+}
+
+function assertActiveChapter(navLinks, activeIndex) {
+  for (let index = 0; index < navLinks.length; index += 1) {
+    assert.equal(
+      navLinks[index].getAttribute("aria-current") === "true",
+      index === activeIndex,
+      "chapter link " + index + " aria-current mismatch for active chapter " + activeIndex
+    );
+  }
+}
+
+function validateChapters(document, scroll, chapterHeight, usesFallback) {
+  const chapters = document.querySelectorAll(".story-chapter");
+  const navLinks = document.querySelectorAll(".chapter-nav-link");
+  assert.equal(document.body.getAttribute("data-scroll-fallback"), usesFallback ? "true" : null);
+
+  scroll.scrollTo(chapters, 0);
+  assertActiveChapter(navLinks, 0);
+
+  const start = HERO_HEIGHT - VIEWPORT_HEIGHT / 2 + SCROLL_STEP / 2;
+  const end = start + chapters.length * chapterHeight;
+  const positions = [];
+  for (let position = start; position < end; position += SCROLL_STEP) {
+    positions.push(position);
+  }
+  for (const position of [...positions, ...positions.toReversed()]) {
+    scroll.scrollTo(chapters, position);
+    const center = position + VIEWPORT_HEIGHT / 2 - HERO_HEIGHT;
+    const activeIndex = Math.floor(center / chapterHeight);
+    assertActiveChapter(navLinks, activeIndex);
+    if (usesFallback) {
+      assert.equal(
+        chapters[activeIndex].getAttribute("data-visible"),
+        "true",
+        "chapter " + activeIndex + " stays hidden at the viewport center"
+      );
+    }
+  }
+}
+
+function validateChapterLinks(document) {
+  const navLinks = document.querySelectorAll(".chapter-nav-link");
+  for (let index = navLinks.length - 1; index >= 0; index -= 1) {
+    navLinks[index].dispatchEvent("click", {});
+    assertActiveChapter(navLinks, index);
+  }
 }
 
 function assertModeState(tabs, panels, activeIndex) {
@@ -495,38 +587,45 @@ function validateSite(directory) {
   const appScript = validateReferences(root, document, elements, appFile);
   const deferred = appScript.getAttribute("defer") !== null ||
     appScript.getAttribute("type")?.trim().toLowerCase() === "module";
-  const initialDocument = deferred && appScript.getAttribute("async") === null
-    ? document
-    : parseHtmlDocument(html.slice(0, appScript.startOffset), true).document;
-  const observerRecords = {
-    observed: [],
-    callback: null,
-    trigger(target, isIntersecting) {
-      assert.equal(typeof observerRecords.callback, "function");
-      observerRecords.callback([{ target, isIntersecting }]);
+  const runsWithWholeDocument = deferred && appScript.getAttribute("async") === null;
+  const appSource = fs.readFileSync(appFile, "utf8");
+
+  function startApp(windowStub) {
+    const appDocument = runsWithWholeDocument
+      ? parseHtmlDocument(html).document
+      : parseHtmlDocument(html.slice(0, appScript.startOffset), true).document;
+    const context = vm.createContext({
+      document: appDocument,
+      window: windowStub,
+      navigator: {}
+    }, { microtaskMode: "afterEvaluate" });
+    vm.runInContext(appSource, context, { filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS });
+    return {
+      context,
+      document: appDocument,
+      run(check) {
+        context.check = check;
+        vm.runInContext("check()", context, { timeout: SCRIPT_TIMEOUT_MS });
+      }
+    };
+  }
+
+  const app = startApp({});
+  assert.equal(app.document.body.getAttribute("data-scroll-fallback"), null, "chapters must stay visible without an observer");
+  app.run(() => validateTabs(app.document));
+  app.run(() => validateChapterLinks(app.document));
+  validateCopy(app.context, app.document);
+
+  for (const chapterHeight of CHAPTER_HEIGHTS) {
+    for (const usesFallback of [true, false]) {
+      const scroll = createScrollStub(chapterHeight);
+      const scrollApp = startApp({
+        CSS: { supports: () => !usesFallback },
+        IntersectionObserver: scroll.IntersectionObserver
+      });
+      scrollApp.run(() => validateChapters(scrollApp.document, scroll, chapterHeight, usesFallback));
     }
-  };
-  const windowStub = {
-    IntersectionObserver: function MockIntersectionObserver(callback) {
-      observerRecords.callback = callback;
-      this.observe = function (target) {
-        observerRecords.observed.push(target);
-      };
-    }
-  };
-  const context = vm.createContext({
-    document: initialDocument,
-    window: windowStub,
-    navigator: {}
-  }, { microtaskMode: "afterEvaluate" });
-  vm.runInContext(fs.readFileSync(appFile, "utf8"), context, {
-    filename: "site/app.js", timeout: SCRIPT_TIMEOUT_MS
-  });
-  context.validateTabs = () => validateTabs(initialDocument);
-  vm.runInContext("validateTabs()", context, { timeout: SCRIPT_TIMEOUT_MS });
-  context.validateChapters = () => validateChapters(initialDocument, observerRecords);
-  vm.runInContext("validateChapters()", context, { timeout: SCRIPT_TIMEOUT_MS });
-  validateCopy(context, initialDocument);
+  }
 }
 
 function main() {
