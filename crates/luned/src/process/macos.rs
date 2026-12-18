@@ -44,19 +44,22 @@ fn start_at(seconds: u64) -> Option<Start> {
     Start::spelled(lstart(i64::try_from(seconds).ok()?))
 }
 
-#[must_use]
-pub fn start(pid: u32) -> Option<Start> {
+fn start_seconds(pid: u32) -> Option<u64> {
     let native = Pid::from_raw(i32::try_from(pid).ok()?)?;
     match bsd_info_including_zombie(native) {
-        Ok(Some(bsd)) if bsd.pbi_status != libc::SZOMB => start_at(bsd.pbi_start_tvsec),
+        Ok(Some(bsd)) if bsd.pbi_status != libc::SZOMB => Some(bsd.pbi_start_tvsec),
         Err(ProcessStateError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied => {
-            let seconds = with(pid, ProcessRefreshKind::nothing(), |process| {
-                process.user_id().is_none().then(|| process.start_time())
-            })??;
-            start_at(seconds)
+            lune_macos_proc::kern_proc_start(native.as_raw_pid())
+                .ok()
+                .flatten()
         }
         Ok(_) | Err(_) => None,
     }
+}
+
+#[must_use]
+pub fn start(pid: u32) -> Option<Start> {
+    start_at(start_seconds(pid)?)
 }
 
 #[must_use]
@@ -74,7 +77,7 @@ pub fn cpu_spent(pid: AgentPid) -> Option<CpuSpent> {
 
 #[must_use]
 pub fn started(pid: u32) -> Option<SystemTime> {
-    let secs = bsd_info(pid)?.pbi_start_tvsec;
+    let secs = start_seconds(pid)?;
     UNIX_EPOCH.checked_add(Duration::from_secs(secs.checked_add(1)?))
 }
 
@@ -1050,6 +1053,27 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(shell, cat);
         assert_eq!(start(pid), None);
+    }
+
+    #[test]
+    fn launchd_starts_when_ps_says_though_its_bsd_info_is_refused() {
+        use std::process::Command;
+
+        let refused = Pid::from_raw(1).map(bsd_info_including_zombie);
+        assert!(matches!(
+            refused,
+            Some(Err(ProcessStateError::Io(error))) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let ps = Command::new("ps")
+            .env("TZ", "UTC")
+            .args(["-o", "lstart=", "-p", "1"])
+            .output()
+            .unwrap();
+        assert!(ps.status.success());
+        let said = String::from_utf8(ps.stdout).unwrap();
+        assert_eq!(start(1).as_ref().map(Start::as_str), Some(said.trim()));
+        let since = started(1).unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(start_at(since.as_secs() - 1), start(1));
     }
 
     #[test]

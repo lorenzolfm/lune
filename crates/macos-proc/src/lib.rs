@@ -188,6 +188,71 @@ pub fn procargs(pid: libc::pid_t, bytes_max: usize) -> Result<Vec<u8>, ProcargsE
     Ok(bytes)
 }
 
+const KINFO_PROC_BYTES: usize = 648;
+
+const KINFO_START_SECONDS_AT: usize = 0;
+
+const KINFO_STAT_AT: usize = 36;
+
+const KINFO_PID_AT: usize = 40;
+
+pub fn kern_proc_start(pid: libc::pid_t) -> io::Result<Option<u64>> {
+    assert!(pid >= 0, "kern_proc_start asked for pid {pid}");
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let name_count = libc::c_uint::try_from(name.len()).expect("four names fit a c_uint");
+    let mut kinfo = [0_u8; KINFO_PROC_BYTES];
+    let mut size: libc::size_t = kinfo.len();
+    #[expect(
+        unsafe_code,
+        reason = "sysctl writes into the buffer it is handed, and no further than the length it is \
+                  told"
+    )]
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name_count,
+            kinfo.as_mut_ptr().cast::<c_void>(),
+            &raw mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size == 0 {
+        return Ok(None);
+    }
+    if size != KINFO_PROC_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "sysctl KERN_PROC_PID wrote {size} bytes, not a {KINFO_PROC_BYTES}-byte kinfo_proc"
+            ),
+        ));
+    }
+    let said = i32::from_ne_bytes(
+        kinfo[KINFO_PID_AT..KINFO_PID_AT + 4]
+            .try_into()
+            .expect("p_pid is four bytes"),
+    );
+    assert_eq!(said, pid, "sysctl KERN_PROC_PID said another process");
+    if u32::from(kinfo[KINFO_STAT_AT]) == libc::SZOMB {
+        return Ok(None);
+    }
+    let seconds = i64::from_ne_bytes(
+        kinfo[KINFO_START_SECONDS_AT..KINFO_START_SECONDS_AT + 8]
+            .try_into()
+            .expect("p_starttime.tv_sec is eight bytes"),
+    );
+    u64::try_from(seconds).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("sysctl KERN_PROC_PID says pid {pid} started at {seconds}"),
+        )
+    })
+}
+
 #[must_use]
 pub fn pid_exe(pid: u32) -> Option<String> {
     let native = libc::c_int::try_from(pid).ok()?;
