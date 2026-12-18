@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::num::NonZeroU64;
@@ -98,12 +98,7 @@ const TORN: Duration = Duration::from_secs(1);
 
 pub(crate) const READS: Declared = Declared::of(Harness::Antigravity, Rung::Hook);
 
-pub(crate) fn watched_file(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(OsStr::to_str),
-        Some(SETTINGS_FILE | SCRIPT_FILE)
-    )
-}
+pub(crate) const WATCHED_FILES: &[&str] = &[SETTINGS_FILE, SCRIPT_FILE];
 
 const AGENT_FILES_MAX: usize = SOURCE_AGENTS_MAX;
 
@@ -193,8 +188,8 @@ pub struct AgentFiles {
     lune: PathBuf,
     dir: PathBuf,
     agy: Option<PathBuf>,
+    repairs: watch::Repairs,
     installed: Option<InstalledStamp>,
-    install_retry: bool,
     processes: HashMap<AgentId, Process>,
     troubles: Troubles,
 }
@@ -212,8 +207,8 @@ impl AgentFiles {
             lune: lune.to_owned(),
             dir,
             agy,
+            repairs: watch::Repairs::default(),
             installed: None,
-            install_retry: false,
             processes: HashMap::new(),
             troubles: Troubles::default(),
         }
@@ -224,40 +219,38 @@ impl AgentFiles {
         &self.dir
     }
 
-    #[must_use]
-    pub fn has_torn(&self) -> bool {
+    fn has_torn(&self) -> bool {
         self.processes
             .values()
             .any(|process| process.torn_since.is_some())
     }
 
-    #[must_use]
-    pub fn needs_retry(&self) -> bool {
-        self.has_torn() || self.install_retry
-    }
-
-    fn ensure_installed(&mut self) {
-        self.install_retry = false;
+    fn ensure_installed(&mut self) -> bool {
         let Some(agy) = self.agy.as_ref().filter(|agy| agy.is_dir()) else {
             self.installed = None;
-            return;
+            return false;
         };
         let current = current_install_stamp(agy);
         if self.installed == Some(current) {
-            return;
+            return false;
+        }
+        if self.installed.is_some() && self.repairs.defer(Instant::now()) {
+            return true;
         }
         match install(agy, &self.lune) {
             Ok(InstallOutcome::Installed(stamp)) => self.installed = Some(stamp),
             Ok(InstallOutcome::Retry) => {
                 self.installed = None;
-                self.install_retry = true;
+                return true;
             }
             Err(error) => {
                 self.installed = None;
                 self.troubles
                     .say(format!("agy's title hook in {}: {error}", agy.display()));
+                return error.kind() != ErrorKind::InvalidData;
             }
         }
+        false
     }
 
     fn reap(&mut self, path: &Path) {
@@ -268,11 +261,12 @@ impl AgentFiles {
         }
     }
 
-    pub fn scan(&mut self) -> Vec<ReportedAgent> {
-        self.ensure_installed();
+    pub fn scan(&mut self) -> (Vec<ReportedAgent>, bool) {
+        let mut retry = self.ensure_installed();
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,
             Err(error) => {
+                retry = true;
                 self.troubles
                     .say(format!("{}: {error}", self.dir.display()));
                 Vec::new()
@@ -359,7 +353,7 @@ impl AgentFiles {
         assert_eq!(agents.len(), processes.len());
         self.processes = processes;
         self.troubles.done();
-        agents
+        (agents, retry || self.has_torn())
     }
 }
 
@@ -1063,7 +1057,6 @@ impl Drop for FileLock {
 }
 
 fn install(agy: &Path, lune: &Path) -> io::Result<InstallOutcome> {
-    assert!(agy.is_dir());
     let Some(_lock) = FileLock::try_acquire(&agy.join(LOCK_FILE))? else {
         return Ok(InstallOutcome::Retry);
     };
@@ -1367,8 +1360,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(install(&agy, &lune).unwrap(), InstallOutcome::Retry);
+        let mut files = AgentFiles::new(&lune, Some(agy.clone()));
+        assert!(files.scan().1);
         assert!(!agy.join(SETTINGS_FILE).exists());
         drop(lock);
+        assert!(!files.scan().1);
+        assert!(agy.join(SETTINGS_FILE).is_file());
         assert!(matches!(
             install(&agy, &lune).unwrap(),
             InstallOutcome::Installed(_)
@@ -1502,11 +1499,11 @@ mod tests {
         fs::write(&dead_json, "{}").unwrap();
         fs::write(&dead_tmp, "{}").unwrap();
 
-        assert_eq!(files.scan(), []);
+        assert_eq!(files.scan().0, []);
         assert!(!dead_json.exists());
         assert!(!dead_tmp.exists());
         let first_stamp = files.installed.expect("hook installed and stamped");
-        assert_eq!(files.scan(), []);
+        assert_eq!(files.scan().0, []);
         assert_eq!(files.installed, Some(first_stamp));
     }
 
@@ -1530,7 +1527,7 @@ mod tests {
         });
         fs::write(&state_file, valid.to_string()).unwrap();
 
-        let first = files.scan();
+        let first = files.scan().0;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].seen().session_id, None);
         assert!(matches!(
@@ -1542,7 +1539,8 @@ mod tests {
         ));
 
         fs::write(&state_file, "{truncated").unwrap();
-        let during_torn = files.scan();
+        let (during_torn, retry) = files.scan();
+        assert!(retry);
         assert_eq!(during_torn, first);
     }
 

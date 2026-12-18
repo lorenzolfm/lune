@@ -205,17 +205,18 @@ impl SessionFiles {
         &self.dir
     }
 
-    #[must_use]
-    pub fn has_torn(&self) -> bool {
+    fn has_torn(&self) -> bool {
         self.seen
             .values()
             .any(|seen| matches!(seen, Seen::Torn { .. }))
     }
 
-    pub fn scan(&mut self) -> Scan {
+    pub fn scan(&mut self) -> (Scan, bool) {
+        let mut retry = false;
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,
             Err(error) => {
+                retry = true;
                 self.troubles
                     .say(format!("{}: {error}", self.dir.display()));
                 Vec::new()
@@ -296,7 +297,7 @@ impl SessionFiles {
         }
         self.terminals = terminals;
         assert!(agents.len() + unread.len() <= self.seen.len());
-        Scan { agents, unread }
+        (Scan { agents, unread }, retry || self.has_torn())
     }
 }
 

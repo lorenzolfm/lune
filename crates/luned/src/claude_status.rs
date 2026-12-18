@@ -79,12 +79,7 @@ const SCRIPT_FILE: &str = "lune-statusline.sh";
 
 const SETTINGS_FILE: &str = "settings.json";
 
-pub(crate) fn watched_file(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(std::ffi::OsStr::to_str),
-        Some(SETTINGS_FILE | SCRIPT_FILE)
-    )
-}
+pub(crate) const WATCHED_FILES: &[&str] = &[SETTINGS_FILE, SCRIPT_FILE];
 
 const LOCK_FILE: &str = ".lune-statusline.lock";
 
@@ -224,8 +219,8 @@ pub struct StatusFiles {
     lune: PathBuf,
     dir: PathBuf,
     claude: Option<PathBuf>,
+    repairs: watch::Repairs,
     installed: Option<InstalledStamp>,
-    install_retry: bool,
     install_note: Option<String>,
     efforts: EffortSettings,
     processes: HashMap<AgentId, Process>,
@@ -245,8 +240,8 @@ impl StatusFiles {
             lune: lune.to_owned(),
             dir,
             claude,
+            repairs: watch::Repairs::default(),
             installed: None,
-            install_retry: false,
             install_note: None,
             efforts: EffortSettings::default(),
             processes: HashMap::new(),
@@ -259,32 +254,28 @@ impl StatusFiles {
         &self.dir
     }
 
-    #[must_use]
-    pub fn has_torn(&self) -> bool {
+    fn has_torn(&self) -> bool {
         self.processes
             .values()
             .any(|process| process.torn_since.is_some())
     }
 
-    #[must_use]
-    pub fn needs_retry(&self) -> bool {
-        self.has_torn() || self.install_retry
-    }
-
-    fn ensure_installed(&mut self) {
-        self.install_retry = false;
+    fn ensure_installed(&mut self) -> bool {
         let Some(claude) = self.claude.as_ref().filter(|claude| claude.is_dir()) else {
             self.installed = None;
             self.install_note = None;
             self.efforts = EffortSettings::default();
-            return;
+            return false;
         };
         let current = current_install_stamp(claude);
         if self.installed == Some(current) {
             if let Some(note) = &self.install_note {
                 self.troubles.say(note.clone());
             }
-            return;
+            return false;
+        }
+        if self.installed.is_some() && self.repairs.defer(Instant::now()) {
+            return true;
         }
         match install(claude, &self.lune) {
             Ok(InstallOutcome::Installed {
@@ -301,8 +292,8 @@ impl StatusFiles {
             }
             Ok(InstallOutcome::Retry) => {
                 self.installed = None;
-                self.install_retry = true;
                 self.install_note = None;
+                return true;
             }
             Ok(InstallOutcome::Failed { efforts, why }) => {
                 self.installed = None;
@@ -320,8 +311,10 @@ impl StatusFiles {
                     "claude's statusLine hook in {}: {error}",
                     claude.display()
                 ));
+                return error.kind() != ErrorKind::InvalidData;
             }
         }
+        false
     }
 
     fn reap(&mut self, path: &Path) {
@@ -332,11 +325,12 @@ impl StatusFiles {
         }
     }
 
-    pub fn scan(&mut self) -> Vec<ClaudeTelemetry> {
-        self.ensure_installed();
+    pub fn scan(&mut self) -> (Vec<ClaudeTelemetry>, bool) {
+        let mut retry = self.ensure_installed();
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,
             Err(error) => {
+                retry = true;
                 self.troubles
                     .say(format!("{}: {error}", self.dir.display()));
                 Vec::new()
@@ -418,7 +412,7 @@ impl StatusFiles {
         self.processes = processes;
         self.troubles.done();
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
-        entries
+        (entries, retry || self.has_torn())
     }
 }
 
@@ -1271,7 +1265,6 @@ impl Drop for FileLock {
 }
 
 fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
-    assert!(claude.is_dir());
     let Some(_lock) = FileLock::try_acquire(&claude.join(LOCK_FILE))? else {
         return Ok(InstallOutcome::Retry);
     };
@@ -1521,7 +1514,7 @@ mod tests {
         );
 
         let mut files = StatusFiles::new(&lune, Some(claude.clone()));
-        let entries = files.scan();
+        let entries = files.scan().0;
         assert_eq!(entries.len(), 1);
         let telemetry = &entries[0].telemetry;
         assert_eq!(entries[0].session_id.as_deref(), Some("s1"));
@@ -1727,7 +1720,7 @@ mod tests {
         assert_eq!(leftovers, std::slice::from_ref(&kept));
 
         let mut files = StatusFiles::new(&lune, Some(claude.clone()));
-        assert_eq!(files.scan(), Vec::new());
+        assert_eq!(files.scan().0, Vec::new());
         assert!(files.installed.is_some());
         assert_eq!(fs::read_to_string(&kept).unwrap(), wired);
 
@@ -1966,7 +1959,7 @@ mod tests {
             children.push(child);
         }
         let mut files = StatusFiles::new(&lune, None);
-        let entries = files.scan();
+        let entries = files.scan().0;
         for child in &mut children {
             child.kill().unwrap();
             child.wait().unwrap();

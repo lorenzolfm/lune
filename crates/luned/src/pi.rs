@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{Declared, Harness, Rung};
 use lune_domain::mux::TerminalKey;
@@ -46,9 +46,7 @@ const NAME_BYTES_MAX: usize = 1024;
 
 pub(crate) const READS: Declared = Declared::of(Harness::Pi, Rung::Extension);
 
-pub(crate) fn watched_file(path: &Path) -> bool {
-    path.file_name().and_then(OsStr::to_str) == Some(EXTENSION_FILE)
-}
+pub(crate) const WATCHED_FILES: &[&str] = &[EXTENSION_FILE];
 
 #[must_use]
 pub fn folder() -> Option<Folder> {
@@ -310,16 +308,19 @@ struct Process {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileStamp {
+    dev: u64,
     ino: u64,
     len: u64,
     mode: u32,
-    modified: Option<SystemTime>,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 
 pub struct AgentFiles {
     lune: PathBuf,
     dir: PathBuf,
     pi: Option<PathBuf>,
+    repairs: watch::Repairs,
     installed: Option<FileStamp>,
     #[cfg(test)]
     install_calls: usize,
@@ -340,6 +341,7 @@ impl AgentFiles {
             lune: lune.to_owned(),
             dir,
             pi,
+            repairs: watch::Repairs::default(),
             installed: None,
             #[cfg(test)]
             install_calls: 0,
@@ -353,35 +355,41 @@ impl AgentFiles {
         &self.dir
     }
 
-    fn ensure_installed(&mut self) {
+    fn ensure_installed(&mut self) -> bool {
         let Some(pi) = self.pi.as_ref().filter(|pi| pi.is_dir()) else {
             self.installed = None;
-            return;
+            return false;
         };
         let file = pi.join("extensions").join(EXTENSION_FILE);
         let current = file_stamp(&file);
         if current.is_some() && self.installed == current {
-            return;
+            return false;
+        }
+        if current.is_some() && self.installed.is_some() && self.repairs.defer(Instant::now()) {
+            return true;
         }
         #[cfg(test)]
         {
             self.install_calls += 1;
         }
         match install(pi, &self.lune) {
-            Ok(stamp) => self.installed = stamp,
+            Ok(stamp) => self.installed = Some(stamp),
             Err(error) => {
                 self.installed = None;
                 self.troubles
                     .say(format!("pi's extension in {}: {error}", pi.display()));
+                return error.kind() != ErrorKind::InvalidData;
             }
         }
+        false
     }
 
-    pub fn scan(&mut self) -> Scan {
-        self.ensure_installed();
+    pub fn scan(&mut self) -> (Scan, bool) {
+        let mut retry = self.ensure_installed();
         let mut paths = match watch::listed(&self.dir) {
             Ok(paths) => paths,
             Err(error) => {
+                retry = true;
                 self.troubles
                     .say(format!("{}: {error}", self.dir.display()));
                 Vec::new()
@@ -471,7 +479,7 @@ impl AgentFiles {
         self.processes = processes;
         self.troubles.done();
         assert!(agents.len() + unread.len() <= SOURCE_AGENTS_MAX);
-        Scan { agents, unread }
+        (Scan { agents, unread }, retry)
     }
 }
 
@@ -487,10 +495,12 @@ pub fn extension(lune: &Path) -> io::Result<String> {
 
 fn file_stamp_of(meta: &Metadata) -> FileStamp {
     FileStamp {
+        dev: meta.dev(),
         ino: meta.ino(),
         len: meta.len(),
         mode: meta.permissions().mode() & 0o777,
-        modified: meta.modified().ok(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
     }
 }
 
@@ -499,20 +509,49 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some(file_stamp_of(&meta))
 }
 
-fn install(pi: &Path, lune: &Path) -> io::Result<Option<FileStamp>> {
+fn verified_stamp(file: &fs::File, expected: &[u8]) -> io::Result<Option<FileStamp>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "expected a regular extension file",
+        ));
+    }
+    let stamp = file_stamp_of(&meta);
+    if stamp.len != u64::try_from(expected.len()).expect("extension length fits a u64") {
+        return Ok(None);
+    }
+    let mut bytes = vec![0; expected.len()];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok((bytes == expected).then_some(stamp))
+}
+
+fn install(pi: &Path, lune: &Path) -> io::Result<FileStamp> {
+    use rustix::fs::{Mode, OFlags, open};
+
     let text = extension(lune)?;
     let extensions = pi.join("extensions");
     let file = extensions.join(EXTENSION_FILE);
-    if fs::read(&file).is_ok_and(|there| there == text.as_bytes()) {
-        return Ok(file_stamp(&file));
+    match open(
+        &file,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(handle) => {
+            if let Some(stamp) = verified_stamp(&handle.into(), text.as_bytes())? {
+                return Ok(stamp);
+            }
+        }
+        Err(rustix::io::Errno::NOENT) => fs::create_dir_all(&extensions)?,
+        Err(error) => return Err(error.into()),
     }
-    fs::create_dir_all(&extensions)?;
-    let new = extensions.join(format!(".{EXTENSION_FILE}.{}.new", std::process::id()));
-    fs::write(&new, text)?;
-    fs::rename(&new, &file).inspect_err(|_| {
-        let _ = fs::remove_file(&new);
-    })?;
-    Ok(file_stamp(&file))
+    let mut new = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(&extensions)?;
+    new.write_all(text.as_bytes())?;
+    let installed = new.persist(file)?;
+    verified_stamp(&installed, text.as_bytes())?
+        .ok_or_else(|| io::Error::other("extension changed during installation"))
 }
 
 #[expect(
@@ -861,6 +900,42 @@ mod tests {
     }
 
     #[test]
+    fn verifying_an_open_extension_never_stamps_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::EXTENSION_FILE);
+        std::fs::write(&path, b"expected").unwrap();
+        let open = std::fs::File::open(&path).unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        std::fs::write(&path, b"replaced").unwrap();
+
+        let verified = super::verified_stamp(&open, b"expected").unwrap().unwrap();
+        assert_ne!(verified, super::file_stamp(&path).unwrap());
+        assert_eq!(super::verified_stamp(&open, b"replaced").unwrap(), None);
+    }
+
+    #[test]
+    fn an_edit_preserving_extension_length_and_mtime_is_repaired() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pi = scratch.path().join("agent");
+        std::fs::create_dir(&pi).unwrap();
+        let path = pi.join("extensions").join(super::EXTENSION_FILE);
+        let mut files = super::AgentFiles::new(scratch.path(), Some(pi));
+        assert!(!files.scan().1);
+        let original = std::fs::read(&path).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let mut edited = original.clone();
+        edited[0] ^= 1;
+        std::fs::write(&path, edited).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!files.scan().1);
+        assert_eq!(files.install_calls, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
     fn agent_files_caches_extension_stamp_and_reinstalls_on_delete_or_edit() {
         let scratch = tempfile::tempdir().unwrap();
         let lune = scratch.path().join("lune");
@@ -871,32 +946,32 @@ mod tests {
         let installed_path = pi.join("extensions").join(super::EXTENSION_FILE);
 
         let mut files = super::AgentFiles::new(&lune, Some(pi));
-        let _ = files.scan();
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 1);
         assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
         let first_stamp = super::file_stamp(&installed_path).unwrap();
 
-        let _ = files.scan();
-        let _ = files.scan();
+        assert!(!files.scan().1);
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 1);
         assert_eq!(super::file_stamp(&installed_path), Some(first_stamp));
 
         std::fs::remove_file(&installed_path).unwrap();
-        let _ = files.scan();
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 2);
         assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
         let after_delete_stamp = super::file_stamp(&installed_path).unwrap();
 
-        let _ = files.scan();
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 2);
         assert_eq!(super::file_stamp(&installed_path), Some(after_delete_stamp));
 
         std::fs::write(&installed_path, "tampered").unwrap();
-        let _ = files.scan();
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 3);
         assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
 
-        let _ = files.scan();
+        assert!(!files.scan().1);
         assert_eq!(files.install_calls, 3);
     }
 }

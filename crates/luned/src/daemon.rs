@@ -27,7 +27,6 @@ use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
 use lune_protocol::socket::{self, Bound, Found};
 use lune_protocol::watch::{HostVersion, LocalVersion};
-use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, oneshot};
@@ -584,15 +583,12 @@ fn follow(
             let mut files = claude::SessionFiles::new(claude_dir);
             let dir = files.dir().to_owned();
             let core = core.clone();
-            let read = move || (files.scan(), files.has_torn());
+            let read = move || files.scan();
             let tell = move |found| core.send(Command::Agents(found)).is_ok();
-            let any = |_: &Path| true;
-            let mode = RecursiveMode::NonRecursive;
-            watch::watch_ending_retry(
+            watch::watch_ending(
                 "claude",
-                dir,
-                mode,
-                any,
+                watch::Target::Directory(dir),
+                None,
                 SWEEP,
                 read,
                 agent::Scan::pids,
@@ -601,21 +597,14 @@ fn follow(
         }
         None => log::say("neither CLAUDE_CONFIG_DIR nor HOME is set, to find agents in"),
     }
-    let any = |_: &Path| true;
-    let mode = RecursiveMode::NonRecursive;
     let claude_path = claude_folder.map(transcripts::Folder::into_path_buf);
-    let claude_extra = claude_path.clone().map(|dir| watch::ExtraDir {
+    let claude_extra = claude_path.clone().map(|dir| watch::Target::Files {
         dir,
-        wanted: claude_status::watched_file,
+        names: claude_status::WATCHED_FILES,
     });
     let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
     let dir = claude_status_files.dir().to_owned();
-    let read = move || {
-        (
-            claude_status_files.scan(),
-            claude_status_files.needs_retry(),
-        )
-    };
+    let read = move || claude_status_files.scan();
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::ClaudeTelemetry(found)).is_ok()
@@ -626,25 +615,23 @@ fn follow(
             .map(|entry| entry.agent.pid().get())
             .collect()
     };
-    watch::watch_ending_extra(
+    watch::watch_ending(
         "claude-status",
-        dir,
-        mode,
-        any,
-        SWEEP,
+        watch::Target::Directory(dir),
         claude_extra,
+        SWEEP,
         read,
         claude_status_pids,
         tell,
     )?;
     let pi_path = pi_folder.map(transcripts::Folder::into_path_buf);
-    let pi_extra = pi_path.as_ref().map(|dir| watch::ExtraDir {
+    let pi_extra = pi_path.as_ref().map(|dir| watch::Target::Files {
         dir: dir.join("extensions"),
-        wanted: pi::watched_file,
+        names: pi::WATCHED_FILES,
     });
     let mut files = pi::AgentFiles::new(folder, pi_path);
     let dir = files.dir().to_owned();
-    let read = move || (files.scan(), false);
+    let read = move || files.scan();
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::PiAgents(found)).is_ok()
@@ -655,30 +642,36 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending_extra(
+    watch::watch_ending(
         "pi",
-        dir,
-        mode,
-        any,
-        SWEEP,
+        watch::Target::Directory(dir),
         pi_extra,
+        SWEEP,
         read,
         agent::Scan::pids,
         tell,
     )?;
     let agy_path = agy_folder.map(transcripts::Folder::into_path_buf);
-    let agy_extra = agy_path.clone().map(|dir| watch::ExtraDir {
+    let agy_extra = agy_path.clone().map(|dir| watch::Target::Files {
         dir,
-        wanted: agy::watched_file,
+        names: agy::WATCHED_FILES,
     });
     let mut files = agy::AgentFiles::new(folder, agy_path);
     let dir = files.dir().to_owned();
-    let read = move || (files.scan(), files.needs_retry());
+    let read = move || files.scan();
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
-    watch::watch_ending_extra("agy", dir, mode, any, SWEEP, agy_extra, read, pids, tell)?;
+    watch::watch_ending(
+        "agy",
+        watch::Target::Directory(dir),
+        agy_extra,
+        SWEEP,
+        read,
+        pids,
+        tell,
+    )?;
     let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());
