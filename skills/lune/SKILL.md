@@ -46,11 +46,11 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -70,6 +70,9 @@ lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machin
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
+lune talk queue
+lune talk queue add --repo <absolute-main-worktree> <number>...
+lune talk queue remove <issue-url>
 lune talk --open
 lune talk --new
 lune talk --answered
@@ -131,7 +134,11 @@ lune update [--mux]
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
-  (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
+  (passing `--skills ""` skips the review stage). Both start commands accept
+  `--effort <level>` to override each stage's reasoning effort for this run.
+  Otherwise each stage uses its `effort` in `config.toml` or the harness default.
+  `flow status` shows the current setting, which survives resume and retry.
+  Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
   the branch's pull request open. An unattended `--prompt` flow on a branch
@@ -154,7 +161,16 @@ lune update [--mux]
   (or `--timeout-secs <secs>` / `--idle-secs <secs>`) changes a paused flow's
   step limits without aborting it, and `resume` uses the new limits. After a
   timeout with a captured session, `resume` continues the same session while
-  `retry` starts the stage over. After `takeover`, `resume` checks the stage and
+  `retry` starts the stage over. `resume --harness <h>` and `retry --harness <h>`
+  switch a paused or failed flow to another harness and rerun its step there,
+  keeping its stage, pull request, review files and counters; the new agent
+  cannot resume the old one's session, so it starts fresh, told why the last
+  step stopped and to read the worktree's diff first. A running flow switches
+  at its next step and shows `agy → claude at its next step`. `--project <name>`
+  or `--from <h>` (without `--dir`) switch every unfinished flow of a project or
+  on a harness at once, leaving out flows you took over. An effort level the new harness lacks is refused and
+  nothing changes. A step that failed on its agent's quota says `out of quota`
+  and offers `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
   records a blocker the agent cannot fix and pauses the flow when the step ends.
   In the final message, mention any check deferred to CI because it needs another platform.
@@ -164,7 +180,7 @@ lune update [--mux]
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from
-  the worktree's folder.
+  the worktree's folder, with the harness that ran it.
 - `agents` lists the agents that run on this machine.
 - `prune` deletes the worktrees of a repository's merged pull requests: see
   [Merged worktrees](#merged-worktrees).
@@ -200,17 +216,20 @@ lune update [--mux]
   keys whose terminal was recreated are refused. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
-  paused (with why), resumed, retried, taken over, aborted, landed and done, step
+  paused (with why), resumed, retried, switched to another harness, taken over,
+  aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
   issues filed, a `lune start --ship` that started no flow (with why),
   orchestrators' notes, and needs opened and done.
   `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
-  `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
+  `flow_resumed`, `flow_retried`, `flow_switched`, `flow_taken_over`, `flow_aborted`,
+  `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
   `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
-  `orchestrator_note`, `needs_you` or `needs_you_done`, again for more.
+  `orchestrator_note`, `needs_you`, `needs_you_done`, `restart_resumed` or
+  `talk_queue`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
   `lune journal note "<text>"` writes an `orchestrator_note` for the project of
   the folder it runs in (`main` in any other folder): what a pass started,
@@ -242,6 +261,13 @@ lune update [--mux]
   **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
   `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
   Talk's agent to answer for listening. Don't run either yourself.
+- `talk queue` lists overnight ship orders on this machine and the local
+  window for starting them. On the user's request, `add` queues GitHub
+  issue numbers in a wt clone for tonight. It needs a running luned.
+  Talk checks both quota windows and free disk before starting a flow.
+  `remove` cancels a pending order or clears one left for review. It leaves
+  running flows alone. Read `lune journal --kind talk_queue --json` for
+  decisions and the full journal for the resulting flows.
 - `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
   in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
   in its own state folder (`--harness` picks the harness; Claude Code by default). Its
@@ -306,9 +332,12 @@ them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
 and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
-  first, then the clones `wt clone` made that are no project yet, and takes a
-  folder's path typed in it. Enter goes to a project, or makes one of the clone
-  or the folder, and Ctrl+r renames the highlighted project.
+  first, then the clones `wt clone` made that are no project yet, then their
+  GitHub repositories. Type a folder's path to open it as a project,
+  `owner/repo` or a GitHub link to clone it under `~/lune`, or a plain name to
+  make an empty project with `wt new` in `~/lune/<name>`. Enter on a clone or
+  new project row opens the default branch with the agent picked last.
+  Ctrl+r renames the highlighted project.
 - **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
   **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).

@@ -50,22 +50,43 @@ pub struct Args {
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub effort: Option<flows::Effort>,
     pub skills: Option<String>,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
+    pub project: Option<String>,
+    pub from: Option<StepHarness>,
 }
 
 struct StartArgs<'a> {
     dir: Option<&'a Path>,
     mode: flows::FlowMode,
     harness: Option<StepHarness>,
+    effort: Option<flows::Effort>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
     skills: flows::ShipReviewSkills,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Picked<'a> {
+    One(Option<&'a Path>),
+    Many {
+        project: Option<&'a str>,
+        from: Option<FlowHarness>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwitchArgs<'a> {
+    to: FlowHarness,
+    then: FlowControl,
+    picked: Picked<'a>,
+}
+
 enum ResolvedAction<'a> {
     List,
+    Switch(SwitchArgs<'a>),
     Status {
         dir: Option<&'a Path>,
     },
@@ -104,6 +125,7 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
         ResolvedAction::List => list(&tasks, &daemon, folder),
         ResolvedAction::Status { dir } => status(&tasks, &daemon, folder, dir),
         ResolvedAction::Start(start_args) => start(&tasks, &daemon, folder, &start_args),
+        ResolvedAction::Switch(switch_args) => switch(&tasks, &daemon, folder, &switch_args),
         ResolvedAction::Control { dir, control: kind } => {
             control(&tasks, &daemon, folder, dir, kind)
         }
@@ -125,17 +147,34 @@ pub fn run(args: &Args, folder: &Path) -> ExitCode {
 
 fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
     let action = args.action.unwrap_or(Action::Status);
+    let switches = matches!(action, Action::Resume | Action::Retry) && args.harness.is_some();
     if !matches!(action, Action::Start)
         && (args.prompt.is_some()
             || args.flow.is_some()
             || args.interactive
-            || args.harness.is_some()
+            || args.effort.is_some()
             || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive, --harness and --skills apply to `lune flow start`"
+            "--prompt, --flow, --interactive, --effort and --skills apply to `lune flow start`"
                 .to_owned(),
         );
+    }
+    if !matches!(action, Action::Start) && args.harness.is_some() && !switches {
+        return Err(
+            "--harness applies to `lune flow start`, `lune flow resume` and `lune flow retry`"
+                .to_owned(),
+        );
+    }
+    if (args.project.is_some() || args.from.is_some()) && !switches {
+        return Err(
+            "--project and --from pick the flows that `lune flow retry --harness` or \
+             `lune flow resume --harness` switches"
+                .to_owned(),
+        );
+    }
+    if let (true, Some(harness)) = (switches, args.harness) {
+        return resolve_switch(args, action, harness.flow()).map(ResolvedAction::Switch);
     }
     match action {
         Action::Limit => {}
@@ -166,6 +205,9 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         }
         Action::Status => ResolvedAction::Status { dir },
         Action::Start => {
+            if let (Some(harness), Some(level)) = (args.harness, args.effort) {
+                level.validate(harness.flow())?;
+            }
             let skills = match args.skills.as_deref() {
                 Some(raw) => parse_cli_ship_skills(raw)?,
                 None => flows::ShipReviewSkills::Default,
@@ -178,6 +220,7 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                     flows::FlowMode::Unattended
                 },
                 harness: args.harness,
+                effort: args.effort,
                 flow_name: args.flow.as_deref(),
                 prompt: args.prompt.as_deref(),
                 skills,
@@ -237,6 +280,37 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         },
     };
     Ok(resolved)
+}
+
+fn resolve_switch(args: &Args, action: Action, to: FlowHarness) -> Result<SwitchArgs<'_>, String> {
+    let then = match action {
+        Action::Resume => FlowControl::Resume,
+        Action::Retry => FlowControl::RetryStep,
+        _ => unreachable!("only resume and retry switch a flow's harness"),
+    };
+    if !args.positional.is_empty() {
+        return Err(
+            "positional arguments apply only to `lune flow limit` and `lune flow report`"
+                .to_owned(),
+        );
+    }
+    if args.timeout_secs.is_some() || args.idle_secs.is_some() {
+        return Err("--timeout-secs and --idle-secs apply to `lune flow limit`".to_owned());
+    }
+    let many = args.project.is_some() || args.from.is_some();
+    let picked = match (many, args.dir.as_deref()) {
+        (true, Some(_)) => {
+            return Err(
+                "give --dir for one flow, or --project and --from for many, not both".to_owned(),
+            );
+        }
+        (true, None) => Picked::Many {
+            project: args.project.as_deref(),
+            from: args.from.map(StepHarness::flow),
+        },
+        (false, dir) => Picked::One(dir),
+    };
+    Ok(SwitchArgs { to, then, picked })
 }
 
 fn parse_limit_args(args: &Args) -> Result<(Option<PathBuf>, flows::StepLimitsUpdate), String> {
@@ -337,8 +411,15 @@ impl FlowStart {
                 prompt,
                 skills,
             } => {
-                let request =
-                    flows::start_request(worktree, *mode, harness, None, prompt.clone(), skills);
+                let request = flows::start_request(
+                    worktree,
+                    *mode,
+                    harness,
+                    None,
+                    prompt.clone(),
+                    skills,
+                    None,
+                );
                 client.start_flow(request)
             }
             FlowStart::Review {
@@ -367,8 +448,9 @@ pub fn start_on(
     flow_name: Option<String>,
     prompt: Option<String>,
     skills: &flows::ShipReviewSkills,
+    effort: Option<flows::Effort>,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills);
+    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills, effort);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 
@@ -416,8 +498,10 @@ fn list(
 }
 
 struct ListedFlow {
+    effort: Option<flows::Effort>,
     worktree: WorktreeId,
     row: FlowRow,
+    harness_next: Option<FlowHarness>,
     past_steps: Vec<flows::PastStep>,
 }
 
@@ -427,11 +511,40 @@ impl ListedFlow {
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
+        let harness_next = match said.harness_next {
+            Some(next) => Some(FlowHarness::of(Harness::said(Some(next))?)?),
+            None => None,
+        };
         Ok(ListedFlow {
+            effort: said.effort.as_deref().map(str::parse).transpose()?,
             worktree,
             row,
+            harness_next,
             past_steps,
         })
+    }
+
+    fn runs_on(&self) -> Option<FlowHarness> {
+        self.row
+            .harness
+            .and_then(|harness| FlowHarness::of(harness).ok())
+    }
+
+    fn harness_said(&self) -> String {
+        let now = self.row.harness.map_or("unknown", Harness::program);
+        match self.harness_next {
+            Some(next) => format!("{now} → {} at its next step", next.program()),
+            None => now.to_owned(),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        matches!(
+            self.row.status,
+            flows::FlowStatus::Merged
+                | flows::FlowStatus::ReadyToMerge
+                | flows::FlowStatus::Reviewed
+        )
     }
 
     fn all(said: &[FlowSummary]) -> Result<Vec<ListedFlow>, String> {
@@ -522,6 +635,7 @@ fn start(
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
         &start_args.skills,
+        start_args.effort,
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -531,6 +645,138 @@ fn start(
         None => println!("flow started on {}", folders.named(worktree)),
     }
     Ok(())
+}
+
+fn projects_of(projects: &[Project]) -> BTreeMap<WorktreeId, String> {
+    projects
+        .iter()
+        .flat_map(|project| {
+            project
+                .worktrees()
+                .iter()
+                .map(|worktree| (worktree.id, project.name.to_string()))
+        })
+        .collect()
+}
+
+struct PickedFlows {
+    switched: Vec<WorktreeId>,
+    taken_over: Vec<WorktreeId>,
+}
+
+fn picked_flows(
+    listed: &[ListedFlow],
+    projects: &BTreeMap<WorktreeId, String>,
+    to: FlowHarness,
+    project: Option<&str>,
+    from: Option<FlowHarness>,
+) -> PickedFlows {
+    let (taken_over, switched): (Vec<&ListedFlow>, Vec<&ListedFlow>) = listed
+        .iter()
+        .filter(|flow| !flow.finished())
+        .filter(|flow| flow.runs_on() != Some(to) || flow.harness_next.is_some())
+        .filter(|flow| from.is_none_or(|from| flow.runs_on() == Some(from)))
+        .filter(|flow| {
+            project.is_none_or(|project| {
+                projects
+                    .get(&flow.worktree)
+                    .is_some_and(|named| named == project)
+            })
+        })
+        .partition(|flow| flow.row.status.is_taken_over());
+    PickedFlows {
+        switched: switched.iter().map(|flow| flow.worktree).collect(),
+        taken_over: taken_over.iter().map(|flow| flow.worktree).collect(),
+    }
+}
+
+fn switch(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    folder: &Path,
+    switch_args: &SwitchArgs<'_>,
+) -> Result<(), String> {
+    let projects = worktrees::kept(folder)?;
+    let folders = Folders::of(&projects);
+    let SwitchArgs { to, then, picked } = switch_args;
+    let (project, from) = match picked {
+        Picked::One(dir) => {
+            let worktree = resolve_worktree(&projects, *dir)?;
+            let flow = switch_one(tasks, daemon, worktree, *to, *then)?;
+            match flow {
+                Some(flow) => print_summary_detail(&flow, &folders),
+                None => println!("flow cleared on {}", folders.named(worktree)),
+            }
+            return Ok(());
+        }
+        Picked::Many { project, from } => (*project, *from),
+    };
+    let response = fetch_list(tasks, daemon)?;
+    print_warnings(&response.config_warnings);
+    let listed = ListedFlow::all(&response.flows)?;
+    let PickedFlows {
+        switched: picked,
+        taken_over,
+    } = picked_flows(&listed, &projects_of(&projects), *to, project, from);
+    for worktree in &taken_over {
+        println!(
+            "{}  taken over, left as it is; switch it with --dir once you are done",
+            folders.named(*worktree)
+        );
+    }
+    if picked.is_empty() {
+        println!("no active flow to switch to {}", to.program());
+        return Ok(());
+    }
+    let mut refused = 0_usize;
+    for worktree in &picked {
+        match switch_one(tasks, daemon, *worktree, *to, *then) {
+            Ok(Some(flow)) => print_summary_line(&flow, &folders),
+            Ok(None) => println!("{}  flow cleared", folders.named(*worktree)),
+            Err(why) => {
+                refused += 1;
+                eprintln!("lune: {}: {why}", folders.named(*worktree));
+            }
+        }
+    }
+    assert!(refused <= picked.len());
+    if refused > 0 {
+        return Err(format!(
+            "{refused} of {} flows stayed as they were",
+            picked.len()
+        ));
+    }
+    Ok(())
+}
+
+fn switch_one(
+    tasks: &tokio::runtime::Handle,
+    daemon: &luned::Shared,
+    worktree: WorktreeId,
+    to: FlowHarness,
+    then: FlowControl,
+) -> Result<Option<ListedFlow>, String> {
+    let request = ControlFlowRequest {
+        on: None,
+        worktree: worktree.get(),
+        control: then.into(),
+        harness: Some(to.harness().to_api().into()),
+    };
+    let response = tasks
+        .block_on(daemon.control_flow(luned::ANSWER, request))
+        .map_err(|unasked| unasked.said(None))?;
+    let flow = response.flow.as_ref().map(ListedFlow::of).transpose()?;
+    if let Some(flow) = &flow
+        && flow.runs_on() != Some(to)
+        && flow.harness_next != Some(to)
+    {
+        return Err(format!(
+            "luned left the flow on {}; a luned older than harness switching ignores \
+             --harness, so update it",
+            flow.harness_said()
+        ));
+    }
+    Ok(flow)
 }
 
 fn control(
@@ -547,6 +793,7 @@ fn control(
         on: None,
         worktree: worktree.get(),
         control: control.into(),
+        harness: None,
     };
     let response = tasks
         .block_on(daemon.control_flow(luned::ANSWER, request))
@@ -797,11 +1044,14 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     let mode = mode_label(flow.mode);
     println!(
-        "{}  {} ({mode})  {}  {}",
+        "{}  {} ({mode})  {}  {}{}",
         folders.named(listed.worktree),
         flow.flow_name,
-        flow.harness.map_or("unknown", Harness::program),
-        flow.badge
+        listed.harness_said(),
+        flow.badge,
+        listed
+            .effort
+            .map_or_else(String::new, |level| format!("  effort {}", level.as_str()))
     );
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
@@ -812,11 +1062,14 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
-    println!(
-        "harness: {}",
-        flow.harness.map_or("unknown", Harness::program)
-    );
+    println!("harness: {}", listed.harness_said());
     println!("stage: {} {}", flow.step, flow.stage_label);
+    println!(
+        "effort: {}",
+        listed
+            .effort
+            .map_or("harness default", flows::Effort::as_str)
+    );
     if let Some(skills) = flow.stage_skills.as_ref() {
         if skills.is_single() {
             println!("skill: {}", skills.primary());
@@ -869,7 +1122,8 @@ fn print_past_steps(past_steps: &[flows::PastStep], harness: Option<Harness>) {
     }
     println!("past steps, resumed from the worktree's folder:");
     for step in past_steps {
-        match harness {
+        let ran_on = step.harness.map(FlowHarness::harness).or(harness);
+        match ran_on {
             Some(harness) => println!(
                 "  {}: {} {} {}",
                 step.name,
@@ -906,6 +1160,7 @@ fn control_name(control: flows::FlowControl) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luned::api;
 
     fn limit_args(
         limit: &[&str],
@@ -921,9 +1176,12 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs,
             idle_secs,
+            project: None,
+            from: None,
         }
     }
 
@@ -984,9 +1242,12 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
+            project: None,
+            from: None,
         };
         assert!(resolve_action(&list_with_dir).is_err());
 
@@ -998,9 +1259,12 @@ mod tests {
             flow: Some("quick".to_owned()),
             interactive: true,
             harness: Some(StepHarness::Pi),
+            effort: Some("high".parse().unwrap()),
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             timeout_secs: None,
             idle_secs: None,
+            project: None,
+            from: None,
         };
         let ResolvedAction::Start(resolved) = resolve_action(&start_args).unwrap() else {
             panic!("expected ResolvedAction::Start");
@@ -1008,6 +1272,7 @@ mod tests {
         assert_eq!(resolved.dir, Some(Path::new("/wt")));
         assert_eq!(resolved.mode, flows::FlowMode::Interactive);
         assert_eq!(resolved.harness, Some(StepHarness::Pi));
+        assert_eq!(resolved.effort.unwrap().as_str(), "high");
         assert_eq!(resolved.flow_name, Some("quick"));
         assert_eq!(resolved.prompt, Some("fix bug"));
         assert_eq!(
@@ -1046,9 +1311,12 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
+            project: None,
+            from: None,
         };
 
         let with_dir = report(&["gh login expired"], Some("/wt"));
@@ -1080,9 +1348,12 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
+            project: None,
+            from: None,
         };
         assert!(resolve_action(&status_with_extra).is_err());
 
@@ -1148,5 +1419,191 @@ mod tests {
             "{formatted}"
         );
         assert!(formatted.contains("2 limit hits"), "{formatted}");
+    }
+
+    fn switch_args(action: Action, harness: StepHarness) -> Args {
+        Args {
+            action: Some(action),
+            positional: Vec::new(),
+            dir: None,
+            prompt: None,
+            flow: None,
+            interactive: false,
+            harness: Some(harness),
+            effort: None,
+            skills: None,
+            timeout_secs: None,
+            idle_secs: None,
+            project: None,
+            from: None,
+        }
+    }
+
+    #[test]
+    fn retry_and_resume_take_a_harness_to_switch_the_flow_to() {
+        let mut retry = switch_args(Action::Retry, StepHarness::Claude);
+        retry.dir = Some(PathBuf::from("/wt"));
+        let Ok(ResolvedAction::Switch(switch)) = resolve_action(&retry) else {
+            panic!("expected ResolvedAction::Switch");
+        };
+        assert_eq!(
+            switch,
+            SwitchArgs {
+                to: FlowHarness::ClaudeCode,
+                then: FlowControl::RetryStep,
+                picked: Picked::One(Some(Path::new("/wt"))),
+            }
+        );
+
+        let mut resume = switch_args(Action::Resume, StepHarness::Codex);
+        resume.project = Some("garimpo".to_owned());
+        resume.from = Some(StepHarness::Agy);
+        let Ok(ResolvedAction::Switch(switch)) = resolve_action(&resume) else {
+            panic!("expected ResolvedAction::Switch");
+        };
+        assert_eq!(
+            switch,
+            SwitchArgs {
+                to: FlowHarness::Codex,
+                then: FlowControl::Resume,
+                picked: Picked::Many {
+                    project: Some("garimpo"),
+                    from: Some(FlowHarness::Antigravity),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_harness_switch_refuses_what_it_cannot_honour() {
+        for action in [Action::Pause, Action::Skip, Action::Abort, Action::Status] {
+            assert!(
+                resolve_action(&switch_args(action, StepHarness::Claude)).is_err(),
+                "{action:?} takes no --harness"
+            );
+        }
+        let mut both = switch_args(Action::Retry, StepHarness::Claude);
+        both.dir = Some(PathBuf::from("/wt"));
+        both.project = Some("garimpo".to_owned());
+        assert!(resolve_action(&both).is_err(), "--dir and --project");
+
+        let mut no_harness = switch_args(Action::Retry, StepHarness::Claude);
+        no_harness.harness = None;
+        no_harness.from = Some(StepHarness::Agy);
+        assert!(
+            resolve_action(&no_harness).is_err(),
+            "--from needs --harness"
+        );
+
+        let mut with_effort = switch_args(Action::Retry, StepHarness::Claude);
+        with_effort.effort = Some("high".parse().unwrap());
+        assert!(resolve_action(&with_effort).is_err());
+
+        let mut with_limit = switch_args(Action::Resume, StepHarness::Claude);
+        with_limit.timeout_secs = Some(60);
+        assert!(resolve_action(&with_limit).is_err());
+
+        let mut with_positional = switch_args(Action::Resume, StepHarness::Claude);
+        with_positional.positional = vec!["/wt".to_owned()];
+        assert!(resolve_action(&with_positional).is_err());
+    }
+
+    fn listed(
+        worktree: u64,
+        harness: Harness,
+        next: Option<FlowHarness>,
+        badge: &str,
+    ) -> ListedFlow {
+        let status = match badge {
+            "merged" => api::flow_summary::Status::Merged(()),
+            "paused" | "taken over" => api::flow_summary::Status::Paused(api::FlowPausedStatus {
+                reason: api::FlowPauseReason::StepFailed.into(),
+                taken_over: badge == "taken over",
+                notice_dismissed: false,
+            }),
+            _ => api::flow_summary::Status::Running(()),
+        };
+        let said = FlowSummary {
+            worktree,
+            flow_name: "default".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            harness: harness.to_api().into(),
+            harness_next: next.map(|next| next.harness().to_api().into()),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: badge.to_owned(),
+            status: Some(status),
+            ..FlowSummary::default()
+        };
+        ListedFlow::of(&said).unwrap()
+    }
+
+    #[test]
+    fn many_flows_switch_by_project_and_harness_and_skip_the_settled() {
+        let wt = |id| WorktreeId::of(id).unwrap();
+        let flows = [
+            listed(1, Harness::Antigravity, None, "paused"),
+            listed(2, Harness::Antigravity, None, "running"),
+            listed(3, Harness::Codex, None, "paused"),
+            listed(4, Harness::Antigravity, None, "merged"),
+            listed(5, Harness::ClaudeCode, None, "paused"),
+            listed(
+                6,
+                Harness::ClaudeCode,
+                Some(FlowHarness::Antigravity),
+                "running",
+            ),
+            listed(7, Harness::Antigravity, None, "paused"),
+            listed(8, Harness::Antigravity, None, "taken over"),
+        ];
+        let projects: BTreeMap<WorktreeId, String> = [1, 2, 3, 4, 5, 6, 8]
+            .into_iter()
+            .map(|id| (wt(id), "garimpo".to_owned()))
+            .chain([(wt(7), "lune".to_owned())])
+            .collect();
+        let to = FlowHarness::ClaudeCode;
+        let garimpo = picked_flows(&flows, &projects, to, Some("garimpo"), None);
+        assert_eq!(
+            garimpo.switched,
+            [wt(1), wt(2), wt(3), wt(6)],
+            "a finished flow and one already on the harness stay out"
+        );
+        assert_eq!(
+            garimpo.taken_over,
+            [wt(8)],
+            "a flow the user took over is not retried under them"
+        );
+        assert_eq!(
+            picked_flows(&flows, &projects, to, None, Some(FlowHarness::Antigravity)).switched,
+            [wt(1), wt(2), wt(7)]
+        );
+        assert_eq!(
+            picked_flows(
+                &flows,
+                &projects,
+                to,
+                Some("garimpo"),
+                Some(FlowHarness::Antigravity)
+            )
+            .switched,
+            [wt(1), wt(2)]
+        );
+        let nothing = picked_flows(&flows, &projects, to, Some("nothing"), None);
+        assert!(nothing.switched.is_empty() && nothing.taken_over.is_empty());
+    }
+
+    #[test]
+    fn a_flow_names_the_harness_it_switches_to() {
+        let pending = listed(
+            1,
+            Harness::Antigravity,
+            Some(FlowHarness::ClaudeCode),
+            "running",
+        );
+        assert_eq!(pending.harness_said(), "agy → claude at its next step");
+        assert_eq!(pending.runs_on(), Some(FlowHarness::Antigravity));
+        let settled = listed(1, Harness::ClaudeCode, None, "paused");
+        assert_eq!(settled.harness_said(), "claude");
     }
 }

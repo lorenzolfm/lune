@@ -38,7 +38,9 @@ the root of the repository.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
   verbs. It watches the luned of each machine named in it, and shows them as
-  one inbox and one tree.
+  one inbox, work tree, flow list and usage dashboard. It resolves each
+  flow’s active view on the displayed machine and combines subscription
+  windows by harness across machines. Session costs stay with each agent.
 
 ### Builds that differ
 
@@ -181,6 +183,62 @@ polled as before: a check suite sends its event only once all its checks end,
 none as it starts after a push, and a commit status and mergeability send none.
 So is every pull request whose gh is reconnecting, until it listens again. A gh with no `event` command, or an account GitHub
 refuses, leaves every pull request polled as before.
+
+### Overnight shipping
+
+Ask Talk to “ship #1154 and #1155 tonight” and name the repository. Talk
+runs `lune talk queue add --repo /absolute/path/to/main 1154 1155` against a
+GitHub clone managed by wt. The queue belongs to the local machine. Inspect
+it with `lune talk queue` or cancel a pending order with
+`lune talk queue remove https://github.com/owner/repo/issues/1154`.
+
+To change when Talk starts work or how much capacity it reserves, override
+these defaults in `config.toml`.
+
+```toml
+[talk]
+queue_from = "20:00"
+queue_until = "08:00"
+queue_free_gib = 20
+queue_min_percent = 10
+```
+
+Times are local and the interval crosses midnight. An order before the
+morning cutoff belongs to the night in progress. Later orders wait for
+the evening. At the cutoff Talk leaves unstarted orders for review and
+lets started flows finish. Set `brief_at = "08:00"` under `[talk]` for a
+scheduled morning brief, or ask for one when you return.
+
+While orders are pending or overnight flows can still make progress, luned
+stays up. The private `Talk/ship-queue.json` file under its state directory
+holds up to 128 distinct issues. The CLI and worker lock updates and
+replace the file atomically. The worker claims an order before creating a
+worktree and saves the flow before launching the agent. An interrupted
+claim needs inspection, so a crash cannot silently replay an order.
+
+Talk reserves 20 GiB per running overnight build plus the proposed build,
+above the free-space floor. It compares the smaller of the five-hour and
+weekly balances for each idle harness. Gemini comes from `agy usage --json`
+and Claude Code from local agent telemetry. Both windows must be current
+and meet the minimum. The higher balance wins, with agy winning ties.
+These estimates govern admission. Token costs and disk usage can change
+while a flow runs. Talk never stops a flow to enforce a limit.
+
+The worker checks flow capacity before preparing a fresh issue branch and
+worktree. An existing local branch, pushed branch or pull request needs
+review. If preparation succeeds but the start is held, Talk saves the
+worktree ID and starting commit. A missing or changed commit needs review,
+even if the working tree is clean. Talk rechecks the issue, origin, branch,
+disk, quota expiry, time window and flow limits before starting the normal
+unattended ship flow.
+
+For an unreadable checks result or unknown GitHub state, Talk can retry
+the GitHub read once against the saved checkout head. The retry survives
+restarts and never pushes local changes. A missing head or a stacked batch
+requires normal flow recovery. Standard recovery also handles idle steps,
+missing pull requests and GitHub waits.
+`lune journal --kind talk_queue --json` lists queue decisions.
+The full journal also includes each flow's pauses and recoveries.
 
 ### How a request flows
 
@@ -354,7 +412,7 @@ model:
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
 | `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), `needs.json` (the needs `lune needs` opened and has yet to see done), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
-| `~/lune` | clones lune made, always listed beside what zoxide knows |
+| `~/lune` | clones lune made and projects `wt new` made from the Projects list, always listed beside what zoxide knows |
 
 The `projects` file (`domain/src/projects/kept.rs`) retains only the active
 layout schema family (`V15` to `V17`) and prunes prior schemas after a release

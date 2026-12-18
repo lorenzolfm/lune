@@ -11,7 +11,6 @@
   devPackages,
   nextest,
   testTools,
-  atticPush,
   ciCacheExport,
   rustfmtWrapper,
 }:
@@ -140,7 +139,6 @@ pkgs.writeShellApplication {
   meta.description = "lune build recipes on the flake-pinned toolchain";
   passthru.commands = {
     inherit (commands) lint deny fmt;
-    attic-push = atticPush;
     ci-cache-export = ciCacheExport;
     ios-build = command (import ./commands/ios.nix args).build;
   };

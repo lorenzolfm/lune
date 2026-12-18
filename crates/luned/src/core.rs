@@ -24,7 +24,7 @@ use lune_protocol::shell::Doing;
 use lune_protocol::telemetry::AgentTelemetry;
 use lune_protocol::watch::{HostVersion, LocalVersion};
 use prost::Message as _;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
@@ -335,6 +335,7 @@ pub enum Command {
     Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
     Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
+    AgentPresence(oneshot::Sender<watch::Receiver<bool>>),
     SleepFacts(oneshot::Sender<SleepFacts>),
     List(oneshot::Sender<api::ListAgentsResponse>),
     HostAll(oneshot::Sender<AllSnapshot>),
@@ -590,6 +591,17 @@ pub struct Wakes {
     pub git: SyncSender<()>,
     pub github: SyncSender<()>,
     pub projects: SyncSender<()>,
+}
+
+impl Wakes {
+    fn dirs_changed(&self, before: &FollowDirs, after: &FollowDirs) {
+        if !after.is_subset(before) {
+            wake(&self.git);
+        }
+        if !before.is_subset(after) {
+            wake(&self.github);
+        }
+    }
 }
 
 const COMMANDS_MAX: usize = 64;
@@ -927,6 +939,7 @@ struct Known {
     osc_processes: HashMap<(TerminalKey, AgentPid), CachedProcess>,
     osc_troubles: Troubles,
     agent_statuses: Statuses,
+    agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
     on_github: BTreeMap<Dir, Found>,
@@ -989,6 +1002,7 @@ impl Known {
             osc_processes: HashMap::new(),
             osc_troubles: Troubles::default(),
             agent_statuses: Statuses::default(),
+            agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
             on_github: BTreeMap::new(),
@@ -1121,9 +1135,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(now.len() <= VIEWS_MAX);
                 let before = known.dirs();
                 known.terminals = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_projects_and_views();
             }
             Command::GitStatus {
@@ -1193,9 +1205,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.projects = projects;
                 known.revision = revision;
                 journal::places(known.places());
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 if known.watched_projects() != before_projects {
                     wake(&wakes.projects);
                 }
@@ -1205,9 +1215,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::Missing(now) => {
                 let before = known.dirs();
                 known.missing = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_missing();
             }
             Command::Listed(now) if now == known.listed => known.retry_flows_if_owed(),
@@ -1284,6 +1292,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::AllAgents(answer) => {
                 let _ = answer.send(known.all_agents());
+            }
+            Command::AgentPresence(answer) => {
+                let _ = answer.send(known.agent_presence.subscribe());
             }
             Command::SleepFacts(answer) => {
                 let _ = answer.send(known.sleep_facts());
@@ -2693,6 +2704,10 @@ impl Known {
         };
         assert!(self.sayings.matches(&local.sayings));
         assert_eq!(local.unread as usize, local.unread_files.len());
+        if self.local.agents.is_empty() != local.agents.is_empty() {
+            let previous = self.agent_presence.send_replace(!local.agents.is_empty());
+            assert_eq!(previous, !self.local.agents.is_empty());
+        }
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
             for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
                 journal::say(&said, noted);
@@ -3695,6 +3710,8 @@ osc_7501_app = "opencode"
             )
         };
         let listed = || ask(&core, Command::List).unwrap().agents;
+        let mut presence = ask(&core, Command::AgentPresence).unwrap();
+        assert!(!*presence.borrow());
 
         core.send(Command::MuxTerminals(mux_terminals([make_terminal(
             &["vim", "notes.txt"],
@@ -3732,6 +3749,10 @@ osc_7501_app = "opencode"
         let active = listed();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].status_rung, Some(api::StatusRung::Osc7501.into()));
+        assert!(*presence.borrow_and_update());
+        core.send(Command::MuxTerminals(BTreeMap::new())).unwrap();
+        assert_eq!(listed(), []);
+        assert!(!*presence.borrow());
     }
 
     #[test]
@@ -5000,9 +5021,10 @@ osc_7501_app = "opencode"
         use lune_protocol::git::{Changes, Head, Upstream};
 
         let wake = || mpsc::sync_channel(4).0;
+        let (github, heard_github) = mpsc::sync_channel(4);
         let core = start(Wakes {
             git: wake(),
-            github: wake(),
+            github,
             projects: wake(),
         })
         .unwrap();
@@ -5069,6 +5091,7 @@ osc_7501_app = "opencode"
         assert!(after_first_version.seq() > before.version().seq());
         let after_first = ask(&core, Command::HostLocal).unwrap();
         assert_eq!(after_first.version(), after_first_version);
+        assert_eq!(heard_github.try_iter().count(), 1);
         assert!(!Arc::ptr_eq(
             &before.local.git_statuses,
             &after_first.local.git_statuses
@@ -5181,6 +5204,15 @@ osc_7501_app = "opencode"
             })
             .collect();
         assert_eq!(retried, vec![second_rev]);
+        assert_eq!(heard_github.try_iter().count(), 0);
+
+        core.send(Command::Projects {
+            projects: Ok(Projects::default()),
+            revision: second_rev.next(),
+        })
+        .unwrap();
+        assert!(ask(&core, Command::Branches).unwrap().is_empty());
+        assert_eq!(heard_github.try_iter().count(), 1, "the branch was removed");
     }
 
     #[test]

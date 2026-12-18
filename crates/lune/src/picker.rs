@@ -12,6 +12,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
 use lune_domain::rows::Unopened;
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -20,11 +21,11 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
-use luned::links::{Branch, Work, WorkFrom};
+use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
-use luned::repositories::{self, GitHubRepository, Repository};
+use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
 
@@ -400,6 +401,10 @@ pub enum Picked {
     Clone {
         on: Machine,
         repository: GitHubRepository,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
     },
     Plan {
         on: Machine,
@@ -1008,6 +1013,24 @@ pub enum ProjectKey {
         on: Machine,
         repository: GitHubRepository,
     },
+    New {
+        on: Machine,
+        folder: NewFolder,
+    },
+}
+
+enum TypedProject {
+    Clone(NameWithOwner),
+    New(NewFolder),
+}
+
+impl TypedProject {
+    fn parse(term: &str) -> Option<Self> {
+        if term.contains('/') {
+            return links::repository_typed(term).map(Self::Clone);
+        }
+        NewFolder::parse(term).ok().map(Self::New)
+    }
 }
 
 impl ProjectKey {
@@ -1029,7 +1052,7 @@ impl ProjectKey {
                     ..
                 } if on == other_on && repository == other_repository
             ),
-            ProjectKey::Folder { .. } => self == other,
+            ProjectKey::Folder { .. } | ProjectKey::New { .. } => self == other,
             ProjectKey::GitHub { on, repository } => matches!(
                 other,
                 ProjectKey::GitHub {
@@ -4374,6 +4397,10 @@ impl Picker {
                 on: on.clone(),
                 repository: repository.clone(),
             },
+            ProjectKey::New { on, folder } => Picked::New {
+                on: on.clone(),
+                folder: folder.clone(),
+            },
         }
     }
 
@@ -5216,6 +5243,7 @@ impl Picker {
         map_existing: impl Fn(IssueProjectKey) -> K,
         map_home: impl Fn(Machine, projects::Below) -> Option<K>,
         append_github: impl Fn(&Fuzzy, &str, &Machine, &mut Vec<Row<K>>),
+        typed_row: impl Fn(&Machine, &[Row<K>]) -> Option<Row<K>>,
     ) -> (Vec<Row<K>>, Option<usize>) {
         let mut machines = self.machines();
         if let Some((focused_on, _)) = focused
@@ -5295,13 +5323,22 @@ impl Picker {
             });
             per_machine.collect()
         });
+        let mut matches = per_machine.into_iter().peekable();
         let (mut rows, mut aimed) = (Vec::new(), None);
-        for (on, found) in per_machine {
+        for on in &machines {
+            let mut found = matches
+                .next_if(|(machine, _)| *machine == on)
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            if let Some(row) = typed_row(on, &found) {
+                found.push(row);
+            }
             let first = grouped(&mut rows, found, ruled.then(|| self.machine_name(on)));
             if self.aim == *on {
                 aimed = first;
             }
         }
+        assert!(matches.next().is_none(), "matches follow the machine order");
         if let Some(aimed) = aimed {
             assert!(aimed < rows.len(), "the aimed machine's first row is a row");
         }
@@ -5320,6 +5357,7 @@ impl Picker {
             |key| key,
             |_, _| None,
             |_, _, _, _| {},
+            |_, _| None,
         )
     }
 
@@ -5330,11 +5368,13 @@ impl Picker {
             WorktreeProjectKey::Existing,
             |on, below| Some(WorktreeProjectKey::Home { on, below }),
             |_, _, _, _| {},
+            |_, _| None,
         )
     }
 
     fn project_rows(&self) -> (Vec<Row<ProjectKey>>, Option<usize>) {
         let term = self.term.as_str();
+        let typed = TypedProject::parse(term);
         self.collect_project_rows(
             term,
             None,
@@ -5350,7 +5390,34 @@ impl Picker {
                     rows.extend(github_rows(fuzzy, term, on, found));
                 }
             },
+            |on, rows| match typed.as_ref()? {
+                TypedProject::Clone(repository) => {
+                    typed_clone_row(repository, on, self.github_found_on(on), rows)
+                }
+                TypedProject::New(folder) => self.typed_new_row(folder, on),
+            },
         )
+    }
+
+    fn typed_new_row(&self, folder: &NewFolder, on: &Machine) -> Option<Row<ProjectKey>> {
+        let named = |name: &str| name.eq_ignore_ascii_case(folder.as_str());
+        let kept = self
+            .projects_on(on)
+            .iter()
+            .any(|housed| named(housed.project.listed().name().as_str()));
+        let found = self
+            .found_on(on)
+            .iter()
+            .any(|repository| named(repository.name().as_str()));
+        if kept || found {
+            return None;
+        }
+        let name = folder.as_str().to_owned();
+        let key = ProjectKey::New {
+            on: on.clone(),
+            folder: folder.clone(),
+        };
+        Some(Row::plain(key, name))
     }
 
     fn machine_name(&self, on: &Machine) -> String {
@@ -5377,7 +5444,10 @@ impl Picker {
                 Some(ProjectKey::Repository { on, repository, .. }) => {
                     Some(Preview::Dir((on.clone(), repository.path().clone())))
                 }
-                Some(ProjectKey::Folder { .. } | ProjectKey::GitHub { .. }) | None => None,
+                Some(
+                    ProjectKey::Folder { .. } | ProjectKey::GitHub { .. } | ProjectKey::New { .. },
+                )
+                | None => None,
             },
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
@@ -5742,6 +5812,7 @@ impl Picker {
                 place_line(row, path, Style::new().fg(moonlight::TEXT), width)
             }
             ProjectKey::Folder { .. } => folder_row_line(row, width),
+            ProjectKey::New { .. } => new_row_line(row, width),
             ProjectKey::GitHub { repository, .. } => {
                 let fixed = 1 + Fill::Blank.least() + 1;
                 let usable = width.saturating_sub(fixed);
@@ -6099,12 +6170,25 @@ impl Picker {
                             lines.push(Line::default());
                         }
                         let words = format!(
-                            "Enter clones {} into {} and opens its default branch",
+                            "Enter clones {} into {} and opens its default branch, with the \
+                             agent you picked last running in it",
                             repository.name_with_owner(),
                             repository.target(),
                         );
                         lines.extend(menu::wrap(&words, inner, grey));
                         framed(buffer, area, row.shown(), "", lines);
+                    }
+                    ProjectKey::New { on, folder } => {
+                        let mut caption = vec![Span::raw(" ")];
+                        caption.extend(machined(on, inner));
+                        caption.push(Span::styled(format!("make {}", folder.target()), grey));
+                        let words = format!(
+                            "Enter makes an empty repository at {} with wt new, with one empty \
+                             commit on its default branch, and opens that branch as the \
+                             project {folder}, with the agent you picked last running in it",
+                            folder.target(),
+                        );
+                        framed(buffer, area, row.shown(), "", said(caption, &words));
                     }
                 }
                 return cadence;
@@ -6348,6 +6432,10 @@ impl Picker {
                         ProjectKey::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(
                             there(&format!("Clone into {}", repository.target()), on),
                         )),
+                        ProjectKey::New { on, folder } => PromptRight::Enter(Cow::Owned(there(
+                            &format!("Make {}", folder.target()),
+                            on,
+                        ))),
                     },
                     None => PromptRight::None,
                 };
@@ -6954,11 +7042,50 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
     Line::from(spans)
 }
 
+fn typed_clone_row(
+    typed: &NameWithOwner,
+    on: &Machine,
+    found: Option<&repositories::FoundGitHub>,
+    rows: &[Row<ProjectKey>],
+) -> Option<Row<ProjectKey>> {
+    let shown = rows.iter().any(|row| {
+        matches!(&row.key, ProjectKey::GitHub { repository, .. } if repository.name_with_owner() == typed)
+    });
+    if shown {
+        return None;
+    }
+    let listed = found.and_then(|found| {
+        found
+            .repositories()
+            .iter()
+            .find(|it| it.name_with_owner() == typed)
+    });
+    let repository = match listed {
+        Some(listed) => listed.clone(),
+        None => GitHubRepository::typed(typed.clone())?,
+    };
+    let name = repository.name_with_owner().to_string();
+    let key = ProjectKey::GitHub {
+        on: on.clone(),
+        repository,
+    };
+    Some(Row::plain(key, name))
+}
+
+fn new_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    let tag = format!("new project in ~/{}", repositories::OWNED_FOLDER);
+    typed_row_line(row, tag, width)
+}
+
 fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    typed_row_line(row, "new project".to_owned(), width)
+}
+
+fn typed_row_line<K>(row: &Row<K>, tag: String, width: usize) -> Line<'static> {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(moonlight::MUTE);
     let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
-    let right = Span::styled("new project", grey);
+    let right = Span::styled(tag, grey);
     let right_width = right.content.width();
     let lead_width = lead.content.width() + 1;
     let room = width.saturating_sub(1 + lead_width + Fill::Blank.least() + 1 + right_width);
@@ -7558,7 +7685,7 @@ mod tests {
     }
 
     fn retyped(picker: &mut Picker, text: &str) {
-        for _ in 0..20 {
+        for _ in 0..picker.term.as_str().chars().count() {
             press(picker, KeyCode::Backspace);
         }
         typed(picker, text);
@@ -8353,11 +8480,16 @@ mod tests {
             text(&buffer, rule)[0].starts_with(&format!("╭─ {title} ─"))
         };
         assert!(titled(&picker, "Worktrees"));
-        for title in ["Agents", "Projects"] {
-            press(&mut picker, KeyCode::Tab);
-            assert!(titled(&picker, title), "{title}");
-            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        }
+        press(&mut picker, KeyCode::Tab);
+        assert!(titled(&picker, "Agents"));
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        press(&mut picker, KeyCode::Tab);
+        assert!(titled(&picker, "Projects"));
+        let zzz = Picked::New {
+            on: Machine::Local,
+            folder: NewFolder::parse("zzz").unwrap(),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), zzz);
         for title in ["Agents", "Worktrees", "Projects"] {
             press(&mut picker, KeyCode::BackTab);
             assert!(titled(&picker, title), "{title}");
@@ -9337,10 +9469,10 @@ mod tests {
         let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
         picker.heard(heard_here(Ok(vec![repository("/home/you/lune")])));
         picker.heard(heard_there(2, Ok(Vec::new())));
-        typed(&mut picker, "code/app");
+        typed(&mut picker, "code/app/src");
         assert_eq!(
             list(&picker).0,
-            ["no match for \"code/app\""],
+            ["no match for \"code/app/src\""],
             "no path, no folder to make"
         );
         retyped(&mut picker, "~/code/app");
@@ -9424,7 +9556,7 @@ mod tests {
         typed(&mut picker, "lune");
         assert_eq!(names(&picker), ["lune", "lune-main"]);
         typed(&mut picker, "-m");
-        assert_eq!(names(&picker), ["lune-main"]);
+        assert_eq!(names(&picker), ["lune-main", "+"]);
         retyped(&mut picker, "down/l");
         let buffer = drawn(&picker);
         let (results, _) = parts();
@@ -9449,8 +9581,8 @@ mod tests {
         retyped(&mut picker, "lnue");
         assert_eq!(
             names(&picker),
-            ["lune-main", "lune"],
-            "a typo is forgiven where none fits"
+            ["lune-main", "lune", "+"],
+            "a typo is forgiven where none fits, above the new project typed"
         );
     }
 
@@ -9789,7 +9921,10 @@ mod tests {
         );
 
         typed(&mut picker, "cdk");
-        assert_eq!(rows(&picker), ["cdk-local", "cashubtc/cdk", "other/cdk"]);
+        assert_eq!(
+            rows(&picker),
+            ["cdk-local", "cashubtc/cdk", "other/cdk", "+ cdk"]
+        );
         let (lines, _) = list(&picker);
         assert!(
             lines[1].contains("cashubtc/cdk") && lines[1].contains("clone into ~/lune/cdk"),
@@ -9821,6 +9956,121 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_repository_or_its_link_offers_its_clone_on_each_machine() {
+        let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(Vec::new())));
+        picker.heard(heard_there(2, Ok(Vec::new())));
+        let cdk = lune_protocol::github::NameWithOwner::parse("cashubtc", "cdk").unwrap();
+        let typed_cdk = GitHubRepository::typed(cdk).unwrap();
+        for spelled in [
+            "cashubtc/cdk",
+            "https://github.com/cashubtc/cdk",
+            "github.com/cashubtc/cdk/tree/main",
+            "git@github.com:cashubtc/cdk.git",
+        ] {
+            retyped(&mut picker, spelled);
+            assert_eq!(
+                grouped(&picker),
+                ["── desk", "cashubtc/cdk", "── nixos", "cashubtc/cdk"],
+                "{spelled}"
+            );
+        }
+        assert!(
+            said(&picker).contains("<ENTER> Clone into ~/lune/cdk"),
+            "{}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: Machine::Local,
+                repository: typed_cdk,
+            }
+        );
+
+        let listed = gh_repo("cashubtc", "cdk", "cdk-cashubtc", "Cashu Development Kit");
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Ok(repositories::FoundGitHub::new(
+                vec![listed.clone()],
+                Vec::new(),
+            )),
+        });
+        retyped(&mut picker, "cashubtc/cdk");
+        assert_eq!(
+            grouped(&picker),
+            ["── desk", "cashubtc/cdk", "── nixos", "cashubtc/cdk"],
+            "a listed repository is not offered twice"
+        );
+        retyped(&mut picker, "https://github.com/CashuBTC/CDK");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: Machine::Local,
+                repository: listed,
+            },
+            "a link to a listed repository clones where the list says"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_offers_a_new_project_in_lune_unless_one_is_named_so() {
+        let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(vec![repository("/home/you/lune/app")])));
+        picker.heard(heard_there(2, Ok(Vec::new())));
+        typed(&mut picker, "notes");
+        assert_eq!(grouped(&picker), ["── desk", "+", "── nixos", "+"]);
+        let (lines, _) = list(&picker);
+        assert!(
+            lines[1].contains("+ notes") && lines[1].contains("new project in ~/lune"),
+            "{lines:?}"
+        );
+        assert!(
+            said(&picker).contains("<ENTER> Make ~/lune/notes"),
+            "{}",
+            said(&picker)
+        );
+        let (_, preview) = parts();
+        let shown = text(&drawn(&picker), preview).join(" ");
+        assert!(shown.contains("make ~/lune/notes"), "{shown}");
+        assert!(shown.contains("wt new"), "{shown}");
+        let notes = NewFolder::parse("notes").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::New {
+                on: Machine::Local,
+                folder: notes.clone(),
+            }
+        );
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::New {
+                on: nixos(),
+                folder: notes,
+            }
+        );
+
+        retyped(&mut picker, "app");
+        assert_eq!(
+            grouped(&picker),
+            ["── desk", "app", "── nixos", "+"],
+            "a name a clone here has makes no new project here"
+        );
+        for unmade in [".hidden", "-flag", "~x", "a/b/c", "two words "] {
+            retyped(&mut picker, unmade);
+            assert!(
+                !grouped(&picker).contains(&"+".to_owned()),
+                "{unmade}: {:?}",
+                grouped(&picker)
+            );
+        }
+    }
+
+    #[test]
     fn github_rows_on_another_machine_show_under_its_rule_and_deduplicate_errors() {
         let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
         picker.asks();
@@ -9848,6 +10098,12 @@ mod tests {
         );
 
         typed(&mut picker, "cdk");
+        assert_eq!(
+            grouped(&picker)[1..],
+            ["── desk", "+", "── nixos", "cashubtc/cdk", "+"]
+        );
+        assert_eq!(lit(&picker), "+ cdk", "this machine's row comes first");
+        press(&mut picker, KeyCode::Down);
         assert_eq!(lit(&picker), "cashubtc/cdk");
         assert!(
             said(&picker).contains("<ENTER> Clone into ~/lune/cdk on nixos"),

@@ -192,6 +192,7 @@ impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+    type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
@@ -354,9 +355,9 @@ impl Daemon for OverTailnet {
 
     async fn need_done(
         &self,
-        _: Request<api::NeedDoneRequest>,
+        request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
-        Err(unserved("NeedDone").into())
+        Daemon::need_done(&*self.0, request).await
     }
 
     async fn list_needs(
@@ -543,6 +544,13 @@ impl Daemon for OverTailnet {
         _: Request<CloneRepositoryRequest>,
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
         Err(unserved("CloneRepository").into())
+    }
+
+    async fn new_project(
+        &self,
+        _: Request<api::NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        Err(unserved("NewProject").into())
     }
 
     async fn list_contents(
@@ -782,6 +790,27 @@ mod tests {
             ("Join", Some(Change::Join(change::Join::default()))),
             ("Pull", Some(Change::Pull(change::Pull::default()))),
             (
+                "Start",
+                Some(Change::Start(change::Start {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Join",
+                Some(Change::Join(change::Join {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Pull",
+                Some(Change::Pull(change::Pull {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
                 "ForgetProject",
                 Some(Change::ForgetProject(change::ForgetProject::default())),
             ),
@@ -1014,6 +1043,13 @@ mod tests {
                     "CloneRepository",
                     device
                         .clone_repository(api::CloneRepositoryRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "NewProject",
+                    device
+                        .new_project(api::NewProjectRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1395,6 +1431,7 @@ mod tests {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+            type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
@@ -1561,9 +1598,20 @@ mod tests {
             }
             async fn need_done(
                 &self,
-                _: Request<api::NeedDoneRequest>,
+                request: Request<api::NeedDoneRequest>,
             ) -> Result<Response<api::NeedDoneResponse>, Status> {
-                Err(Status::unimplemented("unused"))
+                let req = request.into_inner();
+                assert_eq!(req.on, None);
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(api::NeedDoneResponse {
+                    need: Some(api::Need {
+                        id: req.id,
+                        project: "main".to_owned(),
+                        what: "x".to_owned(),
+                        action: "y".to_owned(),
+                        since: None,
+                    }),
+                }))
             }
             async fn list_needs(
                 &self,
@@ -1719,6 +1767,12 @@ mod tests {
                 &self,
                 _: Request<CloneRepositoryRequest>,
             ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn new_project(
+                &self,
+                _: Request<api::NewProjectRequest>,
+            ) -> Result<Response<Self::NewProjectStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_contents(
@@ -2778,6 +2832,150 @@ mod tests {
                     .code(),
                 Code::PermissionDenied
             );
+            drop(bridge);
+        });
+    }
+
+    #[test]
+    fn tailnet_forwards_need_done_for_local_and_bridged_while_rejecting_need_you() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use crate::api::On;
+        use crate::client::{Older, Within};
+        use crate::core::{self, Command, Wakes};
+        use crate::remote::{Bridges, Destination, Line, Named, TestBridge};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let upstream_socket = folder.path().join("upstream.sock");
+            let upstream_incoming =
+                UnixListenerStream::new(UnixListener::bind(&upstream_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(upstream::Upstream {
+                        calls: Arc::clone(&calls),
+                    }))
+                    .serve_with_incoming(upstream_incoming),
+            );
+            let upstream_channel = Endpoint::from_static("http://upstream")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = upstream_socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let upstream = DaemonClient::new(Older::new(
+                Within::new(upstream_channel, Duration::from_secs(5), |_| {
+                    Status::deadline_exceeded("upstream timed out")
+                }),
+                "luned",
+            ));
+
+            let bridges = Arc::new(Bridges::default());
+            let far: Destination = "far".parse().unwrap();
+            let bridge = TestBridge::new(Arc::clone(&bridges), far.clone());
+            bridge.connected(upstream);
+
+            let wake = || mpsc::sync_channel(1).0;
+            let core = core::start(Wakes {
+                git: wake(),
+                github: wake(),
+                projects: wake(),
+            })
+            .unwrap();
+            core.send(Command::Hosts(
+                Named::new(vec![Line::Far(far.clone())], 0).unwrap(),
+            ))
+            .unwrap();
+
+            let (layouts, _laid) = mpsc::sync_channel(1);
+            let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
+            let host = Host {
+                started: SystemTime::now(),
+                machine: None,
+                folders: crate::transcripts::Folders::default(),
+                core,
+                watchers: Arc::default(),
+                bridges: Arc::clone(&bridges),
+                layouts,
+                flows,
+                review_watch,
+                orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
+                listings: Arc::default(),
+                git_refresher: crate::git::Refresher::disconnected(),
+                ask_sessions: Arc::new(crate::asks::SessionModes::in_memory()),
+                hardware: Arc::default(),
+                cloning: Arc::default(),
+                ack_posts: Arc::default(),
+                forwards,
+            };
+
+            let tailnet_socket = folder.path().join("tailnet.sock");
+            let tailnet_incoming =
+                UnixListenerStream::new(UnixListener::bind(&tailnet_socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(OverTailnet(Arc::new(host))))
+                    .serve_with_incoming(tailnet_incoming),
+            );
+            let channel = Endpoint::from_static("http://luned")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = tailnet_socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let mut device = DaemonClient::new(channel);
+
+            let need_you_err = device
+                .need_you(api::NeedYouRequest {
+                    folder: "/tmp".to_owned(),
+                    what: "x".to_owned(),
+                    action: "y".to_owned(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(need_you_err.code(), Code::PermissionDenied);
+
+            let list_needs_err = device
+                .list_needs(api::ListNeedsRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(list_needs_err.code(), Code::PermissionDenied);
+
+            let remote_done = device
+                .need_done(api::NeedDoneRequest {
+                    id: 42,
+                    on: Some(On {
+                        destination: "far".to_owned(),
+                    }),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(remote_done.need.as_ref().map(|need| need.id), Some(42));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let local_err = device
+                .need_done(api::NeedDoneRequest { id: 0, on: None })
+                .await
+                .unwrap_err();
+            assert_eq!(local_err.code(), Code::InvalidArgument);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
             drop(bridge);
         });
     }
