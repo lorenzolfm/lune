@@ -26,13 +26,13 @@ use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
 use luned::api::projects::Held;
 use luned::api::{
-    self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest, On,
-    ReadDiffRequest, Version,
+    self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest,
+    NewProjectRequest, On, ReadDiffRequest, Version,
 };
 use luned::changes::{Unadded, Unchanged};
 use luned::links::{self, Branch, Unready};
 use luned::projects::Opened;
-use luned::repositories::{CLONE_PATIENCE, OWNED_FOLDER};
+use luned::repositories::{CLONE_PATIENCE, NewFolder, OWNED_FOLDER};
 use luned::work::{self, Listed};
 use luned::{Answer, AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
 use tonic::{Code, Status};
@@ -427,6 +427,7 @@ fn unbranched(status: &Status) -> Unready {
 
 fn started_at(path: &Path, folder: &str) -> Result<Option<Landed>, String> {
     let start = Start {
+        prepare_ship: false,
         folder: folder.to_owned(),
         name: None,
     };
@@ -705,9 +706,52 @@ fn started(
 
 pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landing, String> {
     let start = Change::Start(Start {
+        prepare_ship: false,
         folder: folder.to_string(),
         name: None,
     });
+    landing(path, machine, start)
+}
+
+pub fn ship_at(path: &Path, folder: &Dir) -> Result<Landing, String> {
+    let start = Change::Start(Start {
+        folder: folder.to_string(),
+        name: None,
+        prepare_ship: true,
+    });
+    landing(path, &Machine::Local, start)
+}
+
+pub fn join_ship(path: &Path, folder: &Dir, tab: &str) -> Result<Landed, String> {
+    let join = Change::Join(Join {
+        folder: folder.to_string(),
+        opens: Some(Opens::Shell.to_api()),
+        prepare_ship: true,
+    });
+    changed_on(path, None, join)
+        .and_then(landed)
+        .map_err(|unchanged| said_unopened(unchanged, folder, tab))
+}
+
+pub fn pull_ship(
+    path: &Path,
+    machine: &Machine,
+    folder: &Dir,
+    name: &str,
+) -> Result<Pulled, String> {
+    let pull = Change::Pull(Pull {
+        folder: folder.to_string(),
+        name: name.to_owned(),
+        agent: None,
+        prepare_ship: true,
+    });
+    changed_on(path, on(machine), pull)
+        .and_then(landed)
+        .map(|landed| Pulled::Went(landed.worktree()))
+        .map_err(|unchanged| said_unopened(unchanged, folder, name))
+}
+
+fn landing(path: &Path, machine: &Machine, start: Change) -> Result<Landing, String> {
     let made = changed_on(path, on(machine), start).and_then(|made| match made {
         Some(Made::Project(_)) => project_of(made).map(Landing::Unopened),
         made => landed(made).map(Landing::Worktree),
@@ -719,6 +763,7 @@ pub fn cloned(
     path: &Path,
     machine: &Machine,
     repository: &NameWithOwner,
+    opens: &Opens,
 ) -> Result<Landing, String> {
     assert!(
         !repository.owner().starts_with('-'),
@@ -728,6 +773,7 @@ pub fn cloned(
         on: on(machine),
         owner: repository.owner().to_owned(),
         name: repository.name().to_owned(),
+        opens: Some(opens.to_api()),
     };
     let late = |late: String| Unready::InDoubt(format!("{late}, so {repository} may be cloned"));
     let asking = async |daemon: &Shared| {
@@ -769,6 +815,46 @@ pub fn cloned(
     })
 }
 
+pub fn made_new(
+    path: &Path,
+    machine: &Machine,
+    folder: &NewFolder,
+    opens: &Opens,
+) -> Result<Landing, String> {
+    let request = NewProjectRequest {
+        on: on(machine),
+        name: folder.as_str().to_owned(),
+        opens: Some(opens.to_api()),
+    };
+    let named = folder.target();
+    let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
+    let asking = async |daemon: &Shared| {
+        let mut answer = daemon
+            .new_project(luned::ANSWER, request)
+            .await
+            .map_err(|unasked| unbranched_asked(&unasked))?;
+        let answered = answered_within(
+            CLONE_PATIENCE,
+            async { answer.message().await.map_err(|status| unbranched(&status)) },
+            late,
+        )
+        .await?;
+        let unsaid = || Unready::InDoubt("luned ended its answer with no new project".to_owned());
+        let worktree = answered.ok_or_else(unsaid)?.worktree;
+        WorktreeId::of(worktree)
+            .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+            .map(Landed::Made)
+            .map(Landing::Worktree)
+    };
+    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
+    made.map_err(|unready| match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => {
+            format!("no project made at {named}: {why}")
+        }
+        Unready::InDoubt(why) => why,
+    })
+}
+
 pub fn pulled(
     path: &Path,
     machine: &Machine,
@@ -777,6 +863,7 @@ pub fn pulled(
     agent: Option<&Argv>,
 ) -> Result<Pulled, String> {
     let change = Change::Pull(Pull {
+        prepare_ship: false,
         folder: cwd.to_string(),
         name: name.to_owned(),
         agent: agent.map(Argv::to_api),
@@ -938,6 +1025,7 @@ pub fn joined_as(path: &Path, folder: &Dir, tab: &str, opens: &Opens) -> Result<
 
 fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged> {
     let change = Change::Join(Join {
+        prepare_ship: false,
         folder: folder.as_str().to_owned(),
         opens: Some(opens.to_api()),
     });

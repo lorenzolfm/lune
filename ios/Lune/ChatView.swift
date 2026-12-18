@@ -29,7 +29,7 @@ struct HarnessPicker: View {
 
 struct ChatView: View {
     let machines: [String]
-    @State private var chats = ChatHistory()
+    @Binding var chats: ChatHistory
     @State private var brief: AskPlace?
 
     var body: some View {

@@ -15,59 +15,56 @@ struct ProjectView: View {
 
     var body: some View {
         let project = luned.project(at: seat)
-        MoonList {
+        Group {
             if let project {
-                if let why = project.holds.unlisted {
-                    Section {
-                        Label(why, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(Palette.mute)
-                    }
-                }
-                if let orchestrator = project.orchestrator {
-                    Section {
-                        ViewRow(view: orchestrator.view, failed: failedBinding)
-                    }
-                }
-                ForEach(project.holds.worktrees, id: \.id) { worktree in
-                    Section {
-                        ForEach(worktree.views, id: \.id) { view in
-                            ViewRow(view: view, failed: failedBinding)
+                MoonList {
+                    if let why = project.holds.unlisted {
+                        Section {
+                            Label(why, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(Palette.mute)
                         }
-                        if worktree.views.isEmpty {
-                            Text("No views").foregroundStyle(Palette.mute)
+                    }
+                    if let orchestrator = project.orchestrator {
+                        Section {
+                            ViewRow(view: orchestrator.view, failed: failedBinding)
                         }
-                    } header: {
-                        WorktreeHeader(
-                            worktree: worktree,
-                            ask: {
-                                asking = AskPlace(
-                                    machine: seat.machine, target: .folder(worktree.folder),
-                                    title: worktree.name)
-                            },
-                            flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { startFlow(in: worktree, interactive: $0) },
-                            controlFlow: { control in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                sensory.fire(
-                                    control.isDestructive ? .warning : .impact(weight: .light))
-                                Task {
-                                    do {
-                                        try await luned.controlFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            control: control)
-                                    } catch {
-                                        fail(reason(error))
-                                    }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
-                            closes: !closings.contains(worktree.id),
-                            close: { closing = worktree })
+                    }
+                    ForEach(project.holds.worktrees, id: \.id) { worktree in
+                        Section {
+                            ForEach(worktree.views, id: \.id) { view in
+                                ViewRow(view: view, failed: failedBinding)
+                            }
+                            if worktree.views.isEmpty {
+                                ContentUnavailableView(
+                                    "No views listed",
+                                    systemImage: "rectangle.on.rectangle.slash",
+                                    description: Text(
+                                        "Start an agent or open a terminal in this worktree."))
+                            }
+                        } header: {
+                            WorktreeHeader(
+                                worktree: worktree,
+                                ask: {
+                                    asking = AskPlace(
+                                        machine: seat.machine, target: .folder(worktree.folder),
+                                        title: worktree.name)
+                                },
+                                flowEnabled: !flowBusy.contains(worktree.id),
+                                performFlow: { performFlow($0, in: worktree) },
+                                closes: !closings.contains(worktree.id),
+                                close: { closing = worktree })
+                        }
                     }
                 }
             } else {
-                Text(copyText(key: .projectUnavailable).message).foregroundStyle(Palette.mute)
+                let unavailable = copyText(key: .projectUnavailable)
+                ContentUnavailableView(
+                    unavailable.summary,
+                    systemImage: "folder.badge.questionmark",
+                    description: Text(
+                        "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
+                )
+                .moonlit()
             }
         }
         .navigationTitle(project?.tag.name ?? "Project")
@@ -118,24 +115,39 @@ struct ProjectView: View {
         .sensoryCue(sensory)
     }
 
-    private func startFlow(in worktree: Worktree, interactive: Bool) {
-        let (inserted, _) = flowBusy.insert(worktree.id)
-        precondition(inserted)
-        sensory.fire(.impact(weight: .light))
+    private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        let id = worktree.id
+        guard flowBusy.insert(id).inserted else { return }
+        switch action {
+        case .start:
+            assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
+            sensory.fire(.impact(weight: .light))
+        case .control(let control):
+            assert(
+                worktree.flow.active?.controls.contains(control) == true,
+                "the worktree must offer this control")
+            sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
+        }
         Task {
+            defer {
+                let removed = flowBusy.remove(id)
+                assert(
+                    removed != nil, "the worktree must stay busy until the flow request finishes")
+            }
             do {
-                let flow = try await luned.startFlow(
-                    on: seat.machine, worktree: worktree.id,
-                    interactive: interactive)
-                if case .queued = flow.state {
-                    alert = .queued(
-                        flow.detail
-                            ?? "Flow queued until a running flow ends.")
+                switch action {
+                case .start(let interactive):
+                    let flow = try await luned.startFlow(
+                        on: seat.machine, worktree: id, interactive: interactive)
+                    if case .queued = flow.state {
+                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                    }
+                case .control(let control):
+                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
                 }
             } catch {
                 fail(reason(error))
             }
-            flowBusy.remove(worktree.id)
         }
     }
 
@@ -187,12 +199,16 @@ private enum ProjectAlert {
     }
 }
 
+private enum ProjectFlowAction {
+    case start(interactive: Bool)
+    case control(FlowControl)
+}
+
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
     let flowEnabled: Bool
-    let startFlow: (Bool) -> Void
-    let controlFlow: (FlowControl) -> Void
+    let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
 
@@ -236,7 +252,7 @@ private struct WorktreeHeader: View {
                                 systemImage: control.systemImage,
                                 role: control.isDestructive ? .destructive : nil
                             ) {
-                                controlFlow(control)
+                                performFlow(.control(control))
                             }
                             .disabled(!flowEnabled)
                         }
@@ -245,11 +261,11 @@ private struct WorktreeHeader: View {
                 if worktree.flow.canStartNew {
                     Section("Flow") {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
-                            startFlow(false)
+                            performFlow(.start(interactive: false))
                         }
                         .disabled(!flowEnabled)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                            startFlow(true)
+                            performFlow(.start(interactive: true))
                         }
                         .disabled(!flowEnabled)
                     }
@@ -279,7 +295,7 @@ struct ViewRow: View {
             Group {
                 if let agent, let terminal = agent.terminal {
                     NavigationLink(value: terminal) {
-                        row(status: agent.status.words)
+                        row(status: agent.status.words, symbol: "bubble.left")
                     }
                 } else if let terminal = view.key {
                     NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
@@ -328,20 +344,17 @@ struct ViewRow: View {
         }
     }
 
-    private func row(status: String?) -> some View {
+    private func row(status: String?, symbol: String = "terminal") -> some View {
         let mark = view.stamp?.mark
         let waits = mark == .waiting
         return HStack(alignment: .firstTextBaseline) {
-            MarkColumns(mark: mark)
-            VStack(alignment: .leading) {
+            Image(systemName: view.orchestrator != nil ? "safari" : symbol)
+                .foregroundStyle(Palette.mute)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
                 AdaptiveRowHeader {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if view.orchestrator != nil {
-                            Image(systemName: "safari")
-                                .font(.caption)
-                                .foregroundStyle(waits ? Palette.accent : Palette.mute)
-                                .accessibilityHidden(true)
-                        }
+                        if mark?.isNews == true { NewDot() }
                         Text(view.title)
                             .fontWeight(waits ? .bold : .regular)
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
@@ -354,10 +367,16 @@ struct ViewRow: View {
                             .monospacedDigit()
                     }
                 }
-                if let status {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(Palette.status(waits: waits))
+                HStack(spacing: 7) {
+                    if let mark {
+                        StatusDot(tint: mark.tint, status: mark.words)
+                            .accessibilityHidden(status == nil || status == mark.words)
+                    }
+                    if let label = status ?? mark?.words {
+                        Text(label)
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.status(waits: waits))
+                    }
                 }
             }
         }

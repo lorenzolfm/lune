@@ -422,6 +422,11 @@ fn a_pull_request_s_changes_are_journaled_as_gh_tells_of_them() {
     host.gh.open("main", &pull(7, "OPEN", checks("FAILURE")));
     host.gh.tell(7, told);
     journaled(vars, "the checks fail", "checks_failing", 1);
+    said(&lune(
+        vars,
+        &merging,
+        &["needs", "CI failed", "--do", "retry"],
+    ));
     host.gh.open("main", &pull(7, "OPEN", checks("SUCCESS")));
     host.gh.tell(7, told);
     journaled(vars, "the checks pass", "checks_passing", 1);
@@ -442,12 +447,16 @@ fn a_pull_request_s_changes_are_journaled_as_gh_tells_of_them() {
 
     let told: Vec<(&str, &str, &str)> = events
         .iter()
-        .map(|event| {
-            (
-                event["kind"].as_str().unwrap(),
+        .filter_map(|event| {
+            let kind = event["kind"].as_str().unwrap();
+            if !kind.starts_with("pr_") && !kind.starts_with("checks_") {
+                return None;
+            }
+            Some((
+                kind,
                 event["pr"].as_str().unwrap(),
                 event["worktree"].as_str().unwrap(),
-            )
+            ))
         })
         .collect();
     let (seven, nine) = (page(7), page(9));

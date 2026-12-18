@@ -38,7 +38,9 @@ the root of the repository.
 - **The phone** is an iPhone app (`ios/`) on a Rust core (`phone/`). It is a
   client of luned over the tailnet, as lune is over the socket, with fewer
   verbs. It watches the luned of each machine named in it, and shows them as
-  one inbox and one tree.
+  one inbox, work tree, flow list and usage dashboard. It resolves each
+  flow’s active view on the displayed machine and combines subscription
+  windows by harness across machines. Session costs stay with each agent.
 
 ### Builds that differ
 
@@ -354,7 +356,7 @@ model:
 | --- | --- |
 | `$XDG_RUNTIME_DIR/lune`, else `/tmp/lune-<uid>` (the user's temp folder on macOS) | `luned.sock`, `luned.lock`, `luned.log`, `mux.sock`, `mux.lock`, `alerts.lock`, `alerts.sock`, `voice.lock`, `voice.sock`, ssh's control sockets |
 | `$XDG_STATE_HOME/lune`, else `~/.local/state/lune` | `projects`, `hosts`, `devices`, `machine`, `lune.log`, `journal.jsonl` (luned's events, read by `lune journal`; each kept to 1 MiB with the one before it as `.1`), `needs.json` (the needs `lune needs` opened and has yet to see done), and what the TUI remembers: the sidebar's width, what is folded, the harness picked last |
-| `~/lune` | clones lune made, always listed beside what zoxide knows |
+| `~/lune` | clones lune made and projects `wt new` made from the Projects list, always listed beside what zoxide knows |
 
 The `projects` file (`domain/src/projects/kept.rs`) retains only the active
 layout schema family (`V15` to `V17`) and prunes prior schemas after a release

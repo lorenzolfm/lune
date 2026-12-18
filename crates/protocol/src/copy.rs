@@ -32,6 +32,7 @@ pub enum ActionKind {
     RunFlow,
     SleepView,
     WakeView,
+    ResolveNeed,
 }
 
 impl ActionKind {
@@ -51,6 +52,7 @@ impl ActionKind {
             ActionKind::RunFlow => "run the flow",
             ActionKind::SleepView => "put the view to sleep",
             ActionKind::WakeView => "wake the view",
+            ActionKind::ResolveNeed => "mark the need done",
         }
     }
 }
@@ -399,6 +401,7 @@ mod tests {
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::RunFlow)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::SleepView)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::WakeView)),
+            CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ResolveNeed)),
             CatalogEntry::Service(ServiceState::ProjectUnavailable),
             CatalogEntry::Service(ServiceState::AgentUnavailable),
             CatalogEntry::Service(ServiceState::WorktreesUnavailable),

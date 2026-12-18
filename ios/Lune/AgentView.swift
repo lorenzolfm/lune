@@ -48,12 +48,21 @@ struct AgentView: View {
     var body: some View {
         let agent = luned.agent(at: terminal)
         MoonList {
-            AgentStatusHeader(agent: agent)
+            AgentStatusHeader(agent: agent, machine: terminal.machine())
             if let unanswered {
-                Section { ErrorNotice(unanswered) }
+                Section {
+                    ErrorNotice(unanswered, dismiss: { self.unanswered = nil })
+                }
             }
             if let unread {
-                Section { ErrorNotice(unread) }
+                Section {
+                    ErrorNotice(
+                        unread,
+                        retry: {
+                            self.unread = nil
+                            Task { await load(hapticOnError: true) }
+                        })
+                }
             }
             waitingSections
         }
@@ -92,9 +101,7 @@ struct AgentView: View {
             luned.saw(terminal)
         }
         .onChange(of: typing) { _, focused in
-            if focused {
-                dictation.stop()
-            }
+            if focused { dictation.stop() }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .inactive {
@@ -106,7 +113,7 @@ struct AgentView: View {
             }
         }
         .refreshable { await load(hapticOnError: true) }
-        .task(id: agent) { await load() }
+        .task(id: agent.map(AgentScreenRequest.init)) { await load() }
         .sensoryCue(sensory)
     }
 
@@ -121,17 +128,13 @@ struct AgentView: View {
             }
             Section {
                 AgentScreenCard(
-                    screen: waiting.screen,
-                    isExpanded: screenExpansionBinding(for: waiting),
-                    wrapScreen: $wrapScreen
-                )
+                    screen: waiting.screen, isExpanded: screenExpansionBinding(for: waiting),
+                    wrapScreen: $wrapScreen)
             }
             answers(to: waiting)
             if !acceptsWords(waiting), hasOutboxNote {
                 Section {
-                    OutboxNote(outbox: outbox, enabled: !answering) {
-                        send(on: waiting.at)
-                    }
+                    OutboxNote(outbox: outbox, enabled: !answering) { send(on: waiting.at) }
                 }
             }
             Section("Actions") {
@@ -180,9 +183,7 @@ struct AgentView: View {
         case .words:
             EmptyView()
         case .unread(let why):
-            Section("Answer") {
-                Text(why).foregroundStyle(Palette.mute)
-            }
+            Section("Answer") { Text(why).foregroundStyle(Palette.mute) }
         }
     }
 
@@ -239,9 +240,7 @@ struct AgentView: View {
             unread = nil
         case .failure(let error):
             unread = reason(error)
-            if hapticOnError, !Task.isCancelled {
-                sensory.fire(.error)
-            }
+            if hapticOnError, !Task.isCancelled { sensory.fire(.error) }
         }
     }
 
@@ -291,6 +290,7 @@ struct AgentView: View {
 
 private struct AgentStatusHeader: View {
     let agent: Agent?
+    let machine: String
 
     var body: some View {
         if let agent {
@@ -298,7 +298,8 @@ private struct AgentStatusHeader: View {
                 VStack(alignment: .leading, spacing: 6) {
                     AdaptiveRowHeader {
                         HStack(spacing: 6) {
-                            MarkGlyph(mark: agent.mark)
+                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                                .accessibilityHidden(agent.mark.words == agent.status.words)
                             Text(agent.status.words)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
                         }
@@ -316,7 +317,12 @@ private struct AgentStatusHeader: View {
             }
         } else {
             Section {
-                Text(copyText(key: .agentUnavailable).message).foregroundStyle(Palette.mute)
+                let unavailable = copyText(key: .agentUnavailable)
+                ContentUnavailableView(
+                    unavailable.summary,
+                    systemImage: "person.crop.circle.badge.questionmark",
+                    description: Text(
+                        "Lune can’t find this agent on \(machine). \(unavailable.hint)"))
             }
         }
     }

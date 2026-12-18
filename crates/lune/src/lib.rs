@@ -84,7 +84,6 @@ mod talk;
 mod term_cli;
 mod terminal;
 mod terminate;
-mod toasts;
 mod told;
 mod tray;
 mod update;
