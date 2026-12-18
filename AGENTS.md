@@ -17,5 +17,7 @@ docker build site
 
 ## Repository Lint Rules
 
+- Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
+- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`.
 - Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 - Do not add comments to code or workflow YAML files (including inline `run:` blocks), and do not add standalone `.sh` or `.bash` scripts.
