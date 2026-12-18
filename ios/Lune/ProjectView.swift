@@ -8,10 +8,11 @@ struct ProjectView: View {
     @State private var startingAgent = false
     @State private var openedDestination: NewAgentDestination?
     @State private var tackling = false
-    @State private var closing: Worktree?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var closings: Set<UInt64> = []
     @State private var flowCoordinator = FlowControlCoordinator()
-    @State private var alert: ProjectAlert?
+    @State private var failed: ActionFailure?
+    @State private var queuedFlow: String?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -31,13 +32,13 @@ struct ProjectView: View {
                     }
                     if let orchestrator = project.orchestrator {
                         Section {
-                            ViewRow(view: orchestrator.view, failed: failedBinding)
+                            ViewRow(view: orchestrator.view, failed: $failed)
                         }
                     }
                     ForEach(project.holds.worktrees, id: \.id) { worktree in
                         Section {
                             ForEach(worktree.views, id: \.id) { view in
-                                ViewRow(view: view, failed: failedBinding)
+                                ViewRow(view: view, failed: $failed)
                             }
                             if worktree.views.isEmpty {
                                 ContentUnavailableView(
@@ -58,7 +59,7 @@ struct ProjectView: View {
                                     WorktreeSeat(machine: seat.machine, worktree: worktree.id)),
                                 performFlow: { performFlow($0, in: worktree) },
                                 closes: !closings.contains(worktree.id),
-                                close: { closing = worktree })
+                                close: { confirmClose(worktree) })
                         }
                     }
                 }
@@ -73,6 +74,11 @@ struct ProjectView: View {
                 )
                 .moonlit()
             }
+        }
+        .alert("Flow queued", isPresented: queuedShown, presenting: queuedFlow) { _ in
+            Button("OK") {}
+        } message: { detail in
+            Text(detail)
         }
         .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
@@ -104,35 +110,35 @@ struct ProjectView: View {
                 NavigationStack { WorkView(machine: seat.machine, project: project) }
             }
         }
-        .confirmationDialog(
-            "Close \(closing?.name ?? "the worktree")?", isPresented: closingShown,
-            titleVisibility: .visible, presenting: closing
-        ) { worktree in
-            Button("Close the worktree and its views", role: .destructive) {
-                let (closed, _) = closings.insert(worktree.id)
-                precondition(closed)
-                sensory.fire(.warning)
-                Task {
-                    do {
-                        try await luned.close(worktree, on: seat.machine)
-                    } catch {
-                        fail(reason(error))
-                    }
-                    closings.remove(worktree.id)
-                }
-            }
-        }
+        .destructiveConfirmation($confirmation)
         .flowAbortConfirmation(
             flowCoordinator,
             onSensory: { sensory.fire($0) },
-            onFailure: { alert = .failed($0) }
+            onFailure: { failed = ActionFailure("Couldn’t abort flow", detail: $0) }
         )
-        .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
-            Button("OK") {}
-        } message: { shown in
-            Text(shown.message)
-        }
+        .actionFailureAlert($failed)
         .sensoryCue(sensory)
+    }
+
+    private func confirmClose(_ worktree: Worktree) {
+        guard !closings.contains(worktree.id) else { return }
+        confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
+            close(worktree)
+        }
+    }
+
+    private func close(_ worktree: Worktree) {
+        guard closings.insert(worktree.id).inserted else { return }
+        sensory.fire(.warning)
+        Task {
+            do {
+                try await luned.close(worktree, on: seat.machine)
+                sensory.fire(.success)
+            } catch {
+                fail("Couldn’t close worktree", detail: reason(error))
+            }
+            closings.remove(worktree.id)
+        }
     }
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
@@ -144,72 +150,36 @@ struct ProjectView: View {
                 on: worktreeSeat,
                 sensory: .impact(weight: .light),
                 onSensory: { sensory.fire($0) },
-                onFailure: { alert = .failed($0) },
+                onFailure: { failed = ActionFailure("Couldn’t start flow", detail: $0) },
                 operation: {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: worktree.id, interactive: interactive)
                     if case .queued = flow.state {
-                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                        queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                     }
                 }
             )
         case .control(let control, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            let failureTitle =
+                control.isDestructive ? "Couldn’t abort flow" : "Couldn’t update flow"
             flowCoordinator.request(
                 control,
                 on: target,
                 in: luned,
                 onSensory: { sensory.fire($0) },
-                onFailure: { alert = .failed($0) }
+                onFailure: { failed = ActionFailure(failureTitle, detail: $0) }
             )
         }
     }
 
-    private var closingShown: Binding<Bool> {
-        Binding(get: { closing != nil }, set: { if !$0 { closing = nil } })
-    }
-
-    private var failedBinding: Binding<String?> {
-        Binding(
-            get: {
-                if case .failed(let why) = alert { why } else { nil }
-            },
-            set: { why in
-                if let why {
-                    fail(why)
-                } else if case .failed = alert {
-                    alert = nil
-                }
-            }
-        )
-    }
-
-    private func fail(_ why: String) {
-        alert = .failed(why)
+    private func fail(_ title: String, detail: String) {
+        failed = ActionFailure(title, detail: detail)
         sensory.fire(.error)
     }
 
-    private var alertShown: Binding<Bool> {
-        Binding(get: { alert != nil }, set: { if !$0 { alert = nil } })
-    }
-}
-
-private enum ProjectAlert {
-    case failed(String)
-    case queued(String)
-
-    var title: String {
-        switch self {
-        case .failed: copyText(key: .actionFailedTitle).summary
-        case .queued: "Flow queued"
-        }
-    }
-
-    var message: String {
-        switch self {
-        case .failed(let why): why
-        case .queued(let detail): detail
-        }
+    private var queuedShown: Binding<Bool> {
+        Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
     }
 }
 
@@ -262,9 +232,7 @@ private struct WorktreeHeader: View {
             }
             Spacer()
             if flowBusy {
-                Text("Updating…")
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
+                InlineBusyLabel("Updating…")
                     .textCase(nil)
             }
             Menu {

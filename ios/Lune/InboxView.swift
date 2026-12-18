@@ -6,7 +6,7 @@ struct InboxView: View {
     @State private var terminal: TerminalPlace?
     @State private var only: String?
     @State private var asking: AskPlace?
-    @State private var failed: String?
+    @State private var failed: ActionFailure?
     @State private var triageTriggers: UInt64 = 0
 
     var body: some View {
@@ -43,16 +43,8 @@ struct InboxView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
-        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
-            Button("OK") {}
-        } message: { why in
-            Text(why)
-        }
+        .actionFailureAlert($failed)
         .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
-    }
-
-    private var failedShown: Binding<Bool> {
-        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
     }
 
     private func shown(in model: Model) -> String? {
@@ -85,7 +77,7 @@ private struct InboxList: View {
     let model: Model
     let only: String?
     let clearFilter: () -> Void
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
     @Environment(Luned.self) private var luned

@@ -48,40 +48,24 @@ private enum Resolution {
 
 struct NeedRow: View {
     let need: Need
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var resolution: Resolution = .open
 
     var body: some View {
-        HStack {
-            Group {
-                if let terminal = need.terminal {
-                    NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
-                        row
-                    }
-                } else {
+        VStack(alignment: .leading, spacing: 8) {
+            if let terminal = need.terminal {
+                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
                     row
                 }
+            } else {
+                row
             }
-            Button(action: resolve) {
-                switch resolution {
-                case .open:
-                    Image(systemName: "checkmark.circle")
-                        .accessibilityLabel("Mark \(need.project) need \(need.id) done")
-                        .touchTarget()
-                case .marking:
-                    ProgressView().accessibilityLabel("Marking done").touchTarget()
-                case .done:
-                    Image(systemName: "checkmark.circle.fill")
-                        .accessibilityLabel("Marked done")
-                        .touchTarget()
-                }
-            }
-            .buttonStyle(.borderless)
-            .disabled(resolution != .open)
+            triageBar
         }
-        .swipeActions {
-            Button("Mark done") {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Mark done", systemImage: "checkmark.circle") {
                 resolve()
             }
             .tint(Palette.fillAccent)
@@ -113,17 +97,34 @@ struct NeedRow: View {
                         .monospacedDigit()
                 }
             }
-            AdaptiveStack {
-                MachineChip(name: need.machine)
-                Text("need \(need.id)")
-            }
-            .font(Palette.Typography.metadata)
-            .foregroundStyle(Palette.mute)
+            MachineChip(name: need.machine)
+                .font(Palette.Typography.metadata)
+                .foregroundStyle(Palette.mute)
             Text(need.what)
                 .font(Palette.Typography.rowSubtitle)
                 .foregroundStyle(Palette.text)
             Text("Do: \(need.action)")
                 .font(Palette.Typography.rowSubtitle)
+                .foregroundStyle(Palette.mute)
+        }
+    }
+
+    @ViewBuilder
+    private var triageBar: some View {
+        switch resolution {
+        case .open:
+            Button(action: resolve) {
+                Label("Mark done", systemImage: "checkmark.circle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.accent)
+                    .touchTarget()
+            }
+            .buttonStyle(.borderless)
+        case .marking:
+            InlineBusyLabel("Marking done…")
+        case .done:
+            Label("Marked done", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(Palette.mute)
         }
     }
@@ -135,8 +136,10 @@ struct NeedRow: View {
             do {
                 try await luned.needDone(need)
                 resolution = .done
+                sensory.fire(.success)
             } catch {
-                failed = reason(error)
+                failed = ActionFailure("Couldn’t mark done", detail: reason(error))
+                sensory.fire(.error)
                 resolution = .open
             }
         }
