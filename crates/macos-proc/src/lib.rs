@@ -1,8 +1,10 @@
 #![cfg(target_os = "macos")]
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fmt;
 use std::io;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::PathBuf;
 use std::ptr;
 
 #[derive(Debug)]
@@ -210,8 +212,7 @@ pub struct VnodePaths {
     pub root: String,
 }
 
-#[must_use]
-pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
+fn vnode_info(pid: u32) -> Option<libc::proc_vnodepathinfo> {
     let native = libc::c_int::try_from(pid).ok()?;
     let size = libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>())
         .expect("vnodepathinfo is small");
@@ -225,9 +226,23 @@ pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
         let written = libc::proc_pidinfo(native, libc::PROC_PIDVNODEPATHINFO, 0, ptr, size);
         (written, info)
     };
-    if written != size {
+    (written == size).then_some(info)
+}
+
+#[must_use]
+pub fn cwd(pid: u32) -> Option<PathBuf> {
+    let dir = vnode_info(pid)?.pvi_cdir;
+    if dir.vip_vi.vi_stat.vst_dev == 0 {
         return None;
     }
+    let bytes = c_char_bytes(dir.vip_path.as_flattened());
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    path.is_absolute().then_some(path)
+}
+
+#[must_use]
+pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
+    let info = vnode_info(pid)?;
     let cwd = c_char_array_to_string(info.pvi_cdir.vip_path.as_flattened());
     let root = c_char_array_to_string(info.pvi_rdir.vip_path.as_flattened());
     Some(VnodePaths { cwd, root })
@@ -249,12 +264,15 @@ pub fn same_root(pid: u32, root_pid: u32) -> bool {
 
 #[must_use]
 pub fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
-    let bytes: Vec<u8> = chars
+    String::from_utf8_lossy(&c_char_bytes(chars)).into_owned()
+}
+
+fn c_char_bytes(chars: &[libc::c_char]) -> Vec<u8> {
+    chars
         .iter()
         .map(|ch| ch.cast_unsigned())
         .take_while(|byte| *byte != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -286,6 +304,10 @@ mod tests {
         assert_eq!(bsd.pbi_pid, pid);
         assert!(pid_exe(pid).is_some());
         assert!(vnode_paths(pid).is_some());
+        assert_eq!(
+            cwd(pid),
+            Some(std::env::current_dir().unwrap().canonicalize().unwrap())
+        );
         assert!(same_root(pid, pid));
         assert!(procargs(signed, 256 * 1024).is_ok());
     }
