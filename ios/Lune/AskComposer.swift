@@ -2,6 +2,32 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
+struct AskPlace: Identifiable, Hashable {
+    let machine: String?
+    let target: AskTarget
+    let title: String
+
+    var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
+}
+
+enum Opening {
+    case tackle(marked: Marked, asked: String)
+}
+
 struct LoadedBrief: Equatable {
     let session: String?
     let text: String
@@ -108,10 +134,71 @@ struct AskTurn: Identifiable {
     let words: String
     var steps: [Step] = []
     var failed: String?
+    var cancelled = false
+}
+
+extension Array where Element == AskTurn {
+    mutating func prepareRetry(of turn: AskTurn) -> Int? {
+        guard let existing = firstIndex(where: { $0.id == turn.id }) else { return nil }
+        if existing == count - 1 {
+            self[existing].steps = []
+            self[existing].failed = nil
+            self[existing].cancelled = false
+            return existing
+        }
+        self[existing].failed = nil
+        append(AskTurn(words: turn.words))
+        return count - 1
+    }
+
+    mutating func recordStop(at index: Int, error: Error? = nil) {
+        guard indices.contains(index) else { return }
+        if let error, !Task.isCancelled, !(error is CancellationError) {
+            self[index].failed = reason(error)
+        } else {
+            self[index].cancelled = true
+        }
+    }
+}
+
+struct TurnFailureNotice: View {
+    let message: String
+    let retry: (() -> Void)?
+    let edit: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ErrorNotice(message)
+            if retry != nil || edit != nil {
+                HStack(spacing: 12) {
+                    if let retry {
+                        Button(action: retry) {
+                            Label("Retry", systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Palette.accent)
+                                .touchTarget()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    if let edit {
+                        Button(action: edit) {
+                            Label("Edit", systemImage: "pencil")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Palette.text)
+                                .touchTarget()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct TurnSection: View {
     let turn: AskTurn
+    var retry: (() -> Void)?
+    var edit: (() -> Void)?
 
     var body: some View {
         Section {
@@ -119,7 +206,11 @@ struct TurnSection: View {
                 StepRow(step: step)
             }
             if let failed = turn.failed {
-                ErrorNotice(failed)
+                TurnFailureNotice(message: failed, retry: retry, edit: edit)
+            } else if turn.cancelled {
+                Label("Cancelled", systemImage: "stop.circle")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.mute)
             }
         } header: {
             Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
@@ -195,6 +286,7 @@ struct AskComposer: View {
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
+    var stop: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -237,12 +329,22 @@ struct AskComposer: View {
                 }
                 .disabled(!dictation.isActive && (outbox.locked || !enabled))
                 .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
-                SendButton(
-                    title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                    enabled: enabled, touchTarget: true, action: send
-                )
-                .labelStyle(.iconOnly)
-                .font(.title)
+                if let stop {
+                    Button(action: stop) {
+                        Label("Stop", systemImage: "stop.circle.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.title)
+                            .foregroundStyle(Palette.red)
+                            .touchTarget()
+                    }
+                } else {
+                    SendButton(
+                        title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                        enabled: enabled, touchTarget: true, action: send
+                    )
+                    .labelStyle(.iconOnly)
+                    .font(.title)
+                }
             }
             .padding(.horizontal, 5)
             .padding(.vertical, 4)

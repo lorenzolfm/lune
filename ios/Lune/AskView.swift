@@ -2,32 +2,6 @@ import GameController
 import LunePhone
 import SwiftUI
 
-enum AskTarget: Hashable {
-    case talk
-    case folder(String)
-}
-
-struct AskPlace: Identifiable, Hashable {
-    let machine: String?
-    let target: AskTarget
-    let title: String
-
-    var id: Self { self }
-
-    var isTalk: Bool { target == .talk }
-
-    var cwd: String? {
-        switch target {
-        case .talk: nil
-        case .folder(let path): path
-        }
-    }
-}
-
-enum Opening {
-    case tackle(marked: Marked, asked: String)
-}
-
 nonisolated private final class Listener {
     var listening: Task<Void, Never>?
     var sending: Task<Void, Never>?
@@ -64,6 +38,8 @@ struct AskView: View {
     @State private var dictation = VoiceDictation()
     @State private var conversation: Conversation?
     @State private var asking: Asking?
+    @State private var retrying = false
+    @State private var pendingEdit: String?
     @State private var listener = Listener()
     @FocusState private var typing: Bool
 
@@ -85,9 +61,13 @@ struct AskView: View {
                 .foregroundStyle(Palette.mute)
             }
             ForEach(turns) { turn in
-                TurnSection(turn: turn)
+                TurnSection(
+                    turn: turn,
+                    retry: busy ? nil : { retry(turn) },
+                    edit: busy ? nil : { edit(turn.words) }
+                )
             }
-            if asking != nil {
+            if asking != nil || retrying {
                 LabeledProgressView("Waiting for Claude")
             }
         }
@@ -120,44 +100,28 @@ struct AskView: View {
                 outbox: outbox,
                 dictation: dictation,
                 prompt: conversation?.resumes() == true ? "Answer" : "Ask",
-                enabled: asking == nil,
+                enabled: !busy,
                 typing: $typing,
                 send: send,
-                toggleDictation: toggleDictation
+                toggleDictation: toggleDictation,
+                stop: busy ? cancelTurn : nil
             )
         }
+        .draftReplaceAlert(pending: $pendingEdit, outbox: outbox, typing: $typing)
         .onDisappear {
             typing = false
             dictation.stop()
         }
         .onChange(of: typing) { _, focused in
-            if focused {
-                dictation.stop()
-            }
+            if focused { dictation.stop() }
         }
         .onChange(of: scenePhase) { _, now in
-            switch now {
-            case .active:
-                break
-            case .inactive:
-                if dictation.isListening {
-                    dictation.stop()
-                }
-            case .background:
-                dictation.stop()
-            @unknown default:
+            if now == .background || (now == .inactive && dictation.isListening) {
                 dictation.stop()
             }
         }
-        .onChange(of: outbox.locked) { _, locked in
-            if locked {
-                dictation.stop()
-            }
-        }
-        .onChange(of: asking != nil) { _, busy in
-            if busy {
-                dictation.stop()
-            }
+        .onChange(of: busy) { _, active in
+            if active { dictation.stop() }
         }
         .onChange(of: activeMachine) { _, _ in
             resetForHostChange()
@@ -171,16 +135,12 @@ struct AskView: View {
             }
         }
         .task(id: talkPollKey) {
-            guard case .active = talkPollKey else {
-                return
-            }
+            guard case .active = talkPollKey else { return }
             await loadBriefUntilReady()
         }
         .task {
             guard !place.isTalk, case .tackle(let marked, let asked)? = opening, turns.isEmpty
-            else {
-                return
-            }
+            else { return }
             do {
                 let talk = try conversed().tackle(marked: marked)
                 listen(to: talk, asked: asked, epoch: hostEpoch, outbox: outbox)
@@ -208,6 +168,10 @@ extension AskView {
         return machines.first
     }
 
+    private var busy: Bool {
+        asking != nil || retrying || outbox.locked
+    }
+
     private var showEmptyHint: Bool {
         turns.isEmpty && (!place.isTalk || briefStatus.isEmpty)
     }
@@ -230,13 +194,13 @@ extension AskView {
     private func resetForHostChange() {
         guard place.isTalk else { return }
         hostEpoch &+= 1
-        if selectedHost != activeMachine {
-            selectedHost = nil
-        }
+        if selectedHost != activeMachine { selectedHost = nil }
         dictation.stop()
         dictation.clearNotice()
         listener.cancelAll()
         asking = nil
+        retrying = false
+        pendingEdit = nil
         let draft = outbox.outgoing == .typing ? outbox.typed : ""
         let nextOutbox = Outbox()
         nextOutbox.typed = draft
@@ -254,9 +218,25 @@ extension AskView {
             dictation.stop()
             return
         }
-        guard !outbox.locked, asking == nil else { return }
+        guard !busy else { return }
         typing = false
         dictation.toggle(into: outbox)
+    }
+
+    private func cancelTurn() {
+        listener.sending?.cancel()
+        listener.listening?.cancel()
+    }
+
+    private func edit(_ words: String) {
+        guard !busy else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        if outbox.loadDraft(words) {
+            typing = true
+        } else {
+            pendingEdit = words
+        }
     }
 
     private func loadBrief(_ request: BriefRequest = .fetch) async {
@@ -314,9 +294,7 @@ extension AskView {
     }
 
     private func conversed() throws -> Conversation {
-        if let conversation {
-            return conversation
-        }
+        if let conversation { return conversation }
         let started: Conversation =
             switch place.target {
             case .talk:
@@ -329,7 +307,7 @@ extension AskView {
     }
 
     private func send() {
-        guard asking == nil, !outbox.locked else { return }
+        guard !busy else { return }
         dictation.stop()
         dictation.clearNotice()
         let keyboard = GCKeyboard.coalesced != nil
@@ -337,30 +315,63 @@ extension AskView {
         let currentOutbox = outbox
         let going: (String) async throws -> Void = { asked in
             let talk = try conversed().ask(words: asked)
-            if !keyboard {
-                typing = false
-            }
+            if !keyboard { typing = false }
             try await talk.arrived()
-            guard !Task.isCancelled, hostEpoch == epoch else { return }
+            if Task.isCancelled { throw CancellationError() }
+            guard hostEpoch == epoch else { return }
             listen(to: talk, asked: asked, epoch: epoch, outbox: currentOutbox)
         }
         listener.sending = Task {
+            defer { if hostEpoch == epoch { listener.sending = nil } }
             await currentOutbox.send(going)
             guard !Task.isCancelled, hostEpoch == epoch else { return }
-            listener.sending = nil
-            if keyboard {
-                typing = true
+            if keyboard { typing = true }
+        }
+    }
+
+    private func retry(_ turn: AskTurn) {
+        guard !busy, turn.failed != nil else { return }
+        guard let index = turns.prepareRetry(of: turn) else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        if GCKeyboard.coalesced == nil { typing = false }
+        let epoch = hostEpoch
+        let currentOutbox = outbox
+        retrying = true
+        listener.sending = Task {
+            defer {
+                if hostEpoch == epoch {
+                    retrying = false
+                    listener.sending = nil
+                }
+            }
+            do {
+                let talk = try conversed().ask(words: turn.words)
+                try await talk.arrived()
+                if Task.isCancelled {
+                    if hostEpoch == epoch { turns.recordStop(at: index) }
+                    return
+                }
+                guard hostEpoch == epoch else { return }
+                listen(to: talk, into: index, epoch: epoch, outbox: currentOutbox)
+            } catch {
+                if hostEpoch == epoch { turns.recordStop(at: index, error: error) }
             }
         }
     }
 
     private func listen(to talk: Asking, asked: String, epoch: UInt64, outbox currentOutbox: Outbox)
     {
+        turns.append(AskTurn(words: asked))
+        listen(to: talk, into: turns.count - 1, epoch: epoch, outbox: currentOutbox)
+    }
+
+    private func listen(
+        to talk: Asking, into index: Int, epoch: UInt64, outbox currentOutbox: Outbox
+    ) {
         precondition(asking == nil, "cannot listen to two turns at once")
         dictation.stop()
         assert(!dictation.isActive, "dictation must stop when listening begins")
-        turns.append(AskTurn(words: asked))
-        let index = turns.count - 1
         asking = talk
         listener.listening = Task {
             do {
@@ -369,16 +380,14 @@ extension AskView {
                     currentOutbox.movedOn()
                     turns[index].steps.append(step)
                 }
+                if Task.isCancelled, hostEpoch == epoch { turns.recordStop(at: index) }
             } catch {
-                if !Task.isCancelled, hostEpoch == epoch, turns.indices.contains(index) {
-                    turns[index].failed = reason(error)
-                }
+                if hostEpoch == epoch { turns.recordStop(at: index, error: error) }
             }
             if hostEpoch == epoch {
                 currentOutbox.movedOn()
-                if asking === talk {
-                    asking = nil
-                }
+                if asking === talk { asking = nil }
+                listener.listening = nil
             }
         }
     }

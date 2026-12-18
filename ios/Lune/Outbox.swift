@@ -19,8 +19,14 @@ final class Outbox {
         do {
             try await going(words)
             outgoing = outgoing.arrived()
+        } catch is CancellationError {
+            outgoing = .typing
         } catch {
-            outgoing = outgoing.unsent(why: reason(error))
+            if Task.isCancelled {
+                outgoing = .typing
+            } else {
+                outgoing = outgoing.unsent(why: reason(error))
+            }
         }
         if outgoing.clears() {
             typed = ""
@@ -29,6 +35,15 @@ final class Outbox {
 
     func movedOn() {
         outgoing = outgoing.movedOn()
+    }
+
+    func loadDraft(_ words: String) -> Bool {
+        let existing = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        if existing.isEmpty || typed == words {
+            typed = words
+            return true
+        }
+        return false
     }
 }
 
@@ -104,5 +119,34 @@ extension View {
                 case .typing, .sending: nil
                 }
             }
+    }
+
+    func draftReplaceAlert(
+        pending: Binding<String?>,
+        outbox: Outbox,
+        typing: FocusState<Bool>.Binding
+    ) -> some View {
+        alert(
+            "Replace current draft?",
+            isPresented: Binding(
+                get: { pending.wrappedValue != nil },
+                set: { if !$0 { pending.wrappedValue = nil } }
+            )
+        ) {
+            Button("Replace", role: .destructive) {
+                if let words = pending.wrappedValue {
+                    outbox.typed = words
+                    typing.wrappedValue = true
+                }
+                pending.wrappedValue = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pending.wrappedValue = nil
+            }
+        } message: {
+            Text(
+                "Replacing your draft will discard the unsent text in the composer."
+            )
+        }
     }
 }
