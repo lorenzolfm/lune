@@ -823,56 +823,26 @@ fn verified_worktree_common_dir(worktree_root: &Path) -> Option<PathBuf> {
     }
     let common_dir = worktrees_dir.parent()?;
 
-    let backpointer_file = canonical_gitdir.join("gitdir");
-    let backpointer_meta = fs::symlink_metadata(&backpointer_file).ok()?;
-    if !backpointer_meta.file_type().is_file() {
+    if canonical_pointer(&canonical_gitdir, "gitdir")? != canonical_dot_git {
         return None;
     }
-    let backpointer_bytes = read_bounded(&backpointer_file, GITDIR_BYTES_MAX).ok()?;
-    let backpointer_text = std::str::from_utf8(&backpointer_bytes).ok()?;
-    let backpointer_raw = backpointer_text.trim();
-    if backpointer_raw.is_empty() {
+    if canonical_pointer(&canonical_gitdir, "commondir")? != common_dir {
         return None;
     }
-    let backpointer_path = Path::new(backpointer_raw);
-    let backpointer_resolved = if backpointer_path.is_absolute() {
-        backpointer_path.to_path_buf()
-    } else {
-        canonical_gitdir.join(backpointer_path)
-    };
-    let canonical_backpointer = fs::canonicalize(&backpointer_resolved).ok()?;
-    if canonical_backpointer != canonical_dot_git {
-        return None;
-    }
-
-    let commondir_file = canonical_gitdir.join("commondir");
-    match fs::symlink_metadata(&commondir_file) {
-        Ok(commondir_meta) => {
-            if !commondir_meta.file_type().is_file() {
-                return None;
-            }
-            let common_bytes = read_bounded(&commondir_file, GITDIR_BYTES_MAX).ok()?;
-            let common_text = std::str::from_utf8(&common_bytes).ok()?;
-            let common_raw = common_text.trim();
-            if common_raw.is_empty() {
-                return None;
-            }
-            let common_path = Path::new(common_raw);
-            let common_resolved = if common_path.is_absolute() {
-                common_path.to_path_buf()
-            } else {
-                canonical_gitdir.join(common_path)
-            };
-            let canonical_common = fs::canonicalize(&common_resolved).ok()?;
-            if canonical_common != common_dir {
-                return None;
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
     Some(common_dir.to_path_buf())
+}
+
+fn canonical_pointer(gitdir: &Path, name: &str) -> Option<PathBuf> {
+    let file = gitdir.join(name);
+    if !fs::symlink_metadata(&file).ok()?.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&file, GITDIR_BYTES_MAX).ok()?;
+    let raw = std::str::from_utf8(&bytes).ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    fs::canonicalize(gitdir.join(raw)).ok()
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -2683,6 +2653,7 @@ github.com:
         let missing_meta = owned.join(".git").join("worktrees").join("no-back");
         fs::create_dir_all(&missing_backpointer).unwrap();
         fs::create_dir_all(&missing_meta).unwrap();
+        fs::write(missing_meta.join("commondir"), "../..\n").unwrap();
         fs::write(
             missing_backpointer.join(".git"),
             format!("gitdir: {}\n", missing_meta.display()),
@@ -2693,6 +2664,7 @@ github.com:
         let symlink_dot_git_meta = owned.join(".git").join("worktrees").join("sym-dot-git");
         fs::create_dir_all(&symlink_dot_git).unwrap();
         fs::create_dir_all(&symlink_dot_git_meta).unwrap();
+        fs::write(symlink_dot_git_meta.join("commondir"), "../..\n").unwrap();
         let target_dot_git_file = root.join("dot-git-target");
         fs::write(
             &target_dot_git_file,
@@ -2710,6 +2682,7 @@ github.com:
         let symlink_backpointer_meta = owned.join(".git").join("worktrees").join("sym-back");
         fs::create_dir_all(&symlink_backpointer).unwrap();
         fs::create_dir_all(&symlink_backpointer_meta).unwrap();
+        fs::write(symlink_backpointer_meta.join("commondir"), "../..\n").unwrap();
         fs::write(
             symlink_backpointer.join(".git"),
             format!("gitdir: {}\n", symlink_backpointer_meta.display()),
@@ -2746,6 +2719,21 @@ github.com:
         )
         .unwrap();
 
+        let missing_commondir = root.join("missing-commondir");
+        let missing_commondir_meta = owned.join(".git").join("worktrees").join("no-common");
+        fs::create_dir_all(&missing_commondir).unwrap();
+        fs::create_dir_all(&missing_commondir_meta).unwrap();
+        fs::write(
+            missing_commondir.join(".git"),
+            format!("gitdir: {}\n", missing_commondir_meta.display()),
+        )
+        .unwrap();
+        fs::write(
+            missing_commondir_meta.join("gitdir"),
+            format!("{}\n", missing_commondir.join(".git").display()),
+        )
+        .unwrap();
+
         let symlink_commondir = root.join("symlink-commondir");
         let symlink_commondir_meta = owned.join(".git").join("worktrees").join("sym-common");
         fs::create_dir_all(&symlink_commondir).unwrap();
@@ -2772,6 +2760,7 @@ github.com:
             &symlink_dot_git,
             &symlink_backpointer,
             &crafted_commondir,
+            &missing_commondir,
             &symlink_commondir,
         ];
         for spoofed in spoofed_paths {
