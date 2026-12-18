@@ -29,6 +29,7 @@ use crate::api::{
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest,
     UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
+use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
 use crate::remote::Destination;
 
@@ -218,10 +219,21 @@ impl Daemon for OverTailnet {
         Daemon::answer(&*self.0, request).await
     }
 
-    async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        self.0
-            .ask_served(request, crate::asks::AskScope::Tailnet)
-            .await
+    async fn ask(
+        &self,
+        mut request: Request<AskRequest>,
+    ) -> Result<Response<Self::AskStream>, Status> {
+        let req = request.get_mut();
+        if req.review_only {
+            return Err(unserved("Ask review_only").into());
+        }
+        if req.on.is_some() && req.chat_words.is_none() {
+            return Err(unserved("Ask on another machine").into());
+        }
+        if let Some(cwd) = &mut req.cwd {
+            *cwd = self.served_dir("Ask", None, cwd).await?.into();
+        }
+        self.0.ask_served(request, AskScope::Tailnet).await
     }
 
     async fn ask_review(
@@ -1157,6 +1169,19 @@ mod tests {
                             on: Some(api::On {
                                 destination: "far".to_owned(),
                             }),
+                            talk: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "Ask on another machine",
+                    device
+                        .ask(api::AskRequest {
+                            on: Some(api::On {
+                                destination: "far".to_owned(),
+                            }),
                             ..Default::default()
                         })
                         .await
@@ -1404,7 +1429,7 @@ mod tests {
         #[tonic::async_trait]
         impl Daemon for Upstream {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
-            type AskStream = <Host as Daemon>::AskStream;
+            type AskStream = BoxStream<api::AskResponse>;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
@@ -1460,9 +1485,13 @@ mod tests {
             }
             async fn ask(
                 &self,
-                _: Request<AskRequest>,
+                request: Request<AskRequest>,
             ) -> Result<Response<Self::AskStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                let request = request.into_inner();
+                assert_eq!(request.on, None);
+                assert_eq!(request.chat_words.as_deref(), Some("hello"));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::empty())))
             }
             async fn ask_review(
                 &self,
@@ -2030,37 +2059,44 @@ mod tests {
 
     #[test]
     fn over_tailnet_ask_rejects_untracked_cwd_and_cross_scope_resume() {
-        use std::path::Path;
+        use std::os::unix::fs::symlink;
 
         use crate::asks::{AskMode, SessionModes};
         use crate::core::{Command, LocalSnapshot};
-        use crate::daemon::tracked_ask_cwd;
         use crate::transcripts::SessionId;
 
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        for dir in ["lune/feat", "lune-other", "etc"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        symlink(base.join("etc"), base.join("lune/escape")).unwrap();
+        symlink(base.join("etc"), base.join("replaced")).unwrap();
+        let at = |dir: &str| base.join(dir).to_str().unwrap().to_owned();
         let kept = api::projects::Held::Kept(api::projects::Kept {
             projects: vec![
                 api::Project {
                     id: 1,
-                    name: "plain".to_owned(),
-                    dir: "/w/plain".to_owned(),
+                    name: "replaced".to_owned(),
+                    dir: at("replaced"),
                     missing: false,
                     holds: Some(api::project::Holds::Folder(api::Worktree {
                         id: 10,
-                        name: "plain".to_owned(),
-                        folder: "/w/plain".to_owned(),
+                        name: "replaced".to_owned(),
+                        folder: at("replaced"),
                         ..Default::default()
                     })),
                 },
                 api::Project {
                     id: 2,
                     name: "lune".to_owned(),
-                    dir: "/w/lune".to_owned(),
+                    dir: at("lune"),
                     missing: false,
                     holds: Some(api::project::Holds::Clone(api::project::Clone {
                         worktrees: vec![api::Worktree {
                             id: 20,
                             name: "feat".to_owned(),
-                            folder: "/w/lune/feat".to_owned(),
+                            folder: at("lune/feat"),
                             ..Default::default()
                         }],
                         listing: None,
@@ -2069,18 +2105,6 @@ mod tests {
             ],
             version: None,
         });
-        assert!(tracked_ask_cwd(&kept, Path::new("/w/plain")));
-        assert!(tracked_ask_cwd(&kept, Path::new("/w/plain/")));
-        assert!(tracked_ask_cwd(&kept, Path::new("/w/lune")));
-        assert!(tracked_ask_cwd(&kept, Path::new("/w/lune/feat")));
-        assert!(!tracked_ask_cwd(&kept, Path::new("/etc")));
-        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune-other")));
-        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune/../etc")));
-        assert!(!tracked_ask_cwd(&kept, Path::new("/w/lune/untracked")));
-        assert!(!tracked_ask_cwd(
-            &api::projects::Held::Unkept("none".to_owned()),
-            Path::new("/w/lune"),
-        ));
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2150,14 +2174,17 @@ mod tests {
             let mut device = DaemonClient::new(channel);
 
             for bad_cwd in [
-                "/etc",
-                "/w/lune-other",
-                "/w/lune/../etc",
-                "/w/lune/untracked",
-            ] {
+                "etc",
+                "lune-other",
+                "lune/escape",
+                "lune/absent",
+                "replaced",
+            ]
+            .map(at)
+            {
                 let err = device
                     .ask(api::AskRequest {
-                        cwd: Some(bad_cwd.to_owned()),
+                        cwd: Some(bad_cwd.clone()),
                         words: "which agents run".to_owned(),
                         turn: 10,
                         ..Default::default()
@@ -2166,7 +2193,7 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(err.code(), Code::PermissionDenied, "{bad_cwd}: {err:?}");
                 assert!(
-                    err.message().contains("Ask outside tracked projects"),
+                    err.message().contains("Ask outside a registered project"),
                     "{bad_cwd}: {}",
                     err.message()
                 );
@@ -2174,7 +2201,7 @@ mod tests {
 
             let cross_scope = device
                 .ask(api::AskRequest {
-                    cwd: Some("/w/lune".to_owned()),
+                    cwd: Some(at("lune")),
                     words: "continue".to_owned(),
                     resumed: Some(local_session.as_str().to_owned()),
                     turn: 11,
@@ -2193,7 +2220,7 @@ mod tests {
 
             let unrecorded = device
                 .ask(api::AskRequest {
-                    cwd: Some("/w/lune/feat".to_owned()),
+                    cwd: Some(at("lune/feat")),
                     words: "continue".to_owned(),
                     resumed: Some("9999ffff".to_owned()),
                     turn: 12,
@@ -2953,6 +2980,17 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+            device
+                .ask(api::AskRequest {
+                    on: on_far(),
+                    chat_words: Some("hello".to_owned()),
+                    harness: Some(api::Harness::ClaudeCode.into()),
+                    ..Default::default()
+                })
+                .await
+                .expect("a chat runs no tools, so it crosses the bridge");
+            assert_eq!(calls.load(Ordering::SeqCst), 11);
 
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {

@@ -115,9 +115,8 @@ pub const TAILNET_ALLOWED_COMMANDS: [&str; 8] = [
     "git worktree list",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskScope {
-    #[default]
     Local,
     Tailnet,
 }
@@ -174,10 +173,37 @@ pub const TALK_ALLOWED_COMMANDS: [&str; 22] = [
     "df",
 ];
 
+pub const TAILNET_TALK_ALLOWED_COMMANDS: [&str; 20] = [
+    "lune journal",
+    "lune flow list",
+    "lune flow status",
+    "lune flow resume",
+    "lune flow retry",
+    "lune flow abort",
+    "lune flow takeover",
+    "lune flow start",
+    "lune agents",
+    "lune prune",
+    "gh pr list",
+    "gh pr view",
+    "gh pr checks",
+    "gh search prs",
+    "gh search issues",
+    "gh issue view",
+    "gh issue list",
+    "timeout 60 agy usage",
+    "agy usage",
+    "df",
+];
+
 pub const TALK_SYSTEM: &str = "You are lune's Talk: one lasting conversation with the user about \
     all the work lune runs for them. Follow the lune-talk skill on every turn and the lune skill \
     for lune commands. Run one command in each call to Bash, with nothing around it: no $(…), no \
     pipes, no && and no ;. Report outcomes faithfully.";
+
+pub const TAILNET_TALK_SYSTEM: &str = "The user sent this turn from a remote tailnet device. lune \
+    start and lune ask are denied on it: when they ask for either, say it has to be run on this \
+    machine.";
 
 pub const SKILL: &str = include_str!("../../../skills/lune/SKILL.md");
 
@@ -285,25 +311,25 @@ const fn all_commands_valid(commands: &[&str]) -> bool {
     true
 }
 
-const fn str_eq(left: &str, right: &str) -> bool {
-    let (left, right) = (left.as_bytes(), right.as_bytes());
-    if left.len() != right.len() {
+const fn runs_under(command: &str, prefix: &str) -> bool {
+    let (command, prefix) = (command.as_bytes(), prefix.as_bytes());
+    if command.len() < prefix.len() {
         return false;
     }
     let mut index = 0;
-    while index < left.len() {
-        if left[index] != right[index] {
+    while index < prefix.len() {
+        if command[index] != prefix[index] {
             return false;
         }
         index += 1;
     }
-    true
+    command.len() == prefix.len() || command[prefix.len()] == b' '
 }
 
-const fn commands_contain(commands: &[&str], target: &str) -> bool {
+const fn commands_permit(commands: &[&str], command: &str) -> bool {
     let mut index = 0;
     while index < commands.len() {
-        if str_eq(commands[index], target) {
+        if runs_under(command, commands[index]) {
             return true;
         }
         index += 1;
@@ -333,10 +359,24 @@ const _: () = assert!(
     "each tailnet allowed command prefix is non-empty, trimmed, and holds no shell or control character"
 );
 const _: () = assert!(
-    !commands_contain(&TAILNET_ALLOWED_COMMANDS, "lune start")
-        && !commands_contain(&TAILNET_ALLOWED_COMMANDS, "luned worktree")
-        && !commands_contain(&TAILNET_ALLOWED_COMMANDS, "git worktree add"),
+    !commands_permit(&TAILNET_ALLOWED_COMMANDS, "lune start")
+        && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "lune ask")
+        && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "luned worktree")
+        && !commands_permit(&TAILNET_ALLOWED_COMMANDS, "git worktree add"),
     "tailnet ask box excludes commands that add projects, create worktrees, or open shells"
+);
+const _: () = assert!(
+    all_commands_valid(&TAILNET_TALK_ALLOWED_COMMANDS),
+    "each tailnet talk command prefix is non-empty, trimmed, and holds no shell or control character"
+);
+const _: () = assert!(
+    !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune start")
+        && !commands_permit(&TAILNET_TALK_ALLOWED_COMMANDS, "lune ask"),
+    "tailnet talk excludes commands that add projects, open shells, or hand work to another agent"
+);
+const _: () = assert!(
+    !has_nul(TAILNET_TALK_SYSTEM.as_bytes()),
+    "tailnet talk system prompt contains no NUL bytes"
 );
 const _: () = assert!(
     TAILNET_SYSTEM.len() + SKILL.len() + 2 < 64 * 1024,
@@ -843,6 +883,7 @@ enum AskKind {
         marked: Marked,
     },
     Talk {
+        scope: AskScope,
         words: Said,
         turn: Turn,
     },
@@ -1209,17 +1250,12 @@ impl Asked {
         ReviewAsk::follow_up(cwd, resumed, words, harness).map(Asked::from)
     }
 
-    pub fn talk_turn(words: &str, turn: Turn) -> Result<Asked, String> {
+    pub fn talk_turn(scope: AskScope, words: &str, turn: Turn) -> Result<Asked, String> {
         let words = parse_trimmed_said("words", words, "nothing asked")?;
         Ok(Asked {
             cwd: None,
-            kind: AskKind::Talk { words, turn },
+            kind: AskKind::Talk { scope, words, turn },
         })
-    }
-
-    #[must_use]
-    pub fn cwd(&self) -> Option<&Path> {
-        self.cwd.as_deref()
     }
 
     #[must_use]
@@ -1310,6 +1346,12 @@ impl Asked {
                     .to_owned(),
             );
         }
+        if scope == AskScope::Tailnet && on.is_some() && chat_words.is_none() {
+            return Err(
+                "on: only a chat reaches another machine over the tailnet, as it runs no tools"
+                    .to_owned(),
+            );
+        }
         if talk {
             if review_only {
                 return Err("talk: talk and review_only cannot both be set".to_owned());
@@ -1336,7 +1378,7 @@ impl Asked {
                 ));
             }
             let turn = Turn::new(turn, before)?;
-            let asked = Asked::talk_turn(&words, turn)?;
+            let asked = Asked::talk_turn(scope, &words, turn)?;
             return Ok((on, asked));
         }
         let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
@@ -1444,7 +1486,11 @@ impl Asked {
                 harness: Some(harness.to_api().into()),
                 ..AskRequest::default()
             }),
-            AskKind::Talk { words, turn } => AskWire::General(AskRequest {
+            AskKind::Talk {
+                scope: _,
+                words,
+                turn,
+            } => AskWire::General(AskRequest {
                 on,
                 cwd: None,
                 words: words.as_str().to_owned(),
@@ -1652,7 +1698,7 @@ impl Asked {
                     gate: Some(gate),
                 })
             }
-            AskKind::Talk { words, turn } => {
+            AskKind::Talk { scope, words, turn } => {
                 let root = talk::folder()?;
                 let folder = talk::Folder::at(root);
                 let failed = |error: io::Error| {
@@ -1662,8 +1708,12 @@ impl Asked {
                 let session = folder
                     .resolve_headless_session(talk::transcript)
                     .map_err(failed)?;
-                let command =
-                    claude_talk(folder.root(), &session, Some(*turn), TalkTools::Interactive);
+                let command = claude_talk(
+                    folder.root(),
+                    &session,
+                    Some(*turn),
+                    TalkTools::Interactive(*scope),
+                );
                 Ok(Run {
                     command,
                     reader: Reader::Claude,
@@ -1944,13 +1994,14 @@ fn claude_allowed_tools(scope: AskScope) -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TalkTools {
     BriefOnly,
-    Interactive,
+    Interactive(AskScope),
 }
 
 fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
     let prefixes: &[&str] = match tools_mode {
         TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
-        TalkTools::Interactive => &TALK_ALLOWED_COMMANDS,
+        TalkTools::Interactive(AskScope::Local) => &TALK_ALLOWED_COMMANDS,
+        TalkTools::Interactive(AskScope::Tailnet) => &TAILNET_TALK_ALLOWED_COMMANDS,
     };
     let mut tools = Vec::with_capacity(prefixes.len() + 4);
     tools.push("Bash(lune talk)".to_owned());
@@ -1961,8 +2012,12 @@ fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
     tools
 }
 
-fn talk_system() -> String {
-    format!("{TALK_SYSTEM}\n\n{}\n\n{SKILL}", talk::SKILL)
+fn talk_system(tools_mode: TalkTools) -> String {
+    let scoped = match tools_mode {
+        TalkTools::BriefOnly | TalkTools::Interactive(AskScope::Local) => String::new(),
+        TalkTools::Interactive(AskScope::Tailnet) => format!("\n\n{TAILNET_TALK_SYSTEM}"),
+    };
+    format!("{TALK_SYSTEM}{scoped}\n\n{}\n\n{SKILL}", talk::SKILL)
 }
 
 fn claude_talk(
@@ -1979,7 +2034,9 @@ fn claude_talk(
         "stream-json",
         "--verbose",
     ]);
-    claude.arg("--append-system-prompt").arg(talk_system());
+    claude
+        .arg("--append-system-prompt")
+        .arg(talk_system(tools_mode));
     match session {
         HeadlessSession::Resumed(id) => {
             claude.args(["--resume", id.as_str()]);
@@ -3757,6 +3814,38 @@ console.log(JSON.stringify(results));
     }
 
     #[test]
+    fn only_a_chat_names_another_machine_over_the_tailnet() {
+        let far = || {
+            Some(On {
+                destination: "far".to_owned(),
+            })
+        };
+        let general = AskRequest {
+            on: far(),
+            words: "which agents run".to_owned(),
+            turn: 10,
+            ..Default::default()
+        };
+        let talk = AskRequest {
+            talk: true,
+            ..general.clone()
+        };
+        for tooled in [general, talk] {
+            assert!(Asked::of_scoped(tooled.clone(), AskScope::Local).is_ok());
+            assert!(Asked::of_scoped(tooled, AskScope::Tailnet).is_err());
+        }
+        let chat = AskRequest {
+            on: far(),
+            chat_words: Some("hello".to_owned()),
+            harness: Some(Harness::ClaudeCode.to_api().into()),
+            ..Default::default()
+        };
+        let (on, asked) = Asked::of_scoped(chat, AskScope::Tailnet).unwrap();
+        assert_eq!(on, far());
+        assert_eq!(asked.mode(), AskMode::Chat(Harness::ClaudeCode));
+    }
+
+    #[test]
     fn session_modes_forbid_resuming_across_local_and_tailnet_scopes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(SESSIONS_FILE);
@@ -4834,7 +4923,7 @@ console.log(JSON.stringify(results));
             dir,
             &HeadlessSession::Fresh(id.clone()),
             None,
-            TalkTools::Interactive,
+            TalkTools::Interactive(AskScope::Local),
         );
         assert_eq!(fresh.get_current_dir(), Some(dir));
         let fresh_args = args(&fresh);
@@ -4854,6 +4943,33 @@ console.log(JSON.stringify(results));
             "interactive Talk must not allow arbitrary lune talk subcommands"
         );
         assert!(fresh_args.iter().any(|arg| arg == "Bash(lune journal:*)"));
+        assert!(fresh_args.iter().any(|arg| arg == "Bash(lune start:*)"));
+
+        let (_, over_tailnet) = Asked::of_scoped(base.clone(), AskScope::Tailnet).unwrap();
+        let AskKind::Talk { scope, .. } = &over_tailnet.kind else {
+            panic!("a talk ask is Talk over the tailnet too: {over_tailnet:?}");
+        };
+        let tailnet = claude_talk(
+            dir,
+            &HeadlessSession::Resumed(id.clone()),
+            None,
+            TalkTools::Interactive(*scope),
+        );
+        let tailnet_args = args(&tailnet);
+        for allowed in ["Bash(lune journal:*)", "Bash(lune flow resume:*)"] {
+            assert!(tailnet_args.iter().any(|arg| arg == allowed), "{allowed}");
+        }
+        for forbidden in ["Bash(lune start:*)", "Bash(lune ask:*)"] {
+            assert!(
+                !tailnet_args.iter().any(|arg| arg == forbidden),
+                "a Talk turn from the tailnet must not grant {forbidden}"
+            );
+        }
+        assert!(
+            tailnet_args
+                .iter()
+                .any(|arg| arg.contains(TAILNET_TALK_SYSTEM))
+        );
 
         let brief = claude_talk(
             dir,
