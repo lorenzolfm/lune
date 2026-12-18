@@ -25773,10 +25773,37 @@ diff --git a/src/two.rs b/src/two.rs\n\
         );
     }
 
+    fn dashboard_laid() -> luned::Laid {
+        use luned::api::{show_request, show_response};
+
+        luned::Laid::heard(show_response::Laid {
+            worktree: 100,
+            size: Some(show_request::Size {
+                columns: 100,
+                rows: 28,
+            }),
+            views: vec![show_response::View {
+                id: 9,
+                rect: Some(show_response::Rect {
+                    column: 0,
+                    row: 0,
+                    columns: 100,
+                    rows: 28,
+                }),
+                found: Some(show_response::view::Found::Dashboard(())),
+                phone_size: None,
+            }],
+            shown: Some(show_response::laid::Shown::Tiled(9)),
+            version: None,
+            tabs: Vec::new(),
+        })
+        .unwrap()
+    }
+
     #[test]
     fn the_dashboard_opens_from_the_menu_shows_who_waits_and_enter_jumps_there() {
         use crate::actions::Action;
-        use luned::api::{self, show_request, show_response};
+        use luned::api;
 
         let (mut terminal, _written) = test_terminal(140, 30);
         let (mut app, _inbox, _state) = test_app(140, 30);
@@ -25839,28 +25866,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
 
         let shown_number = app.viewed().unwrap().number();
-        let laid = luned::Laid::heard(show_response::Laid {
-            worktree: 100,
-            size: Some(show_request::Size {
-                columns: 100,
-                rows: 28,
-            }),
-            views: vec![show_response::View {
-                id: 9,
-                rect: Some(show_response::Rect {
-                    column: 0,
-                    row: 0,
-                    columns: 100,
-                    rows: 28,
-                }),
-                found: Some(show_response::view::Found::Dashboard(())),
-                phone_size: None,
-            }],
-            shown: Some(show_response::laid::Shown::Tiled(9)),
-            version: None,
-            tabs: Vec::new(),
-        })
-        .unwrap();
+        let laid = dashboard_laid();
         app.handle_at(
             Event::Shown(
                 shown_number,
@@ -25954,6 +25960,78 @@ diff --git a/src/two.rs b/src/two.rs\n\
     }
 
     #[test]
+    fn dashboard_close_prefix_never_resolves_the_selected_remote_need() {
+        use luned::api;
+
+        let (mut app, _inbox, _state) = test_app(140, 30);
+        let now = Moment::now();
+        let mut host = busy_host(2, "work");
+        host.remotes.push(api::Remote {
+            destination: "devbox".to_owned(),
+            reached: Some(api::remote::Reached::Host(api::remote::Host {
+                needs: vec![api::Need {
+                    id: 7,
+                    project: "main".to_owned(),
+                    what: "disk full".to_owned(),
+                    action: "free space".to_owned(),
+                    since: Some(prost_types::Timestamp::default()),
+                }],
+                ..api::remote::Host::default()
+            })),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        app.go_worktree(
+            &Machine::Local,
+            WorktreeId::of(100).unwrap(),
+            None,
+            now.system,
+        );
+        app.with_shown(Viewed::dashboard);
+        let laid = dashboard_laid();
+        let number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                number,
+                luned::Heard::Laid {
+                    laid,
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        let drawn = painted_text(&painted_buffer(&mut app, 140, 30, now));
+        assert!(
+            drawn
+                .iter()
+                .any(|line| line.contains("devbox") && line.contains("need 7")),
+            "{drawn:?}"
+        );
+        let _ = app.take_effects();
+        for key in ['d', 'r', 'd', 'd'] {
+            app.handle_at(
+                Event::Input(Input::Key(KeyEvent::from(KeyCode::Char(key)))),
+                now,
+            );
+            let effects = app.take_effects();
+            let resolved: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::ResolveNeed(target) => Some(target),
+                    _ => None,
+                })
+                .collect();
+            if key == 'r' {
+                assert_eq!(resolved.len(), 1);
+                assert_eq!(resolved[0].id.get(), 7);
+                assert_eq!(resolved[0].on, Machine::Remote("devbox".parse().unwrap()));
+            } else {
+                assert!(resolved.is_empty(), "{effects:?}");
+            }
+        }
+    }
+
+    #[test]
     fn show_board_caches_arc_board_and_populates_new_dashboard_panes() {
         use luned::api::{show_request, show_response};
 
@@ -25973,28 +26051,7 @@ diff --git a/src/two.rs b/src/two.rs\n\
         app.with_shown(Viewed::dashboard);
 
         let shown_number = app.viewed().unwrap().number();
-        let single_laid = luned::Laid::heard(show_response::Laid {
-            worktree: 100,
-            size: Some(show_request::Size {
-                columns: 100,
-                rows: 28,
-            }),
-            views: vec![show_response::View {
-                id: 9,
-                rect: Some(show_response::Rect {
-                    column: 0,
-                    row: 0,
-                    columns: 100,
-                    rows: 28,
-                }),
-                found: Some(show_response::view::Found::Dashboard(())),
-                phone_size: None,
-            }],
-            shown: Some(show_response::laid::Shown::Tiled(9)),
-            version: None,
-            tabs: Vec::new(),
-        })
-        .unwrap();
+        let single_laid = dashboard_laid();
         app.handle_at(
             Event::Shown(
                 shown_number,

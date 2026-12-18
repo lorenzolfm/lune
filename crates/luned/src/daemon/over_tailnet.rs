@@ -2971,13 +2971,11 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
             let local_err = device
-                .need_done(api::NeedDoneRequest {
-                    id: u32::MAX,
-                    on: None,
-                })
+                .need_done(api::NeedDoneRequest { id: 0, on: None })
                 .await
                 .unwrap_err();
-            assert_eq!(local_err.code(), Code::FailedPrecondition);
+            assert_eq!(local_err.code(), Code::InvalidArgument);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
             drop(bridge);
         });
     }

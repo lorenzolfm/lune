@@ -83,6 +83,15 @@ struct InboxView: View {
     }
 }
 
+private struct NeedID: Hashable {
+    let machine: String
+    let id: UInt32
+}
+
+extension Need {
+    fileprivate var identity: NeedID { NeedID(machine: machine, id: id) }
+}
+
 private struct InboxList: View {
     let model: Model
     let only: String?
@@ -109,7 +118,9 @@ private struct InboxList: View {
             }
             if !needs.isEmpty {
                 Section {
-                    ForEach(needs, id: \.self) { NeedRow(need: $0, failed: $failed) }
+                    ForEach(needs, id: \.identity) { need in
+                        NeedRow(need: need, failed: $failed)
+                    }
                 } header: {
                     InboxSectionHeader(title: "Needs you", count: needs.count, tint: Palette.accent)
                 }

@@ -74,31 +74,50 @@ pub enum DashboardAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum Selection {
+    Jump(Jump),
+    Need(NeedTarget),
+}
+
+impl Selection {
+    fn of(row: &render::RenderedRow) -> Option<Self> {
+        match &row.kind {
+            RowKind::Jump(jump) => Some(Self::Jump(jump.clone())),
+            kind => kind.need().map(Self::Need),
+        }
+    }
+
+    fn matches(&self, row: &render::RenderedRow) -> bool {
+        match self {
+            Self::Jump(jump) => matches!(&row.kind, RowKind::Jump(other) if jump == other),
+            Self::Need(target) => row.kind.need().as_ref() == Some(target),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Chosen {
     section: Section,
-    jump: Jump,
+    selection: Selection,
     at: usize,
 }
 
 impl Chosen {
     fn again(self, rows: &[render::RenderedRow]) -> Option<Chosen> {
         let last = rows.len().checked_sub(1)?;
-        if rows.get(self.at).and_then(|row| row.kind.jump()) == Some(&self.jump) {
+        if rows
+            .get(self.at)
+            .is_some_and(|row| self.selection.matches(row))
+        {
             return Some(self);
         }
         let nearest = rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| row.kind.jump() == Some(&self.jump))
+            .filter(|(_, row)| self.selection.matches(row))
             .min_by_key(|(at, _)| at.abs_diff(self.at))
             .map(|(at, _)| at);
-        let at = nearest.unwrap_or(self.at.min(last));
-        let jump = rows.get(at).and_then(|row| row.kind.jump())?.clone();
-        Some(Chosen {
-            section: self.section,
-            jump,
-            at,
-        })
+        chosen_at(self.section, rows, nearest.unwrap_or(self.at.min(last)))
     }
 }
 
@@ -110,6 +129,7 @@ struct Nav {
     narrow_scroll: Scroll,
     unfolded: [bool; 6],
     chosen: Option<Chosen>,
+    visible_need: Option<NeedTarget>,
     last_area: Option<Rect>,
 }
 
@@ -395,15 +415,24 @@ impl Nav {
                         self.sync_chosen(loaded);
                         DashboardAction::Redraw
                     }
-                    Some(RowKind::Jump(jump)) => DashboardAction::Jump(jump),
+                    Some(RowKind::Jump(jump) | RowKind::Need { jump, .. }) => {
+                        DashboardAction::Jump(jump)
+                    }
                     Some(RowKind::Decorative | RowKind::Passive) | None => DashboardAction::None,
                 }
             }
-            KeyCode::Char('d') => loaded.sections(self)[cur_idx]
-                .rows()
-                .get(self.rows[cur_idx])
-                .and_then(|row| row.resolve.clone())
-                .map_or(DashboardAction::None, DashboardAction::ResolveNeed),
+            KeyCode::Char('r') if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                let Some(target) = &self.visible_need else {
+                    return DashboardAction::None;
+                };
+                match &self.chosen {
+                    Some(Chosen {
+                        selection: Selection::Need(chosen),
+                        ..
+                    }) if chosen == target => DashboardAction::ResolveNeed(target.clone()),
+                    _ => DashboardAction::None,
+                }
+            }
             _ => DashboardAction::None,
         }
     }
@@ -530,6 +559,7 @@ impl DashboardPane {
     }
 
     pub fn draw(&mut self, buffer: &mut Buffer, area: Rect, focused: bool) {
+        self.nav.visible_need = None;
         if area.is_empty() {
             return;
         }
@@ -540,7 +570,7 @@ impl DashboardPane {
             return;
         };
         let plan = loaded.frame_plan(area, self.nav.focused, self.nav.unfolded);
-        draw_frame(
+        self.nav.visible_need = draw_frame(
             plan,
             self.nav.focused,
             &mut self.nav.rows,
@@ -560,6 +590,10 @@ impl DashboardPane {
 }
 
 fn chosen_at(section: Section, rows: &[render::RenderedRow], at: usize) -> Option<Chosen> {
-    let jump = rows.get(at).and_then(|row| row.kind.jump())?.clone();
-    Some(Chosen { section, jump, at })
+    let selection = Selection::of(rows.get(at)?)?;
+    Some(Chosen {
+        section,
+        selection,
+        at,
+    })
 }

@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use lune_domain::agent::Harness;
 use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
@@ -1139,9 +1139,7 @@ fn an_open_need_shows_in_needs_you_with_what_to_do_and_counts() {
         screen(&mut pane, 160, 40).join("\n")
     };
     fixture.machines[0].0.asks.push(AskLine {
-        need_id: 3,
-        id: "need 3".to_owned(),
-        on: Machine::Local,
+        id: NonZeroU32::new(3).unwrap(),
         project: "elo".to_owned(),
         what: "gh's token lacks the workflow scope".to_owned(),
         action: "gh auth refresh -s workflow".to_owned(),
@@ -1887,7 +1885,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
 }
 
 #[test]
-fn asked_rows_jump_to_orchestrator_resolve_with_d_and_show_action_in_narrow_layout() {
+fn asked_rows_jump_to_orchestrator_resolve_with_r_and_show_action_in_narrow_layout() {
     let mut fixture = mock_fixture();
     let target_jump = Jump::View {
         on: Machine::Local,
@@ -1895,9 +1893,7 @@ fn asked_rows_jump_to_orchestrator_resolve_with_d_and_show_action_in_narrow_layo
         view: ViewId::of(71).unwrap(),
     };
     fixture.machines[0].0.asks.push(AskLine {
-        need_id: 9,
-        id: "need 9".to_owned(),
-        on: Machine::Local,
+        id: NonZeroU32::new(9).unwrap(),
         project: "elo".to_owned(),
         what: "token expired".to_owned(),
         action: "gh auth login".to_owned(),
@@ -1907,22 +1903,27 @@ fn asked_rows_jump_to_orchestrator_resolve_with_d_and_show_action_in_narrow_layo
     let mut pane = DashboardPane::default();
     pane.show(Arc::new(fixture));
 
+    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
     let wide = screen(&mut pane, 120, 40);
     assert!(
-        wide[39].contains("d done"),
-        "footer should show d done on focused asked row:\n{}",
+        wide[39].contains("r resolve"),
+        "footer should show r resolve on focused asked row:\n{}",
         wide[39]
     );
 
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('r'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert_eq!(pane.key(&repeat), DashboardAction::None);
+    assert_eq!(pane.key(&press(KeyCode::Char('d'))), DashboardAction::None);
     assert_eq!(
         pane.key(&press(KeyCode::Enter)),
         DashboardAction::Jump(target_jump)
     );
     assert_eq!(
-        pane.key(&press(KeyCode::Char('d'))),
+        pane.key(&press(KeyCode::Char('r'))),
         DashboardAction::ResolveNeed(NeedTarget {
             on: Machine::Local,
-            id: 9,
+            id: NonZeroU32::new(9).unwrap(),
         })
     );
 
@@ -1930,11 +1931,11 @@ fn asked_rows_jump_to_orchestrator_resolve_with_d_and_show_action_in_narrow_layo
         pane.key(&press(KeyCode::Char('j'))),
         DashboardAction::Redraw
     );
-    assert_eq!(pane.key(&press(KeyCode::Char('d'))), DashboardAction::None);
+    assert_eq!(pane.key(&press(KeyCode::Char('r'))), DashboardAction::None);
     let after_move = screen(&mut pane, 120, 40);
     assert!(
-        !after_move[39].contains("d done"),
-        "footer should hide d done on non-asked row:\n{}",
+        !after_move[39].contains("r resolve"),
+        "footer should hide r resolve on non-asked row:\n{}",
         after_move[39]
     );
 
@@ -1945,7 +1946,66 @@ fn asked_rows_jump_to_orchestrator_resolve_with_d_and_show_action_in_narrow_layo
     let narrow = screen(&mut pane, 80, 24).join("\n");
     assert!(narrow.contains("token expired"), "{narrow}");
     assert!(narrow.contains("do: gh auth login"), "{narrow}");
-    assert!(narrow.contains("d done"), "{narrow}");
+    assert!(narrow.contains("r resolve"), "{narrow}");
+}
+
+#[test]
+fn resolve_follows_a_need_across_refreshes_and_requires_a_visible_selection() {
+    let mut board = board_single(Vec::new(), Vec::new(), Vec::new());
+    let ask = |id| AskLine {
+        id: NonZeroU32::new(id).unwrap(),
+        project: "lune".to_owned(),
+        what: format!("request {id}"),
+        action: "sign in".to_owned(),
+        since: Some(wall() - Duration::from_secs(10 - u64::from(id))),
+        jump: Jump::Machine(Machine::Local),
+    };
+    board.machines[0].0.asks = vec![ask(1), ask(2), ask(3)];
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board.clone()));
+    let resolve = press(KeyCode::Char('r'));
+    let second = DashboardAction::ResolveNeed(NeedTarget {
+        on: Machine::Local,
+        id: NonZeroU32::new(2).unwrap(),
+    });
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&press(KeyCode::Down)), DashboardAction::Redraw);
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+
+    board.machines[0].0.asks.remove(0);
+    board.machines[0].0.asks[0].jump = view_jump(Machine::Local, 20, 22);
+    pane.show(Arc::new(board.clone()));
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+    assert_eq!(
+        pane.key(&press(KeyCode::Enter)),
+        DashboardAction::Jump(view_jump(Machine::Local, 20, 22))
+    );
+    screen(&mut pane, 80, 8);
+    wheel(&mut pane, MouseEventKind::ScrollDown, 40, 2);
+    let scrolled = screen(&mut pane, 80, 8);
+    assert!(!scrolled.join("\n").contains("request 2"));
+    assert!(!scrolled.join("\n").contains("r resolve"), "{scrolled:?}");
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+
+    assert_eq!(pane.key(&press(KeyCode::Home)), DashboardAction::Redraw);
+    screen(&mut pane, 80, 12);
+    assert_eq!(pane.key(&resolve), second);
+    board.machines[0].0.asks.remove(0);
+    pane.show(Arc::new(board));
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
+    screen(&mut pane, 80, 12);
+    assert_eq!(
+        pane.key(&resolve),
+        DashboardAction::ResolveNeed(NeedTarget {
+            on: Machine::Local,
+            id: NonZeroU32::new(3).unwrap(),
+        })
+    );
+    screen_buffer(&mut pane, 80, 12, false);
+    assert_eq!(pane.key(&resolve), DashboardAction::None);
 }
 
 #[test]
@@ -2059,4 +2119,17 @@ fn work_of_resolves_needs_to_main_or_project_orchestrator_or_machine_fallback() 
         }
     );
     assert_eq!(asks[2].jump, Jump::Machine(Machine::Local));
+
+    let mut host = host;
+    let Some(luned::api::projects::Held::Kept(kept)) = &mut host.projects.as_mut().unwrap().held
+    else {
+        unreachable!()
+    };
+    let Some(luned::api::project::Holds::Folder(folder)) = &mut kept.projects[1].holds else {
+        unreachable!()
+    };
+    folder.terminals[0].held = true;
+    let projected = crate::projected::Projected::adapted(&host).unwrap();
+    let work = Work::of(&host, &projected, "here");
+    assert_eq!(work.machines[0].asks[1].jump, Jump::Machine(Machine::Local));
 }

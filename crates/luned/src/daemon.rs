@@ -1994,6 +1994,9 @@ impl Daemon for Host {
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
         let api::NeedDoneRequest { id, on } = request.into_inner();
+        if id == 0 {
+            return Err(InvalidRequest::new("a need has a positive id").into());
+        }
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .need_done(api::NeedDoneRequest { id, on: None })

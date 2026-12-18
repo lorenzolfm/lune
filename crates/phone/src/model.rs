@@ -786,10 +786,9 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
         Held::Kept { projects } => projects.as_slice(),
         Held::Unkept { .. } | Held::Untold => &[],
     };
-    needs
-        .iter()
-        .map(|need| {
-            let terminal = if need.project == "main" {
+    lune_protocol::needs::open(needs)
+        .map(|(id, need)| {
+            let terminal = if need.project == lune_protocol::needs::MAIN {
                 machine
                     .main_orchestrator
                     .as_ref()
@@ -802,7 +801,7 @@ fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
                     .and_then(|pinned| pinned.view.key().cloned())
             };
             Need {
-                id: need.id,
+                id: id.get(),
                 machine: machine.name.clone(),
                 project: need.project.clone(),
                 what: need.what.clone(),
@@ -3409,8 +3408,7 @@ mod tests {
         assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
     }
 
-    #[test]
-    fn needs_project_from_local_and_remote_hosts_with_orchestrator_terminals() {
+    fn projects_with_orchestrators() -> api::Projects {
         let orch = |id: u32, role: api::TerminalRole| api::Terminal {
             id: u64::from(id),
             folder: "/w".to_owned(),
@@ -3418,7 +3416,6 @@ mod tests {
             found: Some(terminal::Found::Key(key(id))),
             ..api::Terminal::default()
         };
-        let ts = |seconds: i64| Timestamp { seconds, nanos: 0 };
         let main_project = api::Project {
             id: 40,
             name: "Main".to_owned(),
@@ -3445,6 +3442,12 @@ mod tests {
             })),
             ..api::Project::default()
         };
+        kept(vec![main_project, lune_project])
+    }
+
+    #[test]
+    fn needs_project_from_local_and_remote_hosts_with_orchestrator_terminals() {
+        let ts = |seconds: i64| Timestamp { seconds, nanos: 0 };
         let far = remote::Host {
             id: 2,
             needs: vec![api::Need {
@@ -3458,7 +3461,7 @@ mod tests {
         };
         let host = api::Host {
             id: 1,
-            projects: Some(kept(vec![main_project, lune_project])),
+            projects: Some(projects_with_orchestrators()),
             needs: vec![
                 api::Need {
                     id: 1,
@@ -3503,6 +3506,52 @@ mod tests {
             model.needs[2].terminal.as_deref(),
             Some(TerminalKey::of("nixos", &key(41)).unwrap().as_ref())
         );
+    }
+
+    #[test]
+    fn a_bridged_need_and_its_terminal_follow_the_watched_machine_name() {
+        let far = remote::Host {
+            projects: Some(projects_with_orchestrators()),
+            id: 2,
+            needs: vec![api::Need {
+                id: 7,
+                project: "main".to_owned(),
+                what: "disk full".to_owned(),
+                action: "free space".to_owned(),
+                since: None,
+            }],
+            ..remote::Host::default()
+        };
+        let host = api::Host {
+            id: 1,
+            remotes: vec![api::Remote {
+                destination: "user@devbox".to_owned(),
+                reached: Some(remote::Reached::Host(far)),
+            }],
+            ..api::Host::default()
+        };
+        let watched = [
+            Watched {
+                luned: "devbox".to_owned(),
+                reached: Reached::Reaching,
+                known: Some(2),
+                telling: None,
+            },
+            Watched {
+                luned: "nixos".to_owned(),
+                reached: Reached::Reached,
+                known: None,
+                telling: Some(Arc::new(Telling::of("nixos", &host))),
+            },
+        ];
+        let model = gathered(&watched, &Visits::kept(Vec::new()));
+        assert_eq!(model.needs.len(), 1);
+        assert_eq!(model.needs[0].machine, "devbox");
+        assert_eq!(
+            model.needs[0].terminal,
+            Some(TerminalKey::of("devbox", &key(41)).unwrap())
+        );
+        assert_eq!(model.machines[0].at, At::bridged("nixos", "user@devbox"));
     }
 
     #[test]

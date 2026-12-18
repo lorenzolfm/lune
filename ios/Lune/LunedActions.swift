@@ -86,9 +86,13 @@ extension Luned {
         try await core.controlFlow(on: far, worktree: worktree, control: control)
     }
 
-    func needDone(on machine: String, id: UInt32) async throws {
-        let (core, far) = try route(to: machine)
-        try await core.needDone(on: far, id: id)
+    func needDone(_ need: Need) async throws {
+        guard let model, model.needs.contains(need) else {
+            throw Unanswered.Refused(
+                why: Explained("Need \(need.id) on \(need.machine) has changed or closed."))
+        }
+        let (core, far) = try route(to: need.machine)
+        try await core.needDone(on: far, id: need.id)
     }
 
     func waiting(at terminal: TerminalKey) async throws -> Waiting {

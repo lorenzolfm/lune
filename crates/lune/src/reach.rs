@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::task::Poll;
@@ -20,10 +21,10 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest,
-    NeedDoneResponse, On, StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest,
-    TranscriptEndsResponse, UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse,
-    WaitingRequest, WatchReviewRequest, answer_request, waiting_response,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
+    answer_request, waiting_response,
 };
 use luned::asks::{self, AskWire, Asked, Step};
 use luned::checks::{self, Failed, Failing, Log, PullPage};
@@ -587,12 +588,14 @@ impl Luned {
         Ok(reply.removed)
     }
 
-    pub fn need_done(&mut self, id: u32) -> Result<NeedDoneResponse, String> {
+    pub fn need_done(&mut self, id: NonZeroU32) -> Result<(), String> {
         let request = NeedDoneRequest {
-            id,
+            id: id.get(),
             on: self.asked_on(),
         };
-        self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })
+        let reply =
+            self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })?;
+        lune_protocol::needs::confirmed(&reply, id)
     }
 
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {

@@ -110,7 +110,7 @@ struct NeedRow: View {
         resolving = true
         Task {
             do {
-                try await luned.needDone(on: need.machine, id: need.id)
+                try await luned.needDone(need)
             } catch {
                 failed = reason(error)
             }

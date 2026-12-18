@@ -1,5 +1,5 @@
 use std::io;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::projects::{ProjectId, Role, ViewId, WorktreeId};
+use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::rows;
 use lune_protocol::said::Said;
 use luned::LocalWatch;
 use luned::log::{self, Process};
@@ -111,6 +112,7 @@ impl Worktree {
                 view,
             },
             opens: self.folder.clone(),
+            need: None,
         }
     }
 }
@@ -165,6 +167,7 @@ impl Orchestrator {
                 view: Some(self.view.id),
             },
             opens: self.folder.clone(),
+            need: None,
         }
     }
 }
@@ -225,17 +228,35 @@ impl Item {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
-    pub on: Machine,
-    pub id: u32,
-    pub title: String,
-    pub go: Option<Pick>,
+    on: Machine,
+    id: NonZeroU32,
+    title: String,
+    orchestrator: Option<NeedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NeedView {
+    project: ProjectId,
+    worktree: WorktreeId,
+    view: ViewId,
+    folder: Option<PathBuf>,
 }
 
 impl Ask {
     fn entry(&self) -> Entry {
         let mut entries = Vec::with_capacity(2);
-        if let Some(go) = &self.go {
-            entries.push(SubEntry::Pick("Go to orchestrator".to_owned(), go.clone()));
+        if let Some(view) = &self.orchestrator {
+            let go = Pick::Go {
+                going: Goes {
+                    on: self.on.clone(),
+                    project: view.project,
+                    worktree: view.worktree,
+                    view: Some(view.view),
+                },
+                opens: view.folder.clone(),
+                need: Some(self.id),
+            };
+            entries.push(SubEntry::Pick("Go to orchestrator".to_owned(), go));
         }
         entries.push(SubEntry::Pick(
             "Mark done".to_owned(),
@@ -266,14 +287,16 @@ fn waiting_on(items: &[Item], asks: &[Ask]) -> usize {
 #[must_use]
 pub fn asks_of(host: &luned::api::Host) -> Vec<Ask> {
     let mut asks = asks_on(&Machine::Local, &host.needs, host.projects.as_ref());
-    for remote in &host.remotes {
+    let remotes = &host.remotes[..host.remotes.len().min(luned::HOSTS_MAX)];
+    for (remote, destination) in remotes.iter().zip(machines::named_once(remotes)) {
         if let Some(luned::api::remote::Reached::Host(far)) = &remote.reached
-            && let Ok(destination) = remote.destination.parse::<luned::Destination>()
+            && let Some(destination) = destination
         {
             let on = Machine::Remote(destination);
             asks.extend(asks_on(&on, &far.needs, far.projects.as_ref()));
         }
     }
+    assert!(asks.len() <= (1 + remotes.len()) * luned::needs::OPEN_MAX);
     asks
 }
 
@@ -282,11 +305,24 @@ fn asks_on(
     needs: &[luned::api::Need],
     projects: Option<&luned::api::Projects>,
 ) -> Vec<Ask> {
-    needs
-        .iter()
-        .map(|need| {
+    if needs.is_empty() {
+        return Vec::new();
+    }
+    let projects = match projects.and_then(|listed| listed.held.as_ref()) {
+        Some(luned::api::projects::Held::Kept(kept)) => rows::listed(&kept.projects)
+            .unwrap_or_else(|why| {
+                log::say(&format!("tray cannot locate orchestrators: {why}"));
+                Vec::new()
+            }),
+        Some(luned::api::projects::Held::Unkept(_)) | None => Vec::new(),
+    };
+    lune_protocol::needs::open(needs)
+        .map(|(id, need)| {
+            let machine = on
+                .destination()
+                .map_or_else(String::new, |name| format!("{name}: "));
             let said = format!(
-                "{} needs you: {} — do: {}",
+                "{machine}{} needs you: {} — do: {}",
                 need.project, need.what, need.action
             );
             let title = said
@@ -299,74 +335,23 @@ fn asks_on(
                     }
                 })
                 .collect();
-            let go = orchestrator_pick(on, &need.project, projects);
+            let orchestrator = crate::projected::orchestrator(&projects, &need.project).map(
+                |(project, worktree, view)| NeedView {
+                    project: project.id,
+                    worktree: worktree.id,
+                    view,
+                    folder: matches!(on, Machine::Local)
+                        .then(|| PathBuf::from(worktree.folder.as_str())),
+                },
+            );
             Ask {
                 on: on.clone(),
-                id: need.id,
+                id,
                 title,
-                go,
+                orchestrator,
             }
         })
         .collect()
-}
-
-fn orchestrator_pick(
-    on: &Machine,
-    project_name: &str,
-    projects: Option<&luned::api::Projects>,
-) -> Option<Pick> {
-    let kept = match projects.and_then(|listed| listed.held.as_ref()) {
-        Some(luned::api::projects::Held::Kept(kept)) => kept.projects.as_slice(),
-        Some(luned::api::projects::Held::Unkept(_)) | None => return None,
-    };
-    let opens = |folder: &str| matches!(on, Machine::Local).then(|| PathBuf::from(folder));
-    let wanted = if project_name == luned::needs::MAIN {
-        Role::MainOrchestrator
-    } else {
-        Role::ProjectOrchestrator
-    };
-    let matched = kept.iter().find_map(|project| {
-        if wanted == Role::ProjectOrchestrator && project.name != project_name {
-            return None;
-        }
-        let project_id = ProjectId::of(project.id)?;
-        let worktrees = project.worktrees()?;
-        worktrees.iter().find_map(|worktree| {
-            let worktree_id = WorktreeId::of(worktree.id)?;
-            let terminal = worktree.terminals.iter().find(|it| {
-                it.role
-                    .and_then(|raw| Role::of_api(raw).ok().flatten())
-                    .is_some_and(|role| role == wanted)
-            })?;
-            let view_id = ViewId::of(terminal.id)?;
-            Some(Pick::Go {
-                going: Goes {
-                    on: on.clone(),
-                    project: project_id,
-                    worktree: worktree_id,
-                    view: Some(view_id),
-                },
-                opens: opens(&worktree.folder),
-            })
-        })
-    });
-    if matched.is_some() {
-        return matched;
-    }
-    kept.iter().find_map(|project| {
-        let project_id = ProjectId::of(project.id)?;
-        let worktree = project.worktrees()?.first()?;
-        let worktree_id = WorktreeId::of(worktree.id)?;
-        Some(Pick::Go {
-            going: Goes {
-                on: on.clone(),
-                project: project_id,
-                worktree: worktree_id,
-                view: None,
-            },
-            opens: opens(&worktree.folder),
-        })
-    })
 }
 
 impl Shown {
@@ -501,8 +486,15 @@ pub enum DisabledSubEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Go { going: Goes, opens: Option<PathBuf> },
-    Done { on: Machine, id: u32 },
+    Go {
+        going: Goes,
+        opens: Option<PathBuf>,
+        need: Option<NonZeroU32>,
+    },
+    Done {
+        on: Machine,
+        id: NonZeroU32,
+    },
     Retry,
     ClearError,
     Quit,
@@ -513,10 +505,17 @@ impl Pick {
     #[must_use]
     pub fn key(&self) -> String {
         match self {
-            Pick::Go { going, .. } => going.said().trim_end().to_owned(),
+            Pick::Go { going, need, .. } => {
+                let route = going.said();
+                let route = route.trim_end();
+                match need {
+                    Some(id) => format!("need:{id}:{route}"),
+                    None => route.to_owned(),
+                }
+            }
             Pick::Done { on, id } => match on {
-                Machine::Local => format!("done:here:{id}"),
-                Machine::Remote(destination) => format!("done:{destination}:{id}"),
+                Machine::Local => format!("done:local:{id}"),
+                Machine::Remote(destination) => format!("done:remote:{destination}:{id}"),
             },
             Pick::Retry => "retry".to_owned(),
             Pick::ClearError => "clear-error".to_owned(),
@@ -858,7 +857,7 @@ fn go(
     });
 }
 
-fn mark_done(folder: PathBuf, on: Machine, id: u32, feedback: Feedback) {
+fn mark_done(folder: PathBuf, on: Machine, id: NonZeroU32, feedback: Feedback) {
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => {
@@ -873,7 +872,7 @@ fn mark_done(folder: PathBuf, on: Machine, id: u32, feedback: Feedback) {
         let result = crate::reach::Luned::at(&folder, &on, crate::reach::ANSWER)
             .and_then(|mut luned| luned.need_done(id));
         match result {
-            Ok(_) => feedback(None),
+            Ok(()) => feedback(None),
             Err(why) => report_error(&feedback, &format!("could not mark need {id} done: {why}")),
         }
     });
@@ -1623,7 +1622,7 @@ mod mac {
             )
         });
         match pick {
-            Some(Pick::Go { going, opens }) => {
+            Some(Pick::Go { going, opens, .. }) => {
                 let feedback: Feedback = Arc::new(tell_error);
                 super::go(folder, going, opens, activate, open, feedback);
             }
@@ -1980,7 +1979,7 @@ mod linux {
 
         fn pick(&mut self, pick: Pick) {
             match pick {
-                Pick::Go { going, opens } => {
+                Pick::Go { going, opens, .. } => {
                     let error = self.error.clone();
                     let feedback: Feedback = Arc::new(move |message| error.set(message));
                     super::go(self.folder.clone(), going, opens, || Ok(()), open, feedback);
@@ -2658,12 +2657,9 @@ mod tests {
 
         let asked = Ask {
             on: Machine::Local,
-            id: 7,
+            id: NonZeroU32::new(7).unwrap(),
             title: "elo needs you: a login — do: gh auth login".to_owned(),
-            go: Some(Pick::Go {
-                going: goes(1),
-                opens: None,
-            }),
+            orchestrator: None,
         };
         let shown = Shown::Reached {
             items: items.clone(),
@@ -2965,6 +2961,10 @@ mod tests {
             id: 22,
             folder: "/w/lune/main".to_owned(),
             role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
+            found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
+                id: 22,
+                made_at: Some(prost_types::Timestamp::default()),
+            })),
             ..luned::api::Terminal::default()
         };
         let local_project = luned::api::Project {
@@ -2975,37 +2975,44 @@ mod tests {
                 id: 20,
                 name: "main".to_owned(),
                 folder: "/w/lune/main".to_owned(),
+                seen: Some(luned::api::worktree::Seen::Unread(())),
                 terminals: vec![project_orch],
                 ..luned::api::Worktree::default()
             })),
             ..luned::api::Project::default()
         };
+        let projects = Some(luned::api::Projects {
+            held: Some(luned::api::projects::Held::Kept(
+                luned::api::projects::Kept {
+                    projects: vec![local_project],
+                    version: None,
+                },
+            )),
+        });
+        let login = luned::api::Need {
+            id: 3,
+            project: "lune".to_owned(),
+            what: "token expired".to_owned(),
+            action: "gh auth login".to_owned(),
+            since: None,
+        };
         let far_host = luned::api::remote::Host {
-            needs: vec![luned::api::Need {
-                id: 5,
-                project: "main".to_owned(),
-                what: "disk full".to_owned(),
-                action: "clean /tmp".to_owned(),
-                since: None,
-            }],
+            projects: projects.clone(),
+            needs: vec![
+                luned::api::Need {
+                    id: 5,
+                    project: "main".to_owned(),
+                    what: "disk full".to_owned(),
+                    action: "clean /tmp".to_owned(),
+                    since: None,
+                },
+                login.clone(),
+            ],
             ..luned::api::remote::Host::default()
         };
         let host = luned::api::Host {
-            projects: Some(luned::api::Projects {
-                held: Some(luned::api::projects::Held::Kept(
-                    luned::api::projects::Kept {
-                        projects: vec![local_project],
-                        version: None,
-                    },
-                )),
-            }),
-            needs: vec![luned::api::Need {
-                id: 3,
-                project: "lune".to_owned(),
-                what: "token expired".to_owned(),
-                action: "gh auth login".to_owned(),
-                since: None,
-            }],
+            projects,
+            needs: vec![login],
             remotes: vec![luned::api::Remote {
                 destination: "devbox".to_owned(),
                 reached: Some(luned::api::remote::Reached::Host(far_host)),
@@ -3014,12 +3021,12 @@ mod tests {
         };
 
         let asks = asks_of(&host);
-        assert_eq!(asks.len(), 2);
+        assert_eq!(asks.len(), 3);
         let shown = Shown::Reached {
             items: Vec::new(),
             asks,
         };
-        assert_eq!(shown.title().as_deref(), Some("2"));
+        assert_eq!(shown.title().as_deref(), Some("3"));
         let entries = shown.entries();
         let Entry::Sub(local_title, local_inside) = &entries[0] else {
             panic!("local ask must be an enabled submenu");
@@ -3041,6 +3048,7 @@ mod tests {
                         view: Some(ViewId::of(22).expect("view id")),
                     },
                     opens: Some(PathBuf::from("/w/lune/main")),
+                    need: NonZeroU32::new(3),
                 }
             )
         );
@@ -3050,7 +3058,7 @@ mod tests {
                 "Mark done".to_owned(),
                 Pick::Done {
                     on: Machine::Local,
-                    id: 3,
+                    id: NonZeroU32::new(3).unwrap(),
                 }
             )
         );
@@ -3058,28 +3066,78 @@ mod tests {
         let Entry::Sub(remote_title, remote_inside) = &entries[1] else {
             panic!("remote ask must be an enabled submenu");
         };
-        assert_eq!(remote_title, "main needs you: disk full — do: clean /tmp");
+        assert_eq!(
+            remote_title,
+            "devbox: main needs you: disk full — do: clean /tmp"
+        );
         assert_eq!(
             remote_inside,
             &[SubEntry::Pick(
                 "Mark done".to_owned(),
                 Pick::Done {
                     on: Machine::Remote("devbox".parse().expect("valid destination")),
-                    id: 5,
+                    id: NonZeroU32::new(5).unwrap(),
                 }
             )]
         );
+        let Entry::Sub(_, linked) = &entries[2] else {
+            panic!("remote project need must be an enabled submenu");
+        };
+        let SubEntry::Pick(_, Pick::Go { going, opens, need }) = &linked[0] else {
+            panic!("remote project need must jump to its orchestrator");
+        };
+        assert_eq!(going.on, Machine::Remote("devbox".parse().unwrap()));
+        assert_eq!(going.view, ViewId::of(22));
+        assert_eq!(*opens, None);
+        assert_eq!(*need, NonZeroU32::new(3));
         assert_ne!(
             Pick::Done {
                 on: Machine::Local,
-                id: 3,
+                id: NonZeroU32::new(3).unwrap(),
             }
             .key(),
             Pick::Done {
-                on: Machine::Remote("devbox".parse().expect("valid destination")),
-                id: 3,
+                on: Machine::Remote("here".parse().expect("valid destination")),
+                id: NonZeroU32::new(3).unwrap(),
             }
             .key()
+        );
+    }
+
+    #[test]
+    fn needs_sharing_an_orchestrator_keep_distinct_menu_keys() {
+        let orchestrator = Orchestrator {
+            on: Machine::Local,
+            project: ProjectId::of(1).unwrap(),
+            worktree: WorktreeId::of(2).unwrap(),
+            view: view(3, "●", "Orchestrator"),
+            waiting: true,
+            folder: None,
+        };
+        let ask = |id| Ask {
+            on: Machine::Local,
+            id: NonZeroU32::new(id).unwrap(),
+            title: format!("request {id}"),
+            orchestrator: Some(NeedView {
+                project: orchestrator.project,
+                worktree: orchestrator.worktree,
+                view: orchestrator.view.id,
+                folder: None,
+            }),
+        };
+        let mut asks = vec![ask(1), ask(2)];
+        let first = keys(&[asks[0].entry()]);
+        asks.reverse();
+        let shown = Shown::Reached {
+            items: vec![Item::Orchestrator(orchestrator)],
+            asks,
+        };
+        let all = keys(&shown.entries());
+        assert_eq!(all.len(), 6);
+        assert_eq!(&all[2..4], first);
+        assert_eq!(
+            all.iter().collect::<std::collections::HashSet<_>>().len(),
+            all.len()
         );
     }
 
