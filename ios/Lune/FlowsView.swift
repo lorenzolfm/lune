@@ -34,8 +34,8 @@ struct FlowsView: View {
     let entries: [FlowEntry]
     @Environment(Luned.self) private var luned
     @State private var busy: Set<WorktreeSeat> = []
-    @State private var aborting: FlowEntry?
-    @State private var failed: String?
+    @State private var confirmation: DestructiveConfirmation?
+    @State private var failed: ActionFailure?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -72,24 +72,8 @@ struct FlowsView: View {
                 }
             }
         }
-        .confirmationDialog(
-            "Abort flow on \(aborting?.worktreeName ?? "this worktree")?",
-            isPresented: Binding(get: { aborting != nil }, set: { if !$0 { aborting = nil } }),
-            titleVisibility: .visible, presenting: aborting
-        ) { entry in
-            Button(FlowControl.abort.title, role: .destructive) { run(.abort, on: entry) }
-        } message: { entry in
-            Text("This stops the active flow on \(entry.worktreeName).")
-        }
-        .alert(
-            "luned did not do it",
-            isPresented: Binding(get: { failed != nil }, set: { if !$0 { failed = nil } }),
-            presenting: failed
-        ) { _ in
-            Button("OK") {}
-        } message: { why in
-            Text(why)
-        }
+        .destructiveConfirmation($confirmation)
+        .actionFailureAlert($failed)
         .sensoryCue(sensory)
     }
 
@@ -97,7 +81,9 @@ struct FlowsView: View {
         guard !busy.contains(entry.seat) else { return }
         sensory.fire(.impact(weight: .light))
         if control.isDestructive {
-            aborting = entry
+            confirmation = DestructiveConfirmation.abortFlow(on: entry.worktreeName) {
+                run(control, on: entry)
+            }
         } else {
             run(control, on: entry)
         }
@@ -115,7 +101,9 @@ struct FlowsView: View {
                 current.project.id == entry.project.id, current.flow == entry.flow,
                 current.terminal == entry.terminal
             else {
-                failed = "The flow changed. Check its current state and try again."
+                failed = ActionFailure(
+                    "Couldn’t update flow",
+                    detail: "The flow changed. Check its current state and try again.")
                 sensory.fire(.error)
                 return
             }
@@ -124,7 +112,9 @@ struct FlowsView: View {
                     on: entry.machine, worktree: entry.worktree, control: control)
                 sensory.fire(.success)
             } catch {
-                failed = reason(error)
+                failed = ActionFailure(
+                    control.isDestructive ? "Couldn’t abort flow" : "Couldn’t update flow",
+                    detail: reason(error))
                 sensory.fire(.error)
             }
         }
@@ -186,7 +176,7 @@ private struct FlowRow: View {
                     .font(.headline)
             } trailing: {
                 if busy {
-                    Text("Updating…").font(.caption).foregroundStyle(Palette.mute)
+                    InlineBusyLabel("Updating…")
                 } else if let since = flow.since {
                     let age = Duration.seconds(max(0, now.timeIntervalSince(since)))
                     Text(

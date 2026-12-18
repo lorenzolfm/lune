@@ -4,7 +4,7 @@ import SwiftUI
 struct TreeView: View {
     let model: Model
     @Environment(Luned.self) private var luned
-    @State private var failed: String?
+    @State private var failed: ActionFailure?
 
     var body: some View {
         MoonList {
@@ -20,21 +20,13 @@ struct TreeView: View {
                 Label("Machines", systemImage: "desktopcomputer")
             }
         }
-        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
-            Button("OK") {}
-        } message: { why in
-            Text(why)
-        }
-    }
-
-    private var failedShown: Binding<Bool> {
-        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
+        .actionFailureAlert($failed)
     }
 }
 
 private struct MachineSection: View {
     let machine: Machine
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
 
     var body: some View {
         Section {

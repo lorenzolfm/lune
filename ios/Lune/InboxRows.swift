@@ -49,12 +49,13 @@ private struct AgentSection: Hashable {
 
 struct NeedRow: View {
     let need: Need
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var resolving = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 8) {
             if let terminal = need.terminal {
                 NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
                     row
@@ -62,12 +63,19 @@ struct NeedRow: View {
             } else {
                 row
             }
+            triageBar
         }
-        .swipeActions {
-            Button("Mark done") {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button("Mark done", systemImage: "checkmark.circle") {
                 resolve()
             }
             .tint(Palette.accent)
+            .disabled(resolving)
+        }
+        .contextMenu {
+            Button("Mark done", systemImage: "checkmark.circle") {
+                resolve()
+            }
             .disabled(resolving)
         }
     }
@@ -90,12 +98,9 @@ struct NeedRow: View {
                         .monospacedDigit()
                 }
             }
-            HStack {
-                MachineChip(name: need.machine)
-                Text("need \(need.id)")
-            }
-            .font(.caption)
-            .foregroundStyle(Palette.mute)
+            MachineChip(name: need.machine)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
             Text(need.what)
                 .font(.subheadline)
                 .foregroundStyle(Palette.text)
@@ -105,14 +110,31 @@ struct NeedRow: View {
         }
     }
 
+    @ViewBuilder
+    private var triageBar: some View {
+        if resolving {
+            InlineBusyLabel("Marking done…")
+        } else {
+            Button(action: resolve) {
+                Label("Mark done", systemImage: "checkmark.circle")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.accent)
+                    .touchTarget()
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
     private func resolve() {
         guard !resolving else { return }
         resolving = true
         Task {
             do {
                 try await luned.needDone(need)
+                sensory.fire(.success)
             } catch {
-                failed = reason(error)
+                failed = ActionFailure("Couldn’t mark done", detail: reason(error))
+                sensory.fire(.error)
             }
             resolving = false
         }

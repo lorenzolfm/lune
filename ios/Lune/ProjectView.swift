@@ -7,10 +7,11 @@ struct ProjectView: View {
     @State private var asking: AskPlace?
     @State private var startingAgent = false
     @State private var tackling = false
-    @State private var closing: Worktree?
+    @State private var confirmation: DestructiveConfirmation?
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
-    @State private var alert: ProjectAlert?
+    @State private var failed: ActionFailure?
+    @State private var queuedFlow: String?
     @State private var sensory = SensoryCue()
 
     var body: some View {
@@ -26,13 +27,13 @@ struct ProjectView: View {
                     }
                     if let orchestrator = project.orchestrator {
                         Section {
-                            ViewRow(view: orchestrator.view, failed: failedBinding)
+                            ViewRow(view: orchestrator.view, failed: $failed)
                         }
                     }
                     ForEach(project.holds.worktrees, id: \.id) { worktree in
                         Section {
                             ForEach(worktree.views, id: \.id) { view in
-                                ViewRow(view: view, failed: failedBinding)
+                                ViewRow(view: view, failed: $failed)
                             }
                             if worktree.views.isEmpty {
                                 ContentUnavailableView(
@@ -52,7 +53,7 @@ struct ProjectView: View {
                                 flowEnabled: !flowBusy.contains(worktree.id),
                                 performFlow: { performFlow($0, in: worktree) },
                                 closes: !closings.contains(worktree.id),
-                                close: { closing = worktree })
+                                close: { confirmClose(worktree) })
                         }
                     }
                 }
@@ -64,6 +65,11 @@ struct ProjectView: View {
                 )
                 .moonlit()
             }
+        }
+        .alert("Flow queued", isPresented: queuedShown, presenting: queuedFlow) { _ in
+            Button("OK") {}
+        } message: { detail in
+            Text(detail)
         }
         .navigationTitle(project?.tag.name ?? "Project")
         .toolbar {
@@ -87,33 +93,45 @@ struct ProjectView: View {
                 NavigationStack { WorkView(machine: seat.machine, project: project) }
             }
         }
-        .confirmationDialog(
-            "Close \(closing?.name ?? "the worktree")?", isPresented: closingShown,
-            titleVisibility: .visible, presenting: closing
-        ) { worktree in
-            Button("Close the worktree and its views", role: .destructive) {
-                let (closed, _) = closings.insert(worktree.id)
-                precondition(closed)
-                sensory.fire(.warning)
-                Task {
-                    do {
-                        try await luned.close(worktree, on: seat.machine)
-                    } catch {
-                        fail(reason(error))
-                    }
-                    closings.remove(worktree.id)
-                }
-            }
-        }
-        .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
-            Button("OK") {}
-        } message: { shown in
-            Text(shown.message)
-        }
+        .destructiveConfirmation($confirmation)
+        .actionFailureAlert($failed)
         .sensoryCue(sensory)
     }
 
+    private func confirmClose(_ worktree: Worktree) {
+        guard !closings.contains(worktree.id) else { return }
+        confirmation = DestructiveConfirmation.closeWorktree(worktree.name) {
+            close(worktree)
+        }
+    }
+
+    private func close(_ worktree: Worktree) {
+        guard closings.insert(worktree.id).inserted else { return }
+        sensory.fire(.warning)
+        Task {
+            do {
+                try await luned.close(worktree, on: seat.machine)
+                sensory.fire(.success)
+            } catch {
+                fail("Couldn’t close worktree", detail: reason(error))
+            }
+            closings.remove(worktree.id)
+        }
+    }
+
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        if case .control(let control) = action, control.isDestructive {
+            guard !flowBusy.contains(worktree.id) else { return }
+            sensory.fire(.impact(weight: .light))
+            confirmation = DestructiveConfirmation.abortFlow(on: worktree.name) {
+                runFlow(.control(control), in: worktree)
+            }
+            return
+        }
+        runFlow(action, in: worktree)
+    }
+
+    private func runFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
         let id = worktree.id
         guard flowBusy.insert(id).inserted else { return }
         switch action {
@@ -138,62 +156,31 @@ struct ProjectView: View {
                     let flow = try await luned.startFlow(
                         on: seat.machine, worktree: id, interactive: interactive)
                     if case .queued = flow.state {
-                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                        queuedFlow = flow.detail ?? "Flow queued until a running flow ends."
                     }
                 case .control(let control):
                     try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
+                    sensory.fire(.success)
                 }
             } catch {
-                fail(reason(error))
+                let title =
+                    switch action {
+                    case .start: "Couldn’t start flow"
+                    case .control(let control):
+                        control.isDestructive ? "Couldn’t abort flow" : "Couldn’t update flow"
+                    }
+                fail(title, detail: reason(error))
             }
         }
     }
 
-    private var closingShown: Binding<Bool> {
-        Binding(get: { closing != nil }, set: { if !$0 { closing = nil } })
-    }
-
-    private var failedBinding: Binding<String?> {
-        Binding(
-            get: {
-                if case .failed(let why) = alert { why } else { nil }
-            },
-            set: { why in
-                if let why {
-                    fail(why)
-                } else if case .failed = alert {
-                    alert = nil
-                }
-            }
-        )
-    }
-
-    private func fail(_ why: String) {
-        alert = .failed(why)
+    private func fail(_ title: String, detail: String) {
+        failed = ActionFailure(title, detail: detail)
         sensory.fire(.error)
     }
 
-    private var alertShown: Binding<Bool> {
-        Binding(get: { alert != nil }, set: { if !$0 { alert = nil } })
-    }
-}
-
-private enum ProjectAlert {
-    case failed(String)
-    case queued(String)
-
-    var title: String {
-        switch self {
-        case .failed: "luned did not do it"
-        case .queued: "Flow queued"
-        }
-    }
-
-    var message: String {
-        switch self {
-        case .failed(let why): why
-        case .queued(let detail): detail
-        }
+    private var queuedShown: Binding<Bool> {
+        Binding(get: { queuedFlow != nil }, set: { if !$0 { queuedFlow = nil } })
     }
 }
 
@@ -282,10 +269,11 @@ private struct WorktreeHeader: View {
 
 struct ViewRow: View {
     let view: LuneView
-    @Binding var failed: String?
+    @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var closing = false
-    @State private var sensory = SensoryCue()
+    @State private var confirmation: DestructiveConfirmation?
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -306,7 +294,7 @@ struct ViewRow: View {
             if let terminal = view.key {
                 Menu {
                     Button("Close", systemImage: "xmark", role: .destructive) {
-                        close(terminal)
+                        confirmClose(terminal)
                     }
                     .disabled(closing)
                 } label: {
@@ -317,15 +305,30 @@ struct ViewRow: View {
                 .buttonStyle(.borderless)
             }
         }
-        .swipeActions {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if let terminal = view.key {
-                Button("Close", role: .destructive) {
-                    close(terminal)
+                Button("Close", systemImage: "xmark", role: .destructive) {
+                    confirmClose(terminal)
                 }
                 .disabled(closing)
             }
         }
-        .sensoryCue(sensory)
+        .contextMenu {
+            if let terminal = view.key {
+                Button("Close", systemImage: "xmark", role: .destructive) {
+                    confirmClose(terminal)
+                }
+                .disabled(closing)
+            }
+        }
+        .destructiveConfirmation($confirmation)
+    }
+
+    private func confirmClose(_ terminal: TerminalKey) {
+        guard !closing else { return }
+        confirmation = DestructiveConfirmation.closeView(view.title) {
+            close(terminal)
+        }
     }
 
     private func close(_ terminal: TerminalKey) {
@@ -335,8 +338,10 @@ struct ViewRow: View {
         Task {
             do {
                 try await luned.close(terminal)
+                sensory.fire(.success)
             } catch {
-                failed = reason(error)
+                failed = ActionFailure("Couldn’t close \(view.title)", detail: reason(error))
+                sensory.fire(.error)
             }
             closing = false
         }
@@ -358,7 +363,9 @@ struct ViewRow: View {
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
                 } trailing: {
-                    if let lastPass = view.orchestrator?.lastPass {
+                    if closing {
+                        InlineBusyLabel("Closing…")
+                    } else if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(.caption)
                             .foregroundStyle(Palette.mute)
