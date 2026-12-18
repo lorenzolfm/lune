@@ -643,6 +643,67 @@ fn overnight_queue_holds_before_creating_a_worktree_when_below_the_disk_floor() 
     assert!(!clone.join("issue-42").exists());
 }
 
+fn overnight_agent(host: &Host) {
+    script(
+        &host.bin().join("agy"),
+        r#"if [ "$*" = 'usage --json' ]; then
+    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":"2099-12-20T19:47:28Z"},{"id":"gemini-5h","remaining_fraction":0.4,"reset_time":"2099-12-18T11:34:12Z"}]}]}}}'
+    exit 0
+fi
+printf '%s\n' '{"event":"init","conversation_id":"conv-1177","init":{"cwd":"/w","permission_mode":"always-proceed"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1177","status":"SUCCESS","response":"Done"}}'
+"#,
+    );
+}
+
+#[test]
+fn overnight_queue_refuses_a_clean_commit_made_while_held_across_a_restart() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    let filesystem = rustix::fs::statvfs(&main).unwrap();
+    if filesystem.f_bavail * filesystem.f_frsize < 21 << 30 {
+        return;
+    }
+    configure_overnight(&home, 1);
+    overnight_agent(&owned.host);
+    let url = "https://github.com/owner/repo/issues/42";
+    owned.host.gh.issue_stands(url, "OPEN");
+    owned.host.gh.fail("issue-42");
+    let output = answered(owned.host.vars().command(&LUNE).args([
+        "talk",
+        "queue",
+        "add",
+        "--repo",
+        main.to_str().unwrap(),
+        "42",
+    ]));
+    assert!(output.status.success(), "{output:?}");
+    let queue = folder(&home).join("ship-queue.json");
+    eventually("the order holds with its starting commit", || {
+        let state = fs::read_to_string(&queue).ok()?;
+        state.contains("\"head\"").then_some(())
+    });
+    owned.stop_daemon();
+    let dir = clone.join("issue-42");
+    crate::worktree::git(&dir, &["commit", "--allow-empty", "-m", "user work"]);
+    owned.host.gh.mend("issue-42");
+    owned.start_daemon();
+    eventually("Talk leaves the user's committed work alone", || {
+        let state = fs::read_to_string(&queue).ok()?;
+        state
+            .contains("expected an unchanged issue-42")
+            .then_some(())
+    });
+    assert!(
+        !crate::journal::journal(owned.host.vars(), &[])
+            .iter()
+            .any(|e| e["kind"] == "flow_started")
+    );
+}
+
 #[test]
 fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journal() {
     use crate::journal::journal;
@@ -674,16 +735,7 @@ fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journa
     let file = active.join("conflict.txt");
     fs::write(&file, "unfinished").unwrap();
     configure_overnight(home, 1);
-    script(
-        &host.bin().join("agy"),
-        r#"if [ "$*" = 'usage --json' ]; then
-    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":"2099-12-20T19:47:28Z"},{"id":"gemini-5h","remaining_fraction":0.4,"reset_time":"2099-12-18T11:34:12Z"}]}]}}}'
-    exit 0
-fi
-printf '%s\n' '{"event":"init","conversation_id":"conv-1177","init":{"cwd":"/w","permission_mode":"always-proceed"}}'
-printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1177","status":"SUCCESS","response":"Done"}}'
-"#,
-    );
+    overnight_agent(host);
     let queue = |args: &[&str]| {
         let output = answered(
             host.vars()

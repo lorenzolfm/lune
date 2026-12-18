@@ -2380,11 +2380,53 @@ pub fn worktree(dir: &Dir, of: &Of) -> Result<Dir, Unready> {
     on_branch(dir, of, &[])
 }
 
-pub(crate) fn fresh_issue(dir: &Dir, issue: &GitHubIssuePage) -> Result<Dir, Unready> {
+pub(crate) fn overnight_clone(dir: &Dir) -> Result<Dir, String> {
+    let root = wt_made(dir)?;
+    reaches_as_the_user_does(dir)?;
+    Ok(root)
+}
+
+fn create_issue_branch(asked: Asked<'_>) -> Result<GitOid, String> {
+    let Asked {
+        dir,
+        remote,
+        branch,
+        head,
+        until,
+        base,
+        ..
+    } = asked;
+    assert_eq!(remote, ORIGIN);
+    let _based = BASING.taken(until)?;
+    let (default, at) = match base {
+        Base::Pushed { .. } => {
+            return Err(format!(
+                "{branch} already exists on origin, check it before shipping"
+            ));
+        }
+        Base::Tracked { default, at } => (default, at),
+        Base::Untracked { default } => {
+            let tracked = tracking(remote, &default);
+            fetch_all_or_none(dir, &[remote, &tracked], basing_left(until)?)?;
+            let at = tracked_at(dir, remote, &default)
+                .ok_or_else(|| format!("cannot read {remote}/{default}"))?;
+            (default, at)
+        }
+    };
+    made_at(dir, remote, &default, &head, &at)?;
+    Ok(at)
+}
+
+pub(crate) fn fresh_issue(dir: &Dir, issue: &GitHubIssuePage) -> Result<(Dir, GitOid), Unready> {
     let link =
         Link::of_github_issue(issue).ok_or_else(|| "expected a github.com issue".to_owned())?;
     let branch = link.branch().expect("an issue has a branch");
     let page = IssuePage::GitHub(issue.clone());
+    let root = overnight_clone(dir)?;
+    let expected = wt_makes(&root, branch.as_str())?;
+    if expected.as_path().try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("{expected} already exists locally, check it before shipping").into());
+    }
     check_branch_issue(dir, &branch, &page)?;
     let quiet = Doings::quiet();
     let until = Instant::now() + BASING_MOST;
@@ -2397,13 +2439,21 @@ pub(crate) fn fresh_issue(dir: &Dir, issue: &GitHubIssuePage) -> Result<Dir, Unr
         &quiet,
     )?
     .ok_or_else(|| format!("{branch} already exists locally, check it before shipping"))?;
-    if matches!(base.base, Base::Pushed { .. }) {
-        return Err(format!("{branch} already exists on origin, check it before shipping").into());
-    }
-    branched(base)?;
+    let head = create_issue_branch(base)?;
     let folder = on_branch(dir, &Of::Branch(branch.clone()), &["--fresh"])?;
+    if folder != expected || git::head_oid(&folder)? != head {
+        return Err(format!("worktree changed while creating {branch}").into());
+    }
+    check_branch_issue(&folder, &branch, &page)?;
     github::remember_issue(&folder, branch.as_str(), &page)?;
-    Ok(folder)
+    Ok((folder, head))
+}
+
+pub(crate) fn issue_pushed(dir: &Dir, branch: &str) -> Result<bool, String> {
+    reaches_as_the_user_does(dir)?;
+    let head = format!("refs/heads/{branch}");
+    let said = advertised(dir, ORIGIN, &[&head], ASKING)?;
+    Ok(!said.trim().is_empty())
 }
 
 fn on_branch(dir: &Dir, of: &Of, flags: &[&str]) -> Result<Dir, Unready> {
@@ -3463,6 +3513,30 @@ mod tests {
         let at = |command| Git::at(&clone, command);
         let pointed = git::pointed(at, Symbolic::RemoteHead(ORIGIN), ANSWER);
         assert_eq!(pointed, Ok(Said::new("main".to_owned())));
+    }
+
+    #[test]
+    fn an_overnight_branch_cannot_adopt_a_branch_created_during_fetch() {
+        let quiet = Doings::quiet();
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, clone) = moved_clone(scratch.path());
+        let base = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            Instant::now() + BASING_MOST,
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(git(&clone, &["branch", "issue-1", "HEAD"]).is_some());
+        let existing = git(&clone, &["rev-parse", "refs/heads/issue-1"]).unwrap();
+        assert!(create_issue_branch(base).is_err());
+        assert_eq!(
+            git(&clone, &["rev-parse", "refs/heads/issue-1"]),
+            Some(existing)
+        );
     }
 
     #[test]

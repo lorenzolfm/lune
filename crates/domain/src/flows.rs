@@ -6044,7 +6044,8 @@ impl Serialize for FlowContext {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Overnight {
-    issue: String,
+    #[serde(with = "overnight_issue")]
+    issue: GitHubIssuePage,
     retried: bool,
 }
 
@@ -6692,10 +6693,23 @@ impl FlowRun {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(order) = &self.overnight
-            && (!self.is_ship() || !GitHubIssuePage::parse(&order.issue)?.is_on_github())
-        {
-            return Err("only a ship flow for a GitHub issue can be an overnight order".to_owned());
+        if let Some(order) = &self.overnight {
+            let Some(RunStageKind::Agent(AgentStage::Implement { prompt, .. })) =
+                self.stages.first().map(|stage| &stage.kind)
+            else {
+                return Err("an overnight flow must implement an issue".to_owned());
+            };
+            if !self.is_ship()
+                || self.mode != FlowMode::Unattended
+                || self.is_queued()
+                || !matches!(
+                    self.harness,
+                    FlowHarness::ClaudeCode | FlowHarness::Antigravity
+                )
+                || prompt.as_str() != format!("Tackle {}", order.issue.url())
+            {
+                return Err("invalid overnight ship flow for this issue".to_owned());
+            }
         }
         self.policy.validate(self.flow_name.as_str())?;
         let kind = self.context.kind();
@@ -7400,11 +7414,13 @@ impl FlowRun {
         }
     }
 
-    fn overnight_retry(&self) -> Option<PauseReason> {
-        if !self.landing() {
+    #[must_use]
+    pub fn overnight_retry(&self) -> Option<PauseReason> {
+        let order = self.overnight.as_ref()?;
+        if !self.landing() || self.batch_pushed_head.is_some() {
             return None;
         }
-        let order = self.overnight.as_ref()?;
+        self.local_checkout.as_ref()?;
         let FlowPhase::Paused(pause) = &self.phase else {
             return None;
         };
@@ -7425,7 +7441,7 @@ impl FlowRun {
 
     #[must_use]
     pub fn overnight_issue(&self) -> Option<&str> {
-        self.overnight.as_ref().map(|order| order.issue.as_str())
+        self.overnight.as_ref().map(|order| order.issue.url())
     }
 
     #[must_use]
@@ -8239,7 +8255,15 @@ impl FlowRun {
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
         let about = Alerted::Paused(paused.reason);
+        let fetching = matches!(
+            self.phase,
+            FlowPhase::Landing(LandState::FetchingChecks { .. })
+        );
         self.phase = FlowPhase::Paused(paused);
+        if fetching && self.overnight_retry() == Some(PauseReason::ChecksFetchFailed) {
+            assert!(self.fix_checks_attempts > 0);
+            self.fix_checks_attempts -= 1;
+        }
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
             title,
@@ -10848,7 +10872,14 @@ impl FlowRegistry {
                 self.flows.len()
             ));
         }
+        let mut overnight = BTreeSet::new();
         for (&worktree, run) in &self.flows {
+            if run.is_active()
+                && let Some(issue) = run.overnight_issue()
+                && !overnight.insert(issue.to_ascii_lowercase())
+            {
+                return Err(format!("duplicate overnight flow for {issue}"));
+            }
             if run.worktree != worktree {
                 return Err(format!(
                     "flow map key {worktree} disagrees with run worktree {}",
@@ -11523,6 +11554,13 @@ impl FlowRegistry {
         self.start_impl(worktree, spec, mode, harness, entry, Some(now_secs))
     }
 
+    pub fn check_overnight_capacity(&self, project: Option<ProjectId>) -> Result<(), String> {
+        if let Some(full) = self.running().full_for(self.slots, project) {
+            return Err(full.to_string());
+        }
+        Ok(())
+    }
+
     pub fn overnight_load(&self) -> impl Iterator<Item = FlowHarness> + '_ {
         self.flows
             .values()
@@ -11549,17 +11587,29 @@ impl FlowRegistry {
         if !issue.is_on_github() {
             return Err("overnight orders require a github.com issue".to_owned());
         }
+        if !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity) {
+            return Err("overnight shipping requires a metered harness".to_owned());
+        }
         if self.flows.values().any(|run| {
             run.is_active()
                 && run
-                    .overnight_issue()
-                    .is_some_and(|url| url.eq_ignore_ascii_case(issue.url()))
+                    .overnight
+                    .as_ref()
+                    .is_some_and(|order| order.issue == *issue)
         }) {
             return Err(format!("Talk already started {}", issue.url()));
         }
-        if self.room_for(worktree).is_err() || self.overnight_load().any(|busy| busy == harness) {
+        let running = self.running();
+        if self.full_for(&running, worktree).is_some()
+            || self.overnight_load().any(|busy| busy == harness)
+            || self
+                .queued()
+                .iter()
+                .any(|&id| self.full_for(&running, id).is_none())
+        {
             return Ok(None);
         }
+        let issue = GitHubIssuePage::on_github(issue.repository().clone(), issue.number());
         let entry = FlowEntry::Implement {
             prompt: format!("Tackle {}", issue.url()),
             pr: PrOpening::Draft,
@@ -11576,18 +11626,37 @@ impl FlowRegistry {
             .flows
             .get_mut(&worktree)
             .expect("a started flow is registered");
+        assert!(!run.is_queued());
         run.overnight = Some(Overnight {
-            issue: issue.url().to_owned(),
+            issue,
             retried: false,
         });
+        assert_eq!(run.validate(), Ok(()));
         Ok(Some(effects))
     }
 
-    pub fn take_overnight_retry(&mut self, worktree: WorktreeId) -> Option<PauseReason> {
+    pub fn retry_overnight_read(
+        &mut self,
+        worktree: WorktreeId,
+        now_secs: u64,
+    ) -> Option<Vec<FlowEffect>> {
         let run = self.flows.get_mut(&worktree)?;
         let reason = run.overnight_retry()?;
+        let head = run.local_checkout.as_ref()?.head.clone();
+        let FlowPhase::Paused(pause) = &run.phase else {
+            return None;
+        };
+        run.resumed = Some(Resumed {
+            reason,
+            detail: pause.detail().map(str::to_owned),
+            at_secs: now_secs,
+        });
         run.overnight.as_mut()?.retried = true;
-        Some(reason)
+        let mut effects = Vec::new();
+        run.wait_for_pr(head, now_secs, WaitTurn::Unasked, &mut effects);
+        assert!(run.expects_pr_snapshots());
+        assert!(run.overnight_retry().is_none());
+        Some(effects)
     }
 
     fn start_impl(
@@ -13287,7 +13356,31 @@ fn clamp_bytes(detail: &str, max: usize) -> String {
     clamped
 }
 
-mod checkout_folder {
+pub mod overnight_issue {
+    use lune_protocol::github::GitHubIssuePage;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(issue: &GitHubIssuePage, s: S) -> Result<S::Ok, S::Error> {
+        assert!(issue.is_on_github());
+        s.serialize_str(issue.url())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GitHubIssuePage, D::Error> {
+        let url = String::deserialize(d)?;
+        let issue = GitHubIssuePage::parse(&url).map_err(serde::de::Error::custom)?;
+        if !issue.is_on_github() {
+            return Err(serde::de::Error::custom(
+                "overnight orders require a github.com issue",
+            ));
+        }
+        Ok(GitHubIssuePage::on_github(
+            issue.repository().clone(),
+            issue.number(),
+        ))
+    }
+}
+
+pub mod checkout_folder {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use crate::projects::Dir;
@@ -13337,15 +13430,11 @@ mod opt_pull_page {
     }
 }
 
-mod worktree_id {
+pub mod worktree_id {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use crate::projects::WorktreeId;
 
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde with requires passing the field by reference"
-    )]
     pub fn serialize<S: Serializer>(id: &WorktreeId, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_u64(id.get())
     }
@@ -15893,6 +15982,12 @@ mod tests {
             )
         };
         started(&mut registry, 1, false);
+        assert!(registry.check_overnight_capacity(None).is_err());
+        let project = ProjectId::of(1).unwrap();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        registry.set_slots(FlowSlots::of(2, 1).unwrap());
+        assert!(registry.check_overnight_capacity(None).is_ok());
+        assert!(registry.check_overnight_capacity(Some(project)).is_err());
         assert_eq!(ship(&mut registry, 2), Ok(None));
         assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
         registry.control(wt(1), FlowControl::Abort, 101).unwrap();
@@ -15901,7 +15996,7 @@ mod tests {
         registry.set_slots(FlowSlots::UNLIMITED);
         assert_eq!(ship(&mut registry, 3), Ok(None));
         assert!(registry.get(wt(3)).is_none());
-        assert_eq!(registry.take_overnight_retry(wt(2)), None);
+        assert_eq!(registry.retry_overnight_read(wt(2), 101), None);
     }
 
     #[test]
@@ -15922,6 +16017,15 @@ mod tests {
         run.stage_index = (run.stages.len() - 1) as u32;
         let pause =
             |reason| FlowPhase::Paused(PauseState::bare_restart(reason, "unreadable".to_owned()));
+        run.phase = pause(PauseReason::ChecksFetchFailed);
+        assert_eq!(run.overnight_retry(), None);
+        run.local_checkout = Some(pushed(oid('a')));
+        run.wait_for_pr(oid('a'), 100, WaitTurn::Unasked, &mut Vec::new());
+        run.start_fix_checks(oid('a'), page(), None, &mut Vec::new());
+        assert_eq!(run.fix_checks_attempts, 1);
+        run.handle(FlowEvent::ChecksFetched(Err("unreadable".to_owned())));
+        assert_eq!(run.fix_checks_attempts, 0);
+        assert_eq!(run.overnight_retry(), Some(PauseReason::ChecksFetchFailed));
         for reason in PauseReason::ALL {
             let mut copy = registry.clone();
             copy.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
@@ -15930,7 +16034,7 @@ mod tests {
                 PauseReason::ChecksFetchFailed | PauseReason::PullRequestStateUnknown
             );
             assert_eq!(
-                copy.take_overnight_retry(wt(1)),
+                copy.get(wt(1)).unwrap().overnight_retry(),
                 safe.then_some(reason),
                 "{reason:?}"
             );
@@ -15939,15 +16043,22 @@ mod tests {
         registry.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
         let mut manual = registry.clone();
         manual.flows.get_mut(&wt(1)).unwrap().overnight = None;
-        assert_eq!(manual.take_overnight_retry(wt(1)), None);
-        assert_eq!(registry.take_overnight_retry(wt(1)), Some(reason));
+        assert_eq!(manual.retry_overnight_read(wt(1), 101), None);
+        assert_eq!(
+            registry.retry_overnight_read(wt(1), 101),
+            Some(vec![FlowEffect::PollPr { worktree: wt(1) }])
+        );
+        assert!(matches!(registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if *expected_head == oid('a')
+        ));
         let mut restored: FlowRegistry =
             serde_json::from_slice(&serde_json::to_vec(&registry).unwrap()).unwrap();
         assert_eq!(
             restored.get(wt(1)).unwrap().overnight_issue(),
             Some(issue.url())
         );
-        assert_eq!(restored.take_overnight_retry(wt(1)), None);
+        restored.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+        assert_eq!(restored.retry_overnight_read(wt(1), 102), None);
     }
 
     #[test]

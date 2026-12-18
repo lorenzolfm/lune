@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -180,14 +180,22 @@ impl ControlOutcome {
     }
 }
 
+pub enum OvernightStart {
+    Started,
+    Held(String),
+}
+
 pub enum Command {
-    OvernightLoad(oneshot::Sender<Vec<FlowHarness>>),
+    OvernightLoad {
+        root: Dir,
+        answer: oneshot::Sender<Result<Vec<FlowHarness>, String>>,
+    },
     StartOvernight {
         worktree: WorktreeId,
         folder: Rooted,
-        harness: FlowHarness,
+        admission: crate::talk::queue::Admission,
         issue: GitHubIssuePage,
-        answer: oneshot::Sender<Result<bool, String>>,
+        answer: oneshot::Sender<Result<OvernightStart, String>>,
     },
     Start {
         worktree: WorktreeId,
@@ -490,6 +498,7 @@ pub(crate) fn start(
     core: SyncSender<core::Command>,
     layouts: SyncSender<layouts::Command>,
     wake_github: SyncSender<()>,
+    overnight: Arc<AtomicBool>,
 ) -> io::Result<(SyncSender<Command>, Wake)> {
     let (send, commands) = mpsc::sync_channel(COMMANDS_MAX);
     let watched = Arc::new(Mutex::new(Vec::new()));
@@ -530,7 +539,7 @@ pub(crate) fn start(
     actor.persist_blocked = persist_blocked;
     thread::Builder::new()
         .name("flows".to_owned())
-        .spawn(move || run(actor, &commands))?;
+        .spawn(move || run(actor, &commands, &overnight))?;
     Ok((send, wake))
 }
 
@@ -1176,13 +1185,17 @@ impl OwnedStepRunner {
     }
 }
 
-fn run(mut actor: Actor, commands: &Receiver<Command>) {
+fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
     let (worker_tx, worker_rx) = mpsc::sync_channel::<WorkerDone>(WORKER_QUEUE_MAX);
     let summaries = actor.summaries();
     actor.tell_core(&summaries);
     let mut last_sweep = Instant::now();
     loop {
         assert!(actor.registry.len() <= FLOWS_MAX);
+        overnight.store(
+            actor.registry.overnight_load().next().is_some(),
+            Ordering::Release,
+        );
         assert!(actor.pr_poll_in_flight.len() <= FLOWS_MAX);
         assert!(actor.trust_check_in_flight.len() <= FLOWS_MAX);
         assert!(actor.selector_check_in_flight.len() <= FLOWS_MAX);
@@ -1846,6 +1859,33 @@ impl Actor {
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
+    fn overnight_load(&self, root: &Dir) -> Result<Vec<FlowHarness>, String> {
+        if self.persist_blocked || self.persist_failure.is_some() {
+            return Err("luned cannot save flows".to_owned());
+        }
+        if matches!(self.config.slots, config::LoadedSlots::Fallback) {
+            return Err("waiting for valid flow limits".to_owned());
+        }
+        self.config.for_start(FLOW_NAME_DEFAULT)?;
+        let projects = self.worktrees.projects().ok_or("waiting for worktrees")?;
+        let project = projects.into_iter().find_map(|(worktree, project)| {
+            root.subfolder(self.worktrees.folder(worktree)?)
+                .map(|_| project)
+        });
+        self.registry.check_overnight_capacity(project)?;
+        Ok(self.registry.overnight_load().collect())
+    }
+
+    fn commit_overnight(&mut self, next: FlowRegistry) -> Result<(), String> {
+        assert!(!self.persist_blocked);
+        self.store
+            .save(&next)
+            .map_err(|why| format!("cannot save overnight flow: {why}"))?;
+        self.registry = next;
+        self.dirty = false;
+        Ok(())
+    }
+
     fn finish_started(
         &mut self,
         worktree: WorktreeId,
@@ -2329,42 +2369,62 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command, worker_tx: &SyncSender<WorkerDone>) {
         match command {
-            Command::OvernightLoad(answer) => {
-                let running = self.registry.overnight_load().collect();
-                let _ = answer.send(running);
+            Command::OvernightLoad { root, answer } => {
+                self.load_config();
+                let _ = answer.send(self.overnight_load(&root));
             }
             Command::StartOvernight {
                 worktree,
                 folder,
-                harness,
+                admission,
                 issue,
                 answer,
             } => {
                 self.load_config();
                 let result = (|| {
+                    let dir = folder.dir.clone();
                     self.check_start(worktree, folder)?;
+                    if self.worktree_dir(worktree)? != dir {
+                        return Err(format!("the worktree moved from {dir}"));
+                    }
                     if self.persist_blocked || self.persist_failure.is_some() {
                         return Err("luned cannot save flows".to_owned());
                     }
+                    if !self.worktrees.is_known()
+                        || matches!(self.config.slots, config::LoadedSlots::Fallback)
+                    {
+                        return Ok(OvernightStart::Held(
+                            "waiting for worktrees and valid flow limits".to_owned(),
+                        ));
+                    }
                     self.admit_queued(worker_tx);
                     let spec = self.config.for_start(FLOW_NAME_DEFAULT)?.clone();
-                    let Some(effects) = self.registry.start_overnight(
-                        worktree,
-                        spec,
-                        harness,
-                        &issue,
-                        unix_now_secs(),
-                    )?
+                    let Some(harness) =
+                        admission.current(self.registry.overnight_load().count())?
                     else {
-                        return Ok(false);
+                        return Ok(OvernightStart::Held(
+                            "checking the overnight window and budget again".to_owned(),
+                        ));
                     };
+                    let mut next = self.registry.clone();
+                    let Some(effects) =
+                        next.start_overnight(worktree, spec, harness, &issue, unix_now_secs())?
+                    else {
+                        return Ok(OvernightStart::Held(
+                            "waiting for a free flow slot".to_owned(),
+                        ));
+                    };
+                    if answer.is_closed() {
+                        return Err("Talk stopped waiting for the start".to_owned());
+                    }
+                    self.commit_overnight(next)?;
                     let started = format!(
                         "Talk starts {} unattended on {}",
                         issue.url(),
                         harness.program()
                     );
                     self.finish_started(worktree, &started, effects, worker_tx)?;
-                    Ok(true)
+                    Ok(OvernightStart::Started)
                 })();
                 let _ = answer.send(result);
             }
@@ -3078,25 +3138,34 @@ impl Actor {
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
-            if !self.persist_blocked
+            if self.worktrees.holds(worktree)
+                && !self.persist_blocked
                 && self.persist_failure.is_none()
-                && let Some(reason) = self.registry.take_overnight_retry(worktree)
+                && let Some(reason) = self
+                    .registry
+                    .get(worktree)
+                    .and_then(FlowRun::overnight_retry)
             {
-                self.dirty = true;
-                let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
-                let (action, detail) = match outcome {
-                    ControlOutcome::Done(result) => match *result {
-                        Ok(_) => ("resumed", "Talk resumed a GitHub read once".to_owned()),
-                        Err(why) => ("needs you", format!("Talk left this pause for you: {why}")),
-                    },
-                    ControlOutcome::NeedsAgyAuth => unreachable!("Resume never asks for auth"),
-                };
+                let mut next = self.registry.clone();
+                let effects = next
+                    .retry_overnight_read(worktree, now_secs)
+                    .expect("the same paused flow can retry its GitHub read");
+                if let Err(why) = self.commit_overnight(next) {
+                    self.say(worktree, &why);
+                    self.persist_failure = Some(why);
+                    self.dirty = true;
+                    continue;
+                }
+                self.bump_generation(worktree);
+                let detail = "Talk retried a GitHub read once";
                 let noted = self
                     .noted(worktree, Kind::TalkQueue)
-                    .action(action)
+                    .action("resumed")
                     .reason(reason.label())
-                    .detail(&detail);
-                self.say_noted(worktree, &detail, noted);
+                    .detail(detail);
+                self.say_noted(worktree, detail, noted);
+                journal::note(self.noted(worktree, Kind::FlowResumed).detail(detail));
+                self.dispatch(effects, worker_tx);
                 continue;
             }
             self.read_session_file_for(worktree);
@@ -6751,6 +6820,31 @@ mod tests {
         );
         h.known(BTreeMap::new(), revision(5));
         assert!(h.actor.worktree_dir(wt(1)).is_err());
+    }
+
+    #[test]
+    fn an_overnight_start_is_not_published_when_the_store_refuses_it() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        let issue = GitHubIssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
+        let mut next = h.actor.registry.clone();
+        let effects = next
+            .start_overnight(wt(1), spec, FlowHarness::ClaudeCode, &issue, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(effects.len(), 1);
+        let blocker = h.folder.path().join(store::FILE);
+        fs::create_dir(&blocker).unwrap();
+        assert!(h.actor.commit_overnight(next.clone()).is_err());
+        assert!(h.actor.registry.is_empty());
+        fs::remove_dir(&blocker).unwrap();
+        h.actor.commit_overnight(next).unwrap();
+        let saved = h.actor.store.load().unwrap();
+        assert_eq!(saved.get(wt(1)), h.actor.registry.get(wt(1)));
+        assert_eq!(
+            saved.get(wt(1)).unwrap().overnight_issue(),
+            Some(issue.url())
+        );
     }
 
     #[test]

@@ -1,13 +1,15 @@
 mod budget;
 mod worker;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::time::SystemTime;
 
-use lune_domain::projects::Dir;
+use lune_domain::flows::{GitOid, checkout_folder, git_oid, overnight_issue, worktree_id};
+use lune_domain::projects::{Dir, WorktreeId};
 use lune_protocol::github::{GitHubIssuePage, IssueNumber, NameWithOwner};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -16,8 +18,9 @@ use super::config::{self, QueueLimits};
 use super::store::{read_private_file, write_private_atomic};
 use super::tz::{self, LocalDate, LocalDateTime};
 use crate::journal::{self, Kind, Noted};
-use crate::{links, projects};
+use crate::{git, links, projects};
 
+pub use worker::Admission;
 pub(crate) use worker::follow;
 
 const FILE: &str = "ship-queue.json";
@@ -27,8 +30,10 @@ const BYTES_MAX: usize = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Order {
-    repo: String,
-    issue: String,
+    #[serde(with = "checkout_folder")]
+    repo: Dir,
+    #[serde(with = "overnight_issue")]
+    issue: GitHubIssuePage,
     night: LocalDate,
     state: State,
 }
@@ -37,23 +42,38 @@ struct Order {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum State {
     Queued,
-    Held { why: String, prepared: Option<u64> },
+    Held {
+        why: String,
+        prepared: Option<Prepared>,
+    },
     Starting,
     Left(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Prepared {
+    Checkout {
+        #[serde(with = "worktree_id")]
+        worktree: WorktreeId,
+        #[serde(with = "git_oid")]
+        head: GitOid,
+    },
+    Legacy(NonZeroU64),
 }
 
 impl Order {
     fn note(&self, action: &str, detail: &str) -> Noted {
         Noted::of(Kind::TalkQueue)
-            .issue(&self.issue)
-            .worktree(&self.repo)
+            .issue(self.issue.url())
+            .worktree(self.repo.as_str())
             .action(action)
             .detail(detail)
     }
 
-    fn prepared(&self) -> Option<u64> {
-        match self.state {
-            State::Held { prepared, .. } => prepared,
+    fn prepared(&self) -> Option<Prepared> {
+        match &self.state {
+            State::Held { prepared, .. } => prepared.clone(),
             _ => None,
         }
     }
@@ -80,13 +100,17 @@ fn open(now: LocalDateTime, limits: QueueLimits) -> bool {
 }
 
 fn origin(repo: &Dir) -> Result<NameWithOwner, String> {
-    let remotes = links::remotes(repo)?.unwrap_or_default();
-    let mut urls = remotes
-        .lines()
-        .filter_map(|line| line.strip_prefix("remote.origin.url "));
-    let url = urls.next().ok_or_else(|| format!("{repo} has no origin"))?;
-    if urls.next().is_some() {
-        return Err(format!("{repo} has more than one origin URL"));
+    let urls = git::says(
+        repo,
+        "config",
+        &["--null", "--get-all"],
+        &["remote.origin.url"],
+    )?;
+    let Some(url) = urls.strip_suffix('\0') else {
+        return Err(format!("{repo} has no origin"));
+    };
+    if url.contains(['\0', '\r', '\n']) {
+        return Err(format!("{repo} needs exactly one origin URL"));
     }
     links::github_repository_of(url, links::ssh_host)
         .ok_or_else(|| format!("{repo} needs a github.com origin"))
@@ -98,16 +122,24 @@ fn read(root: &Path) -> Result<Vec<Order>, String> {
     };
     let orders: Vec<Order> =
         serde_json::from_slice(&bytes).map_err(|error| format!("{FILE}: {error}"))?;
+    validate(&orders)?;
+    Ok(orders)
+}
+
+fn validate(orders: &[Order]) -> Result<(), String> {
     if orders.len() > ORDERS_MAX {
         return Err(format!("{FILE} exceeds {ORDERS_MAX} orders"));
     }
-    for order in &orders {
-        Dir::parse(&order.repo)?;
-        if !GitHubIssuePage::parse(&order.issue)?.is_on_github() {
-            return Err(format!("{FILE} contains a non-GitHub issue"));
+    let mut issues = BTreeSet::new();
+    for order in orders {
+        if !issues.insert(order.issue.url().to_ascii_lowercase()) {
+            return Err(format!(
+                "{FILE} contains duplicate orders for {}",
+                order.issue.url()
+            ));
         }
     }
-    Ok(orders)
+    Ok(())
 }
 
 fn edit<T>(
@@ -126,8 +158,9 @@ fn edit<T>(
     let mut orders = before.clone();
     let changed = change(&mut orders)?;
     if before != orders {
+        validate(&orders)?;
         let bytes = serde_json::to_vec(&orders).map_err(|error| error.to_string())?;
-        if orders.len() > ORDERS_MAX || bytes.len() > BYTES_MAX {
+        if bytes.len() > BYTES_MAX {
             return Err(format!("Talk's queue is full (up to {ORDERS_MAX} orders)"));
         }
         write_private_atomic(&root.join(FILE), &bytes)?;
@@ -136,7 +169,11 @@ fn edit<T>(
 }
 
 pub fn add(repo: &str, numbers: &[NonZeroU32]) -> Result<String, String> {
+    if numbers.is_empty() || numbers.len() > ORDERS_MAX {
+        return Err(format!("supply 1..={ORDERS_MAX} issue numbers"));
+    }
     let repo = projects::found(repo)?;
+    links::overnight_clone(&repo)?;
     let remote = origin(&repo)?;
     let limits = limits()?;
     let night = night(tz::local_now(SystemTime::now()), limits);
@@ -145,18 +182,18 @@ pub fn add(repo: &str, numbers: &[NonZeroU32]) -> Result<String, String> {
         let mut added = Vec::new();
         for &number in numbers {
             let issue = GitHubIssuePage::on_github(remote.clone(), IssueNumber::new(number));
-            if let Some(index) = orders
-                .iter()
-                .position(|o| o.issue.eq_ignore_ascii_case(issue.url()))
-            {
+            if let Some(index) = orders.iter().position(|o| o.issue == issue) {
                 if !matches!(orders[index].state, State::Left(_)) {
                     continue;
                 }
                 orders.remove(index);
             }
+            if orders.len() == ORDERS_MAX {
+                return Err(format!("Talk's queue is full (up to {ORDERS_MAX} orders)"));
+            }
             let order = Order {
-                repo: repo.to_string(),
-                issue: issue.url().to_owned(),
+                repo: repo.clone(),
+                issue,
                 night,
                 state: State::Queued,
             };
@@ -170,10 +207,11 @@ pub fn add(repo: &str, numbers: &[NonZeroU32]) -> Result<String, String> {
 }
 
 pub fn remove(url: &str) -> Result<String, String> {
+    let issue = GitHubIssuePage::parse(url)?;
     let note = edit(&super::folder()?, |orders| {
         let index = orders
             .iter()
-            .position(|o| o.issue.eq_ignore_ascii_case(url))
+            .position(|o| o.issue == issue)
             .ok_or_else(|| format!("{url} isn't in the queue"))?;
         if orders[index].state == State::Starting {
             return Err(format!("{url} is already starting"));
@@ -220,7 +258,7 @@ pub fn list() -> Result<String, String> {
             day.year(),
             day.month(),
             day.day(),
-            order.issue,
+            order.issue.url(),
             state,
             order.repo
         )

@@ -5,10 +5,12 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::FlowHarness;
-use lune_domain::projects::{Ask, Change, Dir, ShipAt, WorktreeId};
-use lune_protocol::github::{GitHubIssuePage, IssueState};
+use lune_domain::projects::{Ask, Change, Dir, ShipAt};
+use lune_protocol::github::{IssuePage, IssueState};
 
-use super::{FILE, Order, QueueLimits, State, budget, edit, limits, night, open, origin, read, tz};
+use super::{
+    Order, Prepared, QueueLimits, State, budget, edit, limits, night, open, origin, read, tz,
+};
 use crate::{core, flows, git, github, journal, layouts, links, log, projects};
 
 const POLL: Duration = Duration::from_secs(5);
@@ -38,10 +40,6 @@ pub(crate) async fn follow(
         let pending = Arc::clone(&pending);
         let result = tokio::task::spawn_blocking(move || {
             let root = crate::talk::folder()?;
-            if !root.join(FILE).exists() {
-                pending.store(false, Ordering::Release);
-                return Ok(POLL);
-            }
             let orders = read(&root)?;
             let waiting = orders
                 .iter()
@@ -70,6 +68,8 @@ pub(crate) async fn follow(
                 return;
             }
         };
+        assert!(delay >= POLL);
+        assert!(delay <= RETRY);
         tokio::time::sleep(delay).await;
     }
 }
@@ -78,9 +78,28 @@ fn now() -> tz::LocalDateTime {
     tz::local_now(SystemTime::now())
 }
 
-fn still_open(order: &Order, policy: QueueLimits) -> Result<bool, String> {
-    let local = now();
-    Ok(open(local, policy) && order.night == night(local, policy) && limits()? == policy)
+pub struct Admission {
+    choice: budget::Choice,
+    night: tz::LocalDate,
+    policy: QueueLimits,
+    running: usize,
+    checked: Instant,
+}
+
+impl Admission {
+    pub(crate) fn current(&self, running: usize) -> Result<Option<FlowHarness>, String> {
+        let local = now();
+        if running > self.running
+            || self.checked.elapsed() >= RETRY
+            || self.choice.expires <= SystemTime::now()
+            || !open(local, self.policy)
+            || self.night != night(local, self.policy)
+            || limits()? != self.policy
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.choice.harness))
+    }
 }
 
 fn leave_overdue(root: &Path, limits: QueueLimits, local: tz::LocalDateTime) -> Result<(), String> {
@@ -107,6 +126,28 @@ fn leave_overdue(root: &Path, limits: QueueLimits, local: tz::LocalDateTime) -> 
     Ok(())
 }
 
+fn check_push_target(dir: &Dir, branch: &git::ShortBranch, order: &Order) -> Result<(), String> {
+    if git::push_remote(dir, branch)?.as_str() != "origin" {
+        return Err(format!("{branch} would push to another remote"));
+    }
+    let fetch = git::says(dir, "remote", &["get-url", "origin"], &[] as &[&str])?;
+    let push = git::says(
+        dir,
+        "remote",
+        &["get-url", "--push", "--all", "origin"],
+        &[] as &[&str],
+    )?;
+    let repository = order.issue.repository();
+    let github = |url: &str| links::github_repository_of(url, links::ssh_host);
+    if push.contains(['\r', '\n'])
+        || github(&fetch).is_some_and(|found| found != *repository)
+        || (push != fetch && github(&push).as_ref() != Some(repository))
+    {
+        return Err(format!("check the fetch and push URLs for origin in {dir}"));
+    }
+    Ok(())
+}
+
 impl Worker {
     fn tick(&self, root: &Path, orders: &[Order], limits: QueueLimits) -> Result<Duration, String> {
         let local = now();
@@ -127,14 +168,11 @@ impl Worker {
         if !open(local, limits) {
             return Ok(POLL);
         }
-        let repo = Dir::parse(&order.repo)?;
-        let issue = GitHubIssuePage::parse(&order.issue)?;
         let mut prepared = order.prepared();
         let mut expected = order.clone();
-        let checked = Instant::now();
-        let outcome = match self.choose(&repo, limits) {
+        let outcome = match self.choose(order, limits) {
             Err(why) => Ok(Decision::Hold(why)),
-            Ok(harness) => {
+            Ok(admission) => {
                 let claimed = edit(root, |orders| {
                     let Some(current) = orders.iter_mut().find(|current| *current == order) else {
                         return Ok(false);
@@ -146,15 +184,7 @@ impl Worker {
                     return Ok(POLL);
                 }
                 expected.state = State::Starting;
-                self.start(
-                    &repo,
-                    &issue,
-                    order,
-                    limits,
-                    harness,
-                    checked,
-                    &mut prepared,
-                )
+                self.start(order, admission, &mut prepared)
             }
         };
         let (state, event, delay) = match outcome {
@@ -201,10 +231,17 @@ impl Worker {
         Ok(delay)
     }
 
-    fn choose(&self, repo: &Dir, limits: QueueLimits) -> Result<FlowHarness, String> {
-        let running =
-            flows::ask(&self.flows, flows::Command::OvernightLoad).map_err(|e| e.to_string())?;
-        budget::check_disk(budget::disk(repo), limits, &running)?;
+    fn running(&self, root: Dir) -> Result<Vec<FlowHarness>, String> {
+        flows::ask(&self.flows, |answer| flows::Command::OvernightLoad {
+            root,
+            answer,
+        })
+        .map_err(|error| error.to_string())?
+    }
+
+    fn choose(&self, order: &Order, limits: QueueLimits) -> Result<Admission, String> {
+        let running = self.running(links::overnight_clone(&order.repo)?)?;
+        budget::check_disk(budget::disk(&order.repo), limits, &running)?;
         let agy = if running.contains(&FlowHarness::Antigravity) {
             None
         } else {
@@ -212,25 +249,31 @@ impl Worker {
         };
         let agents =
             core::ask(&self.core, core::Command::List).ok_or("luned cannot read agents")?;
-        budget::pick(
+        let checked = Instant::now();
+        let choice = budget::pick(
             limits,
             &running,
             agy.as_deref(),
             &agents.agents,
             SystemTime::now(),
-        )
+        )?;
+        Ok(Admission {
+            choice,
+            night: order.night,
+            policy: limits,
+            running: running.len(),
+            checked,
+        })
     }
 
     fn start(
         &self,
-        repo: &Dir,
-        issue: &GitHubIssuePage,
         order: &Order,
-        policy: QueueLimits,
-        harness: FlowHarness,
-        checked: Instant,
-        prepared: &mut Option<u64>,
+        mut admission: Admission,
+        prepared: &mut Option<Prepared>,
     ) -> Result<Decision, String> {
+        let repo = &order.repo;
+        let issue = &order.issue;
         if origin(repo)? != *issue.repository() {
             return Err(format!("the origin of {repo} changed"));
         }
@@ -241,15 +284,13 @@ impl Worker {
         if found != *issue || state != IssueState::Open {
             return Err("issue closed or moved, check it before requeuing".to_owned());
         }
-        if !still_open(order, policy)? {
+        if admission.current(admission.running)?.is_none() {
             return Ok(Decision::Hold(
-                "overnight window or settings changed".to_owned(),
+                "overnight window, quota or settings changed".to_owned(),
             ));
         }
-        let worktree = if let Some(id) = *prepared {
-            WorktreeId::of(id).ok_or("invalid worktree id")?
-        } else {
-            let dir = links::fresh_issue(repo, issue).map_err(|e| e.to_string())?;
+        if prepared.is_none() {
+            let (dir, head) = links::fresh_issue(repo, issue).map_err(|e| e.to_string())?;
             let change = Ask::Change(Change::PrepareShip {
                 spot: projects::spot(dir.as_str())?,
                 target: ShipAt::Join,
@@ -263,9 +304,15 @@ impl Worker {
             let projects::Outcome::Worktree { worktree, .. } = changed.outcome else {
                 return Err(format!("{dir} was already open, check it before shipping"));
             };
-            *prepared = Some(worktree.get());
-            worktree
+            *prepared = Some(Prepared::Checkout { worktree, head });
+        }
+        let Some(Prepared::Checkout { worktree, head }) = prepared.as_ref() else {
+            return Err(
+                "the prepared worktree has no saved base commit, check it before shipping"
+                    .to_owned(),
+            );
         };
+        let worktree = *worktree;
         let folder = layouts::ask(&self.layouts, |answer| layouts::Command::WorktreeFolder {
             worktree,
             answer,
@@ -274,14 +321,18 @@ impl Worker {
         .map_err(|e| e.to_string())?;
         let dir = folder.dir.clone();
         let branch = format!("issue-{}", issue.number().get());
-        if origin(&dir)? != *issue.repository()
-            || flows::ops::refuse_default_branch(&dir)?.as_str() != branch
-            || !git::is_clean(&dir)?
-        {
-            return Err(format!(
-                "check {dir}, expected a clean {branch} for {}",
-                issue.repository()
-            ));
+        let root = links::overnight_clone(repo)?;
+        if origin(&dir)? != *issue.repository() || links::overnight_clone(&dir)? != root {
+            return Err(format!("check {dir}, expected a worktree of {repo}"));
+        }
+        match links::issue_pushed(&dir, &branch) {
+            Ok(true) => {
+                return Err(format!(
+                    "{branch} already exists on origin, check it before shipping"
+                ));
+            }
+            Ok(false) => {}
+            Err(why) => return Ok(Decision::Hold(journal::clamped(&why))),
         }
         match flows::ops::poll_pr(&dir) {
             Ok(flows::ops::PrPoll::NoPullRequest) => {}
@@ -292,24 +343,27 @@ impl Worker {
             }
             Err(why) => return Ok(Decision::Hold(journal::clamped(&why))),
         }
-        let harness = if checked.elapsed() >= RETRY {
-            match self.choose(&dir, policy) {
-                Ok(harness) => harness,
-                Err(why) => return Ok(Decision::Hold(why)),
-            }
-        } else {
-            harness
-        };
-        if !still_open(order, policy)? {
-            return Ok(Decision::Hold(
-                "overnight window or settings changed".to_owned(),
+        let current = flows::ops::refuse_default_branch(&dir)?;
+        if current.as_str() != branch
+            || git::head_oid(&dir)? != *head
+            || !git::is_clean(&dir)?
+            || github::stored_issue(&dir, &branch)? != Some(IssuePage::GitHub(issue.clone()))
+        {
+            return Err(format!(
+                "check {dir}, expected an unchanged {branch} at {head} for {}",
+                issue.url()
             ));
         }
-        let running =
-            flows::ask(&self.flows, flows::Command::OvernightLoad).map_err(|e| e.to_string())?;
-        if let Err(why) = budget::check_disk(budget::disk(&dir), policy, &running) {
+        check_push_target(&dir, current.as_branch(), order)?;
+        let running = match self.running(root) {
+            Ok(running) => running,
+            Err(why) => return Ok(Decision::Hold(why)),
+        };
+        if let Err(why) = budget::check_disk(budget::disk(&dir), admission.policy, &running) {
             return Ok(Decision::Hold(why));
         }
+        admission.running = running.len();
+        let harness = admission.choice.harness;
         let local = core::ask(&self.core, core::Command::HostLocal)
             .ok_or("core stopped")?
             .into_local();
@@ -327,14 +381,13 @@ impl Worker {
             worktree,
             folder,
             issue: issue.clone(),
-            harness,
+            admission,
             answer,
         })
         .map_err(|e| format!("check lune flow list before retrying: {e}"))??;
-        if started {
-            Ok(Decision::Started(harness, dir))
-        } else {
-            Ok(Decision::Hold("waiting for a free flow slot".to_owned()))
+        match started {
+            flows::OvernightStart::Started => Ok(Decision::Started(harness, dir)),
+            flows::OvernightStart::Held(why) => Ok(Decision::Hold(why)),
         }
     }
 }
@@ -348,6 +401,8 @@ enum Decision {
 mod tests {
     use super::*;
     use crate::talk::config::parse_toml;
+    use crate::talk::queue::FILE;
+    use lune_protocol::github::GitHubIssuePage;
     use std::os::unix::fs::PermissionsExt as _;
 
     fn local(hour: u8, minute: u8) -> tz::LocalDateTime {
@@ -356,8 +411,11 @@ mod tests {
 
     fn order(number: u32, state: State) -> Order {
         Order {
-            repo: "/repo/main".to_owned(),
-            issue: format!("https://github.com/owner/repo/issues/{number}"),
+            repo: Dir::parse("/repo/main").unwrap(),
+            issue: GitHubIssuePage::parse(&format!(
+                "https://github.com/owner/repo/issues/{number}"
+            ))
+            .unwrap(),
             night: local(20, 0).date,
             state,
         }
@@ -428,6 +486,73 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+    }
+
+    #[test]
+    fn overnight_shipping_checks_the_push_remote_and_every_push_url() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        let git = |args: &[&str]| git::scratch(dir.as_path(), args).unwrap();
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
+        let order = order(1, State::Queued);
+        let branch = git::ShortBranch::parse("issue-1").unwrap();
+        let check = || check_push_target(&dir, &branch, &order);
+        assert_eq!(origin(&dir).unwrap(), *order.issue.repository());
+        assert_eq!(check(), Ok(()));
+        git(&["config", "branch.issue-1.pushRemote", "fork"]);
+        assert!(check().is_err());
+        git(&["config", "--unset", "branch.issue-1.pushRemote"]);
+        let key = "remote.origin.pushurl";
+        git(&["config", key, "https://github.com/other/repo.git"]);
+        assert!(check().is_err());
+        git(&["config", key, "https://github.com/owner/repo.git"]);
+        assert_eq!(check(), Ok(()));
+        git(&["config", "--add", key, "https://github.com/other/repo.git"]);
+        assert!(check().is_err());
+        git(&[
+            "config",
+            "--add",
+            "remote.origin.url",
+            "git@github.com:owner/repo.git",
+        ]);
+        assert!(origin(&dir).is_err());
+    }
+
+    #[test]
+    fn invalid_overnight_orders_cannot_be_saved_or_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(FILE);
+        let first = order(1, State::Queued);
+        let mut second = first.clone();
+        second.issue = GitHubIssuePage::parse("https://github.com/OWNER/repo/issues/1").unwrap();
+        let duplicate = vec![first.clone(), second];
+        let error = edit(root.path(), |orders| {
+            orders.extend(duplicate.clone());
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.contains("duplicate"));
+        assert!(!file.exists());
+        super::super::write_private_atomic(&file, &serde_json::to_vec(&duplicate).unwrap())
+            .unwrap();
+        assert_eq!(read(root.path()).unwrap_err(), error);
+
+        let mut saved = serde_json::to_value(first).unwrap();
+        saved["state"] = serde_json::json!({"held": {"why": "offline", "prepared": 1}});
+        let legacy: Order = serde_json::from_value(saved.clone()).unwrap();
+        assert!(matches!(legacy.prepared(), Some(Prepared::Legacy(_))));
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!({"worktree": 0, "head": "a".repeat(40)}),
+            serde_json::json!({"worktree": 1, "head": "invalid"}),
+        ] {
+            saved["state"]["held"]["prepared"] = invalid;
+            assert!(serde_json::from_value::<Order>(saved.clone()).is_err());
+        }
+        saved["state"] = serde_json::json!("queued");
+        saved["issue"] = serde_json::json!("https://elsewhere.example/owner/repo/issues/1");
+        assert!(serde_json::from_value::<Order>(saved).is_err());
     }
 
     #[test]
