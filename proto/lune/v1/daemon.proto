@@ -1175,17 +1175,20 @@ message ChangeProjectsRequest {
   message Start {
     string folder = 1;
     optional string name = 2;
+    bool prepare_ship = 3;
   }
 
   message Join {
     string folder = 1;
     Opens opens = 2;
+    bool prepare_ship = 3;
   }
 
   message Pull {
     string folder = 1;
     string name = 2;
     Argv agent = 3;
+    bool prepare_ship = 4;
   }
 
   message RenameProject {
@@ -1819,6 +1822,7 @@ message FlowSummary {
   repeated string stage_skills = 29;
   bool landing = 30;
   optional uint64 since_secs = 31;
+  optional string effort = 33;
   reserved 9, 10, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1846,8 +1850,14 @@ message StartFlowRequest {
   oneof entry {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
+    ImplementWithEffort implement_with_effort = 9;
+    string pull_request_with_effort = 10;
   }
   optional ReviewSkillSelection review_skills = 8;
+  message ImplementWithEffort {
+    string prompt = 1;
+    string effort = 2;
+  }
 }
 
 message StartReviewFlowRequest {

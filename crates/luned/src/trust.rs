@@ -208,6 +208,7 @@ fn is_step_value_flag(flag: &str) -> bool {
     matches!(
         flag,
         "--stage"
+            | "--effort"
             | "--run-dir"
             | "--stamp"
             | "--prompt"

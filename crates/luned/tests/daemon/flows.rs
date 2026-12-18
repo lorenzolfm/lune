@@ -169,6 +169,78 @@ fn a_flow_s_steps_are_logged_by_folder_and_a_step_s_output_outlives_its_view() {
 }
 
 #[test]
+fn ship_effort_is_checked_before_start_and_kept_across_restart_resume_and_retry() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    said(&lune(&owned.host, &main, &["start", "feat"]));
+    let config = owned.host.home.path().join(".config/lune/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let spec = r#"[flows.default]
+stages = [
+    { kind = "implement", effort = "medium" },
+    { skill = "tigerstyle", effort = "high" },
+    "land",
+]
+"#;
+    let calls = scratch.join("calls");
+    script(
+        &owned.host.bin().join("claude"),
+        &format!(
+            r#"printf '%s\n' "$*" | tr '\n' ' ' >> '{calls}'
+printf '\n' >> '{calls}'
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"sess-effort"}}'
+exit 1
+"#,
+            calls = calls.display()
+        ),
+    );
+    let start = ["flow", "start", "--harness", "claude", "--prompt", "fix it"];
+    for bad in ["off", "bogus"] {
+        fs::write(&config, spec.replace("high", bad)).unwrap();
+        let refused = lune(&owned.host, &feat, &start);
+        let why = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "accepted {bad}");
+        assert!(why.contains("effort") && why.contains(bad), "{why}");
+        assert!(!calls.exists());
+    }
+    fs::write(&config, spec).unwrap();
+    let started = said(&lune(&owned.host, &feat, &start));
+    assert!(started.contains("effort: medium"), "{started}");
+    let paused = |host: &Host, level: &str| {
+        eventually("the step pauses with its saved effort", || {
+            let out = said(&lune(host, &feat, &["flow", "status"]));
+            (out.contains("pause: ") && out.contains(&format!("effort: {level}"))).then_some(out)
+        })
+    };
+    paused(&owned.host, "medium");
+    owned.stop_daemon();
+    fs::write(&config, spec.replace("high", "low")).unwrap();
+    owned.start_daemon();
+    for action in ["skip", "resume", "retry"] {
+        said(&lune(&owned.host, &feat, &["flow", action]));
+        paused(&owned.host, "high");
+    }
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
+    let flags = [start.as_slice(), &["--effort", "low"]].concat();
+    said(&lune(&owned.host, &feat, &flags));
+    paused(&owned.host, "low");
+    said(&lune(&owned.host, &feat, &["flow", "abort"]));
+    let log = fs::read_to_string(&calls).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 5, "{log}");
+    for (line, level) in lines.iter().zip(["medium", "high", "high", "high", "low"]) {
+        assert!(line.contains(&format!("--effort {level} ")), "{line}");
+    }
+    assert!(lines[2].contains("--resume sess-effort"), "{log}");
+    assert!(!lines[3].contains("--resume"), "{log}");
+}
+
+#[test]
 fn taking_over_a_review_skill_step_reports_its_step_and_skill() {
     let mut owned = Owned::new();
     owned.spawn_mux(|_| {});
@@ -3192,7 +3264,7 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("config.toml"),
-        "[flows.land]\nstages = [\"land\"]\n",
+        "[flows.land]\nstages = [{ kind = 'land', effort = 'low' }]\n",
     )
     .unwrap();
 
@@ -3227,7 +3299,16 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     said(&lune(
         &owned.host,
         &fix,
-        &["flow", "start", "--flow", "land", "--harness", "claude"],
+        &[
+            "flow",
+            "start",
+            "--flow",
+            "land",
+            "--harness",
+            "claude",
+            "--effort",
+            "high",
+        ],
     ));
     said(&lune(
         &owned.host,
@@ -3281,6 +3362,8 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
     eventually("paused flow opens its step before user pauses it", || {
         (!calls_for("paused").is_empty()).then_some(())
     });
+    assert!(said(&lune(&owned.host, &land, &["flow", "status"])).contains("effort: low"));
+    assert!(said(&lune(&owned.host, &fix, &["flow", "status"])).contains("effort: high"));
     said(&lune(&owned.host, &paused, &["flow", "pause"]));
     eventually("user-paused flow settles in paused state", || {
         let st = said(&lune(&owned.host, &paused, &["flow", "status"]));
@@ -3326,6 +3409,11 @@ fn ship_flows_in_implement_review_fix_checks_and_land_resume_after_restart_with_
         }
         Ok(())
     });
+    let fix_calls = calls_for("fix");
+    assert_eq!(fix_calls.len(), 2, "{fix_calls:?}");
+    for call in fix_calls {
+        assert!(call.contains("--effort high "), "{call}");
+    }
     let resumed_events = journal(owned.host.vars(), &["--kind", "flow_resumed"]);
     assert!(
         resumed_events.len() >= 4,

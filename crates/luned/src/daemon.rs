@@ -297,7 +297,14 @@ pub async fn serve(
         log::say(why);
     }
     let (wake_owns, owns_woken) = mpsc::sync_channel(1);
-    let layouts = layouts::start(core.clone(), store, wake_owns.clone(), SWEEP)?;
+    let saved_flows = flows::open();
+    let layouts = layouts::start(
+        core.clone(),
+        store,
+        &saved_flows.ship_steps(),
+        wake_owns.clone(),
+        SWEEP,
+    )?;
     projects::follow(
         core.clone(),
         layouts.clone(),
@@ -342,7 +349,12 @@ pub async fn serve(
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(
+        saved_flows,
+        core.clone(),
+        layouts.clone(),
+        wake_github_flows,
+    )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
@@ -2538,6 +2550,7 @@ impl Daemon for Host {
                     })
                 }
                 MakeFinish::Join => change_projects_request::Change::Join(Join {
+                    prepare_ship: false,
                     folder: folder.to_string(),
                     opens,
                 }),
@@ -2702,6 +2715,7 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        use api::start_flow_request::Entry;
         let StartFlowRequest {
             on,
             worktree,
@@ -2728,12 +2742,14 @@ impl Daemon for Host {
                 return Err(InvalidRequest::new("harness: unknown harness").into());
             }
         };
-        let parsed_entry = match &entry {
-            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
-                prompt: prompt.clone(),
-                pr: PrOpening::Draft,
-            },
-            Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let (prompt, effort) = match &entry {
+            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt), None),
+            Some(Entry::PullRequest(())) => (None, None),
+            Some(Entry::ImplementWithEffort(implementation)) => {
+                (Some(&implementation.prompt), Some(&implementation.effort))
+            }
+            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level)),
             None => {
                 return Err(InvalidRequest::new(
                     "entry: say whether the flow implements a prompt or starts from the pull request",
@@ -2741,6 +2757,13 @@ impl Daemon for Host {
                 .into());
             }
         };
+        let parsed_effort = effort
+            .map(|level| level.parse::<lune_domain::flows::Effort>())
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        if let Some(level) = parsed_effort {
+            level.validate(flow_harness).map_err(InvalidRequest::new)?;
+        }
         let parsed_review_skills = match review_skills.as_ref() {
             Some(selection) => {
                 lune_domain::flows::ShipReviewSkills::parse_selection(&selection.skills)
@@ -2761,7 +2784,13 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let parsed_entry = match prompt {
+            Some(prompt) => FlowEntry::Implement {
+                prompt: prompt.clone(),
+                pr: PrOpening::Draft,
+            },
+            None => FlowEntry::PullRequest,
+        };
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
@@ -2776,6 +2805,7 @@ impl Daemon for Host {
                 harness: flow_harness,
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
+                effort: parsed_effort,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -4799,6 +4829,48 @@ mod tests {
     }
 
     #[test]
+    fn older_daemons_see_no_start_entry_when_they_cannot_honor_the_effort() {
+        use lune_domain::agent::FlowHarness;
+        use lune_domain::flows::{FlowMode, ShipReviewSkills, start_request};
+        use lune_domain::projects::WorktreeId;
+        use prost::Message as _;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyStart {
+            #[prost(string, optional, tag = "6")]
+            implement_prompt: Option<String>,
+            #[prost(message, optional, tag = "7")]
+            pull_request: Option<()>,
+        }
+
+        for prompt in [None, Some("fix it".to_owned())] {
+            for effort in [None, Some("high".parse().unwrap())] {
+                let request = start_request(
+                    WorktreeId::of(1).unwrap(),
+                    FlowMode::Unattended,
+                    FlowHarness::Codex,
+                    None,
+                    prompt.clone(),
+                    &ShipReviewSkills::Default,
+                    effort,
+                );
+                let bytes = request.encode_to_vec();
+                assert_eq!(
+                    api::StartFlowRequest::decode(bytes.as_slice()).unwrap(),
+                    request
+                );
+                let legacy = LegacyStart::decode(bytes.as_slice()).unwrap();
+                if effort.is_some() {
+                    assert_eq!(legacy, LegacyStart::default());
+                } else {
+                    assert_eq!(legacy.implement_prompt, prompt);
+                    assert_eq!(legacy.pull_request.is_some(), prompt.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unsent_disconnected_bridge_mutations_report_failed_precondition() {
         use std::sync::mpsc;
 
@@ -4858,16 +4930,29 @@ mod tests {
                 }))
                 .await
                 .unwrap_err();
-            let start_flow = host
-                .start_flow(Request::new(StartFlowRequest {
+            let start = |entry| {
+                Request::new(StartFlowRequest {
                     on: far(),
                     worktree: 1,
                     flow_name: None,
                     mode: api::FlowMode::Interactive.into(),
                     harness: api::Harness::ClaudeCode.into(),
-                    entry: Some(api::start_flow_request::Entry::PullRequest(())),
+                    entry: Some(entry),
                     review_skills: None,
-                }))
+                })
+            };
+            for level in ["", "off", "bogus"] {
+                let invalid = host
+                    .start_flow(start(
+                        api::start_flow_request::Entry::PullRequestWithEffort(level.to_owned()),
+                    ))
+                    .await
+                    .unwrap_err();
+                assert_eq!(invalid.code(), Code::InvalidArgument);
+                assert!(invalid.message().contains("effort"), "{invalid}");
+            }
+            let start_flow = host
+                .start_flow(start(api::start_flow_request::Entry::PullRequest(())))
                 .await
                 .unwrap_err();
             let control_flow = host
