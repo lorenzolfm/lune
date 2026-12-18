@@ -1370,11 +1370,14 @@ fn renaming_a_project_from_the_tui_updates_the_sidebar_and_luned() {
     });
 
     window.send(&format!("{MENU}pralpha\r"));
-    eventually("duplicate project name surfaces an error toast", || {
-        (window.shows("─ error ")
-            && window.shows("not renamed: a project is named alpha")
-            && window.shows("already"))
-        .then_some(())
+    eventually("the status bar reports the duplicate project name", || {
+        window
+            .screen()
+            .last()
+            .is_some_and(|bar| {
+                bar.contains("error menu: not renamed: a project is named alpha already")
+            })
+            .then_some(())
     });
     assert!(names().iter().any(|name| name == "delta"));
     assert!(names().iter().any(|name| name == "alpha"));

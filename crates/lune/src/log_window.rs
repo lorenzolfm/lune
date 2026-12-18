@@ -193,7 +193,7 @@ impl LogWindow {
             (self.above, self.below) = (skipped, hidden - skipped);
             self.top = Some(shown[at].mark());
             cadence.age(shown[at].at().system, wall);
-            let lit = Style::new().bg(sidebar::LIT);
+            let lit = Style::new().bg(menu::BOX_HIGHLIGHT);
             let lines: Vec<Line<'static>> = under
                 .into_iter()
                 .skip(skipped)
@@ -235,7 +235,7 @@ impl LogWindow {
             );
             for line in entry {
                 lines.push(if index == at {
-                    line.patch_style(Style::new().bg(sidebar::LIT))
+                    line.patch_style(Style::new().bg(menu::BOX_HIGHLIGHT))
                 } else {
                     line
                 });
@@ -396,6 +396,15 @@ mod tests {
                 row.collect::<String>().trim_end().to_owned()
             })
             .collect()
+    }
+
+    #[test]
+    fn selected_notice_stands_out_from_the_next_entry() {
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buffer = Buffer::empty(area);
+        let _ = LogWindow::default().draw(&mut buffer, area, &notices(), moment(30).system);
+        assert_ne!(buffer[(5, 2)].bg, buffer[(5, 3)].bg);
+        moonlight::assert_buffer_contrast(&buffer, "log entries");
     }
 
     #[test]

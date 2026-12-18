@@ -6,29 +6,22 @@ struct TreeView: View {
     @State private var failed: String?
 
     var body: some View {
-        NavigationStack {
-            MoonList {
-                ForEach(model.machines, id: \.name) {
-                    MachineSection(machine: $0, failed: $failed)
-                }
+        MoonList {
+            ForEach(model.machines, id: \.name) {
+                MachineSection(machine: $0, failed: $failed)
             }
-            .moonlit()
-            .navigationTitle("Tree")
-            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-            .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-            .toolbar {
-                NavigationLink {
-                    MachineView()
-                } label: {
-                    Label("Machines", systemImage: "desktopcomputer")
-                }
+        }
+        .toolbar {
+            NavigationLink {
+                MachineView()
+            } label: {
+                Label("Machines", systemImage: "desktopcomputer")
             }
-            .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
-                Button("OK") {}
-            } message: { why in
-                Text(why)
-            }
+        }
+        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+            Button("OK") {}
+        } message: { why in
+            Text(why)
         }
     }
 
@@ -55,20 +48,23 @@ private struct MachineSection: View {
                     NavigationLink(
                         value: ProjectSeat(machine: machine.name, project: project.tag.id)
                     ) {
-                        HStack {
+                        AdaptiveRowHeader(alignment: .center) {
                             Label {
-                                VStack(alignment: .leading) {
-                                    Text(project.tag.name)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(project.tag.name).font(.headline)
                                     Text(project.missing ? "missing" : project.dir)
                                         .font(.caption)
                                         .foregroundStyle(Palette.mute)
-                                        .lineLimit(1)
-                                        .truncationMode(.head)
                                 }
                             } icon: {
-                                ProjectDot(colour: project.tag.colour)
+                                Image(
+                                    systemName: project.missing
+                                        ? "folder.badge.questionmark" : "folder.fill"
+                                )
+                                .foregroundStyle(Palette.hue(project.tag.colour))
+                                .accessibilityHidden(true)
                             }
-                            Spacer()
+                        } trailing: {
                             if let badge = badgeOf(tally: project.tally, folded: true) {
                                 BadgeMark(badge: badge)
                             }
@@ -83,9 +79,9 @@ private struct MachineSection: View {
                 }
             }
         } header: {
-            HStack {
+            AdaptiveRowHeader(alignment: .center) {
                 Label(machine.name, systemImage: "desktopcomputer")
-                Spacer()
+            } trailing: {
                 if let badge = badgeOf(tally: machine.tally, folded: false) {
                     BadgeMark(badge: badge)
                 }

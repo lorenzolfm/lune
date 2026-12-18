@@ -39,6 +39,7 @@ use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
 use crate::start;
+use crate::term_cli;
 use crate::terminate;
 
 #[derive(Subcommand)]
@@ -131,7 +132,8 @@ pub enum Command {
                  a worktree made of it, as `wt add` does, in the clone wt made that this runs \
                  in. An issue has a branch and a worktree made for it, as a pasted link has, and \
                  an agent started there on it. A pull request has a worktree made of it. Run in \
-                 a terminal of lune's, it takes the lune on that terminal to the worktree"
+                 a terminal of lune's, it takes the lune on that terminal to the worktree \
+                 unless `--ship` is passed"
     )]
     Start {
         #[arg(
@@ -143,7 +145,8 @@ pub enum Command {
         what: String,
         #[arg(
             long,
-            help = "Start a worktree flow on the opened worktree (unattended by default)"
+            help = "Start a worktree flow on the opened worktree without taking focus (unattended \
+                    by default)"
         )]
         ship: bool,
         #[arg(
@@ -167,6 +170,13 @@ pub enum Command {
         harness: Option<start::StartHarness>,
         #[arg(
             long,
+            value_name = "LEVEL",
+            requires = "ship",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
+        #[arg(
+            long,
             value_name = "SKILLS",
             requires = "ship",
             help = "Comma-separated review skills for `--ship` (replaces the review stage's \
@@ -176,14 +186,16 @@ pub enum Command {
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
-                 run /make-illegal-states-unrepresentable and /thermo-nuclear-review unattended, \
-                 then triage their findings and draft comments in /my-voice under lune's state \
-                 directory (nothing is edited, committed, pushed, or posted to GitHub; run in a \
-                 terminal of lune's, it takes the lune on that terminal to the worktree). With \
-                 `--ack`, read its current head commit from GitHub, warn if this worktree is on \
-                 another commit, and post a COMMENT review whose last line is `ACK <sha>` or \
-                 `utACK <sha>` once confirmed. With `--post`, ask first and post the review's \
-                 unposted `comment` findings as one GitHub COMMENT review"
+                 run the built-in review prompts (`correctness-review` and \
+                 `state-invariants-review`, or `[review].skills` from config.toml / `--skills`) \
+                 unattended, then triage their findings (using `[review].voice_skill` when \
+                 configured) under lune's state directory (nothing is edited, committed, pushed, \
+                 or posted to GitHub; run in a terminal of lune's, it takes the lune on that \
+                 terminal to the worktree). With `--ack`, read its current head commit from \
+                 GitHub, warn if this worktree is on another commit, and post a COMMENT review \
+                 whose last line is `ACK <sha>` or `utACK <sha>` once confirmed. With `--post`, \
+                 ask first and post the review's unposted `comment` findings as one GitHub \
+                 COMMENT review"
     )]
     Review {
         #[arg(
@@ -218,7 +230,8 @@ pub enum Command {
             value_name = "SKILLS",
             conflicts_with_all = ["ack", "post"],
             help = "Comma-separated review skills to audit before triage (defaults to \
-                    make-illegal-states-unrepresentable,thermo-nuclear-review)"
+                    `[review].skills` from config.toml, or built-in \
+                    correctness-review,state-invariants-review)"
         )]
         skills: Option<String>,
     },
@@ -316,6 +329,12 @@ pub enum Command {
         interactive: bool,
         #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -615,6 +634,15 @@ pub enum Command {
         )]
         harness: Option<start::StartHarness>,
     },
+    #[command(
+        about = "List, open, split, close, rename, focus, send keys to, or read any terminal \
+                 managed by luned, locally or on a remote machine with `--on`. Exits 5 where no \
+                 luned runs"
+    )]
+    Term {
+        #[command(subcommand)]
+        action: term_cli::Action,
+    },
 }
 
 fn version(spelled: &str) -> Result<HostVersion, String> {
@@ -688,6 +716,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ship,
             flow,
             interactive,
+            effort,
             harness,
             skills,
         } => {
@@ -697,9 +726,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 } else {
                     lune_domain::flows::FlowMode::Unattended
                 };
-                start::Mode::ship(flow.clone(), flow_mode, *harness, skills.as_deref())
-            } else if flow.is_some() || *interactive || skills.is_some() {
-                Err("--flow, --interactive and --skills require --ship".to_owned())
+                start::Mode::ship(
+                    flow.clone(),
+                    flow_mode,
+                    *harness,
+                    skills.as_deref(),
+                    *effort,
+                )
+            } else if flow.is_some() || *interactive || skills.is_some() || effort.is_some() {
+                Err("--flow, --interactive, --skills and --effort require --ship".to_owned())
             } else {
                 Ok(start::Mode::open(*harness))
             };
@@ -749,6 +784,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             prompt,
             flow,
             interactive,
+            effort,
             harness,
             skills,
             timeout_secs,
@@ -761,6 +797,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 prompt: prompt.clone(),
                 flow: flow.clone(),
                 interactive: *interactive,
+                effort: *effort,
                 harness: *harness,
                 skills: skills.clone(),
                 timeout_secs: *timeout_secs,
@@ -769,6 +806,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Term { action } => term_cli::run(action, folder),
         Command::Journal {
             write: Some(journal_cli::Write::Note { text }),
             ..

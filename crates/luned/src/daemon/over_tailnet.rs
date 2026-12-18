@@ -62,6 +62,7 @@ fn served_change(change: Option<&Change>) -> Result<(), UnservedCall> {
         Some(Change::Pull(_)) => unserved_change("Pull"),
         Some(Change::ForgetProject(_)) => unserved_change("ForgetProject"),
         Some(Change::CloseProject(_)) => unserved_change("CloseProject"),
+        Some(Change::RenameByKey(_)) => unserved_change("RenameByKey"),
         Some(Change::Bring(_)) => unserved_change("Bring"),
         Some(Change::ReviveView(_)) => unserved_change("ReviveView"),
     }
@@ -191,6 +192,7 @@ impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+    type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
@@ -376,6 +378,28 @@ impl Daemon for OverTailnet {
         Err(unserved("NoteInput").into())
     }
 
+    async fn open_terminal(
+        &self,
+        _: Request<api::OpenTerminalRequest>,
+    ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+        Err(unserved("OpenTerminal").into())
+    }
+
+    async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("FocusView").into())
+    }
+
+    async fn send_input(&self, _: Request<api::SendInputRequest>) -> Result<Response<()>, Status> {
+        Err(unserved("SendInput").into())
+    }
+
+    async fn dump_terminal(
+        &self,
+        _: Request<api::DumpTerminalRequest>,
+    ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+        Err(unserved("DumpTerminal").into())
+    }
+
     async fn list_work(
         &self,
         request: Request<ListWorkRequest>,
@@ -520,6 +544,13 @@ impl Daemon for OverTailnet {
         _: Request<CloneRepositoryRequest>,
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
         Err(unserved("CloneRepository").into())
+    }
+
+    async fn new_project(
+        &self,
+        _: Request<api::NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        Err(unserved("NewProject").into())
     }
 
     async fn list_contents(
@@ -744,6 +775,10 @@ mod tests {
         }
         let unserved = [
             (
+                "RenameByKey",
+                Some(Change::RenameByKey(change::RenameByKey::default())),
+            ),
+            (
                 "AddProject",
                 Some(Change::AddProject(change::AddProject::default())),
             ),
@@ -754,6 +789,27 @@ mod tests {
             ("Start", Some(Change::Start(change::Start::default()))),
             ("Join", Some(Change::Join(change::Join::default()))),
             ("Pull", Some(Change::Pull(change::Pull::default()))),
+            (
+                "Start",
+                Some(Change::Start(change::Start {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Join",
+                Some(Change::Join(change::Join {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Pull",
+                Some(Change::Pull(change::Pull {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
             (
                 "ForgetProject",
                 Some(Change::ForgetProject(change::ForgetProject::default())),
@@ -919,6 +975,34 @@ mod tests {
             let mut device = DaemonClient::new(channel);
             let refused = [
                 ("Info", device.info(()).await.map(drop)),
+                (
+                    "OpenTerminal",
+                    device
+                        .open_terminal(api::OpenTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "FocusView",
+                    device
+                        .focus_view(api::FocusViewRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "SendInput",
+                    device
+                        .send_input(api::SendInputRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "DumpTerminal",
+                    device
+                        .dump_terminal(api::DumpTerminalRequest::default())
+                        .await
+                        .map(drop),
+                ),
                 ("ListAgents", device.list_agents(()).await.map(drop)),
                 (
                     "ListSkills",
@@ -959,6 +1043,13 @@ mod tests {
                     "CloneRepository",
                     device
                         .clone_repository(api::CloneRepositoryRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "NewProject",
+                    device
+                        .new_project(api::NewProjectRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1340,6 +1431,7 @@ mod tests {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+            type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
@@ -1528,6 +1620,30 @@ mod tests {
             ) -> Result<Response<()>, Status> {
                 Err(Status::unimplemented("unused"))
             }
+            async fn open_terminal(
+                &self,
+                _: Request<api::OpenTerminalRequest>,
+            ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn focus_view(
+                &self,
+                _: Request<api::FocusViewRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn send_input(
+                &self,
+                _: Request<api::SendInputRequest>,
+            ) -> Result<Response<()>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn dump_terminal(
+                &self,
+                _: Request<api::DumpTerminalRequest>,
+            ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
             async fn list_work(
                 &self,
                 _: Request<ListWorkRequest>,
@@ -1640,6 +1756,12 @@ mod tests {
                 &self,
                 _: Request<CloneRepositoryRequest>,
             ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn new_project(
+                &self,
+                _: Request<api::NewProjectRequest>,
+            ) -> Result<Response<Self::NewProjectStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_contents(

@@ -3,6 +3,7 @@ import SwiftUI
 
 struct MachineView: View {
     @Environment(Luned.self) private var luned
+    @Environment(SensoryBus.self) private var sensory
     @State private var typed = ""
     @State private var refused: String?
 
@@ -29,6 +30,7 @@ struct MachineView: View {
                                 .disabled(luned.reaches.last?.id == reach.id)
                                 Button("Remove", systemImage: "trash", role: .destructive) {
                                     luned.remove(reach.host)
+                                    sensory.fire(.warning)
                                 }
                             } label: {
                                 Image(systemName: "ellipsis.circle")
@@ -38,8 +40,12 @@ struct MachineView: View {
                         }
                     }
                     .onDelete { offsets in
-                        for host in offsets.map({ luned.hosts[$0] }) {
+                        let hosts = offsets.map { luned.hosts[$0] }
+                        for host in hosts {
                             luned.remove(host)
+                        }
+                        if !hosts.isEmpty {
+                            sensory.fire(.warning)
                         }
                     }
                     .onMove { moved, before in
@@ -57,7 +63,7 @@ struct MachineView: View {
                 Button("Watch", action: add)
                     .disabled(typed.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let refused {
-                    Text(refused).foregroundStyle(Palette.red)
+                    ErrorNotice(refused)
                 }
             } header: {
                 Text("Add a machine")
@@ -97,8 +103,10 @@ struct MachineView: View {
             try luned.add(typed)
             typed = ""
             refused = nil
+            sensory.fire(.success)
         } catch {
             refused = reason(error)
+            sensory.fire(.error)
         }
     }
 }
@@ -119,7 +127,7 @@ struct ReachWords: View {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                Text(explained.summary).foregroundStyle(Palette.red)
+                ErrorNotice(explained.summary)
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)
@@ -143,10 +151,10 @@ struct MachineChip: View {
         Label(name, systemImage: "desktopcomputer")
             .labelStyle(.titleAndIcon)
             .font(.caption)
-            .foregroundStyle(Palette.mute)
+            .foregroundStyle(Palette.textOnLifted)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Palette.lifted, in: Capsule())
-            .fixedSize()
+            .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 8))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

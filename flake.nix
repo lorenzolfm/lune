@@ -84,9 +84,9 @@
           hash = "sha256-VkLyG0Y3V8ugEl2emA7Zpe0StQnwqu8Ay2xMQWr8Kn8=";
           ghosttyRev = "108cacb17ed8990840cd14abfce43d8ed8503ca1";
         };
-        "git+https://github.com/lorenzolfm/wt?rev=b73f7d36d8f6f6c9301da9568de82ec8bd917cce#b73f7d36d8f6f6c9301da9568de82ec8bd917cce" =
+        "git+https://github.com/lorenzolfm/wt?rev=fe96448fa53bedc3d46fe804318a66dbba5461df#fe96448fa53bedc3d46fe804318a66dbba5461df" =
           {
-            hash = "sha256-KYTyp97dAhus2mzuvsvX4JbRilIbucNIBe7xR2xf+BE=";
+            hash = "sha256-zacix0HnmL5zm+NSgonpFEaKAQU9A+JYshLjGTb53vE=";
           };
       };
       gitHashes = builtins.mapAttrs (_: dep: dep.hash) gitDeps;
@@ -127,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
@@ -219,6 +219,8 @@
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
             ./skills/lune-orchestrator/SKILL.md
+            ./skills/correctness-review/SKILL.md
+            ./skills/state-invariants-review/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -909,6 +911,26 @@
                 failures = import ./nix/ios-inputs.nix { root = ./.; };
               in
               markerCheck "lune-ios-inputs" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
+            code-markdown =
+              let
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
+              in
+              markerCheck "lune-code-markdown" { } (
                 if failures == [ ] then
                   ''touch "$out"''
                 else

@@ -592,6 +592,17 @@ pub struct Wakes {
     pub projects: SyncSender<()>,
 }
 
+impl Wakes {
+    fn dirs_changed(&self, before: &FollowDirs, after: &FollowDirs) {
+        if !after.is_subset(before) {
+            wake(&self.git);
+        }
+        if !before.is_subset(after) {
+            wake(&self.github);
+        }
+    }
+}
+
 const COMMANDS_MAX: usize = 64;
 
 const WAITING_MAX: usize = 256;
@@ -1121,9 +1132,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(now.len() <= VIEWS_MAX);
                 let before = known.dirs();
                 known.terminals = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_projects_and_views();
             }
             Command::GitStatus {
@@ -1193,9 +1202,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.projects = projects;
                 known.revision = revision;
                 journal::places(known.places());
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 if known.watched_projects() != before_projects {
                     wake(&wakes.projects);
                 }
@@ -1205,9 +1212,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             Command::Missing(now) => {
                 let before = known.dirs();
                 known.missing = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 known.update_missing();
             }
             Command::Listed(now) if now == known.listed => known.retry_flows_if_owed(),
@@ -4967,6 +4972,7 @@ osc_7501_app = "opencode"
             remote_port: lune_protocol::forwards::Port::new(3000).unwrap(),
             process_name: None,
             terminal: None,
+            health: crate::forwards::ForwardHealth::Healthy,
         };
         core.send(Command::Forwards(ForwardsSnapshot::new(
             ForwardsRevision::new(2).unwrap(),
@@ -4999,9 +5005,10 @@ osc_7501_app = "opencode"
         use lune_protocol::git::{Changes, Head, Upstream};
 
         let wake = || mpsc::sync_channel(4).0;
+        let (github, heard_github) = mpsc::sync_channel(4);
         let core = start(Wakes {
             git: wake(),
-            github: wake(),
+            github,
             projects: wake(),
         })
         .unwrap();
@@ -5068,6 +5075,7 @@ osc_7501_app = "opencode"
         assert!(after_first_version.seq() > before.version().seq());
         let after_first = ask(&core, Command::HostLocal).unwrap();
         assert_eq!(after_first.version(), after_first_version);
+        assert_eq!(heard_github.try_iter().count(), 1);
         assert!(!Arc::ptr_eq(
             &before.local.git_statuses,
             &after_first.local.git_statuses
@@ -5180,6 +5188,15 @@ osc_7501_app = "opencode"
             })
             .collect();
         assert_eq!(retried, vec![second_rev]);
+        assert_eq!(heard_github.try_iter().count(), 0);
+
+        core.send(Command::Projects {
+            projects: Ok(Projects::default()),
+            revision: second_rev.next(),
+        })
+        .unwrap();
+        assert!(ask(&core, Command::Branches).unwrap().is_empty());
+        assert_eq!(heard_github.try_iter().count(), 1, "the branch was removed");
     }
 
     #[test]
