@@ -7,7 +7,7 @@ use lune_protocol::telemetry::AgentUsage;
 
 use crate::core::tailnet_name;
 use crate::marks::{self, Tally, Visited, Visits};
-use crate::model::{Agent, At, Harness, Held, Machine, Model, Reached, Seated, Telling};
+use crate::model::{Agent, At, Harness, Held, Machine, Model, Need, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
 pub const MACHINES_MAX: usize = 16;
@@ -24,6 +24,7 @@ struct Route<'a> {
     id: Option<MachineId>,
     machine: Machine,
     agents: &'a [Agent],
+    needs: &'a [Need],
     usage: &'a [(Harness, AgentUsage)],
 }
 
@@ -42,6 +43,7 @@ impl<'a> Route<'a> {
                     tally: Tally::default(),
                 },
                 agents: &[],
+                needs: &[],
                 usage: &[],
             };
         };
@@ -57,6 +59,7 @@ impl<'a> Route<'a> {
                 ..own.machine.clone()
             },
             agents: &own.agents,
+            needs: &own.needs,
             usage: &own.usage,
         }
     }
@@ -73,6 +76,7 @@ impl<'a> Route<'a> {
                 ..far.machine.clone()
             },
             agents: &far.agents,
+            needs: &far.needs,
             usage: &far.usage,
         }
     }
@@ -291,12 +295,14 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
     let visited = Visited::of(visits);
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
+    let mut needs = Vec::new();
     let mut usage = Vec::new();
     for (name, route) in names.iter().zip(shown) {
         let machine = route.machine.clone().shown_as(name);
         machines.push(marks::read_machine(machine, &visited));
         let agents = route.agents.iter().map(|agent| agent.on_machine(name));
         inbox.extend(agents.map(|agent| marks::read_agent(agent, &visited)));
+        needs.extend(route.needs.iter().map(|need| need.on_machine(name)));
         usage.extend(
             route
                 .usage
@@ -304,7 +310,7 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
                 .map(|(harness, reading)| (*harness, reading)),
         );
     }
-    Model::assemble(machines, inbox, &usage)
+    Model::assemble(machines, inbox, needs, &usage)
 }
 
 #[cfg(test)]
@@ -345,6 +351,7 @@ mod tests {
                 .iter()
                 .map(|&(agent_name, since)| agent(&name, agent_name, since))
                 .collect(),
+            needs: Vec::new(),
             usage: Vec::new(),
             machine: Machine {
                 name,

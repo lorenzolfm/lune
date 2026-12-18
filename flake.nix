@@ -84,9 +84,9 @@
           hash = "sha256-VkLyG0Y3V8ugEl2emA7Zpe0StQnwqu8Ay2xMQWr8Kn8=";
           ghosttyRev = "108cacb17ed8990840cd14abfce43d8ed8503ca1";
         };
-        "git+https://github.com/lorenzolfm/wt?rev=b73f7d36d8f6f6c9301da9568de82ec8bd917cce#b73f7d36d8f6f6c9301da9568de82ec8bd917cce" =
+        "git+https://github.com/lorenzolfm/wt?rev=fe96448fa53bedc3d46fe804318a66dbba5461df#fe96448fa53bedc3d46fe804318a66dbba5461df" =
           {
-            hash = "sha256-KYTyp97dAhus2mzuvsvX4JbRilIbucNIBe7xR2xf+BE=";
+            hash = "sha256-zacix0HnmL5zm+NSgonpFEaKAQU9A+JYshLjGTb53vE=";
           };
       };
       gitHashes = builtins.mapAttrs (_: dep: dep.hash) gitDeps;

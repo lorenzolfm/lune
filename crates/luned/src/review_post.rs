@@ -2789,7 +2789,7 @@ mod tests {
 
         let mut with_pending = report;
         with_pending
-            .begin_post(vec![FindingId::parse("f1").unwrap()])
+            .begin_post_items(vec![FindingId::parse("f1").unwrap()], Vec::new())
             .unwrap();
         write_review_report(&review_path, &with_pending).unwrap();
         let blocked = post_at(
