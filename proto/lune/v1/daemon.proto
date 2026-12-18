@@ -19,6 +19,7 @@ service Daemon {
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
   rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
+  rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
@@ -182,6 +183,7 @@ message CloneRepositoryRequest {
   On on = 1;
   string owner = 2;
   string name = 3;
+  Opens opens = 4;
 }
 
 message CloneRepositoryResponse {
@@ -189,6 +191,16 @@ message CloneRepositoryResponse {
     uint64 worktree = 1;
     uint64 project = 2;
   }
+}
+
+message NewProjectRequest {
+  On on = 1;
+  string name = 2;
+  Opens opens = 3;
+}
+
+message NewProjectResponse {
+  uint64 worktree = 1;
 }
 
 message ListContentsRequest {

@@ -9302,6 +9302,56 @@ mod tests {
     }
 
     #[test]
+    fn poll_jobs_batch_linked_worktrees_sharing_one_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let main_path = root.path().join("main");
+        std::fs::create_dir(&main_path).unwrap();
+        crate::git::scratch(&main_path, &["init", "-q", "-b", "main"]).unwrap();
+        crate::git::scratch(&main_path, &["config", "user.email", "test@example.com"]).unwrap();
+        crate::git::scratch(&main_path, &["config", "user.name", "Test User"]).unwrap();
+        crate::git::scratch(
+            &main_path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/linked-worktrees.git",
+            ],
+        )
+        .unwrap();
+        crate::git::scratch(&main_path, &["commit", "-q", "--allow-empty", "-m", "init"]).unwrap();
+        let wt_path = root.path().join("wt-1");
+        crate::git::scratch(
+            &main_path,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature-1",
+                wt_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let task = |id, path: &std::path::Path| BatchPollTask {
+            worktree: wt(id),
+            generation: NonZeroU64::new(id).unwrap(),
+            dir: Dir::parse(path.to_str().unwrap()).unwrap(),
+            max_age: Duration::from_secs(id),
+        };
+        let jobs = pr_poll_jobs(vec![task(1, &main_path), task(2, &wt_path)]);
+        assert_eq!(jobs.len(), 1);
+        match &jobs[0] {
+            PollJob::Batch(repo, tasks) => {
+                assert_eq!(repo.owner(), "example");
+                assert_eq!(repo.name(), "linked-worktrees");
+                assert_eq!(tasks.len(), 2);
+            }
+            PollJob::Individual(_) => panic!("linked worktrees must batch together"),
+        }
+    }
+
+    #[test]
     fn independent_polls_make_progress_within_the_worker_budget() {
         let active = Arc::new(AtomicUsize::new(WORKERS_MAX - 2));
         let slot = try_acquire_worker(&active).unwrap();

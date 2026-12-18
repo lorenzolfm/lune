@@ -47,6 +47,78 @@ private struct AgentSection: Hashable {
     }
 }
 
+struct NeedRow: View {
+    let need: Need
+    @Binding var failed: String?
+    @Environment(Luned.self) private var luned
+    @State private var resolving = false
+
+    var body: some View {
+        Group {
+            if let terminal = need.terminal {
+                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
+                    row
+                }
+            } else {
+                row
+            }
+        }
+        .swipeActions {
+            Button("Mark done") {
+                resolve()
+            }
+            .tint(Palette.accent)
+            .disabled(resolving)
+        }
+    }
+
+    private var title: String {
+        need.project == "main" ? "Main orchestrator" : "\(need.project) · Orchestrator"
+    }
+
+    private var row: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AdaptiveRowHeader {
+                Text(need.project)
+                    .font(.headline)
+                    .foregroundStyle(Palette.accent)
+            } trailing: {
+                if let since = need.since {
+                    Text(since, style: .relative)
+                        .font(.caption)
+                        .foregroundStyle(Palette.mute)
+                        .monospacedDigit()
+                }
+            }
+            HStack {
+                MachineChip(name: need.machine)
+                Text("need \(need.id)")
+            }
+            .font(.caption)
+            .foregroundStyle(Palette.mute)
+            Text(need.what)
+                .font(.subheadline)
+                .foregroundStyle(Palette.text)
+            Text("Do: \(need.action)")
+                .font(.subheadline)
+                .foregroundStyle(Palette.mute)
+        }
+    }
+
+    private func resolve() {
+        guard !resolving else { return }
+        resolving = true
+        Task {
+            do {
+                try await luned.needDone(need)
+            } catch {
+                failed = reason(error)
+            }
+            resolving = false
+        }
+    }
+}
+
 struct ProjectSections<Row: View>: View {
     let agents: [Agent]
     @ViewBuilder let row: (Agent) -> Row
