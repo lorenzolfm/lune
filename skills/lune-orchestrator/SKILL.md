@@ -49,6 +49,13 @@ did not heal.
 - A pause of lune's own (luned restarted, a step timed out, flaky CI): run the
   `next:` control, as `lune flow resume --dir <worktree>` or `lune flow retry
   --dir <worktree>`.
+- A step that ran out of its agent's quota (`detail:` ends `out of quota`):
+  switch the flow to an agent with quota left, as `lune flow retry --dir
+  <worktree> --harness <claude|codex|pi|agy>`. It reruns the same step there,
+  briefed with where the last one stopped, and keeps the stage, pull request
+  and counters. `lune flow retry --harness claude --from agy` (or `--project
+  <name>`) switches every such flow at once; running ones switch at their next
+  step.
 - A pause that comes back with the same detail after a resume: another resume
   won't fix it. Take it over with `lune flow takeover --dir <worktree>` and fix
   it in that worktree, or file the problem as a new issue and ship that.

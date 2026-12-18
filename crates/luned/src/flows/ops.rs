@@ -6019,6 +6019,7 @@ mod tests {
         .text(
             FlowHarness::ClaudeCode,
             lune_domain::flows::FlowPolicy::default_policy().step_limits(),
+            None,
             || UNIX_EPOCH,
         )
         .unwrap();

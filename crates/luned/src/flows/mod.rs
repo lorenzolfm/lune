@@ -22,12 +22,12 @@ use lune_domain::flows::{
     AgentStage, Alerted, AuditOutcome, BatchMember, BatchStackOutcome, Effort, FLOW_NAME_DEFAULT,
     FLOW_NAME_FIX, FLOW_NAME_REVIEW, FLOWS_MAX, FlowBadgeKind, FlowControl, FlowEffect, FlowEntry,
     FlowEvent, FlowMode, FlowPhase, FlowPolicy, FlowRegistry, FlowRun, FlowSpec, FlowStatus,
-    FlowSummary, GitHubLimit, GitOid, LateView, MergeMethod, MergeOutcome, PR_INDEX_SECS_MAX,
-    PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason, RemoteHeadOutcome,
-    ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills, ReviewStage, STEP_STAMP_ENV,
-    SessionId, ShipReviewSkills, StackedMember, StepFailure, StepLimits, StepLimitsUpdate,
-    StepPromptText, StepSaid, StepStamp, TakeOverConfirmed, TakeOverOpens, TerminalExit,
-    UnattendedStage, review_stages_for, step_and_skill,
+    FlowSummary, GitHubLimit, GitOid, Handoff, HarnessSwitch, LateView, MergeMethod, MergeOutcome,
+    PR_INDEX_SECS_MAX, PR_UNKNOWN_GAP_SECS_MAX, PR_UNKNOWN_SNAPSHOTS_MIN, PauseReason,
+    RemoteHeadOutcome, ReportStepEffect, ReviewContext, ReviewFixContext, ReviewSkills,
+    ReviewStage, STEP_STAMP_ENV, SessionId, ShipReviewSkills, StackedMember, StepFailure,
+    StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
+    TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
 };
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
@@ -234,6 +234,13 @@ pub enum Command {
         folder: Rooted,
         update: StepLimitsUpdate,
         answer: oneshot::Sender<Result<api::FlowSummary, String>>,
+    },
+    Switch {
+        worktree: WorktreeId,
+        folder: Option<Rooted>,
+        to: FlowHarness,
+        then: FlowControl,
+        answer: oneshot::Sender<Result<Option<api::FlowSummary>, String>>,
     },
     ReportStep {
         worktree: WorktreeId,
@@ -484,6 +491,28 @@ pub fn control(
     unreachable!("second takeover attempt always carries resolved agy auth")
 }
 
+pub fn switch(
+    flows: &SyncSender<Command>,
+    worktree: WorktreeId,
+    folder: Option<&Rooted>,
+    to: FlowHarness,
+    then: FlowControl,
+) -> Result<Result<Option<api::FlowSummary>, String>, Unreached> {
+    if !matches!(then, FlowControl::Resume | FlowControl::RetryStep) {
+        return Ok(Err(format!(
+            "a flow switches harness with Resume or Retry step, not {}",
+            then.label()
+        )));
+    }
+    ask(flows, |answer| Command::Switch {
+        worktree,
+        folder: folder.cloned(),
+        to,
+        then,
+        answer,
+    })
+}
+
 #[must_use]
 pub(crate) fn open() -> Loaded {
     let (store, warning) = FlowStore::open();
@@ -546,10 +575,16 @@ pub(crate) fn start(
 fn pi_sessions_kept(registry: &FlowRegistry) -> Vec<PathBuf> {
     registry
         .iter()
-        .filter(|(_, run)| run.harness() == FlowHarness::Pi)
         .flat_map(|(_, run)| {
-            let past = run.past_steps().iter().map(|step| &step.session_id);
-            run.resume_session().into_iter().chain(past)
+            let held = run
+                .resume_session()
+                .filter(|_| run.harness() == FlowHarness::Pi);
+            let past = run
+                .past_steps()
+                .iter()
+                .filter(|step| step.ran_on(run.harness()) == FlowHarness::Pi)
+                .map(|step| &step.session_id);
+            held.into_iter().chain(past)
         })
         .map(|session| PathBuf::from(session.as_str()))
         .collect()
@@ -1023,6 +1058,7 @@ struct UnattendedStep {
     opening: Opening,
     work: StepWork,
     limits: StepLimits,
+    handoff: Option<Handoff>,
 }
 
 enum StepWork {
@@ -1075,8 +1111,13 @@ impl StepPrompt {
         self,
         harness: FlowHarness,
         limits: StepLimits,
+        handoff: Option<&Handoff>,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<StepPromptText, String> {
+        assert!(
+            handoff.is_none() || !matches!(self, StepPrompt::Continue(_)),
+            "a handoff briefs a fresh step, never a resumed session"
+        );
         let (raw, run) = match self {
             StepPrompt::ShipStage { dir, stage, pr_url } => {
                 let prompt = ops::stage_prompt(&dir, harness, &stage, pr_url.as_ref())?;
@@ -1121,6 +1162,12 @@ impl StepPrompt {
                 StepPromptText::parse(prompt)?,
                 ops::StepLimitsRun::Continued,
             ),
+        };
+        let raw = match handoff {
+            Some(handoff) => {
+                StepPromptText::parse(format!("{}\n\n{}", handoff.lead(), raw.as_str()))?
+            }
+            None => raw,
         };
         let with_report = ops::with_report_instruction(raw.as_str())?;
         let window = ops::StepClockWindow::of(now(), limits.timeout);
@@ -2086,6 +2133,98 @@ impl Actor {
         })
     }
 
+    fn applied_switch(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        then: FlowControl,
+        worker_tx: &SyncSender<WorkerDone>,
+    ) -> Result<Option<api::FlowSummary>, String> {
+        self.read_session_file_for(worktree);
+        let Some(run) = self.registry.get(worktree) else {
+            return Err("worktree has no active flow".to_owned());
+        };
+        let paused = matches!(run.phase(), FlowPhase::Paused(_));
+        let taken_over = match run.phase() {
+            FlowPhase::Paused(paused) if run.is_ship() && paused.holds_paused_view() => {
+                run.active_view()
+            }
+            _ => None,
+        };
+        if paused && self.opens_a_step(worktree) {
+            return Err(STEP_OPENING_REFUSAL.to_owned());
+        }
+        if paused
+            && let Some(view) = run.active_view()
+            && self.step_running(view)
+        {
+            return Err(format!(
+                "the step in view {view} is still running; wait for it to end, or abort the flow"
+            ));
+        }
+        let before = run.phase().clone();
+        let noted_switch = self.noted(worktree, Kind::FlowSwitched);
+        let noted_control = control_kind(then).map(|kind| self.noted(worktree, kind));
+        let switched = self
+            .registry
+            .switch_harness(worktree, to, then, unix_now_secs())?;
+        self.dirty = true;
+        let after = self.registry.get(worktree);
+        let moved = after.is_none_or(|run| *run.phase() != before);
+        if let Some(view) = taken_over
+            && after.and_then(FlowRun::active_view) != Some(view)
+        {
+            self.layouts
+                .send(layouts::Command::ReleaseFlowView(view))
+                .unwrap_or_else(|_| {
+                    log::say(&format!(
+                        "flow view {view} could not be released: layouts stopped"
+                    ));
+                });
+        }
+        if moved {
+            self.bump_generation(worktree);
+        }
+        let switch_said = match switched.switch {
+            HarnessSwitch::Kept => format!("stays on {}", to.program()),
+            HarnessSwitch::Now { from } => {
+                format!("switched from {} to {}", from.program(), to.program())
+            }
+            HarnessSwitch::AtNextStep { from } => format!(
+                "switches from {} to {} at its next step",
+                from.program(),
+                to.program()
+            ),
+        };
+        self.say_noted(worktree, &switch_said, noted_switch.detail(&switch_said));
+        self.bump_for_cross_worktree_effects(Some(worktree), &switched.effects);
+        self.control_failure = None;
+        self.dispatch_with_take_over_auth(switched.effects, None, worker_tx);
+        if let Some(why) = self.control_failure.take() {
+            self.say(worktree, &format!("{}: {why}", then.label()));
+            self.settle_ended(worktree);
+            self.flush_dirty();
+            return Err(why);
+        }
+        if switched.controlled {
+            let now = match self.registry.summary(worktree) {
+                Some(summary) => summary.badge,
+                None => "the flow is gone".to_owned(),
+            };
+            let said = format!("{} on {} — {now}", then.label(), to.program());
+            match noted_control {
+                Some(noted) => self.say_noted(worktree, &said, noted.detail(&now)),
+                None => self.say(worktree, &said),
+            }
+        }
+        self.settle_ended(worktree);
+        self.flush_dirty();
+        Ok(self
+            .registry
+            .summary(worktree)
+            .map(|summary| summary_to_api(&summary)))
+    }
+
     fn applied_control(
         &mut self,
         worktree: WorktreeId,
@@ -2511,6 +2650,25 @@ impl Actor {
                     Some(Seen::Known) | None => self.control_request(worktree, request, worker_tx),
                 };
                 let _ = answer.send(outcome);
+            }
+            Command::Switch {
+                worktree,
+                folder,
+                to,
+                then,
+                answer,
+            } => {
+                let result = match folder.map(|folder| self.saw(worktree, folder)) {
+                    Some(Seen::Gone) => Err(unknown_worktree(worktree)),
+                    Some(Seen::Known) | None => self.applied_switch(worktree, to, then, worker_tx),
+                };
+                if let Err(why) = &result {
+                    self.say(
+                        worktree,
+                        &format!("Switch to {} refused: {why}", to.program()),
+                    );
+                }
+                let _caller_dropped = answer.send(result);
             }
             Command::SetLimits {
                 worktree,
@@ -3474,6 +3632,7 @@ impl Actor {
                 stage,
                 limits,
                 resume,
+                handoff,
                 replaces,
             } => {
                 let work = if let Some(resume) = resume {
@@ -3580,6 +3739,7 @@ impl Actor {
                     },
                     work,
                     limits,
+                    handoff,
                 };
                 self.open_unattended_step(worktree, step, worker_tx)
             }
@@ -3612,6 +3772,7 @@ impl Actor {
                         },
                         work,
                         limits,
+                        handoff: None,
                     },
                     worker_tx,
                 )
@@ -4795,6 +4956,7 @@ impl Actor {
             opening,
             work,
             limits,
+            handoff,
         } = plan;
         let harness = opening.harness;
         let access = match &work {
@@ -4888,12 +5050,16 @@ impl Actor {
             ),
             None => format!(
                 "step {} opens: lune _step runs {} until it prints nothing for {}s, for at \
-                 most {}s; {} keeps what it prints",
+                 most {}s; {} keeps what it prints{}",
                 opening.view_name,
                 harness.program(),
                 limits.idle.secs(),
                 limits.timeout.secs(),
-                files.output.display()
+                files.output.display(),
+                handoff.as_ref().map_or_else(String::new, |handoff| format!(
+                    "; it picks up where a step on {} stopped",
+                    handoff.from().program()
+                ))
             ),
         };
         let noted = self
@@ -4931,7 +5097,7 @@ impl Actor {
         let effort = self.current_effort(worktree);
         let stop = files.stop.clone();
         let argv = move || -> Result<Argv, String> {
-            let prompt = prompt.text(harness, limits, SystemTime::now)?;
+            let prompt = prompt.text(harness, limits, handoff.as_ref(), SystemTime::now)?;
             ops::write_step_prompt(&files.prompt, &prompt)?;
             ops::unattended_step_argv(
                 &lune_bin,
@@ -5584,6 +5750,9 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
         flow_name: summary.flow_name.as_str().to_owned(),
         mode: summary.mode.to_api().into(),
         harness: summary.harness.harness().to_api().into(),
+        harness_next: summary
+            .harness_next
+            .map(|next| next.harness().to_api().into()),
         effort: summary.effort.map(|level| level.as_str().to_owned()),
         step_number: summary.step.number(),
         step_total: summary.step.total(),
@@ -5606,6 +5775,7 @@ pub fn summary_to_api(summary: &FlowSummary) -> api::FlowSummary {
             .map(|step| api::FlowPastStep {
                 name: step.name.as_str().to_owned(),
                 session_id: step.session_id.as_str().to_owned(),
+                harness: Some(step.ran_on(summary.harness).harness().to_api().into()),
             })
             .collect(),
         stage_skill: summary
@@ -7867,6 +8037,80 @@ mod tests {
     }
 
     #[test]
+    fn switching_a_failed_flow_s_harness_reopens_its_step_fresh_there_with_a_brief() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let step_view = h.open_the_step();
+        let _first = lune_waits::heard("the first step opens", &h.opened_argv);
+        h.capture_a_session(step_view);
+        let failure = h.actor.failure_files.get(&wt(1)).cloned().unwrap();
+        fs::create_dir_all(failure.parent().unwrap()).unwrap();
+        fs::write(
+            &failure,
+            StepFailure::Said(StepSaid::folded("Individual quota reached")).encoded(),
+        )
+        .unwrap();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(1),
+            },
+            &h.worker_tx,
+        );
+        assert!(matches!(h.phase(), FlowPhase::Paused(_)));
+
+        let summary = h
+            .actor
+            .applied_switch(wt(1), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.harness, i32::from(api::Harness::Codex));
+        assert_eq!(summary.harness_next, None);
+        assert_eq!(
+            summary.past_steps,
+            [api::FlowPastStep {
+                name: "review".to_owned(),
+                session_id: "s1".to_owned(),
+                harness: Some(api::Harness::ClaudeCode.into()),
+            }]
+        );
+        let _switched_view = h.open_the_step();
+        let argv = lune_waits::heard("the switched step opens", &h.opened_argv);
+        let words = argv.words();
+        assert!(words.contains(&"codex".to_owned()), "{words:?}");
+        assert!(!words.contains(&"s1".to_owned()), "{words:?}");
+        let run_dir = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--run-dir").then_some(pair[1].as_str()))
+            .expect("step argv has --run-dir");
+        let stamp = words
+            .windows(2)
+            .find_map(|pair| (pair[0] == "--stamp").then_some(pair[1].as_str()))
+            .expect("step argv has --stamp");
+        let stamp = StepStamp::parse(stamp).unwrap();
+        let prompt_path = ops::StepFiles::in_run_dir(Path::new(run_dir), &stamp, false).prompt;
+        let prompt = fs::read_to_string(prompt_path).unwrap();
+        assert!(
+            prompt.starts_with("You pick up a step that already ran on another agent"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Individual quota reached"), "{prompt}");
+        assert!(
+            prompt.contains("Fix the findings you agree with cleanly"),
+            "the stage's own prompt follows the brief: {prompt}"
+        );
+
+        let reloaded = FlowStore::at(h.folder.path()).load().unwrap();
+        assert_eq!(reloaded.get(wt(1)).unwrap().harness(), FlowHarness::Codex);
+
+        let refused =
+            h.actor
+                .applied_switch(wt(9), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx);
+        assert_eq!(refused, Err("worktree has no active flow".to_owned()));
+    }
+
+    #[test]
     fn resuming_a_flow_after_a_hand_rebase_pushes_with_lease_and_stops_on_stale_lease() {
         use crate::git;
 
@@ -8229,17 +8473,17 @@ mod tests {
         let started = UNIX_EPOCH + Duration::from_secs(1_793_282_592);
 
         let empty = StepPrompt::Helper("   \n\t ".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(empty.contains("empty"), "{empty}");
 
         let huge = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX + 1))
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(huge.contains("exceeds"), "{huge}");
 
         let nul = StepPrompt::Helper("hi\0there".to_owned())
-            .text(FlowHarness::ClaudeCode, limits, || started)
+            .text(FlowHarness::ClaudeCode, limits, None, || started)
             .unwrap_err();
         assert!(nul.contains("NUL"), "{nul}");
     }
@@ -8403,7 +8647,7 @@ mod tests {
             stage: ReviewStage::Audit(illegal),
             audits: audits.clone(),
         }
-        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .text(FlowHarness::ClaudeCode, non_default, None, || started)
         .unwrap();
         let triage_prompt = StepPrompt::ReviewStage {
             dir,
@@ -8411,16 +8655,16 @@ mod tests {
             stage: ReviewStage::Triage,
             audits,
         }
-        .text(FlowHarness::ClaudeCode, non_default, || started)
+        .text(FlowHarness::ClaudeCode, non_default, None, || started)
         .unwrap();
         let rebase_prompt = StepPrompt::Helper("Resolve rebase conflicts.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
         let fix_checks_prompt = StepPrompt::Helper("Fix failing CI checks.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
         let continue_helper_prompt = StepPrompt::Continue("Continue fixing CI.".to_owned())
-            .text(FlowHarness::ClaudeCode, non_default, || started)
+            .text(FlowHarness::ClaudeCode, non_default, None, || started)
             .unwrap();
 
         for prompt in [
@@ -8445,7 +8689,7 @@ mod tests {
         );
 
         let oversized = StepPrompt::Helper("x".repeat(lune_domain::flows::STEP_PROMPT_BYTES_MAX))
-            .text(FlowHarness::ClaudeCode, non_default, || started);
+            .text(FlowHarness::ClaudeCode, non_default, None, || started);
         let err = oversized.unwrap_err();
         assert!(err.contains("exceeds"), "{err}");
     }
@@ -8483,7 +8727,7 @@ mod tests {
                 StepPrompt::Continue("continue work".to_owned()),
             ];
             for step in steps {
-                let prompt = step.text(harness, limits, || started).unwrap();
+                let prompt = step.text(harness, limits, None, || started).unwrap();
                 for instruction in [
                     "lune flow report",
                     "prevents you from completing this step's work",

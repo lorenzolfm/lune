@@ -1835,6 +1835,7 @@ message FlowSummary {
   bool landing = 30;
   optional uint64 since_secs = 31;
   optional string effort = 33;
+  optional Harness harness_next = 34;
   reserved 9, 10, 17, 18, 26;
   reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
@@ -1842,6 +1843,7 @@ message FlowSummary {
 message FlowPastStep {
   string name = 1;
   string session_id = 2;
+  optional Harness harness = 3;
 }
 
 message ReviewSkillSelection {
@@ -1895,6 +1897,7 @@ message ControlFlowRequest {
   On on = 1;
   fixed64 worktree = 2;
   FlowControl control = 3;
+  optional Harness harness = 4;
 }
 
 message SetFlowLimitsRequest {
