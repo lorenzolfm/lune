@@ -640,6 +640,7 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt as _;
     use std::time::{Duration, SystemTime};
 
     use lune_domain::projects::Cwd;
@@ -922,14 +923,20 @@ mod tests {
         let mut files = super::AgentFiles::new(scratch.path(), Some(pi));
         assert!(!files.scan().1);
         let original = std::fs::read(&path).unwrap();
-        let modified = path.metadata().unwrap().modified().unwrap();
+        let before = path.metadata().unwrap();
+        let modified = before.modified().unwrap();
+        let before_ctime = (before.ctime(), before.ctime_nsec());
         let mut edited = original.clone();
         edited[0] ^= 1;
-        std::fs::write(&path, edited).unwrap();
-        std::fs::File::open(&path)
-            .unwrap()
-            .set_modified(modified)
-            .unwrap();
+        lune_waits::eventually("the filesystem ctime advances past installation", || {
+            std::fs::write(&path, &edited).unwrap();
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            let after = path.metadata().unwrap();
+            ((after.ctime(), after.ctime_nsec()) != before_ctime).then_some(())
+        });
         assert!(!files.scan().1);
         assert_eq!(files.install_calls, 2);
         assert_eq!(std::fs::read(&path).unwrap(), original);
