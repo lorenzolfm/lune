@@ -168,7 +168,7 @@ lune update [--mux]
   step stopped and to read the worktree's diff first. A running flow switches
   at its next step and shows `agy → claude at its next step`. `--project <name>`
   or `--from <h>` (without `--dir`) switch every unfinished flow of a project or
-  on a harness at once. An effort level the new harness lacks is refused and
+  on a harness at once, leaving out flows you took over. An effort level the new harness lacks is refused and
   nothing changes. A step that failed on its agent's quota says `out of quota`
   and offers `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`

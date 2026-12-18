@@ -6932,6 +6932,9 @@ impl FlowRun {
             validate_efforts(next, &self.stages)?;
         }
         if let Some(handoff) = &self.handoff {
+            if !matches!(self.phase, FlowPhase::Paused(_)) {
+                return Err("a handoff waits only in a pause".to_owned());
+            }
             handoff.validate(self.stages.len())?;
         }
         let expected_name = match kind {
@@ -8384,6 +8387,9 @@ impl FlowRun {
     }
 
     fn settle_harness(&mut self) -> bool {
+        if !matches!(self.phase, FlowPhase::Paused(_)) {
+            self.handoff = None;
+        }
         if self.harness_next.is_none() || !self.switches_now() {
             return false;
         }
@@ -9542,6 +9548,8 @@ impl FlowRun {
             None => MergedCleanup::Remove(checkout),
         });
         self.batch_pushed_head = None;
+        self.harness_next = None;
+        self.handoff = None;
         self.phase = FlowPhase::Done(FlowDone::Merged);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
@@ -20074,6 +20082,36 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_flow_whose_pull_request_merges_drops_its_pending_switch() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let switched = registry
+            .switch_harness(wt(1), FlowHarness::Codex, FlowControl::RetryStep, 1050)
+            .unwrap();
+        assert_eq!(
+            switched.switch,
+            HarnessSwitch::AtNextStep {
+                from: FlowHarness::ClaudeCode
+            }
+        );
+        let merged = pr(
+            'a',
+            PrState::Merged,
+            Mergeable::Unknown,
+            MergeStateStatus::Unknown,
+            0,
+            0,
+            0,
+        );
+        polled(&mut registry, 1, merged, 1100);
+        let run = registry.get(wt(1)).unwrap();
+        assert!(!run.is_active(), "the pull request merged");
+        assert_eq!(run.harness_next(), None, "a finished flow switches no more");
+        assert_eq!(run.handoff(), None);
+        assert!(registry.validate().is_ok());
+    }
+
+    #[test]
     fn a_pending_switch_or_handoff_that_breaks_the_flow_does_not_load() {
         let run = failed_on_agy(None);
         let mut saved = serde_json::to_value(&run).unwrap();
@@ -20095,7 +20133,7 @@ mod tests {
         handoff["handoff"]["detail"] = serde_json::json!("x".repeat(REASON_BYTES_MAX + 1));
         assert!(serde_json::from_value::<FlowRun>(handoff).is_err());
 
-        let mut past = serde_json::to_value(&failed_on_agy(Some("agy-1"))).unwrap();
+        let mut past = serde_json::to_value(failed_on_agy(Some("agy-1"))).unwrap();
         past["past_steps"] = serde_json::json!([
             {"name": "review", "session_id": "old"},
             {"name": "review", "session_id": "new", "harness": "codex"},

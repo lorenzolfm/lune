@@ -659,14 +659,19 @@ fn projects_of(projects: &[Project]) -> BTreeMap<WorktreeId, String> {
         .collect()
 }
 
+struct PickedFlows {
+    switched: Vec<WorktreeId>,
+    taken_over: Vec<WorktreeId>,
+}
+
 fn picked_flows(
     listed: &[ListedFlow],
     projects: &BTreeMap<WorktreeId, String>,
     to: FlowHarness,
     project: Option<&str>,
     from: Option<FlowHarness>,
-) -> Vec<WorktreeId> {
-    listed
+) -> PickedFlows {
+    let (taken_over, switched): (Vec<&ListedFlow>, Vec<&ListedFlow>) = listed
         .iter()
         .filter(|flow| !flow.finished())
         .filter(|flow| flow.runs_on() != Some(to) || flow.harness_next.is_some())
@@ -678,8 +683,11 @@ fn picked_flows(
                     .is_some_and(|named| named == project)
             })
         })
-        .map(|flow| flow.worktree)
-        .collect()
+        .partition(|flow| flow.row.status.is_taken_over());
+    PickedFlows {
+        switched: switched.iter().map(|flow| flow.worktree).collect(),
+        taken_over: taken_over.iter().map(|flow| flow.worktree).collect(),
+    }
 }
 
 fn switch(
@@ -706,7 +714,16 @@ fn switch(
     let response = fetch_list(tasks, daemon)?;
     print_warnings(&response.config_warnings);
     let listed = ListedFlow::all(&response.flows)?;
-    let picked = picked_flows(&listed, &projects_of(&projects), *to, project, from);
+    let PickedFlows {
+        switched: picked,
+        taken_over,
+    } = picked_flows(&listed, &projects_of(&projects), *to, project, from);
+    for worktree in &taken_over {
+        println!(
+            "{}  taken over, left as it is; switch it with --dir once you are done",
+            folders.named(*worktree)
+        );
+    }
     if picked.is_empty() {
         println!("no active flow to switch to {}", to.program());
         return Ok(());
@@ -1499,9 +1516,9 @@ mod tests {
     ) -> ListedFlow {
         let status = match badge {
             "merged" => api::flow_summary::Status::Merged(()),
-            "paused" => api::flow_summary::Status::Paused(api::FlowPausedStatus {
+            "paused" | "taken over" => api::flow_summary::Status::Paused(api::FlowPausedStatus {
                 reason: api::FlowPauseReason::StepFailed.into(),
-                taken_over: false,
+                taken_over: badge == "taken over",
                 notice_dismissed: false,
             }),
             _ => api::flow_summary::Status::Running(()),
@@ -1538,20 +1555,27 @@ mod tests {
                 "running",
             ),
             listed(7, Harness::Antigravity, None, "paused"),
+            listed(8, Harness::Antigravity, None, "taken over"),
         ];
-        let projects: BTreeMap<WorktreeId, String> = [1, 2, 3, 4, 5, 6]
+        let projects: BTreeMap<WorktreeId, String> = [1, 2, 3, 4, 5, 6, 8]
             .into_iter()
             .map(|id| (wt(id), "garimpo".to_owned()))
             .chain([(wt(7), "lune".to_owned())])
             .collect();
         let to = FlowHarness::ClaudeCode;
+        let garimpo = picked_flows(&flows, &projects, to, Some("garimpo"), None);
         assert_eq!(
-            picked_flows(&flows, &projects, to, Some("garimpo"), None),
+            garimpo.switched,
             [wt(1), wt(2), wt(3), wt(6)],
             "a finished flow and one already on the harness stay out"
         );
         assert_eq!(
-            picked_flows(&flows, &projects, to, None, Some(FlowHarness::Antigravity)),
+            garimpo.taken_over,
+            [wt(8)],
+            "a flow the user took over is not retried under them"
+        );
+        assert_eq!(
+            picked_flows(&flows, &projects, to, None, Some(FlowHarness::Antigravity)).switched,
             [wt(1), wt(2), wt(7)]
         );
         assert_eq!(
@@ -1561,10 +1585,12 @@ mod tests {
                 to,
                 Some("garimpo"),
                 Some(FlowHarness::Antigravity)
-            ),
+            )
+            .switched,
             [wt(1), wt(2)]
         );
-        assert!(picked_flows(&flows, &projects, to, Some("nothing"), None).is_empty());
+        let nothing = picked_flows(&flows, &projects, to, Some("nothing"), None);
+        assert!(nothing.switched.is_empty() && nothing.taken_over.is_empty());
     }
 
     #[test]
