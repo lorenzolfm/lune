@@ -1,5 +1,6 @@
 [nix]
 systems = ["x86_64-linux"]
+extra_outputs = ["checks.aarch64-darwin.luned"]
 
 [[steps]]
 name = "breaking"
@@ -10,3 +11,10 @@ if [ -z "${GARIMPO_BASE_SHA:-}" ]; then
 fi
 exec nix run .#dev.commands.lint -- --breaking "$GARIMPO_BASE_SHA"
 ''']
+
+[[steps]]
+name = "ios"
+arch = "aarch64-darwin"
+labels = ["aarch64-darwin"]
+timeout_secs = 2400
+command = ["nix", "run", ".#dev.commands.ios-build"]
