@@ -18,8 +18,4 @@ arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 2400
 command = ["nix", "run", ".#dev.commands.ios-build"]
-# Each job checks out into a fresh folder with a fresh HOME, so without these
-# every run downloads the crates again and compiles every dependency three
-# times. garimpo-worker keeps cache/ across jobs and restarts, and cargo locks
-# both folders, so jobs never build into them at once.
-env = { CARGO_HOME = "/var/lib/garimpo-worker/cache/lune-ios/cargo", CARGO_TARGET_DIR = "/var/lib/garimpo-worker/cache/lune-ios/target", CARGO_INCREMENTAL = "0" }
+env = { CARGO_HOME = "/private/var/lib/garimpo-worker/cache/lune-ios/cargo", CARGO_TARGET_DIR = "/private/var/lib/garimpo-worker/cache/lune-ios/target", CARGO_INCREMENTAL = "0" }
