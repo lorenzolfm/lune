@@ -1,3 +1,4 @@
+use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,19 +12,16 @@ use tokio::sync::watch::Receiver;
 use crate::agent::Agent;
 use crate::codex;
 use crate::core::{self, Command};
-use crate::custom_agents::{CustomAgentRegistry, CustomSeenAgent};
+use crate::custom_agents::{CUSTOM_AGENTS_MAX, CustomAgentRegistry, CustomSeenAgent};
 use crate::process;
 use crate::remote::Standing;
-use crate::statuses::ReportedAgent;
+use crate::statuses::{AGENTS_MAX, ReportedAgent};
 use crate::tasks;
 use crate::watch::Troubles;
 
 const IDLE_SWEEP_MAX: Duration = Duration::from_secs(30);
 
-const IDLE_SHIFT_MAX: u32 = 4;
-
 const _: () = assert!(!IDLE_SWEEP_MAX.is_zero());
-const _: () = assert!(IDLE_SHIFT_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScanTarget<'a> {
@@ -38,19 +36,16 @@ struct SweepResult {
 }
 
 struct Discovery {
-    codex: Option<(PathBuf, codex::Threads)>,
+    codex: Option<codex::Threads>,
     registry: Arc<CustomAgentRegistry>,
     custom_troubles: Troubles,
 }
 
 impl Discovery {
     fn new(codex: Option<PathBuf>, registry: Arc<CustomAgentRegistry>) -> Self {
-        let codex = codex.map(|path| {
-            let threads = codex::Threads::new(path.clone());
-            (path, threads)
-        });
+        assert!(registry.len() <= CUSTOM_AGENTS_MAX);
         Self {
-            codex,
+            codex: codex.map(codex::Threads::new),
             registry,
             custom_troubles: Troubles::default(),
         }
@@ -60,22 +55,23 @@ impl Discovery {
         self.sweep_with(agents, |targets| process::mine(targets))
     }
 
-    fn sweep_with<F>(&mut self, agents: &[Agent], mut scan: F) -> SweepResult
+    fn sweep_with<F>(&mut self, agents: &[Agent], scan: F) -> SweepResult
     where
-        F: for<'a> FnMut(&[(ScanTarget<'a>, &str)]) -> process::Mine<ScanTarget<'a>>,
+        F: for<'a> FnOnce(&[(ScanTarget<'a>, &str)]) -> process::Mine<ScanTarget<'a>>,
     {
-        let has_codex_agents = agents.iter().any(|agent| agent.harness == Harness::Codex);
-        let scan_codex = self
+        assert!(agents.len() <= AGENTS_MAX);
+        let codex = self
             .codex
-            .as_ref()
-            .is_some_and(|(path, _)| has_codex_agents || path.exists());
-        let mut targets: Vec<(ScanTarget<'_>, &str)> = Vec::new();
-        if scan_codex {
+            .as_mut()
+            .filter(|threads| threads.should_scan(agents));
+        let mut targets = Vec::with_capacity(self.registry.len() + usize::from(codex.is_some()));
+        if codex.is_some() {
             targets.push((ScanTarget::Codex, Harness::Codex.program()));
         }
         for spec in self.registry.iter() {
             targets.push((ScanTarget::Custom(spec.id()), spec.program()));
         }
+        assert!(targets.len() <= CUSTOM_AGENTS_MAX + 1);
         let mut codex_mine: process::Mine<()> = process::Mine::default();
         let mut custom_mine: process::Mine<&str> = process::Mine::default();
         if !targets.is_empty() {
@@ -113,22 +109,11 @@ impl Discovery {
                 }
             }
         }
-        let (codex_threads, codex_agents) = if scan_codex {
-            if let Some((_, threads)) = &mut self.codex {
-                threads.discovered(agents, codex_mine)
-            } else {
-                (codex::Held::new(), Vec::new())
-            }
-        } else {
-            (codex::Held::new(), Vec::new())
-        };
-        let custom_agents = if self.registry.is_empty() {
-            Vec::new()
-        } else {
-            let seen = self.registry.scan(custom_mine, &mut self.custom_troubles);
-            self.custom_troubles.done();
-            seen
-        };
+        let (codex_threads, codex_agents) = codex
+            .map(|threads| threads.discovered(agents, &codex_mine))
+            .unwrap_or_default();
+        let custom_agents = self.registry.scan(custom_mine, &mut self.custom_troubles);
+        self.custom_troubles.done();
         SweepResult {
             codex_threads,
             codex_agents,
@@ -141,16 +126,14 @@ fn is_active(shown: bool, standing: Standing, tracked_agents: bool) -> bool {
     shown || standing == Standing::Window || tracked_agents
 }
 
-fn next_wait(sweep: Duration, active: bool, idle_streak: &mut u32) -> Duration {
+fn next_wait(sweep: Duration, active: bool, previous: Duration) -> Duration {
+    assert!(previous >= sweep);
+    assert!(previous <= IDLE_SWEEP_MAX);
     if active {
-        *idle_streak = 0;
-        return sweep;
+        sweep
+    } else {
+        previous.saturating_mul(2).min(IDLE_SWEEP_MAX)
     }
-    *idle_streak = idle_streak.saturating_add(1).min(IDLE_SHIFT_MAX);
-    let factor = 1_u32
-        .checked_shl(*idle_streak)
-        .unwrap_or(1 << IDLE_SHIFT_MAX);
-    sweep.saturating_mul(factor).min(IDLE_SWEEP_MAX)
 }
 
 async fn wait_or_wake(
@@ -158,30 +141,18 @@ async fn wait_or_wake(
     was_active: bool,
     shown: &mut Receiver<bool>,
     standing: &mut Receiver<Standing>,
+    tracked: &mut Receiver<bool>,
 ) -> bool {
+    assert!(!wait.is_zero());
     if was_active {
         tokio::time::sleep(wait).await;
         return false;
     }
-    let sleep = tokio::time::sleep(wait);
-    let became_shown = async {
-        if shown.wait_for(|&is_shown| is_shown).await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    let became_window = async {
-        if standing
-            .wait_for(|&state| state == Standing::Window)
-            .await
-            .is_err()
-        {
-            std::future::pending::<()>().await;
-        }
-    };
     tokio::select! {
-        () = sleep => false,
-        () = became_shown => true,
-        () = became_window => true,
+        () = tokio::time::sleep(wait) => false,
+        Ok(_) = shown.wait_for(|&shown| shown) => true,
+        Ok(_) = standing.wait_for(|&state| state == Standing::Window) => true,
+        Ok(_) = tracked.wait_for(|&present| present) => true,
     }
 }
 
@@ -197,6 +168,7 @@ pub fn follow(
         !sweep.is_zero(),
         "a sweep that takes no time asks the core without a rest"
     );
+    assert!(sweep <= IDLE_SWEEP_MAX);
     if codex.is_none() && registry.is_empty() {
         return Ok(());
     }
@@ -207,8 +179,12 @@ pub fn follow(
             let mut told_threads = codex::Held::new();
             let mut told_agents: Vec<ReportedAgent> = Vec::new();
             let mut told_custom: Vec<CustomSeenAgent> = Vec::new();
-            let mut idle_streak = 0_u32;
-            loop {
+            let Some(mut tracked) = core::ask(&core, Command::AgentPresence) else {
+                return;
+            };
+            let mut wait = sweep;
+            let _endless: Infallible = loop {
+                let was_tracking = *tracked.borrow();
                 let Some(agents) = core::ask(&core, Command::AllAgents) else {
                     return;
                 };
@@ -246,18 +222,23 @@ pub fn follow(
                     }
                     told_custom = custom_agents;
                 }
-                let tracked_agents = !agents.is_empty()
+                let tracked_agents = was_tracking
+                    || !agents.is_empty()
                     || !told_threads.is_empty()
                     || !told_agents.is_empty()
                     || !told_custom.is_empty();
                 let active = is_active(is_shown, current_standing, tracked_agents);
-                let wait = next_wait(sweep, active, &mut idle_streak);
-                let woke =
-                    tasks::shared().block_on(wait_or_wake(wait, active, &mut shown, &mut standing));
-                if woke {
-                    idle_streak = 0;
+                wait = next_wait(sweep, active, wait);
+                if tasks::shared().block_on(wait_or_wake(
+                    wait,
+                    active,
+                    &mut shown,
+                    &mut standing,
+                    &mut tracked,
+                )) {
+                    wait = sweep;
                 }
-            }
+            };
         })?;
     Ok(())
 }
@@ -460,27 +441,30 @@ program = "aider"
     }
 
     #[test]
+    fn an_unreadable_codex_home_does_not_hide_resumed_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let cycle = home.path().join("cycle");
+        std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+        assert!(cycle.try_exists().is_err());
+        let mut discovery = Discovery::new(Some(cycle), Arc::new(CustomAgentRegistry::default()));
+        let mut scanned = false;
+        discovery.sweep_with(&[], |targets| {
+            scanned = true;
+            assert_eq!(targets, &[(ScanTarget::Codex, Harness::Codex.program())]);
+            Mine::default()
+        });
+        assert!(scanned);
+    }
+
+    #[test]
     fn idle_backoff_grows_when_idle_and_resets_when_active() {
         let sweep = Duration::from_secs(2);
-        let mut streak = 0_u32;
-        assert_eq!(next_wait(sweep, true, &mut streak), Duration::from_secs(2));
-        assert_eq!(streak, 0);
-        assert_eq!(next_wait(sweep, false, &mut streak), Duration::from_secs(4));
-        assert_eq!(next_wait(sweep, false, &mut streak), Duration::from_secs(8));
-        assert_eq!(
-            next_wait(sweep, false, &mut streak),
-            Duration::from_secs(16)
-        );
-        assert_eq!(
-            next_wait(sweep, false, &mut streak),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            next_wait(sweep, false, &mut streak),
-            Duration::from_secs(30)
-        );
-        assert_eq!(next_wait(sweep, true, &mut streak), Duration::from_secs(2));
-        assert_eq!(streak, 0);
+        let mut wait = sweep;
+        for seconds in [4, 8, 16, 30, 30] {
+            wait = next_wait(sweep, false, wait);
+            assert_eq!(wait, Duration::from_secs(seconds));
+        }
+        assert_eq!(next_wait(sweep, true, wait), sweep);
 
         assert!(!is_active(false, Standing::Idle, false));
         assert!(!is_active(false, Standing::Kept, false));
@@ -489,26 +473,40 @@ program = "aider"
         assert!(is_active(false, Standing::Idle, true));
     }
 
-    #[test]
-    fn idle_wait_wakes_immediately_when_window_is_shown() {
-        const LONG_IDLE: Duration = Duration::from_secs(60);
-
-        let (shown_tx, mut shown_rx) = tokio::sync::watch::channel(false);
-        let (_standing_tx, mut standing_rx) = tokio::sync::watch::channel(Standing::Idle);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let woke = runtime.block_on(async {
+    #[tokio::test]
+    async fn idle_wait_wakes_for_windows_and_newly_tracked_agents() {
+        const LONG_IDLE: Duration = Duration::from_secs(30);
+        enum Wake {
+            Shown,
+            Window,
+            Tracked,
+        }
+        for source in [Wake::Shown, Wake::Window, Wake::Tracked] {
+            let (shown, mut shown_rx) = tokio::sync::watch::channel(false);
+            let (standing, mut standing_rx) = tokio::sync::watch::channel(Standing::Kept);
+            let (tracked, mut tracked_rx) = tokio::sync::watch::channel(false);
             let wait = tokio::spawn(async move {
-                wait_or_wake(LONG_IDLE, false, &mut shown_rx, &mut standing_rx).await
+                wait_or_wake(
+                    LONG_IDLE,
+                    false,
+                    &mut shown_rx,
+                    &mut standing_rx,
+                    &mut tracked_rx,
+                )
+                .await
             });
             tokio::task::yield_now().await;
-            shown_tx.send_replace(true);
-            lune_waits::awaited("idle discovery wakes when shown becomes true", wait)
-                .await
-                .unwrap()
-        });
-        assert!(woke);
+            assert!(!wait.is_finished());
+            match source {
+                Wake::Shown => shown.send(true).unwrap(),
+                Wake::Window => standing.send(Standing::Window).unwrap(),
+                Wake::Tracked => tracked.send(true).unwrap(),
+            }
+            assert!(
+                lune_waits::awaited("idle discovery wakes", wait)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 }

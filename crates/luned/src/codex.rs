@@ -208,8 +208,13 @@ fn wrappers(pid: u32) -> Vec<u32> {
 
 type Inside = HashMap<u32, Vec<u32>>;
 
-fn inside_each(scanned_pids: &[u32]) -> Inside {
-    let mut running: Vec<u32> = scanned_pids.to_vec();
+fn inside_each(scanned: &process::Mine<()>) -> Inside {
+    let found = scanned.found.iter().map(|found| found.id.pid);
+    let unreadable = scanned
+        .unreadable
+        .iter()
+        .map(|unreadable| unreadable.id.pid);
+    let mut running: Vec<u32> = found.chain(unreadable).collect();
     running.sort_unstable();
     running.truncate(SOURCE_AGENTS_MAX);
     let mut inside = Inside::new();
@@ -243,6 +248,11 @@ impl Threads {
             index: Index::default(),
             troubles: Troubles::default(),
         }
+    }
+
+    pub fn should_scan(&self, agents: &[Agent]) -> bool {
+        agents.iter().any(|agent| agent.harness == Harness::Codex)
+            || !matches!(self.codex.try_exists(), Ok(false))
     }
 
     fn locks(&mut self) -> Option<PathBuf> {
@@ -290,18 +300,7 @@ impl Threads {
         let sessions = match locks.as_deref() {
             Some(locks) => {
                 let scanned = process::mine(&[((), Harness::Codex.program())]);
-                let scanned_pids: Vec<u32> = scanned
-                    .found
-                    .iter()
-                    .map(|found| found.id.pid)
-                    .chain(
-                        scanned
-                            .unreadable
-                            .iter()
-                            .map(|unreadable| unreadable.id.pid),
-                    )
-                    .collect();
-                self.held_sessions(Some(locks), &codex, &scanned_pids)
+                self.held_sessions(Some(locks), &codex, &scanned)
             }
             None => Vec::new(),
         };
@@ -326,7 +325,7 @@ impl Threads {
         &mut self,
         locks: Option<&Path>,
         codex: &[&Agent],
-        scanned_pids: &[u32],
+        scanned: &process::Mine<()>,
     ) -> Vec<(AgentId, SessionId)> {
         let mut inside: Option<Inside> = None;
         let mut sessions = Vec::with_capacity(codex.len());
@@ -342,7 +341,7 @@ impl Threads {
             let direct = locks.and_then(|locks| thread_in(locks, &self.files(pid)));
             let written = match (direct, locks) {
                 (None, Some(locks)) if wrapper => {
-                    let inside = inside.get_or_insert_with(|| inside_each(scanned_pids));
+                    let inside = inside.get_or_insert_with(|| inside_each(scanned));
                     let inside = inside.get(&pid).map(Vec::as_slice);
                     self.wrapped(locks, inside.unwrap_or_default())
                 }
@@ -360,16 +359,11 @@ impl Threads {
     pub fn discovered(
         &mut self,
         agents: &[Agent],
-        scanned: process::Mine<()>,
+        scanned: &process::Mine<()>,
     ) -> (Held, Vec<ReportedAgent>) {
         let locks = self.locks();
         let process::Mine { found, unreadable } = scanned;
-        let scanned_pids: Vec<u32> = found
-            .iter()
-            .map(|found| found.id.pid)
-            .chain(unreadable.iter().map(|unreadable| unreadable.id.pid))
-            .collect();
-        for process::Unreadable { id, why, .. } in unreadable.into_iter().take(SOURCE_AGENTS_MAX) {
+        for process::Unreadable { id, why, .. } in unreadable.iter().take(SOURCE_AGENTS_MAX) {
             self.troubles
                 .say(format!("codex ({}) is unread: {why}", id.pid));
         }
@@ -377,7 +371,7 @@ impl Threads {
         let mut discovered_pids: HashSet<AgentPid> = HashSet::new();
         for process::Found {
             id, argv, environ, ..
-        } in found.into_iter().take(SOURCE_AGENTS_MAX)
+        } in found.iter().take(SOURCE_AGENTS_MAX)
         {
             let Some(agent_pid) = AgentPid::new(id.pid) else {
                 continue;
@@ -409,10 +403,10 @@ impl Threads {
             let started_at = process::started(pid);
             let terminal = terminal_or_trouble(
                 agent_pid,
-                mux::own::terminal_in(&environ),
+                mux::own::terminal_in(environ),
                 &mut self.troubles,
             );
-            let candidate_id = AgentId::new(agent_pid, id.start);
+            let candidate_id = AgentId::new(agent_pid, id.start.clone());
             if discovered_pids.insert(agent_pid) {
                 candidates.push((candidate_id, cwd, started_at, terminal, session));
             }
@@ -427,7 +421,7 @@ impl Threads {
         let held_sessions = if remaining.is_empty() {
             Vec::new()
         } else {
-            self.held_sessions(locks.as_deref(), &remaining, &scanned_pids)
+            self.held_sessions(locks.as_deref(), &remaining, scanned)
         };
         if candidates.is_empty() && held_sessions.is_empty() {
             let _ = self.rollouts.observe(&[]);
@@ -864,7 +858,7 @@ mod tests {
         let mut threads = Threads::new(codex);
         let first = lune_waits::eventually("standalone codex is discovered", || {
             let scanned = process::mine(&[((), Harness::Codex.program())]);
-            let (_, reported) = threads.discovered(&[], scanned);
+            let (_, reported) = threads.discovered(&[], &scanned);
             reported
                 .into_iter()
                 .find(|entry| entry.seen().id.pid() == child_pid)
@@ -879,7 +873,7 @@ mod tests {
         };
         let scanned = process::mine(&[((), Harness::Codex.program())]);
         let (held_second, reported_second) =
-            threads.discovered(std::slice::from_ref(&fed_back), scanned);
+            threads.discovered(std::slice::from_ref(&fed_back), &scanned);
         assert!(
             reported_second
                 .iter()
