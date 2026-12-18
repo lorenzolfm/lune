@@ -127,22 +127,29 @@
     fi
 
     id=""
-    if [ -z "$pr" ] || [ "$state" != OPEN ]; then
-      filters=()
-      if [ -n "$pr" ]; then
-        filters=(--event pull_request --branch "$name")
-      fi
-      run="$(
-        gh run list --commit "$head" --workflow ci.yml --limit 1 "''${filters[@]}" \
-          --json databaseId,status,conclusion,event,url \
-          --jq '.[] | [.databaseId, .status, (if .status == "completed" then .conclusion else .status end), .event, .url] | @tsv'
-      )"
-      if [ -n "$run" ]; then
-        IFS=$'\t' read -r id progress conclusion event url <<<"$run"
-        report_run "$event" "$progress" "$conclusion" "$url"
-      fi
+    filters=()
+    if [ -n "$pr" ]; then
+      filters=(--event pull_request --branch "$name")
     fi
-    if [ -z "$garimpo" ] && [ -z "$id" ]; then
+    run="$(
+      gh run list --commit "$head" --workflow ci.yml --limit 1 "''${filters[@]}" \
+        --json databaseId,status,conclusion,event,url \
+        --jq '.[] | [.databaseId, .status, (if .status == "completed" then .conclusion else .status end), .event, .url] | @tsv'
+    )"
+    if [ -n "$run" ]; then
+      IFS=$'\t' read -r id progress conclusion event url <<<"$run"
+      report_run "$event" "$progress" "$conclusion" "$url"
+    fi
+    if [ -n "$pr" ] && [ "$state" = OPEN ]; then
+      if [ "$fork" = false ] && [ -z "$garimpo" ]; then
+        line run "none for garimpo / all"
+        reasons+=("no matching garimpo / all check for this head")
+      fi
+      if [ -z "$id" ]; then
+        line run "none for pull_request"
+        reasons+=("no matching pull_request run for this head")
+      fi
+    elif [ -z "$garimpo" ] && [ -z "$id" ]; then
       line run "none for $(short "$head")"
       reasons+=("no matching CI run for this head")
     fi

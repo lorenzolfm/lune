@@ -1,6 +1,8 @@
 name: ci
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -9,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   code:
@@ -21,14 +23,20 @@ jobs:
     steps:
       - name: actions/checkout v7
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
 
       - name: Whether anything but Markdown the build doesn't read changed, and whether the dev CLI or ios need to run
         id: diff
         env:
           BEFORE: ${{ github.event.before }}
         run: |
-          git fetch --depth=1 origin "$BEFORE"
-          files="$(git -c core.quotepath=false diff --no-renames --name-only "$BEFORE" HEAD)"
+          base=HEAD^
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            git fetch --depth=1 origin "$BEFORE"
+            base="$BEFORE"
+          fi
+          files="$(git -c core.quotepath=false diff --no-renames --name-only "$base" HEAD)"
           ios_dirs=(
             ios
             crates/domain
@@ -175,7 +183,8 @@ jobs:
   lint-linux:
     needs: code
     if: >-
-      ${{ !cancelled() && needs.code.result == 'success'
+      ${{ !cancelled() && github.event_name == 'push'
+      && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
     timeout-minutes: &lint-timeout 90
@@ -206,6 +215,8 @@ jobs:
       - &checkout-head
         name: actions/checkout v7, at the head to test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - &restore-inputs-cache
         name: actions/cache/restore v6.1.0, Nix flake inputs cache
@@ -466,7 +477,8 @@ jobs:
   lint-cross:
     needs: code
     if: >-
-      ${{ !cancelled() && needs.code.result == 'success'
+      ${{ !cancelled() && github.event_name == 'push'
+      && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
     timeout-minutes: *lint-timeout
@@ -545,7 +557,8 @@ jobs:
   clippy:
     needs: [code, lint-linux, lint-cross]
     if: >-
-      ${{ !cancelled() && always() && needs.code.result == 'success'
+      ${{ !cancelled() && always() && github.event_name == 'push'
+      && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -565,7 +578,8 @@ jobs:
   tested:
     needs: code
     if: >-
-      ${{ !cancelled() && needs.code.result == 'success'
+      ${{ !cancelled() && github.event_name == 'push'
+      && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code' }}
     runs-on: ubuntu-latest
     timeout-minutes: &tested-timeout 15
@@ -714,15 +728,19 @@ jobs:
       ${{ !cancelled()
       && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code'
+      && ((github.event_name == 'pull_request' && !github.event.pull_request.draft)
+      || (github.event_name == 'push'
       && (needs.tested.result == 'skipped'
-      || (needs.tested.result == 'success' && needs.tested.outputs.untested != '[]')) }}
+      || (needs.tested.result == 'success' && needs.tested.outputs.untested != '[]')))) }}
     strategy:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(needs.tested.result == 'skipped'
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"runner":"ubuntu-24.04-arm","system":"aarch64-linux"},{"runner":"macos-latest","system":"aarch64-darwin"}]'
+          || (needs.tested.result == 'skipped'
           && '[{"runner":"ubuntu-latest","system":"x86_64-linux"},{"runner":"ubuntu-24.04-arm","system":"aarch64-linux"},{"runner":"macos-latest","system":"aarch64-darwin"}]'
-          || needs.tested.outputs.untested) }}
+          || needs.tested.outputs.untested)) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: &daemon-timeout 60
     permissions:
@@ -731,6 +749,7 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
+      USE_GARIMPO_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
     steps:
       - *cache-deadline
@@ -850,7 +869,8 @@ jobs:
   release:
     needs: [code, clippy, tested, daemon]
     if: >-
-      ${{ !cancelled() && needs.code.result == 'success'
+      ${{ !cancelled() && github.event_name == 'push'
+      && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code'
       && needs.clippy.result == 'success'
       && (needs.daemon.result == 'success'
@@ -1028,7 +1048,11 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.code.result == 'success'
       && fromJSON(needs.code.outputs.plan).kind == 'code'
-      && fromJSON(needs.code.outputs.plan).ios != false }}
+      && fromJSON(needs.code.outputs.plan).ios != false
+      && (github.event_name == 'push'
+      || (github.event_name == 'pull_request'
+      && !github.event.pull_request.draft
+      && !github.event.pull_request.head.repo.fork)) }}
     runs-on: xcode-27
     timeout-minutes: &ios-timeout 40
     permissions:
@@ -1160,3 +1184,37 @@ jobs:
           path: ios/build/logs
           if-no-files-found: ignore
           retention-days: 7
+
+  platforms:
+    needs: [code, daemon, ios]
+    if: ${{ !cancelled() && always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Require applicable platform checks to pass
+        env:
+          CODE: ${{ needs.code.result }}
+          PLAN: ${{ needs.code.outputs.plan }}
+          DAEMON: ${{ needs.daemon.result }}
+          IOS: ${{ needs.ios.result }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          echo "code: $CODE"
+          echo "daemon: $DAEMON"
+          echo "ios: $IOS"
+          [[ $CODE == success ]]
+          kind="$(jq -er '.kind' <<<"$PLAN")"
+          ios_needed="$(jq -r '.ios // false' <<<"$PLAN")"
+          if [[ $DRAFT != true && $kind == code ]]; then
+            [[ $DAEMON == success ]]
+          else
+            [[ $DAEMON == success || $DAEMON == skipped ]]
+          fi
+          if [[ $DRAFT != true && $FORK != true && $kind == code && $ios_needed == true ]]; then
+            [[ $IOS == success ]]
+          else
+            [[ $IOS == success || $IOS == skipped ]]
+          fi
