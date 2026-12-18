@@ -3062,18 +3062,28 @@ impl Daemon for Host {
             on,
             worktree,
             control,
+            harness,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
         let parsed_control =
             lune_domain::flows::FlowControl::of_api(control).map_err(InvalidRequest::new)?;
+        let switch_to = match harness {
+            Some(said) => Some(
+                Harness::said(Some(said))
+                    .and_then(FlowHarness::of)
+                    .map_err(InvalidRequest::new)?,
+            ),
+            None => None,
+        };
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .control_flow(ControlFlowRequest {
                     on: None,
                     worktree,
                     control,
+                    harness,
                 })
                 .await;
         }
@@ -3081,7 +3091,12 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id).ok();
-            let result = flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?;
+            let result = match switch_to {
+                Some(to) => {
+                    flows::switch(&flows, worktree_id, folder.as_ref(), to, parsed_control)?
+                }
+                None => flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?,
+            };
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
@@ -5041,6 +5056,7 @@ mod tests {
                     on: far(),
                     worktree: 1,
                     control: api::FlowControl::Pause.into(),
+                    harness: None,
                 }))
                 .await
                 .unwrap_err();

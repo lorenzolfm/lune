@@ -71,6 +71,7 @@ pub enum Kind {
     FlowPaused,
     FlowResumed,
     FlowRetried,
+    FlowSwitched,
     FlowTakenOver,
     FlowAborted,
     FlowLanded,
@@ -95,13 +96,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 28] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
         Kind::FlowPaused,
         Kind::FlowResumed,
         Kind::FlowRetried,
+        Kind::FlowSwitched,
         Kind::FlowTakenOver,
         Kind::FlowAborted,
         Kind::FlowLanded,
@@ -134,6 +136,7 @@ impl Kind {
             Kind::FlowPaused => "flow_paused",
             Kind::FlowResumed => "flow_resumed",
             Kind::FlowRetried => "flow_retried",
+            Kind::FlowSwitched => "flow_switched",
             Kind::FlowTakenOver => "flow_taken_over",
             Kind::FlowAborted => "flow_aborted",
             Kind::FlowLanded => "flow_landed",
