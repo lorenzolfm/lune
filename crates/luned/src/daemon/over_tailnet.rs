@@ -192,6 +192,7 @@ impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+    type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
@@ -543,6 +544,13 @@ impl Daemon for OverTailnet {
         _: Request<CloneRepositoryRequest>,
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
         Err(unserved("CloneRepository").into())
+    }
+
+    async fn new_project(
+        &self,
+        _: Request<api::NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        Err(unserved("NewProject").into())
     }
 
     async fn list_contents(
@@ -1039,6 +1047,13 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "NewProject",
+                    device
+                        .new_project(api::NewProjectRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
                     "ListContents",
                     device
                         .list_contents(api::ListContentsRequest::default())
@@ -1416,6 +1431,7 @@ mod tests {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+            type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
@@ -1740,6 +1756,12 @@ mod tests {
                 &self,
                 _: Request<CloneRepositoryRequest>,
             ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn new_project(
+                &self,
+                _: Request<api::NewProjectRequest>,
+            ) -> Result<Response<Self::NewProjectStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_contents(

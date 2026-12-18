@@ -4,9 +4,18 @@ use clap::Subcommand;
 use lune_domain::projects::Dir;
 
 use crate::links::{self, Of};
+use crate::repositories::{self, NewFolder};
 
 #[derive(Subcommand)]
 pub enum Helper {
+    #[command(
+        hide = true,
+        about = "Make a repository with wt new and print its first worktree"
+    )]
+    NewProject {
+        #[arg(value_parser = NewFolder::parse)]
+        name: NewFolder,
+    },
     #[command(
         hide = true,
         about = "Make a worktree of a branch, or of a pull request by its link, in a repository \
@@ -61,6 +70,7 @@ impl Helper {
     #[must_use]
     pub fn run(self) -> ExitCode {
         let said = match self {
+            Helper::NewProject { name } => return repositories::make_project(&name),
             Helper::Worktree {
                 repo,
                 moved_off,

@@ -25,13 +25,13 @@ use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
 use luned::api::projects::Held;
 use luned::api::{
-    self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest, On,
-    ReadDiffRequest, Version,
+    self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest,
+    NewProjectRequest, On, ReadDiffRequest, Version,
 };
 use luned::changes::{Unadded, Unchanged};
 use luned::links::{self, Branch, Unready};
 use luned::projects::Opened;
-use luned::repositories::{CLONE_PATIENCE, OWNED_FOLDER};
+use luned::repositories::{CLONE_PATIENCE, NewFolder, OWNED_FOLDER};
 use luned::work::{self, Listed};
 use luned::{Answer, AskNumber, Beside, Echoed, FocusAsked, Heard, Laid, Shared, Unasked};
 use tonic::{Code, Status};
@@ -735,6 +735,7 @@ pub fn cloned(
     path: &Path,
     machine: &Machine,
     repository: &NameWithOwner,
+    opens: &Opens,
 ) -> Result<Landing, String> {
     assert!(
         !repository.owner().starts_with('-'),
@@ -744,6 +745,7 @@ pub fn cloned(
         on: on(machine),
         owner: repository.owner().to_owned(),
         name: repository.name().to_owned(),
+        opens: Some(opens.to_api()),
     };
     let late = |late: String| Unready::InDoubt(format!("{late}, so {repository} may be cloned"));
     let asking = async |daemon: &Shared| {
@@ -776,6 +778,46 @@ pub fn cloned(
     made.map_err(|unready| match unready {
         Unready::Nowhere(why) | Unready::Failed(why) => {
             format!("nothing cloned for {repository}: {why}")
+        }
+        Unready::InDoubt(why) => why,
+    })
+}
+
+pub fn made_new(
+    path: &Path,
+    machine: &Machine,
+    folder: &NewFolder,
+    opens: &Opens,
+) -> Result<Landing, String> {
+    let request = NewProjectRequest {
+        on: on(machine),
+        name: folder.as_str().to_owned(),
+        opens: Some(opens.to_api()),
+    };
+    let named = folder.target();
+    let late = |late: String| Unready::InDoubt(format!("{late}, so {named} may be made"));
+    let asking = async |daemon: &Shared| {
+        let mut answer = daemon
+            .new_project(luned::ANSWER, request)
+            .await
+            .map_err(|unasked| unbranched_asked(&unasked))?;
+        let answered = answered_within(
+            CLONE_PATIENCE,
+            async { answer.message().await.map_err(|status| unbranched(&status)) },
+            late,
+        )
+        .await?;
+        let unsaid = || Unready::InDoubt("luned ended its answer with no new project".to_owned());
+        let worktree = answered.ok_or_else(unsaid)?.worktree;
+        WorktreeId::of(worktree)
+            .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+            .map(Landed::Made)
+            .map(Landing::Worktree)
+    };
+    let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
+    made.map_err(|unready| match unready {
+        Unready::Nowhere(why) | Unready::Failed(why) => {
+            format!("no project made at {named}: {why}")
         }
         Unready::InDoubt(why) => why,
     })

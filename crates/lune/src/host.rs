@@ -46,6 +46,7 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
@@ -2458,6 +2459,12 @@ enum MakeWorktree {
     Clone {
         on: Machine,
         repository: NameWithOwner,
+        opens: Opens,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
+        opens: Opens,
     },
     Pulled {
         menu: MenuId,
@@ -2490,6 +2497,7 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
+            | MakeWorktree::New { .. }
             | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
@@ -4805,10 +4813,21 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
-                MakeWorktree::Clone { on, repository } => {
+                MakeWorktree::Clone {
+                    on,
+                    repository,
+                    opens,
+                } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        worktrees::cloned(&luned, &on, &repository)
+                        worktrees::cloned(&luned, &on, &repository, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::New { on, folder, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_new(&luned, &on, &folder, &opens)
                     });
                     Made::Worktree { on, made }
                 }
@@ -12327,6 +12346,7 @@ impl App {
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
+                    opens: self.first_agent(),
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12339,6 +12359,23 @@ impl App {
                             repository.name_with_owner(),
                             repository.target()
                         ),
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::New { on, folder } => {
+                let target = folder.target();
+                if self.make_worktree(MakeWorktree::New {
+                    on: on.clone(),
+                    folder,
+                    opens: self.first_agent(),
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("making {target}"),
+                        Machine::Remote(destination) => {
+                            format!("making {target} on {destination}")
+                        }
                     };
                     self.sidebar.notify(Level::Info, notice);
                 }
@@ -12404,6 +12441,10 @@ impl App {
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
         }
+    }
+
+    fn first_agent(&self) -> Opens {
+        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
     }
 
     fn converse(&mut self) {

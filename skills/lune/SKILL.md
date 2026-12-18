@@ -310,9 +310,12 @@ them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
 and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
-  first, then the clones `wt clone` made that are no project yet, and takes a
-  folder's path typed in it. Enter goes to a project, or makes one of the clone
-  or the folder, and Ctrl+r renames the highlighted project.
+  first, then the clones `wt clone` made that are no project yet, then their
+  GitHub repositories. Type a folder's path to open it as a project,
+  `owner/repo` or a GitHub link to clone it under `~/lune`, or a plain name to
+  make an empty project with `wt new` in `~/lune/<name>`. Enter on a clone or
+  new project row opens the default branch with the agent picked last.
+  Ctrl+r renames the highlighted project.
 - **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
   **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).

@@ -1447,6 +1447,15 @@ fn the_phone_falls_back_to_watch_against_an_older_luned_and_upgrades_on_reconnec
             Err(Status::unimplemented("unused"))
         }
 
+        type NewProjectStream = tokio_stream::Empty<Result<api::NewProjectResponse, Status>>;
+
+        async fn new_project(
+            &self,
+            _: Request<api::NewProjectRequest>,
+        ) -> Result<Response<Self::NewProjectStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
         async fn keep_printed(
             &self,
             _: Request<KeepPrintedRequest>,
