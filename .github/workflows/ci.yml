@@ -185,8 +185,6 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *lint-timeout
-      ATTIC_SYSTEM: x86_64-linux
-      ATTIC_SCOPE: lint-linux
 
     steps:
       - &cache-deadline
@@ -258,10 +256,10 @@ jobs:
             echo "collect-nix-caches: GITHUB_OUTPUT must be set" >&2
             exit 1
           fi
-          case "${USE_ATTIC:-true}" in
+          case "${USE_GARIMPO_CACHE:-true}" in
             true | false) ;;
             *)
-              echo "collect-nix-caches: unexpected USE_ATTIC value: ${USE_ATTIC:-}" >&2
+              echo "collect-nix-caches: unexpected USE_GARIMPO_CACHE value: ${USE_GARIMPO_CACHE:-}" >&2
               exit 1
               ;;
           esac
@@ -291,8 +289,8 @@ jobs:
             done
           fi
           prefetch_urls+=("https://cache.nixos.org")
-          if [[ ${USE_ATTIC:-true} == true ]]; then
-            urls+=("https://attic.tail174781.ts.net/main")
+          if [[ ${USE_GARIMPO_CACHE:-true} == true ]]; then
+            urls+=("https://garimpo-cache.tail174781.ts.net/cache/main")
           fi
           if (( ${#urls[@]} > 0 )); then
             printf 'extra-substituters=%s\n' "${urls[*]}" >> "$GITHUB_OUTPUT"
@@ -313,7 +311,7 @@ jobs:
             fallback = true
             access-tokens = github.com=${{ github.token }}
             ${{ steps.nix-caches.outputs.extra-substituters != '' && format('extra-substituters = {0}', steps.nix-caches.outputs.extra-substituters) || '' }}
-            extra-trusted-public-keys = main:4Zt9CH+9bGa5vSsFCdxOmqGjhItSREekmxJaB9wmgYY=
+            extra-trusted-public-keys = main:78EdGPirmAhcZ+VVo9zXvOKCTvergKhs3fBBcIQhZgY=
 
       - &prefetch-inputs
         id: prefetch-inputs
@@ -341,7 +339,7 @@ jobs:
           nix flake prefetch-inputs --option substituters "$PREFETCH_SUBSTITUTERS" --option extra-substituters ""
 
       - &tailscale
-        name: tailscale/github-action v4.4.0, to reach the attic cache
+        name: tailscale/github-action v4.4.0, to reach the Garimpo cache
         id: tailscale
         if: *main-push
         continue-on-error: true
@@ -351,7 +349,7 @@ jobs:
           oauth-client-id: T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
           audience: api.tailscale.com/T7sitKkkpw11CNTRL-k51C6FNh5P11CNTRL
           tags: tag:ci
-          ping: attic.tail174781.ts.net
+          ping: garimpo-cache.tail174781.ts.net
           use-cache: true
 
       - name: Build the dev CLI, when what it is built from changed
@@ -373,47 +371,6 @@ jobs:
       - name: Advisories
         if: ${{ !cancelled() && steps.prefetch-inputs.outcome == 'success' }}
         run: nix run .#dev.commands.deny -- advisories
-
-      - &attic-push
-        name: Push what this job built to the attic cache
-        if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
-        timeout-minutes: 30
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z ${ATTIC_TOKEN:-} ]]; then
-            echo "No ATTIC_TOKEN secret, so nothing is pushed."
-            exit 0
-          fi
-          if [[ -z ${ATTIC_SYSTEM:-} || -z ${ATTIC_SCOPE:-} ]]; then
-            echo "attic-push: ATTIC_SYSTEM and ATTIC_SCOPE must be set" >&2
-            exit 1
-          fi
-          if [[ ! $ATTIC_SYSTEM =~ ^[a-z0-9_-]+$ ]]; then
-            echo "attic-push: invalid ATTIC_SYSTEM: $ATTIC_SYSTEM" >&2
-            exit 1
-          fi
-          if [[ ! $ATTIC_SCOPE =~ ^[a-z][a-z0-9-]*$ ]]; then
-            echo "attic-push: invalid ATTIC_SCOPE: $ATTIC_SCOPE" >&2
-            exit 1
-          fi
-          targets_json="$(nix eval --json ".#atticTargets.$ATTIC_SYSTEM.$ATTIC_SCOPE")"
-          raw_paths="$(jq -er 'if type == "array" and length > 0 then .[] else error("atticTargets scope must be a non-empty array") end' <<<"$targets_json")"
-          paths=()
-          paths_max=64
-          while IFS= read -r path; do
-            if (( ${#paths[@]} >= paths_max )); then
-              echo "attic-push: atticTargets.$ATTIC_SYSTEM.$ATTIC_SCOPE exceeded $paths_max paths" >&2
-              exit 1
-            fi
-            paths+=("$path")
-          done <<<"$raw_paths"
-          if (( ${#paths[@]} == 0 )); then
-            echo "attic-push: atticTargets.$ATTIC_SYSTEM.$ATTIC_SCOPE returned no paths" >&2
-            exit 1
-          fi
-          nix run .#dev.commands.attic-push -- "${paths[@]}"
 
       - &cache-write-window
         name: Check time remaining for GitHub cache writes
@@ -519,8 +476,6 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *lint-timeout
-      ATTIC_SYSTEM: x86_64-linux
-      ATTIC_SCOPE: lint-cross
 
     steps:
       - *cache-deadline
@@ -547,8 +502,6 @@ jobs:
 
       - name: Clippy for the Mac
         run: nix build -L --keep-going --out-link checks-cross .#checks.x86_64-linux.lints-cross
-
-      - *attic-push
 
       - *cache-write-window
 
@@ -622,7 +575,7 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *tested-timeout
-      USE_ATTIC: "false"
+      USE_GARIMPO_CACHE: "false"
     outputs:
       untested: ${{ steps.tested.outputs.untested }}
 
@@ -641,7 +594,7 @@ jobs:
 
       - *tailscale
 
-      - name: The runners whose tested luned attic doesn't hold
+      - name: Find tested luned outputs missing from Garimpo
         id: tested
         env:
           TAILSCALE: ${{ steps.tailscale.outcome }}
@@ -696,7 +649,7 @@ jobs:
                 exit 1
               fi
               printf '%s\n' "$check" > "$work_dir/$system.path"
-              if nix store verify --no-contents --store https://attic.tail174781.ts.net/main "$check"; then
+              if nix store verify --no-contents --store https://garimpo-cache.tail174781.ts.net/cache/main "$check"; then
                 printf 'hit\n' > "$work_dir/$system.status"
               else
                 printf 'miss\n' > "$work_dir/$system.status"
@@ -726,7 +679,7 @@ jobs:
             status="$(cat "$work_dir/$system.status")"
             case "$status" in
               hit)
-                echo "attic holds $system's tested $check"
+                echo "Garimpo holds $system's tested $check"
                 ;;
               miss)
                 untested="$(jq -cn --argjson list "$untested" --arg runner "$runner" --arg system "$system" '$list + [{runner: $runner, system: $system}]')"
@@ -778,8 +731,6 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
-      ATTIC_SYSTEM: ${{ matrix.system }}
-      ATTIC_SCOPE: daemon
 
     steps:
       - *cache-deadline
@@ -826,9 +777,9 @@ jobs:
           sudo dscacheutil -flushcache
           sudo killall -HUP mDNSResponder
           curl -sSf --max-time 10 -o /dev/null https://cache.nixos.org/nix-cache-info
-          attic=https://attic.tail174781.ts.net/main/nix-cache-info
-          if [[ $TAILSCALE == success ]] && ! curl -sSf --max-time 10 -o /dev/null "$attic"; then
-            echo "::warning::attic did not answer, so this job goes on without it"
+          cache_info=https://garimpo-cache.tail174781.ts.net/cache/main/nix-cache-info
+          if [[ $TAILSCALE == success ]] && ! curl -sSf --max-time 10 -o /dev/null "$cache_info"; then
+            echo "::warning::Garimpo cache did not answer, so this job goes on without it"
           fi
 
       - name: Give the Linux builder the inotify instances its luneds watch with side by side
@@ -843,8 +794,6 @@ jobs:
 
       - name: Build and test the daemon
         run: nix build -L ".#checks.${{ matrix.system }}.luned"
-
-      - *attic-push
 
       - *cache-write-window
 
@@ -924,8 +873,6 @@ jobs:
       id-token: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
-      ATTIC_SYSTEM: ${{ matrix.system }}
-      ATTIC_SCOPE: release
 
     steps:
       - *cache-deadline
@@ -970,8 +917,6 @@ jobs:
 
       - name: Build the release package
         run: nix build -L ".#packages.${{ matrix.system }}.luned"
-
-      - *attic-push
 
       - *cache-write-window
 
@@ -1051,7 +996,7 @@ jobs:
       checks: read
     env:
       JOB_TIMEOUT_MINUTES: *ios-timeout
-      USE_ATTIC: "false"
+      USE_GARIMPO_CACHE: "false"
 
     steps:
       - *cache-deadline
