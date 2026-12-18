@@ -30,4 +30,4 @@ docker run --rm --network none --read-only --user "$(id -u):$(id -g)" -v "$PWD/c
   --entrypoint /targets/frame_delta "ghcr.io/lorenzolfm/lune-fuzz:$SHA" /case
 ```
 
-Both targets read at most 4,096 bytes and execute at most 128 operations. Byte 0 draws. Bytes 1, 2 and 3 consume one argument for a resize, scroll offset or escape dictionary index. For an opcode `n` above 3, the next `n - 3` bytes form a raw write, truncated at the end of the input. Consecutive writes can split a UTF-8 character or terminal escape.
+Both targets read at most 4,096 bytes and execute at most 128 operations. Byte 0 draws; in `frame_delta`, every second draw also catches up a lagging viewer, and writes, resizes and scrolls between draws stay unread. Bytes 1, 2 and 3 consume one argument for a resize, scroll offset or dictionary index. For an opcode `n` above 3, the next `n - 3` bytes form a raw write, truncated at the end of the input. Consecutive writes can split a UTF-8 character or terminal escape.

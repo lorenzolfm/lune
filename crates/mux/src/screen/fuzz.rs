@@ -738,30 +738,37 @@ pub fn frame_delta(data: &[u8]) {
         Some(&mut lagging),
         None,
     );
+    let mut draw_count: usize = 0;
     for step in steps(data) {
-        let mut catch_up = None;
         match step {
             Step::Write(bytes) => write_both(&mut screen, &mut reference, bytes),
             Step::Resize(size) => {
                 let answers = screen.resize(size).expect("resize screen");
                 assert_eq!(answers, reference.resize(size).expect("resize reference"));
+                assert_eq!(screen.size(), size);
+                assert_eq!(reference.size(), size);
+                assert_eq!(screen.scrollback(), reference.scrollback());
             }
             Step::Scroll(offset) if screen.scrollback() > 0 => {
                 let back = 1 + usize::from(offset) % screen.scrollback();
                 let view = check_scrolled_frame(key, &mut screen, back, &mut scrolled);
                 assert_eq!(view, reference.scrolled(back).expect("scroll reference"));
             }
-            Step::Draw => catch_up = Some(&mut lagging),
             Step::Scroll(_) => {}
+            Step::Draw => {
+                draw_count += 1;
+                assert!(draw_count <= STEPS_MAX);
+                let catch_up = draw_count.is_multiple_of(2).then_some(&mut lagging);
+                check_bottom_frame(
+                    key,
+                    &mut screen,
+                    &mut reference,
+                    &mut bottom,
+                    catch_up,
+                    scrolled.as_ref(),
+                );
+            }
         }
-        check_bottom_frame(
-            key,
-            &mut screen,
-            &mut reference,
-            &mut bottom,
-            catch_up,
-            scrolled.as_ref(),
-        );
     }
     check_bottom_frame(
         key,
@@ -801,5 +808,8 @@ mod tests {
         let data = b"\x05\x1b[\x09?2004h\x0b1\n2\n3\n4\n\x02\x00\x00\x01\x19\x03\x0d";
         screen_write(data);
         frame_delta(data);
+        let batched = b"\x07ab\r\n\x04c\x00\x07d\r\ne\x01\x2a\x07fg\r\n\x00\x04h\x00";
+        screen_write(batched);
+        frame_delta(batched);
     }
 }
