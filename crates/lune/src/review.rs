@@ -180,6 +180,7 @@ pub enum ReviewAction {
     },
     SendComments(CommentBatch),
     Jump(crate::dashboard::Jump),
+    ResolveNeed(crate::dashboard::NeedTarget),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
