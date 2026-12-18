@@ -333,7 +333,7 @@ fn posts_review_via_file_records_comment_urls_and_never_double_posts() {
 
     let mut updated = after_first;
     updated
-        .set_comment_skipped(&FindingId::parse("f3").unwrap(), false)
+        .set_finding_picked(&FindingId::parse("f3").unwrap(), true)
         .unwrap();
     fs::write(
         &review_path,
