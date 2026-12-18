@@ -798,7 +798,7 @@ impl Core {
                 .flow
                 .as_ref()
                 .ok_or_else(|| Unanswered::unread("luned started no flow"))?;
-            flow_of(said).map_err(Unanswered::unread)
+            flow_of(worktree, said).map_err(Unanswered::unread)
         })
         .await
     }

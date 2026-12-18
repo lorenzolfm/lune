@@ -293,7 +293,7 @@ struct ViewRow: View {
             Group {
                 if let agent, let terminal = agent.terminal {
                     NavigationLink(value: terminal) {
-                        row(status: agent.status.words)
+                        row(status: agent.status.words, symbol: "bubble.left")
                     }
                 } else if let terminal = view.key {
                     NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
@@ -342,20 +342,17 @@ struct ViewRow: View {
         }
     }
 
-    private func row(status: String?) -> some View {
+    private func row(status: String?, symbol: String = "terminal") -> some View {
         let mark = view.stamp?.mark
         let waits = mark == .waiting
         return HStack(alignment: .firstTextBaseline) {
-            MarkColumns(mark: mark)
-            VStack(alignment: .leading) {
+            Image(systemName: view.orchestrator != nil ? "safari" : symbol)
+                .foregroundStyle(Palette.mute)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
                 AdaptiveRowHeader {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if view.orchestrator != nil {
-                            Image(systemName: "safari")
-                                .font(.caption)
-                                .foregroundStyle(waits ? Palette.accent : Palette.mute)
-                                .accessibilityHidden(true)
-                        }
+                        if mark?.isNews == true { NewDot() }
                         Text(view.title)
                             .fontWeight(waits ? .bold : .regular)
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
@@ -368,10 +365,16 @@ struct ViewRow: View {
                             .monospacedDigit()
                     }
                 }
-                if let status {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(Palette.status(waits: waits))
+                HStack(spacing: 7) {
+                    if let mark {
+                        StatusDot(tint: mark.tint, status: mark.words)
+                            .accessibilityHidden(status == nil || status == mark.words)
+                    }
+                    if let label = status ?? mark?.words {
+                        Text(label)
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.status(waits: waits))
+                    }
                 }
             }
         }

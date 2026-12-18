@@ -253,7 +253,7 @@ final class Luned {
 
 extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
-        model?.inbox.first { $0.terminal == terminal && $0.seated }
+        model?.inbox.first { $0.seatedTerminal == terminal }
     }
 
     func project(at seat: ProjectSeat) -> Project? {
