@@ -9,7 +9,7 @@ struct ProjectView: View {
     @State private var tackling = false
     @State private var closing: Worktree?
     @State private var closings: Set<UInt64> = []
-    @State private var flowBusy: Set<UInt64> = []
+    @State private var flowCoordinator = FlowControlCoordinator()
     @State private var alert: ProjectAlert?
     @State private var sensory = SensoryCue()
 
@@ -49,7 +49,8 @@ struct ProjectView: View {
                                         machine: seat.machine, target: .folder(worktree.folder),
                                         title: worktree.name)
                                 },
-                                flowEnabled: !flowBusy.contains(worktree.id),
+                                flowBusy: flowCoordinator.isBusy(
+                                    WorktreeSeat(machine: seat.machine, worktree: worktree.id)),
                                 performFlow: { performFlow($0, in: worktree) },
                                 closes: !closings.contains(worktree.id),
                                 close: { closing = worktree })
@@ -105,6 +106,11 @@ struct ProjectView: View {
                 }
             }
         }
+        .flowAbortConfirmation(
+            flowCoordinator,
+            onSensory: { sensory.fire($0) },
+            onFailure: { alert = .failed($0) }
+        )
         .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
             Button("OK") {}
         } message: { shown in
@@ -114,38 +120,38 @@ struct ProjectView: View {
     }
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
-        let id = worktree.id
-        guard flowBusy.insert(id).inserted else { return }
         switch action {
-        case .start:
+        case .start(let interactive):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
-            sensory.fire(.impact(weight: .light))
-        case .control(let control):
-            assert(
-                worktree.flow.active?.controls.contains(control) == true,
-                "the worktree must offer this control")
-            sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
-        }
-        Task {
-            defer {
-                let removed = flowBusy.remove(id)
-                assert(
-                    removed != nil, "the worktree must stay busy until the flow request finishes")
-            }
-            do {
-                switch action {
-                case .start(let interactive):
-                    let flow = try await luned.startFlow(
-                        on: seat.machine, worktree: id, interactive: interactive)
-                    if case .queued = flow.state {
-                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
-                    }
-                case .control(let control):
-                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
+            let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+            flowCoordinator.runBusy(
+                on: worktreeSeat,
+                sensory: .impact(weight: .light),
+                onSensory: { sensory.fire($0) },
+                onFailure: { alert = .failed($0) }
+            ) {
+                let flow = try await luned.startFlow(
+                    on: seat.machine, worktree: worktree.id, interactive: interactive)
+                if case .queued = flow.state {
+                    alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
                 }
-            } catch {
-                fail(reason(error))
             }
+        case .control(let control):
+            guard let flow = worktree.flow.active else {
+                assertionFailure("the worktree must have an active flow")
+                return
+            }
+            assert(
+                flow.controls.contains(control),
+                "the worktree must offer this control")
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.request(
+                control,
+                on: target,
+                in: luned,
+                onSensory: { sensory.fire($0) },
+                onFailure: { alert = .failed($0) }
+            )
         }
     }
 
@@ -205,7 +211,7 @@ private enum ProjectFlowAction {
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
-    let flowEnabled: Bool
+    let flowBusy: Bool
     let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
@@ -241,18 +247,17 @@ private struct WorktreeHeader: View {
                 }
             }
             Spacer()
+            if flowBusy {
+                Text("Updating…")
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                    .textCase(nil)
+            }
             Menu {
                 if let flow = worktree.flow.active, !flow.controls.isEmpty {
                     Section("Flow") {
-                        ForEach(flow.controls, id: \.self) { control in
-                            Button(
-                                control.title,
-                                systemImage: control.systemImage,
-                                role: control.isDestructive ? .destructive : nil
-                            ) {
-                                performFlow(.control(control))
-                            }
-                            .disabled(!flowEnabled)
+                        FlowControlButtons(controls: flow.controls, disabled: flowBusy) { control in
+                            performFlow(.control(control))
                         }
                     }
                 }
@@ -261,11 +266,11 @@ private struct WorktreeHeader: View {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             performFlow(.start(interactive: false))
                         }
-                        .disabled(!flowEnabled)
+                        .disabled(flowBusy)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
                         }
-                        .disabled(!flowEnabled)
+                        .disabled(flowBusy)
                     }
                 }
                 Button("Ask here", systemImage: "bubble.left", action: ask)
