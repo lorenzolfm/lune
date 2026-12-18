@@ -38,6 +38,8 @@ const FOLDER_STRING: &str = "\"LUNE_FOLDER\"";
 
 const EXTENSION_FILE: &str = "lune.ts";
 
+const CTIME_GRANULARITY: Duration = Duration::from_secs(1);
+
 const FOLDER: &str = "pi";
 
 const DATED_LATE: Duration = Duration::from_secs(1);
@@ -316,12 +318,36 @@ struct FileStamp {
     ctime: (i64, i64),
 }
 
+struct Installed {
+    stamp: FileStamp,
+    recheck: Option<(Instant, String)>,
+}
+
+impl Installed {
+    fn matches(&mut self, path: &Path, current: FileStamp) -> bool {
+        if self.stamp != current {
+            return false;
+        }
+        let Some((since, expected)) = &self.recheck else {
+            return true;
+        };
+        let settled = since.elapsed() >= CTIME_GRANULARITY;
+        if !existing_stamp(path, expected.as_bytes()).is_ok_and(|stamp| stamp == Some(current)) {
+            return false;
+        }
+        if settled {
+            self.recheck = None;
+        }
+        true
+    }
+}
+
 pub struct AgentFiles {
     lune: PathBuf,
     dir: PathBuf,
     pi: Option<PathBuf>,
     repairs: watch::Repairs,
-    installed: Option<FileStamp>,
+    installed: Option<Installed>,
     #[cfg(test)]
     install_calls: usize,
     processes: HashMap<AgentId, Process>,
@@ -361,19 +387,20 @@ impl AgentFiles {
             return false;
         };
         let file = pi.join("extensions").join(EXTENSION_FILE);
-        let current = file_stamp(&file);
-        if current.is_some() && self.installed == current {
-            return false;
-        }
-        if current.is_some() && self.installed.is_some() && self.repairs.defer(Instant::now()) {
-            return true;
+        if let (Some(installed), Some(current)) = (&mut self.installed, file_stamp(&file)) {
+            if installed.matches(&file, current) {
+                return false;
+            }
+            if self.repairs.defer(Instant::now()) {
+                return true;
+            }
         }
         #[cfg(test)]
         {
             self.install_calls += 1;
         }
         match install(pi, &self.lune) {
-            Ok(stamp) => self.installed = Some(stamp),
+            Ok(installed) => self.installed = Some(installed),
             Err(error) => {
                 self.installed = None;
                 self.troubles
@@ -526,31 +553,41 @@ fn verified_stamp(file: &fs::File, expected: &[u8]) -> io::Result<Option<FileSta
     Ok((bytes == expected).then_some(stamp))
 }
 
-fn install(pi: &Path, lune: &Path) -> io::Result<FileStamp> {
+fn existing_stamp(path: &Path, expected: &[u8]) -> io::Result<Option<FileStamp>> {
     use rustix::fs::{Mode, OFlags, open};
 
-    let text = extension(lune)?;
-    let extensions = pi.join("extensions");
-    let file = extensions.join(EXTENSION_FILE);
-    match open(
-        &file,
+    let handle = open(
+        path,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) {
-        Ok(handle) => {
-            if let Some(stamp) = verified_stamp(&handle.into(), text.as_bytes())? {
-                return Ok(stamp);
-            }
-        }
-        Err(rustix::io::Errno::NOENT) => fs::create_dir_all(&extensions)?,
-        Err(error) => return Err(error.into()),
+    )?;
+    verified_stamp(&handle.into(), expected)
+}
+
+fn install(pi: &Path, lune: &Path) -> io::Result<Installed> {
+    let text = extension(lune)?;
+    let stamp = install_extension(pi, text.as_bytes())?;
+    Ok(Installed {
+        stamp,
+        recheck: Some((Instant::now(), text)),
+    })
+}
+
+fn install_extension(pi: &Path, expected: &[u8]) -> io::Result<FileStamp> {
+    let extensions = pi.join("extensions");
+    let file = extensions.join(EXTENSION_FILE);
+    match existing_stamp(&file, expected) {
+        Ok(Some(stamp)) => return Ok(stamp),
+        Ok(None) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => fs::create_dir_all(&extensions)?,
+        Err(error) => return Err(error),
     }
     let mut new = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o666))
         .tempfile_in(&extensions)?;
-    new.write_all(text.as_bytes())?;
+    new.write_all(expected)?;
     let installed = new.persist(file)?;
-    verified_stamp(&installed, text.as_bytes())?
+    verified_stamp(&installed, expected)?
         .ok_or_else(|| io::Error::other("extension changed during installation"))
 }
 
@@ -640,7 +677,6 @@ fn reported(id: AgentId, file: File, process: Process, proof: Proof) -> Reported
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
     use std::time::{Duration, SystemTime};
 
     use lune_domain::projects::Cwd;
@@ -923,20 +959,18 @@ mod tests {
         let mut files = super::AgentFiles::new(scratch.path(), Some(pi));
         assert!(!files.scan().1);
         let original = std::fs::read(&path).unwrap();
-        let before = path.metadata().unwrap();
-        let modified = before.modified().unwrap();
-        let before_ctime = (before.ctime(), before.ctime_nsec());
+        let modified = path.metadata().unwrap().modified().unwrap();
         let mut edited = original.clone();
         edited[0] ^= 1;
-        lune_waits::eventually("the filesystem ctime advances past installation", || {
-            std::fs::write(&path, &edited).unwrap();
-            std::fs::File::open(&path)
-                .unwrap()
-                .set_modified(modified)
-                .unwrap();
-            let after = path.metadata().unwrap();
-            ((after.ctime(), after.ctime_nsec()) != before_ctime).then_some(())
-        });
+        std::fs::write(&path, edited).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let edited = super::file_stamp(&path).unwrap();
+        let installed = files.installed.as_mut().unwrap();
+        installed.stamp.ctime = edited.ctime;
+        assert_eq!(installed.stamp, edited);
         assert!(!files.scan().1);
         assert_eq!(files.install_calls, 2);
         assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -958,7 +992,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&installed_path).unwrap(), expected);
         let first_stamp = super::file_stamp(&installed_path).unwrap();
 
+        let installed = files.installed.as_mut().unwrap();
+        let (since, _) = installed.recheck.as_mut().unwrap();
+        *since -= super::CTIME_GRANULARITY;
         assert!(!files.scan().1);
+        assert!(files.installed.as_ref().unwrap().recheck.is_none());
         assert!(!files.scan().1);
         assert_eq!(files.install_calls, 1);
         assert_eq!(super::file_stamp(&installed_path), Some(first_stamp));
