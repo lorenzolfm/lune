@@ -1,6 +1,6 @@
 mod answering;
-#[cfg(test)]
-mod fuzz;
+#[cfg(any(test, feature = "screen-fuzz"))]
+pub mod fuzz;
 mod input;
 
 use std::cell::RefCell;
