@@ -28,7 +28,7 @@ pub const GITHUB_LIST_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const CLONE_PATIENCE: Duration = Duration::from_secs(200);
 
-const CLONING_FOLDER: &str = ".cloning";
+pub(super) const CLONING_FOLDER: &str = ".cloning";
 
 const GIT_FOLDER: &str = ".git";
 
@@ -112,7 +112,7 @@ impl CloneFolder {
         self.0.as_str()
     }
 
-    fn to_subfolder(&self) -> Subfolder {
+    pub(super) fn to_subfolder(&self) -> Subfolder {
         self.0.to_subfolder()
     }
 }
@@ -147,6 +147,12 @@ impl GitHubRepository {
             folder,
             description: cleaned,
         }
+    }
+
+    #[must_use]
+    pub fn typed(repository: NameWithOwner) -> Option<GitHubRepository> {
+        let folder = primary_folder(&repository).or_else(|| owner_folder(&repository))?;
+        Some(GitHubRepository::new(repository, folder, ""))
     }
 
     #[must_use]
@@ -505,7 +511,7 @@ pub(crate) fn clone_github(
     }
 }
 
-fn lock_cloning_dir(cloning_root: &Path) -> Result<File, String> {
+pub(super) fn lock_cloning_dir(cloning_root: &Path) -> Result<File, String> {
     assert!(cloning_root.is_dir(), "cloning root exists before locking");
     let lock_path = cloning_root.join(PUBLISH_LOCK);
     let lock_file = OpenOptions::new()
@@ -954,7 +960,7 @@ fn finish_worktree(container: &Dir, bare: &StagedBare, deadline: Instant) -> Res
     Ok(worktree_dir)
 }
 
-fn repository_var_set() -> Option<&'static str> {
+pub(super) fn repository_var_set() -> Option<&'static str> {
     git::REPOSITORY_VARS
         .into_iter()
         .find(|name| env::var_os(name).is_some())
@@ -1415,7 +1421,7 @@ fn owner_folder(repository: &NameWithOwner) -> Option<CloneFolder> {
     CloneFolder::parse(&format!("{head}{suffix}")).ok()
 }
 
-fn owned_root_dir() -> Option<Dir> {
+pub(super) fn owned_root_dir() -> Option<Dir> {
     let home = env::var_os("HOME")?;
     owned_root_dir_from(Some(&home))
 }

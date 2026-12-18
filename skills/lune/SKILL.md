@@ -46,11 +46,11 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -131,7 +131,11 @@ lune update [--mux]
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
-  (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
+  (passing `--skills ""` skips the review stage). Both start commands accept
+  `--effort <level>` to override each stage's reasoning effort for this run.
+  Otherwise each stage uses its `effort` in `config.toml` or the harness default.
+  `flow status` shows the current setting, which survives resume and retry.
+  Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
   the branch's pull request open. An unattended `--prompt` flow on a branch
@@ -227,12 +231,12 @@ lune update [--mux]
   one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, whether it is hands-free (**Talk**
-  => "Hands-free", `k h`: lune listens, sends what was said when the user stops,
-  and listens again once the answer is read), whether speaking over a reading
+  Code session, whether it speaks its answers, whether speaking over a reading
   interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
-  echo cancellation is available), and its folder; `--briefed`
-  keeps now as the last brief, which
+  echo cancellation is available), and its folder (session-scoped hands-free is
+  toggled in the TUI with **Talk** => "Hands-free", `k h`: lune listens, sends
+  what was said when the user stops, and listens again once the answer is read);
+  `--briefed` keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
@@ -306,9 +310,12 @@ them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
 and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
-  first, then the clones `wt clone` made that are no project yet, and takes a
-  folder's path typed in it. Enter goes to a project, or makes one of the clone
-  or the folder, and Ctrl+r renames the highlighted project.
+  first, then the clones `wt clone` made that are no project yet, then their
+  GitHub repositories. Type a folder's path to open it as a project,
+  `owner/repo` or a GitHub link to clone it under `~/lune`, or a plain name to
+  make an empty project with `wt new` in `~/lune/<name>`. Enter on a clone or
+  new project row opens the default branch with the agent picked last.
+  Ctrl+r renames the highlighted project.
 - **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
   **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).

@@ -272,31 +272,29 @@ pub fn spend_bar(cost: u64, max: u64, cells: usize) -> Vec<Seg> {
 pub fn step_tracker(step: StepAt, status: FlowStatus) -> Vec<Seg> {
     let total = usize::try_from(step.total()).expect("flow stage count fits in usize");
     let current = usize::try_from(step.number()).expect("flow stage number fits in usize");
+    assert!(current >= 1);
+    assert!(current <= total);
     let mut segs = Vec::with_capacity(total);
-    let running = matches!(
-        status,
-        FlowStatus::Running | FlowStatus::StoppingForTakeOver
-    );
-    let done = matches!(
-        status,
-        FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed
-    );
     for idx in 1..=total {
         let (glyph, style) = match idx.cmp(&current) {
             std::cmp::Ordering::Less => ("■", mute()),
-            std::cmp::Ordering::Equal => {
-                if running {
+            std::cmp::Ordering::Equal => match status {
+                FlowStatus::Running | FlowStatus::StoppingForTakeOver => {
                     ("■", Style::new().fg(moonlight::BLUE))
-                } else if done {
-                    ("■", Style::new().fg(moonlight::GREEN))
-                } else {
-                    ("□", mute())
                 }
-            }
+                FlowStatus::Queued => ("◦", Style::new().fg(moonlight::YELLOW)),
+                FlowStatus::Merged | FlowStatus::ReadyToMerge | FlowStatus::Reviewed => {
+                    ("■", Style::new().fg(moonlight::GREEN))
+                }
+                FlowStatus::WaitingInteractive
+                | FlowStatus::ConfirmMerge
+                | FlowStatus::Paused { .. } => ("□", mute()),
+            },
             std::cmp::Ordering::Greater => ("□", mute()),
         };
         segs.push(Seg::new(glyph, style));
     }
+    assert_eq!(segs.len(), total);
     segs
 }
 

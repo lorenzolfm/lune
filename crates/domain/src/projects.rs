@@ -23,13 +23,13 @@ pub use kept::{FILE_BYTES_MAX, parse, written};
 pub use layout::{FRAME_CELLS, LAYOUT_VIEWS_MAX, Side, Size};
 pub use spot::CLONE_WORKTREES_MAX;
 pub use spot::{BARE, Bareness, CloneRoot, Listed, Spot, clone_root, porcelain};
+pub use view::LINE_BYTES_MAX;
 pub use view::View;
 pub use view::{
     Access, Argv, Arranged, Grouped, Laid, Layout, LayoutRef, Line, Opens, Placed, Prompted, Runs,
-    Session, SplitAt, quoted,
+    SplitAt, quoted,
 };
 pub use view::{Focus, KeptTab, Tab};
-pub use view::{LINE_BYTES_MAX, SESSION_BYTES_MAX};
 pub use view::{Role, Terminal, TerminalViewId};
 
 pub const PROJECTS_MAX: usize = 64;
@@ -717,8 +717,9 @@ impl Project {
             .map(|(subfolder, _)| subfolder)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn worktree_at(&self, subfolder: &Subfolder) -> Option<WorktreeId> {
+    fn worktree_at(&self, subfolder: &Subfolder) -> Option<WorktreeId> {
         let Holds::Clone(rows) = &self.holds else {
             return None;
         };
@@ -931,16 +932,6 @@ impl Worktree<Laid> {
             used: self.used,
         }
     }
-
-    #[must_use]
-    pub fn as_laid(&self) -> WorktreeRef<'_, &Laid> {
-        WorktreeRef {
-            id: self.id,
-            renamed: self.renamed.as_ref(),
-            layout: &self.layout,
-            used: self.used,
-        }
-    }
 }
 
 impl<L> Worktree<L> {
@@ -1104,8 +1095,45 @@ pub struct Projects {
     projects: Vec<Project>,
 }
 
+enum FirstView {
+    Welcome,
+    Terminal(Opens),
+}
+
+impl FirstView {
+    fn at(self, folder: Dir, view: ViewId) -> View {
+        match self {
+            Self::Welcome => View::Welcome(view),
+            Self::Terminal(opens) => View::Terminal(Terminal::new(
+                TerminalViewId::new(view),
+                folder,
+                opens.runs(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ShipAt {
+    Start,
+    Join,
+    Pull(Name),
+}
+
 #[derive(Debug)]
 pub enum Change {
+    PrepareShip {
+        spot: Spot,
+        target: ShipAt,
+    },
+    OpenStep {
+        welcome: ViewId,
+        step: Terminal,
+    },
+    FinishStep {
+        step: TerminalViewId,
+        welcome: ViewId,
+    },
     AddProject {
         spot: Spot,
         name: Option<ProjectName>,
@@ -1258,7 +1286,7 @@ pub enum Closing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseTarget {
     Terminal(TerminalKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
 }
 
 #[derive(Debug)]
@@ -1319,31 +1347,70 @@ impl Ask {
             },
             Asked::Start(asked::Start {
                 folder,
-                name: named,
-            }) => Change::Start {
-                spot: spot(&folder).map_err(field("folder"))?,
-                name: named
-                    .as_deref()
-                    .map(ProjectName::parse)
-                    .transpose()
-                    .map_err(field("name"))?,
-            },
+                name,
+                prepare_ship,
+            }) => {
+                let spot = spot(&folder).map_err(field("folder"))?;
+                match (prepare_ship, name) {
+                    (true, None) => Change::PrepareShip {
+                        spot,
+                        target: ShipAt::Start,
+                    },
+                    (true, Some(_)) => {
+                        return Err("name: a ship start cannot name a project".to_owned());
+                    }
+                    (false, named) => Change::Start {
+                        spot,
+                        name: named
+                            .as_deref()
+                            .map(ProjectName::parse)
+                            .transpose()
+                            .map_err(field("name"))?,
+                    },
+                }
+            }
             Asked::Pull(asked::Pull {
                 folder,
                 name,
                 agent,
-            }) => Change::Pull {
-                spot: spot(&folder).map_err(field("folder"))?,
-                name: Name::parse(&name).map_err(field("name"))?,
-                agent: agent
-                    .map(Argv::of_api)
-                    .transpose()
-                    .map_err(field("agent"))?,
-            },
-            Asked::Join(asked::Join { folder, opens }) => Change::Join {
-                spot: spot(&folder).map_err(field("folder"))?,
-                opens: Opens::of_api(opens).map_err(field("opens"))?,
-            },
+                prepare_ship,
+            }) => {
+                let spot = spot(&folder).map_err(field("folder"))?;
+                let name = Name::parse(&name).map_err(field("name"))?;
+                match (prepare_ship, agent) {
+                    (true, None) => Change::PrepareShip {
+                        spot,
+                        target: ShipAt::Pull(name),
+                    },
+                    (true, Some(_)) => {
+                        return Err("agent: a ship pull cannot open an agent".to_owned());
+                    }
+                    (false, agent) => Change::Pull {
+                        spot,
+                        name,
+                        agent: agent
+                            .map(Argv::of_api)
+                            .transpose()
+                            .map_err(field("agent"))?,
+                    },
+                }
+            }
+            Asked::Join(asked::Join {
+                folder,
+                opens,
+                prepare_ship,
+            }) => {
+                let spot = spot(&folder).map_err(field("folder"))?;
+                let opens = Opens::of_api(opens).map_err(field("opens"))?;
+                match (prepare_ship, opens) {
+                    (true, Opens::Shell) => Change::PrepareShip {
+                        spot,
+                        target: ShipAt::Join,
+                    },
+                    (true, _) => return Err("opens: a ship join cannot open a command".to_owned()),
+                    (false, opens) => Change::Join { spot, opens },
+                }
+            }
             Asked::RenameProject(asked::RenameProject { project, to }) => Change::RenameProject {
                 project: id("project", project).map(ProjectId)?,
                 to: ProjectName::parse(&to).map_err(field("to"))?,
@@ -1440,7 +1507,7 @@ impl Ask {
                         .map(Ask::CloseView),
                     (None, Some(view)) => id("view", view)
                         .map(ViewId)
-                        .map(CloseTarget::NonTerminal)
+                        .map(CloseTarget::ViewById)
                         .map(Ask::CloseView),
                     (Some(_), Some(_)) => {
                         Err("close_view: it names both a terminal and a view".to_owned())
@@ -1489,6 +1556,9 @@ impl Change {
         match self {
             Change::AddProject { .. }
             | Change::AddWorktree { .. }
+            | Change::PrepareShip { .. }
+            | Change::OpenStep { .. }
+            | Change::FinishStep { .. }
             | Change::Start { .. }
             | Change::Pull { .. }
             | Change::Join { .. }
@@ -1764,9 +1834,10 @@ impl Projects {
     fn added_at<'a>(&self, change: &'a Change) -> Option<&'a Dir> {
         match change {
             Change::AddProject { spot, .. } => Some(spot.dir()),
-            Change::Start { spot, .. } | Change::Pull { spot, .. } | Change::Join { spot, .. } => {
-                self.inside(spot).is_none().then_some(spot.dir())
-            }
+            Change::PrepareShip { spot, .. }
+            | Change::Start { spot, .. }
+            | Change::Pull { spot, .. }
+            | Change::Join { spot, .. } => self.inside(spot).is_none().then_some(spot.dir()),
             _ => None,
         }
     }
@@ -1831,6 +1902,35 @@ impl Projects {
     ) -> Result<(Projects, Option<Made>), String> {
         let mut changed = self.clone();
         let made = match change {
+            Change::PrepareShip { spot, target } => Some(match target {
+                ShipAt::Start => {
+                    self.start_at(&mut changed, &spot, None, FirstView::Welcome, &mut draw)?
+                }
+                ShipAt::Join => self.join_at(&mut changed, &spot, FirstView::Welcome, &mut draw)?,
+                ShipAt::Pull(name) => {
+                    self.pull_at(&mut changed, &spot, name, FirstView::Welcome, &mut draw)?
+                }
+            }),
+            Change::OpenStep { welcome, step } => {
+                let layout = changed.only_view(welcome, step.id().view())?;
+                if !matches!(layout.get(welcome), Some(View::Welcome(_))) || step.role().is_some() {
+                    return Err(format!(
+                        "view {welcome} cannot be exchanged for a flow step"
+                    ));
+                }
+                *layout = Laid::first(View::Terminal(step));
+                None
+            }
+            Change::FinishStep { step, welcome } => {
+                let view = step.view();
+                let layout = changed.only_view(view, welcome)?;
+                if !matches!(layout.get(view), Some(View::Terminal(held)) if held.role().is_none())
+                {
+                    return Err(format!("view {view} is not a flow step"));
+                }
+                *layout = Laid::first(View::Welcome(welcome));
+                None
+            }
             Change::AddProject { spot, name } => {
                 Some(Made::Project(changed.with_project(&spot, name, &mut draw)?))
             }
@@ -1844,85 +1944,32 @@ impl Projects {
                     .project_of(project)
                     .ok_or_else(|| unknown("project", project))?;
                 let within = held.within(&spot).ok_or_else(|| held.unplaced(&spot))?;
-                let made = self.landed(&mut changed, project, within, name, &opens, &mut draw)?;
-                Some(made.ok_or_else(|| held.unplaced(&spot))?.into_made())
-            }
-            Change::Start { spot, name } => {
-                let (project, within) = match self.inside(&spot) {
-                    Some(found) => found,
-                    None => changed.made_inside(&spot, name, &mut draw)?,
-                };
                 let made = self.landed(
                     &mut changed,
                     project,
                     within,
-                    None,
-                    &Opens::Shell,
+                    name,
+                    FirstView::Terminal(opens),
                     &mut draw,
                 )?;
-                match made {
-                    Some(made) => Some(made.into_made()),
-                    None => match changed.project_of(project).and_then(Project::last_used) {
-                        Some(last) => Some(Made::Found(last)),
-                        None => Some(Made::Project(project)),
-                    },
-                }
-            }
-            Change::Pull { spot, name, agent } => {
-                let (project, within) = match self.inside(&spot) {
-                    Some(found) => found,
-                    None => changed.made_inside(&spot, None, &mut draw)?,
-                };
-                if let Within::Worktree(found) = within {
-                    let held = changed
-                        .project_of(project)
-                        .ok_or_else(|| unknown("project", project))?;
-                    let place = spot.place();
-                    if held.folder(found).as_ref() != Some(&place) {
-                        let plain = held.plain();
-                        let plain = plain.expect("a clone's worktree is at the folder pulled");
-                        return Err(held_by_folder(&place, &plain));
-                    }
-                }
-                let opens = Opens::first(agent);
-                let made =
-                    self.landed(&mut changed, project, within, Some(name), &opens, &mut draw)?;
-                let held = changed
-                    .project_of(project)
-                    .ok_or_else(|| unknown("project", project))?;
                 Some(made.ok_or_else(|| held.unplaced(&spot))?.into_made())
             }
+            Change::Start { spot, name } => Some(self.start_at(
+                &mut changed,
+                &spot,
+                name,
+                FirstView::Terminal(Opens::Shell),
+                &mut draw,
+            )?),
+            Change::Pull { spot, name, agent } => Some(self.pull_at(
+                &mut changed,
+                &spot,
+                name,
+                FirstView::Terminal(Opens::first(agent)),
+                &mut draw,
+            )?),
             Change::Join { spot, opens } => {
-                if let Some((own, plain)) = self.swallower(&spot) {
-                    return Err(held_by_folder(&own, &plain));
-                }
-                let (project, within) = match self.inside(&spot) {
-                    Some(found) => found,
-                    None => changed.made_inside(&spot, None, &mut draw)?,
-                };
-                let made = self.landed(&mut changed, project, within, None, &opens, &mut draw)?;
-                let held = changed
-                    .project_of(project)
-                    .ok_or_else(|| unknown("project", project))?;
-                let joined = made.ok_or_else(|| held.unplaced(&spot))?;
-                let at = held
-                    .folder(joined.id())
-                    .expect("a joined worktree has a folder");
-                if spot.is_clone() {
-                    assert_eq!(
-                        at,
-                        spot.place(),
-                        "a clone's worktree is joined at its folder"
-                    );
-                } else if let Some(top) = spot.repository() {
-                    assert!(
-                        top.nests(&at),
-                        "{} is joined at {}, in its repository",
-                        top.0,
-                        at.0
-                    );
-                }
-                Some(joined.into_made())
+                Some(self.join_at(&mut changed, &spot, FirstView::Terminal(opens), &mut draw)?)
             }
             Change::Listed { root, listed, seen } => {
                 changed.worktrees_listed(&root, listed.subfolders(), &seen)?;
@@ -2429,13 +2476,105 @@ impl Projects {
         self.inside(spot).ok_or_else(outside)
     }
 
+    fn start_at(
+        &self,
+        changed: &mut Projects,
+        spot: &Spot,
+        name: Option<ProjectName>,
+        first: FirstView,
+        draw: &mut impl FnMut() -> io::Result<Id>,
+    ) -> Result<Made, String> {
+        let (project, within) = match self.inside(spot) {
+            Some(found) => found,
+            None => changed.made_inside(spot, name, draw)?,
+        };
+        let made = self.landed(changed, project, within, None, first, draw)?;
+        Ok(match made {
+            Some(made) => made.into_made(),
+            None => match changed.project_of(project).and_then(Project::last_used) {
+                Some(last) => Made::Found(last),
+                None => Made::Project(project),
+            },
+        })
+    }
+
+    fn pull_at(
+        &self,
+        changed: &mut Projects,
+        spot: &Spot,
+        name: Name,
+        first: FirstView,
+        draw: &mut impl FnMut() -> io::Result<Id>,
+    ) -> Result<Made, String> {
+        let (project, within) = match self.inside(spot) {
+            Some(found) => found,
+            None => changed.made_inside(spot, None, draw)?,
+        };
+        if let Within::Worktree(found) = within {
+            let held = changed
+                .project_of(project)
+                .ok_or_else(|| unknown("project", project))?;
+            let place = spot.place();
+            if held.folder(found).as_ref() != Some(&place) {
+                let plain = held.plain();
+                let plain = plain.expect("a clone's worktree is at the folder pulled");
+                return Err(held_by_folder(&place, &plain));
+            }
+        }
+
+        let made = self.landed(changed, project, within, Some(name), first, draw)?;
+        let held = changed
+            .project_of(project)
+            .ok_or_else(|| unknown("project", project))?;
+        Ok(made.ok_or_else(|| held.unplaced(spot))?.into_made())
+    }
+
+    fn join_at(
+        &self,
+        changed: &mut Projects,
+        spot: &Spot,
+        first: FirstView,
+        draw: &mut impl FnMut() -> io::Result<Id>,
+    ) -> Result<Made, String> {
+        if let Some((own, plain)) = self.swallower(spot) {
+            return Err(held_by_folder(&own, &plain));
+        }
+        let (project, within) = match self.inside(spot) {
+            Some(found) => found,
+            None => changed.made_inside(spot, None, draw)?,
+        };
+        let made = self.landed(changed, project, within, None, first, draw)?;
+        let held = changed
+            .project_of(project)
+            .ok_or_else(|| unknown("project", project))?;
+        let joined = made.ok_or_else(|| held.unplaced(spot))?;
+        let at = held
+            .folder(joined.id())
+            .expect("a joined worktree has a folder");
+        if spot.is_clone() {
+            assert_eq!(
+                at,
+                spot.place(),
+                "a clone's worktree is joined at its folder"
+            );
+        } else if let Some(top) = spot.repository() {
+            assert!(
+                top.nests(&at),
+                "{} is joined at {}, in its repository",
+                top.0,
+                at.0
+            );
+        }
+        Ok(joined.into_made())
+    }
+
     fn landed(
         &self,
         changed: &mut Projects,
         project: ProjectId,
         within: Within,
         name: Option<Name>,
-        opens: &Opens,
+        first: FirstView,
         draw: &mut impl FnMut() -> io::Result<Id>,
     ) -> Result<Option<Landed>, String> {
         match within {
@@ -2448,7 +2587,7 @@ impl Projects {
                 if self.find(found).is_some() {
                     Ok(Some(Landed::Found(found)))
                 } else {
-                    changed.first_opened_folder(found, opens, draw)?;
+                    changed.first_opened_folder(found, first, draw)?;
                     assert!(
                         changed
                             .find(found)
@@ -2464,13 +2603,7 @@ impl Projects {
                     &subfolder,
                     name,
                     false,
-                    |folder, view| {
-                        View::Terminal(Terminal::new(
-                            TerminalViewId::new(view),
-                            folder,
-                            opens.runs(),
-                        ))
-                    },
+                    |folder, view| first.at(folder, view),
                     draw,
                 )?;
                 assert!(
@@ -2529,13 +2662,13 @@ impl Projects {
     fn first_opened_folder(
         &mut self,
         worktree: WorktreeId,
-        opens: &Opens,
+        first: FirstView,
         draw: &mut impl FnMut() -> io::Result<Id>,
     ) -> Result<(), String> {
         if self.view_count() >= VIEWS_MAX {
             return Err(format!("there are {VIEWS_MAX} views, as many as are kept"));
         }
-        let terminal = TerminalViewId::new(ViewId(self.fresh(draw)?));
+        let view = ViewId(self.fresh(draw)?);
         let (folder, own) = self
             .projects
             .iter_mut()
@@ -2548,11 +2681,10 @@ impl Projects {
             own.layout.is_empty(),
             "worktree {worktree} is made with no view yet"
         );
-        let first = View::Terminal(Terminal::new(terminal, folder, opens.runs()));
-        own.layout = Layout::first(first);
+        own.layout = Layout::first(first.at(folder, view));
         assert!(
-            own.layout.holds(terminal.view()),
-            "newly opened folder worktree holds its first terminal"
+            own.layout.holds(view),
+            "newly opened folder worktree holds its first view"
         );
         Ok(())
     }
@@ -2745,16 +2877,6 @@ impl Projects {
     #[must_use]
     pub fn find(&self, worktree: WorktreeId) -> Option<(&Project, WorktreeRef<'_>)> {
         self.worktrees().find(|(_, it)| it.id == worktree)
-    }
-
-    #[must_use]
-    pub fn existing_worktree_for(&self, spot: &Spot) -> Option<WorktreeId> {
-        let (project, within) = self.inside(spot)?;
-        match within {
-            Within::Worktree(worktree) => Some(worktree),
-            Within::Project => self.project_of(project).and_then(Project::last_used),
-            Within::Unmade(_) => None,
-        }
     }
 
     #[must_use]
@@ -2954,6 +3076,17 @@ impl Projects {
         }
         assert!(!self.holds(view.0), "view {view} left its layout");
         Ok(())
+    }
+
+    fn only_view(&mut self, from: ViewId, replacement: ViewId) -> Result<&mut Laid, String> {
+        if self.holds(replacement.0) {
+            return Err(format!("the id {replacement} is taken"));
+        }
+        let layout = self.layout_of(from)?;
+        if layout.len() != 1 {
+            return Err(format!("view {from} is not alone"));
+        }
+        Ok(layout)
     }
 
     fn layout_of(&mut self, view: ViewId) -> Result<&mut Laid, String> {
@@ -3679,6 +3812,123 @@ mod tests {
         );
         let around = refused(&projects, join("/w", "fix"));
         assert!(matches!(around, Err(Refused::Nests(_))), "{around:?}");
+    }
+
+    #[test]
+    fn preparing_a_ship_leaves_existing_views_and_needs_no_shell_on_a_new_worktree() {
+        use api::change_projects_request::{Change as Asked, Join, Pull, Start};
+
+        let mut projects = Projects::default();
+        clone(&mut projects, "/w/lune", &["main"]);
+        let main = at(&projects, "/w/lune/main").unwrap();
+        let join = Change::PrepareShip {
+            spot: spot_at("/w/lune", "main"),
+            target: ShipAt::Join,
+        };
+        assert!(join.opens().is_none());
+        let (same, found) = change(&projects, join).unwrap();
+        assert_eq!(found, Some(Made::Found(main)));
+        assert_eq!(same, projects);
+
+        let start = Asked::Start(Start {
+            folder: "/w/notes".to_owned(),
+            name: None,
+            prepare_ship: true,
+        });
+        let join = Asked::Join(Join {
+            folder: "/w/lune/feat".to_owned(),
+            opens: Some(Opens::Shell.to_api()),
+            prepare_ship: true,
+        });
+        let pull = Asked::Pull(Pull {
+            folder: "/w/lune/issue-7".to_owned(),
+            name: "#7".to_owned(),
+            agent: None,
+            prepare_ship: true,
+        });
+        for (request, spot, expected_name) in [
+            (start, folder("/w/notes"), None),
+            (join, spot_at("/w/lune", "feat"), None),
+            (pull, spot_at("/w/lune", "issue-7"), Some(name("#7"))),
+        ] {
+            let Ask::Change(prepare) = Ask::of_api(request, |path| {
+                assert_eq!(path, spot.place().as_str());
+                Ok(spot.clone())
+            })
+            .unwrap() else {
+                panic!("a ship prepares a worktree");
+            };
+            assert!(prepare.opens().is_none());
+            let Made::Worktree(made) = add(&mut projects, prepare) else {
+                panic!("the ship makes a worktree");
+            };
+            let (_, row) = projects.find(made).unwrap();
+            assert_eq!(row.renamed(), expected_name.as_ref());
+            assert_eq!(row.layout().len(), 1);
+            assert!(matches!(
+                row.layout().views().next(),
+                Some(View::Welcome(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn preparing_a_ship_refuses_conflicting_landing_options() {
+        use api::change_projects_request::{Change as Asked, Join, Pull, Start};
+        let agent = Argv::parse(vec!["claude".to_owned()]).unwrap();
+        let requests = [
+            Asked::Start(Start {
+                folder: "/w".to_owned(),
+                name: Some("named".to_owned()),
+                prepare_ship: true,
+            }),
+            Asked::Join(Join {
+                folder: "/w".to_owned(),
+                opens: Some(Opens::Command(agent.clone()).to_api()),
+                prepare_ship: true,
+            }),
+            Asked::Pull(Pull {
+                folder: "/w".to_owned(),
+                name: "#7".to_owned(),
+                agent: Some(agent.to_api()),
+                prepare_ship: true,
+            }),
+        ];
+        for request in requests {
+            assert!(Ask::of_api(request, |path| Ok(folder(path))).is_err());
+        }
+    }
+
+    #[test]
+    fn a_step_exchanges_only_a_lone_welcome_for_a_fresh_non_orchestrator_terminal() {
+        let mut projects = Projects::default();
+        let prepare = Change::PrepareShip {
+            spot: spot_at("/w/lune", "topic"),
+            target: ShipAt::Join,
+        };
+        let Made::Worktree(worktree) = add(&mut projects, prepare) else {
+            panic!("the ship makes a worktree");
+        };
+        let welcome = layout(&projects, worktree).last_focus().unwrap();
+        let open = |step| Change::OpenStep { welcome, step };
+        let terminal = |id| Terminal::new(id, dir("/w/lune/topic"), Runs::Shell);
+        let step = terminal_view(100);
+        let collision = terminal(TerminalViewId::new(welcome));
+        assert!(change(&projects, open(collision)).is_err());
+        let orchestrator = terminal(step).roled(Some(Role::ProjectOrchestrator));
+        assert!(change(&projects, open(orchestrator)).is_err());
+        let (active, _) = change(&projects, open(terminal(step))).unwrap();
+        assert_eq!(first(&active, worktree), step.view());
+        assert_eq!(parse(&written(&active)).unwrap(), active);
+        let finish = || Change::FinishStep { step, welcome };
+        let (restored, _) = change(&active, finish()).unwrap();
+        assert_eq!(parse(&written(&restored)).unwrap(), projects);
+
+        let mut shared = active;
+        opened(&mut shared, worktree, 101, Placed::Tab);
+        assert!(change(&shared, finish()).is_err());
+        opened(&mut projects, worktree, 101, Placed::Tab);
+        assert!(change(&projects, open(terminal(step))).is_err());
     }
 
     #[test]
@@ -5631,7 +5881,7 @@ mod tests {
         let ask = Ask::of_api(by_view, |_| panic!("spot must not run")).unwrap();
         assert!(matches!(
             ask,
-            Ask::CloseView(CloseTarget::NonTerminal(v)) if v == ViewId::of(9).unwrap()
+            Ask::CloseView(CloseTarget::ViewById(v)) if v == ViewId::of(9).unwrap()
         ));
 
         let both = Asked::CloseView(CloseView {

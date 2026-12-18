@@ -446,11 +446,7 @@ fn matching_rule<'a>(
         .find(|rule| rule_matches_command(words, rule, check_symlinks))
 }
 
-pub(crate) fn rule_matches_command(
-    words: &[String],
-    rule: &TrustRule,
-    check_symlinks: bool,
-) -> bool {
+fn rule_matches_command(words: &[String], rule: &TrustRule, check_symlinks: bool) -> bool {
     let Some((first, rest)) = words.split_first() else {
         return false;
     };
@@ -535,7 +531,7 @@ fn is_strictly_under(candidate: &str, base: &NormalizedAbsPath, check_symlinks: 
     canonical_candidate != canonical_base && canonical_candidate.starts_with(&canonical_base)
 }
 
-pub(crate) fn dir_allowed(candidate: &str, base: &NormalizedAbsPath, check_symlinks: bool) -> bool {
+fn dir_allowed(candidate: &str, base: &NormalizedAbsPath, check_symlinks: bool) -> bool {
     if !candidate.starts_with('/') || has_parent_component(candidate) {
         return false;
     }

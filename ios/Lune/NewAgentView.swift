@@ -6,19 +6,24 @@ struct NewAgentView: View {
     let project: Project
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
+    @State private var harness = Harness.claudeCode
     @State private var branch = ""
     @State private var outbox = Outbox()
     @State private var landed: Landed?
 
     var body: some View {
         MoonList {
+            Section {
+                HarnessPicker(selection: $harness)
+                    .pickerStyle(.menu)
+            }
             Section("Branch") {
                 PromptedTextField("Branch name", text: $branch, prompt: "fix-the-thing")
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
             Section("What the agent does") {
-                TextField("Words for Claude", text: $outbox.typed, axis: .vertical)
+                TextField("Message \(harness.title)", text: $outbox.typed, axis: .vertical)
                     .lineLimit(3...10)
                     .typed(into: outbox)
                 OutboxNote(outbox: outbox, enabled: ready, retry: start)
@@ -54,7 +59,8 @@ struct NewAgentView: View {
         let branch = branch.trimmingCharacters(in: .whitespaces)
         let going: (String) async throws -> Void = { words in
             landed = try await luned.newAgent(
-                on: machine, project: project.tag.id, branch: branch, words: words)
+                on: machine, project: project.tag.id, branch: branch, harness: harness, words: words
+            )
         }
         Task { await outbox.send(going) }
     }

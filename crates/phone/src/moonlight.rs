@@ -109,7 +109,7 @@ pub fn moonlight(scheme: MoonlightScheme, contrast: MoonlightContrast) -> Moonli
 pub fn flow_hue(state: FlowState) -> MoonlightHue {
     let hue = match state {
         FlowState::Queued => FlowBadgeKind::Queued.hue(),
-        FlowState::Running => FlowBadgeKind::Running.hue(),
+        FlowState::Running | FlowState::Landing => FlowBadgeKind::Running.hue(),
         FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue(),
         FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue(),
         FlowState::Paused {
@@ -117,7 +117,8 @@ pub fn flow_hue(state: FlowState) -> MoonlightHue {
         } => FlowBadgeKind::Paused.hue(),
         FlowState::Paused {
             notice_dismissed: true,
-        } => Hue::Mute,
+        }
+        | FlowState::WaitingForGithub => Hue::Mute,
         FlowState::Merged => FlowBadgeKind::Merged.hue(),
         FlowState::ReadyToMerge | FlowState::Reviewed => FlowBadgeKind::ReadyToMerge.hue(),
     };
@@ -198,6 +199,8 @@ mod tests {
             }),
             MoonlightHue::Mute
         );
+        assert_eq!(flow_hue(FlowState::WaitingForGithub), MoonlightHue::Mute);
+        assert_eq!(flow_hue(FlowState::Landing), MoonlightHue::Cyan);
         assert_eq!(flow_hue(FlowState::Reviewed), MoonlightHue::Green);
     }
 }

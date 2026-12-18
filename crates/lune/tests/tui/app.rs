@@ -48,12 +48,13 @@ fn column_of(screen: &[String], text: &str) -> usize {
 }
 
 #[test]
-fn an_app_opened_with_no_luned_toasts_why_over_the_views_and_not_in_the_sidebar() {
+fn an_app_opened_with_no_luned_shows_why_only_in_the_status_bar() {
     let state = tempfile::tempdir().unwrap();
     let shown = screen(state.path(), Err("none runs"));
-    let edge = column_of(&shown, SIDEBAR_EDGE);
-    assert!(column_of(&shown, LOST) > edge);
-    assert!(column_of(&shown, NO_PROJECTS) > edge);
+    let (bar, content) = shown.split_last().unwrap();
+    assert!(bar.contains(LOST), "{bar}");
+    assert!(content.iter().all(|row| !row.contains(LOST)));
+    assert!(column_of(content, NO_PROJECTS) > column_of(content, SIDEBAR_EDGE));
 }
 
 #[test]
