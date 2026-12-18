@@ -9,13 +9,34 @@ struct MachineView: View {
 
     var body: some View {
         MoonList {
-            if !luned.reaches.isEmpty {
+            if luned.reaches.isEmpty {
+                Section {
+                    VStack(spacing: 12) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.largeTitle)
+                            .foregroundStyle(Palette.accent)
+                            .accessibilityHidden(true)
+                        Text("Connect to your desktop")
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                        Text(
+                            "Watch agents and terminals running on your computer over Tailscale. Make sure Tailscale is active on both devices, then add your machine's name below."
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.mute)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                }
+            } else {
                 Section("Watched") {
                     ForEach(luned.reaches) { reach in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(reach.host)
-                                ReachWords(reached: reach.reached)
+                                ReachWords(reached: reach.reached, via: reach.host)
                                     .font(.caption)
                             }
                             Spacer()
@@ -37,6 +58,7 @@ struct MachineView: View {
                                     .accessibilityLabel("Actions for \(reach.host)")
                                     .touchTarget()
                             }
+                            .buttonStyle(.borderless)
                         }
                     }
                     .onDelete { offsets in
@@ -69,7 +91,7 @@ struct MachineView: View {
                 Text("Add a machine")
             } footer: {
                 Text(
-                    "Enter a Tailscale hostname or IP address, such as desktop, desktop.tailnet.ts.net, 100.101.2.3, or fd7a:115c:a1e0::1. Leave out http:// and port numbers — Lune adds the port automatically. Each machine lets the phone in through its own devices file."
+                    "Enter your machine's Tailscale name or IP address (for example, desktop or 100.101.2.3). Leave out http:// and port numbers."
                 )
             }
         }
@@ -113,6 +135,8 @@ struct MachineView: View {
 
 struct ReachWords: View {
     let reached: Reached
+    let via: String
+    @Environment(Luned.self) private var luned
     @State private var showingDetails = false
 
     var body: some View {
@@ -120,14 +144,27 @@ struct ReachWords: View {
         case .reached:
             Text("Reached").foregroundStyle(Palette.mute)
         case .reaching:
-            Text("Reaching…").foregroundStyle(Palette.mute)
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityHidden(true)
+                Text("Reaching…")
+                    .foregroundStyle(Palette.mute)
+            }
+            .accessibilityElement(children: .combine)
         case .unreached(let explained, let since):
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 if let since {
                     Text("Last reached \(Text(since, style: .relative)) ago")
                         .foregroundStyle(Palette.mute)
                 }
-                ErrorNotice(explained.summary)
+                if case .unreached? = luned.reaches.first(where: { $0.host == via })?.reached {
+                    ErrorNotice(explained.summary, retry: { luned.reconnect(via) })
+                } else {
+                    ErrorNotice(explained.summary)
+                    Text("\(via) manages this connection and retries automatically.")
+                        .foregroundStyle(Palette.mute)
+                }
                 if let detail = explained.detail {
                     DisclosureGroup("Technical details", isExpanded: $showingDetails) {
                         Text(detail)
