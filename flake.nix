@@ -10,6 +10,10 @@
       url = "github:ghostty-org/ghostty/108cacb17ed8990840cd14abfce43d8ed8503ca1";
       flake = false;
     };
+    advisory-db = {
+      url = "github:rustsec/advisory-db";
+      flake = false;
+    };
   };
 
   outputs =
@@ -19,6 +23,7 @@
       rust-overlay,
       crane,
       ghostty,
+      advisory-db,
       ...
     }:
     let
@@ -122,7 +127,7 @@
         gitDeps.${ghosttySys.source}.ghosttyRev
           or (throw "gitDeps has no ghosttyRev for libghostty-vt-sys from ${ghosttySys.source}");
 
-      cachedPathsMax = 32;
+      cachedPathsMax = 64;
 
       build =
         system:
@@ -213,6 +218,9 @@
             ./proto
             ./skills/lune/SKILL.md
             ./skills/lune-talk/SKILL.md
+            ./skills/lune-orchestrator/SKILL.md
+            ./skills/correctness-review/SKILL.md
+            ./skills/state-invariants-review/SKILL.md
             ./Cargo.toml
             ./Cargo.lock
           ];
@@ -349,6 +357,7 @@
                 "luned"
                 "lune-diff"
                 "lune-domain"
+                "lune-macos-proc"
                 "lune-protocol"
                 "lune-mux"
                 "lune-phone"
@@ -718,6 +727,23 @@
             allowedReferences = [ ];
           };
 
+          advisoryDbDir = "advisory-db-3157b0e258782691";
+
+          advisories = craneLib.cargoDeny {
+            inherit (daemon) version cargoVendorDir;
+            pname = "luned-advisories";
+            src = denySrc;
+            cargoDenyChecks = "advisories --allow index-failure";
+            cargoDenyExtraArgs = "--offline --locked";
+            allowedReferences = [ ];
+            preBuild = ''
+              db="$CARGO_HOME/advisory-dbs/${advisoryDbDir}"
+              mkdir -p "$db/.git"
+              cp -r --no-preserve=mode ${advisory-db}/crates "$db/crates"
+              touch "$db/.git/FETCH_HEAD"
+            '';
+          };
+
           markerCheck =
             name: attrs: command:
             pkgs.runCommand name ({ allowedReferences = [ ]; } // attrs) command;
@@ -893,6 +919,26 @@
                     exit 1
                   ''
               );
+            code-markdown =
+              let
+                rootPrefix = "${toString ./.}/";
+                evaluatedCargoMarkdown = map (pkgs.lib.removePrefix rootPrefix) (
+                  builtins.filter (pkgs.lib.hasSuffix ".md") (map toString (pkgs.lib.fileset.toList cargoFiles))
+                );
+                failures = import ./nix/code-markdown.nix {
+                  root = ./.;
+                  inherit evaluatedCargoMarkdown;
+                };
+              in
+              markerCheck "lune-code-markdown" { } (
+                if failures == [ ] then
+                  ''touch "$out"''
+                else
+                  ''
+                    printf '%s\n' ${pkgs.lib.escapeShellArgs failures} >&2
+                    exit 1
+                  ''
+              );
             comments =
               let
                 comments = import ./nix/comments.nix { inherit pkgs; };
@@ -922,6 +968,37 @@
                   find . -name '*.ts' -print0 | ${pkgs.findutils}/bin/xargs -0 -r ${pkgs.lib.getExe typescript}
                   touch "$out"
                 '';
+            workflows =
+              let
+                workflows = import ./nix/workflows.nix { inherit pkgs; };
+              in
+              markerCheck "lune-workflows"
+                {
+                  nativeBuildInputs = [ pkgs.git ];
+                  src = pkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = pkgs.lib.fileset.unions [
+                      ./.github/workflows
+                      ./.github/actionlint.yaml
+                      (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
+                    ];
+                  };
+                }
+                ''
+                  cp -R "$src/." .
+                  git init --quiet
+                  git add --force .
+                  ${pkgs.lib.getExe workflows}
+                  touch "$out"
+                '';
+            site =
+              let
+                site = import ./nix/site.nix { inherit pkgs; };
+              in
+              markerCheck "lune-site" { } ''
+                ${pkgs.lib.getExe site} ${./site}
+                touch "$out"
+              '';
           };
 
           crossLintOverlap = builtins.filter (name: linuxLintChecks ? ${name}) (
@@ -1135,10 +1212,26 @@
             )
           );
 
-          checks = cachedChecks // {
+          releaseEval = markerCheck "lune-release-eval" { } (
+            builtins.deepSeq (map (built: built.luned.drvPath) (builtins.attrValues bySystem)) ''touch "$out"''
+          );
+
+          gateChecks = {
+            inherit advisories dev;
+            release-eval = releaseEval;
+          };
+
+          workflowChecks = cachedChecks // {
             cached = cachedCheck;
             inherit lints lints-linux lints-cross;
           };
+
+          gateOverlap = builtins.filter (name: workflowChecks ? ${name}) (builtins.attrNames gateChecks);
+
+          checks =
+            pkgs.lib.throwIfNot (gateOverlap == [ ])
+              "flake.nix: gateChecks overlaps the checks the workflow builds: ${pkgs.lib.concatStringsSep ", " gateOverlap}"
+              (workflowChecks // gateChecks);
 
           dev = import ./nix/dev {
             inherit

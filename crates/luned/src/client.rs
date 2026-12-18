@@ -1101,6 +1101,145 @@ impl Shared {
         .await
     }
 
+    pub async fn start_orchestrator(
+        &self,
+        answer: Answer,
+        request: api::StartOrchestratorRequest,
+    ) -> Result<api::StartOrchestratorResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.start_orchestrator(request).await
+        })
+        .await
+    }
+
+    pub async fn stop_orchestrator(
+        &self,
+        answer: Answer,
+        request: api::StopOrchestratorRequest,
+    ) -> Result<api::StopOrchestratorResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.stop_orchestrator(request).await
+        })
+        .await
+    }
+
+    pub async fn list_orchestrators(
+        &self,
+        answer: Answer,
+        request: api::ListOrchestratorsRequest,
+    ) -> Result<api::ListOrchestratorsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_orchestrators(request).await
+        })
+        .await
+    }
+
+    pub async fn note_journal(
+        &self,
+        answer: Answer,
+        request: api::NoteJournalRequest,
+    ) -> Result<api::NoteJournalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.note_journal(request).await
+        })
+        .await
+    }
+
+    pub async fn need_you(
+        &self,
+        answer: Answer,
+        request: api::NeedYouRequest,
+    ) -> Result<api::NeedYouResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.need_you(request).await
+        })
+        .await
+    }
+
+    pub async fn need_done(
+        &self,
+        answer: Answer,
+        request: api::NeedDoneRequest,
+    ) -> Result<api::NeedDoneResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.need_done(request).await
+        })
+        .await
+    }
+
+    pub async fn list_needs(
+        &self,
+        answer: Answer,
+        request: api::ListNeedsRequest,
+    ) -> Result<api::ListNeedsResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_needs(request).await
+        })
+        .await
+    }
+
+    pub async fn talk_brief(
+        &self,
+        answer: Answer,
+        request: api::TalkBriefRequest,
+    ) -> Result<api::TalkBriefResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.talk_brief(request).await
+        })
+        .await
+    }
+
+    pub async fn note_input(&self, answer: Answer) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.note_input(api::NoteInputRequest {}).await
+        })
+        .await
+    }
+
+    pub async fn open_terminal(
+        &self,
+        answer: Answer,
+        request: api::OpenTerminalRequest,
+    ) -> Result<api::OpenTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.open_terminal(request).await
+        })
+        .await
+    }
+
+    pub async fn focus_view(
+        &self,
+        answer: Answer,
+        request: api::FocusViewRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.focus_view(request).await
+        })
+        .await
+    }
+
+    pub async fn send_input(
+        &self,
+        answer: Answer,
+        request: api::SendInputRequest,
+    ) -> Result<(), Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.send_input(request).await
+        })
+        .await
+    }
+
+    pub async fn dump_terminal(
+        &self,
+        answer: Answer,
+        request: api::DumpTerminalRequest,
+    ) -> Result<api::DumpTerminalResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.dump_terminal(request).await
+        })
+        .await
+    }
+
     pub async fn prunes(
         &self,
         answer: Answer,
@@ -2609,6 +2748,97 @@ mod tests {
             &self,
             _: GrpcRequest<api::UnwatchReviewRequest>,
         ) -> Result<GrpcResponse<api::UnwatchReviewResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn start_orchestrator(
+            &self,
+            _: GrpcRequest<api::StartOrchestratorRequest>,
+        ) -> Result<GrpcResponse<api::StartOrchestratorResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn stop_orchestrator(
+            &self,
+            _: GrpcRequest<api::StopOrchestratorRequest>,
+        ) -> Result<GrpcResponse<api::StopOrchestratorResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_orchestrators(
+            &self,
+            _: GrpcRequest<api::ListOrchestratorsRequest>,
+        ) -> Result<GrpcResponse<api::ListOrchestratorsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn note_journal(
+            &self,
+            _: GrpcRequest<api::NoteJournalRequest>,
+        ) -> Result<GrpcResponse<api::NoteJournalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn need_you(
+            &self,
+            _: GrpcRequest<api::NeedYouRequest>,
+        ) -> Result<GrpcResponse<api::NeedYouResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn need_done(
+            &self,
+            _: GrpcRequest<api::NeedDoneRequest>,
+        ) -> Result<GrpcResponse<api::NeedDoneResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_needs(
+            &self,
+            _: GrpcRequest<api::ListNeedsRequest>,
+        ) -> Result<GrpcResponse<api::ListNeedsResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn talk_brief(
+            &self,
+            _: GrpcRequest<api::TalkBriefRequest>,
+        ) -> Result<GrpcResponse<api::TalkBriefResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn note_input(
+            &self,
+            _: GrpcRequest<api::NoteInputRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn open_terminal(
+            &self,
+            _: GrpcRequest<api::OpenTerminalRequest>,
+        ) -> Result<GrpcResponse<api::OpenTerminalResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn focus_view(
+            &self,
+            _: GrpcRequest<api::FocusViewRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn send_input(
+            &self,
+            _: GrpcRequest<api::SendInputRequest>,
+        ) -> Result<GrpcResponse<()>, Status> {
+            Err(unserved())
+        }
+
+        async fn dump_terminal(
+            &self,
+            _: GrpcRequest<api::DumpTerminalRequest>,
+        ) -> Result<GrpcResponse<api::DumpTerminalResponse>, Status> {
             Err(unserved())
         }
 

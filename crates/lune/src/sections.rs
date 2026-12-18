@@ -3,11 +3,16 @@ use std::fs;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::agent::Harness;
 use lune_domain::flows::FlowStatus;
-use lune_domain::projects::WorktreeId;
+use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
+use lune_domain::rows::OrchestratorTerminal;
+use lune_protocol::agent_status::AgentStatus;
+use lune_protocol::program_status::Title;
 use luned::flows::review_store::SavedReview;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,7 +21,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::icons;
 use crate::machines::Machine;
 use crate::moonlight;
-use crate::sidebar::{self, Place, WorktreePlace};
+use crate::sidebar::{
+    self, LiveMark, Place, Rest, SleepingPlace, SpinnerFrame, ViewKey, ViewPlace, WorktreePlace,
+};
 use crate::state;
 use crate::sweep::cells;
 
@@ -45,14 +52,16 @@ pub enum Section {
     Flows,
     Reviews,
     Dashboard,
+    Orchestrators,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [
+    pub const ALL: [Section; 5] = [
         Section::Work,
         Section::Flows,
         Section::Reviews,
         Section::Dashboard,
+        Section::Orchestrators,
     ];
 
     #[must_use]
@@ -62,6 +71,7 @@ impl Section {
             Section::Flows => "Flows",
             Section::Reviews => "Reviews",
             Section::Dashboard => "Dashboard",
+            Section::Orchestrators => "Orchestrators",
         }
     }
 
@@ -72,6 +82,7 @@ impl Section {
             Section::Flows => icons::FLOWS,
             Section::Reviews => icons::REVIEWS,
             Section::Dashboard => icons::DASHBOARD,
+            Section::Orchestrators => icons::ORCHESTRATOR,
         }
     }
 
@@ -82,6 +93,7 @@ impl Section {
             Section::Flows => '2',
             Section::Reviews => '3',
             Section::Dashboard => '4',
+            Section::Orchestrators => '5',
         }
     }
 
@@ -104,6 +116,7 @@ impl Section {
             Section::Flows => Some(Showing::Flows),
             Section::Reviews => Some(Showing::Reviews),
             Section::Dashboard => None,
+            Section::Orchestrators => Some(Showing::Orchestrators),
         }
     }
 }
@@ -129,10 +142,16 @@ pub enum Showing {
     Work,
     Flows,
     Reviews,
+    Orchestrators,
 }
 
 impl Showing {
-    pub const ALL: [Showing; 3] = [Showing::Work, Showing::Flows, Showing::Reviews];
+    pub const ALL: [Showing; 4] = [
+        Showing::Work,
+        Showing::Flows,
+        Showing::Reviews,
+        Showing::Orchestrators,
+    ];
 
     #[must_use]
     pub const fn section(self) -> Section {
@@ -140,6 +159,7 @@ impl Showing {
             Showing::Work => Section::Work,
             Showing::Flows => Section::Flows,
             Showing::Reviews => Section::Reviews,
+            Showing::Orchestrators => Section::Orchestrators,
         }
     }
 
@@ -166,6 +186,7 @@ impl Showing {
             Showing::Work => "work",
             Showing::Flows => "flows",
             Showing::Reviews => "reviews",
+            Showing::Orchestrators => "orchestrators",
         }
     }
 
@@ -246,6 +267,7 @@ pub struct Counts {
     pub work: usize,
     pub flows: usize,
     pub reviews: usize,
+    pub orchestrators: usize,
 }
 
 impl Counts {
@@ -256,6 +278,7 @@ impl Counts {
             Section::Flows => self.flows,
             Section::Reviews => self.reviews,
             Section::Dashboard => 0,
+            Section::Orchestrators => self.orchestrators,
         }
     }
 }
@@ -380,6 +403,8 @@ fn laid_strip(tabs: &[Tab], gap: usize, showing: Showing, focused: bool) -> Stri
 }
 
 pub trait Entry {
+    const LIMIT: usize = ENTRIES_MAX;
+
     type Key: Clone + PartialEq + fmt::Debug;
     type Group: Copy + PartialEq + fmt::Debug;
 
@@ -387,11 +412,11 @@ pub trait Entry {
 
     fn group(&self) -> Self::Group;
 
-    fn heading(group: Self::Group) -> &'static str;
+    fn heading(group: Self::Group) -> Option<&'static str>;
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>>;
 
-    fn since(&self) -> Option<SystemTime>;
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)>;
 }
 
 pub struct Laid {
@@ -418,10 +443,7 @@ impl<E: Entry> Default for Sheet<E> {
 
 impl<E: Entry> Sheet<E> {
     pub fn set(&mut self, entries: Vec<E>) {
-        assert!(
-            entries.len() <= ENTRIES_MAX,
-            "a sheet lists a bounded count"
-        );
+        assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();
         self.entries = entries;
         self.at = match &self.at {
@@ -486,29 +508,33 @@ impl<E: Entry> Sheet<E> {
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut sinces = Vec::new();
         if self.entries.is_empty() {
-            lines.push(Line::styled(
-                format!(" {empty}"),
-                Style::new().add_modifier(Modifier::DIM),
+            let style = Style::new().add_modifier(Modifier::DIM);
+            lines.extend(pieced(
+                vec![Piece::kept(empty.to_owned(), style)],
+                "",
+                Line::raw(" ".repeat(NAME_INDENT)),
+                width,
             ));
         }
         let mut group = None;
         for entry in &self.entries {
             let this = entry.group();
-            if group != Some(this) {
+            if group != Some(this)
+                && let Some(title) = E::heading(this)
+            {
                 if group.is_some() {
                     lines.push(Line::default());
                 }
                 let count = self.entries.iter().filter(|it| it.group() == this).count();
-                lines.extend(heading(E::heading(this), count, width));
+                lines.extend(heading(title, count, width));
                 group = Some(this);
             }
             let start = lines.len();
             lines.extend(entry.lines(width, wall));
             assert!(lines.len() > start, "an entry takes a line at least");
-            if let Some(since) = entry.since() {
-                sinces.push((start, since));
-            }
-            entries.push(start..lines.len());
+            let span = start..lines.len();
+            sinces.extend(entry.age_at(span.clone()));
+            entries.push(span);
         }
         assert_eq!(entries.len(), self.entries.len());
         Laid {
@@ -535,6 +561,9 @@ impl<E: Entry> Sheet<E> {
         let laid = self.laid(width, SystemTime::UNIX_EPOCH, "");
         let lines = laid.lines.len();
         if held && let Some(at) = self.lit_index() {
+            if self.at.is_none() {
+                self.light(at);
+            }
             let revealed = self.revealed(&laid, at);
             if revealed.start < self.top {
                 self.top = revealed.start;
@@ -577,6 +606,12 @@ impl<E: Entry> Sheet<E> {
         laid.entries.iter().position(|span| span.contains(&line))
     }
 
+    pub fn pick(&mut self, shown: usize, width: usize) -> Option<&E> {
+        let at = self.entry_at(self.top + shown, width)?;
+        self.light(at);
+        Some(&self.entries[at])
+    }
+
     fn assert_invariants(&self) {
         if let Some((key, at)) = &self.at {
             assert!(*at < self.entries.len(), "the cursor is on a listed entry");
@@ -594,7 +629,7 @@ fn heading(name: &str, count: usize, width: usize) -> Vec<Line<'static>> {
         Piece::kept(name.to_owned(), style),
         Piece::shed(counted, Style::new().fg(moonlight::MUTE)),
     ];
-    pieced(pieces, "", NAME_INDENT, width)
+    pieced(pieces, "", Line::raw(" ".repeat(NAME_INDENT)), width)
 }
 
 #[derive(Clone)]
@@ -625,12 +660,13 @@ impl Piece {
 fn pieced(
     mut pieces: Vec<Piece>,
     between: &str,
-    indent: usize,
+    indent: Line<'static>,
     width: usize,
 ) -> Vec<Line<'static>> {
+    let lead = indent.width();
     let total = |pieces: &[Piece]| -> usize {
         let texts: usize = pieces.iter().map(|piece| cells(&piece.text)).sum();
-        indent + texts + cells(between) * pieces.len().saturating_sub(1)
+        lead + texts + cells(between) * pieces.len().saturating_sub(1)
     };
     while total(&pieces) > width {
         let Some(shed) = pieces.iter().rposition(|piece| !piece.kept) else {
@@ -639,7 +675,7 @@ fn pieced(
         pieces.remove(shed);
     }
     if total(&pieces) <= width {
-        let mut spans = vec![Span::raw(" ".repeat(indent))];
+        let mut spans = indent.spans;
         for (at, piece) in pieces.into_iter().enumerate() {
             if at > 0 && !between.is_empty() {
                 spans.push(Span::styled(
@@ -653,11 +689,14 @@ fn pieced(
     }
     let mut lines = Vec::new();
     for piece in pieces {
-        for part in wrapped(&piece.text, width.saturating_sub(indent)) {
-            lines.push(Line::from(vec![
-                Span::raw(" ".repeat(indent)),
-                Span::styled(part, piece.style),
-            ]));
+        for part in wrapped(&piece.text, width.saturating_sub(lead)) {
+            let mut line = if lines.is_empty() {
+                indent.clone()
+            } else {
+                Line::raw(" ".repeat(lead))
+            };
+            line.push_span(Span::styled(part, piece.style));
+            lines.push(line);
         }
     }
     lines
@@ -723,6 +762,164 @@ fn named_lines(
         .collect()
 }
 
+pub enum OrchestratorView {
+    Found {
+        key: ViewKey,
+        status: AgentStatus,
+        dotted: bool,
+    },
+    Sleeping(Rest),
+    Unfound,
+}
+
+pub struct OrchestratorEntry {
+    pub on: Machine,
+    pub worktree: WorktreePlace,
+    pub view: ViewId,
+    pub terminal: OrchestratorView,
+    pub orchestrator: OrchestratorTerminal,
+    pub flows: usize,
+}
+
+impl OrchestratorEntry {
+    pub fn place(&self) -> Option<Place> {
+        match self.terminal {
+            OrchestratorView::Found { key, .. } => {
+                Some(Place::View(ViewPlace::of(&self.worktree, key)))
+            }
+            OrchestratorView::Sleeping(_) => Some(Place::Sleeping(SleepingPlace {
+                worktree: self.worktree.clone(),
+                view: self.view,
+            })),
+            OrchestratorView::Unfound => None,
+        }
+    }
+
+    pub fn mark(&self) -> LiveMark {
+        match &self.terminal {
+            OrchestratorView::Found { status, .. } => LiveMark::of_status(status),
+            OrchestratorView::Sleeping(Rest::Asleep) => LiveMark::Sleeping,
+            OrchestratorView::Sleeping(Rest::Waking) => LiveMark::Busy,
+            OrchestratorView::Unfound => LiveMark::Unreported,
+        }
+    }
+}
+
+impl Entry for OrchestratorEntry {
+    const LIMIT: usize = (1 + luned::HOSTS_MAX) * PROJECTS_MAX;
+
+    type Key = (Machine, ViewId);
+    type Group = ();
+
+    fn key(&self) -> Self::Key {
+        (self.on.clone(), self.view)
+    }
+
+    fn group(&self) {}
+
+    fn heading((): ()) -> Option<&'static str> {
+        None
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        let project = self.worktree.project.listed().name();
+        let mut name = match self.orchestrator.role {
+            Role::MainOrchestrator => format!("Main · {project}"),
+            Role::ProjectOrchestrator => project.to_string(),
+        };
+        if let Machine::Remote(host) = &self.on {
+            name.push_str(DOT);
+            name.push_str(host.as_str());
+        }
+        if matches!(self.terminal, OrchestratorView::Found { dotted: true, .. }) {
+            name.push_str(" •");
+        }
+        let mark = self.mark();
+        let (_, style) = mark.glyph(SpinnerFrame::REST);
+        let status = match &self.terminal {
+            OrchestratorView::Found { status, .. } => match status {
+                AgentStatus::Working => "working".to_owned(),
+                AgentStatus::Blocked { .. } => "waits on you".to_owned(),
+                AgentStatus::Other(word) => Title::from_raw_bytes(word.as_bytes())
+                    .map_or_else(|| "unreported".to_owned(), String::from),
+                status => sidebar::status_label(status).to_owned(),
+            },
+            OrchestratorView::Sleeping(Rest::Asleep) => "sleeping".to_owned(),
+            OrchestratorView::Sleeping(Rest::Waking) => "waking".to_owned(),
+            OrchestratorView::Unfound => "unreported".to_owned(),
+        };
+        let icon = Span::styled(format!("{} ", icons::ORCHESTRATOR), style);
+        let mut lines = named_lines(&icon, &name, Style::new().fg(moonlight::TEXT), width);
+        let mute = Style::new().fg(moonlight::MUTE);
+        let last_pass = self.orchestrator.status.and_then(|status| status.last_pass);
+        let missing = if self.orchestrator.status.is_some() {
+            "no pass yet"
+        } else {
+            "last pass unknown"
+        };
+        let flows = match self.flows {
+            1 => "1 flow".to_owned(),
+            n => format!("{n} flows"),
+        };
+        if let [title] = lines.as_slice() {
+            let timestamp = last_pass.map_or_else(
+                || missing.to_owned(),
+                |at| {
+                    let utc = match at.duration_since(SystemTime::UNIX_EPOCH) {
+                        Ok(since) => luned::log::utc_clock_secs(since.as_secs()),
+                        Err(_) => prost_types::Timestamp::from(at).to_string(),
+                    };
+                    format!("last pass {utc}")
+                },
+            );
+            let mut row = title.clone();
+            for span in [
+                Span::styled(status.clone(), style),
+                Span::styled(flows.clone(), mute),
+                Span::styled(timestamp, mute),
+            ] {
+                row.push_span(Span::styled(DOT, mute));
+                row.push_span(span);
+            }
+            if row.width() <= width {
+                return vec![row];
+            }
+        }
+        lines.extend(pieced(
+            vec![Piece::kept(status, style), Piece::kept(flows, mute)],
+            DOT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
+            width,
+        ));
+        if let Some(at) = last_pass {
+            let age = sidebar::age(at, wall);
+            let indent = DETAIL_INDENT.min(width.saturating_sub(age.len()));
+            let room = width - indent;
+            let label = ["last pass ", "pass "]
+                .into_iter()
+                .find(|label| label.len() + age.len() <= room)
+                .unwrap_or("");
+            lines.push(Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(format!("{label}{}", sidebar::cut(&age, room)), mute),
+            ]));
+        } else {
+            lines.extend(pieced(
+                vec![Piece::kept(missing.to_owned(), mute)],
+                "",
+                Line::raw(" ".repeat(DETAIL_INDENT)),
+                width,
+            ));
+        }
+        lines
+    }
+
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        let since = self.orchestrator.status?.last_pass?;
+        (lines.len() > 1).then(|| (lines.end - 1, since))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FlowGroup {
     NeedsYou,
@@ -734,6 +931,7 @@ pub enum FlowGroup {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
+    pub harness: Option<Harness>,
     pub on: Machine,
     pub machine: Option<String>,
     pub at: WorktreePlace,
@@ -743,6 +941,7 @@ pub struct FlowEntry {
     pub step: String,
     pub stage: String,
     pub badge: String,
+    pub detail: Option<String>,
     pub status: FlowStatus,
     pub landing: bool,
     pub since: Option<SystemTime>,
@@ -794,14 +993,14 @@ impl Entry for FlowEntry {
         }
     }
 
-    fn heading(group: FlowGroup) -> &'static str {
-        match group {
+    fn heading(group: FlowGroup) -> Option<&'static str> {
+        Some(match group {
             FlowGroup::NeedsYou => "Needs you",
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
             FlowGroup::Queued => "Queued",
             FlowGroup::Done => "Done today",
-        }
+        })
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -812,7 +1011,7 @@ impl Entry for FlowEntry {
             Modifier::empty()
         };
         let hue = Style::new()
-            .fg(moonlight::colour_of(self.status.hue()))
+            .fg(moonlight::hue(self.status.hue()))
             .add_modifier(weight);
         let name = Style::new().fg(moonlight::TEXT);
         let mut lines = named_lines(&Span::styled(glyph, hue), &self.name, name, width);
@@ -825,12 +1024,37 @@ impl Entry for FlowEntry {
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
         }
-        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        let indent = match self.harness {
+            Some(harness) => Line::from(vec![
+                Span::raw(" "),
+                Span::styled(icons::harness(harness), name),
+                Span::raw(" "),
+            ]),
+            None => Line::raw(" ".repeat(DETAIL_INDENT)),
+        };
+        lines.extend(pieced(pieces, DOT, indent, width));
+        if self.status == FlowStatus::Queued
+            && let Some(detail) = self.detail.as_deref()
+        {
+            let clean: String = detail
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                lines.extend(pieced(
+                    vec![Piece::kept(clean.to_owned(), mute)],
+                    DOT,
+                    Line::raw(" ".repeat(DETAIL_INDENT)),
+                    width,
+                ));
+            }
+        }
         lines
     }
 
-    fn since(&self) -> Option<SystemTime> {
-        self.since
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        Some((lines.start, self.since?))
     }
 }
 
@@ -855,7 +1079,8 @@ pub fn sorted_flows(mut flows: Vec<FlowEntry>, wall: SystemTime) -> Vec<FlowEntr
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewEntry {
-    pub saved: SavedReview,
+    pub saved: Arc<SavedReview>,
+    pub worktree: Option<(Machine, WorktreeId)>,
 }
 
 impl ReviewEntry {
@@ -882,8 +1107,8 @@ impl Entry for ReviewEntry {
         self.saved.stage
     }
 
-    fn heading(group: ReviewStage) -> &'static str {
-        group.name()
+    fn heading(group: ReviewStage) -> Option<&'static str> {
+        Some(group.name())
     }
 
     fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
@@ -918,35 +1143,39 @@ impl Entry for ReviewEntry {
         if self.saved.mode == ReviewMode::OwnPr {
             pieces.push(Piece::shed("own PR".to_owned(), mute));
         }
-        lines.extend(pieced(pieces, DOT, DETAIL_INDENT, width));
+        lines.extend(pieced(
+            pieces,
+            DOT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
+            width,
+        ));
         lines
     }
 
-    fn since(&self) -> Option<SystemTime> {
-        Some(self.saved.modified)
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        Some((lines.start, self.saved.modified))
     }
 }
 
 #[must_use]
-pub fn sorted_reviews(saved: Vec<SavedReview>) -> Vec<ReviewEntry> {
-    let mut entries: Vec<ReviewEntry> = Vec::with_capacity(saved.len());
+pub fn sorted_reviews(saved: Vec<SavedReview>) -> Vec<Arc<SavedReview>> {
+    let mut entries: Vec<SavedReview> = Vec::with_capacity(saved.len());
     for saved in saved {
-        let newer = entries.iter_mut().find(|it| it.saved.pr == saved.pr);
+        let newer = entries.iter_mut().find(|it| it.pr == saved.pr);
         match newer {
-            Some(kept) if kept.saved.modified >= saved.modified => {}
-            Some(kept) => kept.saved = saved,
-            None => entries.push(ReviewEntry { saved }),
+            Some(kept) if kept.modified >= saved.modified => {}
+            Some(kept) => *kept = saved,
+            None => entries.push(saved),
         }
     }
     entries.sort_by(|a, b| {
-        a.saved
-            .stage
-            .cmp(&b.saved.stage)
-            .then_with(|| b.saved.modified.cmp(&a.saved.modified))
-            .then_with(|| a.saved.pr.url().cmp(b.saved.pr.url()))
+        a.stage
+            .cmp(&b.stage)
+            .then_with(|| b.modified.cmp(&a.modified))
+            .then_with(|| a.pr.url().cmp(b.pr.url()))
     });
     entries.truncate(ENTRIES_MAX);
-    entries
+    entries.into_iter().map(Arc::new).collect()
 }
 
 #[cfg(test)]
@@ -965,6 +1194,7 @@ mod tests {
             worktree: WorktreeId::of(worktree).unwrap(),
         };
         FlowEntry {
+            harness: Some(Harness::Pi),
             on: Machine::Local,
             machine: None,
             go: Place::Worktree(at.clone()),
@@ -974,6 +1204,7 @@ mod tests {
             step: "2/3".to_owned(),
             stage: "review".to_owned(),
             badge: "2/3 review".to_owned(),
+            detail: None,
             status,
             landing: false,
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(since)),
@@ -1017,6 +1248,7 @@ mod tests {
             work: 0,
             flows: 2,
             reviews: 0,
+            orchestrators: 0,
         };
         let wide = strip(60, Showing::Work, counts, true);
         let shown = wide.line.to_string();
@@ -1024,7 +1256,7 @@ mod tests {
             assert!(shown.contains(section.name()), "{shown}");
         }
         assert!(shown.contains("Flows 2"), "{shown}");
-        assert_eq!(wide.tabs.len(), 4);
+        assert_eq!(wide.tabs.len(), Section::ALL.len());
 
         let narrow = strip(31, Showing::Flows, counts, true);
         let shown = narrow.line.to_string();
@@ -1032,7 +1264,7 @@ mod tests {
         assert!(!shown.contains("Work"), "{shown}");
         assert!(!shown.contains('…'), "{shown}");
         assert!(cells(&shown) <= 31, "{shown}");
-        assert_eq!(narrow.tabs.len(), 4);
+        assert_eq!(narrow.tabs.len(), Section::ALL.len());
 
         let tiny = strip(6, Showing::Reviews, counts, false);
         let shown = tiny.line.to_string();
@@ -1227,7 +1459,13 @@ mod tests {
             review(9, ReviewStage::Acked, 70),
             review(10, ReviewStage::Findings, 80),
         ];
-        let entries = sorted_reviews(saved);
+        let entries: Vec<_> = sorted_reviews(saved)
+            .into_iter()
+            .map(|saved| ReviewEntry {
+                saved,
+                worktree: None,
+            })
+            .collect();
         let listed: Vec<(u64, ReviewStage)> = entries
             .iter()
             .map(|it| (u64::from(it.saved.pr.number().get().get()), it.saved.stage))
@@ -1259,9 +1497,11 @@ mod tests {
         let file = scratch.path().join("lune").join(FILE);
         let (mut kept, unread) = Kept::within(file.clone());
         assert_eq!((kept.showing(), unread), (Showing::Work, None));
-        kept.keep(Showing::Reviews).unwrap();
-        let (again, unread) = Kept::within(file.clone());
-        assert_eq!((again.showing(), unread), (Showing::Reviews, None));
+        for showing in Showing::ALL {
+            kept.keep(showing).unwrap();
+            let (again, unread) = Kept::within(file.clone());
+            assert_eq!((again.showing(), unread), (showing, None));
+        }
         fs::write(&file, "dashboard\n").unwrap();
         let (bad, unread) = Kept::within(file);
         assert_eq!(bad.showing(), Showing::Work);
@@ -1273,10 +1513,43 @@ mod tests {
         for section in Section::ALL {
             assert_eq!(Section::keyed(section.key()), Some(section));
         }
-        assert_eq!(Section::keyed('5'), None);
+        assert_eq!(Section::keyed('6'), None);
         assert_eq!(Showing::Work.next(), Showing::Flows);
-        assert_eq!(Showing::Reviews.next(), Showing::Work);
-        assert_eq!(Showing::Work.before(), Showing::Reviews);
+        assert_eq!(Showing::Reviews.next(), Showing::Orchestrators);
+        assert_eq!(Showing::Work.before(), Showing::Orchestrators);
         assert_eq!(Section::Dashboard.showing(), None);
+    }
+
+    #[test]
+    fn queued_flow_entry_renders_detail_and_non_queued_omits_it() {
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let mut queued = flow(1, "queued-wt", FlowStatus::Queued, 3540);
+        queued.detail = Some("#1 in the queue: machine limit reached".to_owned());
+        let queued_text = text(&queued.lines(48, wall)).join("\n");
+        assert!(
+            queued_text.contains("#1 in the queue: machine limit reached"),
+            "{queued_text}"
+        );
+
+        let mut running = flow(2, "running-wt", FlowStatus::Running, 3540);
+        running.detail = Some("should not render".to_owned());
+        let running_text = text(&running.lines(48, wall)).join("\n");
+        assert!(
+            !running_text.contains("should not render"),
+            "{running_text}"
+        );
+
+        let mut blank = flow(3, "blank-wt", FlowStatus::Queued, 3540);
+        blank.detail = Some("  \n\t ".to_owned());
+        let blank_lines = blank.lines(48, wall);
+        let mut absent = flow(4, "absent-wt", FlowStatus::Queued, 3540);
+        absent.detail = None;
+        assert_eq!(blank_lines.len(), absent.lines(48, wall).len());
+
+        let mut control = flow(5, "ctrl-wt", FlowStatus::Queued, 3540);
+        control.detail = Some("#1\x1b[31m\nin queue".to_owned());
+        let control_text = text(&control.lines(48, wall)).join("\n");
+        assert!(!control_text.contains('\x1b'), "{control_text}");
+        assert!(control_text.contains("#1"), "{control_text}");
     }
 }

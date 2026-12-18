@@ -31,12 +31,14 @@ use crate::forward_cli;
 use crate::handoff;
 use crate::journal_cli;
 use crate::machines::{self, Added};
+use crate::orchestrate;
 use crate::prune;
 use crate::rebase;
 use crate::resume;
 use crate::review_cli;
 use crate::review_post_cli;
 use crate::start;
+use crate::term_cli;
 use crate::terminate;
 
 #[derive(Subcommand)]
@@ -123,7 +125,8 @@ pub enum Command {
                  a worktree made of it, as `wt add` does, in the clone wt made that this runs \
                  in. An issue has a branch and a worktree made for it, as a pasted link has, and \
                  an agent started there on it. A pull request has a worktree made of it. Run in \
-                 a terminal of lune's, it takes the lune on that terminal to the worktree"
+                 a terminal of lune's, it takes the lune on that terminal to the worktree \
+                 unless `--ship` is passed"
     )]
     Start {
         #[arg(
@@ -135,7 +138,8 @@ pub enum Command {
         what: String,
         #[arg(
             long,
-            help = "Start a worktree flow on the opened worktree (unattended by default)"
+            help = "Start a worktree flow on the opened worktree without taking focus (unattended \
+                    by default)"
         )]
         ship: bool,
         #[arg(
@@ -154,10 +158,16 @@ pub enum Command {
         #[arg(
             long,
             value_enum,
-            help = "Agent harness for `--ship` or an issue: claude, pi, agy, or codex (flows do \
-                    not run on codex). Applies to this run only"
+            help = "Choose the harness for this ship flow or issue agent. Applies to this run only"
         )]
         harness: Option<start::StartHarness>,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            requires = "ship",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -169,14 +179,16 @@ pub enum Command {
     },
     #[command(
         about = "Review a pull request from its GitHub link: open its worktree synced to head, \
-                 run /make-illegal-states-unrepresentable and /thermo-nuclear-review unattended, \
-                 then triage their findings and draft comments in /my-voice under lune's state \
-                 directory (nothing is edited, committed, pushed, or posted to GitHub; run in a \
-                 terminal of lune's, it takes the lune on that terminal to the worktree). With \
-                 `--ack`, read its current head commit from GitHub, warn if this worktree is on \
-                 another commit, and post a COMMENT review whose last line is `ACK <sha>` or \
-                 `utACK <sha>` once confirmed. With `--post`, ask first and post the review's \
-                 unposted `comment` findings as one GitHub COMMENT review"
+                 run the built-in review prompts (`correctness-review` and \
+                 `state-invariants-review`, or `[review].skills` from config.toml / `--skills`) \
+                 unattended, then triage their findings (using `[review].voice_skill` when \
+                 configured) under lune's state directory (nothing is edited, committed, pushed, \
+                 or posted to GitHub; run in a terminal of lune's, it takes the lune on that \
+                 terminal to the worktree). With `--ack`, read its current head commit from \
+                 GitHub, warn if this worktree is on another commit, and post a COMMENT review \
+                 whose last line is `ACK <sha>` or `utACK <sha>` once confirmed. With `--post`, \
+                 ask first and post the review's unposted `comment` findings as one GitHub \
+                 COMMENT review"
     )]
     Review {
         #[arg(
@@ -202,8 +214,8 @@ pub enum Command {
             long,
             value_enum,
             conflicts_with_all = ["ack", "post"],
-            help = "Agent harness: claude, pi, or agy (defaults to the harness picked last in \
-                    lune's menu; codex is not supported). Applies to this run only"
+            help = "Choose the harness for this review. Defaults to the harness picked last in \
+                    lune's menu"
         )]
         harness: Option<crate::step::StepHarness>,
         #[arg(
@@ -211,7 +223,8 @@ pub enum Command {
             value_name = "SKILLS",
             conflicts_with_all = ["ack", "post"],
             help = "Comma-separated review skills to audit before triage (defaults to \
-                    make-illegal-states-unrepresentable,thermo-nuclear-review)"
+                    `[review].skills` from config.toml, or built-in \
+                    correctness-review,state-invariants-review)"
         )]
         skills: Option<String>,
     },
@@ -307,12 +320,14 @@ pub enum Command {
             help = "Run `lune flow start` in interactive mode instead of unattended"
         )]
         interactive: bool,
+        #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
+        harness: Option<crate::step::StepHarness>,
         #[arg(
             long,
-            value_enum,
-            help = "Agent harness for `lune flow start`: claude, pi, or agy"
+            value_name = "LEVEL",
+            help = "Override reasoning effort for every stage of this ship run"
         )]
-        harness: Option<crate::step::StepHarness>,
+        effort: Option<lune_domain::flows::Effort>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -453,11 +468,20 @@ pub enum Command {
         #[arg(
             long,
             conflicts_with_all = ["briefed", "open", "new"],
-            help = "Read Talk's last answer aloud where Talk speaks its answers (Talk › Speak \
-                    answers), with links and long ids left out. Claude Code's Stop hook in \
-                    Talk's folder runs it, with the hook's JSON on stdin"
+            help = "Read the first part of Talk's last answer aloud where Talk speaks its \
+                    answers (Talk › Speak answers), with links and long ids left out, and say \
+                    the rest is on screen. Claude Code's Stop hook in Talk's folder runs it, \
+                    with the hook's JSON on stdin"
         )]
         answered: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["briefed", "open", "new", "answered"],
+            help = "Where Talk speaks its answers, print the hook JSON that tells Talk's agent \
+                    to answer for listening; print nothing where it does not. Claude Code's \
+                    UserPromptSubmit hook in Talk's folder runs it on every turn"
+        )]
+        asked: bool,
     },
     #[command(
         about = "Inspect program resume rules and per-terminal OSC 7577 resume records, or \
@@ -497,9 +521,12 @@ pub enum Command {
     #[command(
         about = "Say what happened: the flows, pull requests, agents and reviews luned's \
                  journal holds, oldest first, from this machine and every other one reached. \
-                 Exits 5 where no luned runs"
+                 Exits 5 where no luned runs",
+        args_conflicts_with_subcommands = true
     )]
     Journal {
+        #[command(subcommand)]
+        write: Option<journal_cli::Write>,
         #[arg(
             long,
             value_name = "WHEN",
@@ -522,6 +549,92 @@ pub enum Command {
             help = "Only the journal of this machine of the hosts file"
         )]
         on: Option<Destination>,
+    },
+    #[command(
+        about = "Ask the user for what only they can do, once per cause: luned keeps it open, \
+                 journals it as needs_you, reads it aloud once, and shows it in the Dashboard's \
+                 Needs you and the tray until `--done`. Without what, list the open ones on \
+                 this machine and every other one reached. Exits 5 where no luned runs"
+    )]
+    Needs {
+        #[arg(
+            value_name = "WHAT",
+            requires = "action",
+            conflicts_with_all = ["done", "json", "on"],
+            help = "What is needed, in one sentence, for the project of the folder this runs \
+                    in (main elsewhere)"
+        )]
+        what: Option<String>,
+        #[arg(
+            long = "do",
+            value_name = "ACTION",
+            requires = "what",
+            help = "The exact action that unblocks it, as `gh auth refresh -s workflow`"
+        )]
+        action: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "json",
+            help = "Clear the open need of this id, once it is done (with --on, the need of \
+                    that machine)"
+        )]
+        done: Option<u32>,
+        #[arg(long, help = "One JSON object a line, for a program to read")]
+        json: bool,
+        #[arg(
+            long,
+            value_name = "MACHINE",
+            help = "Only the needs of this machine of the hosts file, or the one --done clears"
+        )]
+        on: Option<Destination>,
+    },
+    #[command(
+        about = "Start, show, list, or stop project orchestrators and the main orchestrator. \
+                 lune paces each orchestrator's passes on orchestrators.pass_secs (600s by \
+                 default) and sooner when a flow of its project pauses, lands, or fails"
+    )]
+    Orchestrate {
+        #[arg(
+            value_name = "PROJECT",
+            conflicts_with_all = ["main", "list"],
+            help = "Project name (or path) whose orchestrator to start, show, or stop"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "list"],
+            help = "Act on the main orchestrator, kept in its own folder under lune's state directory"
+        )]
+        main: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["project", "main", "stop", "harness"],
+            help = "List orchestrators and each one's last pass"
+        )]
+        list: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["list", "harness"],
+            help = "Stop pacing passes for this orchestrator and leave its view open"
+        )]
+        stop: bool,
+        #[arg(
+            long,
+            value_enum,
+            conflicts_with_all = ["list", "stop"],
+            help = "Agent harness: claude (default), pi, agy, or codex"
+        )]
+        harness: Option<start::StartHarness>,
+    },
+    #[command(
+        about = "List, open, split, close, rename, focus, send keys to, or read any terminal \
+                 managed by luned, locally or on a remote machine with `--on`. Exits 5 where no \
+                 luned runs"
+    )]
+    Term {
+        #[command(subcommand)]
+        action: term_cli::Action,
     },
 }
 
@@ -557,13 +670,19 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             open,
             new,
             answered,
+            asked,
         } => {
-            let said = match (*answered, *briefed, *open, *new) {
-                (true, _, _, _) => crate::talk::Said::Answered,
-                (false, true, _, _) => crate::talk::Said::Briefed,
-                (false, false, true, _) => crate::talk::Said::Opened(crate::talk::Asked::Open),
-                (false, false, false, true) => crate::talk::Said::Opened(crate::talk::Asked::Fresh),
-                (false, false, false, false) => crate::talk::Said::Last,
+            let said = match (*asked, *answered, *briefed, *open, *new) {
+                (true, _, _, _, _) => crate::talk::Said::Asked,
+                (false, true, _, _, _) => crate::talk::Said::Answered,
+                (false, false, true, _, _) => crate::talk::Said::Briefed,
+                (false, false, false, true, _) => {
+                    crate::talk::Said::Opened(crate::talk::Asked::Open)
+                }
+                (false, false, false, false, true) => {
+                    crate::talk::Said::Opened(crate::talk::Asked::Fresh)
+                }
+                (false, false, false, false, false) => crate::talk::Said::Last,
             };
             crate::talk::run(said, folder)
         }
@@ -589,6 +708,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ship,
             flow,
             interactive,
+            effort,
             harness,
             skills,
         } => {
@@ -598,9 +718,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 } else {
                     lune_domain::flows::FlowMode::Unattended
                 };
-                start::Mode::ship(flow.clone(), flow_mode, *harness, skills.as_deref())
-            } else if flow.is_some() || *interactive || skills.is_some() {
-                Err("--flow, --interactive and --skills require --ship".to_owned())
+                start::Mode::ship(
+                    flow.clone(),
+                    flow_mode,
+                    *harness,
+                    skills.as_deref(),
+                    *effort,
+                )
+            } else if flow.is_some() || *interactive || skills.is_some() || effort.is_some() {
+                Err("--flow, --interactive, --skills and --effort require --ship".to_owned())
             } else {
                 Ok(start::Mode::open(*harness))
             };
@@ -650,6 +776,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             prompt,
             flow,
             interactive,
+            effort,
             harness,
             skills,
             timeout_secs,
@@ -662,6 +789,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 prompt: prompt.clone(),
                 flow: flow.clone(),
                 interactive: *interactive,
+                effort: *effort,
                 harness: *harness,
                 skills: skills.clone(),
                 timeout_secs: *timeout_secs,
@@ -670,7 +798,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             folder,
         ),
         Command::Forward { action } => forward_cli::run(action, folder),
+        Command::Term { action } => term_cli::run(action, folder),
         Command::Journal {
+            write: Some(journal_cli::Write::Note { text }),
+            ..
+        } => journal_cli::note(text, folder),
+        Command::Journal {
+            write: None,
             since,
             kinds,
             json,
@@ -684,6 +818,43 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             },
             folder,
         ),
+        Command::Needs {
+            what,
+            action,
+            done,
+            json,
+            on,
+        } => {
+            let asked = match (what, action, done) {
+                (Some(what), Some(action), None) => journal_cli::Needs::Open {
+                    what: what.clone(),
+                    action: action.clone(),
+                },
+                (None, None, Some(id)) => journal_cli::Needs::Done {
+                    id: *id,
+                    on: on.clone(),
+                },
+                (None, None, None) => journal_cli::Needs::List {
+                    json: *json,
+                    on: on.clone(),
+                },
+                _ => unreachable!("clap keeps what, --do and --done apart"),
+            };
+            journal_cli::needs(&asked, folder)
+        }
+        Command::Orchestrate {
+            project,
+            main,
+            list,
+            stop,
+            harness,
+        } => match orchestrate::Action::parse(project.as_deref(), *main, *list, *stop, *harness) {
+            Ok(action) => orchestrate::run(action, folder),
+            Err(why) => {
+                eprintln!("lune: orchestrate: {why}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
@@ -939,7 +1110,30 @@ async fn info(info: InfoResponse, folder: &Path) -> Result<(), Box<dyn Error>> {
         Ok(None) => {}
         Err(why) => eprintln!("lune: what runs behind is unread: {why}"),
     }
+    let quotas = tokio::task::spawn_blocking(|| {
+        luned::github_quota::read_within(luned::github_quota::READ_SOON)
+    });
+    if let Ok(Ok(quotas)) = quotas.await {
+        for line in quotas_low(&quotas) {
+            println!("{line}");
+        }
+    }
     Ok(())
+}
+
+fn quotas_low(quotas: &luned::github_quota::Quotas) -> Vec<String> {
+    [("GraphQL", quotas.graphql), ("REST", quotas.core)]
+        .into_iter()
+        .filter(|(_, quota)| quota.is_low())
+        .map(|(named, quota)| {
+            format!(
+                "GitHub {named} quota low: {} of {} left until {} UTC",
+                quota.remaining,
+                quota.limit,
+                lune_domain::flows::utc_clock(quota.reset)
+            )
+        })
+        .collect()
 }
 
 fn behind(said: &luned::api::BuildsResponse, mux_unsaid: bool) -> Vec<String> {

@@ -2,73 +2,6 @@ import LunePhone
 import SwiftUI
 import UIKit
 
-struct TerminalFont {
-    static let readable: CGFloat = 11
-    static let largest: CGFloat = 28
-    static let smallest: CGFloat = 2
-    static let step: CGFloat = 2
-    static let sideMax: UInt16 = terminalSideMax()
-
-    private static let measured: CGFloat = 100
-    private static let measuring = UIFont.monospacedSystemFont(ofSize: measured, weight: .regular)
-    static let advance = ("M" as NSString).size(withAttributes: [.font: measuring]).width / measured
-    static let leading = measuring.lineHeight / measured
-
-    static func cell(_ size: CGFloat) -> CGSize {
-        CGSize(width: size * advance, height: size * leading)
-    }
-
-    static func clamped(_ size: CGFloat) -> CGFloat {
-        min(max(size, smallest), largest)
-    }
-
-    static func zoomedIn(from size: CGFloat) -> CGFloat {
-        clamped(size + step)
-    }
-
-    static func zoomedOut(from size: CGFloat) -> CGFloat {
-        clamped(size - step)
-    }
-
-    static func fitting(_ columns: UInt16, in width: CGFloat) -> CGFloat {
-        let fit = width / (CGFloat(max(columns, 1)) * advance)
-        return clamped(fit)
-    }
-
-    static func cells(in bounds: CGSize, fontSize: CGFloat) -> TerminalSize? {
-        guard bounds.width.isFinite, bounds.height.isFinite, fontSize.isFinite,
-            bounds.width > 0, bounds.height > 0, fontSize > 0
-        else {
-            return nil
-        }
-        let cell = cell(fontSize)
-        guard cell.width.isFinite, cell.height.isFinite, cell.width > 0, cell.height > 0 else {
-            return nil
-        }
-        let limit = CGFloat(sideMax)
-        let rawColumns = floor(bounds.width / cell.width)
-        let rawRows = floor(bounds.height / cell.height)
-        guard rawColumns >= 1, rawRows >= 1 else { return nil }
-        let columns = UInt16(min(rawColumns, limit))
-        let rows = UInt16(min(rawRows, limit))
-        return try? TerminalSize(columns: columns, rows: rows)
-    }
-}
-
-extension TerminalGrid {
-    var halfPage: Int32 {
-        Int32(clamping: max(rows.count / 2, 1))
-    }
-
-    var toNow: Int32 {
-        -Int32(clamping: scrolledBack)
-    }
-
-    var atOldest: Bool {
-        scrolledBack >= scrollback
-    }
-}
-
 struct TerminalInput {
     let typed: (String) -> Void
     let deleted: () -> Void
@@ -76,21 +9,25 @@ struct TerminalInput {
     let keystrokes: UInt64
 }
 
-struct Pull: Equatable {
+private struct Overscroll: Equatable {
     let pastTop: CGFloat
     let pastBottom: CGFloat
 }
 
 struct TerminalScreen: View {
     let grid: TerminalGrid
-    @Binding var size: CGFloat
+    let font: TerminalFont
+    @Binding var textSize: TerminalTextSize
     @Binding var typing: Bool
     @Binding var viewport: TerminalSize?
     let holdingSize: Bool
     let input: TerminalInput?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
     @State private var pinched: CGFloat = 1
     @State private var pulled = false
     @State private var followUntil: ContinuousClock.Instant?
+    @State private var visibleRows: Range<Int>?
 
     private static let cursorAt = "cursor"
     private static let pullFar: CGFloat = 48
@@ -102,14 +39,14 @@ struct TerminalScreen: View {
 
     var body: some View {
         GeometryReader { outer in
-            let shown = TerminalFont.clamped(size * pinched)
+            let size = font.points(for: textSize)
+            let shown = font.shownPoints(for: textSize, magnification: pinched)
             let cell = TerminalFont.cell(shown)
-            let fit = TerminalFont.fitting(grid.width, in: outer.size.width)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
-                        GridCanvas(grid: grid, size: shown, cell: cell)
+                        GridCanvas(grid: grid, size: shown, cell: cell, visibleRows: visibleRows)
                             .frame(
                                 width: cell.width * CGFloat(grid.width),
                                 height: cell.height * CGFloat(grid.rows.count))
@@ -130,31 +67,44 @@ struct TerminalScreen: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
-                        if holdingSize {
-                            size = TerminalFont.readable
-                        } else {
-                            size = abs(size - fit) < 0.5 ? TerminalFont.readable : fit
-                        }
+                        textSize = font.toggledFit(
+                            from: textSize, columns: grid.width, in: outer.size.width,
+                            holdingSize: holdingSize)
                     }
                     .onTapGesture { typing = input != nil }
-                    .accessibilityRepresentation { lines(cell) }
+                    .accessibilityRepresentation {
+                        accessibilityContent(cell)
+                    }
                 }
                 .scrollBounceBehavior(.always, axes: .vertical)
                 .background(Color(grid.background))
                 .simultaneousGesture(
                     MagnifyGesture()
-                        .onChanged { pinched = $0.magnification }
+                        .onChanged { value in
+                            if value.magnification.isFinite, value.magnification > 0 {
+                                pinched = value.magnification
+                            }
+                        }
                         .onEnded { ended in
-                            size = TerminalFont.clamped(size * ended.magnification)
+                            textSize = font.pinched(from: textSize, by: ended.magnification)
                             pinched = 1
                         }
                 )
-                .onScrollGeometryChange(for: Pull.self) { geometry in
+                .onScrollGeometryChange(for: Range<Int>.self) { geometry in
+                    let top = geometry.contentOffset.y + geometry.contentInsets.top
+                    let height = TerminalScreen.visibleHeight(geometry)
+                    return TerminalViewport.visibleRowRange(
+                        top: top, height: height, rowHeight: cell.height,
+                        rowCount: grid.rows.count)
+                } action: { _, updated in
+                    visibleRows = updated
+                }
+                .onScrollGeometryChange(for: Overscroll.self) { geometry in
                     let insets = geometry.contentInsets
                     let down = geometry.contentOffset.y + insets.top
                     let visible = TerminalScreen.visibleHeight(geometry)
                     let lowest = max(geometry.contentSize.height - visible, 0)
-                    return Pull(pastTop: -down, pastBottom: down - lowest)
+                    return Overscroll(pastTop: -down, pastBottom: down - lowest)
                 } action: { _, pull in
                     if let input {
                         pulledTo(pull, scroll: input.scroll)
@@ -187,7 +137,8 @@ struct TerminalScreen: View {
             }
             .overlay(alignment: .top) { scrolledBack }
             .toolbar {
-                TerminalControls(grid: grid, size: $size, scroll: input?.scroll)
+                TerminalControls(
+                    grid: grid, font: font, textSize: $textSize, scroll: input?.scroll)
             }
             .background {
                 if let input {
@@ -195,6 +146,24 @@ struct TerminalScreen: View {
                         .frame(width: 0, height: 0)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func accessibilityContent(_ cell: CGSize) -> some View {
+        if voiceOverEnabled || switchControlEnabled {
+            lines(cell)
+        } else {
+            Color.clear
+                .accessibilityElement()
+                .accessibilityLabel("Terminal")
+                .accessibilityActions {
+                    if input != nil {
+                        Button(typing ? "Hide keyboard" : "Show keyboard") {
+                            typing.toggle()
+                        }
+                    }
+                }
         }
     }
 
@@ -233,31 +202,40 @@ struct TerminalScreen: View {
                 Text("\(grid.scrolledBack) of \(grid.scrollback) lines back")
                     .font(.caption)
                 if let input {
-                    Button("Page up", systemImage: "chevron.up") {
+                    Button {
                         input.scroll(grid.halfPage)
+                    } label: {
+                        Label("Page up", systemImage: "chevron.up")
+                            .labelStyle(.iconOnly)
+                            .touchTarget()
                     }
-                    .labelStyle(.iconOnly)
                     .disabled(grid.atOldest)
-                    Button("Page down", systemImage: "chevron.down") {
+                    Button {
                         input.scroll(-grid.halfPage)
+                    } label: {
+                        Label("Page down", systemImage: "chevron.down")
+                            .labelStyle(.iconOnly)
+                            .touchTarget()
                     }
-                    .labelStyle(.iconOnly)
-                    Button("Now") {
+                    Button {
                         input.scroll(grid.toNow)
+                    } label: {
+                        Text("Now")
+                            .font(.caption.bold())
+                            .touchTarget()
                     }
-                    .font(.caption.bold())
                 }
             }
             .buttonStyle(.borderless)
             .font(.caption)
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, input == nil ? 6 : 0)
             .background(Palette.surface, in: Capsule())
             .padding(.top, 8)
         }
     }
 
-    private func pulledTo(_ pull: Pull, scroll: (Int32) -> Void) {
+    private func pulledTo(_ pull: Overscroll, scroll: (Int32) -> Void) {
         let far = TerminalScreen.pullFar
         if pull.pastTop < far / 2 && pull.pastBottom < far / 2 {
             pulled = false
@@ -271,64 +249,6 @@ struct TerminalScreen: View {
         } else if pull.pastBottom >= far && grid.scrolledBack > 0 {
             pulled = true
             scroll(-page)
-        }
-    }
-}
-
-struct GridCanvas: View {
-    let grid: TerminalGrid
-    let size: CGFloat
-    let cell: CGSize
-
-    var body: some View {
-        let font = Font.system(size: size, design: .monospaced)
-        Canvas { context, _ in
-            for (index, row) in grid.rows.enumerated() {
-                let top = CGFloat(index) * cell.height
-                for run in row.runs {
-                    let place = CGRect(
-                        x: CGFloat(run.column) * cell.width, y: top,
-                        width: CGFloat(run.width) * cell.width, height: cell.height)
-                    if let background = run.background {
-                        context.fill(Path(place), with: .color(Color(background)))
-                    }
-                    var text = Text(run.text).font(font).foregroundStyle(Color(run.foreground))
-                    if run.bold { text = text.bold() }
-                    if run.italic { text = text.italic() }
-                    if run.underlined { text = text.underline() }
-                    if run.struck { text = text.strikethrough() }
-                    if run.width == 2 && run.text.count == 1 {
-                        context.draw(
-                            text, at: CGPoint(x: place.midX, y: place.midY), anchor: .center)
-                    } else {
-                        context.draw(text, at: place.origin, anchor: .topLeading)
-                    }
-                }
-            }
-            if let cursor = grid.cursor {
-                context.stroke(
-                    cursorPath(cursor), with: .color(Color(grid.foreground).opacity(0.8)),
-                    lineWidth: 1)
-                if cursor.shape != .blockHollow {
-                    context.fill(
-                        cursorPath(cursor), with: .color(Color(grid.foreground).opacity(0.4)))
-                }
-            }
-        }
-    }
-
-    private func cursorPath(_ cursor: TerminalCursor) -> Path {
-        let left = CGFloat(cursor.column) * cell.width
-        let top = CGFloat(cursor.row) * cell.height
-        let line = max(cell.height / 10, 1)
-        switch cursor.shape {
-        case .block, .blockHollow:
-            return Path(CGRect(x: left, y: top, width: cell.width, height: cell.height))
-        case .bar:
-            return Path(CGRect(x: left, y: top, width: line, height: cell.height))
-        case .underline:
-            return Path(
-                CGRect(x: left, y: top + cell.height - line, width: cell.width, height: line))
         }
     }
 }

@@ -1089,6 +1089,88 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in watches no reviews"))
     }
 
+    async fn start_orchestrator(
+        &self,
+        _: Request<api::StartOrchestratorRequest>,
+    ) -> Result<Response<api::StartOrchestratorResponse>, Status> {
+        Err(Status::unimplemented("a stand-in starts no orchestrators"))
+    }
+
+    async fn stop_orchestrator(
+        &self,
+        _: Request<api::StopOrchestratorRequest>,
+    ) -> Result<Response<api::StopOrchestratorResponse>, Status> {
+        Err(Status::unimplemented("a stand-in stops no orchestrators"))
+    }
+
+    async fn list_orchestrators(
+        &self,
+        _: Request<api::ListOrchestratorsRequest>,
+    ) -> Result<Response<api::ListOrchestratorsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in lists no orchestrators"))
+    }
+
+    async fn note_journal(
+        &self,
+        _: Request<api::NoteJournalRequest>,
+    ) -> Result<Response<api::NoteJournalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn need_you(
+        &self,
+        _: Request<api::NeedYouRequest>,
+    ) -> Result<Response<api::NeedYouResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn need_done(
+        &self,
+        _: Request<api::NeedDoneRequest>,
+    ) -> Result<Response<api::NeedDoneResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn list_needs(
+        &self,
+        _: Request<api::ListNeedsRequest>,
+    ) -> Result<Response<api::ListNeedsResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no needs"))
+    }
+
+    async fn talk_brief(
+        &self,
+        _: Request<api::TalkBriefRequest>,
+    ) -> Result<Response<api::TalkBriefResponse>, Status> {
+        Err(Status::unimplemented("a stand-in keeps no talk brief"))
+    }
+
+    async fn note_input(&self, _: Request<api::NoteInputRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in notes no input"))
+    }
+
+    async fn open_terminal(
+        &self,
+        _: Request<api::OpenTerminalRequest>,
+    ) -> Result<Response<api::OpenTerminalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in opens no terminal"))
+    }
+
+    async fn focus_view(&self, _: Request<api::FocusViewRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in focuses no view"))
+    }
+
+    async fn send_input(&self, _: Request<api::SendInputRequest>) -> Result<Response<()>, Status> {
+        Err(Status::unimplemented("a stand-in sends no input"))
+    }
+
+    async fn dump_terminal(
+        &self,
+        _: Request<api::DumpTerminalRequest>,
+    ) -> Result<Response<api::DumpTerminalResponse>, Status> {
+        Err(Status::unimplemented("a stand-in dumps no terminal"))
+    }
+
     async fn change_projects(
         &self,
         _: Request<api::ChangeProjectsRequest>,

@@ -3,10 +3,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use lune_protocol::machine::{MachineId, host_of};
+use lune_protocol::telemetry::AgentUsage;
 
 use crate::core::tailnet_name;
 use crate::marks::{self, Tally, Visited, Visits};
-use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached, Seated, Telling};
+use crate::model::{Agent, At, Harness, Held, Machine, Model, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
 pub const MACHINES_MAX: usize = 16;
@@ -23,7 +24,7 @@ struct Route<'a> {
     id: Option<MachineId>,
     machine: Machine,
     agents: &'a [Agent],
-    flows: &'a [FlowAlert],
+    usage: &'a [(Harness, AgentUsage)],
 }
 
 impl<'a> Route<'a> {
@@ -36,11 +37,12 @@ impl<'a> Route<'a> {
                     at: At::luned(&watched.luned),
                     name: watched.luned.clone(),
                     reached: watched.reached.clone(),
+                    main_orchestrator: None,
                     held: Held::Untold,
                     tally: Tally::default(),
                 },
                 agents: &[],
-                flows: &[],
+                usage: &[],
             };
         };
         let own = &telling.own;
@@ -55,7 +57,7 @@ impl<'a> Route<'a> {
                 ..own.machine.clone()
             },
             agents: &own.agents,
-            flows: &own.flows,
+            usage: &own.usage,
         }
     }
 
@@ -71,7 +73,7 @@ impl<'a> Route<'a> {
                 ..far.machine.clone()
             },
             agents: &far.agents,
-            flows: &far.flows,
+            usage: &far.usage,
         }
     }
 
@@ -289,22 +291,25 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
     let visited = Visited::of(visits);
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
-    let mut flows = Vec::new();
+    let mut usage = Vec::new();
     for (name, route) in names.iter().zip(shown) {
         let machine = route.machine.clone().shown_as(name);
         machines.push(marks::read_machine(machine, &visited));
         let agents = route.agents.iter().map(|agent| agent.on_machine(name));
         inbox.extend(agents.map(|agent| marks::read_agent(agent, &visited)));
-        flows.extend(route.flows.iter().map(|flow| FlowAlert {
-            machine: name.clone(),
-            ..flow.clone()
-        }));
+        usage.extend(
+            route
+                .usage
+                .iter()
+                .map(|(harness, reading)| (*harness, reading)),
+        );
     }
-    Model::newest_first(machines, inbox, flows)
+    Model::assemble(machines, inbox, &usage)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::Explained;
     use std::time::{Duration, SystemTime};
 
     use super::*;
@@ -318,7 +323,11 @@ mod tests {
     fn agent(machine: &str, name: &str, since: u64) -> Agent {
         Agent {
             machine: machine.to_owned(),
+            pid: 1,
+            started_at: None,
             terminal: None,
+            harness: None,
+            session_cost_micro_usd: None,
             name: name.to_owned(),
             placed: None,
             status: Status::Busy,
@@ -336,11 +345,12 @@ mod tests {
                 .iter()
                 .map(|&(agent_name, since)| agent(&name, agent_name, since))
                 .collect(),
-            flows: Vec::new(),
+            usage: Vec::new(),
             machine: Machine {
                 name,
                 at: at.clone(),
                 reached,
+                main_orchestrator: None,
                 held: Held::Kept {
                     projects: Vec::new(),
                 },
@@ -427,7 +437,7 @@ mod tests {
 
     fn unreached() -> Reached {
         Reached::Unreached {
-            why: "luned is out of reach".to_owned(),
+            why: Explained::plain("luned is out of reach"),
             since: Some(at(50)),
         }
     }
@@ -574,7 +584,7 @@ mod tests {
     #[test]
     fn a_machine_two_luneds_bridge_to_is_shown_once_through_one_that_reaches_it() {
         let unreached_far = Reached::Unreached {
-            why: "ssh ended".to_owned(),
+            why: Explained::plain("ssh ended"),
             since: None,
         };
         let nixos = told("nixos", &[("me@vps", unreached_far.clone())], &[]);
@@ -788,7 +798,7 @@ mod tests {
             refused("nixos.tail174781.ts.net"),
             "nixos.tail174781.ts.net is the machine the phone watches as nixos"
         );
-        assert_eq!(refused("a b"), "\"a b\" names no machine");
+        assert_eq!(refused("a b"), "Machine names cannot contain spaces.");
 
         let full: Vec<String> = (0..MACHINES_MAX).map(|n| format!("host-{n}")).collect();
         assert_eq!(

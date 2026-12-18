@@ -83,8 +83,13 @@ impl<'a> Vars<'a> {
             "TMPDIR",
             "HOME",
             "CLAUDE_CONFIG_DIR",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
+            "CODEX_EXEC_SERVER_URL",
+            "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
             "DBUS_SESSION_BUS_ADDRESS",
             "SSH_CONNECTION",
             "SSH_TTY",
@@ -208,6 +213,10 @@ impl FakeGh {
         };
         fs::create_dir(&gh.pulls).unwrap();
         let text = r#"pulls="${0%/*}/pulls"
+if [ -f "$pulls/every-ask-limited" ] && [ "$*" != "api rate_limit" ]; then
+    echo "GraphQL: API rate limit already exceeded for user ID 1." >&2
+    exit 1
+fi
 if [ "$1 $2" = "event listen" ]; then
     resource=
     for arg; do
@@ -337,6 +346,30 @@ if [ "$1 $2" = "api --hostname" ] && case "$4" in repos/*/commits/*/check-suites
     echo '{"total_count":0,"check_suites":[]}'
     exit 0
 fi
+if [ "$*" = "api rate_limit" ]; then
+    echo "$*" >> "$pulls/quotas-read"
+    [ -f "$pulls/rate_limit" ] && exec cat "$pulls/rate_limit"
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
+if [ "$1 $2" = "pr ready" ]; then
+    echo "$3" >> "$pulls/readied"
+    for said in "$pulls"/*.json; do
+        [ -f "$said" ] || continue
+        grep -q "\"url\":\"$3\"" "$said" || continue
+        sed 's/"isDraft":true/"isDraft":false/' "$said" > "$said.readying"
+        mv "$said.readying" "$said"
+    done
+    exit 0
+fi
+if [ "$1 $2" = "pr merge" ]; then
+    echo "$*" >> "$pulls/merges"
+    if [ -f "$pulls/merges-limited" ]; then
+        echo "GraphQL: API rate limit already exceeded for user ID 1." >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [ "$1" = api ]; then
     [ -f "$pulls/api" ] && exec cat "$pulls/api"
     echo "gh: Not Found (HTTP 404)" >&2
@@ -362,7 +395,7 @@ if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$
     fi
     branch=$(git symbolic-ref --quiet HEAD) || exit 1
     branch=${branch#refs/heads/}
-elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ] && [ "$5" = -- ] && [ -n "$6" ]; then
+elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && { [ "$4" = "$viewed" ] || [ "$4" = state,url,headRefOid ]; } && [ "$5" = -- ] && [ -n "$6" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
         rm "$pulls/switch"
@@ -374,9 +407,13 @@ else
 fi
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
+finish_pr_view() {
+    echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
+    exit "$1"
+}
 if [ -f "$pulls/$branch.fails" ]; then
     echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2
-    exit 1
+    finish_pr_view 1
 fi
 said="$pulls/${GH_REPO:+$GH_REPO/}$branch.json"
 if [ ! -f "$said" ]; then
@@ -385,13 +422,14 @@ if [ ! -f "$said" ]; then
     refs/pull/*/head)
         number=${merge#refs/pull/}
         echo "GraphQL: Could not resolve to a PullRequest with the number of ${number%/head}." >&2
-        exit 1
+        finish_pr_view 1
         ;;
     esac
     echo "no pull requests found for branch \"$branch\"" >&2
-    exit 1
+    finish_pr_view 1
 fi
-exec cat "$said"
+cat "$said"
+finish_pr_view "$?"
 "#;
         shared_script(&bin.join("gh"), text);
         gh
@@ -422,6 +460,14 @@ exec cat "$said"
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn answered(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("answered")) {
+            Ok(answered) => answered.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh answered does not read: {error}"),
         }
     }
 
@@ -615,6 +661,51 @@ exec cat "$said"
         match fs::read_to_string(self.pulls.join("checked")) {
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn limit_every_ask(&self) {
+        fs::write(self.pulls.join("every-ask-limited"), "").unwrap();
+    }
+
+    pub fn limit_merges(&self) {
+        fs::write(self.pulls.join("merges-limited"), "").unwrap();
+    }
+
+    pub fn lift_merge_limit(&self) {
+        fs::remove_file(self.pulls.join("merges-limited")).unwrap();
+    }
+
+    pub fn readied(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("readied")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked to mark ready does not read: {error}"),
+        }
+    }
+
+    pub fn merges(&self) -> usize {
+        match fs::read_to_string(self.pulls.join("merges")) {
+            Ok(asked) => asked.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("what gh was asked to merge does not read: {error}"),
+        }
+    }
+
+    pub fn graphql_resets_at(&self, reset: u64) {
+        let quota = |remaining: u64| serde_json::json!({ "limit": 5000, "used": 5000 - remaining, "remaining": remaining, "reset": reset });
+        let said = serde_json::json!({
+            "resources": { "core": quota(4990), "graphql": quota(0) },
+            "rate": quota(4990),
+        });
+        fs::write(self.pulls.join("rate_limit"), said.to_string()).unwrap();
+    }
+
+    pub fn quotas_read(&self) -> usize {
+        match fs::read_to_string(self.pulls.join("quotas-read")) {
+            Ok(asked) => asked.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => panic!("what gh was asked does not read: {error}"),
         }
     }

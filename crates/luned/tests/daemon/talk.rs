@@ -236,12 +236,20 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
     );
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: no"), "{said}");
+    let default_interrupt = if cfg!(target_os = "macos") {
+        "interrupt reading: yes"
+    } else {
+        "interrupt reading: no"
+    };
+    assert!(said.contains(default_interrupt), "{said}");
 
     let talk_folder = folder(host.home.path());
     fs::create_dir_all(&talk_folder).unwrap();
     fs::write(talk_folder.join("speaks"), "").unwrap();
+    fs::write(talk_folder.join("interrupt"), "yes\n").unwrap();
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: yes"), "{said}");
+    assert!(said.contains("interrupt reading: yes"), "{said}");
     stop_hook(&host, &stop);
     assert_eq!(
         sayings(&host),
@@ -255,5 +263,336 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
         sayings(&host).len(),
         1,
         "an answer of links alone says nothing"
+    );
+
+    let long = "Another pull request merged today. ".repeat(60);
+    let long = serde_json::json!({ "last_assistant_message": long }).to_string();
+    stop_hook(&host, &long);
+    let said = sayings(&host);
+    let [_, first] = said.as_slice() else {
+        panic!("the long answer is read: {said:?}");
+    };
+    assert!(
+        first.starts_with("Another pull request merged today.")
+            && first.ends_with("The rest is on screen.")
+            && first.len() < 1024,
+        "a long answer is read in its first part: {first}"
+    );
+}
+
+#[test]
+fn talk_s_agent_is_told_its_answer_is_heard_only_where_talk_speaks() {
+    let host = Host::new();
+    let quiet = talk(&host, "--asked");
+    assert_eq!(
+        String::from_utf8_lossy(&quiet.stdout),
+        "",
+        "a quiet Talk's turns carry no hint"
+    );
+
+    let talk_folder = folder(host.home.path());
+    fs::create_dir_all(&talk_folder).unwrap();
+    fs::write(talk_folder.join("speaks"), "").unwrap();
+    let told = talk(&host, "--asked");
+    let told: serde_json::Value = serde_json::from_slice(&told.stdout).unwrap();
+    let output = &told["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "UserPromptSubmit");
+    let context = output["additionalContext"].as_str().unwrap();
+    assert!(context.contains("When heard"), "{context}");
+}
+
+fn fake_claude_interactive_and_headless(home: &Path, reply: &str) -> String {
+    let home = home.display();
+    format!(
+        r#"n=1
+while [ -e "{home}/claude-ran-$n" ]; do n=$((n + 1)); done
+headless=0
+session=""
+mode=""
+after=""
+for arg; do
+    if [ "$arg" = "-p" ]; then headless=1; fi
+    case "$after" in
+        --session-id) mode="--session-id"; session="$arg" ;;
+        --resume) mode="--resume"; session="$arg" ;;
+    esac
+    after="$arg"
+done
+mkdir -p "{home}/.claude/projects/-talk"
+if [ "$mode" = "--session-id" ] && [ -n "$session" ]; then
+    echo '{{}}' > "{home}/.claude/projects/-talk/$session.jsonl"
+fi
+if [ "$headless" -eq 1 ]; then
+    words=$(cat)
+    {{
+        echo "cwd=$(pwd -P)"
+        echo "mode=$mode"
+        echo "session=$session"
+        echo "words=$words"
+    }} > "{home}/claude-ran-$n"
+    printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$session"
+    printf '{{"type":"result","subtype":"success","is_error":false,"result":"%s"}}\n' "{reply}"
+    exit 0
+fi
+echo $$ > "{home}/claude-pid"
+printf '%s\n' "$@" > "{home}/claude-ran-$n"
+while read -r line; do :; done
+"#
+    )
+}
+
+#[test]
+fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, Step, waits};
+    use lune_waits::{PATIENCE, Patience};
+
+    let patience = NonZeroDuration::new(PATIENCE).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    {
+        let owned = Owned::new();
+        let home = owned.host.home.path().to_owned();
+        script(
+            &owned.host.bin().join("claude"),
+            &fake_claude_interactive_and_headless(&home, "All green."),
+        );
+        talk(&owned.host, "--open");
+        let first = ran(&home, 1);
+        let session = first[1].clone();
+        assert_eq!(first[0], "--session-id");
+
+        let sock = folder_in(owned.host.runtime.path()).unwrap().socket();
+        let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+        let phone_talk = core.talk(None);
+        assert!(phone_talk.resumes());
+        let asking = phone_talk
+            .clone()
+            .ask("what merged overnight?".to_owned())
+            .unwrap();
+        let steps = runtime.block_on(async {
+            let p = Patience::begun();
+            let mut out = Vec::new();
+            while let Some(step) = p.awaited("talk step", asking.next()).await.unwrap() {
+                out.push(step);
+            }
+            out
+        });
+        assert_eq!(
+            steps,
+            vec![Step::Said {
+                text: "All green.".to_owned()
+            }]
+        );
+        let second = ran(&home, 2);
+        let talk_dir = folder(&home).display().to_string();
+        assert!(second.contains(&format!("cwd={talk_dir}")), "{second:?}");
+        assert!(second.contains(&"mode=--resume".to_owned()), "{second:?}");
+        assert!(
+            second.contains(&format!("session={session}")),
+            "phone Ask tab must resume desktop Talk's session {session}: {second:?}"
+        );
+        assert!(
+            second.contains(&"words=what merged overnight?".to_owned()),
+            "{second:?}"
+        );
+    }
+
+    {
+        let owned = Owned::new();
+        let home = owned.host.home.path().to_owned();
+        script(
+            &owned.host.bin().join("claude"),
+            &fake_claude_interactive_and_headless(&home, "Morning brief ready."),
+        );
+        let sock = folder_in(owned.host.runtime.path()).unwrap().socket();
+        let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+        let asking = core.talk(None).ask("brief me".to_owned()).unwrap();
+        let steps = runtime.block_on(async {
+            let p = Patience::begun();
+            let mut out = Vec::new();
+            while let Some(step) = p.awaited("talk step", asking.next()).await.unwrap() {
+                out.push(step);
+            }
+            out
+        });
+        assert_eq!(
+            steps,
+            vec![Step::Said {
+                text: "Morning brief ready.".to_owned()
+            }]
+        );
+        let first = ran(&home, 1);
+        let phone_session = first
+            .iter()
+            .find_map(|line| line.strip_prefix("session="))
+            .unwrap()
+            .to_owned();
+        assert!(first.contains(&"mode=--session-id".to_owned()), "{first:?}");
+        assert_eq!(
+            fs::read_to_string(folder(&home).join("session"))
+                .unwrap()
+                .trim(),
+            phone_session
+        );
+
+        talk(&owned.host, "--briefed");
+        talk(&owned.host, "--open");
+        let desktop = ran(&home, 2);
+        assert_eq!(
+            desktop,
+            ["--resume", phone_session.as_str()],
+            "desktop Talk must resume the session created by the phone's Ask tab"
+        );
+    }
+}
+
+fn schedule_brief_now(home: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::SystemTime;
+
+    let now_local = luned::talk::tz::local_now(SystemTime::now());
+    let brief_at = format!(
+        "{:02}:{:02}",
+        now_local.time.hour(),
+        now_local.time.minute()
+    );
+    let cfg_dir = home.join(".config/lune");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(&cfg_path, format!("[talk]\nbrief_at = \"{brief_at}\"\n")).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn phone_retries_a_failed_preparation_only_on_request_and_keeps_the_saved_brief() {
+    use std::time::SystemTime;
+
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+    use luned::talk::store::{PreparedBrief, save_brief};
+
+    let host = Host::new();
+    let home = host.home.path();
+    let talk_folder = luned::talk::Folder::at(folder(home));
+    let session = talk_folder.resolve_headless_session(|_| None).unwrap();
+    let saved = PreparedBrief {
+        session: session.session().clone(),
+        at: SystemTime::UNIX_EPOCH,
+        text: "Previous brief".to_owned(),
+    };
+    save_brief(talk_folder.root(), &saved).unwrap();
+    let claude = host.bin().join("claude");
+    script(
+        &claude,
+        r#"cat >/dev/null
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Try later\rdetails"}'
+exit 1"#,
+    );
+    schedule_brief_now(home);
+    let _daemon = start(host.vars()).unwrap();
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let core = Core::over_socket(
+        "here",
+        sock,
+        NonZeroDuration::new(PATIENCE).unwrap(),
+        waits::again,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fetch = || {
+        runtime
+            .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+            .unwrap()
+    };
+    let failed = eventually("phone receives the failed preparation", || {
+        let brief = fetch();
+        brief.error.is_some().then_some(brief)
+    });
+    assert_eq!(failed.error.as_deref(), Some("Try later"));
+    assert_eq!(failed.brief.as_deref(), Some(saved.text.as_str()));
+    assert_eq!(failed.briefed_at, Some(saved.at));
+    assert!(!failed.preparing);
+
+    script(
+        &claude,
+        &fake_claude_interactive_and_headless(home, "Recovered"),
+    );
+    assert_eq!(fetch(), failed);
+    let retry = || {
+        runtime
+            .block_on(Patience::begun().awaited("retry_talk_brief", core.retry_talk_brief(None)))
+            .unwrap()
+    };
+    let preparing = retry();
+    assert!(preparing.preparing);
+    assert_eq!(preparing.error, None);
+    assert_eq!(preparing.brief, failed.brief);
+    let recovered = eventually("a single retry prepares a new brief", || {
+        let brief = fetch();
+        (!brief.preparing).then_some(brief)
+    });
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.brief.as_deref(), Some("Recovered"));
+    assert_eq!(recovered.session, failed.session);
+    assert_eq!(retry(), recovered);
+    assert!(!home.join("claude-ran-2").exists());
+}
+
+#[test]
+fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_desktop() {
+    use std::time::SystemTime;
+
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+
+    let host = Host::new();
+    let home = host.home.path().to_owned();
+    script(
+        &host.bin().join("claude"),
+        &fake_claude_interactive_and_headless(&home, "Done: 3 PRs merged."),
+    );
+
+    schedule_brief_now(&home);
+    let _daemon = start(host.vars()).unwrap();
+
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let patience = NonZeroDuration::new(PATIENCE).unwrap();
+    let core = Core::over_socket("here", sock, patience, waits::again).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let brief = eventually("luned prepares the scheduled Talk brief", || {
+        let fetched = runtime
+            .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+            .ok()?;
+        (!fetched.preparing && fetched.brief.is_some()).then_some(fetched)
+    });
+    assert_eq!(brief.brief.as_deref(), Some("Done: 3 PRs merged."));
+    let session = brief.session.expect("brief carries Talk's session id");
+    assert!(brief.briefed_at.is_some());
+    assert!(!brief.preparing);
+
+    let talk_folder = luned::talk::Folder::at(folder(&home));
+    assert!(!talk_folder.away(SystemTime::now()).unwrap());
+    let opening = talk_folder
+        .opening(luned::talk::Asked::Open, SystemTime::now(), |s| {
+            luned::talk::transcript_in(&home.join(".claude/projects"), s)
+        })
+        .unwrap();
+    assert!(!opening.brief, "prepared brief avoids re-asking 'brief me'");
+    assert_eq!(
+        opening.starts,
+        luned::talk::Starts::Resumed(luned::talk::Session::parse(&session).unwrap())
     );
 }

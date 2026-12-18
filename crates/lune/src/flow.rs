@@ -3,6 +3,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{self, GitOid};
@@ -10,8 +12,8 @@ use lune_domain::projects::WorktreeId;
 use lune_domain::rows::{FlowRow, Project};
 use lune_protocol::github::GitHubPullPage;
 use luned::api::{
-    ControlFlowRequest, FlowControl, FlowSummary, ListFlowsRequest, ListFlowsResponse,
-    ReportFlowStepRequest, SetFlowLimitsRequest,
+    ControlFlowRequest, FlowControl, FlowSummary, GitHubBudget, GitHubQuota, ListFlowsRequest,
+    ListFlowsResponse, ReportFlowStepRequest, SetFlowLimitsRequest,
 };
 
 use crate::agents;
@@ -48,6 +50,7 @@ pub struct Args {
     pub flow: Option<String>,
     pub interactive: bool,
     pub harness: Option<StepHarness>,
+    pub effort: Option<flows::Effort>,
     pub skills: Option<String>,
     pub timeout_secs: Option<u64>,
     pub idle_secs: Option<u64>,
@@ -57,6 +60,7 @@ struct StartArgs<'a> {
     dir: Option<&'a Path>,
     mode: flows::FlowMode,
     harness: Option<StepHarness>,
+    effort: Option<flows::Effort>,
     flow_name: Option<&'a str>,
     prompt: Option<&'a str>,
     skills: flows::ShipReviewSkills,
@@ -128,10 +132,11 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
             || args.flow.is_some()
             || args.interactive
             || args.harness.is_some()
+            || args.effort.is_some()
             || args.skills.is_some())
     {
         return Err(
-            "--prompt, --flow, --interactive, --harness and --skills apply to `lune flow start`"
+            "--prompt, --flow, --interactive, --harness, --effort and --skills apply to `lune flow start`"
                 .to_owned(),
         );
     }
@@ -164,6 +169,9 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
         }
         Action::Status => ResolvedAction::Status { dir },
         Action::Start => {
+            if let (Some(harness), Some(level)) = (args.harness, args.effort) {
+                level.validate(harness.flow())?;
+            }
             let skills = match args.skills.as_deref() {
                 Some(raw) => parse_cli_ship_skills(raw)?,
                 None => flows::ShipReviewSkills::Default,
@@ -176,6 +184,7 @@ fn resolve_action(args: &Args) -> Result<ResolvedAction<'_>, String> {
                     flows::FlowMode::Unattended
                 },
                 harness: args.harness,
+                effort: args.effort,
                 flow_name: args.flow.as_deref(),
                 prompt: args.prompt.as_deref(),
                 skills,
@@ -335,8 +344,15 @@ impl FlowStart {
                 prompt,
                 skills,
             } => {
-                let request =
-                    flows::start_request(worktree, *mode, harness, None, prompt.clone(), skills);
+                let request = flows::start_request(
+                    worktree,
+                    *mode,
+                    harness,
+                    None,
+                    prompt.clone(),
+                    skills,
+                    None,
+                );
                 client.start_flow(request)
             }
             FlowStart::Review {
@@ -365,8 +381,9 @@ pub fn start_on(
     flow_name: Option<String>,
     prompt: Option<String>,
     skills: &flows::ShipReviewSkills,
+    effort: Option<flows::Effort>,
 ) -> Result<Option<FlowSummary>, String> {
-    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills);
+    let request = flows::start_request(worktree, mode, harness, flow_name, prompt, skills, effort);
     Luned::at(folder, &Machine::Local, reach::ANSWER)?.start_flow(request)
 }
 
@@ -396,6 +413,11 @@ fn list(
     if !response.defined_flows.is_empty() {
         println!("flows: {}", response.defined_flows.join(", "));
     }
+    if let Some(budget) = response.github_budget.as_ref()
+        && let Some(line) = format_github_budget(budget, SystemTime::now())
+    {
+        println!("github: {line}");
+    }
     let listed = ListedFlow::all(&response.flows)?;
     if listed.is_empty() {
         println!("no active flows");
@@ -409,9 +431,9 @@ fn list(
 }
 
 struct ListedFlow {
+    effort: Option<flows::Effort>,
     worktree: WorktreeId,
     row: FlowRow,
-    harness: Option<Harness>,
     past_steps: Vec<flows::PastStep>,
 }
 
@@ -421,11 +443,10 @@ impl ListedFlow {
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
-        let harness = Harness::said(Some(said.harness)).ok();
         Ok(ListedFlow {
+            effort: said.effort.as_deref().map(str::parse).transpose()?,
             worktree,
             row,
-            harness,
             past_steps,
         })
     }
@@ -518,6 +539,7 @@ fn start(
         start_args.flow_name.map(str::to_owned),
         start_args.prompt.map(str::to_owned),
         &start_args.skills,
+        start_args.effort,
     );
     let response = tasks
         .block_on(daemon.start_flow(luned::ANSWER, request))
@@ -716,14 +738,91 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
+fn format_quota(label: &str, quota: &GitHubQuota, now_secs: u64) -> Option<String> {
+    if quota.limit == 0 {
+        return None;
+    }
+    let remaining = quota.remaining.min(quota.limit);
+    Some(if quota.reset_secs > now_secs {
+        format!(
+            "{label} {remaining}/{} (resets in {})",
+            quota.limit,
+            format_duration_compact(quota.reset_secs - now_secs)
+        )
+    } else {
+        format!("{label} {remaining}/{}", quota.limit)
+    })
+}
+
+fn format_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    }
+}
+
+fn format_github_budget(budget: &GitHubBudget, wall: SystemTime) -> Option<String> {
+    let now_secs = wall.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut parts = Vec::new();
+    if let Some(until) = budget.backoff_until_secs
+        && until > now_secs
+    {
+        parts.push(format!(
+            "waiting for GitHub (retry in {})",
+            format_duration_compact(until - now_secs)
+        ));
+    }
+    if let Some(graphql) = budget.graphql.as_ref()
+        && let Some(formatted) = format_quota("GraphQL", graphql, now_secs)
+    {
+        parts.push(formatted);
+    }
+    if let Some(rest) = budget.rest.as_ref()
+        && let Some(formatted) = format_quota("REST", rest, now_secs)
+    {
+        parts.push(formatted);
+    }
+    if budget.rate_limit_hits > 0 {
+        let word = if budget.rate_limit_hits == 1 {
+            "hit"
+        } else {
+            "hits"
+        };
+        parts.push(format!("{} limit {word}", budget.rate_limit_hits));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join(" · "))
+}
+
 fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     let mode = mode_label(flow.mode);
     println!(
-        "{}  {} ({mode})  {}",
+        "{}  {} ({mode})  {}  {}{}",
         folders.named(listed.worktree),
         flow.flow_name,
-        flow.badge
+        flow.harness.map_or("unknown", Harness::program),
+        flow.badge,
+        listed
+            .effort
+            .map_or_else(String::new, |level| format!("  effort {}", level.as_str()))
     );
     if let Some(detail) = &flow.detail {
         println!("  {detail}");
@@ -734,7 +833,17 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
+    println!(
+        "harness: {}",
+        flow.harness.map_or("unknown", Harness::program)
+    );
     println!("stage: {} {}", flow.step, flow.stage_label);
+    println!(
+        "effort: {}",
+        listed
+            .effort
+            .map_or("harness default", flows::Effort::as_str)
+    );
     if let Some(skills) = flow.stage_skills.as_ref() {
         if skills.is_single() {
             println!("skill: {}", skills.primary());
@@ -770,7 +879,7 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
         .iter()
         .map(|&control| control_name(control))
         .collect();
-    print_past_steps(&listed.past_steps, listed.harness);
+    print_past_steps(&listed.past_steps, flow.harness);
     if flow.status.pause_reason().is_some()
         && let Some(first) = controls.first()
     {
@@ -839,6 +948,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs,
             idle_secs,
@@ -902,6 +1012,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
@@ -916,6 +1027,7 @@ mod tests {
             flow: Some("quick".to_owned()),
             interactive: true,
             harness: Some(StepHarness::Pi),
+            effort: Some("high".parse().unwrap()),
             skills: Some("tigerstyle, thermo-nuclear-review".to_owned()),
             timeout_secs: None,
             idle_secs: None,
@@ -926,6 +1038,7 @@ mod tests {
         assert_eq!(resolved.dir, Some(Path::new("/wt")));
         assert_eq!(resolved.mode, flows::FlowMode::Interactive);
         assert_eq!(resolved.harness, Some(StepHarness::Pi));
+        assert_eq!(resolved.effort.unwrap().as_str(), "high");
         assert_eq!(resolved.flow_name, Some("quick"));
         assert_eq!(resolved.prompt, Some("fix bug"));
         assert_eq!(
@@ -964,6 +1077,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
@@ -998,6 +1112,7 @@ mod tests {
             flow: None,
             interactive: false,
             harness: None,
+            effort: None,
             skills: None,
             timeout_secs: None,
             idle_secs: None,
@@ -1015,5 +1130,56 @@ mod tests {
         assert!(parse_step_stamp_env(Ok("not-a-stamp".to_owned())).is_err());
         let valid = parse_step_stamp_env(Ok("42-7-3".to_owned())).unwrap();
         assert_eq!(valid.as_str(), "42-7-3");
+    }
+
+    #[test]
+    fn format_github_budget_shows_quotas_reset_and_backoff() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(10_000);
+        let empty = GitHubBudget {
+            rest: None,
+            graphql: None,
+            in_flight: 0,
+            concurrent_max: 4,
+            backoff_until_secs: None,
+            rate_limit_hits: 0,
+            requests_total: 0,
+            cache_hits: 0,
+            etag_304s: 0,
+        };
+        assert_eq!(format_github_budget(&empty, now), None);
+
+        let active = GitHubBudget {
+            rest: Some(GitHubQuota {
+                limit: 5000,
+                remaining: 4960,
+                reset_secs: 13_300,
+            }),
+            graphql: Some(GitHubQuota {
+                limit: 5000,
+                remaining: 4250,
+                reset_secs: 12_520,
+            }),
+            in_flight: 1,
+            concurrent_max: 4,
+            backoff_until_secs: Some(10_080),
+            rate_limit_hits: 2,
+            requests_total: 10,
+            cache_hits: 40,
+            etag_304s: 5,
+        };
+        let formatted = format_github_budget(&active, now).unwrap();
+        assert!(
+            formatted.contains("waiting for GitHub (retry in 1m 20s)"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("GraphQL 4250/5000 (resets in 42m)"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("REST 4960/5000 (resets in 55m)"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("2 limit hits"), "{formatted}");
     }
 }

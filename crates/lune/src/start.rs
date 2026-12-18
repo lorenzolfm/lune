@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use clap::ValueEnum;
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::FlowMode;
+use lune_domain::flows::{Effort, FlowMode};
 use lune_domain::projects::{Access, Argv, Cwd, Dir, Opens, WorktreeId};
 use lune_protocol::linear::{LinearIssuePage, on_linear};
+use luned::journal::{self, Kind, Noted};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
@@ -89,11 +90,15 @@ impl Mode {
         mode: FlowMode,
         harness: Option<StartHarness>,
         skills: Option<&str>,
+        effort: Option<Effort>,
     ) -> Result<Mode, String> {
         let harness = match harness {
             Some(named) => FlowHarness::of(named.into_harness())?,
             None => flow::picked()?,
         };
+        if let Some(level) = effort {
+            level.validate(harness)?;
+        }
         let skills = match skills {
             Some(raw) => flow::parse_cli_ship_skills(raw)?,
             None => lune_domain::flows::ShipReviewSkills::Default,
@@ -103,6 +108,7 @@ impl Mode {
             mode,
             harness,
             skills,
+            effort,
         }))
     }
 }
@@ -113,6 +119,7 @@ pub struct ShipOptions {
     mode: FlowMode,
     harness: FlowHarness,
     skills: lune_domain::flows::ShipReviewSkills,
+    effort: Option<Effort>,
 }
 
 mod typed_link {
@@ -461,8 +468,63 @@ enum Left {
     Unfinished(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterStart {
+    TakeFocus,
+    Stay,
+}
+
+impl AfterStart {
+    const fn of(how: &Mode) -> AfterStart {
+        match how {
+            Mode::Open { .. } => AfterStart::TakeFocus,
+            Mode::Ship(_) => AfterStart::Stay,
+        }
+    }
+}
+
 pub fn run(what: &str, how: &Mode, path: &Path) -> ExitCode {
-    finish_started(started(what, how, path), path)
+    let started = started(what, how, path);
+    let started = match (how, started) {
+        (Mode::Ship(_), Err(why)) => {
+            let why = format!("no flow started on {what}: {}", limit_hint(why));
+            note_not_started(None, &why);
+            Err(why)
+        }
+        (_, started) => started,
+    };
+    finish_started(started, path, AfterStart::of(how))
+}
+
+fn limit_hint(why: String) -> String {
+    if !lune_domain::flows::is_github_rate_limit(&why) {
+        return why;
+    }
+    let Ok(quotas) = luned::github_quota::read_within(luned::github_quota::READ_SOON) else {
+        return format!("{why}; GitHub's rate limit stops it, so start it again once that resets");
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock reads after 1970")
+        .as_secs();
+    let resets_at_secs = luned::github_quota::resets_at(&why, Some(quotas), now_secs);
+    let resets = lune_domain::flows::utc_clock(resets_at_secs);
+    format!("{why}; GitHub's rate limit stops it until {resets} UTC, so start it again then")
+}
+
+fn note_not_started(folder: Option<&Path>, why: &str) {
+    let mut noted = Noted::of(Kind::FlowNotStarted).reason(why);
+    if let Some(folder) = folder {
+        noted = noted.worktree(&folder.display().to_string());
+    }
+    if let Err(unkept) = journal::note_by_lune(noted) {
+        eprintln!("lune: the journal keeps no word that no flow started: {unkept}");
+    }
+}
+
+fn no_flow(folder: &Path, why: String) -> Left {
+    note_not_started(Some(folder), &why);
+    Left::Unfinished(why)
 }
 
 pub fn review(
@@ -471,10 +533,14 @@ pub fn review(
     skills: Option<&str>,
     path: &Path,
 ) -> ExitCode {
-    finish_started(started_review(link, harness, skills, path), path)
+    finish_started(
+        started_review(link, harness, skills, path),
+        path,
+        AfterStart::TakeFocus,
+    )
 }
 
-fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
+fn finish_started(result: Result<Started, String>, path: &Path, after: AfterStart) -> ExitCode {
     let started = match result {
         Ok(started) => started,
         Err(why) => {
@@ -504,7 +570,10 @@ fn finish_started(result: Result<Started, String>, path: &Path) -> ExitCode {
                     false
                 }
             };
-            let went = went(path, *worktree);
+            let went = match after {
+                AfterStart::TakeFocus => went(path, *worktree),
+                AfterStart::Stay => true,
+            };
             (folder, done && went)
         }
     };
@@ -590,39 +659,50 @@ fn started(what: &str, how: &Mode, path: &Path) -> Result<Started, String> {
         StartPlan::Folder { dir, ship } => {
             let folder = worktrees::real(&dir)?;
             let at = Dir::parse(utf8(&folder)?)?;
-            Ok(
-                match worktrees::made_at(path, &Machine::Local, &(&at).into())? {
-                    Landing::Worktree(landed) => {
-                        let worktree = landed.worktree();
-                        let there = worktrees::folder_of(path, worktree);
-                        let there = there.unwrap_or_else(|_| folder.clone());
-                        let folder = if folder.starts_with(&there) {
-                            folder
-                        } else {
-                            there
-                        };
-                        let left = ship.map_or(Left::Done, |opts| {
-                            start_ship_flow(path, worktree, opts, None, &folder.display())
-                        });
-                        Started::Worktree {
-                            worktree,
-                            folder,
-                            left,
-                        }
+            let landing = match ship {
+                Some(_) => worktrees::ship_at(path, &at)?,
+                None => worktrees::made_at(path, &Machine::Local, &(&at).into())?,
+            };
+            Ok(match landing {
+                Landing::Worktree(landed) => {
+                    let worktree = landed.worktree();
+                    let there = worktrees::folder_of(path, worktree);
+                    let there = there.unwrap_or_else(|_| folder.clone());
+                    let folder = if folder.starts_with(&there) {
+                        folder
+                    } else {
+                        there
+                    };
+                    let left = ship.map_or(Left::Done, |opts| {
+                        start_ship_flow(path, worktree, opts, None, &folder)
+                    });
+                    Started::Worktree {
+                        worktree,
+                        folder,
+                        left,
                     }
-                    Landing::Unopened(_) => Started::Project { folder },
-                },
-            )
+                }
+                Landing::Unopened(_) if ship.is_some() => {
+                    return Err(format!(
+                        "{} is a clone with no worktree: start a branch in it",
+                        folder.display()
+                    ));
+                }
+                Landing::Unopened(_) => Started::Project { folder },
+            })
         }
         StartPlan::Branch { branch, ship } => {
             let repo = Dir::parse(utf8(&cwd)?)?;
             let holders = worktrees::holders(path)?;
             let at = links::made_landing(&repo, &Of::Branch(branch.clone()), &holders)?;
             let folder = PathBuf::from(at.as_str());
-            let landed = worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?;
+            let landed = match ship {
+                Some(_) => worktrees::join_ship(path, &at, branch.as_str())?,
+                None => worktrees::joined_as(path, &at, branch.as_str(), &Opens::Shell)?,
+            };
             let worktree = landed.worktree();
             let left = ship.map_or(Left::Done, |opts| {
-                start_ship_flow(path, worktree, opts, None, &branch.as_str())
+                start_ship_flow(path, worktree, opts, None, &folder)
             });
             Ok(Started::Worktree {
                 worktree,
@@ -643,8 +723,9 @@ fn start_ship_flow(
     worktree: WorktreeId,
     options: &ShipOptions,
     prompt: Option<String>,
-    label: &dyn std::fmt::Display,
+    folder: &Path,
 ) -> Left {
+    let label = folder.display();
     match flow::start_on(
         path,
         worktree,
@@ -653,9 +734,17 @@ fn start_ship_flow(
         options.flow.clone(),
         prompt,
         &options.skills,
+        options.effort,
     ) {
-        Ok(_) => Left::Done,
-        Err(why) => Left::Unfinished(format!("no flow started on {label}: {why}")),
+        Ok(Some(_)) => Left::Done,
+        Ok(None) => no_flow(
+            folder,
+            format!("no flow started on {label}: luned started none and said so"),
+        ),
+        Err(why) => no_flow(
+            folder,
+            format!("no flow started on {label}: {}", limit_hint(why)),
+        ),
     }
 }
 
@@ -711,18 +800,22 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
         )
         | (ResolvedLink::OpenIssue { .. }, Some(_)) => Opens::Shell,
     };
-    let landed = worktrees::joined_as(path, &ready.folder, &tab, &agent)?;
+    let landed = if matches!(resolved, ResolvedLink::Ship { .. }) && off.is_none() {
+        worktrees::join_ship(path, &ready.folder, &tab)?
+    } else {
+        worktrees::joined_as(path, &ready.folder, &tab, &agent)?
+    };
     let worktree = landed.worktree();
     let left = match &resolved {
         ResolvedLink::Ship { link, options } => {
             if let Some(off) = off {
-                Left::Noted(format!(
-                    "{} is {off}, so no flow starts there",
-                    folder.display()
-                ))
+                no_flow(
+                    &folder,
+                    format!("{} is {off}, so no flow starts there", folder.display()),
+                )
             } else {
                 let prompt = link.is_issue().then(|| format!("{TACKLE} {}", link.url()));
-                start_ship_flow(path, worktree, options, prompt, &tab)
+                start_ship_flow(path, worktree, options, prompt, &folder)
             }
         }
         ResolvedLink::Review {
@@ -903,19 +996,36 @@ mod tests {
     #[test]
     fn mode_and_target_validate_harness_rules() {
         assert_eq!(
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Agy), None),
+            Mode::ship(
+                None,
+                FlowMode::Unattended,
+                Some(StartHarness::Agy),
+                None,
+                None
+            ),
             Ok(Mode::Ship(ShipOptions {
                 flow: None,
                 mode: FlowMode::Unattended,
                 harness: FlowHarness::Antigravity,
+                effort: None,
                 skills: lune_domain::flows::ShipReviewSkills::Default,
             }))
         );
-        let codex_ship =
-            Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Codex), None).unwrap_err();
-        assert!(
-            codex_ship.starts_with("no flow runs on codex: "),
-            "{codex_ship}"
+        assert_eq!(
+            Mode::ship(
+                None,
+                FlowMode::Unattended,
+                Some(StartHarness::Codex),
+                None,
+                None
+            ),
+            Ok(Mode::Ship(ShipOptions {
+                flow: None,
+                mode: FlowMode::Unattended,
+                harness: FlowHarness::Codex,
+                effort: None,
+                skills: lune_domain::flows::ShipReviewSkills::Default,
+            }))
         );
 
         let open_codex = Mode::open(Some(StartHarness::Codex));
@@ -992,7 +1102,14 @@ mod tests {
             Ok(LinkedPlan::OpenPull(typed_pull))
         );
 
-        let ship = Mode::ship(None, FlowMode::Unattended, Some(StartHarness::Pi), None).unwrap();
+        let ship = Mode::ship(
+            None,
+            FlowMode::Unattended,
+            Some(StartHarness::Pi),
+            None,
+            None,
+        )
+        .unwrap();
         let Mode::Ship(ref ship_options) = ship else {
             panic!("expected Mode::Ship");
         };
@@ -1072,6 +1189,19 @@ mod tests {
                 expected,
                 "{harness:?}"
             );
+        }
+    }
+
+    #[test]
+    fn after_start_stays_for_ship_and_takes_focus_for_open() {
+        assert_eq!(AfterStart::of(&Mode::open(None)), AfterStart::TakeFocus);
+        assert_eq!(
+            AfterStart::of(&Mode::open(Some(StartHarness::Claude))),
+            AfterStart::TakeFocus
+        );
+        for mode in [FlowMode::Unattended, FlowMode::Interactive] {
+            let ship = Mode::ship(None, mode, Some(StartHarness::Claude), None, None).unwrap();
+            assert_eq!(AfterStart::of(&ship), AfterStart::Stay, "{mode:?}");
         }
     }
 }

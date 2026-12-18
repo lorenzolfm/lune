@@ -27,7 +27,7 @@ const TWO: NonZeroU16 = NonZeroU16::new(2).expect("2 is not 0");
 const fn colour(colour: Option<frames::Colour>) -> Color {
     match colour {
         Some(frames::Colour::Palette(index)) => Color::Indexed(index),
-        Some(frames::Colour::Rgb([red, green, blue])) => Color::Rgb(red, green, blue),
+        Some(frames::Colour::Rgb([red, green, blue])) => moonlight::foreign(red, green, blue),
         None => Color::Reset,
     }
 }

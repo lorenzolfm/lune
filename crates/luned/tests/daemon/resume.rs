@@ -7,7 +7,7 @@ use lune_domain::projects::Opens;
 use lune_protocol::program_resume::{
     ResumeCwd, ResumeCwdSource, ResumePersistence as ParsedPersistence,
 };
-use lune_waits::{Patience, eventually};
+use lune_waits::{Patience, eventually, eventually_showing};
 use luned::api::change_projects_request::{AddProject, Change, CloseView, ReviveView};
 use luned::api::show_request::{self, Event, Hello, Size, open};
 use luned::api::show_response::{self, Laid, view::Found};
@@ -1594,4 +1594,289 @@ command = ["nvim", "-S", { under = "~/sessions" }]
         fs::read_to_string(&nvim_resumed).ok()
     });
     assert_eq!(got_nvim, format!("-S {}", nvim_session.display()));
+}
+
+fn type_without_enter(owned: &Owned, key: TerminalKey, text: &str) {
+    let socket = owned.socket();
+    let target = mux_key(key);
+    let text = text.to_owned();
+    owned.block_on(async move {
+        let channel = tonic::transport::Endpoint::from_static("http://lune-mux")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let socket = socket.clone();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(socket).await?;
+                    std::io::Result::Ok(hyper_util::rt::TokioIo::new(stream))
+                }
+            }))
+            .await
+            .unwrap();
+        let mut client = mux_api::mux_client::MuxClient::new(channel);
+        let words = vec![
+            mux_api::FromViewer {
+                event: Some(mux_api::from_viewer::Event::Hello(
+                    mux_api::Greeting::default(),
+                )),
+            },
+            mux_api::FromViewer {
+                event: Some(mux_api::from_viewer::Event::Showing(mux_api::Showing {
+                    terminals: vec![target],
+                })),
+            },
+            mux_api::FromViewer {
+                event: Some(mux_api::from_viewer::Event::Typed(mux_api::Typed {
+                    terminal: Some(target),
+                    event: Some(mux_api::typed::Event::Paste(mux_api::Paste { text })),
+                })),
+            },
+        ];
+        let mut stream = client
+            .show(tokio_stream::iter(words))
+            .await
+            .unwrap()
+            .into_inner();
+        while stream.message().await.unwrap().is_some() {}
+    });
+}
+
+#[test]
+fn working_agent_continues_after_mux_replacement_while_idle_waiting_shell_and_user_typing_do_not() {
+    let mut owned = Owned::new();
+    let sessions = owned.host.home.path().join(".claude/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+
+    let dirs: Vec<PathBuf> = [
+        "work-active",
+        "work-idle",
+        "work-wait",
+        "work-typed",
+        "work-shell",
+    ]
+    .iter()
+    .map(|name| {
+        let dir = owned.host.home.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    })
+    .collect();
+
+    let state_dir = owned.host.home.path().join("agent-state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let uuids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+        "33333333-3333-4333-8333-333333333333",
+        "44444444-4444-4444-8444-444444444444",
+        "55555555-5555-4555-8555-555555555555",
+    ];
+
+    let node = installed_node();
+    enable_esm(owned.host.bin());
+    let fake_claude = owned.host.bin().join("claude");
+    let claude_js = format!(
+        "#!{node}\n\
+         import fs from 'node:fs';\n\
+         import path from 'node:path';\n\
+         const args = process.argv.slice(2);\n\
+         const stateDir = '{state}';\n\
+         const cwd = fs.realpathSync(process.cwd());\n\
+         const tag = path.basename(cwd);\n\
+         if (args[0] === '--resume') {{\n\
+           fs.writeFileSync(path.join(stateDir, `${{tag}}.resumed`), String(process.pid));\n\
+           if (tag === 'work-shell') {{\n\
+             process.exit(0);\n\
+           }}\n\
+           process.stdout.write('claude resumed\\n');\n\
+           const receivedFile = path.join(stateDir, `${{tag}}.stdin`);\n\
+           if (process.stdin.isTTY) process.stdin.setRawMode(true);\n\
+           process.stdin.setEncoding('utf8');\n\
+           process.stdin.on('data', (chunk) => {{\n\
+             fs.appendFileSync(receivedFile, chunk);\n\
+           }});\n\
+           process.stdin.resume();\n\
+           setInterval(() => {{}}, 1000);\n\
+         }} else {{\n\
+           fs.writeFileSync(path.join(stateDir, `${{tag}}.pid`), String(process.pid));\n\
+           setInterval(() => {{}}, 1000);\n\
+         }}\n",
+        node = node.display(),
+        state = state_dir.display(),
+    );
+    fs::write(&fake_claude, claude_js).unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wts: Vec<u64> = dirs.iter().map(|d| open_worktree(&owned, d)).collect();
+    let mut showns: Vec<Shown<'_>> = wts
+        .iter()
+        .map(|&wt| Shown::new(&owned.host, &owned.runtime, wt))
+        .collect();
+    let keys: Vec<TerminalKey> = showns.iter_mut().map(Shown::open_shell).collect();
+
+    let initial_states = [
+        ("work-active", uuids[0], "busy", None),
+        ("work-idle", uuids[1], "idle", None),
+        ("work-wait", uuids[2], "waiting", Some("permission_prompt")),
+        ("work-typed", uuids[3], "busy", None),
+        ("work-shell", uuids[4], "busy", None),
+    ];
+
+    for (idx, (tag, uuid, status, waiting_for)) in initial_states.iter().enumerate() {
+        run_in_shell(&owned, keys[idx], "claude");
+        let pid_file = state_dir.join(format!("{tag}.pid"));
+        let pid: u32 = eventually("fake claude starts", || fs::read_to_string(&pid_file).ok())
+            .parse()
+            .unwrap();
+        let mut session_file = file_of_pid(uuid, pid, status);
+        session_file["cwd"] = serde_json::json!(dirs[idx].to_str().unwrap());
+        session_file["entrypoint"] = serde_json::json!("cli");
+        if let Some(wait) = waiting_for {
+            session_file["waitingFor"] = serde_json::json!(wait);
+        }
+        fs::write(
+            sessions.join(format!("{pid}.json")),
+            session_file.to_string(),
+        )
+        .unwrap();
+    }
+
+    eventually("luned persists resume records for all five agents", || {
+        let all_saved = keys.iter().all(|key| {
+            let listed = list_resume(&owned, Some(key.id));
+            listed
+                .terminals
+                .first()
+                .and_then(|t| t.records.first())
+                .is_some_and(|rec| trusted_rule(rec) == Some("claude") && is_saved(rec))
+        });
+        let store_text = fs::read_to_string(
+            owned
+                .host
+                .home
+                .path()
+                .join(".local/state/lune/resume/records.json"),
+        )
+        .unwrap_or_default();
+        let working_count = store_text.matches("\"was_working\":true").count();
+        (all_saved && working_count == 3).then_some(())
+    });
+
+    let before_keys: Vec<Option<TerminalKey>> = showns
+        .iter_mut()
+        .map(|s| view_key(&s.until("current key", |_| true).views[0]))
+        .collect();
+    owned.mux.kill();
+    let restored_keys: Vec<TerminalKey> = showns
+        .iter_mut()
+        .enumerate()
+        .map(|(idx, s)| {
+            let laid = s.until("restored with fresh key", |laid| {
+                let now = view_key(&laid.views[0]);
+                now.is_some() && now != before_keys[idx]
+            });
+            view_key(&laid.views[0]).unwrap()
+        })
+        .collect();
+
+    let resumed_pid = |tag: &str| -> u32 {
+        eventually(&format!("{tag} resumes"), || {
+            fs::read_to_string(state_dir.join(format!("{tag}.resumed"))).ok()
+        })
+        .parse()
+        .unwrap()
+    };
+    let write_resumed_idle = |idx: usize, pid: u32| {
+        let mut session_file = file_of_pid(uuids[idx], pid, "idle");
+        session_file["cwd"] = serde_json::json!(dirs[idx].to_str().unwrap());
+        session_file["entrypoint"] = serde_json::json!("cli");
+        fs::write(
+            sessions.join(format!("{pid}.json")),
+            session_file.to_string(),
+        )
+        .unwrap();
+    };
+
+    let active_resumed = resumed_pid("work-active");
+    let idle_resumed = resumed_pid("work-idle");
+    let wait_resumed = resumed_pid("work-wait");
+    let typed_resumed = resumed_pid("work-typed");
+    let _shell_resumed = resumed_pid("work-shell");
+
+    type_without_enter(&owned, restored_keys[3], "user draft text");
+    eventually("user draft text reaches resumed agent stdin", || {
+        fs::read_to_string(state_dir.join("work-typed.stdin"))
+            .ok()
+            .filter(|s| s.contains("user draft text"))
+    });
+
+    write_resumed_idle(0, active_resumed);
+    write_resumed_idle(1, idle_resumed);
+    write_resumed_idle(2, wait_resumed);
+    write_resumed_idle(3, typed_resumed);
+
+    let active_stdin =
+        eventually_showing(
+            "working agent receives continue message",
+            || match fs::read_to_string(state_dir.join("work-active.stdin")).ok() {
+                Some(s)
+                    if s.contains("restarted")
+                        && s.contains("background")
+                        && s.contains("continue") =>
+                {
+                    Ok(s)
+                }
+                other => Err(format!(
+                    "active_stdin={other:?}\nnotice={:?}\nlog:\n{}",
+                    owned.host.host().restart_notice,
+                    logged(&owned),
+                )),
+            },
+        );
+    assert!(active_stdin.contains("restarted"), "{active_stdin:?}");
+
+    let notice = eventually_showing(
+        "restart notice settles with counts and skip reasons",
+        || match owned.host.host().restart_notice {
+            Some(notice)
+                if notice
+                    .text
+                    .contains("Resumed 0 flows and 1 agent after restart")
+                    && notice.text.contains("user started typing")
+                    && notice.text.contains("returned to shell") =>
+            {
+                Ok(notice)
+            }
+            other => Err(format!("notice={other:?}\nlog:\n{}", logged(&owned))),
+        },
+    );
+    assert!(notice.warn, "{notice:?}");
+
+    assert!(
+        !state_dir.join("work-idle.stdin").exists(),
+        "idle agent must not receive a continue message"
+    );
+    assert!(
+        !state_dir.join("work-wait.stdin").exists(),
+        "waiting agent must not receive a continue message"
+    );
+    let typed_stdin = fs::read_to_string(state_dir.join("work-typed.stdin")).unwrap_or_default();
+    assert!(
+        !typed_stdin.contains("restarted"),
+        "continue message must never be sent over user-typed text: {typed_stdin:?}"
+    );
+
+    let shell_check = owned.host.home.path().join("plain_shell_clean");
+    run_in_shell(
+        &owned,
+        restored_keys[4],
+        &format!("echo CLEAN_SHELL > '{}'", shell_check.display()),
+    );
+    eventually(
+        "plain shell works cleanly with no injected continue message",
+        || {
+            fs::read_to_string(&shell_check)
+                .ok()
+                .filter(|s| s.trim() == "CLEAN_SHELL")
+        },
+    );
 }

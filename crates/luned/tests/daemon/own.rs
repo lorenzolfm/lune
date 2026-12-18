@@ -260,6 +260,7 @@ impl OwnedMux {
         let program = Some(mux_api::Program { argv });
         let ends = mux_api::Ends::Holds.into();
         let opens = Some(mux_api::Opens {
+            codex_worktree: None,
             cwd: self.home.clone(),
             launch: Some(mux_api::opens::Launch::Direct(mux_api::opens::Direct {
                 program,
@@ -658,7 +659,11 @@ fn mux_socket_at(
             Err(error)
                 if matches!(
                     error.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ErrorKind::NotFound
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
                 ) =>
             {
                 return Ok(None);

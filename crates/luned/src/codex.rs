@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read as _, Seek as _, SeekFrom};
@@ -8,20 +8,25 @@ use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::codex::{Invocation, invocation};
+use lune_domain::agent::{Declared, Harness, Rung};
+use lune_domain::projects::Cwd;
 use lune_protocol::program_resume::ProcessArgv;
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::AgentTelemetry;
 use serde::Deserialize;
 
-use crate::agent::{Agent, Name, Source};
+use crate::agent::{Agent, Name, Sighting, Source, terminal_or_trouble};
 use crate::codex_rollout::Rollouts;
 use crate::core::{self, Command};
-use crate::process::{self, AgentId};
+use crate::mux;
+use crate::process::{self, AgentId, AgentPid};
 use crate::resume::trust;
-use crate::statuses::SOURCE_AGENTS_MAX;
+use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, RungUpdate, SOURCE_AGENTS_MAX};
 use crate::transcripts::{Folder, SessionId};
 use crate::watch::Troubles;
+
+pub const READS: Declared = Declared::of(Harness::Codex, Rung::Transcript);
 
 const LOCKS: &str = "thread-writer-locks";
 
@@ -58,6 +63,22 @@ pub struct Thread {
     pub session: Said,
     pub name: Option<Name>,
     pub telemetry: Option<AgentTelemetry>,
+    pub status: Option<(ActiveStatus, Option<SystemTime>)>,
+}
+
+impl Thread {
+    #[must_use]
+    pub fn report(&self, id: AgentId) -> Option<Report> {
+        let (status, at) = self.status.as_ref()?;
+        Some(Report::new(
+            READS,
+            id,
+            RungUpdate::Active {
+                status: status.clone(),
+                at: *at,
+            },
+        ))
+    }
 }
 
 pub type Held = HashMap<AgentId, Thread>;
@@ -74,6 +95,10 @@ fn thread_in(locks: &Path, files: &[PathBuf]) -> Option<SessionId> {
         .filter_map(|file| file.file_stem()?.to_str())
         .filter(|stem| trust::is_uuid(stem));
     SessionId::parse(held.min()?)
+}
+
+fn is_non_interactive_codex(args: &[String]) -> bool {
+    matches!(invocation(args), Invocation::Tool)
 }
 
 fn resumed_in(argv: &[String]) -> Option<SessionId> {
@@ -261,6 +286,7 @@ impl Threads {
             .find_map(|pid| thread_in(locks, &self.files(*pid)))
     }
 
+    #[cfg(test)]
     pub fn held_by(&mut self, agents: &[Agent]) -> Held {
         let codex: Vec<&Agent> = agents
             .iter()
@@ -268,9 +294,20 @@ impl Threads {
             .take(SOURCE_AGENTS_MAX)
             .collect();
         let locks = if codex.is_empty() { None } else { self.locks() };
-        let held = match locks {
-            Some(locks) => self.held_in(&locks, &codex),
-            None => Held::new(),
+        let sessions = match locks.as_deref() {
+            Some(locks) => self.held_sessions(Some(locks), &codex),
+            None => Vec::new(),
+        };
+        let held = if sessions.is_empty() {
+            Held::new()
+        } else {
+            let written: Vec<&str> = sessions
+                .iter()
+                .map(|(_, session)| session.as_str())
+                .collect();
+            let observed = self.rollouts.observe(&written);
+            let names = self.names().clone();
+            build_held(sessions, &observed, &names)
         };
         self.troubles.done();
         assert!(held.len() <= codex.len());
@@ -278,7 +315,11 @@ impl Threads {
         held
     }
 
-    fn held_in(&mut self, locks: &Path, codex: &[&Agent]) -> Held {
+    fn held_sessions(
+        &mut self,
+        locks: Option<&Path>,
+        codex: &[&Agent],
+    ) -> Vec<(AgentId, SessionId)> {
         let mut inside: Option<Inside> = None;
         let mut sessions = Vec::with_capacity(codex.len());
         for agent in codex {
@@ -290,14 +331,14 @@ impl Threads {
                 continue;
             };
             let wrapper = runs.name != Harness::Codex.program();
-            let direct = thread_in(locks, &self.files(pid));
-            let written = match direct {
-                None if wrapper => {
+            let direct = locks.and_then(|locks| thread_in(locks, &self.files(pid)));
+            let written = match (direct, locks) {
+                (None, Some(locks)) if wrapper => {
                     let inside = inside.get_or_insert_with(inside_each);
                     let inside = inside.get(&pid).map(Vec::as_slice);
                     self.wrapped(locks, inside.unwrap_or_default())
                 }
-                direct => direct,
+                (direct, _) => direct,
             };
             let argv = runs.argv.as_ref().map(ProcessArgv::words);
             let Some(session) = written.or_else(|| resumed_in(argv?)) else {
@@ -305,34 +346,129 @@ impl Threads {
             };
             sessions.push((AgentId::new(agent.pid, start), session));
         }
-        let mut held = Held::new();
-        if sessions.is_empty() {
-            return held;
+        sessions
+    }
+
+    pub fn discovered(&mut self, agents: &[Agent]) -> (Held, Vec<ReportedAgent>) {
+        let locks = self.locks();
+        let process::Mine { found, unreadable } = process::mine(&[((), Harness::Codex.program())]);
+        for process::Unreadable { id, why, .. } in unreadable.into_iter().take(SOURCE_AGENTS_MAX) {
+            self.troubles
+                .say(format!("codex ({}) is unread: {why}", id.pid));
         }
-        let written: Vec<&str> = sessions
+        let mut candidates = Vec::new();
+        let mut discovered_pids: HashSet<AgentPid> = HashSet::new();
+        for process::Found {
+            id, argv, environ, ..
+        } in found.into_iter().take(SOURCE_AGENTS_MAX)
+        {
+            let Some(agent_pid) = AgentPid::new(id.pid) else {
+                continue;
+            };
+            let argv_words: Vec<String> = argv
+                .iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
+            if is_non_interactive_codex(argv_words.get(1..).unwrap_or_default()) {
+                continue;
+            }
+            let pid = agent_pid.get();
+            let direct = locks
+                .as_deref()
+                .and_then(|locks| thread_in(locks, &self.files(pid)));
+            let session = direct.or_else(|| resumed_in(&argv_words));
+            let Some(session) = session else {
+                continue;
+            };
+            let Ok(cwd_path) = process::cwd(pid) else {
+                continue;
+            };
+            let Some(cwd_str) = cwd_path.to_str() else {
+                continue;
+            };
+            let Ok(cwd) = Cwd::parse_normalized(cwd_str) else {
+                continue;
+            };
+            let started_at = process::started(pid);
+            let terminal = terminal_or_trouble(
+                agent_pid,
+                mux::own::terminal_in(&environ),
+                &mut self.troubles,
+            );
+            let candidate_id = AgentId::new(agent_pid, id.start);
+            if discovered_pids.insert(agent_pid) {
+                candidates.push((candidate_id, cwd, started_at, terminal, session));
+            }
+        }
+        let remaining: Vec<&Agent> = agents
             .iter()
-            .map(|(_, session)| session.as_str())
+            .filter(|agent| {
+                agent.harness == Harness::Codex && !discovered_pids.contains(&agent.pid)
+            })
+            .take(SOURCE_AGENTS_MAX)
             .collect();
-        let told = self.rollouts.telemetry(&written);
-        let names = self.names();
-        for (agent, session) in sessions {
+        let held_sessions = if remaining.is_empty() {
+            Vec::new()
+        } else {
+            self.held_sessions(locks.as_deref(), &remaining)
+        };
+        if candidates.is_empty() && held_sessions.is_empty() {
+            let _ = self.rollouts.observe(&[]);
+            self.troubles.done();
+            return (Held::new(), Vec::new());
+        }
+        let mut all_sessions: Vec<&str> = Vec::new();
+        let mut seen_sessions: HashSet<&str> = HashSet::new();
+        for (_, _, _, _, session) in &candidates {
+            if all_sessions.len() < SOURCE_AGENTS_MAX && seen_sessions.insert(session.as_str()) {
+                all_sessions.push(session.as_str());
+            }
+        }
+        for (_, session) in &held_sessions {
+            if all_sessions.len() < SOURCE_AGENTS_MAX && seen_sessions.insert(session.as_str()) {
+                all_sessions.push(session.as_str());
+            }
+        }
+        let observed = self.rollouts.observe(&all_sessions);
+        let names = self.names().clone();
+        let held = build_held(held_sessions, &observed, &names);
+        let mut reported = Vec::with_capacity(candidates.len());
+        for (id, cwd, started_at, terminal, session) in candidates {
             let name = names.get(session.as_str()).map(|text| Name {
                 text: text.clone(),
                 source: Some(Source::Auto),
             });
-            let session =
+            let session_said =
                 Said::new(session.as_str().to_owned()).expect("a session id is never empty");
-            let telemetry = told.get(session.as_str()).cloned();
-            held.insert(
-                agent,
-                Thread {
-                    session,
-                    name,
-                    telemetry,
-                },
+            let state = observed.get(session.as_str());
+            let telemetry = state.and_then(|state| state.telemetry.clone());
+            let (status, at) = state
+                .and_then(|state| state.status.clone())
+                .unwrap_or((ActiveStatus::Idle, started_at));
+            let sighting = Sighting {
+                session_id: Some(session_said),
+                cwd,
+                started_at,
+                name,
+                entrypoint: Said::new("tui".to_owned()),
+                terminal,
+            };
+            reported.push(
+                ReportedAgent::new(
+                    READS,
+                    id,
+                    sighting,
+                    RungUpdate::Active { status, at },
+                    Proof::Dated,
+                )
+                .with_telemetry(telemetry),
             );
         }
-        held
+        reported.sort_by(|left, right| left.seen().id.cmp(&right.seen().id));
+        self.troubles.done();
+        assert!(held.len() <= SOURCE_AGENTS_MAX);
+        assert!(reported.len() <= SOURCE_AGENTS_MAX);
+        (held, reported)
     }
 
     fn names(&mut self) -> &HashMap<String, Said> {
@@ -350,6 +486,34 @@ impl Threads {
     }
 }
 
+fn build_held(
+    sessions: Vec<(AgentId, SessionId)>,
+    observed: &HashMap<String, crate::codex_rollout::RolloutState>,
+    names: &HashMap<String, Said>,
+) -> Held {
+    let mut held = Held::with_capacity(sessions.len());
+    for (agent, session) in sessions {
+        let name = names.get(session.as_str()).map(|text| Name {
+            text: text.clone(),
+            source: Some(Source::Auto),
+        });
+        let session = Said::new(session.as_str().to_owned()).expect("a session id is never empty");
+        let state = observed.get(session.as_str());
+        let telemetry = state.and_then(|state| state.telemetry.clone());
+        let status = state.and_then(|state| state.status.clone());
+        held.insert(
+            agent,
+            Thread {
+                session,
+                name,
+                telemetry,
+                status,
+            },
+        );
+    }
+    held
+}
+
 pub fn follow(core: SyncSender<Command>, codex: PathBuf, sweep: Duration) -> io::Result<()> {
     assert!(
         !sweep.is_zero(),
@@ -360,16 +524,23 @@ pub fn follow(core: SyncSender<Command>, codex: PathBuf, sweep: Duration) -> io:
         .spawn(move || {
             let mut threads = Threads::new(codex);
             let mut told = Held::new();
+            let mut told_agents: Vec<ReportedAgent> = Vec::new();
             loop {
                 let Some(agents) = core::ask(&core, Command::AllAgents) else {
                     return;
                 };
-                let now = threads.held_by(&agents);
+                let (now, now_agents) = threads.discovered(&agents);
                 if now != told {
                     if core.send(Command::CodexThreads(now.clone())).is_err() {
                         return;
                     }
                     told = now;
+                }
+                if now_agents != told_agents {
+                    if core.send(Command::CodexAgents(now_agents.clone())).is_err() {
+                        return;
+                    }
+                    told_agents = now_agents;
                 }
                 thread::sleep(sweep);
             }
@@ -632,6 +803,7 @@ mod tests {
             session: Said::new(OLDER.to_owned()).unwrap(),
             name: None,
             telemetry: None,
+            status: None,
         };
         let now = threads.held_by(std::slice::from_ref(&me));
         assert_eq!(now, Held::from([(id.clone(), unnamed.clone())]));
@@ -687,5 +859,77 @@ mod tests {
         assert_eq!(found, OLDER);
         drop(shell.stdin.take());
         shell.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn discovered_standalone_codex_does_not_flap_when_fed_back_in_all_agents() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex = home.path().canonicalize().unwrap();
+        let locks = codex.join(LOCKS);
+        fs::create_dir(&locks).unwrap();
+        let held = lock(&locks, OLDER);
+        let binary = codex.join("codex");
+        let script = format!("#!/bin/sh\nexec 9>'{}'\nread -r _\n", held.display());
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = Command::new(&binary).stdin(Stdio::piped()).spawn().unwrap();
+        let child_pid = AgentPid::new(child.id()).unwrap();
+        let mut threads = Threads::new(codex);
+        let first = lune_waits::eventually("standalone codex is discovered", || {
+            let (_, reported) = threads.discovered(&[]);
+            reported
+                .into_iter()
+                .find(|entry| entry.seen().id.pid() == child_pid)
+        });
+        assert_eq!(
+            first.seen().session_id.as_ref().map(Said::as_str),
+            Some(OLDER)
+        );
+        let fed_back = Agent {
+            pid: child_pid,
+            ..agent(Harness::Codex)
+        };
+        let (held_second, reported_second) = threads.discovered(std::slice::from_ref(&fed_back));
+        assert!(
+            reported_second
+                .iter()
+                .any(|entry| entry.seen().id.pid() == child_pid),
+            "feeding discovered codex back through AllAgents must not drop it"
+        );
+        assert!(
+            !held_second.keys().any(|id| id.pid() == child_pid),
+            "already-discovered codex is not duplicated in Held"
+        );
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn non_interactive_codex_subcommands_are_excluded_from_tui_discovery() {
+        let words = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!is_non_interactive_codex(&words(&[])));
+        assert!(!is_non_interactive_codex(&words(&["--", "exec"])));
+        assert!(!is_non_interactive_codex(&words(&[
+            "-m", "gpt-5", "resume", OLDER,
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "exec", "--json", "--", "review",
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "-c",
+            "web_search=\"disabled\"",
+            "e",
+            "resume",
+            OLDER,
+        ])));
+        assert!(is_non_interactive_codex(&words(&[
+            "--sandbox",
+            "read-only",
+            "review",
+        ])));
     }
 }

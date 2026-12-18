@@ -36,6 +36,7 @@ wt = { git = "https://github.com/lorenzolfm/wt", rev = "fe96448fa53bedc3d46fe804
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.189"
+lune-macos-proc = { path = "../macos-proc" }
 
 [build-dependencies]
 tonic-prost-build = "0.14.6"

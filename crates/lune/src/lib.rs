@@ -30,11 +30,13 @@ mod forward_cli;
 mod forwards;
 mod fuzzy;
 mod handoff;
+mod hands_free;
 mod hardware;
 mod home;
 mod host;
 mod icons;
 mod images;
+mod indicators;
 mod input;
 mod issue;
 mod jobs;
@@ -50,6 +52,7 @@ mod moonlight;
 mod named;
 mod news;
 mod notices;
+mod orchestrate;
 mod peers;
 mod picker;
 mod printed;
@@ -78,6 +81,8 @@ pub mod step;
 mod subscriptions;
 mod sweep;
 mod talk;
+mod term_cli;
+mod terminal;
 mod terminate;
 mod toasts;
 mod told;
@@ -493,6 +498,7 @@ mod tests {
             .chain(&menu::MENU_MOVES)
             .chain(&menu::SECTION_KEYS)
             .chain(&menu::VISUAL_KEYS)
+            .chain(&menu::DASHBOARD_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled
             .chain(domains)

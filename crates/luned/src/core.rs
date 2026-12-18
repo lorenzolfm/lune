@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::agent::{Harness, OscReads, Rung};
+use lune_domain::agent::{Dialogs, Harness, OscReads, Rung};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::Leaf as _;
 use lune_domain::projects::{
@@ -14,6 +14,7 @@ use lune_domain::projects::{
     WorktreeRef,
 };
 use lune_protocol::HOST_SUBAGENTS_BYTES_MAX;
+use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::github::{GitHubPullPage, Issue, PullRequest};
 use lune_protocol::machine::MachineId;
@@ -29,6 +30,7 @@ use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
 use crate::claude;
 use crate::claude_status::ClaudeTelemetry;
+use crate::custom_agents::{CustomAgentRegistry, CustomSeenAgent};
 use crate::git;
 use crate::github::Found;
 use crate::journal::{self, Kind, Noted};
@@ -36,6 +38,7 @@ use crate::mux::own::server::{self, Is};
 use crate::process::{self, AgentId, AgentPid};
 use crate::projects::Revision;
 use crate::remote::{Destination, Named, Reached};
+use crate::restart::{RestartTracker, SideOutcome};
 use crate::sayings::{Sayings, ToSay};
 use crate::statuses::{ActiveStatus, Proof, Report, ReportedAgent, Statuses, Subagent};
 use crate::titles::{self, Titled};
@@ -99,12 +102,27 @@ impl Shown {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum MuxHarness {
+    Builtin(OscReads),
+    Custom { id: String, program: String },
+}
+
+impl MuxHarness {
+    fn dialogs(&self) -> Dialogs {
+        match self {
+            MuxHarness::Builtin(reads) => reads.dialogs(),
+            MuxHarness::Custom { .. } => Dialogs::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxTerminal {
     cwd: Option<Cwd>,
     root: AgentPid,
     front: Option<server::Foreground>,
     shell_idle: bool,
-    reads: OscReads,
+    harness: MuxHarness,
     status: ActiveStatus,
     at: Option<SystemTime>,
     subagents: Vec<Subagent>,
@@ -113,6 +131,14 @@ pub struct MuxTerminal {
 impl MuxTerminal {
     #[must_use]
     pub fn of(terminal: &server::Terminal) -> Option<MuxTerminal> {
+        Self::of_with(terminal, &CustomAgentRegistry::default())
+    }
+
+    #[must_use]
+    pub fn of_with(
+        terminal: &server::Terminal,
+        registry: &CustomAgentRegistry,
+    ) -> Option<MuxTerminal> {
         let Is::Running {
             root,
             front,
@@ -126,25 +152,46 @@ impl MuxTerminal {
         let children = statuses.children();
         let reads_of = |status: &ProgramStatus| {
             let app = status.app.as_ref()?;
-            Some((Harness::from_osc_7501_app(app.as_str())?, app.clone()))
+            if let Some(reads) = Harness::from_osc_7501_app(app.as_str()) {
+                return Some((MuxHarness::Builtin(reads), app.clone()));
+            }
+            let spec = registry.by_osc_7501_app(app.as_str())?;
+            Some((
+                MuxHarness::Custom {
+                    id: spec.id().to_owned(),
+                    program: spec.program().to_owned(),
+                },
+                app.clone(),
+            ))
         };
-        let (reads, app) = match &statuses.root {
+        let (harness, app) = match &statuses.root {
             Some(root) => reads_of(root)?,
             None => children.iter().find_map(|child| {
-                let (reads, app) = reads_of(&child.status)?;
-                let its_own = reads.dialogs().holds(child.id.as_str());
-                its_own.then_some((reads, app))
+                let (harness, app) = reads_of(&child.status)?;
+                let its_own = harness.dialogs().holds(child.id.as_str());
+                its_own.then_some((harness, app))
             })?,
         };
         let (dialogs, others): (Vec<&ChildProgramStatus>, Vec<&ChildProgramStatus>) = children
             .iter()
             .filter(|child| child.status.app.as_ref() == Some(&app))
-            .partition(|child| reads.dialogs().holds(child.id.as_str()));
+            .partition(|child| harness.dialogs().holds(child.id.as_str()));
         let asked = dialogs
             .iter()
+            .find(|dialog| matches!(dialog.status.phase, ProgramPhase::Blocked { .. }));
+        let told = asked
             .map(|dialog| &dialog.status)
-            .find(|dialog| matches!(dialog.phase, ProgramPhase::Blocked { .. }));
-        let told = asked.or(statuses.root.as_ref())?;
+            .or(statuses.root.as_ref())?;
+        let mut status = osc_7501::phase(&told.phase);
+        if asked.is_some_and(|dialog| dialog.id.as_str() == "startup/trust")
+            && app.as_str() == Harness::Codex.program()
+            && let ActiveStatus::Blocked { message, .. } = &mut status
+            && message.is_none()
+        {
+            *message = lune_protocol::program_status::Message::from_raw_bytes(
+                b"Codex is waiting for folder trust",
+            );
+        }
         let subagents: Vec<Subagent> = others.into_iter().map(osc_7501::subagent).collect();
         assert!(subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
         let shell_idle = matches!(
@@ -156,8 +203,8 @@ impl MuxTerminal {
             root: *root,
             front: front.clone(),
             shell_idle,
-            reads,
-            status: osc_7501::phase(&told.phase),
+            harness,
+            status,
             at: told.at,
             subagents,
         })
@@ -177,6 +224,7 @@ pub struct SleepFacts {
     pub agents: Vec<Agent>,
     pub topics: BTreeMap<AgentPid, Said>,
     pub flow_views: BTreeSet<ViewId>,
+    pub orchestrator_views: BTreeSet<ViewId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -243,7 +291,9 @@ pub enum Command {
     Agents(Scan),
     PiAgents(Scan),
     AgyAgents(Vec<ReportedAgent>),
+    CodexAgents(Vec<ReportedAgent>),
     CodexThreads(codex::Held),
+    CustomAgents(Vec<CustomSeenAgent>),
     ClaudeTelemetry(Vec<ClaudeTelemetry>),
     MuxTerminals(BTreeMap<TerminalKey, MuxTerminal>),
     Terminals(BTreeMap<ViewId, Located>),
@@ -274,6 +324,11 @@ pub enum Command {
     },
     Dirs(oneshot::Sender<FollowDirs>),
     ProjectFolders(oneshot::Sender<BTreeSet<Dir>>),
+    WorktreeFolders(oneshot::Sender<BTreeSet<Dir>>),
+    TerminalKey {
+        view: ViewId,
+        answer: oneshot::Sender<Option<TerminalKey>>,
+    },
     KeptProjectDirs(oneshot::Sender<Result<Vec<Dir>, String>>),
     Clones(oneshot::Sender<BTreeMap<Dir, BTreeSet<WorktreeId>>>),
     Plain(oneshot::Sender<BTreeSet<Dir>>),
@@ -301,6 +356,21 @@ pub enum Command {
         answer: oneshot::Sender<Option<(WorktreeId, crate::layouts::Rooted)>>,
     },
     Forwards(ForwardsSnapshot),
+    OrchestratorFacts(oneshot::Sender<crate::orchestrators::OrchestratorFacts>),
+    OrchestratorStatuses(BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>),
+    Needs {
+        needs: Vec<api::Need>,
+        said: Option<ToSay>,
+        at: SystemTime,
+    },
+    TalkView {
+        dir: Dir,
+        answer: oneshot::Sender<Option<crate::talk::TalkViewFact>>,
+    },
+    RestartFlowsPending,
+    RestartFlowsDone(SideOutcome),
+    RestartAgentsPending,
+    RestartAgentsDone(SideOutcome),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -352,22 +422,25 @@ impl ForwardsSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldView {
+    pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Local {
-    pub git_statuses: Vec<api::GitStatus>,
-    pub agents: Vec<api::Agent>,
+    pub git_statuses: Arc<Vec<api::GitStatus>>,
+    pub agents: Arc<Vec<api::Agent>>,
     pub unread: u32,
-    pub pull_requests: Vec<api::PullRequest>,
-    pub issues: Vec<api::Issue>,
-    pub unread_files: Vec<api::UnreadFile>,
-    pub sayings: Vec<api::Saying>,
-    pub projects: api::projects::Held,
-    pub held_views: Result<Vec<HeldView>, String>,
-    pub watched_reviews: Vec<api::WatchedReview>,
+    pub pull_requests: Arc<Vec<api::PullRequest>>,
+    pub issues: Arc<Vec<api::Issue>>,
+    pub unread_files: Arc<Vec<api::UnreadFile>>,
+    pub sayings: Arc<Vec<api::Saying>>,
+    pub projects: Arc<api::projects::Held>,
+    pub held_views: Arc<Result<Vec<HeldView>, String>>,
+    pub watched_reviews: Arc<Vec<api::WatchedReview>>,
+    pub needs: Arc<Vec<api::Need>>,
+    pub restart_notice: Option<api::RestartNotice>,
 }
 
 impl Local {
@@ -383,20 +456,23 @@ impl Local {
         api::Host {
             id: MachineId::told(machine),
             version: Some(version),
-            git_statuses: self.git_statuses.clone(),
-            agents: self.agents.clone(),
+            git_statuses: (*self.git_statuses).clone(),
+            agents: (*self.agents).clone(),
             unread: self.unread,
-            pull_requests: self.pull_requests.clone(),
-            issues: self.issues.clone(),
-            unread_files: self.unread_files.clone(),
+            pull_requests: (*self.pull_requests).clone(),
+            issues: (*self.issues).clone(),
+            unread_files: (*self.unread_files).clone(),
             remotes,
             unread_hosts,
-            sayings: self.sayings.clone(),
+            sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
-                held: Some(self.projects.clone()),
+                held: Some((*self.projects).clone()),
             }),
             forwards,
-            watched_reviews: self.watched_reviews.clone(),
+            watched_reviews: (*self.watched_reviews).clone(),
+            github_budget: Some(crate::github::client().snapshot().to_api()),
+            needs: (*self.needs).clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 
@@ -404,17 +480,19 @@ impl Local {
     fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
         api::remote::Host {
             id: MachineId::told(machine),
-            git_statuses: self.git_statuses.clone(),
-            agents: self.agents.clone(),
+            git_statuses: (*self.git_statuses).clone(),
+            agents: (*self.agents).clone(),
             unread: self.unread,
-            pull_requests: self.pull_requests.clone(),
-            issues: self.issues.clone(),
-            unread_files: self.unread_files.clone(),
-            sayings: self.sayings.clone(),
+            pull_requests: (*self.pull_requests).clone(),
+            issues: (*self.issues).clone(),
+            unread_files: (*self.unread_files).clone(),
+            sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
-                held: Some(self.projects.clone()),
+                held: Some((*self.projects).clone()),
             }),
-            watched_reviews: self.watched_reviews.clone(),
+            watched_reviews: (*self.watched_reviews).clone(),
+            needs: (*self.needs).clone(),
+            restart_notice: self.restart_notice.clone(),
         }
     }
 }
@@ -431,6 +509,22 @@ impl AllSnapshot {
     #[must_use]
     pub const fn version(&self) -> HostVersion {
         self.version
+    }
+
+    #[must_use]
+    pub(crate) fn remote_projects(&self, destination: &Destination) -> Option<&[api::Project]> {
+        let remote = self
+            .remotes
+            .list()
+            .iter()
+            .find(|remote| remote.destination == destination.as_str())?;
+        let api::remote::Reached::Host(host) = remote.reached.as_ref()? else {
+            return None;
+        };
+        let api::projects::Held::Kept(kept) = host.projects.as_ref()?.held.as_ref()? else {
+            return None;
+        };
+        Some(&kept.projects)
     }
 
     #[must_use]
@@ -498,6 +592,17 @@ pub struct Wakes {
     pub projects: SyncSender<()>,
 }
 
+impl Wakes {
+    fn dirs_changed(&self, before: &FollowDirs, after: &FollowDirs) {
+        if !after.is_subset(before) {
+            wake(&self.git);
+        }
+        if !before.is_subset(after) {
+            wake(&self.github);
+        }
+    }
+}
+
 const COMMANDS_MAX: usize = 64;
 
 const WAITING_MAX: usize = 256;
@@ -534,7 +639,6 @@ mod known_remotes {
     }
 
     impl Remotes {
-        #[cfg(test)]
         #[must_use]
         pub(super) fn list(&self) -> &[Arc<api::Remote>] {
             &self.list
@@ -807,11 +911,26 @@ struct CachedProcess {
     cwd: Option<Cwd>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CustomOscAgent {
+    id: AgentId,
+    custom_id: String,
+    cwd: Cwd,
+    started_at: Option<SystemTime>,
+    terminal: TerminalKey,
+    status: ActiveStatus,
+    at: Option<SystemTime>,
+    subagents: Vec<Subagent>,
+}
+
 struct Known {
     found: Scan,
     pi: Scan,
     agy: Vec<ReportedAgent>,
+    codex_agents: Vec<ReportedAgent>,
     codex: codex::Held,
+    custom_agents: Vec<CustomSeenAgent>,
+    custom_osc_agents: Vec<CustomOscAgent>,
     claude_telemetry: Vec<ClaudeTelemetry>,
     contested: HashMap<AgentId, Contest>,
     mux_terminals: BTreeMap<TerminalKey, MuxTerminal>,
@@ -832,30 +951,33 @@ struct Known {
     versions: Versions,
     waiters: Waiters,
     sayings: Sayings,
+    restart_tracker: RestartTracker,
     flows: BTreeMap<WorktreeId, api::FlowSummary>,
     flows_sink: Option<SyncSender<crate::flows::Command>>,
     flows_owed: bool,
-    watched_reviews: Vec<api::WatchedReview>,
     forwards: Arc<Vec<crate::forwards::ForwardEntry>>,
     forwards_revision: Option<ForwardsRevision>,
     told_revision: Option<Revision>,
     told_sessions: BTreeMap<ViewId, String>,
+    orchestrators: BTreeMap<ViewId, crate::orchestrators::pacer::PublicStatus>,
 }
 
 impl Known {
     fn new() -> Self {
         let initial_projects = "luned has read no projects yet";
         let initial_local = Local {
-            git_statuses: Vec::new(),
-            agents: Vec::new(),
+            git_statuses: Arc::new(Vec::new()),
+            agents: Arc::new(Vec::new()),
             unread: 0,
-            pull_requests: Vec::new(),
-            issues: Vec::new(),
-            unread_files: Vec::new(),
-            sayings: Vec::new(),
-            projects: api::projects::Held::Unkept(initial_projects.to_owned()),
-            held_views: Err(initial_projects.to_owned()),
-            watched_reviews: Vec::new(),
+            pull_requests: Arc::new(Vec::new()),
+            issues: Arc::new(Vec::new()),
+            unread_files: Arc::new(Vec::new()),
+            sayings: Arc::new(Vec::new()),
+            projects: Arc::new(api::projects::Held::Unkept(initial_projects.to_owned())),
+            held_views: Arc::new(Err(initial_projects.to_owned())),
+            watched_reviews: Arc::new(Vec::new()),
+            needs: Arc::new(Vec::new()),
+            restart_notice: None,
         };
         let known = Known {
             found: Scan {
@@ -867,7 +989,10 @@ impl Known {
                 unread: Vec::new(),
             },
             agy: Vec::new(),
+            codex_agents: Vec::new(),
             codex: codex::Held::new(),
+            custom_agents: Vec::new(),
+            custom_osc_agents: Vec::new(),
             claude_telemetry: Vec::new(),
             contested: HashMap::new(),
             mux_terminals: BTreeMap::new(),
@@ -888,14 +1013,15 @@ impl Known {
             versions: Versions::new(),
             waiters: Waiters::new(),
             sayings: Sayings::default(),
+            restart_tracker: RestartTracker::default(),
             flows: BTreeMap::new(),
             flows_sink: None,
             flows_owed: false,
-            watched_reviews: Vec::new(),
             forwards: Arc::new(Vec::new()),
             forwards_revision: None,
             told_revision: None,
             told_sessions: BTreeMap::new(),
+            orchestrators: BTreeMap::new(),
         };
         assert_eq!(*known.local, known.built_local(SystemTime::now()));
         known
@@ -906,7 +1032,7 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
     let mut known = Known::new();
     for command in commands {
         match command {
-            Command::Agents(now) if now == known.found && !known.flows_owed => continue,
+            Command::Agents(now) if now == known.found => known.retry_flows_if_owed(),
             Command::Agents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -921,8 +1047,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 );
                 known.found = now;
                 known.settle_readers();
+                known.update_agents_and_unread();
             }
-            Command::PiAgents(now) if now == known.pi && !known.flows_owed => continue,
+            Command::PiAgents(now) if now == known.pi => known.retry_flows_if_owed(),
             Command::PiAgents(now) => {
                 let pids: HashSet<u32> = now.pids().into_iter().collect();
                 assert_eq!(
@@ -937,8 +1064,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 );
                 known.pi = now;
                 known.settle_readers();
+                known.update_agents_and_unread();
             }
-            Command::AgyAgents(now) if now == known.agy && !known.flows_owed => continue,
+            Command::AgyAgents(now) if now == known.agy => known.retry_flows_if_owed(),
             Command::AgyAgents(now) => {
                 let pids: HashSet<AgentPid> =
                     now.iter().map(|agent| agent.seen().id.pid()).collect();
@@ -946,14 +1074,41 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 assert!(now.iter().all(|agent| agent.report().reads() == agy::READS));
                 known.agy = now;
                 known.settle_readers();
+                known.update_agents(true);
             }
-            Command::CodexThreads(now) if now == known.codex => continue,
+            Command::CodexAgents(now) if now == known.codex_agents => known.retry_flows_if_owed(),
+            Command::CodexAgents(now) => {
+                assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
+                let pids: HashSet<AgentPid> =
+                    now.iter().map(|agent| agent.seen().id.pid()).collect();
+                assert_eq!(pids.len(), now.len(), "an agent's pid comes twice");
+                assert!(
+                    now.iter()
+                        .all(|agent| agent.report().reads() == codex::READS)
+                );
+                known.codex_agents = now;
+                known.settle_readers();
+                known.update_agents(true);
+            }
+            Command::CodexThreads(now) if now == known.codex => known.retry_flows_if_owed(),
             Command::CodexThreads(now) => {
                 assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
                 known.codex = now;
                 known.reconcile_osc_statuses();
+                known.update_agents(true);
             }
-            Command::ClaudeTelemetry(now) if now == known.claude_telemetry => continue,
+            Command::CustomAgents(now) if now == known.custom_agents => known.retry_flows_if_owed(),
+            Command::CustomAgents(now) => {
+                assert!(now.len() <= crate::statuses::SOURCE_AGENTS_MAX);
+                let pids: HashSet<AgentPid> = now.iter().map(CustomSeenAgent::pid).collect();
+                assert_eq!(pids.len(), now.len(), "a custom agent's pid comes twice");
+                known.custom_agents = now;
+                known.reconcile_osc_statuses();
+                known.update_agents(true);
+            }
+            Command::ClaudeTelemetry(now) if now == known.claude_telemetry => {
+                known.retry_flows_if_owed();
+            }
             Command::ClaudeTelemetry(now) => {
                 let pids: HashSet<AgentPid> = now.iter().map(|entry| entry.agent.pid()).collect();
                 assert_eq!(
@@ -962,20 +1117,23 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     "a claude telemetry entry's pid comes twice"
                 );
                 known.claude_telemetry = now;
+                known.update_agents(false);
             }
-            Command::MuxTerminals(now) if now == known.mux_terminals => continue,
+            Command::MuxTerminals(now) if now == known.mux_terminals => {
+                known.retry_flows_if_owed();
+            }
             Command::MuxTerminals(now) => {
                 known.mux_terminals = now;
                 known.reconcile_osc_statuses();
+                known.update_agents(true);
             }
-            Command::Terminals(now) if now == known.terminals => continue,
+            Command::Terminals(now) if now == known.terminals => known.retry_flows_if_owed(),
             Command::Terminals(now) => {
                 assert!(now.len() <= VIEWS_MAX);
                 let before = known.dirs();
                 known.terminals = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
+                known.update_projects_and_views();
             }
             Command::GitStatus {
                 dir,
@@ -987,27 +1145,33 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     let _ = answer.send(GitStatusStored::Untracked);
                     continue;
                 }
+                if known.statuses.get(&dir) == Some(&status) {
+                    known.retry_flows_if_owed();
+                    let _ = answer.send(GitStatusStored::Published {
+                        version: known.versions.local(),
+                        log: None,
+                    });
+                    continue;
+                }
+                let was_absent = !known.statuses.contains_key(&dir);
                 let before = known.branch(&dir).map(str::to_owned);
-                let changed = known.statuses.get(&dir).is_some_and(|was| *was != status);
                 known.statuses.insert(dir.clone(), status);
-                known.update_local();
+                let after = known.branch(&dir);
+                let branch_changed = before.as_deref() != after;
+                let notify_github = after.is_some_and(|now| before.as_deref() != Some(now));
+                known.update_git_status(was_absent, branch_changed);
                 assert!(known.statuses.contains_key(&dir));
                 assert!(known.statuses.len() <= FOLLOW_DIRS_MAX);
-                let log = why.filter(|_| changed).map(|why| why.said(&dir));
+                let log = why.filter(|_| !was_absent).map(|why| why.said(&dir));
                 let _ = answer.send(GitStatusStored::Published {
                     version: known.versions.local(),
                     log,
                 });
-                if known
-                    .branch(&dir)
-                    .is_some_and(|now| before.as_deref() != Some(now))
-                {
+                if notify_github {
                     wake(&wakes.github);
                 }
-                continue;
             }
-            Command::OnGitHub(now) if now == known.on_github && !known.flows_owed => continue,
-            Command::OnGitHub(now) => known.on_github = now,
+            Command::OnGitHub(now) => known.update_github(now),
             Command::Topics(now) => {
                 assert!(
                     now.len() <= crate::statuses::AGENTS_MAX,
@@ -1020,13 +1184,17 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     let replaced = by_harness[slot].insert(key.into_id(), topic);
                     assert!(replaced.is_none(), "each topic key appears once");
                 }
-                known.topics = by_harness;
+                if by_harness == known.topics {
+                    known.retry_flows_if_owed();
+                } else {
+                    known.topics = by_harness;
+                    known.update_agents(false);
+                }
             }
             Command::Hosts(now) => {
                 if known.remotes.named(now) {
                     known.publish_remotes();
                 }
-                continue;
             }
             Command::Projects { projects, revision } => {
                 let before = known.dirs();
@@ -1034,23 +1202,24 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                 known.projects = projects;
                 known.revision = revision;
                 journal::places(known.places());
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
                 if known.watched_projects() != before_projects {
                     wake(&wakes.projects);
                 }
+                known.update_projects_and_views();
             }
-            Command::Missing(now) if now == known.missing => continue,
+            Command::Missing(now) if now == known.missing => known.retry_flows_if_owed(),
             Command::Missing(now) => {
                 let before = known.dirs();
                 known.missing = now;
-                if !known.dirs().is_subset(&before) {
-                    wake(&wakes.git);
-                }
+                wakes.dirs_changed(&before, &known.dirs());
+                known.update_missing();
             }
-            Command::Listed(now) if now == known.listed => continue,
-            Command::Listed(now) => known.listed = now,
+            Command::Listed(now) if now == known.listed => known.retry_flows_if_owed(),
+            Command::Listed(now) => {
+                known.listed = now;
+                known.update_projects();
+            }
             Command::Remote {
                 destination,
                 reached,
@@ -1060,19 +1229,36 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     known.publish_remotes();
                 }
                 let _ = answer.send(());
-                continue;
             }
             Command::Say { said, at, answer } => {
                 known.sayings.take(said, at);
                 let _ = answer.send(());
+                known.retry_flows_if_owed();
+                known.refresh_timed();
             }
             Command::Dirs(answer) => {
                 let _ = answer.send(known.dirs());
-                continue;
             }
             Command::ProjectFolders(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::folders).collect());
-                continue;
+            }
+            Command::WorktreeFolders(answer) => {
+                let _ = answer.send(
+                    known
+                        .projects
+                        .iter()
+                        .flat_map(Projects::worktree_folders)
+                        .collect(),
+                );
+            }
+            Command::TerminalKey { view, answer } => {
+                let key = match known.terminals.get(&view) {
+                    Some(Located::Shown(Shown::Listed { key, .. } | Shown::Unlisted(key))) => {
+                        Some(*key)
+                    }
+                    Some(Located::Sleeping(_) | Located::Lost | Located::Looking) | None => None,
+                };
+                let _ = answer.send(key);
             }
             Command::KeptProjectDirs(answer) => {
                 let dirs = known
@@ -1087,32 +1273,25 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     })
                     .map_err(Clone::clone);
                 let _ = answer.send(dirs);
-                continue;
             }
             Command::Plain(answer) => {
                 let _ = answer.send(known.projects.iter().flat_map(Projects::plain).collect());
-                continue;
             }
             Command::Clones(answer) => {
                 let clones = known.projects.iter().flat_map(Projects::clones);
                 let _ = answer.send(clones.collect());
-                continue;
             }
             Command::Branches(answer) => {
                 let _ = answer.send(known.branches());
-                continue;
             }
             Command::Tracking(answer) => {
                 let _ = answer.send(known.tracking());
-                continue;
             }
             Command::AllAgents(answer) => {
                 let _ = answer.send(known.all_agents());
-                continue;
             }
             Command::SleepFacts(answer) => {
                 let _ = answer.send(known.sleep_facts());
-                continue;
             }
             Command::List(answer) => {
                 let (unread, unread_files) = known.unread();
@@ -1122,42 +1301,92 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                     unread,
                     unread_files,
                 });
-                continue;
             }
             Command::HostAll(answer) => {
                 let _ = answer.send(known.now_all());
-                continue;
             }
             Command::HostLocal(answer) => {
                 let _ = answer.send(known.now_local());
-                continue;
             }
             Command::WatchAll { after, decision } => {
                 known.watch_all(after, decision);
-                continue;
             }
             Command::WatchLocal { after, decision } => {
                 known.watch_local(after, decision);
-                continue;
             }
-            Command::Flows(now) if now == known.flows => continue,
-            Command::Flows(now) => known.flows = now,
+            Command::Flows(now) if now == known.flows => known.retry_flows_if_owed(),
+            Command::Flows(now) => {
+                known.flows = now;
+                known.update_projects();
+            }
             Command::AttachFlows(sink) => {
                 known.flows_sink = Some(sink);
                 known.told_revision = None;
                 known.told_sessions.clear();
                 known.notify_flows();
-                continue;
             }
-            Command::WatchedReviews(now) if now == known.watched_reviews => continue,
-            Command::WatchedReviews(now) => known.watched_reviews = now,
+            Command::WatchedReviews(now) => known.update_watched_reviews(now),
+            Command::OrchestratorFacts(answer) => {
+                let _ = answer.send(known.orchestrator_facts());
+            }
+            Command::OrchestratorStatuses(now) if now == known.orchestrators => {
+                known.retry_flows_if_owed();
+            }
+            Command::OrchestratorStatuses(now) => {
+                known.orchestrators = now;
+                known.update_projects();
+            }
+            Command::Needs { needs, said, at } => {
+                assert!(needs.len() <= crate::needs::OPEN_MAX);
+                if let Some(said) = said {
+                    known.sayings.take(said, at);
+                }
+                known.retry_flows_if_owed();
+                if needs == *known.local.needs {
+                    known.refresh_timed();
+                } else {
+                    let mut next = (*known.local).clone();
+                    next.needs = Arc::new(needs);
+                    known.publish_local(next);
+                }
+            }
+            Command::TalkView { dir, answer } => {
+                let _ = answer.send(known.talk_view(&dir));
+            }
+            Command::RestartFlowsPending => {
+                known.restart_tracker.flows_pending(SystemTime::now());
+            }
+            Command::RestartFlowsDone(outcome) => {
+                let now = SystemTime::now();
+                if let Some(notice) = known.restart_tracker.flows_done(outcome, now) {
+                    journal::say(
+                        &notice.text,
+                        Noted::of(Kind::RestartResumed).detail(&notice.text),
+                    );
+                    known.retry_flows_if_owed();
+                    known.finish_local(None, now);
+                }
+            }
+            Command::RestartAgentsPending => {
+                known.restart_tracker.agents_pending(SystemTime::now());
+            }
+            Command::RestartAgentsDone(outcome) => {
+                let now = SystemTime::now();
+                if let Some(notice) = known.restart_tracker.agents_done(outcome, now) {
+                    journal::say(
+                        &notice.text,
+                        Noted::of(Kind::RestartResumed).detail(&notice.text),
+                    );
+                    known.retry_flows_if_owed();
+                    known.finish_local(None, now);
+                }
+            }
             Command::WorktreeForPull {
                 pr,
                 hint_dir,
                 answer,
             } => {
                 let _ = answer.send(known.worktree_for_pull(&pr, hint_dir.as_ref()));
-                continue;
             }
             Command::Forwards(now) => {
                 if known
@@ -1171,10 +1400,8 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
                         known.publish_remotes();
                     }
                 }
-                continue;
             }
         }
-        known.update_local();
     }
 }
 
@@ -1182,6 +1409,14 @@ fn wake(thread: &SyncSender<()>) {
     match thread.try_send(()) {
         Ok(()) | Err(TrySendError::Full(()) | TrySendError::Disconnected(())) => {}
     }
+}
+
+fn replace_if_changed<T: PartialEq>(slice: &mut Arc<T>, value: T) -> bool {
+    if **slice == value {
+        return false;
+    }
+    *slice = Arc::new(value);
+    true
 }
 
 impl Known {
@@ -1222,10 +1457,23 @@ impl Known {
         FollowDirs::new(listed.chain(folders).collect())
     }
 
-    fn forget_dirs(&mut self) {
+    fn forget_dirs(&mut self, next: &mut Local) -> bool {
         let dirs = self.dirs();
+        let before = self.statuses.len();
         self.statuses.retain(|dir, _| dirs.contains(dir));
-        self.on_github.retain(|dir, _| dirs.contains(dir));
+        if before == self.statuses.len() {
+            return false;
+        }
+        assert!(self.statuses.len() < before);
+        next.git_statuses = Arc::new(self.built_git_statuses());
+        assert_eq!(next.git_statuses.len(), self.statuses.len());
+        let github_before = self.on_github.len();
+        self.on_github
+            .retain(|dir, _| self.statuses.contains_key(dir));
+        if github_before != self.on_github.len() {
+            self.refresh_github(next);
+        }
+        true
     }
 
     fn branch(&self, dir: &Dir) -> Option<&str> {
@@ -1289,6 +1537,7 @@ impl Known {
             &self.found.agents,
             &self.pi.agents,
             &self.agy,
+            &self.codex_agents,
             &self.contested,
         )
     }
@@ -1299,7 +1548,8 @@ impl Known {
                 .agents
                 .iter()
                 .chain(&self.pi.agents)
-                .chain(&self.agy),
+                .chain(&self.agy)
+                .chain(&self.codex_agents),
         );
         for (agent, contest) in &self.contested {
             for harness in Harness::ALL {
@@ -1322,11 +1572,14 @@ impl Known {
 
     fn reconcile_osc_statuses(&mut self) {
         let mut by_terminal: HashMap<(TerminalKey, Harness), Vec<&SeenAgent>> = HashMap::new();
+        let mut custom_by_terminal: HashMap<(TerminalKey, &str), Vec<&CustomSeenAgent>> =
+            HashMap::new();
         let mut known_pids: HashSet<AgentPid> = HashSet::new();
         for reported in standing(
             &self.found.agents,
             &self.pi.agents,
             &self.agy,
+            &self.codex_agents,
             &self.contested,
         ) {
             let seen = reported.seen();
@@ -1338,99 +1591,228 @@ impl Known {
                     .push(seen);
             }
         }
+        let mut custom_pids: HashSet<AgentPid> = HashSet::new();
+        for custom in &self.custom_agents {
+            custom_pids.insert(custom.pid());
+            if let Some(terminal) = custom.terminal {
+                custom_by_terminal
+                    .entry((terminal, custom.custom_id.as_str()))
+                    .or_default()
+                    .push(custom);
+            }
+        }
         let mut osc_reports = Vec::new();
         let mut osc_agents = Vec::new();
+        let mut custom_osc_agents = Vec::new();
         let mut active_processes = HashSet::new();
         for (&key, terminal) in &self.mux_terminals {
             assert!(terminal.subagents.len() <= lune_protocol::PROGRAM_STATUS_RECORDS_MAX);
-            if let Some(candidates) = by_terminal.get(&(key, terminal.reads.harness())) {
-                let matched = terminal
-                    .front
-                    .as_ref()
-                    .and_then(|front| {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|seen| seen.id.pid() == front.pid)
-                    })
-                    .or_else(|| {
-                        candidates.iter().copied().min_by_key(|seen| {
-                            (!seen.at_a_prompt(), seen.started_at, seen.id.pid())
-                        })
-                    })
-                    .expect("terminal candidates entry is non-empty");
-                let in_foreground = match &terminal.front {
-                    None => true,
-                    Some(front) if front.pid == matched.id.pid() => true,
-                    Some(front) if front.pid == terminal.root => false,
-                    Some(front) => !known_pids.contains(&front.pid),
-                };
-                if in_foreground {
-                    osc_reports.push(osc_report(matched.id.clone(), terminal));
+            match &terminal.harness {
+                MuxHarness::Builtin(reads) => {
+                    if let Some(candidates) = by_terminal.get(&(key, reads.harness())) {
+                        let matched = terminal
+                            .front
+                            .as_ref()
+                            .and_then(|front| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .find(|seen| seen.id.pid() == front.pid)
+                            })
+                            .or_else(|| {
+                                candidates.iter().copied().min_by_key(|seen| {
+                                    (!seen.at_a_prompt(), seen.started_at, seen.id.pid())
+                                })
+                            })
+                            .expect("terminal candidates entry is non-empty");
+                        let in_foreground = match &terminal.front {
+                            None => true,
+                            Some(front) if front.pid == matched.id.pid() => true,
+                            Some(front) if front.pid == terminal.root => false,
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
+                        };
+                        if in_foreground {
+                            osc_reports.push(osc_report(*reads, matched.id.clone(), terminal));
+                        }
+                        continue;
+                    }
+                    if terminal.shell_idle {
+                        continue;
+                    }
+                    let Some(front) = &terminal.front else {
+                        continue;
+                    };
+                    if !argv_matches_harness(&front.argv, reads.harness()) {
+                        continue;
+                    }
+                    let pid = front.pid;
+                    if known_pids.contains(&pid) {
+                        continue;
+                    }
+                    let Some((id, started_at, cwd)) = resolve_osc_process(
+                        &mut self.osc_processes,
+                        &mut self.osc_troubles,
+                        key,
+                        terminal,
+                        pid,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
+                        && !osc_dated_since(recorded_at, started_at)
+                    {
+                        continue;
+                    }
+                    known_pids.insert(pid);
+                    active_processes.insert((key, pid));
+                    let entrypoint = reads
+                        .harness()
+                        .to_api()
+                        .prompt_word()
+                        .and_then(|word| Said::new(word.to_owned()));
+                    let thread = match reads.harness() {
+                        Harness::Codex => self.codex.get(&id),
+                        Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
+                    };
+                    osc_agents.push(SeenAgent {
+                        id: id.clone(),
+                        harness: reads.harness(),
+                        session_id: thread.map(|thread| thread.session.clone()),
+                        cwd,
+                        started_at,
+                        name: thread.and_then(|thread| thread.name.clone()),
+                        entrypoint,
+                        terminal: Some(key),
+                        telemetry: thread.and_then(|thread| thread.telemetry.clone()),
+                        transcript: None,
+                    });
+                    osc_reports.push(osc_report(*reads, id, terminal));
                 }
-                continue;
+                MuxHarness::Custom {
+                    id: custom_id,
+                    program,
+                } => {
+                    if let Some(candidates) = custom_by_terminal.get(&(key, custom_id.as_str())) {
+                        let matched = terminal
+                            .front
+                            .as_ref()
+                            .and_then(|front| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .find(|seen| seen.pid() == front.pid)
+                            })
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .copied()
+                                    .min_by_key(|seen| (seen.started_at, seen.pid()))
+                            })
+                            .expect("custom terminal candidates entry is non-empty");
+                        let in_foreground = match &terminal.front {
+                            None => true,
+                            Some(front) if front.pid == matched.pid() => true,
+                            Some(front) if front.pid == terminal.root => false,
+                            Some(front) => {
+                                !known_pids.contains(&front.pid)
+                                    && !custom_pids.contains(&front.pid)
+                            }
+                        };
+                        let dated = match (terminal.at, matched.started_at) {
+                            (Some(recorded_at), Some(started_at)) => {
+                                osc_dated_since(recorded_at, started_at)
+                            }
+                            _ => true,
+                        };
+                        if in_foreground && dated && !known_pids.contains(&matched.pid()) {
+                            known_pids.insert(matched.pid());
+                            custom_osc_agents.push(CustomOscAgent {
+                                id: matched.id.clone(),
+                                custom_id: custom_id.clone(),
+                                cwd: matched.cwd.clone(),
+                                started_at: matched.started_at,
+                                terminal: key,
+                                status: terminal.status.clone(),
+                                at: terminal.at,
+                                subagents: terminal.subagents.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    if terminal.shell_idle {
+                        continue;
+                    }
+                    let Some(front) = &terminal.front else {
+                        continue;
+                    };
+                    if !argv_matches_program(&front.argv, program) {
+                        continue;
+                    }
+                    let pid = front.pid;
+                    if known_pids.contains(&pid) {
+                        continue;
+                    }
+                    let Some((id, started_at, cwd)) = resolve_osc_process(
+                        &mut self.osc_processes,
+                        &mut self.osc_troubles,
+                        key,
+                        terminal,
+                        pid,
+                    ) else {
+                        continue;
+                    };
+                    if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
+                        && !osc_dated_since(recorded_at, started_at)
+                    {
+                        continue;
+                    }
+                    known_pids.insert(pid);
+                    active_processes.insert((key, pid));
+                    custom_osc_agents.push(CustomOscAgent {
+                        id,
+                        custom_id: custom_id.clone(),
+                        cwd,
+                        started_at,
+                        terminal: key,
+                        status: terminal.status.clone(),
+                        at: terminal.at,
+                        subagents: terminal.subagents.clone(),
+                    });
+                }
             }
-            if terminal.shell_idle {
-                continue;
-            }
-            let Some(front) = &terminal.front else {
-                continue;
-            };
-            if !argv_matches_harness(&front.argv, terminal.reads.harness()) {
-                continue;
-            }
-            let pid = front.pid;
-            if known_pids.contains(&pid) {
-                continue;
-            }
-            let Some((id, started_at, cwd)) = resolve_osc_process(
-                &mut self.osc_processes,
-                &mut self.osc_troubles,
-                key,
-                terminal,
-                pid,
-            ) else {
-                continue;
-            };
-            if let (Some(recorded_at), Some(started_at)) = (terminal.at, started_at)
-                && !osc_dated_since(recorded_at, started_at)
-            {
-                continue;
-            }
-            known_pids.insert(pid);
-            active_processes.insert((key, pid));
-            let entrypoint = terminal
-                .reads
-                .harness()
-                .to_api()
-                .prompt_word()
-                .and_then(|word| Said::new(word.to_owned()));
-            let thread = match terminal.reads.harness() {
-                Harness::Codex => self.codex.get(&id),
-                Harness::ClaudeCode | Harness::Pi | Harness::Antigravity => None,
-            };
-            osc_agents.push(SeenAgent {
-                id: id.clone(),
-                harness: terminal.reads.harness(),
-                session_id: thread.map(|thread| thread.session.clone()),
-                cwd,
-                started_at,
-                name: thread.and_then(|thread| thread.name.clone()),
-                entrypoint,
-                terminal: Some(key),
-                telemetry: thread.and_then(|thread| thread.telemetry.clone()),
-                transcript: None,
-            });
-            osc_reports.push(osc_report(id, terminal));
         }
         self.osc_processes
             .retain(|key, _| active_processes.contains(key));
         self.osc_troubles.done();
         assert!(osc_agents.len() <= self.mux_terminals.len());
         assert!(osc_reports.len() <= self.mux_terminals.len());
+        assert!(custom_osc_agents.len() <= self.mux_terminals.len());
         assert!(self.osc_processes.len() <= self.mux_terminals.len());
         self.osc_agents = osc_agents;
+        self.custom_osc_agents = custom_osc_agents;
         self.agent_statuses.replace_rung(Rung::Osc7501, osc_reports);
+        let mut transcript_reports: Vec<Report> = self
+            .readers()
+            .map(ReportedAgent::report)
+            .filter(|report| report.reads() == codex::READS)
+            .cloned()
+            .collect();
+        let mut reported_transcript_ids: HashSet<AgentId> = transcript_reports
+            .iter()
+            .map(|report| report.agent().clone())
+            .collect();
+        for (id, thread) in &self.codex {
+            if let Some(report) = thread.report(id.clone())
+                && reported_transcript_ids.insert(id.clone())
+            {
+                transcript_reports.push(report);
+            }
+        }
+        self.agent_statuses
+            .replace_rung(Rung::Transcript, transcript_reports);
         let live: HashSet<AgentId> = self
             .readers()
             .map(|reported| reported.seen().id.clone())
@@ -1477,11 +1859,108 @@ impl Known {
             .filter_map(|summary| summary.active_view.and_then(ViewId::of))
             .collect();
         assert!(flow_views.len() <= self.flows.len());
+        let orchestrator_views: BTreeSet<ViewId> = self
+            .projects
+            .iter()
+            .flat_map(Projects::orchestrators)
+            .filter(|(_, _, terminal, _)| {
+                self.orchestrators
+                    .get(&terminal.id().view())
+                    .is_none_or(|status| status.pacing)
+            })
+            .map(|(_, _, terminal, _)| terminal.id().view())
+            .collect();
         SleepFacts {
             agents,
             topics,
             flow_views,
+            orchestrator_views,
         }
+    }
+
+    fn orchestrator_facts(&self) -> crate::orchestrators::OrchestratorFacts {
+        let Ok(projects) = self.projects.as_ref() else {
+            return crate::orchestrators::OrchestratorFacts {
+                kept: false,
+                views: Vec::new(),
+            };
+        };
+        let agents = self.agents();
+        let mut views = Vec::new();
+        for (project, worktree_id, terminal, role) in projects.orchestrators() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(
+                    Shown::Listed {
+                        key,
+                        program: Program::Running { .. },
+                        ..
+                    }
+                    | Shown::Unlisted(key),
+                )) => Some(*key),
+                _ => None,
+            };
+            let agent = key.and_then(|key| {
+                let api_key = api::TerminalKey::from(key);
+                agents
+                    .iter()
+                    .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+            });
+            let status = agent.map(AgentStatus::of_api);
+            let api_status = agent.and_then(|agent| match agent.status {
+                Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
+                _ => None,
+            });
+            let harness = agent.and_then(|agent| Harness::said(agent.harness).ok());
+            views.push(crate::orchestrators::OrchestratorFact {
+                project_id: project.id(),
+                project_name: project.name().as_str().to_owned(),
+                project_dir: project.dir().clone(),
+                worktree_id,
+                view_id,
+                role,
+                key,
+                harness,
+                status,
+                api_status,
+            });
+        }
+        crate::orchestrators::OrchestratorFacts { kept: true, views }
+    }
+
+    fn talk_view(&self, dir: &Dir) -> Option<crate::talk::TalkViewFact> {
+        let projects = self.projects.as_ref().ok()?;
+        let project = projects
+            .all()
+            .iter()
+            .find(|project| *project.dir() == *dir)?;
+        let worktree = project.worktrees().next()?;
+        let agents = self.agents();
+        let mut fallback: Option<crate::talk::TalkViewFact> = None;
+        for terminal in worktree.layout().terminals() {
+            let view_id = terminal.id().view();
+            let key = match self.terminals.get(&view_id) {
+                Some(Located::Shown(Shown::Listed {
+                    key,
+                    program: Program::Running { .. },
+                    ..
+                })) => *key,
+                _ => continue,
+            };
+            let api_key = api::TerminalKey::from(key);
+            let status = agents
+                .iter()
+                .find(|agent| agent.terminal.as_ref() == Some(&api_key))
+                .map(AgentStatus::of_api);
+            let fact = crate::talk::TalkViewFact { key, status };
+            if !matches!(fact.status, None | Some(AgentStatus::Shell)) {
+                return Some(fact);
+            }
+            if fallback.is_none() {
+                fallback = Some(fact);
+            }
+        }
+        fallback
     }
 
     fn claude_telemetry_for(
@@ -1522,6 +2001,57 @@ impl Known {
                 agent.to_api(topic, telemetry)
             })
             .collect();
+        let custom_entrypoint = api::Harness::Custom.prompt_word().map(str::to_owned);
+        let mut seen_pids: HashSet<u32> = agents.iter().map(|agent| agent.pid).collect();
+        for custom in &self.custom_osc_agents {
+            if !seen_pids.insert(custom.id.pid().get()) {
+                continue;
+            }
+            let (legacy, waiting_for, reported) = custom.status.to_api();
+            agents.push(api::Agent {
+                pid: custom.id.pid().get(),
+                harness: Some(api::Harness::Custom.into()),
+                session_id: None,
+                cwd: custom.cwd.clone().into(),
+                status: Some(legacy),
+                status_since: custom.at.map(Into::into),
+                started_at: custom.started_at.map(Into::into),
+                name: None,
+                entrypoint: custom_entrypoint.clone(),
+                waiting_for,
+                terminal: Some(custom.terminal.into()),
+                topic: None,
+                reported_status: Some(reported),
+                status_rung: Some(Rung::Osc7501.to_api().into()),
+                subagents: custom.subagents.iter().map(Subagent::to_api).collect(),
+                telemetry: None,
+                custom_harness: Some(custom.custom_id.clone()),
+            });
+        }
+        for custom in &self.custom_agents {
+            if !seen_pids.insert(custom.id.pid().get()) {
+                continue;
+            }
+            agents.push(api::Agent {
+                pid: custom.id.pid().get(),
+                harness: Some(api::Harness::Custom.into()),
+                session_id: None,
+                cwd: custom.cwd.clone().into(),
+                status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+                status_since: custom.started_at.map(Into::into),
+                started_at: custom.started_at.map(Into::into),
+                name: None,
+                entrypoint: custom_entrypoint.clone(),
+                waiting_for: None,
+                terminal: custom.terminal.map(Into::into),
+                topic: None,
+                reported_status: Some(api::agent::ReportedStatus::Idle(())),
+                status_rung: None,
+                subagents: Vec::new(),
+                telemetry: None,
+                custom_harness: Some(custom.custom_id.clone()),
+            });
+        }
         bound_fair(
             &mut agents,
             |agent| Some(&mut agent.subagents),
@@ -1542,39 +2072,57 @@ impl Known {
         (count, files)
     }
 
-    fn built_local(&self, now: SystemTime) -> Local {
+    fn built_agents(&self) -> Vec<api::Agent> {
         let mut agents = self.agents();
         agents.sort_by_key(|agent| agent.pid);
-        let (unread, unread_files) = self.unread();
-        let pull_requests = self
+        agents
+    }
+
+    fn built_pull_requests(&self) -> Vec<api::PullRequest> {
+        let pull_requests: Vec<_> = self
             .on_github
             .keys()
             .filter_map(|dir| Some(self.pull_request(dir)?.to_api(dir.as_str())))
-            .collect::<Vec<_>>();
+            .collect();
         assert!(pull_requests.len() <= lune_protocol::github::PULL_REQUESTS_MAX);
-        let issues = self
+        pull_requests
+    }
+
+    fn built_issues(&self) -> Vec<api::Issue> {
+        let issues: Vec<_> = self
             .on_github
             .keys()
             .filter_map(|dir| Some(self.issue(dir)?.to_api(dir.as_str())))
-            .collect::<Vec<_>>();
+            .collect();
         assert!(issues.len() <= lune_protocol::github::ISSUES_MAX);
+        issues
+    }
+
+    fn built_git_statuses(&self) -> Vec<api::GitStatus> {
         let git_statuses: Vec<_> = self
             .statuses
             .iter()
             .map(|(dir, status)| status.to_api(dir.as_str()))
             .collect();
         assert!(git_statuses.len() <= lune_protocol::git::GIT_STATUSES_MAX);
+        git_statuses
+    }
+
+    fn built_local(&self, now: SystemTime) -> Local {
+        let (unread, unread_files) = self.unread();
         Local {
-            git_statuses,
-            agents,
+            git_statuses: Arc::new(self.built_git_statuses()),
+            agents: Arc::new(self.built_agents()),
             unread,
-            pull_requests,
-            issues,
-            unread_files,
-            sayings: self.sayings.fresh(now),
-            projects: self.built_projects(),
-            held_views: self.built_held_views(),
-            watched_reviews: self.watched_reviews.clone(),
+            pull_requests: Arc::new(self.built_pull_requests()),
+            issues: Arc::new(self.built_issues()),
+            unread_files: Arc::new(unread_files),
+            sayings: Arc::new(self.sayings.fresh(now)),
+            projects: Arc::new(self.built_projects()),
+            held_views: Arc::new(self.built_held_views()),
+            watched_reviews: Arc::clone(&self.local.watched_reviews),
+            needs: Arc::clone(&self.local.needs),
+            restart_notice: self.restart_tracker.fresh(now),
         }
     }
 
@@ -1637,7 +2185,11 @@ impl Known {
                             (None, Cwd::Folder(terminal.folder().clone()))
                         }
                     };
-                    held.push(HeldView { terminal, folder });
+                    held.push(HeldView {
+                        worktree: worktree.id(),
+                        terminal,
+                        folder,
+                    });
                 }
             }
         }
@@ -1861,6 +2413,19 @@ impl Known {
                 false,
             ),
         };
+        let role = terminal.role();
+        let orchestrator = role.map(|_| {
+            let status = self.orchestrators.get(&id).copied().unwrap_or(
+                crate::orchestrators::pacer::PublicStatus {
+                    pacing: true,
+                    last_pass: None,
+                },
+            );
+            api::OrchestratorStatus {
+                pacing: status.pacing,
+                last_pass: status.last_pass.map(prost_types::Timestamp::from),
+            }
+        });
         let built = api::Terminal {
             id: id.get(),
             found: Some(told),
@@ -1871,6 +2436,8 @@ impl Known {
             held,
             name: terminal.name().map(|name| name.as_str().to_owned()),
             state: Some(state),
+            role: role.map(|role| role.to_api().into()),
+            orchestrator,
         };
         assert_ne!(built.id, 0, "a terminal id is never 0");
         assert_eq!(
@@ -1907,16 +2474,124 @@ impl Known {
         }
     }
 
-    fn update_local(&mut self) {
-        self.forget_dirs();
+    fn retry_flows_if_owed(&mut self) {
+        if self.flows_owed {
+            self.notify_flows();
+        }
+    }
+
+    fn refresh_github(&self, next: &mut Local) -> bool {
+        let pulls = replace_if_changed(&mut next.pull_requests, self.built_pull_requests());
+        let issues = replace_if_changed(&mut next.issues, self.built_issues());
+        pulls || issues
+    }
+
+    fn update_agents_and_unread(&mut self) {
         self.notify_flows();
-        let now = SystemTime::now();
-        self.sayings.prune(now);
-        let local = self.built_local(now);
-        if local == *self.local {
+        let agents = self.built_agents();
+        let (unread, unread_files) = self.unread();
+        let agents_changed = agents != *self.local.agents;
+        let unread_changed =
+            unread != self.local.unread || unread_files != *self.local.unread_files;
+        if !agents_changed && !unread_changed {
             return;
         }
-        self.publish_local(local);
+        let mut next = (*self.local).clone();
+        if agents_changed {
+            next.agents = Arc::new(agents);
+        }
+        if unread_changed {
+            next.unread = unread;
+            next.unread_files = Arc::new(unread_files);
+        }
+        self.publish_local(next);
+    }
+
+    fn update_agents(&mut self, flows: bool) {
+        if flows {
+            self.notify_flows();
+        } else {
+            self.retry_flows_if_owed();
+        }
+        let agents = self.built_agents();
+        if agents == *self.local.agents {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.agents = Arc::new(agents);
+        self.publish_local(next);
+    }
+
+    fn update_git_status(&mut self, was_absent: bool, branch_changed: bool) {
+        self.retry_flows_if_owed();
+        let mut next = (*self.local).clone();
+        let mut changed = replace_if_changed(&mut next.git_statuses, self.built_git_statuses());
+        if branch_changed {
+            changed |= self.refresh_github(&mut next);
+        }
+        if was_absent || branch_changed {
+            changed |= replace_if_changed(&mut next.projects, self.built_projects());
+        }
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_github(&mut self, mut found: BTreeMap<Dir, Found>) {
+        self.retry_flows_if_owed();
+        found.retain(|dir, _| self.statuses.contains_key(dir));
+        if found == self.on_github {
+            return;
+        }
+        self.on_github = found;
+        let mut next = (*self.local).clone();
+        let mut changed = self.refresh_github(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_projects_and_views(&mut self) {
+        self.notify_flows();
+        let mut next = (*self.local).clone();
+        let mut changed = self.forget_dirs(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
+        changed |= replace_if_changed(&mut next.held_views, self.built_held_views());
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_missing(&mut self) {
+        self.retry_flows_if_owed();
+        let mut next = (*self.local).clone();
+        let mut changed = self.forget_dirs(&mut next);
+        changed |= replace_if_changed(&mut next.projects, self.built_projects());
+        if changed {
+            self.publish_local(next);
+        }
+    }
+
+    fn update_projects(&mut self) {
+        self.retry_flows_if_owed();
+        let projects = self.built_projects();
+        if projects == *self.local.projects {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.projects = Arc::new(projects);
+        self.publish_local(next);
+    }
+
+    fn update_watched_reviews(&mut self, reviews: Vec<api::WatchedReview>) {
+        self.retry_flows_if_owed();
+        if reviews == *self.local.watched_reviews {
+            return;
+        }
+        let mut next = (*self.local).clone();
+        next.watched_reviews = Arc::new(reviews);
+        self.publish_local(next);
     }
 
     fn places(&self) -> BTreeMap<Dir, String> {
@@ -1993,28 +2668,40 @@ impl Known {
         self.flows_owed = owed;
     }
 
-    fn refresh_sayings(&mut self) {
-        self.refresh_sayings_at(SystemTime::now());
+    fn refresh_timed(&mut self) {
+        self.finish_local(None, SystemTime::now());
     }
 
-    fn refresh_sayings_at(&mut self, now: SystemTime) {
-        if self.sayings.is_empty() {
-            assert_eq!(self.local.sayings, []);
-            return;
-        }
+    fn publish_local(&mut self, next: Local) {
+        self.finish_local(Some(next), SystemTime::now());
+    }
+
+    fn finish_local(&mut self, mut next: Option<Local>, now: SystemTime) {
         self.sayings.prune(now);
-        let fresh = self.sayings.fresh(now);
-        if fresh == self.local.sayings {
-            return;
+        if !self.sayings.matches(&self.local.sayings) {
+            next.get_or_insert_with(|| (*self.local).clone()).sayings =
+                Arc::new(self.sayings.fresh(now));
         }
-        let mut next = (*self.local).clone();
-        next.sayings = fresh;
-        self.publish_local(next);
-    }
-
-    fn publish_local(&mut self, local: Local) {
-        for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
-            journal::say(&said, noted);
+        if let Some(notice) = self.restart_tracker.tick(now) {
+            journal::say(
+                &notice.text,
+                Noted::of(Kind::RestartResumed).detail(&notice.text),
+            );
+        }
+        let restart = self.restart_tracker.fresh(now);
+        if restart != self.local.restart_notice {
+            next.get_or_insert_with(|| (*self.local).clone())
+                .restart_notice = restart;
+        }
+        let Some(local) = next else {
+            return;
+        };
+        assert!(self.sayings.matches(&local.sayings));
+        assert_eq!(local.unread as usize, local.unread_files.len());
+        if !Arc::ptr_eq(&self.local.agents, &local.agents) {
+            for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
+                journal::say(&said, noted);
+            }
         }
         self.versions.bump_local();
         self.local = Arc::new(local);
@@ -2030,12 +2717,12 @@ impl Known {
     }
 
     fn now_all(&mut self) -> AllSnapshot {
-        self.refresh_sayings();
+        self.refresh_timed();
         self.all_snapshot()
     }
 
     fn now_local(&mut self) -> LocalSnapshot {
-        self.refresh_sayings();
+        self.refresh_timed();
         self.local_snapshot()
     }
 
@@ -2044,7 +2731,7 @@ impl Known {
         asked: HostVersion,
         decision: oneshot::Sender<WatchDecision<AllSnapshot>>,
     ) {
-        self.refresh_sayings();
+        self.refresh_timed();
         if asked != self.versions.all() {
             let _ = decision.send(WatchDecision::Now(self.all_snapshot()));
             return;
@@ -2069,7 +2756,7 @@ impl Known {
         asked: LocalVersion,
         decision: oneshot::Sender<WatchDecision<LocalSnapshot>>,
     ) {
-        self.refresh_sayings();
+        self.refresh_timed();
         if asked != self.versions.local() {
             let _ = decision.send(WatchDecision::Now(self.local_snapshot()));
             return;
@@ -2109,6 +2796,7 @@ fn standing<'a>(
     claude: &'a [ReportedAgent],
     pi: &'a [ReportedAgent],
     agy: &'a [ReportedAgent],
+    codex: &'a [ReportedAgent],
     contested: &'a HashMap<AgentId, Contest>,
 ) -> impl Iterator<Item = &'a ReportedAgent> {
     let stands = |reported: &&ReportedAgent| {
@@ -2117,7 +2805,12 @@ fn standing<'a>(
             .get(&seen.id)
             .is_none_or(|contest| contest.won_by(seen.harness))
     };
-    claude.iter().chain(pi).chain(agy).filter(stands)
+    claude
+        .iter()
+        .chain(pi)
+        .chain(agy)
+        .chain(codex)
+        .filter(stands)
 }
 
 fn contested<'a>(reported: impl Iterator<Item = &'a ReportedAgent>) -> HashMap<AgentId, Contest> {
@@ -2165,9 +2858,9 @@ fn contest_of(claims: &[(Harness, Proof)]) -> Contest {
     }
 }
 
-fn osc_report(agent: AgentId, terminal: &MuxTerminal) -> Report {
+fn osc_report(reads: OscReads, agent: AgentId, terminal: &MuxTerminal) -> Report {
     let (status, subagents) = (terminal.status.clone(), terminal.subagents.clone());
-    Report::osc_7501(terminal.reads, agent, status, terminal.at, subagents)
+    Report::osc_7501(reads, agent, status, terminal.at, subagents)
 }
 
 const OSC_DATED_LATE: Duration = Duration::from_secs(1);
@@ -2237,6 +2930,44 @@ fn basename_lower(arg: &str) -> Option<String> {
     let base = arg.rsplit('/').next()?;
     let trimmed = base.trim_start_matches('-');
     (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+}
+
+fn argv_matches_program(argv: &[String], program: &str) -> bool {
+    let expected = program.to_ascii_lowercase();
+    let mut rest = argv;
+    for _ in 0..argv.len() {
+        let Some((first, tail)) = rest.split_first() else {
+            return false;
+        };
+        if arg_matches_name(first, &expected) {
+            return true;
+        }
+        let Some(runner) = basename_lower(first) else {
+            return false;
+        };
+        if !RUNNERS.contains(&runner.as_str()) {
+            return false;
+        }
+        let Some(next) = tail.iter().position(|word| {
+            let word = word.as_str();
+            !(word.is_empty() || word.starts_with('-') || (runner == "env" && word.contains('=')))
+        }) else {
+            return false;
+        };
+        rest = &tail[next..];
+    }
+    false
+}
+
+fn arg_matches_name(arg: &str, expected: &str) -> bool {
+    arg.split('/').any(|segment| {
+        let segment = segment.trim_start_matches('-').trim_start_matches('.');
+        let lower = segment.to_ascii_lowercase();
+        lower == expected
+            || lower
+                .strip_prefix(expected)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('.'))
+    })
 }
 
 fn arg_matches_harness(arg: &str, harness: Harness) -> bool {
@@ -2540,7 +3271,10 @@ mod tests {
                 .iter()
                 .map(|subagent| subagent.id.as_str().to_owned())
                 .collect();
-            Some((terminal.reads.harness(), terminal.status, subagents))
+            let MuxHarness::Builtin(reads) = terminal.harness else {
+                return None;
+            };
+            Some((reads.harness(), terminal.status, subagents))
         };
         let blocked = |reason| ActiveStatus::Blocked {
             reason,
@@ -2554,7 +3288,20 @@ mod tests {
 
         assert_eq!(
             told(trust),
-            Some((Harness::Codex, blocked(BlockedReason::Permission), vec![])),
+            Some((
+                Harness::Codex,
+                ActiveStatus::Blocked {
+                    reason: BlockedReason::Permission,
+                    message: Some(
+                        lune_protocol::program_status::Message::parse(
+                            "message",
+                            "Codex is waiting for folder trust"
+                        )
+                        .unwrap()
+                    ),
+                },
+                vec![]
+            )),
             "Codex asks for trust before it reports a root record"
         );
         assert_eq!(told(&format!("{trust}{answered}")), None);
@@ -2588,6 +3335,94 @@ mod tests {
         assert_eq!(told(rootless), None);
         let no_dialog = "\x1b]7501;state=working:app=codex:id=sub-1\x1b\\";
         assert_eq!(told(no_dialog), None, "a subagent alone names no agent");
+    }
+
+    #[test]
+    fn custom_agent_from_osc_7501_and_process_scan_reports_custom_harness() {
+        let registry = crate::custom_agents::parse_agents_toml(
+            r#"
+[agents.opencode]
+program = "opencode"
+osc_7501_app = "opencode"
+"#,
+        );
+        let screen_state = heard("\x1b]7501;state=working:app=opencode\x1b\\");
+        let terminal = MuxTerminal::of_with(&screen_state, &registry).unwrap();
+        assert_eq!(
+            terminal.harness,
+            MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            }
+        );
+        assert_eq!(terminal.status, ActiveStatus::Working);
+
+        let wake = || mpsc::sync_channel(1).0;
+        let core = start(Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let pid = AgentPid::new(std::process::id()).unwrap();
+        let start_id = process::start(pid.get()).unwrap();
+        let id = AgentId::new(pid, start_id);
+        let seen = crate::custom_agents::CustomSeenAgent {
+            id,
+            custom_id: "opencode".to_owned(),
+            cwd: Cwd::parse("/w").unwrap(),
+            started_at: None,
+            terminal: Some(key(12)),
+        };
+        core.send(Command::CustomAgents(vec![seen])).unwrap();
+        let listed = ask(&core, Command::List).unwrap();
+        let custom = listed
+            .agents
+            .iter()
+            .find(|agent| agent.custom_harness.as_deref() == Some("opencode"))
+            .expect("custom agent is listed");
+        assert_eq!(custom.harness, Some(api::Harness::Custom.into()));
+        assert_eq!(custom.custom_harness.as_deref(), Some("opencode"));
+        assert_eq!(
+            custom.reported_status,
+            Some(api::agent::ReportedStatus::Idle(()))
+        );
+
+        let child_pid = AgentPid::new(pid.get().saturating_add(1)).unwrap();
+        let shell_pid = AgentPid::new(pid.get().saturating_add(2)).unwrap();
+        let mux_terminal = MuxTerminal {
+            cwd: Some(Cwd::parse("/w").unwrap()),
+            root: shell_pid,
+            front: Some(server::Foreground {
+                pid: child_pid,
+                argv: vec!["cargo".to_owned(), "test".to_owned()],
+            }),
+            shell_idle: false,
+            harness: MuxHarness::Custom {
+                id: "opencode".to_owned(),
+                program: "opencode".to_owned(),
+            },
+            status: ActiveStatus::Working,
+            at: None,
+            subagents: Vec::new(),
+        };
+        core.send(Command::MuxTerminals(BTreeMap::from([(
+            key(12),
+            mux_terminal,
+        )])))
+        .unwrap();
+        let listed = ask(&core, Command::List).unwrap();
+        let working = listed
+            .agents
+            .iter()
+            .find(|agent| agent.custom_harness_name() == Some("opencode"))
+            .expect("custom agent stays listed while running child command");
+        assert_eq!(working.pid, pid.get());
+        assert_eq!(
+            working.reported_status,
+            Some(api::agent::ReportedStatus::Working(()))
+        );
+        assert_eq!(working.status_rung, Some(api::StatusRung::Osc7501.into()));
     }
 
     #[test]
@@ -3868,6 +4703,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unrelated_update_expires_sayings_and_restart_notices_before_waking_watchers() {
+        let mut known = Known::new();
+        let at = UNIX_EPOCH + Duration::from_hours(1);
+        known.sayings.take(ToSay::Stop, at);
+        let outcome = crate::restart::SideOutcome {
+            resumed: 1,
+            failed: Vec::new(),
+        };
+        assert!(known.restart_tracker.agents_done(outcome, at).is_some());
+        known.finish_local(None, at);
+        assert_eq!(known.local.sayings.len(), 1);
+        assert!(known.local.restart_notice.is_some());
+
+        let before = known.versions.local();
+        let (watch, mut woken) = oneshot::channel();
+        known.waiters.push_local(watch);
+        known.update_watched_reviews(vec![api::WatchedReview::default()]);
+
+        let snapshot = woken.try_recv().unwrap();
+        assert_eq!(snapshot.version.seq(), before.seq() + 1);
+        assert_eq!(snapshot.local.watched_reviews.len(), 1);
+        assert!(snapshot.local.sayings.is_empty());
+        assert!(snapshot.local.restart_notice.is_none());
+        assert_eq!(*snapshot.local, known.built_local(SystemTime::now()));
+    }
+
+    #[test]
     fn stale_sayings_expire_on_refresh_pruning_storage_and_waking_local_watchers() {
         use crate::remote::Line;
 
@@ -3887,8 +4749,7 @@ mod tests {
         }))
         .unwrap();
         known.sayings.take(said, at);
-        let local = known.built_local(at);
-        known.publish_local(local);
+        known.finish_local(None, at);
         assert_eq!(known.local.sayings.len(), 1);
         assert!(!known.sayings.is_empty());
 
@@ -3897,17 +4758,17 @@ mod tests {
         known.waiters.push_local(watch_tx);
 
         let expired_at = at + crate::sayings::STALE + Duration::from_secs(1);
-        known.refresh_sayings_at(expired_at);
+        known.finish_local(None, expired_at);
 
         assert!(known.sayings.is_empty());
-        assert_eq!(known.local.sayings, []);
+        assert_eq!(known.local.sayings.as_slice(), []);
         assert!(Arc::ptr_eq(&remotes_before, known.remotes.api_arc()));
         let woken = watch_rx.try_recv().unwrap();
         assert!(woken.version.seq() > version_before.seq());
-        assert_eq!(woken.local.sayings, []);
+        assert_eq!(woken.local.sayings.as_slice(), []);
 
         let seq_after = known.versions.all().seq();
-        known.refresh_sayings_at(expired_at + Duration::from_secs(5));
+        known.finish_local(None, expired_at + Duration::from_secs(5));
         assert_eq!(known.versions.all().seq(), seq_after);
     }
 
@@ -4036,7 +4897,7 @@ mod tests {
         assert_eq!(worktree_row.terminals.len(), 1);
         assert_eq!(worktree_row.terminals[0].id, terminal_id.get());
         let local = ask(&core, Command::HostLocal).unwrap().into_local();
-        let held_views = local.held_views.as_ref().unwrap();
+        let held_views = (*local.held_views).as_ref().unwrap();
         assert_eq!(held_views.len(), 1, "the terminal alone holds the worktree");
         assert!(
             held_views
@@ -4060,7 +4921,7 @@ mod tests {
         )])))
         .unwrap();
         let local = ask(&core, Command::HostLocal).unwrap().into_local();
-        let held_views = local.held_views.as_ref().unwrap();
+        let held_views = (*local.held_views).as_ref().unwrap();
         assert_eq!(held_views.len(), 1);
         assert_eq!(
             held_views[0].folder,
@@ -4077,7 +4938,7 @@ mod tests {
             root: pid,
             front: None,
             shell_idle: false,
-            reads: OscReads::of(Harness::Codex),
+            harness: MuxHarness::Builtin(OscReads::of(Harness::Codex)),
             status: ActiveStatus::Working,
             at: None,
             subagents: Vec::new(),
@@ -4111,6 +4972,7 @@ mod tests {
             remote_port: lune_protocol::forwards::Port::new(3000).unwrap(),
             process_name: None,
             terminal: None,
+            health: crate::forwards::ForwardHealth::Healthy,
         };
         core.send(Command::Forwards(ForwardsSnapshot::new(
             ForwardsRevision::new(2).unwrap(),
@@ -4136,5 +4998,543 @@ mod tests {
         .unwrap();
         let host = ask(&core, Command::HostAll).unwrap().to_api(None);
         assert_eq!(host.forwards.len(), 1);
+    }
+
+    #[test]
+    fn unchanged_git_status_does_not_bump_version_and_first_status_does() {
+        use lune_protocol::git::{Changes, Head, Upstream};
+
+        let wake = || mpsc::sync_channel(4).0;
+        let (github, heard_github) = mpsc::sync_channel(4);
+        let core = start(Wakes {
+            git: wake(),
+            github,
+            projects: wake(),
+        })
+        .unwrap();
+
+        let (flows, heard_flows) = mpsc::sync_channel(1);
+        core.send(Command::AttachFlows(flows)).unwrap();
+
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let dir = Dir::parse("/w/lune").unwrap();
+        let (projects, _) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_folder(dir.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let first_rev = Revision::default().next();
+        core.send(Command::Projects {
+            projects: Ok(projects.clone()),
+            revision: first_rev,
+        })
+        .unwrap();
+
+        let before = ask(&core, Command::HostLocal).unwrap();
+        let checkout = |modified: u32| GitStatus::Checkout {
+            repository: Said::new("owner/lune".to_owned()),
+            head: Head::Branch {
+                name: Said::new("main".to_owned()).unwrap(),
+                upstream: Some(Upstream {
+                    ahead: 0,
+                    behind: 0,
+                }),
+                changed: None,
+            },
+            changes: Changes {
+                modified,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+
+        let first = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(1),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        let GitStatusStored::Published {
+            version: after_first_version,
+            log: first_log,
+        } = first
+        else {
+            panic!("first git status must publish: {first:?}");
+        };
+        assert_eq!(first_log, None);
+        assert!(after_first_version.seq() > before.version().seq());
+        let after_first = ask(&core, Command::HostLocal).unwrap();
+        assert_eq!(after_first.version(), after_first_version);
+        assert_eq!(heard_github.try_iter().count(), 1);
+        assert!(!Arc::ptr_eq(
+            &before.local.git_statuses,
+            &after_first.local.git_statuses
+        ));
+        assert!(!Arc::ptr_eq(
+            &before.local.projects,
+            &after_first.local.projects
+        ));
+        assert!(Arc::ptr_eq(&before.local.agents, &after_first.local.agents));
+        assert!(Arc::ptr_eq(
+            &before.local.held_views,
+            &after_first.local.held_views
+        ));
+
+        let repeated = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(1),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        assert_eq!(
+            repeated,
+            GitStatusStored::Published {
+                version: after_first_version,
+                log: None,
+            }
+        );
+        let after_repeat = ask(&core, Command::HostLocal).unwrap();
+        assert_eq!(after_repeat.version(), after_first_version);
+        assert!(Arc::ptr_eq(&after_first.local, &after_repeat.local));
+
+        let modified = ask(&core, |answer| Command::GitStatus {
+            dir: dir.clone(),
+            status: checkout(2),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        let GitStatusStored::Published {
+            version: after_modified_version,
+            log: modified_log,
+        } = modified
+        else {
+            panic!("changed git status must publish: {modified:?}");
+        };
+        assert!(modified_log.is_some());
+        assert!(after_modified_version.seq() > after_first_version.seq());
+        let after_modified = ask(&core, Command::HostLocal).unwrap();
+        assert!(!Arc::ptr_eq(
+            &after_first.local.git_statuses,
+            &after_modified.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.projects,
+            &after_modified.local.projects
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.pull_requests,
+            &after_modified.local.pull_requests
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.issues,
+            &after_modified.local.issues
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.agents,
+            &after_modified.local.agents
+        ));
+        assert!(Arc::ptr_eq(
+            &after_first.local.held_views,
+            &after_modified.local.held_views
+        ));
+
+        let second_rev = first_rev.next();
+        core.send(Command::Projects {
+            projects: Ok(projects),
+            revision: second_rev,
+        })
+        .unwrap();
+        let version_before_owed = ask(&core, Command::HostLocal).unwrap().version();
+        let drained: Vec<Revision> = heard_flows
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drained, vec![first_rev]);
+
+        let owed_repeat = ask(&core, |answer| Command::GitStatus {
+            dir,
+            status: checkout(2),
+            why: Some(git::Why::Swept),
+            answer,
+        })
+        .unwrap();
+        assert_eq!(
+            owed_repeat,
+            GitStatusStored::Published {
+                version: version_before_owed,
+                log: None,
+            }
+        );
+        let retried: Vec<Revision> = heard_flows
+            .try_iter()
+            .filter_map(|command| match command {
+                crate::flows::Command::WorktreesKnown { revision, .. } => Some(revision),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retried, vec![second_rev]);
+        assert_eq!(heard_github.try_iter().count(), 0);
+
+        core.send(Command::Projects {
+            projects: Ok(Projects::default()),
+            revision: second_rev.next(),
+        })
+        .unwrap();
+        assert!(ask(&core, Command::Branches).unwrap().is_empty());
+        assert_eq!(heard_github.try_iter().count(), 1, "the branch was removed");
+    }
+
+    #[test]
+    fn incremental_local_slice_updates_match_built_local_across_commands() {
+        use lune_protocol::git::{Changes, Head, Upstream};
+        use lune_protocol::github::{
+            GitHubIssuePage, Issue, IssueState, Others, PullPage, PullRequest, State,
+        };
+
+        let mut known = Known::new();
+        let now = SystemTime::now();
+        let check = |known: &Known| {
+            assert_eq!(*known.local, known.built_local(now));
+        };
+        check(&known);
+
+        let mut next = 0u64;
+        let mut fresh = || {
+            next += 1;
+            Ok(Id::of(next).unwrap())
+        };
+        let root = Dir::parse("/w/lune").unwrap();
+        let alpha_sub = Subfolder::parse("wt-a").unwrap();
+        let beta_sub = Subfolder::parse("wt-b").unwrap();
+        let gamma_sub = Subfolder::parse("wt-c").unwrap();
+        let listed_two = Listed::of(BTreeSet::from([alpha_sub.clone(), beta_sub.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(root.clone(), listed_two.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made")
+        };
+        let (projects, made) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root.clone(), listed_two.clone(), Some(alpha_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Worktree(wt_a_id)) = made else {
+            panic!("worktree a made")
+        };
+        let (projects, _) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root.clone(), listed_two, Some(beta_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+
+        let wt_a = Dir::parse("/w/lune/wt-a").unwrap();
+        let wt_b = Dir::parse("/w/lune/wt-b").unwrap();
+        let extra = Dir::parse("/w/extra").unwrap();
+
+        known.projects = Ok(projects.clone());
+        known.revision = Revision::default().next();
+        known.update_projects_and_views();
+        check(&known);
+
+        let mut term_views: Vec<ViewId> = projects
+            .terminals()
+            .map(|(_, terminal)| terminal.id().view())
+            .collect();
+        term_views.sort();
+        let make_shown = |id: u32, path: &str| {
+            let mut terminal = heard("");
+            terminal.cwd = Some(cwd(path));
+            Located::Shown(Shown::listed(key(id), &terminal))
+        };
+        known.terminals = BTreeMap::from([
+            (term_views[0], make_shown(1, wt_a.as_str())),
+            (term_views[1], make_shown(2, wt_b.as_str())),
+            (ViewId::of(99).unwrap(), make_shown(3, extra.as_str())),
+        ]);
+        known.update_projects_and_views();
+        check(&known);
+
+        let checkout = |branch: &str, modified: u32| GitStatus::Checkout {
+            repository: Said::new("owner/lune".to_owned()),
+            head: Head::Branch {
+                name: Said::new(branch.to_owned()).unwrap(),
+                upstream: Some(Upstream {
+                    ahead: 1,
+                    behind: 0,
+                }),
+                changed: None,
+            },
+            changes: Changes {
+                modified,
+                ..Changes::default()
+            },
+            stashes: 0,
+        };
+        for (dir, status) in [
+            (wt_a.clone(), checkout("feat-1", 1)),
+            (wt_b.clone(), checkout("main", 0)),
+            (extra.clone(), GitStatus::Outside),
+        ] {
+            let was_absent = !known.statuses.contains_key(&dir);
+            let before = known.branch(&dir).map(str::to_owned);
+            known.statuses.insert(dir.clone(), status);
+            let branch_changed = before.as_deref() != known.branch(&dir);
+            known.update_git_status(was_absent, branch_changed);
+            check(&known);
+        }
+
+        let pr = PullRequest {
+            page: PullPage::parse("https://github.com/owner/lune/pull/42").unwrap(),
+            state: State::Open {
+                draft: false,
+                checks: None,
+                mergeability: None,
+            },
+            stale: false,
+        };
+        let issue = Issue::github(
+            GitHubIssuePage::parse("https://github.com/owner/lune/issues/7").unwrap(),
+            IssueState::Open,
+            Others::NONE,
+        );
+        let found = Found::of("feat-1".to_owned(), Some(pr), Some(issue)).unwrap();
+        let before_github = Arc::clone(&known.local);
+        let github = BTreeMap::from([(wt_a.clone(), found)]);
+        known.update_github(github.clone());
+        check(&known);
+        assert_eq!(known.local.pull_requests.len(), 1);
+        assert_eq!(known.local.issues.len(), 1);
+        assert!(Arc::ptr_eq(
+            &before_github.git_statuses,
+            &known.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(&before_github.agents, &known.local.agents));
+        assert!(Arc::ptr_eq(
+            &before_github.held_views,
+            &known.local.held_views
+        ));
+
+        let before_branch_preserving = Arc::clone(&known.local);
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 3));
+        known.update_git_status(false, false);
+        check(&known);
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.pull_requests,
+            &known.local.pull_requests
+        ));
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.issues,
+            &known.local.issues
+        ));
+        assert!(Arc::ptr_eq(
+            &before_branch_preserving.projects,
+            &known.local.projects
+        ));
+
+        known.statuses.insert(wt_a.clone(), checkout("feat-2", 3));
+        known.update_git_status(false, true);
+        check(&known);
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 3));
+        known.update_git_status(false, true);
+        check(&known);
+        assert_eq!(known.local.pull_requests.len(), 1);
+        assert_eq!(known.local.issues.len(), 1);
+
+        let start_id = process::start(std::process::id()).unwrap();
+        let make_reported = |pid: u32, reads: Declared, sess: &str| {
+            let id = AgentId::new(AgentPid::new(pid).unwrap(), start_id.clone());
+            let sighting = Sighting {
+                session_id: Said::new(sess.to_owned()),
+                cwd: Cwd::Folder(wt_a.clone()),
+                started_at: Some(now),
+                name: None,
+                entrypoint: Said::new("cli".to_owned()),
+                terminal: Some(key(1)),
+            };
+            let feed = RungUpdate::Active {
+                status: ActiveStatus::Working,
+                at: Some(now),
+            };
+            ReportedAgent::new(reads, id, sighting, feed, Proof::Started { written: now })
+        };
+        let claude_agent = make_reported(20_001, claude::READS, "c-1");
+        let claude_id = claude_agent.seen().id.clone();
+        let before_agents = Arc::clone(&known.local);
+        known.found = Scan {
+            agents: vec![claude_agent],
+            unread: vec![crate::agent::Unread {
+                pid: 20_002,
+                terminal: Some(key(1)),
+            }],
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+        check(&known);
+        assert!(Arc::ptr_eq(&before_agents.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(
+            &before_agents.git_statuses,
+            &known.local.git_statuses
+        ));
+
+        known.pi = Scan {
+            agents: vec![make_reported(20_003, pi::READS, "p-1")],
+            unread: vec![crate::agent::Unread {
+                pid: 20_004,
+                terminal: Some(key(2)),
+            }],
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+        check(&known);
+
+        let before_agy = Arc::clone(&known.local);
+        known.agy = vec![make_reported(20_005, agy::READS, "a-1")];
+        known.settle_readers();
+        known.update_agents(true);
+        check(&known);
+        assert!(Arc::ptr_eq(
+            &before_agy.unread_files,
+            &known.local.unread_files
+        ));
+
+        known.claude_telemetry = vec![ClaudeTelemetry {
+            agent: claude_id,
+            session_id: Said::new("c-1".to_owned()),
+            telemetry: AgentTelemetry::of_api(&api::AgentTelemetry {
+                model: Some("claude-sonnet".to_owned()),
+                ..api::AgentTelemetry::default()
+            })
+            .unwrap(),
+        }];
+        known.update_agents(false);
+        check(&known);
+
+        known.topics[TranscriptHarness::Claude.index()].insert(
+            SessionId::parse("c-1").unwrap(),
+            Said::new("slice update".to_owned()).unwrap(),
+        );
+        known.update_agents(false);
+        check(&known);
+
+        let before_flows = Arc::clone(&known.local);
+        known.flows = BTreeMap::from([(
+            wt_a_id,
+            api::FlowSummary {
+                flow_name: "ship".to_owned(),
+                ..api::FlowSummary::default()
+            },
+        )]);
+        known.update_projects();
+        check(&known);
+        assert!(Arc::ptr_eq(&before_flows.agents, &known.local.agents));
+        assert!(Arc::ptr_eq(
+            &before_flows.git_statuses,
+            &known.local.git_statuses
+        ));
+        assert!(Arc::ptr_eq(
+            &before_flows.held_views,
+            &known.local.held_views
+        ));
+
+        let listed_three = Listed::of(BTreeSet::from([
+            Subfolder::parse("wt-a").unwrap(),
+            Subfolder::parse("wt-b").unwrap(),
+            gamma_sub,
+        ]))
+        .unwrap();
+        known.listed = BTreeMap::from([(root, Listing::Listed(listed_three))]);
+        known.update_projects();
+        check(&known);
+
+        let before_say = Arc::clone(&known.local);
+        let said = ToSay::parse(api::say::Does::InTurn(api::Utterance {
+            text: "ready".to_owned(),
+        }))
+        .unwrap();
+        known.sayings.take(said, now);
+        known.finish_local(None, now);
+        check(&known);
+        assert!(Arc::ptr_eq(&before_say.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(&before_say.agents, &known.local.agents));
+
+        let before_watched = Arc::clone(&known.local);
+        known.update_watched_reviews(vec![api::WatchedReview {
+            pr_url: "https://github.com/owner/lune/pull/42".to_owned(),
+            ..api::WatchedReview::default()
+        }]);
+        assert_eq!(known.local.watched_reviews.len(), 1);
+        check(&known);
+        assert!(Arc::ptr_eq(&before_watched.projects, &known.local.projects));
+        assert!(Arc::ptr_eq(&before_watched.sayings, &known.local.sayings));
+
+        known.terminals.remove(&ViewId::of(99).unwrap());
+        known.update_projects_and_views();
+        check(&known);
+        assert!(!known.statuses.contains_key(&extra));
+
+        known.terminals.remove(&term_views[0]);
+        known.update_projects_and_views();
+        check(&known);
+
+        known.missing = BTreeSet::from([wt_a.clone()]);
+        known.update_missing();
+        check(&known);
+        assert!(!known.statuses.contains_key(&wt_a));
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.update_github(github);
+        assert!(!known.on_github.contains_key(&wt_a));
+        known.missing.clear();
+        known.update_missing();
+        known.statuses.insert(wt_a.clone(), checkout("feat-1", 0));
+        known.update_git_status(true, true);
+        check(&known);
+        assert!(known.local.pull_requests.is_empty());
+        assert!(known.local.issues.is_empty());
+
+        known.projects = Err("gone".to_owned());
+        known.update_projects_and_views();
+        check(&known);
     }
 }

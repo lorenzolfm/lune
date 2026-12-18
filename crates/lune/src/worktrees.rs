@@ -405,6 +405,7 @@ fn unbranched(status: &Status) -> Unready {
 
 fn started_at(path: &Path, folder: &str) -> Result<Option<Landed>, String> {
     let start = Start {
+        prepare_ship: false,
         folder: folder.to_owned(),
         name: None,
     };
@@ -434,7 +435,7 @@ pub fn closed_view(path: &Path, machine: &Machine, terminal: TerminalKey) -> Res
     changed_on(path, on(machine), change).map(drop)
 }
 
-pub fn closed_non_terminal(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
+pub fn closed_view_by_id(path: &Path, machine: &Machine, view: ViewId) -> Result<(), Unchanged> {
     let change = Change::CloseView(CloseView {
         terminal: None,
         view: Some(view.get()),
@@ -678,9 +679,52 @@ fn started(
 
 pub fn made_at(path: &Path, machine: &Machine, folder: &Folder) -> Result<Landing, String> {
     let start = Change::Start(Start {
+        prepare_ship: false,
         folder: folder.to_string(),
         name: None,
     });
+    landing(path, machine, start)
+}
+
+pub fn ship_at(path: &Path, folder: &Dir) -> Result<Landing, String> {
+    let start = Change::Start(Start {
+        folder: folder.to_string(),
+        name: None,
+        prepare_ship: true,
+    });
+    landing(path, &Machine::Local, start)
+}
+
+pub fn join_ship(path: &Path, folder: &Dir, tab: &str) -> Result<Landed, String> {
+    let join = Change::Join(Join {
+        folder: folder.to_string(),
+        opens: Some(Opens::Shell.to_api()),
+        prepare_ship: true,
+    });
+    changed_on(path, None, join)
+        .and_then(landed)
+        .map_err(|unchanged| said_unopened(unchanged, folder, tab))
+}
+
+pub fn pull_ship(
+    path: &Path,
+    machine: &Machine,
+    folder: &Dir,
+    name: &str,
+) -> Result<Pulled, String> {
+    let pull = Change::Pull(Pull {
+        folder: folder.to_string(),
+        name: name.to_owned(),
+        agent: None,
+        prepare_ship: true,
+    });
+    changed_on(path, on(machine), pull)
+        .and_then(landed)
+        .map(|landed| Pulled::Went(landed.worktree()))
+        .map_err(|unchanged| said_unopened(unchanged, folder, name))
+}
+
+fn landing(path: &Path, machine: &Machine, start: Change) -> Result<Landing, String> {
     let made = changed_on(path, on(machine), start).and_then(|made| match made {
         Some(Made::Project(_)) => project_of(made).map(Landing::Unopened),
         made => landed(made).map(Landing::Worktree),
@@ -795,6 +839,7 @@ pub fn pulled(
     agent: Option<&Argv>,
 ) -> Result<Pulled, String> {
     let change = Change::Pull(Pull {
+        prepare_ship: false,
         folder: cwd.to_string(),
         name: name.to_owned(),
         agent: agent.map(Argv::to_api),
@@ -941,6 +986,7 @@ pub fn joined_as(path: &Path, folder: &Dir, tab: &str, opens: &Opens) -> Result<
 
 fn joined(path: &Path, folder: &Dir, opens: &Opens) -> Result<Landed, Unchanged> {
     let change = Change::Join(Join {
+        prepare_ship: false,
         folder: folder.as_str().to_owned(),
         opens: Some(opens.to_api()),
     });
