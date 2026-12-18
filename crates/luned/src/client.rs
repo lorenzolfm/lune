@@ -29,7 +29,9 @@ use tower::{BoxError, Service, service_fn};
 
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
-use crate::daemon::{ANSWERING_MAX, QUESTIONS_MAX};
+use crate::daemon::{
+    ANSWERING_MAX, BRIDGED_STREAM_WINDOW_BYTES, QUESTIONS_MAX, connection_window_bytes,
+};
 use crate::folder::{self, Claimed, Folder};
 use crate::{log, release, remote, tasks};
 
@@ -62,7 +64,10 @@ pub const ASKED_WAITING_MAX: usize = 32;
 
 const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
 
-const CONNECTION_WINDOW_BYTES: u32 = QUESTIONS_MAX * STREAM_WINDOW_BYTES;
+const _: () = assert!(
+    STREAM_WINDOW_BYTES < BRIDGED_STREAM_WINDOW_BYTES,
+    "a stream over a bridge has a longer round trip to fill than one on this machine"
+);
 
 const REACH_ATTEMPTS_MAX: usize = 2;
 
@@ -81,10 +86,6 @@ const _: () = assert!(
 const _: () = assert!(
     HELD_MAX + ASKED_MAX <= QUESTIONS_MAX as usize,
     "the one connection to luned holds every stream and question lune puts on it"
-);
-const _: () = assert!(
-    CONNECTION_WINDOW_BYTES as u64 <= i32::MAX as u64,
-    "a window of every stream lune does not read fits in what HTTP/2 lets a connection hold"
 );
 
 struct Slots<const MAX: usize>(Semaphore);
@@ -1755,15 +1756,15 @@ async fn connect_matched(socket: PathBuf, verify: Answer) -> Result<Connected, U
     }
 }
 
-fn http2_endpoint() -> Endpoint {
+fn http2_endpoint(stream_window_bytes: u32) -> Endpoint {
     Endpoint::from_static("http://luned")
         .http2_adaptive_window(false)
-        .initial_stream_window_size(STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
+        .initial_stream_window_size(stream_window_bytes)
+        .initial_connection_window_size(connection_window_bytes(stream_window_bytes))
 }
 
 fn endpoint() -> Endpoint {
-    http2_endpoint().connect_timeout(CONNECT)
+    http2_endpoint(STREAM_WINDOW_BYTES).connect_timeout(CONNECT)
 }
 
 async fn open(socket: PathBuf) -> Result<Opened, Error> {
@@ -2068,8 +2069,7 @@ pub async fn connect(folder: &Folder, answer: Answer) -> Result<Daemon, Error> {
 }
 
 fn bridged_endpoint(round_trip: RoundTrip) -> Endpoint {
-    Endpoint::from_static("http://luned")
-        .http2_adaptive_window(true)
+    http2_endpoint(BRIDGED_STREAM_WINDOW_BYTES)
         .http2_keep_alive_interval(QUIET)
         .keep_alive_timeout(round_trip.pong)
         .keep_alive_while_idle(true)
@@ -3558,6 +3558,42 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_answered_over_a_bridge_while_unread_streams_fill_their_windows() {
+        const FLOODERS: usize = super::HELD_MAX;
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(1));
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve_with(&folder, crate::daemon::configure_server);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let mut daemon = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let mut flooders = Vec::new();
+            for _ in 0..FLOODERS {
+                let request = AskRequest {
+                    words: "flood".to_owned(),
+                    ..AskRequest::default()
+                };
+                flooders.push(daemon.ask(request).await.unwrap().into_inner());
+            }
+            let filled = FLOODERS * (super::BRIDGED_STREAM_WINDOW_BYTES as usize);
+            eventually_async("unread streams fill their stream windows", async || {
+                (stub.flooded.load(Ordering::Relaxed) >= filled).then_some(())
+            })
+            .await;
+
+            let listed = daemon
+                .list_contents(ListContentsRequest::default())
+                .await
+                .expect("a question gets its answer while unread streams fill their windows")
+                .into_inner();
+            assert_eq!(listed.listed.len(), stub.contents.len());
+            assert_eq!(served.accepted(), 1);
+            drop(flooders);
+        });
+    }
+
+    #[test]
     fn an_expired_deadline_refuses_an_ask_without_sending_it() {
         let tasks = tasks::shared();
         tasks.block_on(async {
@@ -4298,7 +4334,8 @@ mod tests {
                 }
             });
 
-            for _ in 0..8 {
+            let mut rounds = 0_usize;
+            while !transfer.is_finished() {
                 let info = rpc_client
                     .info(())
                     .await
@@ -4312,7 +4349,9 @@ mod tests {
                     .expect("list_contents RPC succeeds during bulk tunnel transfer")
                     .into_inner();
                 assert_eq!(listed.listed.len(), stub.contents.len());
+                rounds += 1;
             }
+            assert!(rounds > 0, "no question was asked during the transfer");
 
             let _lasted = transfer.await.unwrap();
             assert_eq!(served.accepted(), 1);

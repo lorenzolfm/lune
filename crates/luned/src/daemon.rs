@@ -173,10 +173,23 @@ const STEPS_WAITING: usize = 64;
 pub(super) const UNTALKED: &str =
     "the turn ended with no answer, as the daemon's runner of it failed";
 
+pub(crate) const BRIDGED_STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+
+pub(crate) const fn connection_window_bytes(stream_window_bytes: u32) -> u32 {
+    QUESTIONS_MAX * stream_window_bytes
+}
+
+const _: () = assert!(
+    connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES) <= i32::MAX as u32,
+    "a window of every unread stream fits in what HTTP/2 lets a connection hold"
+);
+
 pub(crate) fn configure_server(server: Server) -> Server {
     server
         .max_concurrent_streams(QUESTIONS_MAX)
-        .http2_adaptive_window(Some(true))
+        .http2_adaptive_window(Some(false))
+        .initial_stream_window_size(BRIDGED_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES))
 }
 
 pub const ALONE: Duration = Duration::from_secs(30);
