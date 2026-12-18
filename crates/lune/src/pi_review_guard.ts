@@ -36,14 +36,19 @@ type PiExtensionApi = {
   ): void;
 };
 
+type WordExpansion = "literal" | "prefixed" | "unbounded";
+
+type ShellWord = { readonly value: string; readonly expansion: WordExpansion };
+
 type ShellToken =
-  | { readonly kind: "word"; readonly value: string }
+  | { readonly kind: "word"; readonly word: ShellWord }
   | { readonly kind: "sep"; readonly value: string }
   | { readonly kind: "redir"; readonly value: string }
+  | { readonly kind: "redir_in"; readonly value: string }
   | { readonly kind: "redir_dup"; readonly value: string };
 
 type ShellSegment = {
-  readonly words: readonly string[];
+  readonly words: readonly ShellWord[];
   readonly redirTargets: readonly string[];
 };
 
@@ -56,7 +61,7 @@ type SegmentSplitResult =
   | { readonly ok: false; readonly error: string };
 
 type UnwrappedSegment =
-  | { readonly ok: true; readonly words: readonly string[]; readonly changedDir: boolean }
+  | { readonly ok: true; readonly words: readonly ShellWord[]; readonly changedDir: boolean }
   | { readonly ok: false; readonly error: string };
 
 type ResolvedPath =
@@ -179,7 +184,9 @@ const SHELL_PREFIX_KEYWORDS = new Set<string>([
   "then",
   "elif",
   "else",
+  "fi",
   "do",
+  "done",
   "while",
   "until",
   "coproc",
@@ -197,6 +204,27 @@ const TRANSPARENT_WRAPPERS = new Set<string>([
   "time",
   "timeout",
 ]);
+
+const TRUSTED_COMMAND_DIRS = new Set<string>([
+  "/bin",
+  "/usr/bin",
+  "/usr/local/bin",
+  "/opt/homebrew/bin",
+  "/run/current-system/sw/bin",
+]);
+
+const CODE_LOADING_ENV_VARS = new Set<string>([
+  "BASHOPTS",
+  "BASH_ENV",
+  "ENV",
+  "GCONV_PATH",
+  "PATH",
+  "RIPGREP_CONFIG_PATH",
+  "SHELLOPTS",
+  "ZDOTDIR",
+]);
+
+const CODE_LOADING_ENV_PREFIXES: readonly string[] = ["BASH_FUNC_", "DYLD_", "LD_"];
 
 const DIR_CHANGING_COMMANDS = new Set<string>(["cd", "pushd", "popd"]);
 
@@ -337,8 +365,14 @@ function hasDynamicShellPath(target: string): boolean {
   return target.startsWith("~") || /[$`*?\[\]{}]/.test(target);
 }
 
+function commandNameOf(word: string): string {
+  return TRUSTED_COMMAND_DIRS.has(dirname(word)) ? basename(word) : word;
+}
+
 function isDangerousEnvName(name: string): boolean {
   return (
+    CODE_LOADING_ENV_VARS.has(name) ||
+    CODE_LOADING_ENV_PREFIXES.some((prefix) => name.startsWith(prefix)) ||
     POLICY.gitDangerousEnvVars.has(name) ||
     POLICY.gitDangerousEnvPrefixes.some((prefix) => name.startsWith(prefix))
   );
@@ -897,7 +931,6 @@ function isWordBoundaryChar(character: string | undefined): boolean {
     character === undefined ||
     character === " " ||
     character === "\t" ||
-    character === "\r" ||
     character === "\n" ||
     character === ";" ||
     character === "&" ||
@@ -905,6 +938,35 @@ function isWordBoundaryChar(character: string | undefined): boolean {
     character === "(" ||
     character === ")"
   );
+}
+
+const SIMPLE_PARAMETER_EXPANSION =
+  /\$\{#?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?])(?:(?::?[-+?]|##?|%%?|\/\/?)[^\s'"`\\${}();&|<>]*)?\}/y;
+
+function checkDollar(source: string, index: number): string | undefined {
+  invariant(source[index] === "$", "dollar check must begin at '$'");
+  const next = source[index + 1];
+  if (next === "[" || (next === "(" && source[index + 2] === "(")) {
+    return "review-only step: shell arithmetic is not allowed";
+  }
+  if (next === "{") {
+    SIMPLE_PARAMETER_EXPANSION.lastIndex = index;
+    if (!SIMPLE_PARAMETER_EXPANSION.test(source)) {
+      return "review-only step: complex parameter expansion is not allowed";
+    }
+  }
+  return undefined;
+}
+
+function findAnsiQuoteEnd(source: string, start: number): number {
+  for (let index = start; index < source.length; index += 1) {
+    if (source[index] === "\\") {
+      index += 1;
+    } else if (source[index] === "'") {
+      return index;
+    }
+  }
+  return -1;
 }
 
 function findMatchingParen(
@@ -947,6 +1009,10 @@ function findMatchingParen(
       if (character === "'") quote = null;
       continue;
     }
+    if (character === "$") {
+      const dollarError = checkDollar(source, index);
+      if (dollarError !== undefined) return { ok: false, error: dollarError };
+    }
     if (quote === '"') {
       if (character === "\\") {
         index += 1;
@@ -966,6 +1032,13 @@ function findMatchingParen(
     }
     if (character === "\\") {
       index += 1;
+      atWordStart = false;
+      continue;
+    }
+    if (character === "$" && source[index + 1] === "'") {
+      const end = findAnsiQuoteEnd(source, index + 2);
+      if (end < 0) return { ok: false, error: `review-only step: unclosed ${kindLabel}` };
+      index = end;
       atWordStart = false;
       continue;
     }
@@ -1055,7 +1128,16 @@ function tokenizeShell(command: string): TokenizeResult {
   const nested: string[] = [];
   let current = "";
   let inWord = false;
+  let expansion: WordExpansion = "literal";
   let quote: "'" | '"' | null = null;
+
+  const noteExpansion = (splits: boolean): void => {
+    if (splits || current === "" || current.startsWith("-")) {
+      expansion = "unbounded";
+    } else if (expansion === "literal") {
+      expansion = "prefixed";
+    }
+  };
 
   const pushToken = (token: ShellToken): boolean => {
     if (tokens.length >= TOKENS_MAX) {
@@ -1069,8 +1151,9 @@ function tokenizeShell(command: string): TokenizeResult {
     if (!inWord) {
       return true;
     }
-    const pushed = pushToken({ kind: "word", value: current });
+    const pushed = pushToken({ kind: "word", word: { value: current, expansion } });
     current = "";
+    expansion = "literal";
     inWord = false;
     return pushed;
   };
@@ -1094,10 +1177,24 @@ function tokenizeShell(command: string): TokenizeResult {
       }
       continue;
     }
+    if (character === "$") {
+      const dollarError = checkDollar(command, index);
+      if (dollarError !== undefined) return { ok: false, error: dollarError };
+      if (/^[A-Za-z0-9_{(@*#?$!-]/.test(command.slice(index + 1, index + 2))) {
+        noteExpansion(quote === null);
+      }
+    }
+    if (character === "`") {
+      noteExpansion(quote === null);
+    }
     if (quote === '"') {
       const next = command[index + 1];
       if (character === "\\" && next !== undefined) {
-        current += next;
+        if (next === "$" || next === "`" || next === '"' || next === "\\") {
+          current += next;
+        } else if (next !== "\n") {
+          current += character + next;
+        }
         index += 1;
         continue;
       }
@@ -1142,11 +1239,33 @@ function tokenizeShell(command: string): TokenizeResult {
     if (character === "\\") {
       const next = command[index + 1];
       if (next !== undefined) {
-        current += next;
-        inWord = true;
+        if (next !== "\n") {
+          current += next;
+          inWord = true;
+        }
         index += 1;
       }
       continue;
+    }
+    if (character === "$" && (command[index + 1] === "'" || command[index + 1] === '"')) {
+      noteExpansion(true);
+      inWord = true;
+      if (command[index + 1] === '"') continue;
+      const end = findAnsiQuoteEnd(command, index + 2);
+      if (end < 0) {
+        return { ok: false, error: "review-only step: unclosed quote in shell command" };
+      }
+      current += command.slice(index, end + 1);
+      index = end;
+      continue;
+    }
+    if (
+      character === "*" ||
+      character === "?" ||
+      character === "[" ||
+      (character === "{" && /[^\s}]/.test(command[index + 1] ?? ""))
+    ) {
+      noteExpansion(false);
     }
     if (character === "'" || character === '"') {
       quote = character;
@@ -1214,11 +1333,14 @@ function tokenizeShell(command: string): TokenizeResult {
       index = scanned.end;
       continue;
     }
-    if (character === " " || character === "\t" || character === "\r") {
+    if (character === " " || character === "\t") {
       if (!pushWord()) {
         return { ok: false, error: "review-only step: shell command exceeds token limit" };
       }
       continue;
+    }
+    if (character === "(" && command[index + 1] === "(") {
+      return { ok: false, error: "review-only step: shell arithmetic is not allowed" };
     }
     if (character === "\n" || character === ";" || character === "(" || character === ")") {
       if (!pushWord() || !pushToken({ kind: "sep", value: character })) {
@@ -1245,7 +1367,14 @@ function tokenizeShell(command: string): TokenizeResult {
       }
       continue;
     }
-    if (character === "<" && command[index + 1] === ">") {
+    if (character === "<") {
+      const operator = /^<(?:<<|[<>&])?/.exec(command.slice(index, index + 3))?.[0] ?? character;
+      if (operator === "<<") {
+        return {
+          ok: false,
+          error: "review-only step: heredoc is not allowed; write files with the write tool",
+        };
+      }
       const isFdPrefix = inWord && /^\d+$/.test(current);
       if (isFdPrefix) {
         current = "";
@@ -1253,10 +1382,10 @@ function tokenizeShell(command: string): TokenizeResult {
       } else if (!pushWord()) {
         return { ok: false, error: "review-only step: shell command exceeds token limit" };
       }
-      if (!pushToken({ kind: "redir", value: "<>" })) {
+      if (!pushToken({ kind: operator === "<>" ? "redir" : "redir_in", value: operator })) {
         return { ok: false, error: "review-only step: shell command exceeds token limit" };
       }
-      index += 1;
+      index += operator.length - 1;
       continue;
     }
     if (character === ">") {
@@ -1301,7 +1430,7 @@ function tokenizeShell(command: string): TokenizeResult {
 function splitShellSegments(tokens: readonly ShellToken[]): SegmentSplitResult {
   invariant(tokens.length <= TOKENS_MAX, "tokens exceed limit");
   const segments: ShellSegment[] = [];
-  let words: string[] = [];
+  let words: ShellWord[] = [];
   let redirTargets: string[] = [];
 
   const pushSegment = (): boolean => {
@@ -1334,7 +1463,17 @@ function splitShellSegments(tokens: readonly ShellToken[]): SegmentSplitResult {
           error: "review-only step: ambiguous output redirection is not allowed",
         };
       }
-      redirTargets.push(next.value);
+      redirTargets.push(next.word.value);
+      tokenIndex += 1;
+      continue;
+    }
+    if (token.kind === "redir_in") {
+      if (tokens[tokenIndex + 1]?.kind !== "word") {
+        return {
+          ok: false,
+          error: "review-only step: ambiguous input redirection is not allowed",
+        };
+      }
       tokenIndex += 1;
       continue;
     }
@@ -1346,13 +1485,13 @@ function splitShellSegments(tokens: readonly ShellToken[]): SegmentSplitResult {
           error: "review-only step: ambiguous output redirection is not allowed",
         };
       }
-      if (!/^(?:-|\d+)$/.test(next.value)) {
-        redirTargets.push(next.value);
+      if (!/^(?:-|\d+)$/.test(next.word.value)) {
+        redirTargets.push(next.word.value);
       }
       tokenIndex += 1;
       continue;
     }
-    words.push(token.value);
+    words.push(token.word);
   }
   if (!pushSegment()) {
     return { ok: false, error: "review-only step: shell command has too many segments" };
@@ -1373,8 +1512,10 @@ function checkEnvAssignment(word: string): string | undefined {
   return undefined;
 }
 
-function unwrapSegment(words: readonly string[]): UnwrappedSegment {
-  invariant(words.length <= TOKENS_MAX, "segment words exceed token limit");
+function unwrapSegment(segmentWords: readonly ShellWord[]): UnwrappedSegment {
+  invariant(segmentWords.length <= TOKENS_MAX, "segment words exceed token limit");
+  const words = segmentWords.map((word) => word.value);
+  let firstWrapperIndex = words.length;
   let wordIndex = 0;
   let changedDir = false;
   while (wordIndex < words.length) {
@@ -1395,10 +1536,11 @@ function unwrapSegment(words: readonly string[]): UnwrappedSegment {
       invariant(wordIndex > prevIndex, "wrapper unwrapper must advance");
       continue;
     }
-    const base = basename(word);
+    const base = commandNameOf(word);
     if (!TRANSPARENT_WRAPPERS.has(base)) {
       break;
     }
+    firstWrapperIndex = Math.min(firstWrapperIndex, wordIndex);
     wordIndex += 1;
     if (base === "env") {
       while (wordIndex < words.length) {
@@ -1539,7 +1681,11 @@ function unwrapSegment(words: readonly string[]): UnwrappedSegment {
     }
     invariant(wordIndex > prevIndex, "wrapper unwrapper must advance");
   }
-  return { ok: true, words: words.slice(wordIndex), changedDir };
+  const wrapperWords = segmentWords.slice(firstWrapperIndex, wordIndex);
+  if (wrapperWords.some((word) => word.expansion === "unbounded")) {
+    return { ok: false, error: "review-only step: expansion in wrapper arguments is not allowed" };
+  }
+  return { ok: true, words: segmentWords.slice(wordIndex), changedDir };
 }
 
 const FIND_DISALLOWED_PRIMARIES = new Set<string>([
@@ -1554,267 +1700,181 @@ const FIND_DISALLOWED_PRIMARIES = new Set<string>([
   "-fls",
 ]);
 
-function skipSedDelimited(script: string, start: number, delim: string): number {
+const DENIED_LONG_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  file: ["--compile"],
+  rg: ["--pre", "--pre-glob", "--hostname-bin"],
+  sort: ["--output", "--compress-program"],
+};
+
+const DENIED_SHORT_OPTIONS: Readonly<Record<string, string>> = { file: "C", sort: "o" };
+
+const OPTION_CHECKED_COMMANDS = new Set<string>(["file", "find", "rg", "sed", "sort", "uniq"]);
+
+const SED_BRACKET_ITEM = String.raw`(?:\[:[a-z]+:\]|\[(?![:.=])|\\[^\]\\\n]|[^\]\[\\\n])`;
+const SED_BRACKET = new RegExp(
+  String.raw`\[\^?\]${SED_BRACKET_ITEM}*\]|\[(?!\^?\])\^?${SED_BRACKET_ITEM}+\]`,
+  "y",
+);
+
+function matchEnd(pattern: RegExp, source: string, start: number): number {
+  invariant(pattern.sticky, "pattern must be sticky");
+  pattern.lastIndex = start;
+  return pattern.test(source) ? pattern.lastIndex : -1;
+}
+
+function skipSedDelimited(
+  script: string,
+  start: number,
+  delim: string,
+  kind: "regex" | "text",
+): number {
   let index = start;
   while (index < script.length) {
     const ch = script[index];
-    if (ch === "\\") {
-      index += 2;
-      continue;
-    }
     if (ch === delim) {
       return index + 1;
     }
-    index += 1;
+    if (ch === "\n") {
+      return -1;
+    }
+    if (ch === "\\") {
+      if (script[index + 1] === "\n") {
+        return -1;
+      }
+      index += 2;
+    } else if (ch === "[" && kind === "regex") {
+      index = matchEnd(SED_BRACKET, script, index);
+      if (index < 0) {
+        return -1;
+      }
+    } else {
+      index += 1;
+    }
   }
   return -1;
 }
 
+function isSedDelimiter(delim: string | undefined): delim is string {
+  return delim !== undefined && /^[!-~]$/.test(delim) && !/[A-Za-z0-9\\[\]]/.test(delim);
+}
+
+function skipSedAddress(script: string, start: number): number {
+  const simpleEnd = matchEnd(/(?:\$|[+~]?\d+(?:~\d+)?)/y, script, start);
+  if (simpleEnd >= 0) {
+    return simpleEnd;
+  }
+  const custom = script[start] === "\\";
+  const delim = custom ? script[start + 1] : script[start];
+  if (!isSedDelimiter(delim) || (!custom && delim !== "/")) {
+    return start;
+  }
+  const regexEnd = skipSedDelimited(script, start + (custom ? 2 : 1), delim, "regex");
+  return regexEnd < 0 ? -1 : matchEnd(/[IM]*/y, script, regexEnd);
+}
+
+function skipSedCommand(script: string, start: number): number {
+  const cmd = script[start];
+  if (cmd === "s" || cmd === "y") {
+    const delim = script[start + 1];
+    if (!isSedDelimiter(delim)) {
+      return -1;
+    }
+    const kind = cmd === "s" ? "regex" : "text";
+    const patternEnd = skipSedDelimited(script, start + 2, delim, kind);
+    if (patternEnd < 0) {
+      return -1;
+    }
+    const replacementEnd = skipSedDelimited(script, patternEnd, delim, "text");
+    if (replacementEnd < 0 || cmd === "y") {
+      return replacementEnd;
+    }
+    return matchEnd(/[gpIiMm0-9]*/y, script, replacementEnd);
+  }
+  if (cmd === ":") {
+    return matchEnd(/:[ \t]*[\w.-]+(?=[ \t]*(?:[;\n]|$))/y, script, start);
+  }
+  return matchEnd(/[=dDFgGhHnNpPxz}]|[qQlL][ \t]*\d*|[btT][ \t]*[\w.-]*/y, script, start);
+}
+
 function checkSedScript(script: string): GuardDecision {
-  let index = 0;
+  let index = matchEnd(/[ \t\n;]*/y, script, 0);
   while (index < script.length) {
     const prevIndex = index;
-    while (
-      index < script.length &&
-      (script[index] === " " ||
-        script[index] === "\t" ||
-        script[index] === "\r" ||
-        script[index] === "\n" ||
-        script[index] === ";" ||
-        script[index] === "{" ||
-        script[index] === "}" ||
-        script[index] === "!")
-    ) {
-      index += 1;
-    }
-    if (index >= script.length) break;
-
+    const unsupported = block(
+      `review-only step: sed script is not allowed at \`${script.slice(index, index + 40)}\``,
+    );
     if (script[index] === "#") {
-      while (index < script.length && script[index] !== "\n") {
-        index += 1;
-      }
+      index = matchEnd(/[^\n]*[ \t\n;]*/y, script, index);
       continue;
     }
-
-    while (index < script.length) {
-      const ch = script[index];
-      if (
-        ch === " " ||
-        ch === "\t" ||
-        ch === "," ||
-        ch === "$" ||
-        ch === "~" ||
-        ch === "+" ||
-        (ch !== undefined && ch >= "0" && ch <= "9")
-      ) {
-        index += 1;
-        continue;
-      }
-      if (ch === "/") {
-        const next = skipSedDelimited(script, index + 1, "/");
-        if (next < 0) {
-          return block("review-only step: unclosed regex in sed script is not allowed");
-        }
-        index = next;
-        continue;
-      }
-      if (ch === "\\" && index + 1 < script.length) {
-        const delim = script[index + 1];
-        if (delim === undefined || delim === "\n") {
-          return block("review-only step: invalid address delimiter in sed script");
-        }
-        const next = skipSedDelimited(script, index + 2, delim);
-        if (next < 0) {
-          return block("review-only step: unclosed regex in sed script is not allowed");
-        }
-        index = next;
-        continue;
-      }
-      break;
+    index = skipSedAddress(script, index);
+    if (index < 0) return unsupported;
+    const commaEnd = matchEnd(/[ \t]*,[ \t]*/y, script, index);
+    if (commaEnd >= 0) {
+      index = skipSedAddress(script, commaEnd);
+      if (index < 0) return unsupported;
     }
-
-    while (
-      index < script.length &&
-      (script[index] === " " || script[index] === "\t" || script[index] === "!")
-    ) {
-      index += 1;
-    }
-    if (index >= script.length) break;
-
-    const cmd = script[index];
-    if (cmd === undefined || cmd === ";" || cmd === "\n" || cmd === "{" || cmd === "}") {
-      index += 1;
+    index = matchEnd(/[ \t!]*/y, script, index);
+    if (script[index] === "{") {
+      index = matchEnd(/[ \t\n;]*/y, script, index + 1);
       continue;
     }
-    if (cmd === "e" || cmd === "w" || cmd === "W") {
-      return block(`review-only step: sed ${cmd} command is not allowed`);
-    }
-    if (cmd === "s" || cmd === "y") {
-      const delim = script[index + 1];
-      if (delim === undefined || delim === "\n" || delim === "\\") {
-        return block(`review-only step: invalid sed ${cmd} delimiter`);
-      }
-      const afterPattern = skipSedDelimited(script, index + 2, delim);
-      if (afterPattern < 0) {
-        return block(`review-only step: unclosed sed ${cmd} pattern`);
-      }
-      const afterReplacement = skipSedDelimited(script, afterPattern, delim);
-      if (afterReplacement < 0) {
-        return block(`review-only step: unclosed sed ${cmd} replacement`);
-      }
-      index = afterReplacement;
-      if (cmd === "s") {
-        while (
-          index < script.length &&
-          script[index] !== ";" &&
-          script[index] !== "\n" &&
-          script[index] !== "}"
-        ) {
-          const flag = script[index];
-          if (flag === "e" || flag === "w" || flag === "W") {
-            return block(`review-only step: sed s///${flag} flag is not allowed`);
-          }
-          index += 1;
-        }
-      }
-    } else if (
-      cmd === ":" ||
-      cmd === "b" ||
-      cmd === "t" ||
-      cmd === "T" ||
-      cmd === "r" ||
-      cmd === "R"
-    ) {
-      index += 1;
-      while (
-        index < script.length &&
-        script[index] !== ";" &&
-        script[index] !== "\n" &&
-        script[index] !== "}"
-      ) {
-        index += 1;
-      }
-    } else if (cmd === "a" || cmd === "c" || cmd === "i") {
-      index += 1;
-      while (index < script.length) {
-        if (script[index] === "\\" && script[index + 1] === "\n") {
-          index += 2;
-          continue;
-        }
-        if (script[index] === "\n") {
-          index += 1;
-          break;
-        }
-        index += 1;
-      }
-    } else {
-      index += 1;
-      if (cmd === "q" || cmd === "Q" || cmd === "l") {
-        while (
-          index < script.length &&
-          (script[index] === " " ||
-            script[index] === "\t" ||
-            (script[index] !== undefined && script[index]! >= "0" && script[index]! <= "9"))
-        ) {
-          index += 1;
-        }
-      }
-    }
+    index = skipSedCommand(script, index);
+    if (index < 0) return unsupported;
+    index = matchEnd(/[ \t]*(?:[;\n][ \t\n;]*|$|(?=[}#]))/y, script, index);
+    if (index < 0) return unsupported;
     invariant(index > prevIndex, "sed script parser must advance");
   }
   return ALLOW;
 }
 
-function checkSedArgs(args: readonly string[]): GuardDecision {
-  const scripts: string[] = [];
+function checkSedArgs(args: readonly ShellWord[]): GuardDecision {
+  const scripts: ShellWord[] = [];
   let sawExpressionFlag = false;
   let afterDoubleDash = false;
-  let index = 0;
-  while (index < args.length) {
-    const arg = args[index];
-    if (arg === undefined) break;
-    if (!afterDoubleDash && arg === "--") {
-      afterDoubleDash = true;
-      index += 1;
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index];
+    if (word === undefined) break;
+    const arg = word.value;
+    if (afterDoubleDash || !arg.startsWith("-") || arg === "-") {
+      if (!sawExpressionFlag && scripts.length === 0) {
+        scripts.push(word);
+      }
       continue;
     }
-    if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
-      if (arg === "-i" || arg === "--in-place" || arg.startsWith("--in-place=")) {
-        return block("review-only step: sed in-place edit is not allowed");
-      }
-      if (arg === "-f" || arg === "--file" || arg.startsWith("--file=")) {
-        return block(`review-only step: sed ${arg} is not allowed`);
-      }
-      if (arg === "-e" || arg === "--expression") {
-        const script = args[index + 1];
-        if (script === undefined) {
-          return block("review-only step: sed -e requires a script argument");
-        }
-        sawExpressionFlag = true;
-        scripts.push(script);
-        index += 2;
+    if (arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (/^--(?:quiet|silent|regexp-extended|separate|unbuffered|null-data|posix|sandbox)$/.test(arg)) {
+      continue;
+    }
+    const expression = /^(?:-[nErsuz]*e|--expression(?:=|$))([^]*)$/.exec(arg);
+    if (expression !== null) {
+      sawExpressionFlag = true;
+      const inline = expression[1] ?? "";
+      if (inline.length > 0) {
+        scripts.push({ value: inline, expansion: word.expansion });
         continue;
       }
-      if (arg.startsWith("--expression=")) {
-        sawExpressionFlag = true;
-        scripts.push(arg.slice("--expression=".length));
-        index += 1;
-        continue;
+      index += 1;
+      const script = args[index];
+      if (script === undefined) {
+        return block("review-only step: sed -e requires a script argument");
       }
-      if (
-        arg === "--quiet" ||
-        arg === "--silent" ||
-        arg === "--regexp-extended" ||
-        arg === "--unbuffered" ||
-        arg === "--null-data" ||
-        arg === "--posix" ||
-        arg === "--sandbox"
-      ) {
-        index += 1;
-        continue;
-      }
-      if (!arg.startsWith("--")) {
-        const flags = arg.slice(1);
-        for (let flagIdx = 0; flagIdx < flags.length; flagIdx += 1) {
-          const ch = flags[flagIdx];
-          if (ch === "i") {
-            return block("review-only step: sed in-place edit is not allowed");
-          }
-          if (ch === "f") {
-            return block(`review-only step: sed ${arg} is not allowed`);
-          }
-          if (ch === "e") {
-            const rest = flags.slice(flagIdx + 1);
-            sawExpressionFlag = true;
-            if (rest.length > 0) {
-              scripts.push(rest);
-            } else {
-              const script = args[index + 1];
-              if (script === undefined) {
-                return block("review-only step: sed -e requires a script argument");
-              }
-              scripts.push(script);
-              index += 1;
-            }
-            break;
-          }
-          if (ch !== "n" && ch !== "E" && ch !== "r" && ch !== "u" && ch !== "z") {
-            return block(`review-only step: sed ${arg} is not allowed`);
-          }
-        }
-        index += 1;
-        continue;
-      }
+      scripts.push(script);
+      continue;
+    }
+    if (!/^-[nErsuz]+$/.test(arg)) {
       return block(`review-only step: sed ${arg} is not allowed`);
     }
-    if (!sawExpressionFlag && scripts.length === 0) {
-      scripts.push(arg);
-    }
-    index += 1;
   }
 
   for (const script of scripts) {
-    const decision = checkSedScript(script);
+    if (script.expansion !== "literal") {
+      return block("review-only step: sed script must be a single-quoted literal");
+    }
+    const decision = checkSedScript(script.value);
     if (decision.kind === "block") {
       return decision;
     }
@@ -1822,89 +1882,94 @@ function checkSedArgs(args: readonly string[]): GuardDecision {
   return ALLOW;
 }
 
+function isDeniedOption(commandName: string, arg: string): boolean {
+  if (arg.startsWith("--")) {
+    const name = arg.split("=", 1)[0] ?? arg;
+    const denied = DENIED_LONG_OPTIONS[commandName] ?? [];
+    return name.length > 2 && denied.some((option) => option.startsWith(name));
+  }
+  const short = DENIED_SHORT_OPTIONS[commandName];
+  return short !== undefined && arg.startsWith("-") && arg.includes(short);
+}
+
+function checkUniqArgs(args: readonly ShellWord[]): GuardDecision {
+  let positionals = 0;
+  let afterDoubleDash = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const word = args[index];
+    if (word === undefined) break;
+    const arg = word.value;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
+      if (/^(?:-[fsw]|--skip-fields|--skip-chars|--check-chars)$/.test(arg)) {
+        index += 1;
+      }
+      continue;
+    }
+    positionals += 1;
+    if (positionals > 1 || word.expansion !== "literal") {
+      return block("review-only step: uniq takes at most one literal input file");
+    }
+  }
+  return ALLOW;
+}
+
 function checkReadonlyShellCommand(
   commandName: string,
-  args: readonly string[],
+  args: readonly ShellWord[],
 ): GuardDecision {
   invariant(commandName.length > 0, "command name must not be empty");
   if (!POLICY.shellReadonlyCommands.has(commandName)) {
     return block(`review-only step: shell command \`${commandName}\` is not in the read-only allowlist`);
   }
-
-  if (commandName === "find") {
-    for (const arg of args) {
-      if (FIND_DISALLOWED_PRIMARIES.has(arg)) {
-        return block(`review-only step: find ${arg} is not allowed`);
-      }
+  for (const { value, expansion } of args) {
+    if (OPTION_CHECKED_COMMANDS.has(commandName) && expansion === "unbounded") {
+      return block(
+        `review-only step: ${commandName} argument ${value} could expand into an option; ` +
+          "write it out, or quote it after a literal start such as ./",
+      );
     }
-  } else if (commandName === "sed") {
-    return checkSedArgs(args);
-  } else if (commandName === "rg") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (
-        arg === "--pre" ||
-        arg.startsWith("--pre=") ||
-        arg === "--pre-glob" ||
-        arg.startsWith("--pre-glob=")
-      ) {
-        return block(`review-only step: rg ${arg} is not allowed`);
-      }
-    }
-  } else if (commandName === "sort") {
-    for (const arg of args) {
-      if (arg === "--") break;
-      if (
-        arg === "-o" ||
-        arg === "--output" ||
-        arg.startsWith("--output=") ||
-        (arg.startsWith("-") && !arg.startsWith("--") && arg.slice(1).includes("o"))
-      ) {
-        return block(`review-only step: sort ${arg} is not allowed`);
-      }
-    }
-  } else if (commandName === "uniq") {
-    let positionals = 0;
-    let afterDoubleDash = false;
-    let skipNext = false;
-    for (const arg of args) {
-      if (skipNext) {
-        skipNext = false;
-        continue;
-      }
-      if (!afterDoubleDash && arg === "--") {
-        afterDoubleDash = true;
-        continue;
-      }
-      if (!afterDoubleDash && arg.startsWith("-") && arg.length > 1) {
-        if (
-          arg === "-f" ||
-          arg === "-s" ||
-          arg === "-w" ||
-          arg === "--skip-fields" ||
-          arg === "--skip-chars" ||
-          arg === "--check-chars"
-        ) {
-          skipNext = true;
-        }
-        continue;
-      }
-      positionals += 1;
-      if (positionals > 1) {
-        return block("review-only step: uniq output file argument is not allowed");
-      }
+    if (
+      isDeniedOption(commandName, value) ||
+      (commandName === "find" && FIND_DISALLOWED_PRIMARIES.has(value))
+    ) {
+      return block(`review-only step: ${commandName} ${value} is not allowed`);
     }
   }
-
-  return ALLOW;
+  switch (commandName) {
+    case "sed":
+      return checkSedArgs(args);
+    case "uniq":
+      return checkUniqArgs(args);
+    case "printf":
+      if (args[0]?.value.startsWith("-v") || args[0]?.expansion === "unbounded") {
+        return block("review-only step: printf needs a literal format and no -v");
+      }
+      return ALLOW;
+    case "test":
+    case "[":
+      if (args.some((word) => word.value === "-v")) {
+        return block(`review-only step: ${commandName} -v is not allowed`);
+      }
+      return ALLOW;
+    default:
+      return ALLOW;
+  }
 }
 
-function findInlineShellCommand(args: readonly string[]): string | undefined {
+function findInlineShellCommand(args: readonly ShellWord[]): string | undefined {
   let sawC = false;
   let index = 0;
   while (index < args.length) {
-    const arg = args[index];
-    if (arg === undefined) break;
+    const word = args[index];
+    if (word === undefined) break;
+    if (word.expansion !== "literal") {
+      return undefined;
+    }
+    const arg = word.value;
     if (arg === "--") {
       index += 1;
       break;
@@ -1912,7 +1977,10 @@ function findInlineShellCommand(args: readonly string[]): string | undefined {
     if (arg === "-" || (!arg.startsWith("-") && !arg.startsWith("+"))) {
       break;
     }
-    if (arg === "-o" || arg === "+o" || arg === "--rcfile" || arg === "--init-file") {
+    if (arg === "--rcfile" || arg === "--init-file" || /^-[A-Za-z]*i/.test(arg)) {
+      return undefined;
+    }
+    if (arg === "-o" || arg === "+o") {
       index += 2;
       continue;
     }
@@ -1923,10 +1991,11 @@ function findInlineShellCommand(args: readonly string[]): string | undefined {
     }
     index += 1;
   }
-  if (!sawC) {
+  const script = args[index];
+  if (!sawC || script === undefined || script.expansion !== "literal") {
     return undefined;
   }
-  return args[index];
+  return script.value;
 }
 
 function checkShellCommand(
@@ -2007,9 +2076,15 @@ function checkShellCommand(
 
       const first = unwrapped.words[0];
       if (first === undefined) continue;
-      const commandName = basename(first);
-      const args = unwrapped.words.slice(1);
+      const commandName = commandNameOf(first.value);
+      const argWords = unwrapped.words.slice(1);
+      const args = argWords.map((word) => word.value);
 
+      if (commandName === "for") {
+        const loopError = checkEnvAssignment(`${args[0] ?? ""}=`);
+        if (loopError !== undefined) return block(loopError);
+        continue;
+      }
       if (DIR_CHANGING_COMMANDS.has(commandName)) {
         commandCwdDirty = true;
         continue;
@@ -2033,15 +2108,17 @@ function checkShellCommand(
         commandName === "dash" ||
         commandName === "zsh"
       ) {
-        const subcommand = findInlineShellCommand(args);
+        const subcommand = findInlineShellCommand(argWords);
         if (subcommand === undefined) {
-          return block(`review-only step: non-inline ${commandName} invocation is not allowed`);
+          return block(
+            `review-only step: ${commandName} is only allowed as -c with a literal script`,
+          );
         }
         const enqueueDecision = enqueueSubcommand(subcommand, entry.depth + 1, effectiveCwdDirty);
         if (enqueueDecision.kind === "block") return enqueueDecision;
         continue;
       }
-      const allowlistDecision = checkReadonlyShellCommand(commandName, args);
+      const allowlistDecision = checkReadonlyShellCommand(commandName, argWords);
       if (allowlistDecision.kind === "block") return allowlistDecision;
     }
 

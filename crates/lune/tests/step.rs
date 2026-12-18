@@ -1348,6 +1348,7 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
              [ -z \"${{GH_TOKEN:-}}\" ] || {{ echo 'GH_TOKEN was not scrubbed' >&2; exit 12; }}\n\
              [ -z \"${{GITHUB_TOKEN:-}}\" ] || {{ echo 'GITHUB_TOKEN was not scrubbed' >&2; exit 12; }}\n\
              [ -z \"${{SSH_AUTH_SOCK:-}}\" ] || {{ echo 'SSH_AUTH_SOCK was not scrubbed' >&2; exit 12; }}\n\
+             [ -z \"${{GIT_CONFIG_KEY_0:-}}\" ] || {{ echo 'GIT_CONFIG_KEY_0 was not scrubbed' >&2; exit 12; }}\n\
              [ \"${{GIT_TERMINAL_PROMPT:-}}\" = '0' ] || {{ echo 'GIT_TERMINAL_PROMPT was not set to 0' >&2; exit 12; }}\n\
              {harness_check}\n\
              expect_denied() {{\n\
@@ -1398,6 +1399,7 @@ fn review_only_step_blocks_worktree_edits_commits_pushes_and_github_posts_on_eve
             .env("GH_TOKEN", "ghp_should_be_scrubbed")
             .env("GITHUB_TOKEN", "ghp_should_be_scrubbed")
             .env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock")
+            .env("GIT_CONFIG_KEY_0", "diff.external")
             .args([
                 "_step",
                 "--harness",
@@ -1784,6 +1786,76 @@ fn review_only_step_fails_when_worktree_or_refs_change_or_started_in_subdirector
     assert!(snap_hooks.verify_unchanged().is_err());
 }
 
+const PI_SHELL_CASES: &[(&str, bool)] = &[
+    ("rm</dev/null/../ls retry.rs", false),
+    ("sh</tmp/evil/cat", false),
+    ("./ls", false),
+    ("/tmp/evil/cat retry.rs", false),
+    ("./git status", false),
+    ("PATH=/tmp/evil ls", false),
+    ("PATH+=:/tmp/ls", false),
+    ("for PATH in /tmp/evil; do ls; done", false),
+    ("LD_PRELOAD=/tmp/x.so ls", false),
+    ("RIPGREP_CONFIG_PATH=/tmp/c rg x", false),
+    ("find . $'-delete'", false),
+    ("X=-delete; find . $X", false),
+    ("find . {-delete,}", false),
+    ("find . -del\\\nete", false),
+    ("rg retry *", false),
+    ("rg -e -- --pre=./x retry.rs", false),
+    ("rg --hostname-bin=./x retry", false),
+    ("sort --compress-program=./x retry.rs", false),
+    ("sort --out=/tmp/out retry.rs", false),
+    ("sort -T -- -o /tmp/out retry.rs", false),
+    ("file -C -m magic", false),
+    ("uniq ./*", false),
+    ("sed ':a e id' retry.rs", false),
+    ("sed 'a foo\\\\\ne id' retry.rs", false),
+    ("sed 'r x;s/\ne id\n#//' retry.rs", false),
+    ("sed 's/[/]/;/\ne id\n#/' retry.rs", false),
+    ("X='1e id'; sed \"1$X\" retry.rs", false),
+    ("cat <<X\necho '\nX\nrm retry.rs\n: '", false),
+    ("echo $'\\'' ; rm retry.rs #'", false),
+    ("echo \"$(echo $'\\'' ; rm retry.rs #')\"", false),
+    ("echo a\r#; rm retry.rs", false),
+    ("echo \"${X:-\"'\"}\" ; rm retry.rs #'\"\"", false),
+    ("echo ${X:- #}; rm retry.rs", false),
+    ("X='$(rm retry.rs)'; echo \"${X@P}\"", false),
+    ("y='a[$(rm retry.rs)]'; ((x=y))", false),
+    ("y='a[$(rm retry.rs)]'; echo $((x=y))", false),
+    ("[ -v 'a[$(rm retry.rs)]' ]", false),
+    ("printf -v PATH /tmp/evil", false),
+    ("X='1 rm retry.rs'; timeout $X ls", false),
+    ("X='; rm retry.rs'; sh -c \"ls $X\"", false),
+    ("bash --rcfile /tmp/rc -ic ls", false),
+    ("git diff HEAD | \\\n  head -50", true),
+    ("cd subdir && \\\n  ls", true),
+    (
+        "for f in a b; do sed -n 1,5p ./\"$f\"; done | sort -u",
+        true,
+    ),
+    ("if [ -f retry.rs ]; then cat retry.rs; fi", true),
+    ("uniq < retry.rs", true),
+    ("cat <<< retry", true),
+    ("sed -n \"/\\/api/p\" retry.rs", true),
+    ("sed \"s/\\/a/b/\" retry.rs", true),
+    ("sed -n '/[^/]*x/Ip;0,/b/d;$!p' retry.rs", true),
+    ("sed ':a;N;$!ba;s/\\n/ /g' retry.rs", true),
+    ("sed -e '/^#/d; s|/x|y|g' -e '$d' retry.rs", true),
+    ("sed -n '/^[]x]/,+3{=;p}' retry.rs", true),
+    ("sed 's/[[:space:]]*$//' retry.rs", true),
+    ("find . \\( -name '*.rs' -o -name '*.ts' \\) -print0", true),
+    (
+        "rg -g '*.rs' \"retry$\" . | sort -t: -k2,2n | uniq -c",
+        true,
+    ),
+    ("x=$(git rev-parse HEAD); git show \"$x:${f##*/}\"", true),
+    ("/usr/bin/cat retry.rs", true),
+    ("sh -c 'ls | head'", true),
+    ("diff <(git show HEAD:retry.rs) retry.rs", true),
+    ("[ -n \"${X:-}\" ] && printf '%s\\n' \"$X\"", true),
+];
+
 #[test]
 fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches_rust_policy() {
     let dir = tempfile::tempdir().unwrap();
@@ -1973,6 +2045,9 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
             "allowed": allowed,
         }));
     }
+    for (command, allowed) in PI_SHELL_CASES {
+        parity_commands.push(serde_json::json!({ "command": command, "allowed": allowed }));
+    }
     let parity_json = serde_json::to_string(&parity_commands).unwrap();
 
     let script = r#"
@@ -2098,7 +2173,7 @@ fn pi_review_guard_blocks_dangling_symlinks_loops_and_command_limits_and_matches
         const res = mod.checkToolCall({ toolName: "bash", input: { command: item.command } }, worktree);
         const actualAllowed = !res?.block;
         if (actualAllowed !== item.allowed) {
-          console.error("rust/ts parity mismatch:", item, res);
+          console.error("guard decision mismatch:", item, res);
           process.exit(4);
         }
       }
