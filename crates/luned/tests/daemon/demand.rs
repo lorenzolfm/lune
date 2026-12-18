@@ -1238,6 +1238,15 @@ impl Daemon for StandIn {
         Err(Status::unimplemented("a stand-in clones nothing"))
     }
 
+    type NewProjectStream = tokio_stream::Empty<Result<api::NewProjectResponse, Status>>;
+
+    async fn new_project(
+        &self,
+        _: Request<api::NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        Err(Status::unimplemented("a stand-in makes nothing"))
+    }
+
     async fn keep_printed(
         &self,
         _: Request<KeepPrintedRequest>,

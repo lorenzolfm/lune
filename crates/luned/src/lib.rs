@@ -33,6 +33,7 @@ pub mod images;
 pub mod issues;
 pub mod journal;
 mod keeps;
+pub mod keys;
 mod layouts;
 pub mod links;
 pub mod log;

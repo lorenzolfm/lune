@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lune_domain::projects::{Ask, BARE, Change, Dir, Id, Listed, PROJECTS_MAX, Spot, WorktreeId};
+use lune_domain::projects::{
+    Ask, BARE, Change, Dir, Id, Listed, Opens, PROJECTS_MAX, Spot, WorktreeId,
+};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
@@ -83,10 +85,12 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
     Ask::of_api(change, spot)
 }
 
-pub fn start_ask(folder: &Dir) -> Result<Ask, String> {
-    let dir = found(folder.as_str())?;
-    let spot = spot::of(&dir, SPOT_LOOK)?;
-    Ok(Ask::Change(Change::Start { spot, name: None }))
+pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {
+    let spot = spot(folder.as_str())?;
+    if spot.subfolder().is_none() || spot.place() != *folder {
+        return Err(format!("{folder} is no longer the worktree that was made"));
+    }
+    Ok(Ask::Change(Change::Join { spot, opens }))
 }
 
 pub fn follow(

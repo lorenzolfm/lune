@@ -66,7 +66,7 @@ use calls::{
     TagsCall, Unclosed,
 };
 use errands::{Errands, Unrun};
-use homes::{Homes, LookTimeout, Spotted};
+use homes::{Homes, LookTimeout};
 
 mod calls;
 mod errands;
@@ -222,10 +222,11 @@ pub enum Command {
         name: String,
         argv: Argv,
         env: MuxEnv,
-        replaces: Option<ViewId>,
+        open: FlowOpen,
         answer: oneshot::Sender<Result<ViewId, String>>,
     },
     CloseFlowView(ViewId),
+    ReleaseFlowView(ViewId),
     CanRemoveMergedWorktree {
         worktree: WorktreeId,
         folder: Dir,
@@ -285,6 +286,22 @@ pub enum MergedRow {
     Ready,
     Gone,
     Keep,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowOpen {
+    Ship(Option<ViewId>),
+    Review(Option<ViewId>),
+    TakeOver,
+}
+
+impl FlowOpen {
+    pub(crate) fn replaces(self) -> Option<ViewId> {
+        match self {
+            Self::Ship(view) | Self::Review(view) => view,
+            Self::TakeOver => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -666,9 +683,26 @@ pub fn ask<T>(
     answered.blocking_recv().ok()
 }
 
+fn held_ship_steps(
+    projects: &Projects,
+    steps: &BTreeMap<WorktreeId, ViewId>,
+) -> BTreeSet<TerminalViewId> {
+    let held: BTreeSet<_> = projects
+        .terminals()
+        .filter(|(worktree, terminal)| {
+            terminal.role().is_none() && steps.get(&worktree.id()) == Some(&terminal.id().view())
+        })
+        .map(|(_, terminal)| terminal.id())
+        .collect();
+    assert!(held.len() <= steps.len());
+    assert!(held.len() <= VIEWS_MAX);
+    held
+}
+
 pub fn start(
     core: SyncSender<Core>,
     store: Store,
+    saved_steps: &BTreeMap<WorktreeId, ViewId>,
     follower: SyncSender<()>,
     sweep: Duration,
 ) -> io::Result<SyncSender<Command>> {
@@ -706,6 +740,7 @@ pub fn start(
         log::say(&format!("sleep records: {why}"));
     }
     let mut homes = Homes::start(FOLDER_LOOK)?;
+    let mut ship_steps = BTreeSet::new();
     let trust = if store.projects().is_some() {
         crate::trust::TrustStore::system()
     } else {
@@ -753,7 +788,11 @@ pub fn start(
                 Err(why) => log::say(&format!("sleep records: {why}")),
             }
         }
+        ship_steps = held_ship_steps(projects, saved_steps);
         homes.seed(projects);
+        for &step in &ship_steps {
+            homes.forget(step);
+        }
     }
     let agent_restart_wave = if resume_store.has_working_pending() {
         if core.send(Core::RestartAgentsPending).is_err() {
@@ -791,6 +830,7 @@ pub fn start(
         sleep_store,
         idle_tracker: IdleTracker::default(),
         flows: None,
+        ship_steps,
         pending_mux_lost: BTreeSet::new(),
         pending_flow_exits: BTreeMap::new(),
         pending_continues: BTreeMap::new(),
@@ -832,6 +872,7 @@ struct Layouts {
     sleep_store: SleepStore,
     idle_tracker: IdleTracker,
     flows: Option<SyncSender<crate::flows::Command>>,
+    ship_steps: BTreeSet<TerminalViewId>,
     pending_mux_lost: BTreeSet<ViewId>,
     pending_flow_exits: BTreeMap<ViewId, lune_domain::flows::TerminalExit>,
     pending_continues: BTreeMap<TerminalViewId, PendingContinue>,
@@ -1794,16 +1835,26 @@ impl Layouts {
                 name,
                 argv,
                 env,
-                replaces,
+                open,
                 answer,
-            } => match self.open_named_terminal(worktree, &name, &argv, env, replaces) {
+            } => match self.open_named_terminal(worktree, &name, &argv, env, open) {
                 Ok(opening) => {
-                    let opener = Opener::Flow { replaces, answer };
+                    let opener = Opener::Flow {
+                        replaces: open.replaces(),
+                        answer,
+                    };
                     self.awaits_made(opening.call, OnMade::Open(opening.then, opener));
                 }
-                Err(why) => self.replace(replaces, Err(why), answer),
+                Err(why) => self.replace(open.replaces(), Err(why), answer),
             },
             Command::CloseFlowView(view) => self.close_flow_view(view, Asker::Flow),
+            Command::ReleaseFlowView(view) => {
+                if let Some((_, terminal)) =
+                    self.store.projects().and_then(|p| p.holding_terminal(view))
+                {
+                    self.ship_steps.remove(&terminal.id());
+                }
+            }
             Command::CanRemoveMergedWorktree {
                 worktree,
                 folder,
@@ -1888,7 +1939,9 @@ impl Layouts {
                 let layouts = layouts.map(WorktreeRef::layout);
                 let terminals = layouts.flat_map(LayoutRef::terminals).map(Terminal::id);
                 for terminal in terminals {
-                    self.homes.mark(terminal);
+                    if !self.ship_steps.contains(&terminal) {
+                        self.homes.mark(terminal);
+                    }
                 }
             }
             Command::Crashed { since } | Command::Unreached { since } => {
@@ -2933,6 +2986,12 @@ impl Layouts {
     }
 
     fn unopened(&mut self, terminal: TerminalViewId) {
+        if self.ship_steps.contains(&terminal) {
+            if let Err(why) = self.closed_as(terminal.view(), Recalled::Forgotten) {
+                self.troubles.say(why.said());
+            }
+            return;
+        }
         match self.holding(terminal) {
             Holding::Held => {}
             Holding::Unheld => {
@@ -3298,15 +3357,22 @@ impl Layouts {
                 let closing = self.close_terminal(terminal, Recall::Kept)?;
                 Ok(Changing::ClosingView(closing))
             }
-            CloseTarget::NonTerminal(view) => {
+            CloseTarget::ViewById(view) => {
                 let projects = self.kept().map_err(Failed::NotKept)?;
                 let Some((_, held)) = projects.holding_view(view) else {
                     return Err(Failed::Gone(format!("no layout holds the view {view}")));
                 };
-                if held.terminal().is_some() {
-                    return Err(Failed::Refused(format!(
-                        "view {view} is a terminal; close it by its terminal key"
-                    )));
+                if let Some(terminal) = held.terminal().map(Terminal::id) {
+                    if !self.is_asleep(terminal) {
+                        return Err(Failed::Refused(format!(
+                            "view {view} is a terminal; close it by its terminal key"
+                        )));
+                    }
+                    if self.awaiting.closes(terminal) {
+                        return Err(Failed::Stale(format!(
+                            "terminal {terminal} is already closing"
+                        )));
+                    }
                 }
                 self.close_now(view, Recall::Kept)?;
                 Ok(Changing::Done(Outcome::Done))
@@ -3389,6 +3455,7 @@ impl Layouts {
     fn forget_closed(&mut self, terminals: &[TerminalViewId]) {
         let views: Vec<ViewId> = terminals.iter().map(|it| it.view()).collect();
         for &terminal in terminals {
+            self.ship_steps.remove(&terminal);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -3531,8 +3598,11 @@ impl Layouts {
         name: &str,
         argv: &Argv,
         env: MuxEnv,
-        replaces: Option<ViewId>,
+        open: FlowOpen,
     ) -> Result<Pending<MakeCall, Opening>, String> {
+        if !self.calls.room() {
+            return Err(calls::UNCALLED.to_owned());
+        }
         let terminal = self.store.fresh_terminal().map_err(Failed::said)?;
         let projects = self.kept()?;
         let (project, found) = projects
@@ -3543,34 +3613,47 @@ impl Layouts {
             .values()
             .filter(|it| it.showing_worktree(worktree));
         let size = fit(shown, found.layout(), &self.known).map_or(UNSHOWN_SIZE, |fit| fit.size);
-        let outgoing = replaces.filter(|view| found.layout().holds(*view));
-        let view = terminal.view();
-        let (placed, inner) = match outgoing {
-            Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
-                .or_else(|_| placement(found.layout(), None, BesideLaid::Tab, view, size))?,
-            None => placement(found.layout(), None, BesideLaid::Tab, view, size)?,
+        let outgoing = open.replaces().filter(|view| found.layout().holds(*view));
+        let welcome = match (open, found.layout().views().next()) {
+            (FlowOpen::Ship(_), Some(View::Welcome(id))) if found.layout().len() == 1 => Some(*id),
+            _ => None,
         };
+        let view = terminal.view();
         let folder = project
             .folder(worktree)
             .ok_or_else(|| format!("worktree {worktree} has no folder"))?;
         let cwd = folder.clone();
-        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs());
-        self.changed(Change::Open {
-            worktree,
-            view: View::Terminal(made),
-            placed,
-            size,
-        })?;
-        if let Some(parsed_name) = stage_view_name(name)
-            && let Err(why) = self.changed(Change::RenameTerminal {
-                terminal: view,
-                to: Some(parsed_name),
-            })
-        {
-            self.troubles
-                .say(format!("flow view {view} could not be renamed: {why}"));
+        let made = Terminal::new(terminal, folder, Opens::Command(argv.clone()).runs())
+            .named(stage_view_name(name));
+        let (change, inner) = if let Some(welcome) = welcome {
+            (
+                Change::OpenStep {
+                    welcome,
+                    step: made,
+                },
+                layout::lone(size),
+            )
+        } else {
+            let tab = || placement(found.layout(), None, BesideLaid::Tab, view, size);
+            let (placed, inner) = match outgoing {
+                Some(old) => placement(found.layout(), Some(old), BesideLaid::Focused, view, size)
+                    .or_else(|_| tab())?,
+                None => tab()?,
+            };
+            let open = Change::Open {
+                worktree,
+                view: View::Terminal(made),
+                placed,
+                size,
+            };
+            (open, inner)
+        };
+        self.changed(change)?;
+        if matches!(open, FlowOpen::Ship(_)) {
+            assert!(self.ship_steps.insert(terminal));
+            assert!(self.ship_steps.len() <= VIEWS_MAX);
         }
-        if outgoing.is_some() {
+        if outgoing.is_some() || welcome.is_some() {
             self.focus_on(None, view);
         }
         let runs = RunsOwned::Command {
@@ -4153,10 +4236,10 @@ impl Layouts {
         self.store.relaid(relaid).map_err(Failed::said)
     }
 
-    fn followed(&mut self, change: Change) -> Result<(), String> {
+    fn followed(&mut self, change: Change) -> Result<(), Failed> {
         let before = self.worktree_folders();
         let before_clones = self.clone_roots();
-        if let Some(why) = self.store.followed(change).map_err(Failed::said)? {
+        if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         self.untrust_dropped(&before, &before_clones);
@@ -5557,16 +5640,18 @@ impl Layouts {
         self.close_as(view, Recall::Kept)
     }
 
+    fn is_asleep(&self, terminal: TerminalViewId) -> bool {
+        self.sleep_store.contains(terminal.view())
+            && !self.known.contains_key(&terminal)
+            && !self.awaiting.sleeps(terminal)
+    }
+
     fn close_as(&mut self, view: ViewId, recall: Recall) -> Result<Closes, Failed> {
         let projects = self.kept().map_err(Failed::NotKept)?;
         let unheld = || Failed::Refused(format!("no layout holds the view {view}"));
         let (_, held) = projects.holding_view(view).ok_or_else(unheld)?;
         match held.terminal().map(Terminal::id) {
-            Some(terminal)
-                if self.sleep_store.contains(view)
-                    && !self.known.contains_key(&terminal)
-                    && !self.awaiting.sleeps(terminal) =>
-            {
+            Some(terminal) if self.is_asleep(terminal) => {
                 self.close_now(view, recall).map(|()| Closes::Now)
             }
             Some(terminal) => self.close_terminal(terminal, recall).map(Closes::Later),
@@ -5686,13 +5771,25 @@ impl Layouts {
         let terminal = held_view.terminal().map(Terminal::id);
         let history_count = self.closed_views.len();
         let forgotten = matches!(recalled, Recalled::Forgotten);
-        if let Some(why) = self.store.followed(Change::Close { view })? {
+        let (change, heir) = if forgotten
+            && heir.is_none()
+            && let Some(step) = terminal.filter(|id| self.ship_steps.contains(id))
+        {
+            let welcome = self.store.fresh()?;
+            (Change::FinishStep { step, welcome }, Some(welcome))
+        } else {
+            (Change::Close { view }, heir)
+        };
+        if heir.is_none() {
+            self.followed(change)?;
+        } else if let Some(why) = self.store.followed(change)? {
             self.unwritten(&why);
         }
         if let Recalled::Kept(snapshot) = recalled {
             self.push_closed(*snapshot);
         }
         if let Some(terminal) = terminal {
+            self.ship_steps.remove(&terminal);
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
             self.idle_tracker.remove(terminal);
@@ -5988,7 +6085,9 @@ impl Layouts {
         why: &str,
     ) -> ReviveFailure {
         let unopened = match self.holding(terminal) {
-            Holding::Held => self.followed(Change::Unopen { terminal }),
+            Holding::Held => self
+                .followed(Change::Unopen { terminal })
+                .map_err(Failed::said),
             Holding::Unheld => Ok(()),
             Holding::Unkept(why) => Err(why),
         };
@@ -6663,7 +6762,7 @@ impl Layouts {
             if !keeps_restored && let Some(remade) = &mut known.remade {
                 remade.restored = None;
             }
-            if folder != *held.folder() {
+            if folder != *held.folder() && !self.ship_steps.contains(terminal) {
                 elsewhere.push(*terminal);
             }
             if folder != *held.folder() || runs != *held.runs() {
@@ -7357,7 +7456,8 @@ impl Layouts {
             let Some(spotted) = self.homes.spotted() else {
                 return;
             };
-            self.rehome(spotted);
+            let (terminal, folder, spot) = spotted.into_parts();
+            self.rehome(terminal, &folder, spot);
         }
         assert!(
             self.homes.is_idle(),
@@ -7365,15 +7465,17 @@ impl Layouts {
         );
     }
 
-    fn rehome(&mut self, spotted: Spotted) {
-        let (terminal, folder, spot) = spotted.into_parts();
+    fn rehome(&mut self, terminal: TerminalViewId, folder: &Dir, spot: Result<Spot, String>) {
+        if self.ship_steps.contains(&terminal) {
+            return;
+        }
         let Some(projects) = self.store.projects() else {
             return;
         };
         let Some((from, held)) = projects.holding_terminal(terminal.view()) else {
             return;
         };
-        if *held.folder() != folder {
+        if held.folder() != folder {
             return;
         }
         let stays = format!("terminal {terminal}, gone to {}, stays", folder.as_str());
@@ -9831,6 +9933,7 @@ mod tests {
             sleep_store: SleepStore::open(false).0,
             idle_tracker: IdleTracker::default(),
             flows: None,
+            ship_steps: BTreeSet::new(),
             pending_mux_lost: BTreeSet::new(),
             pending_flow_exits: BTreeMap::new(),
             pending_continues: BTreeMap::new(),
@@ -9899,9 +10002,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
-        let scratch = tempfile::tempdir().unwrap();
+    fn flow_layouts(scratch: &std::path::Path) -> (Layouts, Spot) {
         let wake = || mpsc::sync_channel(1).0;
         let core = core::start(core::Wakes {
             git: wake(),
@@ -9911,13 +10012,174 @@ mod tests {
         .unwrap();
         let (follower, _woken) = mpsc::sync_channel(1);
         let mut layouts = unkept_layouts(core.clone(), follower);
-        let (calls, _mux) = Calls::dry();
-        layouts.calls = calls;
-        layouts.store = projects::store_at(Ok(scratch.path().join("projects")), core);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
         let root = Dir::parse("/w").unwrap();
         let branch = Subfolder::parse("topic").unwrap();
         let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
         let spot = Spot::in_clone(root, listed, Some(branch));
+        (layouts, spot)
+    }
+
+    fn prepare_ship(layouts: &mut Layouts, spot: Spot) -> WorktreeId {
+        let prepare = Change::PrepareShip {
+            spot,
+            target: lune_domain::projects::ShipAt::Join,
+        };
+        let Some(Made::Worktree(worktree)) = layouts.store.change(prepare).unwrap() else {
+            panic!("the ship makes a worktree");
+        };
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(matches!(layout.views().next(), Some(View::Welcome(_))));
+        worktree
+    }
+
+    fn open_flow_view(
+        layouts: &mut Layouts,
+        worktree: WorktreeId,
+        open: FlowOpen,
+    ) -> (TerminalViewId, oneshot::Receiver<Result<ViewId, String>>) {
+        let before = layouts.store.revision();
+        let (answer, result) = oneshot::channel();
+        layouts.heard(Command::OpenNamedTerminal {
+            worktree,
+            name: "implement".to_owned(),
+            argv: Argv::bare(Harness::ClaudeCode),
+            env: MuxEnv::new(),
+            open,
+            answer,
+        });
+        assert_eq!(layouts.store.revision(), before.next());
+        let (&terminal, _) = layouts.awaiting.making.first_key_value().unwrap();
+        let (_, held) = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(terminal.view())
+            .unwrap();
+        assert_eq!(held.name().unwrap().as_str(), "implement");
+        (terminal, result)
+    }
+
+    #[test]
+    fn a_failed_first_step_restores_the_welcome_without_undo_history() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let worktree = prepare_ship(&mut layouts, spot);
+        let (terminal, mut result) = open_flow_view(&mut layouts, worktree, FlowOpen::Ship(None));
+        let active = layouts.layout(worktree).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.last_focus(), Some(terminal.view()));
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&terminal].call,
+            terminal,
+            key: Err("spawn failed".to_owned()),
+            at: Instant::now(),
+        });
+        assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        let Some(View::Welcome(welcome)) = layout.views().next() else {
+            panic!("a failed step leaves a welcome view");
+        };
+        assert_eq!(layout.last_focus(), Some(*welcome));
+        assert_ne!(*welcome, terminal.view());
+        assert!(layouts.closed_views.is_empty());
+        assert!(layouts.ship_steps.is_empty());
+    }
+
+    #[test]
+    fn reviews_and_takeovers_leave_a_lone_welcome_in_place() {
+        for open in [FlowOpen::Review(None), FlowOpen::TakeOver] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (mut layouts, spot) = flow_layouts(scratch.path());
+            let (calls, _mux) = Calls::dry();
+            layouts.calls = calls;
+            let worktree = prepare_ship(&mut layouts, spot);
+            let welcome = layouts.layout(worktree).unwrap().last_focus().unwrap();
+            let (terminal, mut result) = open_flow_view(&mut layouts, worktree, open);
+            assert!(layouts.ship_steps.is_empty());
+            let layout = layouts.layout(worktree).unwrap();
+            assert_eq!(layout.len(), 2);
+            assert!(layout.holds(welcome));
+            layouts.heard_answer(Answer::Made {
+                call: layouts.awaiting.making[&terminal].call,
+                terminal,
+                key: Err("spawn failed".to_owned()),
+                at: Instant::now(),
+            });
+            assert_eq!(result.try_recv().unwrap(), Err("spawn failed".to_owned()));
+            assert_eq!(
+                layouts.layout(worktree).unwrap().last_focus(),
+                Some(welcome)
+            );
+        }
+    }
+
+    #[test]
+    fn a_ship_step_stays_in_its_worktree_across_directory_changes_and_restart() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let worktree = prepare_ship(&mut layouts, spot);
+        let (terminal, mut result) = open_flow_view(&mut layouts, worktree, FlowOpen::Ship(None));
+        layouts.heard_answer(Answer::Made {
+            call: layouts.awaiting.making[&terminal].call,
+            terminal,
+            key: Ok(TerminalKey {
+                id: 1.try_into().unwrap(),
+                made: OwnMade::from_nanos(5),
+            }),
+            at: Instant::now(),
+        });
+        assert_eq!(result.try_recv().unwrap(), Ok(terminal.view()));
+
+        let other = Subfolder::parse("other").unwrap();
+        let listed = Listed::of(BTreeSet::from([other.clone()])).unwrap();
+        let target = Spot::in_clone(Dir::parse("/w").unwrap(), listed, Some(other));
+        let folder = target.place();
+        layouts
+            .changed(Change::Ran(vec![Ran {
+                terminal,
+                folder: folder.clone(),
+                runs: Runs::Shell,
+            }]))
+            .unwrap();
+        let check = |layouts: &mut Layouts| {
+            assert!(layouts.kept().unwrap().home(terminal, &target).is_some());
+            layouts.rehome(terminal, &folder, Ok(target.clone()));
+            assert_eq!(
+                layouts.layout(worktree).unwrap().last_focus(),
+                Some(terminal.view())
+            );
+        };
+        check(&mut layouts);
+        layouts.store.flush().unwrap();
+        drop(layouts);
+
+        let (mut restarted, _) = flow_layouts(scratch.path());
+        let saved = BTreeMap::from([(worktree, terminal.view())]);
+        restarted.ship_steps = held_ship_steps(restarted.kept().unwrap(), &saved);
+        check(&mut restarted);
+        let (calls, _mux) = Calls::dry();
+        restarted.calls = calls;
+        restarted.heard(Command::CloseFlowView(terminal.view()));
+        let (&call, _) = restarted.awaiting.closing.first_key_value().unwrap();
+        restarted.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(restarted.ship_steps.is_empty());
+        let layout = restarted.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 1);
+        assert!(matches!(layout.views().next(), Some(View::Welcome(_))));
+    }
+
+    #[test]
+    fn closing_a_worktree_while_its_flow_terminal_is_closing_spares_its_other_terminal() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, spot) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
         let folder = spot.place();
         let made = layouts
             .store
@@ -9983,6 +10245,98 @@ mod tests {
             .map(Terminal::id)
             .collect();
         assert_eq!(remaining, [original]);
+    }
+
+    fn sleeping_worktree(scratch: &Path) -> (Layouts, WorktreeId, ViewId) {
+        let wake = || mpsc::sync_channel(1).0;
+        let core = core::start(core::Wakes {
+            git: wake(),
+            github: wake(),
+            projects: wake(),
+        })
+        .unwrap();
+        let (follower, _woken) = mpsc::sync_channel(1);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(scratch.join("projects")), core);
+        layouts.sleep_store = SleepStore::in_memory();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(Dir::parse("/w").unwrap(), listed, Some(branch));
+        let made = layouts
+            .store
+            .change(Change::Start { spot, name: None })
+            .unwrap();
+        let Some(Made::Worktree(worktree)) = made else {
+            panic!("starting in a clone makes a worktree: {made:?}");
+        };
+        let view = layouts
+            .layout(worktree)
+            .unwrap()
+            .terminals()
+            .next()
+            .unwrap()
+            .id()
+            .view();
+        let asleep = Asleep {
+            harness: Harness::ClaudeCode,
+            topic: None,
+            since: ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        };
+        layouts.sleep_store.insert(view, asleep).unwrap();
+        (layouts, worktree, view)
+    }
+
+    #[test]
+    fn closing_the_last_sleeping_view_removes_only_its_worktree_trust() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let (mut layouts, worktree, view) = sleeping_worktree(home);
+        let config = home.join(".claude.json");
+        layouts.trust = crate::trust::TrustStore::for_test(
+            home.join("agy"),
+            home.join(".claude"),
+            config.clone(),
+            home.join("marker"),
+            None,
+        );
+        std::fs::write(&config, r#"{"projects":{"/w/topic":{},"/w/other":{}}}"#).unwrap();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Ok(Changing::Done(Outcome::Done))
+        ));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+        assert_eq!(kept["projects"], serde_json::json!({"/w/other": {}}));
+    }
+
+    #[test]
+    fn a_sleeping_view_cannot_leave_a_worktree_that_is_already_closing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, worktree, view) = sleeping_worktree(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        let (answer, mut result) = oneshot::channel();
+        layouts.heard(Command::Change {
+            change: Ask::CloseWorktree {
+                worktree,
+                seen: BTreeSet::from([view]),
+            },
+            answer,
+        });
+        let (&call, _) = layouts.awaiting.shutting.first_key_value().unwrap();
+        let revision = layouts.store.revision();
+        assert!(matches!(
+            layouts.close_view(CloseTarget::ViewById(view)),
+            Err(Failed::Stale(_))
+        ));
+        assert_eq!(layouts.store.revision(), revision);
+        assert!(layouts.sleep_store.contains(view));
+        layouts.heard_answer(Answer::Shut(call, Closed::All(vec![false])));
+        result.try_recv().unwrap().unwrap();
+        assert!(!layouts.sleep_store.contains(view));
+        assert!(layouts.kept().unwrap().find(worktree).is_none());
+        assert_eq!(layouts.closed_views.len(), 1);
     }
 
     #[test]

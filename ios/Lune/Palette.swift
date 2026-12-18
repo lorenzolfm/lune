@@ -59,7 +59,9 @@ struct MoonList<Content: View>: View {
 
     var body: some View {
         List {
-            Group { content }.listRowBackground(Palette.surface)
+            Group { content }
+                .listRowBackground(Palette.surface)
+                .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16))
         }
         .moonlit()
     }

@@ -46,6 +46,7 @@ use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
+use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
@@ -128,7 +129,6 @@ use crate::state;
 use crate::statusbar;
 use crate::subscriptions;
 use crate::talk;
-use crate::toasts;
 use crate::update;
 use crate::viewed::{
     self, Across, CursorStyle, DrawnTiles, Heeded, Placing, Viewed, VisualExit, VisualKeyed,
@@ -138,6 +138,8 @@ use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 use luned::flows::review_store::SavedReview;
+#[cfg(test)]
+use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
     Worktree {
@@ -2458,6 +2460,12 @@ enum MakeWorktree {
     Clone {
         on: Machine,
         repository: NameWithOwner,
+        opens: Opens,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
+        opens: Opens,
     },
     Pulled {
         menu: MenuId,
@@ -2490,6 +2498,7 @@ impl MakeWorktree {
             | MakeWorktree::At { .. }
             | MakeWorktree::BranchedAt { .. }
             | MakeWorktree::Clone { .. }
+            | MakeWorktree::New { .. }
             | MakeWorktree::Talk { .. } => None,
             MakeWorktree::Pulled { menu, .. } | MakeWorktree::AndStartFlow { menu, .. } => {
                 Some(*menu)
@@ -3155,6 +3164,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             unkept,
             colours: answers.colours,
             theme: luned::theme::load(),
+            keys: luned::keys::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
             desktop: Desktop::start(&events, luned.clone()),
@@ -3367,6 +3377,7 @@ struct Arriving {
     unkept: Option<String>,
     colours: Colours,
     theme: luned::theme::Setting,
+    keys: luned::keys::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
@@ -4722,7 +4733,7 @@ impl Runner {
         self.keep_change(slot.run(move || {
             let asked = || match &act {
                 Act::View(view) => worktrees::closed_view(&luned, &on, view.key()),
-                Act::NonTerminal(view) => worktrees::closed_non_terminal(&luned, &on, *view),
+                Act::ViewById(view) => worktrees::closed_view_by_id(&luned, &on, *view),
                 Act::Worktree { worktree, seen, .. } => {
                     worktrees::closed(&luned, &on, *worktree, seen)
                 }
@@ -4805,10 +4816,21 @@ impl Runner {
                     });
                     Made::Worktree { on, made }
                 }
-                MakeWorktree::Clone { on, repository } => {
+                MakeWorktree::Clone {
+                    on,
+                    repository,
+                    opens,
+                } => {
                     let said = |unchanged| worktrees::said_unmade(unchanged, "worktree");
                     let made = unmade_caught(MAKE_PANICKED, said, || {
-                        worktrees::cloned(&luned, &on, &repository)
+                        worktrees::cloned(&luned, &on, &repository, &opens)
+                    });
+                    Made::Worktree { on, made }
+                }
+                MakeWorktree::New { on, folder, opens } => {
+                    let said = |unchanged| worktrees::said_unmade(unchanged, "project");
+                    let made = unmade_caught(MAKE_PANICKED, said, || {
+                        worktrees::made_new(&luned, &on, &folder, &opens)
                     });
                     Made::Worktree { on, made }
                 }
@@ -4851,7 +4873,14 @@ impl Runner {
                 } => {
                     let said = |unchanged| worktrees::said_unopened(unchanged, &cwd, &name);
                     let made = unmade_caught(PULL_PANICKED, said, || {
-                        let pulled = worktrees::pulled(&luned, &on, &cwd, &name, None)?;
+                        let pulled = match start {
+                            FlowStart::Ship { .. } => {
+                                worktrees::pull_ship(&luned, &on, &cwd, &name)?
+                            }
+                            FlowStart::Review { .. } => {
+                                worktrees::pulled(&luned, &on, &cwd, &name, None)?
+                            }
+                        };
                         let worktree = match &pulled {
                             worktrees::Pulled::Went(worktree)
                             | worktrees::Pulled::Opened { worktree, .. }
@@ -5347,6 +5376,7 @@ impl App {
             unkept,
             colours,
             theme,
+            keys,
             releases,
             graphics,
             desktop,
@@ -5397,6 +5427,10 @@ impl App {
         }
         app.appearance = moonlight::Appearance::of_env(theme.chosen());
         if let Some(why) = theme.warning() {
+            app.sidebar.notify(Level::Warn, why.to_owned());
+        }
+        app.sidebar.set_single_key_shortcuts(keys.mode());
+        if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
         let mut watching = Vec::new();
@@ -7361,7 +7395,9 @@ impl App {
     fn home_focus(&self) -> home::Focus {
         match self.holder() {
             Holder::Terminal(ViewMode::Insert) => home::Focus::Insert,
-            Holder::Terminal(ViewMode::Normal) => home::Focus::Normal,
+            Holder::Terminal(ViewMode::Normal) => {
+                home::Focus::Normal(self.sidebar.single_key_shortcuts())
+            }
             Holder::Sidebar(_) | Holder::Log(_) | Holder::DiffPanel(_) | Holder::Box(_) => {
                 home::Focus::Unfocused
             }
@@ -8508,12 +8544,14 @@ impl App {
                         || right.focused_sleeping().is_some()
                 }) || matches!(self.pane.right(), Some(Right::Making(_)))
                 {
-                    if key.modifiers.is_empty() && key.code == KeyCode::Char(flash::KEY) {
+                    if self.single_key_matches(key.modifiers, false)
+                        && key.code == KeyCode::Char(flash::KEY)
+                    {
                         self.open_flash(now.system);
                         return true;
                     }
                     if self.viewed().is_some_and(Viewed::showing_dashboard)
-                        && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.single_key_matches(key.modifiers, true)
                         && key.code == KeyCode::Char(menu::ALL_KEYS)
                     {
                         self.open_all_keys(now.system);
@@ -8521,24 +8559,37 @@ impl App {
                     }
                     return self.key_to_session(&pressed, now.system) | dirty;
                 }
-                if key.modifiers.is_empty() {
-                    match key.code {
-                        KeyCode::Char('i' | 'a') | KeyCode::Enter
-                            if press_kind == PressKind::Press =>
-                        {
-                            self.enter_insert(now.system);
-                            return true;
+                if press_kind == PressKind::Press {
+                    if key.modifiers.is_empty() && key.code == KeyCode::Enter {
+                        self.enter_insert(now.system);
+                        return true;
+                    }
+                    if self.single_key_matches(key.modifiers, false) {
+                        match key.code {
+                            KeyCode::Char('i' | 'a') => {
+                                self.enter_insert(now.system);
+                                return true;
+                            }
+                            KeyCode::Char(flash::KEY) => {
+                                self.open_flash(now.system);
+                                return true;
+                            }
+                            _ => {}
                         }
-                        KeyCode::Char(flash::KEY) if press_kind == PressKind::Press => {
-                            self.open_flash(now.system);
-                            return true;
-                        }
-                        _ => {}
                     }
                 }
                 self.visual_key(key) | dirty
             }
         }
+    }
+
+    fn single_key_matches(&self, modifiers: KeyModifiers, allow_shift: bool) -> bool {
+        let mods = if allow_shift {
+            modifiers.difference(KeyModifiers::SHIFT)
+        } else {
+            modifiers
+        };
+        menu::shortcut_modifiers(self.sidebar.single_key_shortcuts()) == Some(mods)
     }
 
     #[must_use]
@@ -12320,6 +12371,7 @@ impl App {
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
+                    opens: self.first_agent(),
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12332,6 +12384,23 @@ impl App {
                             repository.name_with_owner(),
                             repository.target()
                         ),
+                    };
+                    self.sidebar.notify(Level::Info, notice);
+                }
+                self.give(self.pane.side().session(ViewMode::Insert), None, wall);
+            }
+            Picked::New { on, folder } => {
+                let target = folder.target();
+                if self.make_worktree(MakeWorktree::New {
+                    on: on.clone(),
+                    folder,
+                    opens: self.first_agent(),
+                }) {
+                    let notice = match &on {
+                        Machine::Local => format!("making {target}"),
+                        Machine::Remote(destination) => {
+                            format!("making {target} on {destination}")
+                        }
                     };
                     self.sidebar.notify(Level::Info, notice);
                 }
@@ -12397,6 +12466,10 @@ impl App {
             }
             Picked::Issue(repository) => self.open_issue(repository, wall),
         }
+    }
+
+    fn first_agent(&self) -> Opens {
+        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
     }
 
     fn converse(&mut self) {
@@ -13630,6 +13703,15 @@ impl App {
                 self.go_worktree(&on, worktree, None, now);
                 true
             }
+            Heeded::CloseSleeping(view) => {
+                let Some(right) = self.viewed() else {
+                    return false;
+                };
+                let on = right.machine().clone();
+                let ticket = self.sidebar.ticket();
+                self.project_act(on, Act::ViewById(view), ticket);
+                true
+            }
             Heeded::Note(note) => {
                 self.sidebar.notify(Level::Error, note);
                 true
@@ -14460,7 +14542,6 @@ impl App {
         if let Some(open) = &mut self.diff_panel {
             open.panel.draw(buffer, diff_area);
         }
-        toasts::draw(buffer, right, self.sidebar.notices().toasts());
         let beside = match &mut self.log {
             Some(open) => {
                 cadence.merge(
@@ -15164,6 +15245,7 @@ mod tests {
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             releases: false,
             graphics: Graphics::Plain,
             desktop: Desktop::unserved(&events),
@@ -19027,11 +19109,16 @@ mod tests {
     }
 
     #[test]
-    fn notices_toast_over_the_views_top_right_corner_and_fade_by_level() {
+    fn notices_render_in_the_status_bar_and_fade_by_level() {
         let (mut terminal, _written) = test_terminal(100, 24);
         let (mut app, _inbox, _state) = test_app(100, 24);
         let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
+        app.open_diff_panel(Machine::Local, WorktreeId::of(100).unwrap(), now.system);
+        let layout = app.layout();
+        assert!(!layout.views.is_empty());
+        assert!(!layout.diff.is_empty());
+        let baseline = painted_buffer(&mut app, 100, 24, now);
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
         noticed_at(
             &mut app,
@@ -19040,31 +19127,39 @@ mod tests {
             "nothing needs you",
             now,
         );
-        let (sidebar, right, _) = app.areas();
+        assert_eq!(app.layout(), layout);
 
         let buffer = painted_buffer(&mut app, 100, 24, now);
-        let (info_x, info_y) = find_text(&buffer, "─ info ");
-        let (error_x, error_y) = find_text(&buffer, "─ error ");
-        assert_eq!(info_y, right.y, "the newest toast is on top");
-        assert!(error_y > info_y, "older toasts stack below");
-        let (said_x, _) = find_text(&buffer, "width: denied");
-        assert!(said_x > sidebar.right(), "no notice shows in the sidebar");
-        assert!(
-            info_x > right.x + right.width / 2 && error_x > right.x + right.width / 2,
-            "toasts sit in the right half of the views"
+        let (info_x, info_y) = find_text(&buffer, "info nothing needs you +1 more");
+        assert_eq!(info_y, layout.bar.y, "notices dock in the status bar");
+        assert_eq!(
+            buffer[(info_x, info_y)].fg,
+            Level::Info.colour(),
+            "notice level uses its severity colour"
         );
+        for area in [layout.views, layout.diff] {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    assert_eq!(
+                        buffer[(x, y)],
+                        baseline[(x, y)],
+                        "notice overwrote ({x}, {y})"
+                    );
+                }
+            }
+        }
 
         app.tick(now + Level::Info.shows() - Duration::from_millis(1));
         let text = painted_text(&painted_buffer(&mut app, 100, 24, now)).join("\n");
         assert!(text.contains("nothing needs you"), "{text}");
         let faded = now + Level::Info.shows();
         app.tick(faded);
-        let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
+        let after_info = painted_buffer(&mut app, 100, 24, faded);
+        let text = painted_text(&after_info).join("\n");
         assert!(!text.contains("nothing needs you"), "info fades: {text}");
-        assert!(
-            text.contains("width: denied"),
-            "an error shows longer: {text}"
-        );
+        let (error_x, error_y) = find_text(&after_info, "error width: denied");
+        assert_eq!(error_y, layout.bar.y, "error notice stays in status bar");
+        assert_eq!(after_info[(error_x, error_y)].fg, Level::Error.colour());
         let faded = now + Level::Error.shows();
         app.tick(faded);
         let text = painted_text(&painted_buffer(&mut app, 100, 24, faded)).join("\n");
@@ -19180,7 +19275,7 @@ mod tests {
         assert!(app.log.is_none(), "no log opens where it cannot show");
         assert_eq!(newest(&app), Some((Level::Info, LOG_NO_ROOM.to_owned())));
         let text = painted_text(&painted_buffer(&mut app, 40, 24, now)).join("\n");
-        assert!(text.contains("─ info "), "the toast says why: {text}");
+        assert!(text.contains("info log:"), "the notice says why: {text}");
     }
 
     #[test]
@@ -19263,6 +19358,7 @@ mod tests {
                         notice_dismissed: false,
                     },
                 )),
+                effort: None,
                 step_limits: None,
                 landing: false,
                 since_secs: None,
@@ -30836,6 +30932,245 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(
             blank_msg.as_str(),
             "flow queued, it starts once a running flow ends"
+        );
+    }
+
+    #[test]
+    fn alt_sidebar_shortcuts_cover_every_action_without_shadowing_voice_or_navigation() {
+        use crate::menu::{BareKey, Top};
+
+        let mut reached = Vec::new();
+        for c in '!'..='~' {
+            let code = KeyCode::Char(c);
+            let plain = KeyEvent::from(code);
+            for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                assert_eq!(BareKey::shortcut(&plain, mode), None, "{mode:?} {c}");
+            }
+            let alt = KeyEvent::new(code, KeyModifiers::ALT);
+            if let Some(shortcut) = BareKey::shortcut(&alt, SingleKeyShortcuts::Alt) {
+                let chord = (alt.code, alt.modifiers);
+                assert_ne!(chord, aloud::KEY);
+                assert_ne!(chord, dictation::KEY);
+                assert!(normal_always_chord(chord).is_none(), "{c}");
+                assert!(normal_nav_chord(chord).is_none(), "{c}");
+                assert!(!reached.contains(&shortcut.code()), "{c}");
+                reached.push(shortcut.code());
+            }
+        }
+        for c in ('!'..='~').filter(|&c| Top::of(c).is_some()) {
+            assert!(reached.contains(&KeyCode::Char(c)), "unreachable {c}");
+        }
+
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
+        assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn single_key_shortcuts_disabled_suppresses_bare_normal_shortcuts_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(
+                app.mode(),
+                statusbar::Mode::Normal,
+                "bare {c} does not leave Normal mode when disabled"
+            );
+            assert!(
+                app.sidebar.flash().is_none(),
+                "bare {c} does not open flash when disabled"
+            );
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert_eq!(
+            app.mode(),
+            statusbar::Mode::Insert,
+            "Enter still enters Insert mode when disabled"
+        );
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(
+            app.sidebar.floating().is_some(),
+            "Space leader still opens floating menu when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.sidebar.floating().is_none());
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            crate::actions::PALETTE.0,
+            crate::actions::PALETTE.1,
+            now,
+        );
+        assert!(
+            matches!(app.over, Some(Over::Picker(_))),
+            "Super+k command palette still opens when disabled"
+        );
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            now,
+        );
+        assert!(app.over.is_none());
+    }
+
+    #[test]
+    fn single_key_shortcuts_alt_requires_alt_modifier_in_host() {
+        let (mut terminal, _written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(three_worktree_host())), now);
+        let main_worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, main_worktree, None, now.system);
+        let shown = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown,
+                luned::Heard::Laid {
+                    laid: terminal_laid_for(100, &[(1, 1)], 1),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            now,
+        );
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+
+        for c in ['i', 'a', 's'] {
+            press_key(
+                &mut app,
+                &mut terminal,
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                now,
+            );
+            assert_eq!(app.mode(), statusbar::Mode::Normal);
+            assert!(app.sidebar.flash().is_none());
+        }
+
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('i'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+i enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('a'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert_eq!(app.mode(), statusbar::Mode::Insert, "Alt+a enters Insert");
+
+        app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
+        press_key(
+            &mut app,
+            &mut terminal,
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+            now,
+        );
+        assert!(app.sidebar.flash().is_some(), "Alt+s opens flash");
+    }
+
+    #[test]
+    fn invalid_keys_setting_warns_and_keeps_single_key_shortcuts_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            folder: Ok(dir.path().to_owned()),
+            dir: dir.path().to_owned(),
+            columns: 120,
+            rows: 40,
+        };
+        let (events, _inbox) = events();
+        let arriving = Arriving {
+            start: None,
+            runs_in: None,
+            news: News::within(dir.path()),
+            unkept: None,
+            colours: Colours::default(),
+            theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
+            releases: false,
+            graphics: Graphics::Plain,
+            desktop: Desktop::unserved(&events),
+        };
+        let state_folder = state::Folder::at(state.path().to_owned());
+        let (app, _runtime) = App::opened(launch, &state_folder, arriving, events);
+        assert_eq!(
+            app.sidebar.single_key_shortcuts(),
+            SingleKeyShortcuts::Enabled
+        );
+        assert!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|notice| notice.level() == Level::Warn
+                    && notice.text().contains("single_key_shortcuts")),
+            "invalid [keys] config surfaces a warning notice"
         );
     }
 }
