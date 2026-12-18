@@ -179,7 +179,7 @@ pub struct ContextLine {
 
 impl ContextLine {
     #[must_use]
-    pub fn syntax(&self, language: Language) -> &[TokenSpan] {
+    pub(crate) fn syntax(&self, language: Language) -> &[TokenSpan] {
         self.syntax
             .get_or_init(|| highlight_line(&self.text, language))
             .as_slice()
@@ -210,7 +210,7 @@ pub struct ChangedLine {
 
 impl ChangedLine {
     #[must_use]
-    pub fn syntax(&self, language: Language) -> &[TokenSpan] {
+    pub(crate) fn syntax(&self, language: Language) -> &[TokenSpan] {
         self.syntax
             .get_or_init(|| highlight_line(&self.text, language))
             .as_slice()
