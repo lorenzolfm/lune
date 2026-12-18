@@ -138,6 +138,7 @@ use crate::voiced::{self, Voiced};
 use crate::width::Width;
 use crate::worktrees::{self, Arrival, Landing};
 use luned::flows::review_store::SavedReview;
+#[cfg(test)]
 use luned::keys::SingleKeyShortcuts;
 
 pub enum Made {
@@ -3036,7 +3037,6 @@ pub struct App {
     pacing: Pacing,
     colours: Colours,
     appearance: moonlight::Appearance,
-    single_key_shortcuts: SingleKeyShortcuts,
     briefs: Option<BriefId>,
     asks: Option<AskId>,
     ask_turns: Option<ask::TurnId>,
@@ -5301,7 +5301,6 @@ impl App {
             pacing: Pacing::default(),
             colours,
             appearance: moonlight::Appearance::default(),
-            single_key_shortcuts: SingleKeyShortcuts::Enabled,
             briefs: None,
             asks: None,
             ask_turns: None,
@@ -5430,7 +5429,6 @@ impl App {
         if let Some(why) = theme.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
-        app.single_key_shortcuts = keys.mode();
         app.sidebar.set_single_key_shortcuts(keys.mode());
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
@@ -7397,7 +7395,9 @@ impl App {
     fn home_focus(&self) -> home::Focus {
         match self.holder() {
             Holder::Terminal(ViewMode::Insert) => home::Focus::Insert,
-            Holder::Terminal(ViewMode::Normal) => home::Focus::Normal,
+            Holder::Terminal(ViewMode::Normal) => {
+                home::Focus::Normal(self.sidebar.single_key_shortcuts())
+            }
             Holder::Sidebar(_) | Holder::Log(_) | Holder::DiffPanel(_) | Holder::Box(_) => {
                 home::Focus::Unfocused
             }
@@ -8589,11 +8589,7 @@ impl App {
         } else {
             modifiers
         };
-        match self.single_key_shortcuts {
-            SingleKeyShortcuts::Enabled => mods.is_empty(),
-            SingleKeyShortcuts::Disabled => false,
-            SingleKeyShortcuts::Alt => mods == KeyModifiers::ALT,
-        }
+        menu::shortcut_modifiers(self.sidebar.single_key_shortcuts()) == Some(mods)
     }
 
     #[must_use]
@@ -19118,6 +19114,10 @@ mod tests {
         let (mut app, _inbox, _state) = test_app(100, 24);
         let logged = app.sidebar.notices().log().len();
         let now = Moment::now();
+        app.open_diff_panel(Machine::Local, WorktreeId::of(100).unwrap(), now.system);
+        let layout = app.layout();
+        assert!(!layout.views.is_empty());
+        assert!(!layout.diff.is_empty());
         let baseline = painted_buffer(&mut app, 100, 24, now);
         noticed_at(&mut app, &mut terminal, Level::Error, "width: denied", now);
         noticed_at(
@@ -19127,7 +19127,7 @@ mod tests {
             "nothing needs you",
             now,
         );
-        let layout = app.layout();
+        assert_eq!(app.layout(), layout);
 
         let buffer = painted_buffer(&mut app, 100, 24, now);
         let (info_x, info_y) = find_text(&buffer, "info nothing needs you +1 more");
@@ -19137,22 +19137,15 @@ mod tests {
             Level::Info.colour(),
             "notice level uses its severity colour"
         );
-        for y in layout.views.y..layout.views.bottom() {
-            for x in layout.views.x..layout.views.right() {
-                assert_eq!(
-                    buffer[(x, y)],
-                    baseline[(x, y)],
-                    "views cell ({x}, {y}) is not overwritten by notices"
-                );
-            }
-        }
-        for y in layout.diff.y..layout.diff.bottom() {
-            for x in layout.diff.x..layout.diff.right() {
-                assert_eq!(
-                    buffer[(x, y)],
-                    baseline[(x, y)],
-                    "diff cell ({x}, {y}) is not overwritten by notices"
-                );
+        for area in [layout.views, layout.diff] {
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    assert_eq!(
+                        buffer[(x, y)],
+                        baseline[(x, y)],
+                        "notice overwrote ({x}, {y})"
+                    );
+                }
             }
         }
 
@@ -30943,6 +30936,44 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn alt_sidebar_shortcuts_cover_every_action_without_shadowing_voice_or_navigation() {
+        use crate::menu::{BareKey, Top};
+
+        let mut reached = Vec::new();
+        for c in '!'..='~' {
+            let code = KeyCode::Char(c);
+            let plain = KeyEvent::from(code);
+            for mode in [SingleKeyShortcuts::Disabled, SingleKeyShortcuts::Alt] {
+                assert_eq!(BareKey::shortcut(&plain, mode), None, "{mode:?} {c}");
+            }
+            let alt = KeyEvent::new(code, KeyModifiers::ALT);
+            if let Some(shortcut) = BareKey::shortcut(&alt, SingleKeyShortcuts::Alt) {
+                let chord = (alt.code, alt.modifiers);
+                assert_ne!(chord, aloud::KEY);
+                assert_ne!(chord, dictation::KEY);
+                assert!(normal_always_chord(chord).is_none(), "{c}");
+                assert!(normal_nav_chord(chord).is_none(), "{c}");
+                assert!(!reached.contains(&shortcut.code()), "{c}");
+                reached.push(shortcut.code());
+            }
+        }
+        for c in ('!'..='~').filter(|&c| Top::of(c).is_some()) {
+            assert!(reached.contains(&KeyCode::Char(c)), "unreachable {c}");
+        }
+
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
+        assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
+        assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
     fn single_key_shortcuts_disabled_suppresses_bare_normal_shortcuts_in_host() {
         let (mut terminal, _written) = test_terminal(120, 24);
         let (mut app, _inbox, _state) = test_app(120, 24);
@@ -30961,7 +30992,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             now,
         );
-        app.single_key_shortcuts = SingleKeyShortcuts::Disabled;
         app.sidebar
             .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
@@ -31059,7 +31089,6 @@ diff --git a/src/lib.rs b/src/lib.rs
             ),
             now,
         );
-        app.single_key_shortcuts = SingleKeyShortcuts::Alt;
         app.sidebar
             .set_single_key_shortcuts(SingleKeyShortcuts::Alt);
         app.give(SplitSide::Session(ViewMode::Normal), None, now.system);
@@ -31131,7 +31160,10 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         let state_folder = state::Folder::at(state.path().to_owned());
         let (app, _runtime) = App::opened(launch, &state_folder, arriving, events);
-        assert_eq!(app.single_key_shortcuts, SingleKeyShortcuts::Enabled);
+        assert_eq!(
+            app.sidebar.single_key_shortcuts(),
+            SingleKeyShortcuts::Enabled
+        );
         assert!(
             app.sidebar
                 .notices()

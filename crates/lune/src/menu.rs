@@ -746,7 +746,53 @@ pub(crate) struct BareKey {
     kind: KeyEventKind,
 }
 
+pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifiers> {
+    match mode {
+        SingleKeyShortcuts::Enabled => Some(KeyModifiers::NONE),
+        SingleKeyShortcuts::Disabled => None,
+        SingleKeyShortcuts::Alt => Some(KeyModifiers::ALT),
+    }
+}
+
+const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
+
 impl BareKey {
+    pub(crate) fn shortcut(key: &KeyEvent, mode: SingleKeyShortcuts) -> Option<Self> {
+        if matches!(key.code, KeyCode::Modifier(_)) || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let KeyCode::Char(mut character) = key.code else {
+            return Self::parse(key);
+        };
+        if character == SIDEBAR_MENU {
+            return Self::parse(key);
+        }
+        let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+        if modifiers != shortcut_modifiers(mode)? {
+            return None;
+        }
+        if mode == SingleKeyShortcuts::Alt {
+            for (plain, alternate) in ALT_REMAPS {
+                if character == plain {
+                    return None;
+                }
+                if character == alternate {
+                    character = plain;
+                    break;
+                }
+            }
+            Top::of(character)?;
+        }
+        Some(Self {
+            code: KeyCode::Char(character),
+            kind: key.kind,
+        })
+    }
+
+    pub(crate) fn is_repeat(self) -> bool {
+        self.kind == KeyEventKind::Repeat
+    }
+
     #[must_use]
     pub(crate) const fn parse(key: &KeyEvent) -> Option<Self> {
         if bare(key) {
@@ -5979,13 +6025,22 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
-pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<KeyEvent>) {
+pub fn sidebar_hint(
+    width: usize,
+    showing: Showing,
+    mode: SingleKeyShortcuts,
+) -> (Line<'static>, Spots<KeyEvent>) {
+    let (search, help) = match mode {
+        SingleKeyShortcuts::Enabled => (("/", " search", " find"), ("?", " keys", " keys")),
+        SingleKeyShortcuts::Alt => (("Alt /", " search", " find"), ("Alt ?", " keys", " keys")),
+        SingleKeyShortcuts::Disabled => (("Find", "", ""), ("Keys", "", "")),
+    };
     let navigate = match showing {
         Showing::Work => (
             KeyCode::Char(Command::Search.key()),
-            "/",
-            " search",
-            " find",
+            search.0,
+            search.1,
+            search.2,
         ),
         Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
             (KeyCode::Tab, "Tab", " next", " next")
@@ -5994,7 +6049,7 @@ pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<Key
     let items = [
         (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
         navigate,
-        (KeyCode::Char(ALL_KEYS), "?", " keys", " keys"),
+        (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2),
     ];
     const {
         assert!(SIDEBAR_MENU == ' ');
@@ -6065,9 +6120,20 @@ pub fn shortcuts(
     keys: &[(Label, &str)],
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
+    chord_pending: bool,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let inner = width.saturating_sub(1);
-    let spelled: Vec<String> = keys.iter().map(|(label, _)| label.to_string()).collect();
+    let spelled: Vec<String> = keys
+        .iter()
+        .map(|(label, _)| {
+            if chord_pending {
+                label.to_string()
+            } else {
+                single_key_label(*label, mode)
+            }
+        })
+        .collect();
     let column = spelled
         .iter()
         .map(|spelled| spelled.width())
@@ -6076,7 +6142,7 @@ pub fn shortcuts(
     let rows = keys.iter().zip(&spelled).map(|((label, does), spelled)| {
         (keys_line_of(spelled, column, does, inner), label.pressed())
     });
-    fitted(title, rows.collect(), width, room)
+    fitted(title, rows.collect(), width, room, mode)
 }
 
 fn fitted(
@@ -6084,6 +6150,7 @@ fn fitted(
     rows: Vec<(Line<'static>, Option<KeyEvent>)>,
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let mut lines = Vec::with_capacity(room);
     let mut spots = Spots::default();
@@ -6111,7 +6178,13 @@ fn fitted(
             0..width,
             KeyEvent::from(KeyCode::Char(ALL_KEYS)),
         );
-        lines.push(all_keys_line(width.saturating_sub(1)));
+        let help = single_key_label(Label::char(ALL_KEYS), mode);
+        lines.push(keys_line_of(
+            &help,
+            help.width(),
+            ALL_KEYS_DOES,
+            width.saturating_sub(1),
+        ));
     }
     (lines, spots)
 }
@@ -6208,7 +6281,11 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
             SingleKeyShortcuts::Disabled,
         ) => "off".to_owned(),
         (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
-            format!("Alt {c}")
+            let key = ALT_REMAPS
+                .into_iter()
+                .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
+                .unwrap_or(c);
+            format!("Alt {key}")
         }
         (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
             format!("Alt {first} / Alt {second}")
@@ -6217,14 +6294,6 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
             format!("Alt {first} {second}")
         }
         _ => label.to_string(),
-    }
-}
-
-fn single_char_key(key: char, keys: SingleKeyShortcuts) -> String {
-    match keys {
-        SingleKeyShortcuts::Enabled => key.to_string(),
-        SingleKeyShortcuts::Disabled => "off".to_owned(),
-        SingleKeyShortcuts::Alt => format!("Alt {key}"),
     }
 }
 
@@ -6290,7 +6359,7 @@ impl AllKeys {
         let review = named(&REVIEW_KEYS);
         let dashboard = named(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
-            keys: single_char_key(command.key(), keys),
+            keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
         });
         let mut commands = Vec::new();
@@ -7351,6 +7420,8 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
+        let sidebar_hint =
+            |width, showing| sidebar_hint(width, showing, SingleKeyShortcuts::Enabled);
         let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
         let hint = hint.to_string();
         let tab = hint.find("Tab next").unwrap();
@@ -11169,7 +11240,8 @@ mod tests {
         assert!(alt.contains("Alt x"), "{alt}");
         assert!(alt.contains("Alt D"), "{alt}");
         assert!(alt.contains("Alt s"), "{alt}");
-        assert!(alt.contains("Alt p"), "{alt}");
+        assert!(alt.contains("Alt f"), "{alt}");
+        assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
     }

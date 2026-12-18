@@ -66,13 +66,10 @@ pub fn load_from(path: Option<PathBuf>) -> Setting {
 
 #[must_use]
 pub fn parse_config_toml(text: &str) -> Setting {
-    let root = match text.parse::<toml::Table>() {
-        Ok(table) => table,
-        Err(error) => {
-            return Setting::invalid(format!(
-                "lune keeps single-key shortcuts enabled: config.toml is not valid TOML: {error}"
-            ));
-        }
+    let Ok(root) = text.parse::<toml::Table>() else {
+        return Setting::invalid(
+            "lune keeps single-key shortcuts enabled: config.toml is not valid TOML".to_owned(),
+        );
     };
     let Some(keys_val) = root.get("keys") else {
         return Setting::Read(SingleKeyShortcuts::Enabled);
@@ -83,32 +80,26 @@ pub fn parse_config_toml(text: &str) -> Setting {
         );
     };
 
-    let mut mode = SingleKeyShortcuts::Enabled;
-    for (key, value) in keys {
-        match key.as_str() {
-            "single_key_shortcuts" => {
-                let named = value
-                    .as_str()
-                    .and_then(|name| NAMES.iter().find(|(known, _)| *known == name));
-                if let Some((_, chosen)) = named {
-                    mode = *chosen;
-                } else {
-                    let known: Vec<&str> = NAMES.iter().map(|(name, _)| *name).collect();
-                    return Setting::invalid(format!(
-                        "lune keeps single-key shortcuts enabled: keys.single_key_shortcuts must be one of {}, not {value}",
-                        known.join(", ")
-                    ));
-                }
-            }
-            other => {
-                return Setting::invalid(format!(
-                    "lune keeps single-key shortcuts enabled: unknown setting keys.{other}"
-                ));
-            }
+    if let Some(other) = keys
+        .keys()
+        .find(|key| key.as_str() != "single_key_shortcuts")
+    {
+        return Setting::invalid(format!(
+            "lune keeps single-key shortcuts enabled: unknown setting keys.{other}"
+        ));
+    }
+    let Some(value) = keys.get("single_key_shortcuts") else {
+        return Setting::Read(SingleKeyShortcuts::Enabled);
+    };
+    for (name, mode) in NAMES {
+        if value.as_str() == Some(name) {
+            return Setting::Read(mode);
         }
     }
-
-    Setting::Read(mode)
+    let known = NAMES.map(|(name, _)| name).join(", ");
+    Setting::invalid(format!(
+        "lune keeps single-key shortcuts enabled: keys.single_key_shortcuts must be one of {known}"
+    ))
 }
 
 #[cfg(test)]
@@ -180,6 +171,19 @@ mod tests {
         let broken = parse_config_toml("[keys]\nsingle_key_shortcuts = \n");
         assert_eq!(broken.mode(), SingleKeyShortcuts::Enabled);
         assert!(broken.warning().is_some_and(|why| why.contains("TOML")));
+    }
+
+    #[test]
+    fn warnings_do_not_copy_configuration_values_into_the_log() {
+        for text in [
+            "[keys]\nsingle_key_shortcuts = { account = 'private' }",
+            "[keys]\nsingle_key_shortcuts = 'private",
+        ] {
+            let setting = parse_config_toml(text);
+            let warning = setting.warning().expect("invalid setting warns");
+            assert!(!warning.contains("private"));
+            assert_eq!(setting.mode(), SingleKeyShortcuts::Enabled);
+        }
     }
 
     #[test]

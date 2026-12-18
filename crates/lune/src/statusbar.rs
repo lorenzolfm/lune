@@ -27,7 +27,7 @@ use crate::icons;
 use crate::indicators::{self, PullRequestState};
 use crate::menu;
 use crate::moonlight;
-use crate::notices::Level;
+use crate::notices::{Level, Notices};
 use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
@@ -293,9 +293,24 @@ impl ForwardBadge {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeInfo {
-    pub level: Level,
-    pub text: String,
-    pub more: usize,
+    level: Level,
+    text: String,
+    more: usize,
+}
+
+impl NoticeInfo {
+    pub fn newest(notices: &Notices) -> Option<Self> {
+        let mut active = notices.toasts();
+        let newest = active.next()?;
+        let text = newest.text().replace(char::is_control, " ");
+        assert!(text.len() <= crate::notices::TEXT_MAX);
+        assert!(active.len() < crate::notices::TOASTS_MAX);
+        Some(Self {
+            level: newest.level(),
+            text,
+            more: active.len(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -441,7 +456,6 @@ impl FitTier {
 enum FitPolicy {
     Tier(FitTier),
     CutLabel { room: usize },
-    CutNotice { room: usize },
 }
 
 impl FitPolicy {
@@ -449,14 +463,6 @@ impl FitPolicy {
         match self {
             Self::Tier(tier) => tier,
             Self::CutLabel { .. } => FitTier::TIGHTEST_WHOLE,
-            Self::CutNotice { .. } => FitTier::Minimal,
-        }
-    }
-
-    const fn notice_room(self) -> Option<usize> {
-        match self {
-            Self::CutNotice { room } => Some(room),
-            Self::Tier(_) | Self::CutLabel { .. } => None,
         }
     }
 }
@@ -579,6 +585,14 @@ struct Built {
 }
 
 impl Built {
+    fn notice_gap(&self) -> usize {
+        if self.right_width > 0 {
+            SEP.width()
+        } else {
+            usize::from(self.left_width > 0)
+        }
+    }
+
     fn needed_width(&self) -> usize {
         if self.left_width > 0 && self.right_width > 0 {
             self.left_width + 1 + self.right_width
@@ -683,10 +697,46 @@ pub fn draw(
 }
 
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
+    let Some(notice) = &snapshot.notice else {
+        return fit_segments(snapshot, inner, spinner_frame, wall, 0);
+    };
+    let more = if notice.more > 0 {
+        format!(" +{} more", notice.more)
+    } else {
+        String::new()
+    };
+    let width = notice.level.name().width() + 1 + cells(&notice.text) + more.width();
+    let mut built = fit_segments(snapshot, inner, spinner_frame, wall, width);
+    let room = inner.saturating_sub(built.needed_width() + built.notice_gap());
+    if room >= notice.level.name().width() {
+        let mut right = build_notice(notice, more, room);
+        push_segment(&mut right, built.right);
+        built.right_width = spans_width(&right);
+        built.right = right;
+        assert!(built.needed_width() <= inner);
+    }
+    built
+}
+
+fn fit_segments(
+    snapshot: &Snapshot,
+    inner: usize,
+    spinner_frame: SpinnerFrame,
+    wall: SystemTime,
+    notice_width: usize,
+) -> Built {
+    let needed_width = |built: &Built| {
+        let extra = if notice_width == 0 {
+            0
+        } else {
+            built.notice_gap() + notice_width
+        };
+        built.needed_width() + extra
+    };
     let mut needed = 0;
     for tier in FitTier::WHOLE {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        needed = built.needed_width();
+        needed = needed_width(&built);
         if needed <= inner {
             return built;
         }
@@ -699,48 +749,20 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
         {
             let cut = FitPolicy::CutLabel { room: trimmed };
             let built = build(snapshot, cut, spinner_frame, wall);
-            if built.needed_width() <= inner {
+            if needed_width(&built) <= inner {
                 return built;
             }
         }
     }
-    for tier in FitTier::DEGRADED {
+    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
+    assert_eq!(*minimal, FitTier::Minimal);
+    for &tier in tiers {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        if built.needed_width() <= inner {
+        if needed_width(&built) <= inner {
             return built;
         }
     }
-    if snapshot.notice.is_some() {
-        let without_notice = build(
-            snapshot,
-            FitPolicy::CutNotice { room: 0 },
-            spinner_frame,
-            wall,
-        );
-        let reserved = if without_notice.right_width > 0 {
-            without_notice.needed_width() + SEP.width()
-        } else if without_notice.left_width > 0 {
-            without_notice.left_width + 1
-        } else {
-            0
-        };
-        if let Some(avail) = inner.checked_sub(reserved)
-            && avail > 0
-        {
-            return build(
-                snapshot,
-                FitPolicy::CutNotice { room: avail },
-                spinner_frame,
-                wall,
-            );
-        }
-    }
-    build(
-        snapshot,
-        FitPolicy::Tier(FitTier::Minimal),
-        spinner_frame,
-        wall,
-    )
+    build(snapshot, FitPolicy::Tier(*minimal), spinner_frame, wall)
 }
 
 fn build(
@@ -789,9 +811,6 @@ fn build(
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    if let Some(notice) = build_notice(snapshot, policy.notice_room()) {
-        push_segment(&mut right, notice);
-    }
     if let Some(talk) = build_talk(snapshot, policy) {
         push_segment(&mut right, talk);
     }
@@ -1127,7 +1146,7 @@ fn build_view(
             assert!(room >= VIEW_LABEL_SOFT_MIN);
             cut(&view.label, room)
         }
-        FitPolicy::Tier(_) | FitPolicy::CutNotice { .. } => whole(&view.label),
+        FitPolicy::Tier(_) => whole(&view.label),
     };
     if !shown.is_empty() {
         if !spans.is_empty() {
@@ -1152,60 +1171,27 @@ fn build_view(
     Some(ViewRendered { spans, age_since })
 }
 
-fn build_notice(snapshot: &Snapshot, room: Option<usize>) -> Option<Vec<Span<'static>>> {
-    let notice = snapshot.notice.as_ref()?;
-    let level_style = Style::new()
+fn build_notice(notice: &NoticeInfo, more: String, room: usize) -> Vec<Span<'static>> {
+    let level = notice.level.name();
+    assert!(room >= level.width());
+    let style = Style::new()
         .fg(notice.level.colour())
         .add_modifier(Modifier::BOLD);
-    let level_name = notice.level.name();
-    let more = (notice.more > 0).then(|| format!(" +{} more", notice.more));
-    let more_width = more.as_deref().map_or(0, UnicodeWidthStr::width);
-    let body = whole(&notice.text);
-
-    let Some(room) = room else {
-        let mut spans = vec![Span::styled(level_name, level_style)];
-        if !body.is_empty() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(body, Style::new().fg(moonlight::TEXT)));
-        }
-        if let Some(more) = more {
-            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
-        }
-        return Some(spans);
-    };
-
-    if room == 0 {
-        return None;
+    let mut spans = vec![Span::styled(level, style)];
+    let available = room - level.width();
+    let count_width = more.width();
+    let show_count = !more.is_empty() && available >= count_width + 2;
+    let body_room = available.saturating_sub(1 + if show_count { count_width } else { 0 });
+    let body = cut(&notice.text, body_room);
+    if !body.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(body, Style::new().fg(moonlight::TEXT)));
     }
-    let level_width = level_name.width();
-    if room < level_width {
-        return Some(vec![Span::styled(cut(level_name, room), level_style)]);
+    if show_count {
+        spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
     }
-    let mut spans = vec![Span::styled(level_name, level_style)];
-    let fixed = level_width + more_width;
-    if room >= fixed + 2 && !body.is_empty() {
-        let body_room = room - fixed - 1;
-        let shown = cut(&body, body_room);
-        if !shown.is_empty() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(shown, Style::new().fg(moonlight::TEXT)));
-        }
-        if let Some(more) = more {
-            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
-        }
-    } else if room >= fixed {
-        if let Some(more) = more {
-            spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
-        }
-    } else if room >= level_width + 2 && !body.is_empty() {
-        let body_room = room - level_width - 1;
-        let shown = cut(&body, body_room);
-        if !shown.is_empty() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(shown, Style::new().fg(moonlight::TEXT)));
-        }
-    }
-    Some(spans)
+    assert!(spans_width(&spans) <= room);
+    spans
 }
 
 fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -2956,6 +2942,39 @@ mod tests {
                 assert!(!row.contains("more"), "{row}");
             }
         }
+    }
+
+    #[test]
+    fn a_notice_never_displaces_the_mode_or_splits_a_wide_character() {
+        let now = Moment::now();
+        let mut notices = Notices::new(now);
+        let message = lune_protocol::said::Said::new("one\n二三四五".to_owned()).unwrap();
+        notices.push(Level::Error, message);
+        let snapshot = Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Locked,
+                collapsed: false,
+            },
+            notice: NoticeInfo::newest(&notices),
+            ..Snapshot::default()
+        };
+        let locked = mode_shown("LOCKED");
+        for width in u16::try_from(locked.width() + 2).unwrap()..=60 {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, now.system);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(&locked), "{width}: {row}");
+        }
+        let text = |inner| {
+            let bar = fit(&snapshot, inner, SpinnerFrame::REST, now.system);
+            assert!(bar.needed_width() <= inner);
+            Line::from(bar.right).to_string()
+        };
+        assert_eq!(text(60), "error one 二三四五");
+        let before_wide = locked.width() + 1 + "error one ".width();
+        assert_eq!(text(before_wide + 2), "error one …");
+        assert_eq!(text(before_wide + 3), "error one 二…");
     }
 
     #[test]
