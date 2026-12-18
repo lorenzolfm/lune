@@ -3828,12 +3828,12 @@ mod tests {
         backend_task.await.unwrap();
 
         let feeder = tokio::spawn(async move {
-            for _ in 0..32 {
+            for _ in 0..TUNNEL_PENDING_FRAMES_MAX {
                 if client_tx
                     .send(Ok(TunnelFromClient {
                         frame: Some(ClientFrame::Data(tunnel_from_client::Data {
                             conn_id: 1,
-                            payload: vec![0xAB_u8; 4096],
+                            payload: vec![0xAB_u8; TUNNEL_CHUNK_BYTES],
                         })),
                     }))
                     .await
