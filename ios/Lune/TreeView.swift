@@ -6,29 +6,22 @@ struct TreeView: View {
     @State private var failed: String?
 
     var body: some View {
-        NavigationStack {
-            MoonList {
-                ForEach(model.machines, id: \.name) {
-                    MachineSection(machine: $0, failed: $failed)
-                }
+        MoonList {
+            ForEach(model.machines, id: \.name) {
+                MachineSection(machine: $0, failed: $failed)
             }
-            .moonlit()
-            .navigationTitle("Work")
-            .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
-            .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
-            .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
-            .toolbar {
-                NavigationLink {
-                    MachineView()
-                } label: {
-                    Label("Machines", systemImage: "desktopcomputer")
-                }
+        }
+        .toolbar {
+            NavigationLink {
+                MachineView()
+            } label: {
+                Label("Machines", systemImage: "desktopcomputer")
             }
-            .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
-                Button("OK") {}
-            } message: { why in
-                Text(why)
-            }
+        }
+        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+            Button("OK") {}
+        } message: { why in
+            Text(why)
         }
     }
 
@@ -57,14 +50,19 @@ private struct MachineSection: View {
                     ) {
                         AdaptiveRowHeader(alignment: .center) {
                             Label {
-                                VStack(alignment: .leading) {
-                                    Text(project.tag.name)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(project.tag.name).font(.headline)
                                     Text(project.missing ? "missing" : project.dir)
                                         .font(.caption)
                                         .foregroundStyle(Palette.mute)
                                 }
                             } icon: {
-                                ProjectDot(colour: project.tag.colour)
+                                Image(
+                                    systemName: project.missing
+                                        ? "folder.badge.questionmark" : "folder.fill"
+                                )
+                                .foregroundStyle(Palette.hue(project.tag.colour))
+                                .accessibilityHidden(true)
                             }
                         } trailing: {
                             if let badge = badgeOf(tally: project.tally, folded: true) {

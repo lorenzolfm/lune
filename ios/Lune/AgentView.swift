@@ -106,7 +106,7 @@ struct AgentView: View {
             }
         }
         .refreshable { await load(hapticOnError: true) }
-        .task(id: agent) { await load() }
+        .task(id: agent.map(AgentScreenRequest.init)) { await load() }
         .sensoryCue(sensory)
     }
 
@@ -298,7 +298,8 @@ private struct AgentStatusHeader: View {
                 VStack(alignment: .leading, spacing: 6) {
                     AdaptiveRowHeader {
                         HStack(spacing: 6) {
-                            MarkGlyph(mark: agent.mark)
+                            StatusDot(tint: agent.mark.tint, status: agent.mark.words)
+                                .accessibilityHidden(agent.mark.words == agent.status.words)
                             Text(agent.status.words)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
                         }

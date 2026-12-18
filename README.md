@@ -106,15 +106,19 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
-- **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
-  agents), `Work` and `Chat`, talking to luned over Tailscale. Choose Claude,
-  agy, Codex or Pi for a chat or a new worktree agent. Chat uses the selected
-  CLI’s default model and has no project tools. Switch agents or machines
-  from the title, or use the history menu to return to a recent conversation
-  or open the shared Claude Talk brief. The phone keeps up to 24 recent chats
-  in memory alongside the current one. Each shows up to 100 recent turns,
-  with fewer for long replies. Update luned on the phone’s host and any
-  remote host before using Chat.
+- **iPhone app**: The SwiftUI app (`ios/`) talks to luned over Tailscale.
+  `Inbox` puts waiting agents first. `Work` lists projects and worktrees.
+  `Flows` groups flows by state. Tap a flow to open its agent, or swipe left
+  to pause, resume or take over when available. The Inbox and Flows badges
+  count what waits on you. `Usage` shows subscription windows by harness,
+  reset times and session costs. Tap the compose button (`Ask`) on any tab
+  to open Chat. Choose Claude, agy, Codex or Pi for a chat or a new worktree
+  agent. Chat uses the selected CLI’s default model and has no project tools.
+  Switch agents or machines from the title. Use the history menu to return
+  to a recent conversation or open the shared Claude Talk brief. The phone
+  keeps up to 24 recent chats in memory alongside the current one. Each
+  shows up to 100 recent turns, with fewer for long replies. Update luned
+  on the phone’s host and any remote host before using Chat.
 
 ## Install
 
