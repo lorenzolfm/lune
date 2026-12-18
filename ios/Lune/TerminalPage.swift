@@ -12,6 +12,14 @@ private enum Seeing {
     case paused(TerminalGrid)
     case closed
     case ended(String)
+
+    mutating func apply(_ delta: GridDelta, from view: TerminalView) {
+        guard case .shown(var grid, let shownBy) = self, shownBy === view else {
+            preconditionFailure("terminal delta arrived before a shown grid from this view")
+        }
+        grid.apply(delta)
+        self = .shown(grid, through: view)
+    }
 }
 
 private struct Viewing: Equatable {
@@ -70,17 +78,22 @@ struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeing = Seeing.opening
     @State private var opens: UInt64 = 0
     @State private var typing = false
     @State private var ctrl = false
     @State private var keystrokes: UInt64 = 0
-    @State private var size = TerminalFont.readable
+    @State private var textSize = TerminalTextSize.automatic
     @State private var viewport: TerminalSize?
     @State private var sizeMode = SizeMode.wantPhone
     @State private var failed: String?
 
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
+
+    private var font: TerminalFont {
+        TerminalFont(dynamicTypeSize: dynamicTypeSize)
+    }
 
     var body: some View {
         content
@@ -155,11 +168,13 @@ struct TerminalPage: View {
             ProgressView("Opening the terminal")
         case .shown(let grid, let view):
             TerminalScreen(
-                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                grid: grid, font: font, textSize: $textSize,
+                typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, input: input(into: view))
         case .paused(let grid):
             TerminalScreen(
-                grid: grid, size: $size, typing: $typing, viewport: $viewport,
+                grid: grid, font: font, textSize: $textSize,
+                typing: $typing, viewport: $viewport,
                 holdingSize: false, input: nil)
         case .closed:
             ContentUnavailableView(
@@ -271,8 +286,8 @@ struct TerminalPage: View {
             }
             guard !Task.isCancelled else { return }
             switch framed {
-            case .shown(let grid):
-                seeing = .shown(grid, through: view)
+            case .shown(let grid): seeing = .shown(grid, through: view)
+            case .changed(let delta): seeing.apply(delta, from: view)
             case .closed:
                 seeing = .closed
                 return

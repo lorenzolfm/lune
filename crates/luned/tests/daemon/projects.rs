@@ -600,6 +600,7 @@ fn a_worktree_whose_first_terminal_does_not_start_is_not_made_nor_a_project_made
     };
     let start = |folder: &Path| {
         Change::Start(Start {
+            prepare_ship: false,
             folder: text(folder),
             name: None,
         })
@@ -690,6 +691,7 @@ fn a_pull_that_finds_its_worktree_runs_its_command_there_or_says_why_it_does_not
     let pull = |agent: Option<&[&str]>| {
         let agent = agent.map(|words| argv(words).to_api());
         Change::Pull(Pull {
+            prepare_ship: false,
             folder: text(&clone.join("main")),
             name: "main".to_owned(),
             agent,
@@ -1030,6 +1032,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     let asked = |change| answered_on(&here, Some("far"), change).unwrap().made;
     let start = |at: &str| {
         let start = Start {
+            prepare_ship: false,
             folder: text(&link.join(at)),
             name: None,
         };
@@ -1067,6 +1070,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     worktree_added(&real.join("lune"), "pr-7");
 
     let pull = Pull {
+        prepare_ship: false,
         folder: text(&link.join("lune/pr-7")),
         name: "pr-7".to_owned(),
         agent: Some(argv(&FIRST).to_api()),
@@ -1081,6 +1085,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     cloned_as_wt(&real, &real.join("up-cdk"), &real.join("cdk"));
     worktree_added(&real.join("cdk"), "fix");
     let into_unheld_clone = Pull {
+        prepare_ship: false,
         folder: text(&link.join("cdk/fix")),
         name: "fix".to_owned(),
         agent: Some(argv(&FIRST).to_api()),
@@ -1113,6 +1118,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     let made = kept.projects.iter().find(held_in).expect("far keeps elo");
     assert_eq!(made.dir, text(&real.join("elo")));
     let holds = Start {
+        prepare_ship: false,
         folder: text(&link),
         name: None,
     };

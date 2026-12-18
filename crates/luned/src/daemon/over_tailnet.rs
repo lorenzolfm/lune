@@ -192,6 +192,7 @@ impl Daemon for OverTailnet {
     type AskReviewStream = <Host as Daemon>::AskReviewStream;
     type AskStream = <Host as Daemon>::AskStream;
     type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+    type NewProjectStream = <Host as Daemon>::NewProjectStream;
     type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
     type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
     type FileIssueStream = <Host as Daemon>::FileIssueStream;
@@ -545,6 +546,13 @@ impl Daemon for OverTailnet {
         Err(unserved("CloneRepository").into())
     }
 
+    async fn new_project(
+        &self,
+        _: Request<api::NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        Err(unserved("NewProject").into())
+    }
+
     async fn list_contents(
         &self,
         _: Request<ListContentsRequest>,
@@ -782,6 +790,27 @@ mod tests {
             ("Join", Some(Change::Join(change::Join::default()))),
             ("Pull", Some(Change::Pull(change::Pull::default()))),
             (
+                "Start",
+                Some(Change::Start(change::Start {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Join",
+                Some(Change::Join(change::Join {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
+                "Pull",
+                Some(Change::Pull(change::Pull {
+                    prepare_ship: true,
+                    ..Default::default()
+                })),
+            ),
+            (
                 "ForgetProject",
                 Some(Change::ForgetProject(change::ForgetProject::default())),
             ),
@@ -1014,6 +1043,13 @@ mod tests {
                     "CloneRepository",
                     device
                         .clone_repository(api::CloneRepositoryRequest::default())
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "NewProject",
+                    device
+                        .new_project(api::NewProjectRequest::default())
                         .await
                         .map(drop),
                 ),
@@ -1395,6 +1431,7 @@ mod tests {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
             type AskStream = <Host as Daemon>::AskStream;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
+            type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
             type DraftIssueStream = <Host as Daemon>::DraftIssueStream;
             type FileIssueStream = BoxStream<api::FileIssueResponse>;
@@ -1719,6 +1756,12 @@ mod tests {
                 &self,
                 _: Request<CloneRepositoryRequest>,
             ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn new_project(
+                &self,
+                _: Request<api::NewProjectRequest>,
+            ) -> Result<Response<Self::NewProjectStream>, Status> {
                 Err(Status::unimplemented("unused"))
             }
             async fn list_contents(

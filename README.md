@@ -106,8 +106,19 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **GitHub and Linear issues**: `lune start` and the `Issue` menu (`Space i`)
   accept `linear.app` issue links (shown as `ENG-123`) alongside GitHub issues
   to open a worktree and start an agent on it.
-- **iPhone app**: A SwiftUI app (`ios/`) with `Inbox` (badged with waiting
-  agents), `Tree` and `Ask`, talking to luned over Tailscale.
+- **iPhone app**: The SwiftUI app (`ios/`) talks to luned over Tailscale.
+  `Inbox` puts waiting agents first. `Work` lists projects and worktrees.
+  `Flows` groups flows by state. Tap a flow to open its agent, or swipe left
+  to pause, resume or take over when available. The Inbox and Flows badges
+  count what waits on you. `Usage` shows subscription windows by harness,
+  reset times and session costs. Tap the compose button (`Ask`) on any tab
+  to open Chat. Choose Claude, agy, Codex or Pi for a chat or a new worktree
+  agent. Chat uses the selected CLI’s default model and has no project tools.
+  Switch agents or machines from the title. Use the history menu to return
+  to a recent conversation or open the shared Claude Talk brief. The phone
+  keeps up to 24 recent chats in memory alongside the current one. Each
+  shows up to 100 recent turns, with fewer for long replies. Update luned
+  on the phone’s host and any remote host before using Chat.
 
 ## Install
 
@@ -156,6 +167,35 @@ lune --help          # every command
 
 `lune` starts luned if none runs, and luned starts `lune-mux` when it needs a
 terminal.
+
+### Reasoning effort in ship flows
+
+Set `effort` on a stage in `~/.config/lune/config.toml` to choose how much
+reasoning the agent uses. For example, this flow spends more effort on review
+and leaves the harness default in place for CI fixes and rebases during land.
+
+```toml
+[flows.default]
+stages = [
+  { kind = "implement", effort = "medium" },
+  { skills = ["correctness-review", "state-invariants-review"], effort = "high" },
+  "land",
+]
+```
+
+Use `lune start --ship --effort high '#42'` or `lune flow start --effort high`
+to override every stage for one run. `lune flow status` shows the current
+stage's effort. Resuming or retrying a step keeps its original setting, even
+after you edit the configuration.
+
+All four harnesses accept `low`, `medium`, `high`, `xhigh` and `max`. Pi also
+accepts `off` and `minimal`, Antigravity accepts `none`, and Codex accepts
+`none`, `minimal`, `ultra` and `persistent`. Lune checks the harness before
+starting the flow. The chosen model may support fewer levels.
+
+Update luned before using stage effort, including on remote machines. Older
+daemons reject starts with `--effort` as missing the flow entry and cannot
+read stages saved with an explicit effort.
 
 ### Modes
 
@@ -209,6 +249,10 @@ row on the right and keeps the focus in the sidebar in Normal, `Enter`, `i` or
 `a` shows it and enters Insert (or Locked), `za` (or `h`/`l`) folds and unfolds
 rows, `y y` yanks the row's link (its pull request's, else its issue's) over
 OSC52, and `?` lists every key.
+
+Press `d d` on a sidebar view or worktree to close it. You can also press
+`d d` in a sleeping agent’s pane to close it without waking the agent.
+Closing the last view of a Git worktree removes its row from the sidebar.
 
 A strip of tabs under the sidebar's title splits it into sections: **Work**
 (the tree of machines, projects, worktrees and views), **Flows** (every flow on

@@ -11,6 +11,7 @@ struct ProjectView: View {
     @State private var closings: Set<UInt64> = []
     @State private var flowBusy: Set<UInt64> = []
     @State private var alert: ProjectAlert?
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let project = luned.project(at: seat)
@@ -44,39 +45,7 @@ struct ProjectView: View {
                                     title: worktree.name)
                             },
                             flowEnabled: !flowBusy.contains(worktree.id),
-                            startFlow: { interactive in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                Task {
-                                    do {
-                                        let flow = try await luned.startFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            interactive: interactive)
-                                        if case .queued = flow.state {
-                                            alert = .queued(
-                                                flow.detail
-                                                    ?? "Flow queued until a running flow ends.")
-                                        }
-                                    } catch {
-                                        alert = .failed(reason(error))
-                                    }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
-                            controlFlow: { control in
-                                let (inserted, _) = flowBusy.insert(worktree.id)
-                                precondition(inserted)
-                                Task {
-                                    do {
-                                        try await luned.controlFlow(
-                                            on: seat.machine, worktree: worktree.id,
-                                            control: control)
-                                    } catch {
-                                        alert = .failed(reason(error))
-                                    }
-                                    flowBusy.remove(worktree.id)
-                                }
-                            },
+                            performFlow: { performFlow($0, in: worktree) },
                             closes: !closings.contains(worktree.id),
                             close: { closing = worktree })
                     }
@@ -114,11 +83,12 @@ struct ProjectView: View {
             Button("Close the worktree and its views", role: .destructive) {
                 let (closed, _) = closings.insert(worktree.id)
                 precondition(closed)
+                sensory.fire(.warning)
                 Task {
                     do {
                         try await luned.close(worktree, on: seat.machine)
                     } catch {
-                        alert = .failed(reason(error))
+                        fail(reason(error))
                     }
                     closings.remove(worktree.id)
                 }
@@ -128,6 +98,43 @@ struct ProjectView: View {
             Button("OK") {}
         } message: { shown in
             Text(shown.message)
+        }
+        .sensoryCue(sensory)
+    }
+
+    private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
+        let id = worktree.id
+        guard flowBusy.insert(id).inserted else { return }
+        switch action {
+        case .start:
+            assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
+            sensory.fire(.impact(weight: .light))
+        case .control(let control):
+            assert(
+                worktree.flow.active?.controls.contains(control) == true,
+                "the worktree must offer this control")
+            sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
+        }
+        Task {
+            defer {
+                let removed = flowBusy.remove(id)
+                assert(
+                    removed != nil, "the worktree must stay busy until the flow request finishes")
+            }
+            do {
+                switch action {
+                case .start(let interactive):
+                    let flow = try await luned.startFlow(
+                        on: seat.machine, worktree: id, interactive: interactive)
+                    if case .queued = flow.state {
+                        alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
+                    }
+                case .control(let control):
+                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
+                }
+            } catch {
+                fail(reason(error))
+            }
         }
     }
 
@@ -142,12 +149,17 @@ struct ProjectView: View {
             },
             set: { why in
                 if let why {
-                    alert = .failed(why)
+                    fail(why)
                 } else if case .failed = alert {
                     alert = nil
                 }
             }
         )
+    }
+
+    private func fail(_ why: String) {
+        alert = .failed(why)
+        sensory.fire(.error)
     }
 
     private var alertShown: Binding<Bool> {
@@ -174,12 +186,16 @@ private enum ProjectAlert {
     }
 }
 
+private enum ProjectFlowAction {
+    case start(interactive: Bool)
+    case control(FlowControl)
+}
+
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
     let flowEnabled: Bool
-    let startFlow: (Bool) -> Void
-    let controlFlow: (FlowControl) -> Void
+    let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
 
@@ -223,7 +239,7 @@ private struct WorktreeHeader: View {
                                 systemImage: control.systemImage,
                                 role: control.isDestructive ? .destructive : nil
                             ) {
-                                controlFlow(control)
+                                performFlow(.control(control))
                             }
                             .disabled(!flowEnabled)
                         }
@@ -232,11 +248,11 @@ private struct WorktreeHeader: View {
                 if worktree.flow.canStartNew {
                     Section("Flow") {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
-                            startFlow(false)
+                            performFlow(.start(interactive: false))
                         }
                         .disabled(!flowEnabled)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
-                            startFlow(true)
+                            performFlow(.start(interactive: true))
                         }
                         .disabled(!flowEnabled)
                     }
@@ -258,6 +274,7 @@ struct ViewRow: View {
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
     @State private var closing = false
+    @State private var sensory = SensoryCue()
 
     var body: some View {
         let agent = view.key.flatMap { luned.agent(at: $0) }
@@ -265,7 +282,7 @@ struct ViewRow: View {
             Group {
                 if let agent, let terminal = agent.terminal {
                     NavigationLink(value: terminal) {
-                        row(status: agent.status.words)
+                        row(status: agent.status.words, symbol: "bubble.left")
                     }
                 } else if let terminal = view.key {
                     NavigationLink(value: TerminalPlace(terminal: terminal, title: view.title)) {
@@ -297,10 +314,12 @@ struct ViewRow: View {
                 .disabled(closing)
             }
         }
+        .sensoryCue(sensory)
     }
 
     private func close(_ terminal: TerminalKey) {
         guard !closing else { return }
+        sensory.fire(.warning)
         closing = true
         Task {
             do {
@@ -312,24 +331,22 @@ struct ViewRow: View {
         }
     }
 
-    private func row(status: String?) -> some View {
+    private func row(status: String?, symbol: String = "terminal") -> some View {
         let mark = view.stamp?.mark
         let waits = mark == .waiting
         return HStack(alignment: .firstTextBaseline) {
-            MarkColumns(mark: mark)
-            VStack(alignment: .leading) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if view.orchestrator != nil {
-                        Image(systemName: "safari")
-                            .font(.caption)
-                            .foregroundStyle(waits ? Palette.accent : Palette.mute)
-                            .accessibilityHidden(true)
+            Image(systemName: view.orchestrator != nil ? "safari" : symbol)
+                .foregroundStyle(Palette.mute)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                AdaptiveRowHeader {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if mark?.isNews == true { NewDot() }
+                        Text(view.title)
+                            .fontWeight(waits ? .bold : .regular)
+                            .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
-                    Text(view.title)
-                        .fontWeight(waits ? .bold : .regular)
-                        .foregroundStyle(waits ? Palette.accent : Palette.text)
-                        .lineLimit(1)
-                    Spacer()
+                } trailing: {
                     if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
                             .font(.caption)
@@ -337,11 +354,16 @@ struct ViewRow: View {
                             .monospacedDigit()
                     }
                 }
-                if let status {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(Palette.status(waits: waits))
-                        .lineLimit(1)
+                HStack(spacing: 7) {
+                    if let mark {
+                        StatusDot(tint: mark.tint, status: mark.words)
+                            .accessibilityHidden(status == nil || status == mark.words)
+                    }
+                    if let label = status ?? mark?.words {
+                        Text(label)
+                            .font(.subheadline)
+                            .foregroundStyle(Palette.status(waits: waits))
+                    }
                 }
             }
         }

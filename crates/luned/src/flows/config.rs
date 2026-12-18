@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
-    CI_SETTLE_SECS_DEFAULT, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
+    CI_SETTLE_SECS_DEFAULT, Effort, FIX_CHECKS_ATTEMPTS_MAX_DEFAULT, FLOW_NAME_DEFAULT, FLOWS_MAX,
     FlowPolicy, FlowSlots, FlowSpec, InteractiveLandPolicy, MergeMethod,
     REBASE_ATTEMPTS_MAX_DEFAULT, ReviewSkills, STAGE_SKILLS_MAX, STAGES_MAX,
     STEP_IDLE_SECS_DEFAULT, STEP_TIMEOUT_SECS_DEFAULT, SkillName, StageKind, StageSpec, StepIdle,
@@ -73,7 +73,7 @@ impl Default for ReviewConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFlows {
-    pub specs: BTreeMap<String, FlowSpec>,
+    pub(super) specs: BTreeMap<String, Result<FlowSpec, String>>,
     pub slots: LoadedSlots,
     pub review: ReviewConfig,
     pub warnings: Vec<String>,
@@ -82,7 +82,7 @@ pub struct LoadedFlows {
 impl Default for LoadedFlows {
     fn default() -> Self {
         let mut specs = BTreeMap::new();
-        specs.insert(FLOW_NAME_DEFAULT.to_owned(), FlowSpec::default_spec());
+        specs.insert(FLOW_NAME_DEFAULT.to_owned(), Ok(FlowSpec::default_spec()));
         LoadedFlows {
             specs,
             slots: LoadedSlots::Resolved(FlowSlots::UNLIMITED),
@@ -93,14 +93,34 @@ impl Default for LoadedFlows {
 }
 
 impl LoadedFlows {
+    fn define(&mut self, name: &str, value: &Value) {
+        let spec = parse_flow_spec(name, value);
+        if let Err(why) = &spec {
+            push_warning(&mut self.warnings, format!("flow {name:?}: {why}"));
+        }
+        self.specs.insert(name.to_owned(), spec);
+    }
+
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&FlowSpec> {
-        self.specs.get(name)
+        self.specs.get(name)?.as_ref().ok()
+    }
+
+    pub fn for_start(&self, name: &str) -> Result<&FlowSpec, String> {
+        match self.specs.get(name) {
+            Some(Ok(spec)) => Ok(spec),
+            Some(Err(why)) => Err(format!("flow {name:?}: {why}")),
+            None => Err(format!("unknown flow {name:?}")),
+        }
     }
 
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.specs.keys().cloned().collect()
+        self.specs
+            .iter()
+            .filter(|(_, spec)| spec.is_ok())
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 }
 
@@ -249,6 +269,10 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             .push("[flows] must be a table of named flows".to_owned());
         return loaded;
     };
+    if let Some(default) = flows_table.get(FLOW_NAME_DEFAULT) {
+        loaded.define(FLOW_NAME_DEFAULT, default);
+    }
+    let mut defined = usize::from(loaded.get(FLOW_NAME_DEFAULT).is_some());
     for (seen, (name, value)) in flows_table.iter().enumerate() {
         if seen >= FLOWS_TABLE_ENTRIES_MAX {
             push_warning(
@@ -259,23 +283,21 @@ pub fn parse_flows_toml(content: &str) -> LoadedFlows {
             );
             break;
         }
-        if loaded.specs.len() >= FLOWS_DEFINED_MAX && !loaded.specs.contains_key(name) {
+        if name == FLOW_NAME_DEFAULT {
+            continue;
+        }
+        if defined >= FLOWS_DEFINED_MAX {
             push_warning(
                 &mut loaded.warnings,
                 format!("flow {name:?} skipped: exceeds limit of {FLOWS_DEFINED_MAX} flows"),
             );
             break;
         }
-        match parse_flow_spec(name, value) {
-            Ok(spec) => {
-                loaded.specs.insert(name.clone(), spec);
-            }
-            Err(why) => {
-                push_warning(&mut loaded.warnings, format!("flow {name:?}: {why}"));
-            }
-        }
+        loaded.define(name, value);
+        defined += usize::from(loaded.get(name).is_some());
     }
-    assert!(loaded.specs.len() <= FLOWS_DEFINED_MAX);
+    assert!(defined <= FLOWS_DEFINED_MAX);
+    assert!(loaded.specs.len() <= FLOWS_TABLE_ENTRIES_MAX + 1);
     assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
     loaded
 }
@@ -389,6 +411,7 @@ fn parse_flow_spec(name: &str, value: &Value) -> Result<FlowSpec, String> {
         },
     };
     let spec = FlowSpec {
+        effort_override: None,
         name: name.to_owned(),
         stages,
         policy: FlowPolicy {
@@ -427,6 +450,7 @@ fn parse_stages(value: &Value) -> Result<Vec<StageSpec>, String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StageTableOnDisk {
+    effort: Option<Effort>,
     kind: Option<StageKindName>,
     label: Option<String>,
     skill: Option<String>,
@@ -456,10 +480,12 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
     let label = stage.label.as_deref().map(str::trim);
     match (stage.kind, stage.skill, stage.skills) {
         (Some(StageKindName::Implement), None, None) => Ok(StageSpec {
+            effort: stage.effort,
             label: label.unwrap_or("implement").to_owned(),
             kind: StageKind::Implement,
         }),
         (Some(StageKindName::Land), None, None) => Ok(StageSpec {
+            effort: stage.effort,
             label: label.unwrap_or("land").to_owned(),
             kind: StageKind::Land,
         }),
@@ -467,6 +493,7 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
             let skill = parse_config_skill(&skill_raw)?;
             let fallback = default_skill_label(skill.as_str());
             Ok(StageSpec {
+                effort: stage.effort,
                 label: label.unwrap_or(fallback).to_owned(),
                 kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })
@@ -479,6 +506,7 @@ fn parse_stage(value: &Value) -> Result<StageSpec, String> {
                 "review"
             };
             Ok(StageSpec {
+                effort: stage.effort,
                 label: label.unwrap_or(fallback).to_owned(),
                 kind: StageKind::ReviewSkill(skills),
             })
@@ -519,16 +547,19 @@ fn stage_from_shorthand(raw: &str) -> Result<StageSpec, String> {
     let trimmed = raw.trim().trim_start_matches('/');
     match trimmed {
         "implement" => Ok(StageSpec {
+            effort: None,
             label: "implement".to_owned(),
             kind: StageKind::Implement,
         }),
         "land" => Ok(StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }),
         skill => {
             let skill = SkillName::parse(skill)?;
             Ok(StageSpec {
+                effort: None,
                 label: default_skill_label(skill.as_str()).to_owned(),
                 kind: StageKind::ReviewSkill(ReviewSkills::single(skill)),
             })
@@ -702,6 +733,39 @@ interactive_land = "stop"
             assert_eq!(loaded.slots, LoadedSlots::Fallback, "{broken}");
             assert_eq!(loaded.slots.effective(), FlowSlots::UNLIMITED, "{broken}");
         }
+    }
+
+    #[test]
+    fn invalid_default_effort_is_neither_listed_nor_replaced_by_the_builtin_flow() {
+        let loaded = parse_flows_toml(
+            r#"
+[flows.default]
+stages = [{ kind = "implement", effort = "bogus" }]
+[flows.other]
+stages = ["land"]
+"#,
+        );
+        assert_eq!(loaded.names(), ["other"]);
+        assert!(loaded.get(FLOW_NAME_DEFAULT).is_none());
+        let why = loaded.for_start(FLOW_NAME_DEFAULT).unwrap_err();
+        assert!(why.contains("bogus"), "{why}");
+        assert_eq!(loaded.warnings, [why]);
+        assert!(loaded.for_start("other").is_ok());
+    }
+
+    #[test]
+    fn configured_default_is_read_even_when_earlier_names_fill_the_flow_limit() {
+        use std::fmt::Write as _;
+        let mut config = String::new();
+        for index in 0..FLOWS_DEFINED_MAX {
+            writeln!(config, "[flows.a{index}]").unwrap();
+        }
+        config.push_str("[flows.default]\nstages = [{ kind = 'land', effort = 'high' }]\n");
+        let loaded = parse_flows_toml(&config);
+        assert_eq!(loaded.names().len(), FLOWS_DEFINED_MAX);
+        let default = loaded.for_start(FLOW_NAME_DEFAULT).unwrap();
+        assert_eq!(default.stages.len(), 1);
+        assert_eq!(default.stages[0].effort.unwrap().as_str(), "high");
     }
 
     #[test]

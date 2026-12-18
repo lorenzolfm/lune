@@ -9,7 +9,7 @@ use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Access, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+    self, Access, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
@@ -48,7 +48,8 @@ use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
-    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey, WorktreePlace,
+    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, Rest, SpinnerFrame, TAG, ViewKey,
+    WorktreePlace,
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
@@ -1815,14 +1816,11 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                ChainOffer::Close {
-                    on: on.clone(),
-                    session: listed.clone(),
-                    scope,
-                }
-            }
+            Offer::CloseView(listed, target) => ChainOffer::Close {
+                on: on.clone(),
+                session: (*listed).clone(),
+                scope: Scope::from(*target),
+            },
             Offer::CloseWorktree(row) => ChainOffer::Close {
                 on: on.clone(),
                 session: row.place.project.listed().clone(),
@@ -2103,6 +2101,7 @@ pub enum Focus {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
     },
     NonTerminal {
         project_dir: Dir,
@@ -2110,6 +2109,26 @@ pub enum Focus {
         view: ViewId,
         kind: NonTerminalKind,
     },
+}
+
+impl Focus {
+    pub(crate) fn close_target(&self) -> Option<CloseTarget> {
+        match self {
+            Focus::View { view, .. } => Some(CloseTarget::Terminal(view.key)),
+            Focus::Sleeping {
+                view,
+                rest: Rest::Asleep,
+                ..
+            }
+            | Focus::NonTerminal { view, .. } => Some(CloseTarget::ViewById(*view)),
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping {
+                rest: Rest::Waking, ..
+            } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2219,21 +2238,6 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
-#[derive(Clone, Copy)]
-enum CloseViewOffer<'t> {
-    Terminal(ViewAt<'t>),
-    NonTerminal(&'t Listed, ViewId),
-}
-
-impl<'t> CloseViewOffer<'t> {
-    fn into_scope(self) -> (&'t Listed, Scope) {
-        match self {
-            CloseViewOffer::Terminal(at) => (at.listed(), Scope::View(at.view_key())),
-            CloseViewOffer::NonTerminal(listed, view) => (listed, Scope::NonTerminal(view)),
-        }
-    }
-}
-
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2262,7 +2266,7 @@ enum Offer<'t> {
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
-    CloseView(CloseViewOffer<'t>),
+    CloseView(&'t Listed, CloseTarget),
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
@@ -2422,6 +2426,7 @@ impl Context {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
         origin: Origin,
     ) -> Context {
         Context {
@@ -2430,6 +2435,7 @@ impl Context {
                 project_dir,
                 worktree,
                 view,
+                rest,
             },
             origin,
             review_findings: ReviewFindingsContext::None,
@@ -2652,18 +2658,9 @@ impl Context {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
             Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
-            Action::CloseTerminal => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::CloseView(CloseViewOffer::Terminal(ViewAt { worktree, view }))
-                }
-                Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
-                    CloseViewOffer::NonTerminal(worktree.place.project.listed(), *view),
-                ),
-                Focus::Machine
-                | Focus::Project(_)
-                | Focus::Worktree { .. }
-                | Focus::Sleeping { .. } => return None,
-            },
+            Action::CloseTerminal => {
+                Offer::CloseView(self.project_row()?.listed(), self.focus.close_target()?)
+            }
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
                     if let ViewRow {
@@ -4273,10 +4270,7 @@ impl InteractiveMenu {
                 InteractiveWants::Nothing,
                 skills_asked,
             ),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                closing(keys, listed, scope)
-            }
+            Offer::CloseView(listed, target) => closing(keys, listed, Scope::from(target)),
             Offer::CloseWorktree(row) => {
                 let scope = Scope::Worktree(row.place.worktree);
                 closing(keys, row.place.project.listed(), scope)
@@ -7453,6 +7447,7 @@ mod tests {
             directory("/w/lune"),
             worktree_row_data(),
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         let mut with_open_pr = worktree_row_data();
@@ -10721,6 +10716,7 @@ mod tests {
             project_dir,
             worktree,
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         assert!(!sleeping_ctx.fits(Action::SleepAgent));
@@ -10789,6 +10785,7 @@ mod tests {
                 project_dir,
                 worktree,
                 terminal(),
+                Rest::Asleep,
                 Origin::Sidebar,
             ),
         ];
