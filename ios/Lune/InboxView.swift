@@ -98,7 +98,7 @@ private struct InboxList: View {
                 if waiting.isEmpty {
                     Text("No agent waits for you").foregroundStyle(Palette.mute)
                 }
-                ForEach(waiting, id: \.self) { agent in
+                ForEach(waiting, id: \.identity) { agent in
                     row(agent, showProject: true)
                 }
             } header: {

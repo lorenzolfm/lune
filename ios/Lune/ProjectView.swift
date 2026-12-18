@@ -357,7 +357,7 @@ struct ViewRow: View {
                 HStack(spacing: 7) {
                     if let mark {
                         StatusDot(tint: mark.tint, status: mark.words)
-                            .accessibilityHidden(status == mark.words)
+                            .accessibilityHidden(status == nil || status == mark.words)
                     }
                     if let label = status ?? mark?.words {
                         Text(label)

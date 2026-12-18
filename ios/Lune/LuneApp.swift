@@ -59,7 +59,7 @@ private struct MainTabs: View {
             Tab("Flows", systemImage: "arrow.triangle.branch") {
                 root("Flows") { FlowsView(entries: model.flows) }
             }
-            .badge(model.flows.filter(\.flow.waits).count)
+            .badge(model.flows.count { $0.flow.state.waits() })
             Tab("Usage", systemImage: "chart.bar") {
                 root("Usage") { UsageView(model: model) }
             }

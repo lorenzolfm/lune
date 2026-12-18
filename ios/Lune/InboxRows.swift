@@ -32,32 +32,40 @@ struct InboxSectionHeader: View {
     }
 }
 
+private struct AgentSection: Hashable {
+    let machine: String
+    let project: ProjectTag?
+
+    init(_ agent: Agent) {
+        machine = agent.machine
+        project = agent.placed?.project
+    }
+
+    func precedes(_ other: Self) -> Bool {
+        (project?.name ?? "", machine, project?.id ?? 0)
+            < (other.project?.name ?? "", other.machine, other.project?.id ?? 0)
+    }
+}
+
 struct ProjectSections<Row: View>: View {
     let agents: [Agent]
     @ViewBuilder let row: (Agent) -> Row
 
     var body: some View {
-        let grouped = Dictionary(grouping: agents) { agent in
-            ProjectSeat(machine: agent.machine, project: agent.placed?.project.id ?? 0)
-        }
-        let seats = grouped.keys.sorted {
-            let left = grouped[$0]?.first?.placed?.project.name ?? ""
-            let right = grouped[$1]?.first?.placed?.project.name ?? ""
-            return (left, $0.machine, $0.project) < (right, $1.machine, $1.project)
-        }
-        ForEach(seats, id: \.self) { seat in
-            let members = grouped[seat] ?? []
+        let grouped = Dictionary(grouping: agents, by: AgentSection.init)
+        let sections = grouped.sorted { $0.key.precedes($1.key) }
+        ForEach(sections, id: \.key) { section in
             Section {
-                ForEach(members, id: \.self, content: row)
+                ForEach(section.value, id: \.identity, content: row)
             } header: {
                 AdaptiveRowHeader {
-                    if let project = members.first?.placed?.project {
+                    if let project = section.key.project {
                         ProjectLabel(project: project)
                     } else {
                         Text("Outside projects")
                     }
                 } trailing: {
-                    MachineChip(name: seat.machine)
+                    MachineChip(name: section.key.machine)
                 }
                 .textCase(nil)
             }
@@ -74,7 +82,7 @@ struct AgentRow: View {
 
     var body: some View {
         Group {
-            if let terminal = agent.terminal {
+            if let terminal = agent.seatedTerminal {
                 NavigationLink(value: terminal) { row }
             } else {
                 row

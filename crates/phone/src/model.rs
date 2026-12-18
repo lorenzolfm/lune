@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::agent_status::{AgentStatus, BlockedReason};
 use lune_protocol::git::{GitStatus, Head, ParsedGitStatuses};
 use lune_protocol::github::ParsedPullRequests;
@@ -313,12 +314,32 @@ pub enum WorktreeFlow {
 pub enum FlowState {
     Queued,
     Running,
+    Landing,
+    WaitingForGithub,
     WaitingInteractive,
     ConfirmMerge,
     Paused { notice_dismissed: bool },
     Merged,
     ReadyToMerge,
     Reviewed,
+}
+
+#[uniffi::export]
+impl FlowState {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        match self {
+            Self::Paused { notice_dismissed } => !notice_dismissed,
+            Self::WaitingInteractive | Self::ConfirmMerge => true,
+            Self::Queued
+            | Self::Running
+            | Self::Landing
+            | Self::WaitingForGithub
+            | Self::Merged
+            | Self::ReadyToMerge
+            | Self::Reviewed => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -357,8 +378,6 @@ pub struct Flow {
     pub progress: String,
     pub active_view: Option<u64>,
     pub since: Option<SystemTime>,
-    pub landing: bool,
-    pub waits: bool,
     pub badge: String,
     pub state: FlowState,
     pub detail: Option<String>,
@@ -458,6 +477,8 @@ impl View {
 #[uniffi::export(Eq, Hash)]
 pub struct Agent {
     pub machine: String,
+    pub pid: u32,
+    pub started_at: Option<SystemTime>,
     pub harness: Option<Harness>,
     pub session_cost_micro_usd: Option<u64>,
     pub terminal: Option<Arc<TerminalKey>>,
@@ -691,6 +712,7 @@ fn subscriptions(usage: &[(Harness, &AgentUsage)]) -> Vec<Subscription> {
             .filter_map(|&(kind, reading)| (kind == harness).then_some(reading));
         let windows = telemetry::freshest_windows(readings);
         if !windows.is_empty() {
+            assert!(windows.len() <= telemetry::USAGE_WINDOWS_MAX);
             subscriptions.push(Subscription {
                 harness,
                 windows: windows
@@ -704,6 +726,7 @@ fn subscriptions(usage: &[(Harness, &AgentUsage)]) -> Vec<Subscription> {
             });
         }
     }
+    assert!(subscriptions.len() <= lune_domain::agent::Harness::ALL.len());
     subscriptions
 }
 
@@ -743,6 +766,9 @@ fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
                     .key()
                     .cloned()
             });
+            if let Some(key) = &terminal {
+                assert_eq!(key.machine_name(), machine.name);
+            }
             flows.push(FlowEntry {
                 machine: machine.name.clone(),
                 project: project.tag.clone(),
@@ -965,7 +991,7 @@ fn worktree_of(
             .collect(),
         flow: match worktree.flow.as_ref() {
             None => WorktreeFlow::None,
-            Some(said) => match flow_of(said) {
+            Some(said) => match flow_of(worktree.id, said) {
                 Ok(flow) => WorktreeFlow::Active {
                     flow: Box::new(flow),
                 },
@@ -976,24 +1002,26 @@ fn worktree_of(
     }
 }
 
-fn flow_state_of(said: &api::FlowSummary) -> Result<(FlowState, bool), String> {
+fn flow_state_of(said: &api::FlowSummary) -> Result<FlowState, String> {
     use lune_domain::flows::FlowStatus;
     if let Some(api::flow_summary::Status::Paused(paused)) = &said.status
         && api::FlowPauseReason::try_from(paused.reason).is_err()
     {
-        return Ok((
-            FlowState::Paused {
-                notice_dismissed: paused.notice_dismissed,
-            },
-            !paused.notice_dismissed,
-        ));
+        return Ok(FlowState::Paused {
+            notice_dismissed: paused.notice_dismissed,
+        });
     }
     let status = FlowStatus::of_api_summary(said)?;
     let state = match status {
         FlowStatus::Queued => FlowState::Queued,
+        FlowStatus::Running if said.landing => FlowState::Landing,
         FlowStatus::Running | FlowStatus::StoppingForTakeOver => FlowState::Running,
         FlowStatus::WaitingInteractive => FlowState::WaitingInteractive,
         FlowStatus::ConfirmMerge => FlowState::ConfirmMerge,
+        FlowStatus::Paused {
+            notice_dismissed: false,
+            ..
+        } if status.waits_for_github_limit() => FlowState::WaitingForGithub,
         FlowStatus::Paused {
             notice_dismissed, ..
         } => FlowState::Paused { notice_dismissed },
@@ -1001,10 +1029,17 @@ fn flow_state_of(said: &api::FlowSummary) -> Result<(FlowState, bool), String> {
         FlowStatus::ReadyToMerge => FlowState::ReadyToMerge,
         FlowStatus::Reviewed => FlowState::Reviewed,
     };
-    Ok((state, status.needs_you()))
+    assert_eq!(state.waits(), status.needs_you());
+    Ok(state)
 }
 
-pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
+pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, String> {
+    let owner = WorktreeId::of(said.worktree).ok_or("flow has no worktree")?;
+    if owner.get() != worktree {
+        return Err(format!(
+            "flow belongs to worktree {owner}, expected {worktree}"
+        ));
+    }
     let flow_name = lune_domain::flows::FlowLabel::parse("flow name", &said.flow_name)?;
     let step = lune_domain::flows::StepAt::of(said.step_number, said.step_total)?;
     let stage_label = lune_domain::flows::FlowLabel::parse("stage label", &said.stage_label)?;
@@ -1023,10 +1058,19 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
     if let Some(limits) = said.step_limits.as_ref() {
         let _limits = lune_domain::flows::StepLimits::of_api(limits)?;
     }
-    let (state, waits) = flow_state_of(said)?;
+    let state = flow_state_of(said)?;
+    let active_view = said
+        .active_view
+        .map(|id| ViewId::of(id).ok_or("flow active view has id 0"))
+        .transpose()?;
     let since = said
         .since_secs
-        .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
+        .map(|secs| {
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(secs))
+                .ok_or("flow timestamp is out of range")
+        })
+        .transpose()?;
     if said.controls.len() > lune_domain::flows::FlowControl::ALL.len() {
         return Err("flow lists too many controls".to_owned());
     }
@@ -1058,7 +1102,7 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
             state,
             FlowState::Paused {
                 notice_dismissed: false
-            }
+            } | FlowState::WaitingForGithub
         )
     {
         return Err(
@@ -1085,10 +1129,8 @@ pub(crate) fn flow_of(said: &api::FlowSummary) -> Result<Flow, String> {
         } else {
             format!("{step} {stage_label} · {}", said.badge)
         },
-        active_view: said.active_view.filter(|&id| id != 0),
+        active_view: active_view.map(ViewId::get),
         since,
-        landing: said.landing,
-        waits,
         badge: said.badge.clone(),
         state,
         detail,
@@ -1259,6 +1301,10 @@ fn agent_of(
         .and_then(AgentUsage::of_api);
     let row = Agent {
         machine: seat.name.to_owned(),
+        pid: agent.pid,
+        started_at: agent
+            .started_at
+            .and_then(|at| SystemTime::try_from(at).ok()),
         harness: lune_domain::agent::Harness::said(agent.harness)
             .ok()
             .map(Into::into),
@@ -1709,7 +1755,7 @@ mod tests {
         let flows: Vec<_> = model
             .flows
             .iter()
-            .map(|entry| (entry.worktree_name.as_str(), entry.flow.waits))
+            .map(|entry| (entry.worktree_name.as_str(), entry.flow.state.waits()))
             .collect();
         assert_eq!(
             flows,
@@ -1722,7 +1768,7 @@ mod tests {
             ]
         );
         let running = &model.flows[1];
-        assert!(running.flow.landing);
+        assert_eq!(running.flow.state, FlowState::Landing);
         assert_eq!(
             running.flow.since,
             Some(UNIX_EPOCH + Duration::from_secs(30))
@@ -1774,6 +1820,46 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_flow_never_offers_controls_for_the_enclosing_worktree() {
+        let mut summary = paused(5);
+        summary.active_view = None;
+        assert!(flow_of(5, &summary).unwrap().active_view.is_none());
+        assert!(flow_of(0, &paused(0)).is_err());
+        let invalid = [
+            paused(6),
+            api::FlowSummary {
+                active_view: Some(0),
+                ..paused(5)
+            },
+            api::FlowSummary {
+                since_secs: Some(u64::MAX),
+                ..paused(5)
+            },
+            api::FlowSummary {
+                step_number: 5,
+                ..paused(5)
+            },
+        ];
+        for flow in invalid {
+            let mut tree = worktree_with(5, "fix", 9);
+            tree.flow = Some(flow);
+            let host = api::Host {
+                projects: Some(kept(vec![clone_of(vec![tree])])),
+                ..api::Host::default()
+            };
+            let model = told("nixos", &host);
+            assert_eq!(model.flows, []);
+            let Held::Kept { projects } = here(&model) else {
+                panic!("the projects are kept");
+            };
+            assert!(matches!(
+                projects[0].holds.worktrees()[0].flow,
+                WorktreeFlow::Unread { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn a_rate_limited_flow_waits_only_when_taken_over() {
         for taken_over in [false, true] {
             let mut summary = paused(5);
@@ -1782,7 +1868,51 @@ mod tests {
                 taken_over,
                 notice_dismissed: false,
             }));
-            assert_eq!(flow_of(&summary).unwrap().waits, taken_over);
+            summary
+                .controls
+                .push(api::FlowControl::DismissNotice.into());
+            let state = flow_of(5, &summary).unwrap().state;
+            assert_eq!(state.waits(), taken_over);
+            assert_eq!(state == FlowState::WaitingForGithub, !taken_over);
+        }
+    }
+
+    #[test]
+    fn session_cost_changes_keep_the_process_identity_and_the_terminal_seat() {
+        let reading = |pid, cost| api::Agent {
+            cwd: "/w/lune".to_owned(),
+            started_at: Some(Timestamp {
+                seconds: 10,
+                nanos: 0,
+            }),
+            telemetry: Some(api::AgentTelemetry {
+                usage: Some(api::AgentUsage {
+                    windows: Vec::new(),
+                    session_cost_micro_usd: Some(cost),
+                }),
+                ..api::AgentTelemetry::default()
+            }),
+            ..agent(pid, api::Status::Busy, 20, Some(3))
+        };
+        for cost in [0, 123] {
+            let host = api::Host {
+                agents: vec![reading(7, cost), reading(8, 0)],
+                ..api::Host::default()
+            };
+            let model = told("nixos", &host);
+            assert_eq!(model.subscriptions, []);
+            let rows: Vec<_> = model
+                .inbox
+                .iter()
+                .map(|a| (a.pid, a.started_at, a.session_cost_micro_usd, a.seated))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (7, Some(at(10)), Some(cost), true),
+                    (8, Some(at(10)), Some(0), false),
+                ]
+            );
         }
     }
 
@@ -2435,44 +2565,47 @@ mod tests {
             landing: false,
             since_secs: None,
         };
-        let confirming =
-            flow_of(&summary(Some(api::flow_summary::Status::ConfirmMerge(())))).unwrap();
+        let confirming = flow_of(
+            5,
+            &summary(Some(api::flow_summary::Status::ConfirmMerge(()))),
+        )
+        .unwrap();
         assert_eq!(confirming.state, FlowState::ConfirmMerge);
         assert_eq!(confirming.progress, "4/4 merge?");
 
         let missing_status = summary(None);
-        assert!(flow_of(&missing_status).is_err());
+        assert!(flow_of(5, &missing_status).is_err());
 
         let mut running_with_dismiss = summary(Some(api::flow_summary::Status::Running(())));
         running_with_dismiss
             .controls
             .push(api::FlowControl::DismissNotice.into());
-        assert!(flow_of(&running_with_dismiss).is_err());
+        assert!(flow_of(5, &running_with_dismiss).is_err());
 
         let mut unspecified_control = summary(Some(api::flow_summary::Status::Running(())));
         unspecified_control
             .controls
             .push(api::FlowControl::Unspecified.into());
-        assert!(flow_of(&unspecified_control).is_err());
+        assert!(flow_of(5, &unspecified_control).is_err());
 
         let mut duplicate_control = summary(Some(api::flow_summary::Status::Running(())));
         duplicate_control.controls = vec![
             api::FlowControl::Advance.into(),
             api::FlowControl::Advance.into(),
         ];
-        assert!(flow_of(&duplicate_control).is_err());
+        assert!(flow_of(5, &duplicate_control).is_err());
 
         let mut too_many_controls = summary(Some(api::flow_summary::Status::Running(())));
         too_many_controls.controls =
             vec![api::FlowControl::Pause.into(); lune_domain::flows::FlowControl::ALL.len() + 1];
-        assert!(flow_of(&too_many_controls).is_err());
+        assert!(flow_of(5, &too_many_controls).is_err());
 
         let mut paused_with_dismiss = paused(5);
         paused_with_dismiss
             .controls
             .push(api::FlowControl::DismissNotice.into());
         assert!(
-            flow_of(&paused_with_dismiss)
+            flow_of(5, &paused_with_dismiss)
                 .unwrap()
                 .controls
                 .contains(&FlowControl::DismissNotice)
@@ -2485,7 +2618,7 @@ mod tests {
                 taken_over: false,
                 notice_dismissed: true,
             }));
-        assert!(flow_of(&dismissed_with_dismiss).is_err());
+        assert!(flow_of(5, &dismissed_with_dismiss).is_err());
 
         let mut dismissed = paused(5);
         dismissed.status = Some(api::flow_summary::Status::Paused(api::FlowPausedStatus {
@@ -2493,14 +2626,14 @@ mod tests {
             taken_over: false,
             notice_dismissed: true,
         }));
-        let parsed_dismissed = flow_of(&dismissed).unwrap();
+        let parsed_dismissed = flow_of(5, &dismissed).unwrap();
         assert_eq!(
             parsed_dismissed.state,
             FlowState::Paused {
                 notice_dismissed: true
             }
         );
-        assert!(!parsed_dismissed.waits);
+        assert!(!parsed_dismissed.state.waits());
 
         let structured_unspecified = summary(Some(api::flow_summary::Status::Paused(
             api::FlowPausedStatus {
@@ -2509,24 +2642,24 @@ mod tests {
                 notice_dismissed: false,
             },
         )));
-        assert!(flow_of(&structured_unspecified).is_err());
+        assert!(flow_of(5, &structured_unspecified).is_err());
 
         let stopping_take_over = summary(Some(api::flow_summary::Status::StoppingTakeOver(())));
         assert_eq!(
-            flow_of(&stopping_take_over).unwrap().state,
+            flow_of(5, &stopping_take_over).unwrap().state,
             FlowState::Running
         );
 
         let mut control_label = summary(Some(api::flow_summary::Status::Running(())));
         control_label.stage_label = "\x07".to_owned();
-        assert!(flow_of(&control_label).is_err());
+        assert!(flow_of(5, &control_label).is_err());
 
         let mut bad_limits = summary(Some(api::flow_summary::Status::Running(())));
         bad_limits.step_limits = Some(api::FlowStepLimits {
             timeout_secs: 0,
             idle_secs: 60,
         });
-        assert!(flow_of(&bad_limits).is_err());
+        assert!(flow_of(5, &bad_limits).is_err());
 
         let mut future_pause = summary(Some(api::flow_summary::Status::Paused(
             api::FlowPausedStatus {
@@ -2537,7 +2670,7 @@ mod tests {
         )));
         future_pause.controls = vec![api::FlowControl::Resume.into(), 999];
         future_pause.mode = 99;
-        let parsed = flow_of(&future_pause).unwrap();
+        let parsed = flow_of(5, &future_pause).unwrap();
         assert_eq!(
             parsed.state,
             FlowState::Paused {
@@ -3211,6 +3344,7 @@ mod tests {
     #[test]
     fn flow_of_normalizes_whitespace_only_detail_to_none() {
         let summary = api::FlowSummary {
+            worktree: 5,
             flow_name: "ship".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             step_number: 1,
@@ -3221,7 +3355,7 @@ mod tests {
             detail: Some("   \n\t ".to_owned()),
             ..api::FlowSummary::default()
         };
-        let parsed = flow_of(&summary).unwrap();
+        let parsed = flow_of(5, &summary).unwrap();
         assert_eq!(parsed.state, FlowState::Queued);
         assert_eq!(parsed.detail, None);
     }

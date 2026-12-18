@@ -323,6 +323,8 @@ mod tests {
     fn agent(machine: &str, name: &str, since: u64) -> Agent {
         Agent {
             machine: machine.to_owned(),
+            pid: 1,
+            started_at: None,
             terminal: None,
             harness: None,
             session_cost_micro_usd: None,

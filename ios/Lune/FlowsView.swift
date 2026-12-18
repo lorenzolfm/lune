@@ -21,8 +21,9 @@ extension FlowEntry {
 
     fileprivate var group: FlowGroup {
         switch flow.state {
-        case .paused, .waitingInteractive, .confirmMerge: .needsYou
-        case .running: flow.landing ? .landing : .running
+        case .paused, .waitingForGithub, .waitingInteractive, .confirmMerge: .needsYou
+        case .running: .running
+        case .landing: .landing
         case .queued: .queued
         case .merged, .readyToMerge, .reviewed: .done
         }
@@ -106,7 +107,18 @@ struct FlowsView: View {
         precondition(entry.flow.controls.contains(control))
         guard busy.insert(entry.seat).inserted else { return }
         Task {
-            defer { busy.remove(entry.seat) }
+            defer {
+                let removed = busy.remove(entry.seat)
+                assert(removed != nil)
+            }
+            guard let current = luned.model?.flows.first(where: { $0.seat == entry.seat }),
+                current.project.id == entry.project.id, current.flow == entry.flow,
+                current.terminal == entry.terminal
+            else {
+                failed = "The flow changed. Check its current state and try again."
+                sensory.fire(.error)
+                return
+            }
             do {
                 try await luned.controlFlow(
                     on: entry.machine, worktree: entry.worktree, control: control)
@@ -160,7 +172,10 @@ private struct FlowRow: View {
         let priority: [FlowControl] = [.pause, .resume, .takeOver]
         let offered = entry.flow.controls
         let others = offered.filter { !priority.contains($0) && !$0.isDestructive }
-        return Array((priority.filter(offered.contains) + others).prefix(3))
+        let swipe = Array((priority.filter(offered.contains) + others).prefix(3))
+        assert(Set(swipe).count == swipe.count)
+        assert(swipe.allSatisfy { !$0.isDestructive && offered.contains($0) })
+        return swipe
     }
 
     private var row: some View {
@@ -190,7 +205,7 @@ private struct FlowRow: View {
                     Text(harness.title).font(.caption).foregroundStyle(Palette.mute)
                 }
             }
-            if let detail = flow.detail {
+            if flow.state != .paused(noticeDismissed: true), let detail = flow.detail {
                 Text(detail).font(.subheadline).foregroundStyle(Palette.mute).lineLimit(2)
             }
             Text("\(entry.project.name) · \(entry.machine)")

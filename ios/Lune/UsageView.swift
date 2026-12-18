@@ -37,7 +37,7 @@ struct UsageView: View {
                     if model.inbox.isEmpty {
                         Text("No agents reported").foregroundStyle(Palette.mute)
                     } else {
-                        ForEach(model.inbox, id: \.self) { agent in
+                        ForEach(model.inbox, id: \.identity) { agent in
                             CostRow(agent: agent)
                         }
                     }
@@ -79,7 +79,7 @@ private struct CostRow: View {
     let agent: Agent
 
     var body: some View {
-        if let terminal = agent.terminal {
+        if let terminal = agent.seatedTerminal {
             NavigationLink(value: terminal) { row }
         } else {
             row
