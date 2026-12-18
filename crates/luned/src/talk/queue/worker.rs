@@ -334,14 +334,14 @@ impl Worker {
             Ok(false) => {}
             Err(why) => return Ok(Decision::Hold(journal::clamped(&why))),
         }
-        match flows::ops::poll_pr(&dir) {
+        match flows::ops::poll_pr_checked(&dir, "flows::poll_pr", None) {
             Ok(flows::ops::PrPoll::NoPullRequest) => {}
             Ok(_) => {
                 return Err(format!(
                     "check the branch and pull request for {dir} before shipping"
                 ));
             }
-            Err(why) => return Ok(Decision::Hold(journal::clamped(&why))),
+            Err(why) => return Ok(Decision::Hold(journal::clamped(&why.to_string()))),
         }
         let current = flows::ops::refuse_default_branch(&dir)?;
         if current.as_str() != branch
