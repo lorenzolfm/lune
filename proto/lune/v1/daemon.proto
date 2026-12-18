@@ -200,10 +200,7 @@ message NewProjectRequest {
 }
 
 message NewProjectResponse {
-  oneof landed {
-    uint64 worktree = 1;
-    uint64 project = 2;
-  }
+  uint64 worktree = 1;
 }
 
 message ListContentsRequest {

@@ -50,7 +50,6 @@ use crate::api::list_github_repositories_response::GithubRepository as ApiGitHub
 use crate::api::list_repositories_response::Repository;
 use crate::api::list_skills_response::Skill;
 use crate::api::make_worktree_response::Landed;
-use crate::api::new_project_response::Landed as NewLanded;
 use crate::api::update_mux_response;
 use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
@@ -1180,14 +1179,10 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let _guard = guard;
             let folder = repositories::clone_github(&repository, &kept_dirs)?;
-            let landed = match start_project(&layouts, &folder, opens)
-                .map_err(|error| CloneUnopened { folder, error })?
-            {
-                StartedLanding::Worktree(worktree) => ClonedLanded::Worktree(worktree.get()),
-                StartedLanding::Project(project) => ClonedLanded::Project(project.get()),
-            };
+            let worktree = start_project(&layouts, &folder, opens)
+                .map_err(|error| CloneUnopened { folder, error })?;
             Ok(CloneRepositoryResponse {
-                landed: Some(landed),
+                landed: Some(ClonedLanded::Worktree(worktree.get())),
             })
         });
         Ok(Response::new(self.counted(answer)))
@@ -1213,17 +1208,11 @@ impl Daemon for Host {
         }
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
-            let worktree = repositories::new_project(&folder)?;
-            let landed =
-                match start_project(&layouts, &worktree, opens).map_err(|error| NewUnopened {
-                    folder: worktree,
-                    error,
-                })? {
-                    StartedLanding::Worktree(worktree) => NewLanded::Worktree(worktree.get()),
-                    StartedLanding::Project(project) => NewLanded::Project(project.get()),
-                };
+            let folder = repositories::new_project(&folder)?;
+            let worktree = start_project(&layouts, &folder, opens)
+                .map_err(|error| NewUnopened { folder, error })?;
             Ok(NewProjectResponse {
-                landed: Some(landed),
+                worktree: worktree.get(),
             })
         });
         Ok(Response::new(self.counted(answer)))
@@ -2552,11 +2541,7 @@ impl Daemon for Host {
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let unopenable = |why: String| InvalidRequest::field(RequestField::Opens, why);
-        let opens = match opens {
-            None => Opens::Shell,
-            opens @ Some(_) => Opens::of_api(opens).map_err(unopenable)?,
-        };
+        let opens = opens_first(opens)?;
         let agent_asked = matches!(opens, Opens::Agent(_));
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
@@ -3877,15 +3862,11 @@ fn worktree_folder(
     Ok(dir?)
 }
 
-enum StartedLanding {
-    Worktree(WorktreeId),
-    Project(ProjectId),
-}
-
 fn opens_first(opens: Option<api::Opens>) -> Result<Opens, InvalidRequest> {
     match opens {
         None => Ok(Opens::Shell),
-        Some(opens) => Opens::of_api(Some(opens)).map_err(InvalidRequest::new),
+        Some(opens) => Opens::of_api(Some(opens))
+            .map_err(|why| InvalidRequest::field(RequestField::Opens, why)),
     }
 }
 
@@ -3893,7 +3874,7 @@ fn start_project(
     layouts: &SyncSender<layouts::Command>,
     folder: &Dir,
     opens: Opens,
-) -> Result<StartedLanding, StartError> {
+) -> Result<WorktreeId, StartError> {
     let change = projects::start_ask(folder, opens).map_err(InvalidRequest::new)?;
     let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
         change,
@@ -3901,11 +3882,8 @@ fn start_project(
     })?;
     let Changed { outcome, .. } = changed?;
     match outcome {
-        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => {
-            Ok(StartedLanding::Worktree(worktree))
-        }
-        Outcome::Project(project) => Ok(StartedLanding::Project(project)),
-        Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
+        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => Ok(worktree),
+        Outcome::Project(_) | Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
             Err(StartError::UnexpectedOutcome(format!(
                 "starting {folder} returned unexpected layout outcome {outcome:?}"
             )))

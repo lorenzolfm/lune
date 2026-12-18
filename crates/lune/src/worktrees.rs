@@ -23,7 +23,6 @@ use luned::api::change_projects_request::{ReorderProjects, ReorderTerminals, Reo
 use luned::api::change_projects_response::Made;
 use luned::api::clone_repository_response::Landed as ClonedAnswered;
 use luned::api::make_worktree_response::Landed as Answered;
-use luned::api::new_project_response::Landed as NewAnswered;
 use luned::api::projects::Held;
 use luned::api::{
     self, ChangeProjectsRequest, CloneRepositoryRequest, ListWorkRequest, MakeWorktreeRequest,
@@ -809,18 +808,11 @@ pub fn made_new(
         )
         .await?;
         let unsaid = || Unready::InDoubt("luned ended its answer with no new project".to_owned());
-        match answered
-            .and_then(|answered| answered.landed)
-            .ok_or_else(unsaid)?
-        {
-            NewAnswered::Worktree(id) => WorktreeId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("worktree")))
-                .map(Landed::Made)
-                .map(Landing::Worktree),
-            NewAnswered::Project(id) => ProjectId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("project")))
-                .map(Landing::Unopened),
-        }
+        let worktree = answered.ok_or_else(unsaid)?.worktree;
+        WorktreeId::of(worktree)
+            .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+            .map(Landed::Made)
+            .map(Landing::Worktree)
     };
     let made = on_current(path, asking).unwrap_or_else(|unasked| Err(Unready::Failed(unasked)));
     made.map_err(|unready| match unready {

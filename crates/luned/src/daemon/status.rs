@@ -106,6 +106,7 @@ impl DaemonError {
             | DaemonError::Unready(Unready::InDoubt(_))
             | DaemonError::WorktreeUnopened(_)
             | DaemonError::CloneUnopened(_)
+            | DaemonError::New(Unmade::InDoubt(_))
             | DaemonError::NewUnopened(_)
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))

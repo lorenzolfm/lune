@@ -55,12 +55,8 @@ impl<'a> Vars<'a> {
     }
 
     pub fn command(self, program: &str) -> Command {
-        const GIT_CONFIG_OVERRIDES: [(&str, &str); 4] = [
-            ("maintenance.auto", "false"),
-            ("core.fsync", "none"),
-            ("user.name", "t"),
-            ("user.email", "t@t"),
-        ];
+        const GIT_CONFIG_OVERRIDES: [(&str, &str); 2] =
+            [("maintenance.auto", "false"), ("core.fsync", "none")];
         const _: () = {
             let mut i = 0;
             while i < GIT_CONFIG_OVERRIDES.len() {

@@ -241,18 +241,40 @@ pub fn repository_typed(text: &str) -> Option<NameWithOwner> {
     if text.is_empty() || text.chars().any(char::is_whitespace) {
         return None;
     }
-    if let Some(rest) = on_github(text) {
-        let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let (scheme, rest) = text
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+        .map_or((None, text), |(scheme, rest)| (Some(scheme), rest));
+    if let Some(scheme) = scheme {
+        if scheme.eq_ignore_ascii_case("ssh") {
+            return github_repository_of(text, |_| None);
+        }
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.eq_ignore_ascii_case(GITHUB) || host.eq_ignore_ascii_case("www.github.com") {
+        let path = path.split(['?', '#']).next()?;
         let mut parts = path.split('/');
         let (owner, name) = (parts.next()?, parts.next()?);
-        let name = name.strip_suffix(".git").unwrap_or(name);
-        return NameWithOwner::parse(owner, name).ok();
+        let parent = |part: &str| {
+            ["..", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|up| part.eq_ignore_ascii_case(up))
+        };
+        if path.contains('\\') || parts.any(parent) {
+            return None;
+        }
+        return NameWithOwner::parse(owner, name.strip_suffix(".git").unwrap_or(name)).ok();
     }
-    if text.contains(':') {
+    if scheme.is_some() {
+        return None;
+    }
+    if host.contains(':') {
         return github_repository_of(text, |_| None);
     }
-    let (owner, name) = text.split_once('/')?;
-    NameWithOwner::parse(owner, name).ok()
+    NameWithOwner::parse(host, path).ok()
 }
 
 pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
@@ -4230,6 +4252,8 @@ mod tests {
             " cashubtc/cdk ",
             "https://github.com/cashubtc/cdk",
             "https://www.github.com/cashubtc/cdk.git",
+            "HTTPS://GitHub.com/CashuBTC/cdk/tree/main",
+            "GitHub.com/cashubtc/cdk?link=https://example.com",
             "github.com/cashubtc/cdk/pull/12",
             "http://github.com/cashubtc/cdk?tab=readme",
             "git@github.com:cashubtc/cdk.git",
@@ -4248,6 +4272,11 @@ mod tests {
             "https://gitlab.com/cashubtc/cdk",
             "git@gitlab.com:cashubtc/cdk.git",
             "https://github.com/cashubtc",
+            "file://github.com/cashubtc/cdk",
+            "https://github.com.example.org/cashubtc/cdk",
+            "https://github.com/cashubtc/cdk/../../other/repo",
+            "https://github.com/cashubtc/cdk/%2E%2e/other",
+            r"https://github.com/cashubtc/cdk/tree\..\..\other",
         ] {
             assert_eq!(repository_typed(typed), None, "{typed}");
         }

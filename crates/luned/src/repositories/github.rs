@@ -28,7 +28,7 @@ pub const GITHUB_LIST_PATIENCE: Duration = Duration::from_secs(30);
 
 pub const CLONE_PATIENCE: Duration = Duration::from_secs(200);
 
-const CLONING_FOLDER: &str = ".cloning";
+pub(super) const CLONING_FOLDER: &str = ".cloning";
 
 const GIT_FOLDER: &str = ".git";
 
@@ -511,7 +511,7 @@ pub(crate) fn clone_github(
     }
 }
 
-fn lock_cloning_dir(cloning_root: &Path) -> Result<File, String> {
+pub(super) fn lock_cloning_dir(cloning_root: &Path) -> Result<File, String> {
     assert!(cloning_root.is_dir(), "cloning root exists before locking");
     let lock_path = cloning_root.join(PUBLISH_LOCK);
     let lock_file = OpenOptions::new()

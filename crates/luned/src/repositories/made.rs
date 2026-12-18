@@ -1,12 +1,16 @@
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 use lune_domain::projects::Dir;
 
-use super::OWNED_FOLDER;
+use crate::program::{self, Ran};
+use crate::{links, projects};
+
 use super::github::{CloneFolder, owned_root_dir, repository_var_set};
+use super::{CLONE_PATIENCE, OWNED_FOLDER, github};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NewFolder(CloneFolder);
@@ -22,11 +26,6 @@ impl NewFolder {
             return Err(format!(
                 "{text:?} starts with {}, and a new project's folder does not",
                 &text[..1]
-            ));
-        }
-        if text.trim() != text {
-            return Err(format!(
-                "{text:?} starts or ends in a space, and a new project's folder does not"
             ));
         }
         CloneFolder::parse(text).map(NewFolder)
@@ -53,29 +52,81 @@ impl fmt::Display for NewFolder {
 pub(crate) enum Unmade {
     Present(String),
     Failed(String),
+    InDoubt(String),
 }
 
 impl fmt::Display for Unmade {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unmade::Present(why) | Unmade::Failed(why) => f.write_str(why),
+            Unmade::Present(why) | Unmade::Failed(why) | Unmade::InDoubt(why) => f.write_str(why),
         }
     }
 }
 
 impl std::error::Error for Unmade {}
 
+const MAKING: Duration = Duration::from_mins(3);
+const PRESENT: u8 = 3;
+const FAILED: u8 = 4;
+const _: () = assert!(MAKING.as_secs() < CLONE_PATIENCE.as_secs());
+
 pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
+    let mut helper = Command::new(program::luned().map_err(Unmade::Failed)?);
+    helper.args(["new-project", "--", folder.as_str()]);
+    let uncertain = |why: String| {
+        Unmade::InDoubt(format!(
+            "wt new {}: {why}, check the folder before retrying",
+            folder.target()
+        ))
+    };
+    let ran =
+        program::run_alone(&mut helper, MAKING).map_err(|error| uncertain(error.to_string()))?;
+    let Ran::Ended {
+        status,
+        stdout,
+        stderr,
+    } = ran
+    else {
+        return Err(uncertain(format!("timed out after {MAKING:?}")));
+    };
+    if !status.success() {
+        let why =
+            links::failure(&String::from_utf8_lossy(&stderr)).unwrap_or_else(|| status.to_string());
+        return Err(match status.code() {
+            Some(code) if code == i32::from(PRESENT) => Unmade::Present(why),
+            Some(code) if code == i32::from(FAILED) => Unmade::Failed(why),
+            _ => uncertain(why),
+        });
+    }
+    let path = std::str::from_utf8(&stdout).map_err(|error| uncertain(error.to_string()))?;
+    let path = path
+        .strip_suffix('\n')
+        .ok_or_else(|| uncertain("missing worktree".to_owned()))?;
+    Dir::parse(path).map_err(uncertain)
+}
+
+pub(crate) fn make_project(folder: &NewFolder) -> ExitCode {
+    match make(folder) {
+        Ok(worktree) => {
+            println!("{worktree}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}{error}", links::WHY);
+            match error {
+                Unmade::Present(_) => ExitCode::from(PRESENT),
+                Unmade::Failed(_) => ExitCode::from(FAILED),
+                Unmade::InDoubt(_) => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+fn make(folder: &NewFolder) -> Result<Dir, Unmade> {
     let named = folder.target();
     if let Some(var) = repository_var_set() {
         return Err(Unmade::Failed(format!(
             "{var} is set in luned's environment, so lune makes no repository at {named}"
-        )));
-    }
-    if wt::hook::install_target().is_err() {
-        return Err(Unmade::Failed(format!(
-            "lune makes {named} with wt new, and no wt is installed where its hook runs it: \
-             ~/.local/bin/wt, ~/.nix-profile/bin/wt or /run/current-system/sw/bin/wt"
         )));
     }
     let Some(owned_root) = owned_root_dir() else {
@@ -83,39 +134,52 @@ pub(crate) fn new_project(folder: &NewFolder) -> Result<Dir, Unmade> {
             "HOME is not set to an absolute path, so lune cannot make {named}"
         )));
     };
-    fs::create_dir_all(owned_root.as_path())
-        .map_err(|error| Unmade::Failed(format!("{owned_root}: {error}")))?;
-    let container = owned_root
-        .try_at(&folder.0.to_subfolder())
-        .map_err(Unmade::Failed)?;
-    assert!(
-        container.as_path().starts_with(owned_root.as_path()),
-        "a new project's folder is in ~/lune"
-    );
-    match fs::symlink_metadata(container.as_path()) {
-        Ok(_) => return Err(Unmade::Present(format!("{named} is already present"))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(Unmade::Failed(format!("{container}: {error}"))),
+    let container = claim(&owned_root, folder)?;
+    let made = wt::hook::install_target()
+        .map_err(|_| {
+            format!(
+                "lune makes {named} with wt new, and no wt is installed where its hook runs it: \
+                 ~/.local/bin/wt, ~/.nix-profile/bin/wt or /run/current-system/sw/bin/wt"
+            )
+        })
+        .and_then(|_| {
+            wt::cmd::new::run(container.as_path())
+                .map_err(|error| format!("wt new {named}: {error:#}"))
+        });
+    let worktree = made.map_err(|why| match fs::remove_dir(container.as_path()) {
+        Ok(()) => Unmade::Failed(why),
+        Err(error) => Unmade::InDoubt(format!("{why}, could not remove {container}: {error}")),
+    })?;
+    let path = worktree
+        .to_str()
+        .ok_or_else(|| Unmade::InDoubt(format!("{} is not UTF-8", worktree.display())))?;
+    let worktree = Dir::parse(path).map_err(Unmade::InDoubt)?;
+    if worktree.as_path().parent() != Some(container.as_path()) {
+        return Err(Unmade::InDoubt(format!(
+            "{worktree} is outside {container}"
+        )));
     }
-    let worktree = wt::cmd::new::run(container.as_path())
-        .map_err(|error| Unmade::Failed(format!("wt new {named}: {error:#}")))?;
-    let (container, worktree) = (canonical(container.as_path())?, canonical(&worktree)?);
-    assert!(
-        container
-            .below(&worktree)
-            .is_some_and(|below| !below.is_own()),
-        "wt new makes the first worktree inside the project's folder"
-    );
     Ok(worktree)
 }
 
-fn canonical(path: &Path) -> Result<Dir, Unmade> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| Unmade::Failed(format!("{}: {error}", path.display())))?;
-    let text = canonical
-        .to_str()
-        .ok_or_else(|| Unmade::Failed(format!("{} is no UTF-8 path", canonical.display())))?;
-    Dir::parse(text).map_err(Unmade::Failed)
+fn claim(owned_root: &Dir, folder: &NewFolder) -> Result<Dir, Unmade> {
+    let cloning = owned_root.as_path().join(github::CLONING_FOLDER);
+    fs::create_dir_all(&cloning)
+        .map_err(|error| Unmade::Failed(format!("{}: {error}", cloning.display())))?;
+    let root = projects::found(owned_root.as_str()).map_err(Unmade::Failed)?;
+    let container = root
+        .try_at(&folder.0.to_subfolder())
+        .map_err(Unmade::Failed)?;
+    assert_eq!(container.as_path().parent(), Some(root.as_path()));
+    assert_eq!(container.last(), folder.as_str());
+    let _lock = github::lock_cloning_dir(&cloning).map_err(Unmade::Failed)?;
+    match fs::create_dir(container.as_path()) {
+        Ok(()) => Ok(container),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Unmade::Present(
+            format!("{} is already present", folder.target()),
+        )),
+        Err(error) => Err(Unmade::Failed(format!("{container}: {error}"))),
+    }
 }
 
 #[cfg(test)]

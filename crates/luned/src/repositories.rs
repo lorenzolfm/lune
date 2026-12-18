@@ -20,7 +20,7 @@ pub(crate) use github::{
     CloneError, clone_github, found_github, is_cloning_folder, is_reserved_owned_entry,
 };
 pub use made::NewFolder;
-pub(crate) use made::{Unmade, new_project};
+pub(crate) use made::{Unmade, make_project, new_project};
 
 pub const OWNED_FOLDER: &str = "lune";
 

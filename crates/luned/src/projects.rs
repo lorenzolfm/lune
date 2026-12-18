@@ -86,8 +86,10 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
 }
 
 pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {
-    let dir = found(folder.as_str())?;
-    let spot = spot::of(&dir, SPOT_LOOK)?;
+    let spot = spot(folder.as_str())?;
+    if spot.subfolder().is_none() || spot.place() != *folder {
+        return Err(format!("{folder} is no longer the worktree that was made"));
+    }
     Ok(Ask::Change(Change::Join { spot, opens }))
 }
 

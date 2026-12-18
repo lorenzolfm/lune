@@ -1918,6 +1918,10 @@ fn another_machine_s_repositories_are_listed_there() {
 fn github_repositories_are_listed_and_cloned_locally_and_on_another_machine() {
     let here = Host::new();
     let far = Host::new();
+    script(
+        &far.bin().join("clone-agent"),
+        "touch agent-ran\nexec sleep 600\n",
+    );
     FakeSsh::new(here.bin()).reaches("far", far.vars());
 
     let origins = tempfile::tempdir().unwrap();
@@ -2122,7 +2126,9 @@ exit 2
                 on: on("far"),
                 owner: "bob".to_owned(),
                 name: "remote-app".to_owned(),
-                opens: None,
+                opens: Some(
+                    Opens::Command(Argv::parse(vec!["clone-agent".to_owned()]).unwrap()).to_api(),
+                ),
             })
             .await
             .unwrap()
@@ -2138,6 +2144,12 @@ exit 2
         let far_clone = far.home.path().join("lune").join("remote-app");
         assert!(far_clone.join(".bare").is_dir());
         assert!(far_clone.join("main").is_dir());
+        let ran_at = far_clone.join("main/agent-ran");
+        lune_waits::eventually_async(
+            "the cloned project's agent runs on the chosen machine",
+            async || ran_at.is_file().then_some(()),
+        )
+        .await;
 
         let mut duplicate = daemon
             .clone_repository(CloneRepositoryRequest {
@@ -2183,11 +2195,24 @@ fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
         "touch agent-ran\nexec sleep 600\n",
     );
     FakeSsh::new(here.bin()).reaches("far", far.vars());
-    let _far = start(far.vars()).unwrap();
+    let with_identity = |host: &Host| {
+        let config = host.home.path().join(".gitconfig");
+        fs::write(
+            &config,
+            "[user]\nname = t\nemail = t@t\n[core]\nhooksPath = ~/.hooks\n",
+        )
+        .unwrap();
+        let mut daemon = host.vars().command(LUNED);
+        daemon.env("GIT_CONFIG_GLOBAL", config);
+        start_as(daemon).unwrap()
+    };
+    let _far = with_identity(&far);
     hosts(&here, "far\n");
-    let _here = start(here.vars()).unwrap();
+    let _here = with_identity(&here);
     reached(&here, "far", |_| true);
-    fs::create_dir_all(here.home.path().join("lune").join("taken")).unwrap();
+    let owned = here.home.path().join("lune");
+    fs::create_dir_all(owned.join("taken")).unwrap();
+    symlink("taken", owned.join("linked")).unwrap();
 
     let on = |destination: &str| {
         Some(On {
@@ -2218,14 +2243,8 @@ fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
                 ..asked(on, "notes")
             };
             let mut made = daemon.new_project(asking).await.unwrap().into_inner();
-            let landed = made.message().await.unwrap().unwrap().landed;
-            assert!(
-                matches!(
-                    landed,
-                    Some(luned::api::new_project_response::Landed::Worktree(id)) if id > 0
-                ),
-                "{landed:?}"
-            );
+            let worktree = made.message().await.unwrap().unwrap().worktree;
+            assert!(worktree > 0);
             let notes = home.path().join("lune").join("notes");
             assert!(notes.join(".bare").is_dir());
             assert_eq!(
@@ -2255,31 +2274,76 @@ fn a_new_project_is_made_with_wt_in_lune_here_and_on_another_machine() {
             }
         }
 
+        let alias = owned.join("redirected");
+        symlink("notes/main", &alias).unwrap();
+        for path in [&alias, &owned.join("notes")] {
+            let folder = Dir::parse(path.to_str().unwrap()).unwrap();
+            let ask = luned::projects::start_ask(&folder, Opens::Shell);
+            assert!(matches!(ask, Err(why) if why.contains("no longer the worktree")));
+        }
+
         let present = |name: &str| asked(None, name);
-        let mut again = daemon
-            .new_project(present("notes"))
+        let invalid = NewProjectRequest {
+            opens: Some(api::Opens::default()),
+            ..asked(on("far"), "bad-agent")
+        };
+        let bad = daemon.new_project(invalid).await.unwrap_err();
+        assert_eq!(bad.code(), Code::InvalidArgument);
+        assert!(bad.message().contains("opens"));
+        assert!(!far.home.path().join("lune/bad-agent").exists());
+
+        for name in ["notes", "taken", "linked"] {
+            let mut reply = daemon
+                .new_project(present(name))
+                .await
+                .unwrap()
+                .into_inner();
+            let error = reply.message().await.unwrap_err();
+            assert_eq!(error.code(), Code::AlreadyExists, "{name}: {error:?}");
+        }
+        assert!(owned.join("linked").is_symlink());
+        assert_eq!(fs::read_dir(owned.join("taken")).unwrap().count(), 0);
+
+        let mut first = daemon
+            .new_project(present("race"))
             .await
             .unwrap()
             .into_inner();
-        let again = again.message().await.unwrap_err();
-        assert_eq!(again.code(), Code::AlreadyExists, "{again:?}");
-        let mut taken = daemon
-            .new_project(present("taken"))
+        let mut second = daemon
+            .new_project(present("race"))
             .await
             .unwrap()
             .into_inner();
-        let taken = taken.message().await.unwrap_err();
-        assert_eq!(taken.code(), Code::AlreadyExists, "{taken:?}");
-        assert!(
-            !here
-                .home
-                .path()
-                .join("lune")
-                .join("taken")
-                .join(".bare")
-                .exists(),
-            "a folder already there is left as it is"
+        let mut results = [first.message().await, second.message().await];
+        results.sort_by_key(Result::is_err);
+        let [winner, other] = results;
+        assert!(winner.unwrap().unwrap().worktree > 0);
+        assert_eq!(other.unwrap_err().code(), Code::AlreadyExists);
+        assert!(here.home.path().join("lune/race/main/.git").is_file());
+
+        let hooks = here.home.path().join(".hooks");
+        fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        script(&hook, "exit 1\n");
+        let mut failed = daemon
+            .new_project(present("retry"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            failed.message().await.unwrap_err().code(),
+            Code::FailedPrecondition
         );
+        assert!(!here.home.path().join("lune/retry").exists());
+
+        script(&hook, "touch ../keep-me\nexit 1\n");
+        let mut partial = daemon
+            .new_project(present("retry"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(partial.message().await.unwrap_err().code(), Code::Aborted);
+        assert!(here.home.path().join("lune/retry/keep-me").is_file());
 
         for refused in ["", ".hidden", "-flag", "~", "a/b", ".bare"] {
             let bad = daemon.new_project(present(refused)).await.unwrap_err();
