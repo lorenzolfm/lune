@@ -217,6 +217,30 @@ Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 second `Esc` within 300 ms goes to the view you just left and puts you back in
 Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
 
+### Single-key shortcuts
+
+To change the Normal-mode shortcuts, set `single_key_shortcuts` in
+`$XDG_CONFIG_HOME/lune/config.toml` (usually `~/.config/lune/config.toml`)
+and restart lune.
+
+```toml
+[keys]
+single_key_shortcuts = "alt"
+```
+
+- `"enabled"` is the default. The keys below work as written.
+- `"disabled"` turns off sidebar character shortcuts, flash jump, the dashboard
+  help shortcut and `i`/`a` to enter Insert. Use the arrow keys, `Tab`, `Enter`,
+  `Esc`, the `Space` menu or the command palette. Click **Keys** in the sidebar
+  or press `Space ?` there to see the available bindings.
+- `"alt"` requires Alt for these shortcuts. Press `Alt d` then `d` for a close
+  chord. Use `Alt f` to filter projects and `Alt m` to toggle unread so that
+  `Alt p` and `Alt u` remain available for reading aloud.
+
+Text entry, menu choices and keys specific to the focused component, such as
+scrollback navigation and review commands, keep their usual bindings. An
+invalid setting shows a warning and leaves single-key shortcuts enabled.
+
 ### Reading aloud
 
 Use `Alt u` to read a selection or the brief. During a reading, `Alt u` pauses
@@ -308,11 +332,12 @@ the next one (the one before when it was last). `Layout` › `Show as tabs` puts
 each view in a tab of its own, and `Show as panes` gathers them all into one
 tab.
 
-Notices pop up as toasts in the top-right corner of the views. Info fades after
-3 seconds, warnings after 10 and errors after 15; `x` in the sidebar (or
-`Log` › `Dismiss notice`) dismisses the newest sooner. `Log` › `Open` shows
-every notice of this lune, faded ones too, newest first, and `Log` › `Yank`
-copies the one under the cursor, or the whole log when the window is closed.
+The status bar shows the newest notice and counts other active notices.
+Info fades after 3 seconds, warnings after 10 and errors after 15. Press `x`
+in the sidebar or choose `Log` › `Dismiss notice` to dismiss the newest sooner.
+`Log` › `Open` shows the full text of recent notices, including faded ones,
+newest first. `Log` › `Yank` copies the one under the cursor, or the whole log
+when the window is closed.
 
 ### The menu bar and system tray
 
