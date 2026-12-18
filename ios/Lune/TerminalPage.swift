@@ -74,6 +74,32 @@ private struct SizeHolding: Equatable {
     let ready: Bool
 }
 
+private struct SizeNotice: View {
+    let notice: String
+    let fitPhone: () -> Void
+
+    init(_ notice: String, fitPhone: @escaping () -> Void) {
+        self.notice = notice
+        self.fitPhone = fitPhone
+    }
+
+    var body: some View {
+        HStack {
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+            Spacer()
+            Button(action: fitPhone) {
+                Text("Fit phone")
+                    .font(.caption.bold())
+                    .touchTarget()
+            }
+        }
+        .padding(.horizontal)
+        .background(Palette.surface)
+    }
+}
+
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -124,35 +150,19 @@ struct TerminalContent: View {
                 }
             }
             .safeAreaInset(edge: .top) {
-                if isActive {
-                    VStack(spacing: 0) {
-                        if let failed {
-                            ErrorBanner(failed) {
-                                self.failed = nil
-                            }
+                VStack(spacing: 0) {
+                    if let failed {
+                        ErrorBanner(failed) {
+                            self.failed = nil
                         }
-                        if let notice = sizeMode.notice {
-                            HStack {
-                                Text(notice)
-                                    .font(.caption)
-                                    .foregroundStyle(Palette.mute)
-                                Spacer()
-                                Button {
-                                    sizeMode = .wantPhone
-                                } label: {
-                                    Text("Fit phone")
-                                        .font(.caption.bold())
-                                        .touchTarget()
-                                }
-                            }
-                            .padding(.horizontal)
-                            .background(Palette.surface)
-                        }
+                    }
+                    if let notice = sizeMode.notice {
+                        SizeNotice(notice) { sizeMode = .wantPhone }
                     }
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if isActive, case .shown(_, let view) = seeing {
+                if case .shown(_, let view) = seeing {
                     KeyBar(
                         ctrl: $ctrl, typing: $typing,
                         press: { press($0, into: view) },
@@ -165,6 +175,10 @@ struct TerminalContent: View {
                     ctrl = false
                 }
             }
+            .onChange(of: phase) { _, now in
+                if now != .active { forgetHiddenViewport() }
+            }
+            .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
@@ -208,6 +222,10 @@ struct TerminalContent: View {
                 }
             }
         }
+    }
+
+    private func forgetHiddenViewport() {
+        if !isActive { viewport = nil }
     }
 
     private func holdSize() async {

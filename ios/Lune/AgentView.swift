@@ -26,6 +26,11 @@ extension Answer {
     }
 }
 
+private struct ScreenReading: Equatable {
+    let request: AgentScreenRequest?
+    let active: Bool
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
     let isActive: Bool
@@ -85,7 +90,7 @@ struct AgentView: View {
             }
         }
         .onAppear {
-            isVisible = true
+            isVisible = isActive
         }
         .onDisappear {
             isVisible = false
@@ -93,6 +98,7 @@ struct AgentView: View {
             dictation.stop()
         }
         .onChange(of: isActive) { _, active in
+            isVisible = active
             if !active {
                 typing = false
                 dictation.stop()
@@ -111,7 +117,14 @@ struct AgentView: View {
             }
         }
         .refreshable { await load(hapticOnError: true) }
-        .task(id: agent.map(AgentScreenRequest.init)) { await load() }
+        .task(
+            id: ScreenReading(
+                request: agent.map(AgentScreenRequest.init),
+                active: isActive && scenePhase == .active)
+        ) {
+            guard isActive, scenePhase == .active else { return }
+            await load()
+        }
         .sensoryCue(sensory)
     }
 
@@ -239,7 +252,7 @@ struct AgentView: View {
             if outbox.outgoing.clears() {
                 sentOn = waiting?.at.shown
             }
-            if keyboard, isVisible, isActive, !answering, let waiting, acceptsWords(waiting) {
+            if keyboard, isVisible, !answering, let waiting, acceptsWords(waiting) {
                 typing = true
             }
         }

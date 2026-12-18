@@ -44,6 +44,7 @@ struct TerminalScreen: View {
             let shown = font.shownPoints(for: textSize, magnification: pinched)
             let cell = TerminalFont.cell(shown)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
+            let measured = isActive ? cells : viewport
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
@@ -128,11 +129,11 @@ struct TerminalScreen: View {
                         reader.scrollTo(TerminalScreen.cursorAt)
                     }
                 }
-                .onChange(of: cells) { _, updated in
+                .onChange(of: measured) { _, updated in
                     viewport = updated
                 }
                 .onAppear {
-                    viewport = cells
+                    viewport = measured
                     reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                 }
             }
