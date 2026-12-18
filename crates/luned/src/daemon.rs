@@ -103,10 +103,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
-    fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
-    ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
-    tailnet, talk, terminate, topics, watch, work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices,
+    discovery, eza, fetches, flows, git, github, journal, keeps, log, machine, needs,
+    orchestrators, owns, pi, ports, printed, program, projects, release, remote, repositories,
+    review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -326,7 +326,21 @@ pub async fn serve(
     let owns = Arc::new(AtomicBool::new(false));
     let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
-    custom_agents::follow(core.clone(), Arc::clone(&custom_registry), SWEEP)?;
+    let codex_folder = folders
+        .codex
+        .clone()
+        .map(transcripts::Folder::into_path_buf);
+    if codex_folder.is_none() {
+        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
+    }
+    discovery::follow(
+        core.clone(),
+        codex_folder,
+        Arc::clone(&custom_registry),
+        watchers.standing.subscribe(),
+        watchers.shown.subscribe(),
+        SWEEP,
+    )?;
     let queued = Arc::new(AtomicBool::new(false));
     let overnight = Arc::new(AtomicBool::new(false));
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
@@ -589,7 +603,7 @@ fn follow(
         claude: claude_folder,
         agy: agy_folder,
         pi: pi_folder,
-        codex: codex_folder,
+        codex: _,
     } = folders;
     match &claude_folder {
         Some(claude_dir) => {
@@ -684,12 +698,7 @@ fn follow(
         read,
         pids,
         tell,
-    )?;
-    let Some(codex_folder) = codex_folder else {
-        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
-        return Ok(());
-    };
-    codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
+    )
 }
 
 fn signal_end(end: oneshot::Sender<()>) {
