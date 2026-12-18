@@ -3,7 +3,8 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -430,7 +431,6 @@ fn fork_of(said: &[u8]) -> Result<Option<Fork>, String> {
     repository_of(said).map(|viewed| viewed.fork)
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum Answer {
     Stayed(Option<Pulled>),
     Partly { own: Option<Pulled>, why: String },
@@ -614,29 +614,59 @@ pub(crate) enum LocalWorktreeIssue {
 
 const LOCAL_REPO_CACHE_TTL: Duration = Duration::from_secs(30);
 const LOCAL_REPO_CACHE_MAX: usize = 256;
-const GIT_COMMON_WALK_MAX: usize = 64;
+const GIT_POINTER_BYTES_MAX: usize = lune_domain::projects::PATH_BYTES_MAX + "gitdir: \r\n".len();
+
+enum LocalRepository {
+    Shared(RepositoryName),
+    Uncached(Option<RepositoryName>),
+}
+
+impl LocalRepository {
+    fn into_repo(self) -> Option<RepositoryName> {
+        match self {
+            Self::Shared(repo) => Some(repo),
+            Self::Uncached(repo) => repo,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConfigStamp {
+    modified: SystemTime,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl ConfigStamp {
+    fn read(common_dir: &OsDir) -> Option<Self> {
+        let meta = fs::metadata(common_dir.as_path().join("config")).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            modified: meta.modified().ok()?,
+            inode: meta.ino(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
 
 struct LocalRepoEntry {
-    repo: Option<RepositoryName>,
-    config_mtime: Option<SystemTime>,
+    config: ConfigStamp,
     cached_at: Instant,
+    repo: OnceLock<Option<RepositoryName>>,
 }
 
 struct LocalRepositoryCache {
-    entries: Mutex<HashMap<OsDir, LocalRepoEntry>>,
+    entries: Mutex<HashMap<OsDir, Arc<LocalRepoEntry>>>,
     ttl: Duration,
     max_entries: usize,
-}
-
-impl Default for LocalRepositoryCache {
-    fn default() -> Self {
-        Self::new(LOCAL_REPO_CACHE_TTL, LOCAL_REPO_CACHE_MAX)
-    }
 }
 
 impl LocalRepositoryCache {
     fn new(ttl: Duration, max_entries: usize) -> Self {
         assert!(max_entries > 0);
+        assert!(!ttl.is_zero());
         Self {
             entries: Mutex::new(HashMap::new()),
             ttl,
@@ -644,55 +674,71 @@ impl LocalRepositoryCache {
         }
     }
 
-    fn get_or_load(
-        &self,
-        common_dir: &OsDir,
-        load: impl FnOnce() -> Option<RepositoryName>,
-    ) -> Option<RepositoryName> {
-        self.get_or_load_at(common_dir, Instant::now(), load)
+    fn entry(&self, common_dir: &OsDir, config: ConfigStamp, now: Instant) -> Arc<LocalRepoEntry> {
+        let mut entries = locked(&self.entries);
+        let fresh =
+            |entry: &LocalRepoEntry| now.saturating_duration_since(entry.cached_at) < self.ttl;
+        if let Some(entry) = entries.get(common_dir)
+            && fresh(entry)
+            && entry.config == config
+        {
+            return Arc::clone(entry);
+        }
+        if entries.len() == self.max_entries && !entries.contains_key(common_dir) {
+            entries.retain(|_, entry| fresh(entry));
+            if entries.len() == self.max_entries {
+                let oldest = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_at)
+                    .expect("a full cache contains at least one repository")
+                    .0
+                    .clone();
+                entries.remove(&oldest);
+            }
+        }
+        let entry = Arc::new(LocalRepoEntry {
+            config,
+            cached_at: now,
+            repo: OnceLock::new(),
+        });
+        entries.insert(common_dir.clone(), Arc::clone(&entry));
+        assert!(entries.len() <= self.max_entries);
+        entry
     }
 
     fn get_or_load_at(
         &self,
         common_dir: &OsDir,
         now: Instant,
-        load: impl FnOnce() -> Option<RepositoryName>,
+        load: impl Fn() -> LocalRepository,
     ) -> Option<RepositoryName> {
-        let config_mtime = config_modified(common_dir);
-        {
-            let entries = locked(&self.entries);
-            if let Some(entry) = entries.get(common_dir)
-                && now.saturating_duration_since(entry.cached_at) < self.ttl
-                && entry.config_mtime == config_mtime
-            {
-                return entry.repo.clone();
+        let Some(config) = ConfigStamp::read(common_dir) else {
+            return load().into_repo();
+        };
+        let entry = self.entry(common_dir, config, now);
+        let mut unshared = None;
+        let shared = entry.repo.get_or_init(|| match load() {
+            LocalRepository::Shared(repo) if ConfigStamp::read(common_dir) == Some(config) => {
+                Some(repo)
             }
+            other => {
+                unshared = Some(other);
+                None
+            }
+        });
+        if let Some(repo) = shared {
+            return Some(repo.clone());
         }
-        let repo = load();
         {
             let mut entries = locked(&self.entries);
-            if entries.len() >= self.max_entries && !entries.contains_key(common_dir) {
-                entries
-                    .retain(|_, entry| now.saturating_duration_since(entry.cached_at) < self.ttl);
-                if entries.len() >= self.max_entries
-                    && let Some(oldest) = entries
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.cached_at)
-                        .map(|(key, _)| key.clone())
-                {
-                    entries.remove(&oldest);
-                }
+            if entries
+                .get(common_dir)
+                .is_some_and(|current| Arc::ptr_eq(current, &entry))
+            {
+                entries.remove(common_dir);
             }
-            entries.insert(
-                common_dir.clone(),
-                LocalRepoEntry {
-                    repo: repo.clone(),
-                    config_mtime,
-                    cached_at: now,
-                },
-            );
         }
-        repo
+        unshared.unwrap_or_else(load).into_repo()
     }
 
     fn retain(&self, keep: impl Fn(&OsDir) -> bool) {
@@ -700,90 +746,88 @@ impl LocalRepositoryCache {
     }
 }
 
-static LOCAL_REPOSITORIES: OnceLock<LocalRepositoryCache> = OnceLock::new();
-
 fn local_repositories() -> &'static LocalRepositoryCache {
-    LOCAL_REPOSITORIES.get_or_init(LocalRepositoryCache::default)
-}
-
-fn config_modified(common_dir: &OsDir) -> Option<SystemTime> {
-    fs::metadata(common_dir.as_path().join("config"))
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-}
-
-fn resolve_git_path(base: &Path, raw: &str) -> PathBuf {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
-}
-
-fn common_dir_from_gitdir(gitdir: PathBuf) -> Option<OsDir> {
-    let common = match fs::read_to_string(gitdir.join("commondir")) {
-        Ok(contents) => {
-            let trimmed = contents.trim();
-            if trimmed.is_empty() {
-                gitdir
-            } else {
-                resolve_git_path(&gitdir, trimmed)
-            }
-        }
-        Err(_) => gitdir,
-    };
-    let canonical = fs::canonicalize(&common).unwrap_or(common);
-    OsDir::parse(canonical.to_str()?).ok()
+    static CACHE: OnceLock<LocalRepositoryCache> = OnceLock::new();
+    CACHE.get_or_init(|| LocalRepositoryCache::new(LOCAL_REPO_CACHE_TTL, LOCAL_REPO_CACHE_MAX))
 }
 
 fn git_common_dir_fast(dir: &Path) -> Option<OsDir> {
-    for candidate in dir.ancestors().take(GIT_COMMON_WALK_MAX) {
-        let dot_git = candidate.join(".git");
-        let Ok(meta) = fs::metadata(&dot_git) else {
-            continue;
-        };
-        if meta.is_dir() {
-            return common_dir_from_gitdir(dot_git);
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let gitdir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let contents =
+            flows::store::read_bounded_nofollow(&dot_git, GIT_POINTER_BYTES_MAX).ok()??;
+        let path = contents
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("gitdir: ")?;
+        if path.is_empty() {
+            return None;
         }
-        if meta.is_file() {
-            let contents = fs::read_to_string(&dot_git).ok()?;
-            let raw = contents.trim().strip_prefix("gitdir:")?.trim();
-            if raw.is_empty() {
-                return None;
+        dir.join(path)
+    } else {
+        return None;
+    };
+    if !gitdir.join("HEAD").is_file() {
+        return None;
+    }
+    let common =
+        match flows::store::read_bounded_nofollow(&gitdir.join("commondir"), GIT_POINTER_BYTES_MAX)
+            .ok()?
+        {
+            Some(contents) => {
+                let path = contents.trim_end_matches(['\r', '\n']);
+                if path.is_empty() {
+                    return None;
+                }
+                gitdir.join(path)
             }
-            return common_dir_from_gitdir(resolve_git_path(candidate, raw));
-        }
-    }
-    if dir.join("HEAD").is_file() && dir.join("config").is_file() {
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        return OsDir::parse(canonical.to_str()?).ok();
-    }
-    None
+            None => gitdir,
+        };
+    let canonical = fs::canonicalize(common).ok()?;
+    OsDir::parse(canonical.to_str()?).ok()
 }
 
-fn uncached_local_repository(dir: &Dir) -> Option<RepositoryName> {
-    let listed = match links::remotes_gh_reads(dir) {
-        Remotes::Listed(listed) | Remotes::InBare(listed) => listed,
-        Remotes::Unlisted | Remotes::Unsaid(_) => return None,
-    };
-    let origin = listed.lines().find_map(|line| {
-        let (key, value) = line.split_once(' ')?;
-        (key == "remote.origin.url").then_some(value)
-    });
-    let url = origin.or_else(|| links::single_remote_url(&listed))?;
+fn repository_from_url(url: &str) -> Option<RepositoryName> {
     let repo = links::github_repository_of(url, links::ssh_host)?;
     RepositoryName::parse("github.com", repo.owner(), repo.name()).ok()
 }
 
-pub(crate) fn local_repository_in(common_dir: &OsDir, dir: &Dir) -> Option<RepositoryName> {
-    local_repositories().get_or_load(common_dir, || uncached_local_repository(dir))
+fn repository_from_config(listed: &str) -> LocalRepository {
+    let entries = listed
+        .split_terminator('\0')
+        .map(|entry| entry.split_once('\n').unwrap_or((entry, "")));
+    let shared = entries.clone().all(|(key, _)| key.starts_with("remote."));
+    let mut urls = entries.filter(|(key, _)| key.starts_with("remote."));
+    let origin = urls.clone().find(|(key, _)| *key == "remote.origin.url");
+    let selected = origin.or_else(|| {
+        let only = urls.next()?;
+        urls.next().is_none().then_some(only)
+    });
+    match selected.and_then(|(_, url)| repository_from_url(url)) {
+        Some(repo) if shared => LocalRepository::Shared(repo),
+        other => LocalRepository::Uncached(other),
+    }
+}
+
+fn uncached_local_repository(dir: &Dir) -> LocalRepository {
+    match links::repository_config(dir) {
+        Remotes::Listed(listed) | Remotes::InBare(listed) => repository_from_config(&listed),
+        Remotes::Unlisted | Remotes::Unsaid(_) => LocalRepository::Uncached(None),
+    }
+}
+
+fn local_repository_in(common_dir: &OsDir, dir: &Dir) -> Option<RepositoryName> {
+    local_repositories().get_or_load_at(common_dir, Instant::now(), || {
+        uncached_local_repository(dir)
+    })
 }
 
 pub(crate) fn local_repository(dir: &Dir) -> Option<RepositoryName> {
     match git_common_dir_fast(dir.as_path()) {
         Some(common_dir) => local_repository_in(&common_dir, dir),
-        None => uncached_local_repository(dir),
+        None => uncached_local_repository(dir).into_repo(),
     }
 }
 
@@ -847,15 +891,11 @@ fn find(
     dir: &Dir,
     selector: Option<&ViewSelector>,
     base: Option<&RepositoryName>,
-    known_repo: Option<&RepositoryName>,
     caller: &str,
     cache_max_age: Option<Duration>,
     branch_hint: Option<&str>,
 ) -> Result<Option<Pulled>, GitHubError> {
-    let repo_hint = base
-        .cloned()
-        .or_else(|| known_repo.cloned())
-        .or_else(|| local_repository(dir));
+    let repo_hint = base.cloned().or_else(|| local_repository(dir));
     let cache_key = branch_cache_key(selector, branch_hint);
     if let Some(max_age) = cache_max_age
         && let CacheLookup::Hit(found) =
@@ -1149,26 +1189,16 @@ fn run_query(
     dir: &Dir,
     query: TargetQuery,
     base: Option<&RepositoryName>,
-    known_repo: Option<&RepositoryName>,
     caller: &str,
     cache_max_age: Option<Duration>,
     branch_hint: Option<&str>,
 ) -> Result<Option<Pulled>, GitHubError> {
     match query {
-        TargetQuery::CurrentBranch => find(
-            dir,
-            None,
-            base,
-            known_repo,
-            caller,
-            cache_max_age,
-            branch_hint,
-        ),
+        TargetQuery::CurrentBranch => find(dir, None, base, caller, cache_max_age, branch_hint),
         TargetQuery::Selector(selector) => find(
             dir,
             Some(&selector),
             base,
-            known_repo,
             caller,
             cache_max_age,
             branch_hint,
@@ -1229,7 +1259,6 @@ fn in_parent(
             dir,
             query,
             Some(&fork.parent),
-            None,
             caller,
             cache_max_age,
             branch_hint,
@@ -1249,7 +1278,6 @@ fn view_branch(
     forks: &Forks,
     caller: &str,
     cache_max_age: Option<Duration>,
-    known_repo: Option<&RepositoryName>,
 ) -> Result<BranchAnswer, GitHubError> {
     if !target.stays(dir).map_err(GitHubError::Failed)? {
         return Ok(BranchAnswer::Answer(Box::new(Answer::Moved)));
@@ -1262,18 +1290,7 @@ fn view_branch(
         }
     };
     let branch_hint = Some(target.remote_branch());
-    let own_repo = known_repo
-        .cloned()
-        .or_else(|| local_repository_in(repository, dir));
-    let own = run_query(
-        dir,
-        query,
-        None,
-        own_repo.as_ref(),
-        caller,
-        cache_max_age,
-        branch_hint,
-    )?;
+    let own = run_query(dir, query, None, caller, cache_max_age, branch_hint)?;
     let settled = own
         .as_ref()
         .is_some_and(|found| found.pull_request.state != State::Closed);
@@ -1298,31 +1315,6 @@ fn view_branch(
     })
 }
 
-fn view_with_repo(
-    dir: &Dir,
-    repository: &OsDir,
-    branch: &said::Said,
-    forks: &Forks,
-    caller: &str,
-    cache_max_age: Option<Duration>,
-    known_repo: Option<&RepositoryName>,
-) -> Result<Answer, GitHubError> {
-    match view_branch(
-        dir,
-        repository,
-        &BranchTarget::CheckedOut(branch),
-        forks,
-        caller,
-        cache_max_age,
-        known_repo,
-    )? {
-        BranchAnswer::Answer(answer) => Ok(*answer),
-        BranchAnswer::UnreadableSelector => {
-            unreachable!("checked-out lookups take no branch selector")
-        }
-    }
-}
-
 fn view(
     dir: &Dir,
     repository: &OsDir,
@@ -1331,7 +1323,19 @@ fn view(
     caller: &str,
     cache_max_age: Option<Duration>,
 ) -> Result<Answer, GitHubError> {
-    view_with_repo(dir, repository, branch, forks, caller, cache_max_age, None)
+    match view_branch(
+        dir,
+        repository,
+        &BranchTarget::CheckedOut(branch),
+        forks,
+        caller,
+        cache_max_age,
+    )? {
+        BranchAnswer::Answer(answer) => Ok(*answer),
+        BranchAnswer::UnreadableSelector => {
+            unreachable!("checked-out lookups take no branch selector")
+        }
+    }
 }
 
 fn standing(was: Option<PullRequest>, own: Option<PullRequest>) -> Option<PullRequest> {
@@ -1412,15 +1416,7 @@ impl Asker {
                 }
             }
         };
-        match view_branch(
-            dir,
-            repository,
-            &target,
-            &self.forks,
-            caller,
-            cache_max_age,
-            None,
-        )? {
+        match view_branch(dir, repository, &target, &self.forks, caller, cache_max_age)? {
             BranchAnswer::Answer(answer) => match *answer {
                 Answer::Stayed(Some(found)) => Ok(PullLookup::Found(Box::new(found))),
                 Answer::Stayed(None) => Ok(PullLookup::None),
@@ -2709,14 +2705,8 @@ struct BatchBranchTask {
 }
 
 enum BatchFollowUp {
-    CheckSuites {
-        task: BatchBranchTask,
-        item: Box<client::CachedPagePull>,
-    },
-    View {
-        task: BatchBranchTask,
-        caller: &'static str,
-    },
+    CheckSuites(Box<client::CachedPagePull>),
+    View(&'static str),
 }
 
 fn deliver_batch_answer(
@@ -2742,66 +2732,26 @@ fn deliver_batch_answer(
     wake_fetches(fetches, &task.dir, &name, heads);
 }
 
-fn run_batch_follow_ups<F>(
-    client: &GitHubClient,
-    repo: &RepositoryName,
-    follow_ups: Vec<BatchFollowUp>,
-    forks: &Forks,
-    (answer, wake): (&mpsc::Sender<Answered>, &SyncSender<()>),
-    fetches: &fetches::Wake,
-    run_view: &F,
-) where
-    F: Fn(
-            &Dir,
-            &OsDir,
-            &said::Said,
-            &Forks,
-            &str,
-            Option<&RepositoryName>,
-        ) -> Result<Answer, GitHubError>
-        + Sync,
-{
-    let workers = follow_ups.len().min(ASKS_AT_ONCE);
+fn run_batch_follow_ups(
+    follow_ups: Vec<(BatchBranchTask, BatchFollowUp)>,
+    worker_limit: usize,
+    run: impl Fn(BatchBranchTask, BatchFollowUp) + Sync,
+) {
+    let count = follow_ups.len();
+    assert!(count <= core::FOLLOW_DIRS_MAX);
+    assert!((1..=ASKS_AT_ONCE).contains(&worker_limit));
+    let workers = count.min(worker_limit);
     if workers == 0 {
         return;
     }
     let queue = Mutex::new(follow_ups.into_iter());
     let drain = || {
-        loop {
+        for _ in 0..count {
             let next = locked(&queue).next();
-            let Some(item) = next else {
+            let Some((task, action)) = next else {
                 break;
             };
-            match item {
-                BatchFollowUp::CheckSuites { task, item } => {
-                    let said = panics::contained(|| {
-                        resolve_batch_pull_with(client, *item)
-                            .map(|p| Answer::Stayed(Some(p)))
-                            .map_err(|error| error.to_string())
-                    })
-                    .unwrap_or_else(|Panicked| {
-                        Err(format!("gh's ask about {} panicked", task.branch.1))
-                    });
-                    deliver_batch_answer(task, said, answer, wake, fetches);
-                }
-                BatchFollowUp::View { task, caller } => {
-                    let said = panics::contained(|| {
-                        run_view(
-                            &task.dir,
-                            &task.branch.0,
-                            &task.branch.1,
-                            forks,
-                            caller,
-                            Some(repo),
-                        )
-                        .map_err(|error| error.to_string())
-                    })
-                    .unwrap_or_else(|Panicked| {
-                        Err(format!("gh's ask about {} panicked", task.branch.1))
-                    });
-                    deliver_batch_answer(task, said, answer, wake, fetches);
-                }
-            }
+            run(task, action);
         }
     };
     if workers == 1 {
@@ -2822,60 +2772,39 @@ fn run_batch_follow_ups<F>(
     });
 }
 
-fn execute_follow_batch<F>(
+fn execute_follow_batch(
     client: &GitHubClient,
     repo: &RepositoryName,
     tasks: Vec<BatchBranchTask>,
+    worker_limit: usize,
     forks: &Forks,
     (answer, wake): (&mpsc::Sender<Answered>, &SyncSender<()>),
     fetches: &fetches::Wake,
-    run_view: F,
-) where
-    F: Fn(
-            &Dir,
-            &OsDir,
-            &said::Said,
-            &Forks,
-            &str,
-            Option<&RepositoryName>,
-        ) -> Result<Answer, GitHubError>
-        + Sync,
-{
+    run_view: impl Fn(&BatchBranchTask, &str) -> Result<Answer, GitHubError> + Sync,
+) {
+    assert!((1..=core::FOLLOW_DIRS_MAX).contains(&tasks.len()));
+    assert!((1..=tasks.len()).contains(&worker_limit));
     let batch = panics::contained(|| client.batch_open_pulls(repo, "github::follow_batch", LIMIT))
         .unwrap_or_else(|Panicked| {
             Err(GitHubError::Failed(format!(
                 "gh batch query for {repo} panicked"
             )))
         });
-    match batch {
-        Ok(BatchOutcome::Fetched {
-            pulls: open_pulls,
-            has_more,
-        }) => {
-            let mut follow_ups = Vec::new();
-            for task in tasks {
-                let matched = open_pulls
-                    .iter()
-                    .find(|item| {
-                        client::is_same_repo_head(&item.pulled)
-                            && item.pulled.head_name == task.branch.1.as_str()
-                    })
-                    .cloned();
+    let mut follow_ups = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let said = match &batch {
+            Ok(BatchOutcome::Fetched { pulls, has_more }) => {
+                let matched = pulls.iter().find(|item| {
+                    client::is_same_repo_head(&item.pulled)
+                        && item.pulled.head_name == task.branch.1.as_str()
+                });
                 match matched {
                     Some(item) if item.suites_checked || !suites_may_pend(&item.pulled) => {
-                        deliver_batch_answer(
-                            task,
-                            Ok(Answer::Stayed(Some(item.pulled))),
-                            answer,
-                            wake,
-                            fetches,
-                        );
+                        Ok(Answer::Stayed(Some(item.pulled.clone())))
                     }
                     Some(item) => {
-                        follow_ups.push(BatchFollowUp::CheckSuites {
-                            task,
-                            item: Box::new(item),
-                        });
+                        follow_ups.push((task, BatchFollowUp::CheckSuites(Box::new(item.clone()))));
+                        continue;
                     }
                     None if !has_more
                         && !task.had_known_pr
@@ -2883,57 +2812,36 @@ fn execute_follow_batch<F>(
                             .as_ref()
                             .is_some_and(|lineage| lineage.viewed.fork.is_none()) =>
                     {
-                        deliver_batch_answer(task, Ok(Answer::Stayed(None)), answer, wake, fetches);
+                        Ok(Answer::Stayed(None))
                     }
                     None => {
-                        follow_ups.push(BatchFollowUp::View {
-                            task,
-                            caller: "github::follow_batch_fallback",
-                        });
+                        follow_ups
+                            .push((task, BatchFollowUp::View("github::follow_batch_fallback")));
+                        continue;
                     }
                 }
             }
-            run_batch_follow_ups(
-                client,
-                repo,
-                follow_ups,
-                forks,
-                (answer, wake),
-                fetches,
-                &run_view,
-            );
-        }
-        Ok(BatchOutcome::Unsupported) => {
-            let follow_ups = tasks
-                .into_iter()
-                .map(|task| BatchFollowUp::View {
-                    task,
-                    caller: "github::follow",
-                })
-                .collect();
-            run_batch_follow_ups(
-                client,
-                repo,
-                follow_ups,
-                forks,
-                (answer, wake),
-                fetches,
-                &run_view,
-            );
-        }
-        Err(error) => {
-            let why = error.to_string();
-            for task in tasks {
-                let told = Answered::Pull {
-                    branch: task.branch,
-                    said: Box::new(Err(why.clone())),
-                };
-                if answer.send(told).is_ok() {
-                    let _ = wake.try_send(());
-                }
+            Ok(BatchOutcome::Unsupported) => {
+                follow_ups.push((task, BatchFollowUp::View("github::follow")));
+                continue;
             }
-        }
+            Err(error) => Err(error.to_string()),
+        };
+        deliver_batch_answer(task, said, answer, wake, fetches);
     }
+    run_batch_follow_ups(follow_ups, worker_limit, |task, action| {
+        let said = panics::contained(|| match action {
+            BatchFollowUp::CheckSuites(item) => {
+                resolve_batch_pull_with(client, *item).map(|pulled| Answer::Stayed(Some(pulled)))
+            }
+            BatchFollowUp::View(caller) => run_view(&task, caller),
+        })
+        .map_or_else(
+            |Panicked| Err(format!("gh's ask about {} panicked", task.branch.1)),
+            |result| result.map_err(|error| error.to_string()),
+        );
+        deliver_batch_answer(task, said, answer, wake, fetches);
+    });
 }
 
 fn resolve_batch_pull_with(
@@ -2953,6 +2861,22 @@ fn resolve_batch_pull_with(
     Ok(with_unfinished_suites(item.pulled, unfinished))
 }
 
+fn allocate_batches(
+    mut by_repo: BTreeMap<String, (RepositoryName, Vec<Branch>)>,
+    mut slots: usize,
+) -> impl Iterator<Item = (RepositoryName, Vec<Branch>, usize)> {
+    assert!(slots <= ASKS_AT_ONCE);
+    by_repo.retain(|_, (_, branches)| branches.len() >= 2);
+    let mut batches = by_repo.into_values().take(slots);
+    std::iter::from_fn(move || {
+        let (repo, branches) = batches.next()?;
+        let workers = slots.div_ceil(batches.len() + 1).min(branches.len());
+        assert!((1..=slots).contains(&workers));
+        slots -= workers;
+        Some((repo, branches, workers))
+    })
+}
+
 fn dispatch_follow_batches(
     due: &[Branch],
     on: &BTreeMap<Branch, Vec<Dir>>,
@@ -2968,7 +2892,7 @@ fn dispatch_follow_batches(
         .values()
         .filter(|ask| matches!(ask, Ask::Asking(_)))
         .count();
-    let mut slots = ASKS_AT_ONCE.saturating_sub(asking_count);
+    let slots = ASKS_AT_ONCE.saturating_sub(asking_count);
     if slots == 0 || due.len() < 2 {
         return handled;
     }
@@ -2987,11 +2911,7 @@ fn dispatch_follow_batches(
             .1
             .push(branch.clone());
     }
-    for (_, (repo, branches)) in by_repo {
-        if branches.len() < 2 || slots == 0 {
-            continue;
-        }
-        slots -= 1;
+    for (repo, branches, workers) in allocate_batches(by_repo, slots) {
         let mut tasks = Vec::with_capacity(branches.len());
         let mut batch_branches = Vec::with_capacity(branches.len());
         for branch in branches {
@@ -3024,11 +2944,19 @@ fn dispatch_follow_batches(
                     client(),
                     &repo_for_thread,
                     tasks,
+                    workers,
                     &forks,
                     (&answer, &wake),
                     &fetches,
-                    |dir, repository, branch, forks, caller, known_repo| {
-                        view_with_repo(dir, repository, branch, forks, caller, None, known_repo)
+                    |task, caller| {
+                        view(
+                            &task.dir,
+                            &task.branch.0,
+                            &task.branch.1,
+                            &forks,
+                            caller,
+                            None,
+                        )
                     },
                 );
             });
@@ -3298,9 +3226,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::panic;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
 
     use lune_domain::flows::GitOid;
     use lune_domain::projects::Dir;
@@ -3314,15 +3243,14 @@ mod tests {
 
     use super::{
         ASKS_AT_ONCE, Answer, Answered, Asked, BRANCH_NAME_BYTES_MAX, BatchBranchTask,
-        BatchOutcome, CLOSES_MAX, CacheLookup, Closes, Forks, GitHubClient, GitHubHeard,
-        GitHubKept, HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Known, Lineage,
-        LocalRepositoryCache, Locations, Others, PullRequestAt, Pulled, RepositoryName, Rests,
-        Said, SelectorError, ViewSelector, ViewedRepository, answered, cached_find_with,
-        checks_changed, client, closes_of, closes_wanted, config_modified, execute_follow_batch,
-        fork_of, git_common_dir_fast, head_said, issue_step, issue_viewed, issued_local,
+        BatchOutcome, CLOSES_MAX, CacheLookup, Closes, ConfigStamp, Forks, GitHubClient,
+        GitHubHeard, GitHubKept, HEAD_SETTLES, Heads, IssueAsking, IssueHeard, IssueStep, Known,
+        Lineage, LocalRepositoryCache, Locations, Others, PullRequestAt, Pulled, RepositoryName,
+        Rests, Said, SelectorError, ViewSelector, ViewedRepository, answered, cached_find_with,
+        checks_changed, client, closes_of, closes_wanted, execute_follow_batch, fork_of,
+        git_common_dir_fast, head_said, issue_step, issue_viewed, issued_local,
         moved_past_tracking, next_of, parse, pull_changes, remember_issue, resolve_batch_pull_with,
-        shown, standing, stored_issue, suites_may_pend, uncached_local_repository, unpoisoned,
-        with_unfinished_suites,
+        shown, standing, stored_issue, suites_may_pend, unpoisoned, with_unfinished_suites,
     };
     use crate::checks;
     use crate::fetches;
@@ -5406,8 +5334,6 @@ mod tests {
 
     #[test]
     fn repository_cache_deduplicates_worktrees_and_invalidates_on_mtime_ttl_and_retain() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let (_root, common, dirs) =
             make_worktrees_sharing_repo(8, "https://github.com/acme/widget.git");
         let expected = RepositoryName::parse("github.com", "acme", "widget").unwrap();
@@ -5417,26 +5343,30 @@ mod tests {
 
         let cache = LocalRepositoryCache::new(Duration::from_secs(30), 8);
         let lookups = AtomicUsize::new(0);
+        let lookup = |dir: &Dir, now| {
+            cache.get_or_load_at(&common, now, || {
+                lookups.fetch_add(1, Ordering::SeqCst);
+                let raw = git::scratch(
+                    dir,
+                    &[
+                        "config",
+                        "--null",
+                        "--get-regexp",
+                        crate::links::REPOSITORY_CONFIG_KEYS,
+                    ],
+                )
+                .unwrap();
+                super::repository_from_config(std::str::from_utf8(&raw).unwrap())
+            })
+        };
         let t0 = Instant::now();
-
-        for dir in &dirs {
-            let repo = cache.get_or_load_at(&common, t0, || {
-                lookups.fetch_add(1, Ordering::SeqCst);
-                uncached_local_repository(dir)
-            });
-            assert_eq!(repo, Some(expected.clone()));
-        }
-        assert_eq!(lookups.load(Ordering::SeqCst), 1);
-
         let t1 = t0 + Duration::from_secs(5);
-        for dir in &dirs {
-            let repo = cache.get_or_load_at(&common, t1, || {
-                lookups.fetch_add(1, Ordering::SeqCst);
-                uncached_local_repository(dir)
-            });
-            assert_eq!(repo, Some(expected.clone()));
+        for now in [t0, t1] {
+            for dir in &dirs {
+                assert_eq!(lookup(dir, now).as_ref(), Some(&expected));
+            }
+            assert_eq!(lookups.load(Ordering::SeqCst), 1);
         }
-        assert_eq!(lookups.load(Ordering::SeqCst), 1);
 
         crate::git::scratch(
             dirs[0].as_path(),
@@ -5449,8 +5379,9 @@ mod tests {
         )
         .unwrap();
         let config_path = common.as_path().join("config");
-        let next_mtime = config_modified(&common)
-            .unwrap_or(SystemTime::UNIX_EPOCH)
+        let next_mtime = ConfigStamp::read(&common)
+            .unwrap()
+            .modified
             .checked_add(Duration::from_secs(2))
             .unwrap();
         fs::OpenOptions::new()
@@ -5462,46 +5393,193 @@ mod tests {
 
         let renamed = RepositoryName::parse("github.com", "acme", "renamed").unwrap();
         for dir in &dirs {
-            let repo = cache.get_or_load_at(&common, t1, || {
-                lookups.fetch_add(1, Ordering::SeqCst);
-                uncached_local_repository(dir)
-            });
-            assert_eq!(repo, Some(renamed.clone()));
+            assert_eq!(lookup(dir, t1).as_ref(), Some(&renamed));
         }
         assert_eq!(lookups.load(Ordering::SeqCst), 2);
-
-        let expired = t1 + Duration::from_secs(31);
-        let repo = cache.get_or_load_at(&common, expired, || {
-            lookups.fetch_add(1, Ordering::SeqCst);
-            uncached_local_repository(&dirs[0])
-        });
-        assert_eq!(repo, Some(renamed.clone()));
+        let expired = t1 + Duration::from_secs(30);
+        assert_eq!(lookup(&dirs[0], expired).as_ref(), Some(&renamed));
         assert_eq!(lookups.load(Ordering::SeqCst), 3);
-
         cache.retain(|repository| repository != &common);
-        let repo = cache.get_or_load_at(&common, expired, || {
-            lookups.fetch_add(1, Ordering::SeqCst);
-            uncached_local_repository(&dirs[0])
-        });
-        assert_eq!(repo, Some(renamed));
+        assert_eq!(lookup(&dirs[0], expired), Some(renamed));
         assert_eq!(lookups.load(Ordering::SeqCst), 4);
     }
 
     #[test]
-    fn batch_check_suite_follow_ups_run_concurrently_up_to_asks_at_once() {
-        use std::sync::Barrier;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn concurrent_lookups_share_success_but_retry_failed_and_evicted_entries() {
+        let (_root, common, _) =
+            make_worktrees_sharing_repo(1, "https://github.com/acme/widget.git");
+        let cache = LocalRepositoryCache::new(Duration::from_secs(30), 1);
+        let expected = RepositoryName::parse("github.com", "acme", "widget").unwrap();
+        let now = Instant::now();
+        let failed = cache.get_or_load_at(&common, now, || super::LocalRepository::Uncached(None));
+        assert_eq!(failed, None);
+        let loads = AtomicUsize::new(0);
+        let lookup = || {
+            let repo = cache.get_or_load_at(&common, now, || {
+                loads.fetch_add(1, Ordering::SeqCst);
+                super::LocalRepository::Shared(expected.clone())
+            });
+            assert_eq!(repo.as_ref(), Some(&expected));
+        };
+        thread::scope(|scope| {
+            for _ in 0..ASKS_AT_ONCE {
+                scope.spawn(lookup);
+            }
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        let (_other, other, _) =
+            make_worktrees_sharing_repo(1, "https://github.com/acme/other.git");
+        let name = RepositoryName::parse("github.com", "acme", "other").unwrap();
+        assert_eq!(
+            cache.get_or_load_at(&other, now, || super::LocalRepository::Shared(name.clone())),
+            Some(name)
+        );
+        lookup();
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        cache.retain(|_| false);
+        let loaded = cache.get_or_load_at(&common, now, || {
+            cache.retain(|_| false);
+            super::LocalRepository::Shared(expected.clone())
+        });
+        assert_eq!(loaded.as_ref(), Some(&expected));
+        lookup();
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+    }
 
-        struct BarrierSuitesTransport {
+    #[test]
+    fn fast_lookup_defers_to_git_on_ambiguous_or_oversized_metadata() {
+        let (root, common, dirs) =
+            make_worktrees_sharing_repo(1, "https://github.com/acme/widget.git");
+        let nested = dirs[0].as_path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert_eq!(git_common_dir_fast(&nested), None);
+        let pointer = nested.join(".git");
+        let gitdir = common.as_str();
+        fs::write(&pointer, format!("gitdir:{gitdir}\n")).unwrap();
+        assert_eq!(git_common_dir_fast(&nested), None);
+        fs::write(
+            &pointer,
+            format!(
+                "gitdir: {gitdir} {}\n",
+                " ".repeat(super::GIT_POINTER_BYTES_MAX)
+            ),
+        )
+        .unwrap();
+        assert_eq!(git_common_dir_fast(&nested), None);
+        fs::write(&pointer, "gitdir: ../.git\n").unwrap();
+        assert_eq!(git_common_dir_fast(&nested).as_ref(), Some(&common));
+        let marker = common.as_path().join("commondir");
+        fs::write(&marker, "").unwrap();
+        assert_eq!(git_common_dir_fast(&nested), None);
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(root.path().join("missing"), &marker).unwrap();
+        assert_eq!(git_common_dir_fast(&nested), None);
+    }
+
+    #[test]
+    fn linked_worktrees_can_resolve_different_remotes() {
+        let (_root, common, dirs) =
+            make_worktrees_sharing_repo(2, "https://github.com/acme/widget.git");
+        git::scratch(&dirs[0], &["remote", "remove", "origin"]).unwrap();
+        git::scratch(&dirs[0], &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        for (dir, name) in dirs.iter().zip(["first", "second"]) {
+            let url = format!("https://github.com/acme/{name}.git");
+            git::scratch(dir, &["config", "--worktree", "remote.origin.url", &url]).unwrap();
+        }
+        for (dir, name) in dirs.iter().zip(["first", "second"]) {
+            let expected = RepositoryName::parse("github.com", "acme", name).unwrap();
+            assert_eq!(
+                super::local_repository_in(&common, dir),
+                Some(expected.clone())
+            );
+            assert_eq!(super::local_repository(dir), Some(expected));
+        }
+    }
+
+    #[test]
+    fn conditional_remotes_do_not_leak_between_branches() {
+        let (root, common, dirs) =
+            make_worktrees_sharing_repo(2, "https://github.com/acme/widget.git");
+        git::scratch(&dirs[0], &["remote", "remove", "origin"]).unwrap();
+        let include = root.path().join("branch-config");
+        fs::write(
+            &include,
+            "[remote \"origin\"]\nurl = https://github.com/acme/other.git\n",
+        )
+        .unwrap();
+        git::scratch(
+            &dirs[0],
+            &[
+                "config",
+                "includeIf.onbranch:branch-1.path",
+                include.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let other = RepositoryName::parse("github.com", "acme", "other").unwrap();
+        assert_eq!(super::local_repository(&dirs[1]), Some(other));
+        assert_eq!(super::local_repository_in(&common, &dirs[0]), None);
+    }
+
+    #[test]
+    fn follow_batches_share_only_the_available_slots() {
+        let allocate = |counts: &[usize], slots| {
+            let groups = counts
+                .iter()
+                .enumerate()
+                .map(|(index, &count)| {
+                    let key = format!("repo-{index}");
+                    let repo = RepositoryName::parse("github.com", "acme", &key).unwrap();
+                    let common = OsDir::parse(&format!("/tmp/{key}/.git")).unwrap();
+                    let branches = (0..count)
+                        .map(|n| (common.clone(), said::Said::new(format!("b-{n}")).unwrap()))
+                        .collect();
+                    (key, (repo, branches))
+                })
+                .collect();
+            super::allocate_batches(groups, slots)
+                .map(|(_, _, workers)| workers)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(allocate(&[1, 8], ASKS_AT_ONCE), [ASKS_AT_ONCE]);
+        assert_eq!(allocate(&[8, 8], 4), [2, 2]);
+        assert_eq!(allocate(&[8, 8], 3), [2, 1]);
+        assert_eq!(allocate(&[8, 8, 8], 2), [1, 1]);
+        assert_eq!(allocate(&[8], 0), Vec::<usize>::new());
+    }
+
+    #[derive(Default)]
+    struct Concurrency {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl Concurrency {
+        fn meet(&self, workers: usize) {
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            lune_waits::eventually("all batch workers started", || {
+                (self.peak.load(Ordering::SeqCst) >= workers).then_some(())
+            });
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn check(&self, workers: usize) {
+            assert_eq!(self.peak.load(Ordering::SeqCst), workers);
+            assert_eq!(self.active.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn batch_check_suite_follow_ups_run_concurrently_up_to_asks_at_once() {
+        struct SuitesTransport {
             graphql_payload: String,
             rest_payload: String,
-            active: AtomicUsize,
-            max_active: AtomicUsize,
-            wave: Barrier,
+            concurrency: Concurrency,
             rest_calls: AtomicUsize,
         }
 
-        impl client::Transport for BarrierSuitesTransport {
+        impl client::Transport for SuitesTransport {
             fn execute(
                 &self,
                 request: &client::RestRequest<'_>,
@@ -5516,11 +5594,8 @@ mod tests {
                         success: true,
                     }),
                     client::RestRequest::Get { .. } => {
-                        let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-                        self.max_active.fetch_max(current, Ordering::SeqCst);
-                        self.wave.wait();
+                        self.concurrency.meet(ASKS_AT_ONCE);
                         self.rest_calls.fetch_add(1, Ordering::SeqCst);
-                        self.active.fetch_sub(1, Ordering::SeqCst);
                         Ok(client::RawResponse {
                             status: Some(200),
                             headers: client::ResponseHeaders::default(),
@@ -5578,12 +5653,10 @@ mod tests {
             ]
         })
         .to_string();
-        let transport = Arc::new(BarrierSuitesTransport {
+        let transport = Arc::new(SuitesTransport {
             graphql_payload,
             rest_payload,
-            active: AtomicUsize::new(0),
-            max_active: AtomicUsize::new(0),
-            wave: Barrier::new(ASKS_AT_ONCE),
+            concurrency: Concurrency::default(),
             rest_calls: AtomicUsize::new(0),
         });
         let client = GitHubClient::new(
@@ -5607,20 +5680,22 @@ mod tests {
         let forks = Forks::default();
         let (answer_tx, answer_rx) = mpsc::channel();
         let (wake_tx, _wake_rx) = mpsc::sync_channel(count * 2);
-        let (fetches, _fetches_rx) = fetches::Wake::test_wake();
+        let (fetches, woke) = fetches::Wake::test_wake();
 
         execute_follow_batch(
             &client,
             &repo,
             tasks,
+            ASKS_AT_ONCE,
             &forks,
             (&answer_tx, &wake_tx),
             &fetches,
-            |_, _, _, _, _, _| panic!("matched PRs must not fall back to view"),
+            |_, _| panic!("matched PRs must not fall back to view"),
         );
 
+        assert_eq!(woke(), Vec::new());
         assert_eq!(transport.rest_calls.load(Ordering::SeqCst), count);
-        assert_eq!(transport.max_active.load(Ordering::SeqCst), ASKS_AT_ONCE);
+        transport.concurrency.check(ASKS_AT_ONCE);
 
         let mut seen = BTreeMap::new();
         for _ in 0..count {
@@ -5652,9 +5727,6 @@ mod tests {
 
     #[test]
     fn batch_immediate_matches_deliver_before_parallel_fallback_views_and_unsupported_matches() {
-        use std::sync::Barrier;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         struct UnsupportedTransport;
 
         impl client::Transport for UnsupportedTransport {
@@ -5714,322 +5786,88 @@ mod tests {
             Arc::clone(&transport) as Arc<dyn client::Transport>,
         );
         let repo = RepositoryName::parse("github.com", "acme", "widget").unwrap();
-        let common = OsDir::parse("/tmp/acme-widget-fallback/.git").unwrap();
-        let dir = Dir::parse("/tmp/acme-widget-fallback").unwrap();
-
-        let mut tasks = Vec::new();
-        for n in 1..=immediate_count {
-            tasks.push(BatchBranchTask {
-                branch: (
-                    common.clone(),
-                    said::Said::new(format!("direct-{n}")).unwrap(),
-                ),
-                dir: dir.clone(),
-                head_was: None,
-                had_known_pr: false,
-            });
-        }
-        for n in 1..=fallback_count {
-            tasks.push(BatchBranchTask {
-                branch: (
-                    common.clone(),
-                    said::Said::new(format!("fallback-{n}")).unwrap(),
-                ),
-                dir: dir.clone(),
-                head_was: None,
-                had_known_pr: false,
-            });
-        }
-
-        let forks = Arc::new(Forks::default());
-        let (answer_tx, answer_rx) = mpsc::channel();
-        let (wake_tx, _wake_rx) = mpsc::sync_channel(32);
-        let (fetches, fetches_rx) = fetches::Wake::test_wake();
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_active = Arc::new(AtomicUsize::new(0));
-        let wave = Arc::new(Barrier::new(ASKS_AT_ONCE));
-        let gate = Arc::new(Barrier::new(ASKS_AT_ONCE + 1));
-        let first_wave_gated = Arc::new(AtomicUsize::new(0));
-
-        let repo_clone = repo.clone();
-        let forks_clone = Arc::clone(&forks);
-        let active_clone = Arc::clone(&active);
-        let max_active_clone = Arc::clone(&max_active);
-        let wave_clone = Arc::clone(&wave);
-        let gate_clone = Arc::clone(&gate);
-        let first_wave_clone = Arc::clone(&first_wave_gated);
-        let fetches_clone = fetches.clone();
-
-        let runner = thread::spawn(move || {
-            let expected_repo = repo_clone.clone();
-            execute_follow_batch(
-                &client,
-                &repo_clone,
-                tasks,
-                &forks_clone,
-                (&answer_tx, &wake_tx),
-                &fetches_clone,
-                move |_, _, branch, _, caller, known_repo| {
-                    assert_eq!(caller, "github::follow_batch_fallback");
-                    assert_eq!(known_repo, Some(&expected_repo));
-                    let current = active_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_active_clone.fetch_max(current, Ordering::SeqCst);
-                    if first_wave_clone.fetch_add(1, Ordering::SeqCst) < ASKS_AT_ONCE {
-                        gate_clone.wait();
-                    } else {
-                        wave_clone.wait();
-                    }
-                    active_clone.fetch_sub(1, Ordering::SeqCst);
-                    let num: u32 = branch
-                        .as_str()
-                        .strip_prefix("fallback-")
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                    Ok(Answer::Stayed(Some(sample_pulled(
-                        100 + num,
-                        branch.as_str(),
-                    ))))
-                },
-            );
-        });
-
-        let patience = lune_waits::Patience::begun();
-        let mut immediate_seen = Vec::new();
-        for _ in 0..immediate_count {
-            let Answered::Pull { branch, said } =
-                patience.heard("direct match delivered before fallbacks", &answer_rx)
-            else {
-                panic!("expected Answered::Pull");
-            };
-            assert!(branch.1.as_str().starts_with("direct-"));
-            assert!(matches!(*said, Ok(Answer::Stayed(Some(_)))));
-            immediate_seen.push(branch.1.as_str().to_owned());
-        }
-        assert_eq!(immediate_seen, vec!["direct-1", "direct-2"]);
-
-        gate.wait();
-        runner.join().unwrap();
-
-        assert_eq!(max_active.load(Ordering::SeqCst), ASKS_AT_ONCE);
-        let mut fallback_results = BTreeMap::new();
-        for _ in 0..fallback_count {
-            let Answered::Pull { branch, said } = answer_rx.try_recv().unwrap() else {
-                panic!("expected Answered::Pull");
-            };
-            fallback_results.insert(branch.1.as_str().to_owned(), *said);
-        }
-        assert_eq!(fallback_results.len(), fallback_count);
-
-        let mut woke = Vec::new();
-        for _ in 0..(immediate_count + fallback_count) {
-            let (_, name) = patience.heard("wake_fetches for batch branch", &fetches_rx);
-            woke.push(name.as_str().to_owned());
-        }
-        woke.sort();
-        assert_eq!(woke.len(), immediate_count + fallback_count);
-
-        let unsupported_client = GitHubClient::new(
+        let root = tempfile::tempdir().unwrap();
+        let dir = Dir::parse(root.path().to_str().unwrap()).unwrap();
+        let common = OsDir::from(&dir);
+        let unsupported = GitHubClient::new(
             client::BudgetConfig::default(),
             Arc::new(UnsupportedTransport),
         );
-        let unsupported_tasks: Vec<BatchBranchTask> = (1..=fallback_count)
-            .map(|n| BatchBranchTask {
-                branch: (
-                    common.clone(),
-                    said::Said::new(format!("fallback-{n}")).unwrap(),
-                ),
-                dir: dir.clone(),
-                head_was: None,
-                had_known_pr: false,
-            })
-            .collect();
-        let (u_answer_tx, u_answer_rx) = mpsc::channel();
-        let (u_wake_tx, _u_wake_rx) = mpsc::sync_channel(32);
-        let (u_fetches, u_fetches_rx) = fetches::Wake::test_wake();
-        let u_active = AtomicUsize::new(0);
-        let u_max_active = AtomicUsize::new(0);
-        let u_wave = Barrier::new(ASKS_AT_ONCE);
 
-        execute_follow_batch(
-            &unsupported_client,
-            &repo,
-            unsupported_tasks,
-            &forks,
-            (&u_answer_tx, &u_wake_tx),
-            &u_fetches,
-            |_, _, branch, _, caller, known_repo| {
-                assert_eq!(caller, "github::follow");
-                assert_eq!(known_repo, Some(&repo));
-                let current = u_active.fetch_add(1, Ordering::SeqCst) + 1;
-                u_max_active.fetch_max(current, Ordering::SeqCst);
-                u_wave.wait();
-                u_active.fetch_sub(1, Ordering::SeqCst);
-                let num: u32 = branch
-                    .as_str()
-                    .strip_prefix("fallback-")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Ok(Answer::Stayed(Some(sample_pulled(
-                    100 + num,
-                    branch.as_str(),
-                ))))
-            },
-        );
-
-        assert_eq!(u_max_active.load(Ordering::SeqCst), ASKS_AT_ONCE);
-        let mut unsupported_results = BTreeMap::new();
-        for _ in 0..fallback_count {
-            let Answered::Pull { branch, said } = u_answer_rx.try_recv().unwrap() else {
-                panic!("expected Answered::Pull");
-            };
-            unsupported_results.insert(branch.1.as_str().to_owned(), *said);
-        }
-        assert_eq!(unsupported_results, fallback_results);
-
-        let mut u_woke = Vec::new();
-        for _ in 0..fallback_count {
-            let (_, name) = patience.heard("wake_fetches for unsupported batch", &u_fetches_rx);
-            u_woke.push(name.as_str().to_owned());
-        }
-        u_woke.sort();
-        let mut expected_woke: Vec<String> = (1..=fallback_count)
-            .map(|n| format!("fallback-{n}"))
-            .collect();
-        expected_woke.sort();
-        assert_eq!(u_woke, expected_woke);
-    }
-
-    #[test]
-    fn benchmark_cached_repo_lookups_and_parallel_batch_fallbacks_beat_serial_baseline() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let branch_count = ASKS_AT_ONCE * 2;
-        let (_root, common, dirs) =
-            make_worktrees_sharing_repo(branch_count, "https://github.com/acme/bench.git");
-        let expected_repo = RepositoryName::parse("github.com", "acme", "bench").unwrap();
-
-        let uncached_count = AtomicUsize::new(0);
-        let uncached_start = lune_waits::Began::now();
-        for dir in &dirs {
-            uncached_count.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(uncached_local_repository(dir), Some(expected_repo.clone()));
-        }
-        let uncached_lasted = uncached_start.lasted();
-
-        let cache = LocalRepositoryCache::new(Duration::from_secs(30), 64);
-        let cold_count = AtomicUsize::new(0);
-        for dir in &dirs {
-            let found = cache.get_or_load(&common, || {
-                cold_count.fetch_add(1, Ordering::SeqCst);
-                uncached_local_repository(dir)
-            });
-            assert_eq!(found, Some(expected_repo.clone()));
-        }
-        let warm_count = AtomicUsize::new(0);
-        let warm_start = lune_waits::Began::now();
-        for dir in &dirs {
-            let found = cache.get_or_load(&common, || {
-                warm_count.fetch_add(1, Ordering::SeqCst);
-                uncached_local_repository(dir)
-            });
-            assert_eq!(found, Some(expected_repo.clone()));
-        }
-        let warm_lasted = warm_start.lasted();
-
-        assert_eq!(uncached_count.load(Ordering::SeqCst), branch_count);
-        assert_eq!(cold_count.load(Ordering::SeqCst), 1);
-        assert_eq!(warm_count.load(Ordering::SeqCst), 0);
-        assert!(
-            warm_lasted < uncached_lasted,
-            "cached repo lookups ({warm_lasted:?}) must be faster than uncached git config subprocesses ({uncached_lasted:?})"
-        );
-
-        let rpc_gap = const { lune_waits::Gap::of(Duration::from_millis(25)) };
-        let serial_active = AtomicUsize::new(0);
-        let serial_max_active = AtomicUsize::new(0);
-        let serial_start = lune_waits::Began::now();
-        for n in 1..=branch_count {
-            let current = serial_active.fetch_add(1, Ordering::SeqCst) + 1;
-            serial_max_active.fetch_max(current, Ordering::SeqCst);
-            lune_waits::apart(rpc_gap);
-            serial_active.fetch_sub(1, Ordering::SeqCst);
-            let _ = sample_pulled(u32::try_from(n).unwrap(), &format!("bench-{n}"));
-        }
-        let serial_lasted = serial_start.lasted();
-
-        let graphql_payload = serde_json::json!({
-            "data": {
-                "repository": {
-                    "pullRequests": {
-                        "pageInfo": { "hasNextPage": true },
-                        "nodes": []
-                    }
-                }
+        for (client, caller, direct, workers) in [
+            (
+                &client,
+                "github::follow_batch_fallback",
+                immediate_count,
+                ASKS_AT_ONCE,
+            ),
+            (&unsupported, "github::follow", 0, 2),
+        ] {
+            let names = (1..=fallback_count)
+                .map(|n| format!("fallback-{n}"))
+                .chain((1..=direct).map(|n| format!("direct-{n}")));
+            let tasks = names
+                .clone()
+                .map(|name| BatchBranchTask {
+                    branch: (common.clone(), said::Said::new(name).unwrap()),
+                    dir: dir.clone(),
+                    head_was: None,
+                    had_known_pr: false,
+                })
+                .collect();
+            let (answer_tx, answer_rx) = mpsc::channel();
+            let (wake_tx, wake_rx) = mpsc::sync_channel(fallback_count + direct);
+            let (fetches, woke) = fetches::Wake::test_wake();
+            let concurrency = Concurrency::default();
+            execute_follow_batch(
+                client,
+                &repo,
+                tasks,
+                workers,
+                &Forks::default(),
+                (&answer_tx, &wake_tx),
+                &fetches,
+                |task, observed| {
+                    assert_eq!(observed, caller);
+                    concurrency.meet(workers);
+                    let branch = task.branch.1.as_str();
+                    let num: u32 = branch.strip_prefix("fallback-").unwrap().parse().unwrap();
+                    Ok(Answer::Stayed(Some(sample_pulled(100 + num, branch))))
+                },
+            );
+            concurrency.check(workers);
+            let mut seen = BTreeMap::new();
+            for (index, answer) in answer_rx.try_iter().enumerate() {
+                let Answered::Pull { branch, said } = answer else {
+                    panic!("expected a pull response");
+                };
+                let Ok(Answer::Stayed(Some(pulled))) = *said else {
+                    panic!("expected a pull request");
+                };
+                assert_eq!(branch.0, common);
+                assert_eq!(branch.1.as_str(), pulled.head_name);
+                assert_eq!(branch.1.as_str().starts_with("direct-"), index < direct);
+                assert!(
+                    seen.insert(pulled.head_name, pulled.pull_request.number().get())
+                        .is_none()
+                );
             }
-        })
-        .to_string();
-        let transport = Arc::new(RecordingBatchTransport {
-            graphql_payload,
-            rest_payload: r#"{"total_count":0,"check_suites":[]}"#.to_owned(),
-            graphql_calls: Mutex::new(0),
-            rest_paths: Mutex::new(Vec::new()),
-        });
-        let client = GitHubClient::new(
-            client::BudgetConfig::default(),
-            Arc::clone(&transport) as Arc<dyn client::Transport>,
-        );
-        let tasks: Vec<BatchBranchTask> = (1..=branch_count)
-            .map(|n| BatchBranchTask {
-                branch: (
-                    common.clone(),
-                    said::Said::new(format!("bench-{n}")).unwrap(),
-                ),
-                dir: dirs[n - 1].clone(),
-                head_was: None,
-                had_known_pr: false,
-            })
-            .collect();
-        let forks = Forks::default();
-        let (answer_tx, answer_rx) = mpsc::channel();
-        let (wake_tx, _wake_rx) = mpsc::sync_channel(branch_count * 2);
-        let (fetches, _fetches_rx) = fetches::Wake::test_wake();
-        let parallel_active = AtomicUsize::new(0);
-        let parallel_max_active = AtomicUsize::new(0);
-
-        let parallel_start = lune_waits::Began::now();
-        execute_follow_batch(
-            &client,
-            &expected_repo,
-            tasks,
-            &forks,
-            (&answer_tx, &wake_tx),
-            &fetches,
-            |_, _, branch, _, _, _| {
-                let current = parallel_active.fetch_add(1, Ordering::SeqCst) + 1;
-                parallel_max_active.fetch_max(current, Ordering::SeqCst);
-                lune_waits::apart(rpc_gap);
-                parallel_active.fetch_sub(1, Ordering::SeqCst);
-                let num: u32 = branch
-                    .as_str()
-                    .strip_prefix("bench-")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                Ok(Answer::Stayed(Some(sample_pulled(num, branch.as_str()))))
-            },
-        );
-        let parallel_lasted = parallel_start.lasted();
-
-        assert_eq!(serial_max_active.load(Ordering::SeqCst), 1);
-        assert_eq!(parallel_max_active.load(Ordering::SeqCst), ASKS_AT_ONCE);
-        assert!(
-            parallel_lasted < serial_lasted,
-            "parallel 2-wave batch fallbacks ({parallel_lasted:?}) must be faster than 8 serial fallbacks ({serial_lasted:?})"
-        );
-        for _ in 0..branch_count {
-            assert!(answer_rx.try_recv().is_ok());
+            assert_eq!(seen.len(), fallback_count + direct);
+            for n in 1..=u32::try_from(fallback_count).unwrap() {
+                assert_eq!(seen[&format!("fallback-{n}")].get(), 100 + n);
+            }
+            assert_eq!(wake_rx.try_iter().count(), seen.len());
+            let mut heads: Vec<_> = woke()
+                .into_iter()
+                .map(|(at, name)| {
+                    assert_eq!(at, dir);
+                    name.as_str().to_owned()
+                })
+                .collect();
+            heads.sort();
+            let mut expected: Vec<_> = names.collect();
+            expected.sort();
+            assert_eq!(heads, expected);
         }
     }
 }

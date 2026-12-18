@@ -130,21 +130,19 @@ impl Wake {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_wake() -> (Wake, mpsc::Receiver<(Dir, Said)>) {
-        let (tell, hearing) = mpsc::sync_channel::<Heard>(HEARD_MAX);
-        let (seen_tx, seen_rx) = mpsc::channel();
-        let _ = thread::Builder::new()
-            .name("test-fetches-wake".to_owned())
-            .spawn(move || {
-                while let Ok(heard) = hearing.recv() {
-                    if let Heard::HeadMoved { dir, name } = heard
-                        && seen_tx.send((dir, name)).is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        (Wake(tell), seen_rx)
+    pub(crate) fn test_wake() -> (Wake, impl FnOnce() -> Vec<(Dir, Said)>) {
+        let (tell, hearing) = mpsc::sync_channel(HEARD_MAX);
+        (Wake(tell), move || {
+            hearing
+                .try_iter()
+                .map(|heard| {
+                    let Heard::HeadMoved { dir, name } = heard else {
+                        panic!("expected a head movement");
+                    };
+                    (dir, name)
+                })
+                .collect()
+        })
     }
 }
 

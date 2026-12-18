@@ -1922,11 +1922,33 @@ pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
     remote_keys_in(dir, r"^remote\..*\.(url|gh-resolved)$")
 }
 
+pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
+    r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
+
+pub(crate) fn repository_config(dir: &Dir) -> Remotes {
+    read_remotes(dir, |mut git| {
+        git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
+        match Remotes::of(git.run(ANSWER)) {
+            Remotes::Listed(text)
+                if !text
+                    .split_terminator('\0')
+                    .any(|entry| entry.starts_with("remote.")) =>
+            {
+                Remotes::Unlisted
+            }
+            other => other,
+        }
+    })
+}
+
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
-    let listed = |mut git: Git| {
+    read_remotes(dir, |mut git| {
         git.args(["--get-regexp", keys]);
         Remotes::of(git.run(ANSWER))
-    };
+    })
+}
+
+fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
     match listed(Git::at(dir, "config")) {
         Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
