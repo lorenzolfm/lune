@@ -274,15 +274,16 @@ private struct Marking<Number: WorkItemNumber>: View {
                     .accessibilityHidden(true)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(number.label())
-                            .font(.subheadline.monospaced())
-                            .foregroundStyle(Palette.mute)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text(title)
-                            .foregroundStyle(Palette.text)
-                            .multilineTextAlignment(.leading)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            numberLabel
+                            titleText
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            numberLabel
+                            titleText
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
@@ -310,6 +311,19 @@ private struct Marking<Number: WorkItemNumber>: View {
         .accessibilitySelected(isMarked)
         .foregroundStyle(.primary)
         .sensoryFeedback(.selection, trigger: isMarked)
+    }
+
+    private var numberLabel: some View {
+        Text(number.label())
+            .font(.subheadline.monospaced())
+            .foregroundStyle(Palette.mute)
+            .adaptiveLineLimit(1)
+    }
+
+    private var titleText: some View {
+        Text(title)
+            .foregroundStyle(Palette.text)
+            .multilineTextAlignment(.leading)
     }
 }
 

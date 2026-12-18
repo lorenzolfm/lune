@@ -82,11 +82,15 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .principal) {
             Menu {
-                HarnessPicker(
-                    selection: Binding(
-                        get: { current.harness },
-                        set: { pick(current.machine, $0) }
-                    ))
+                Section {
+                    HarnessPicker(
+                        selection: Binding(
+                            get: { current.harness },
+                            set: { pick(current.machine, $0) }
+                        ))
+                } header: {
+                    Text(verbatim: current.machine)
+                }
                 if machines.count > 1 {
                     Picker(
                         "Machine",
@@ -107,6 +111,7 @@ struct ChatView: View {
                     Text(current.machine).font(.caption).foregroundStyle(Palette.mute)
                 }
                 .lineLimit(1)
+                .truncationMode(.middle)
                 .foregroundStyle(Palette.text)
                 .touchTarget()
             }
@@ -155,6 +160,8 @@ private struct ChatTranscript: View {
     let pick: (String, Harness) -> Void
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var harnessIconSize: CGFloat = 20
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
@@ -251,6 +258,13 @@ private struct ChatTranscript: View {
 
     private var waiting: Bool { thread.busy && !thread.outbox.locked }
 
+    private var welcomeColumns: [GridItem] {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [GridItem(.flexible(), spacing: 10)]
+        }
+        return [GridItem(.adaptive(minimum: 128), spacing: 10)]
+    }
+
     private func retry(_ turn: AskTurn) {
         dictation.stop()
         dictation.clearNotice()
@@ -275,7 +289,7 @@ private struct ChatTranscript: View {
                 Text("Who would you like to chat with?")
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: welcomeColumns, spacing: 10) {
                     ForEach(Harness.choices, id: \.self) { agent in
                         let selected = agent == thread.harness
                         Button {
@@ -283,7 +297,9 @@ private struct ChatTranscript: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image("harness-\(agent.program)")
-                                    .resizable().scaledToFit().frame(width: 20, height: 20)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: harnessIconSize, height: harnessIconSize)
                                     .accessibilityHidden(true)
                                 Text(agent.title).font(.body.weight(.medium))
                                 Spacer(minLength: 0)

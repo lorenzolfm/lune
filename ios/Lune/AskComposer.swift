@@ -145,21 +145,26 @@ struct TalkHostMenu: View {
 
     var body: some View {
         Menu {
-            Picker(
-                "Machine",
-                selection: Binding(
-                    get: { current },
-                    set: { select($0) }
-                )
-            ) {
-                ForEach(machines, id: \.self) { machine in
-                    Text(machine).tag(machine)
+            Section {
+                Picker(
+                    "Machine",
+                    selection: Binding(
+                        get: { current },
+                        set: { select($0) }
+                    )
+                ) {
+                    ForEach(machines, id: \.self) { machine in
+                        Text(machine).tag(machine)
+                    }
                 }
+            } header: {
+                Text(verbatim: current)
             }
         } label: {
             HStack(spacing: 4) {
                 Text(current)
                     .lineLimit(1)
+                    .truncationMode(.middle)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2)
                     .accessibilityHidden(true)
