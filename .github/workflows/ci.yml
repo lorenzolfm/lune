@@ -874,6 +874,7 @@ jobs:
       attestations: write
     env:
       JOB_TIMEOUT_MINUTES: *daemon-timeout
+      CHECKSUM_FILE: SHA256SUMS-${{ matrix.system }}.txt
 
     steps:
       - *cache-deadline
@@ -920,24 +921,27 @@ jobs:
         run: nix build -L ".#packages.${{ matrix.system }}.luned"
 
       - name: Compute release binary checksums
-        env:
-          SYSTEM: ${{ matrix.system }}
+        working-directory: result/bin
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          export LC_ALL=C
-          out="$PWD/SHA256SUMS-${SYSTEM}.txt"
-          cd result/bin
-          bins=(*)
-          if (( ${#bins[@]} == 0 )); then
-            echo "No binaries found in result/bin" >&2
+          shopt -s dotglob nullglob
+          binaries=(lune lune-mux luned)
+          entries=(*)
+          if (( ${#entries[@]} != ${#binaries[@]} )); then
+            echo "Expected only ${binaries[*]} in result/bin, found ${#entries[@]} entries" >&2
             exit 1
           fi
+          for binary in "${binaries[@]}"; do
+            if [[ ! -f $binary || -L $binary || ! -s $binary || ! -x $binary ]]; then
+              echo "Expected a nonempty regular executable at result/bin/$binary" >&2
+              exit 1
+            fi
+          done
           if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum -- "${bins[@]}" >"$out"
+            sha256sum -- "${binaries[@]}"
           else
-            shasum -a 256 -- "${bins[@]}" >"$out"
-          fi
+            shasum --algorithm 256 -- "${binaries[@]}"
+          fi >"$GITHUB_WORKSPACE/$CHECKSUM_FILE"
 
       - name: actions/attest-build-provenance v4.2.2
         if: github.ref == 'refs/heads/main'
@@ -945,13 +949,13 @@ jobs:
         with:
           subject-path: |
             result/bin/*
-            SHA256SUMS-${{ matrix.system }}.txt
+            ${{ env.CHECKSUM_FILE }}
 
       - name: actions/upload-artifact v7, release binary checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: luned-checksums-${{ matrix.system }}
-          path: SHA256SUMS-${{ matrix.system }}.txt
+          path: ${{ env.CHECKSUM_FILE }}
           if-no-files-found: error
 
       - *cache-write-window
