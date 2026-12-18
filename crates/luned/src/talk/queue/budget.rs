@@ -1,0 +1,229 @@
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use lune_domain::agent::FlowHarness;
+use lune_domain::projects::Dir;
+use lune_protocol::telemetry::{AgentUsage, freshest_windows, parse_rfc3339_utc};
+use serde_json::Value;
+
+use super::QueueLimits;
+use crate::{api, program};
+
+const GIB: u64 = 1 << 30;
+const PER_BUILD: u64 = 20 * GIB;
+
+pub(super) fn disk(dir: &Dir) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir.as_path()).ok()?;
+    stat.f_bavail.checked_mul(stat.f_frsize)
+}
+
+pub(super) fn check_disk(
+    free: Option<u64>,
+    limits: QueueLimits,
+    running: &[FlowHarness],
+) -> Result<(), String> {
+    let free = free.ok_or_else(|| "free disk space is unknown".to_owned())?;
+    let needed = u64::from(limits.free_gib) * GIB + (running.len() as u64 + 1) * PER_BUILD;
+    if free < needed {
+        return Err(format!(
+            "disk below {} GiB including build space",
+            needed / GIB
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn agy() -> Option<Vec<u8>> {
+    program::run_alone_up_to(
+        Command::new("agy").args(["usage", "--json"]),
+        Duration::from_secs(60),
+        256 * 1024,
+    )
+    .ok()?
+    .answer()
+    .ok()
+}
+
+fn gemini(bytes: &[u8], now: SystemTime) -> Option<u16> {
+    let usage: Value = serde_json::from_slice(bytes).ok()?;
+    if usage["status"] != "SUCCESS" {
+        return None;
+    }
+    let groups = usage.pointer("/command/data/groups")?.as_array()?;
+    let buckets = groups
+        .iter()
+        .filter_map(|group| group["buckets"].as_array())
+        .flatten();
+    let read = |id: &str| {
+        let mut matching = buckets.clone().filter(|bucket| bucket["id"] == id);
+        let bucket = matching.next()?;
+        if matching.next().is_some()
+            || bucket["disabled"] == true
+            || parse_rfc3339_utc(bucket["reset_time"].as_str()?)? <= now
+        {
+            return None;
+        }
+        let remaining = bucket["remaining_fraction"].as_f64()?;
+        (0.0..=1.0)
+            .contains(&remaining)
+            .then_some((remaining * 1000.0).floor() as u16)
+    };
+    Some(read("gemini-5h")?.min(read("gemini-weekly")?))
+}
+
+fn claude(agents: &[api::Agent], now: SystemTime) -> Option<u16> {
+    let usage: Vec<_> = agents
+        .iter()
+        .filter(|agent| agent.harness == Some(api::Harness::ClaudeCode.into()))
+        .filter_map(|agent| AgentUsage::of_api(agent.telemetry.as_ref()?.usage.as_ref()?))
+        .collect();
+    let windows = freshest_windows(&usage);
+    let read = |label: &str| {
+        let window = windows
+            .iter()
+            .find(|window| window.label.as_str() == label)?;
+        (window.resets_at? > now).then_some(1000 - window.used_permille.get())
+    };
+    Some(read("5h")?.min(read("7d")?))
+}
+
+pub(super) fn pick(
+    limits: QueueLimits,
+    running: &[FlowHarness],
+    agy: Option<&[u8]>,
+    agents: &[api::Agent],
+    now: SystemTime,
+) -> Result<FlowHarness, String> {
+    let gemini = agy.and_then(|bytes| gemini(bytes, now));
+    let claude = claude(agents, now);
+    let minimum = limits.min_percent * 10;
+    let candidates = [
+        (FlowHarness::ClaudeCode, claude),
+        (FlowHarness::Antigravity, gemini),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(harness, left)| {
+            !running.contains(harness) && left.is_some_and(|left| left >= minimum)
+        })
+        .max_by_key(|(_, left)| *left)
+        .map(|(harness, _)| harness)
+        .ok_or_else(|| {
+            let status = |harness, left: Option<u16>| {
+                if running.contains(&harness) {
+                    return "already shipping".to_owned();
+                }
+                left.map_or_else(
+                    || "unknown".to_owned(),
+                    |left| format!("{}% left", left / 10),
+                )
+            };
+            format!(
+                "need {}% in both windows: Gemini {}, Claude Code {}",
+                limits.min_percent,
+                status(FlowHarness::Antigravity, gemini),
+                status(FlowHarness::ClaudeCode, claude)
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+    const AGY: FlowHarness = FlowHarness::Antigravity;
+    const CLAUDE: FlowHarness = FlowHarness::ClaudeCode;
+
+    fn usage(five: f64, week: f64) -> Vec<u8> {
+        serde_json::to_vec(&json!({"status":"SUCCESS","command":{"data":{"groups":[
+            {"buckets":[{"id":"3p-weekly","remaining_fraction":1,"reset_time":"2026-12-22T00:00:00Z"}]},
+            {"buckets":[
+                {"id":"gemini-5h","remaining_fraction":five,"reset_time":"2026-12-18T11:34:12Z"},
+                {"id":"gemini-weekly","remaining_fraction":week,"reset_time":"2026-12-20T19:47:28Z"}
+            ]}
+        ]}}})).unwrap()
+    }
+
+    fn agent(harness: FlowHarness, five: u32, week: u32) -> api::Agent {
+        let window = |label: &str, used_permille| api::UsageWindow {
+            label: label.to_owned(),
+            used_permille,
+            resets_at: Some((NOW + Duration::from_hours(1)).into()),
+        };
+        api::Agent {
+            harness: Some(harness.harness().to_api().into()),
+            telemetry: Some(api::AgentTelemetry {
+                usage: Some(api::AgentUsage {
+                    windows: vec![window("5h", five), window("7d", week)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn both_windows_must_cover_the_minimum_and_each_running_build_reserves_disk() {
+        let limits = QueueLimits::default();
+        assert!(check_disk(None, limits, &[]).is_err());
+        assert!(check_disk(Some(40 * GIB - 1), limits, &[]).is_err());
+        assert!(check_disk(Some(40 * GIB), limits, &[]).is_ok());
+        assert!(check_disk(Some(60 * GIB - 1), limits, &[AGY]).is_err());
+        assert!(check_disk(Some(60 * GIB), limits, &[AGY]).is_ok());
+        for (five, week) in [(0.09, 1.0), (1.0, 0.09), (0.0, 0.0)] {
+            assert!(
+                pick(
+                    limits,
+                    &[],
+                    Some(&usage(five, week)),
+                    &[agent(CLAUDE, 901, 10)],
+                    NOW
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(pick(limits, &[], Some(&usage(0.1, 0.9)), &[], NOW), Ok(AGY));
+        assert_eq!(
+            pick(limits, &[], None, &[agent(CLAUDE, 10, 900)], NOW),
+            Ok(CLAUDE)
+        );
+    }
+
+    #[test]
+    fn chooses_the_larger_minimum_without_spending_a_busy_harness_twice() {
+        let limits = QueueLimits::default();
+        let agents = [
+            agent(CLAUDE, 100, 100),
+            agent(CLAUDE, 100, 600),
+            agent(AGY, 0, 0),
+        ];
+        let choose =
+            |busy: &[FlowHarness], five| pick(limits, busy, Some(&usage(five, 0.8)), &agents, NOW);
+        assert_eq!(choose(&[], 0.5), Ok(AGY));
+        assert_eq!(choose(&[], 0.3), Ok(CLAUDE));
+        assert_eq!(choose(&[AGY], 0.5), Ok(CLAUDE));
+        assert_eq!(choose(&[CLAUDE], 0.3), Ok(AGY));
+        assert!(choose(&[CLAUDE, AGY], 0.5).is_err());
+        assert!(pick(limits, &[], None, &[agent(AGY, 0, 0)], NOW).is_err());
+    }
+
+    #[test]
+    fn expired_missing_disabled_and_invalid_windows_are_not_budget() {
+        let limits = QueueLimits::default();
+        let agents = [agent(CLAUDE, 0, 0)];
+        let expired = parse_rfc3339_utc("2026-12-18T11:34:12Z").unwrap();
+        assert!(pick(limits, &[], Some(&usage(1.0, 1.0)), &agents, expired).is_err());
+        for invalid in [b"no JSON".to_vec(), usage(1.1, 1.0), usage(1.0, -0.1)] {
+            assert!(pick(limits, &[], Some(&invalid), &[], NOW).is_err());
+        }
+        let mut raw: Value = serde_json::from_slice(&usage(1.0, 1.0)).unwrap();
+        let bucket = &mut raw["command"]["data"]["groups"][1]["buckets"][0];
+        bucket["disabled"] = json!(true);
+        assert_eq!(gemini(&serde_json::to_vec(&raw).unwrap(), NOW), None);
+        raw["command"]["data"]["groups"][1]["buckets"][0] = Value::Null;
+        assert_eq!(gemini(&serde_json::to_vec(&raw).unwrap(), NOW), None);
+    }
+}

@@ -2377,7 +2377,37 @@ pub enum Taken<P> {
 }
 
 pub fn worktree(dir: &Dir, of: &Of) -> Result<Dir, Unready> {
-    match worktree_said(ran_worktree(dir, of, &[])?)? {
+    on_branch(dir, of, &[])
+}
+
+pub(crate) fn fresh_issue(dir: &Dir, issue: &GitHubIssuePage) -> Result<Dir, Unready> {
+    let link =
+        Link::of_github_issue(issue).ok_or_else(|| "expected a github.com issue".to_owned())?;
+    let branch = link.branch().expect("an issue has a branch");
+    let page = IssuePage::GitHub(issue.clone());
+    check_branch_issue(dir, &branch, &page)?;
+    let quiet = Doings::quiet();
+    let until = Instant::now() + BASING_MOST;
+    let base = asked(
+        dir,
+        ORIGIN,
+        branch.as_str(),
+        until,
+        &Refusal::default(),
+        &quiet,
+    )?
+    .ok_or_else(|| format!("{branch} already exists locally, check it before shipping"))?;
+    if matches!(base.base, Base::Pushed { .. }) {
+        return Err(format!("{branch} already exists on origin, check it before shipping").into());
+    }
+    branched(base)?;
+    let folder = on_branch(dir, &Of::Branch(branch.clone()), &["--fresh"])?;
+    github::remember_issue(&folder, branch.as_str(), &page)?;
+    Ok(folder)
+}
+
+fn on_branch(dir: &Dir, of: &Of, flags: &[&str]) -> Result<Dir, Unready> {
+    match worktree_said(ran_worktree(dir, of, flags)?)? {
         Taken::OnBranch(folder) => Ok(folder),
         Taken::MovedOff(folder) => Err(Unready::InDoubt(format!(
             "luned worktree said {folder} moved off the branch, which luned did not ask of it"
@@ -2408,8 +2438,25 @@ impl Taken<Dir> {
     }
 }
 
-pub(crate) fn worktree_made(repo: &Dir, of: &Of, moved_off: bool) -> Result<String, String> {
-    let made = if moved_off {
+pub(crate) fn worktree_made(
+    repo: &Dir,
+    of: &Of,
+    moved_off: bool,
+    fresh: bool,
+) -> Result<String, String> {
+    let made = if fresh {
+        let (found, plan) = planned(repo, of, |_| Ok(()))?;
+        match add::make(&found, &plan).map_err(wt_add)? {
+            add::Outcome::Made(path) => Taken::OnBranch(directory_checked(&path)?),
+            add::Outcome::Present(path) => {
+                return Err(format!(
+                    "{} already has a worktree at {}",
+                    plan.branch(),
+                    path.display()
+                ));
+            }
+        }
+    } else if moved_off {
         made_or_moved_off(repo, of)?
     } else {
         Taken::OnBranch(made(repo, of)?)

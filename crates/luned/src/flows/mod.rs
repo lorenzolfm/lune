@@ -32,7 +32,7 @@ use lune_domain::flows::{
 use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
-use lune_protocol::github::{GitHubPullPage, PullPage};
+use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -181,6 +181,14 @@ impl ControlOutcome {
 }
 
 pub enum Command {
+    OvernightLoad(oneshot::Sender<Vec<FlowHarness>>),
+    StartOvernight {
+        worktree: WorktreeId,
+        folder: Rooted,
+        harness: FlowHarness,
+        issue: GitHubIssuePage,
+        answer: oneshot::Sender<Result<bool, String>>,
+    },
     Start {
         worktree: WorktreeId,
         folder: Rooted,
@@ -1243,6 +1251,13 @@ impl Actor {
             noted = noted
                 .flow(summary.flow_name.as_str())
                 .step(summary.stage_label.as_str());
+        }
+        if let Some(issue) = self
+            .registry
+            .get(worktree)
+            .and_then(FlowRun::overnight_issue)
+        {
+            noted = noted.issue(issue);
         }
         if let Some(pr) = self.registry.get(worktree).and_then(FlowRun::last_pr_url) {
             noted = noted.pr(pr.url());
@@ -2314,6 +2329,45 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command, worker_tx: &SyncSender<WorkerDone>) {
         match command {
+            Command::OvernightLoad(answer) => {
+                let running = self.registry.overnight_load().collect();
+                let _ = answer.send(running);
+            }
+            Command::StartOvernight {
+                worktree,
+                folder,
+                harness,
+                issue,
+                answer,
+            } => {
+                self.load_config();
+                let result = (|| {
+                    self.check_start(worktree, folder)?;
+                    if self.persist_blocked || self.persist_failure.is_some() {
+                        return Err("luned cannot save flows".to_owned());
+                    }
+                    self.admit_queued(worker_tx);
+                    let spec = self.config.for_start(FLOW_NAME_DEFAULT)?.clone();
+                    let Some(effects) = self.registry.start_overnight(
+                        worktree,
+                        spec,
+                        harness,
+                        &issue,
+                        unix_now_secs(),
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let started = format!(
+                        "Talk starts {} unattended on {}",
+                        issue.url(),
+                        harness.program()
+                    );
+                    self.finish_started(worktree, &started, effects, worker_tx)?;
+                    Ok(true)
+                })();
+                let _ = answer.send(result);
+            }
             Command::Start {
                 worktree,
                 folder,
@@ -3024,6 +3078,27 @@ impl Actor {
         let mut due_trust_checks = Vec::new();
         let mut due_selector_checks = Vec::new();
         for worktree in worktrees {
+            if !self.persist_blocked
+                && self.persist_failure.is_none()
+                && let Some(reason) = self.registry.take_overnight_retry(worktree)
+            {
+                self.dirty = true;
+                let outcome = self.control_request(worktree, ControlRequest::Resume, worker_tx);
+                let (action, detail) = match outcome {
+                    ControlOutcome::Done(result) => match *result {
+                        Ok(_) => ("resumed", "Talk resumed a GitHub read once".to_owned()),
+                        Err(why) => ("needs you", format!("Talk left this pause for you: {why}")),
+                    },
+                    ControlOutcome::NeedsAgyAuth => unreachable!("Resume never asks for auth"),
+                };
+                let noted = self
+                    .noted(worktree, Kind::TalkQueue)
+                    .action(action)
+                    .reason(reason.label())
+                    .detail(&detail);
+                self.say_noted(worktree, &detail, noted);
+                continue;
+            }
             self.read_session_file_for(worktree);
             if !self.trust_check_in_flight.contains_key(&worktree)
                 && let Some(run) = self.registry.get(worktree)

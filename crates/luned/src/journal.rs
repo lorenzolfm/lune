@@ -91,10 +91,11 @@ pub enum Kind {
     NeedsYou,
     NeedsYouDone,
     RestartResumed,
+    TalkQueue,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 26] = [
+    pub const ALL: [Kind; 27] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -121,6 +122,7 @@ impl Kind {
         Kind::NeedsYou,
         Kind::NeedsYouDone,
         Kind::RestartResumed,
+        Kind::TalkQueue,
     ];
 
     #[must_use]
@@ -152,6 +154,7 @@ impl Kind {
             Kind::NeedsYou => "needs_you",
             Kind::NeedsYouDone => "needs_you_done",
             Kind::RestartResumed => "restart_resumed",
+            Kind::TalkQueue => "talk_queue",
         }
     }
 }

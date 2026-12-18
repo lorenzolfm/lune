@@ -3,7 +3,9 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use lune_protocol::github::{Checks, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage};
+use lune_protocol::github::{
+    Checks, GitHubIssuePage, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage,
+};
 use lune_protocol::moonlight::Hue;
 use lune_protocol::said::Said;
 use lune_protocol::v1 as api;
@@ -6040,6 +6042,13 @@ impl Serialize for FlowContext {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overnight {
+    issue: String,
+    retried: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "FlowRunOnDisk")]
 pub struct FlowRun {
     #[serde(with = "worktree_id")]
@@ -6063,6 +6072,8 @@ pub struct FlowRun {
     past_steps: Vec<PastStep>,
     #[serde(default, skip_serializing_if = "Heals::is_unused")]
     heals: Heals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overnight: Option<Overnight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
@@ -6117,6 +6128,8 @@ struct FlowRunOnDisk {
     past_steps: Vec<PastStep>,
     #[serde(default)]
     heals: Heals,
+    #[serde(default)]
+    overnight: Option<Overnight>,
     #[serde(default)]
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt")]
@@ -6196,6 +6209,7 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             context,
             past_steps: said.past_steps,
             heals: said.heals,
+            overnight: said.overnight,
             resumed: said.resumed,
             batch_pushed_head: said.batch_pushed_head,
             local_checkout: said.local_checkout,
@@ -6344,6 +6358,7 @@ impl FlowRun {
             context,
             past_steps: Vec::new(),
             heals: Heals::default(),
+            overnight: None,
             resumed: None,
             batch_pushed_head: None,
             local_checkout: None,
@@ -6677,6 +6692,11 @@ impl FlowRun {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(order) = &self.overnight
+            && (!self.is_ship() || !GitHubIssuePage::parse(&order.issue)?.is_on_github())
+        {
+            return Err("only a ship flow for a GitHub issue can be an overnight order".to_owned());
+        }
         self.policy.validate(self.flow_name.as_str())?;
         let kind = self.context.kind();
         validate_run_stages(self.flow_name.as_str(), &self.stages, kind)?;
@@ -7378,6 +7398,34 @@ impl FlowRun {
             context: &self.context,
             opened_draft: self.opened_draft.as_ref(),
         }
+    }
+
+    fn overnight_retry(&self) -> Option<PauseReason> {
+        if !self.landing() {
+            return None;
+        }
+        let order = self.overnight.as_ref()?;
+        let FlowPhase::Paused(pause) = &self.phase else {
+            return None;
+        };
+        if order.retried
+            || pause.is_repeated()
+            || pause.is_taken_over()
+            || pause.is_notice_dismissed()
+            || self.mode != FlowMode::Unattended
+            || !matches!(
+                pause.reason(),
+                PauseReason::ChecksFetchFailed | PauseReason::PullRequestStateUnknown
+            )
+        {
+            return None;
+        }
+        Some(pause.reason())
+    }
+
+    #[must_use]
+    pub fn overnight_issue(&self) -> Option<&str> {
+        self.overnight.as_ref().map(|order| order.issue.as_str())
     }
 
     #[must_use]
@@ -11473,6 +11521,73 @@ impl FlowRegistry {
         now_secs: u64,
     ) -> Result<Vec<FlowEffect>, String> {
         self.start_impl(worktree, spec, mode, harness, entry, Some(now_secs))
+    }
+
+    pub fn overnight_load(&self) -> impl Iterator<Item = FlowHarness> + '_ {
+        self.flows
+            .values()
+            .filter(|run| {
+                run.overnight.is_some()
+                    && run.is_active()
+                    && (!matches!(run.phase, FlowPhase::Paused(_))
+                        || run.github_limit().is_some()
+                        || run.waits_on_github()
+                        || run.paused_for_daemon_restart()
+                        || run.overnight_retry().is_some())
+            })
+            .map(FlowRun::harness)
+    }
+
+    pub fn start_overnight(
+        &mut self,
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        harness: FlowHarness,
+        issue: &GitHubIssuePage,
+        now_secs: u64,
+    ) -> Result<Option<Vec<FlowEffect>>, String> {
+        if !issue.is_on_github() {
+            return Err("overnight orders require a github.com issue".to_owned());
+        }
+        if self.flows.values().any(|run| {
+            run.is_active()
+                && run
+                    .overnight_issue()
+                    .is_some_and(|url| url.eq_ignore_ascii_case(issue.url()))
+        }) {
+            return Err(format!("Talk already started {}", issue.url()));
+        }
+        if self.room_for(worktree).is_err() || self.overnight_load().any(|busy| busy == harness) {
+            return Ok(None);
+        }
+        let entry = FlowEntry::Implement {
+            prompt: format!("Tackle {}", issue.url()),
+            pr: PrOpening::Draft,
+        };
+        let effects = self.start_at(
+            worktree,
+            spec,
+            FlowMode::Unattended,
+            harness,
+            entry,
+            now_secs,
+        )?;
+        let run = self
+            .flows
+            .get_mut(&worktree)
+            .expect("a started flow is registered");
+        run.overnight = Some(Overnight {
+            issue: issue.url().to_owned(),
+            retried: false,
+        });
+        Ok(Some(effects))
+    }
+
+    pub fn take_overnight_retry(&mut self, worktree: WorktreeId) -> Option<PauseReason> {
+        let run = self.flows.get_mut(&worktree)?;
+        let reason = run.overnight_retry()?;
+        run.overnight.as_mut()?.retried = true;
+        Some(reason)
     }
 
     fn start_impl(
@@ -15758,6 +15873,81 @@ mod tests {
         assert_eq!(summary.badge, "queued");
         assert_eq!(summary.controls, [FlowControl::Abort]);
         summary.detail.unwrap()
+    }
+
+    #[test]
+    fn overnight_admission_obeys_slots_and_never_defers_to_the_unmetered_queue() {
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::new());
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        let ship = |registry: &mut FlowRegistry, id| {
+            let issue =
+                GitHubIssuePage::parse(&format!("https://github.com/owner/repo/issues/{id}"))
+                    .unwrap();
+            registry.start_overnight(
+                wt(id),
+                queue_spec(false),
+                FlowHarness::ClaudeCode,
+                &issue,
+                100,
+            )
+        };
+        started(&mut registry, 1, false);
+        assert_eq!(ship(&mut registry, 2), Ok(None));
+        assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
+        registry.control(wt(1), FlowControl::Abort, 101).unwrap();
+        assert!(opens_its_step(&ship(&mut registry, 2).unwrap().unwrap(), 2));
+        assert!(ship(&mut registry, 2).is_err());
+        registry.set_slots(FlowSlots::UNLIMITED);
+        assert_eq!(ship(&mut registry, 3), Ok(None));
+        assert!(registry.get(wt(3)).is_none());
+        assert_eq!(registry.take_overnight_retry(wt(2)), None);
+    }
+
+    #[test]
+    fn overnight_only_retries_a_safe_pause_once_even_across_restart() {
+        let mut registry = FlowRegistry::default();
+        let issue = GitHubIssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
+        registry
+            .start_overnight(
+                wt(1),
+                queue_spec(false),
+                FlowHarness::Antigravity,
+                &issue,
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let run = registry.flows.get_mut(&wt(1)).unwrap();
+        run.stage_index = (run.stages.len() - 1) as u32;
+        let pause =
+            |reason| FlowPhase::Paused(PauseState::bare_restart(reason, "unreadable".to_owned()));
+        for reason in PauseReason::ALL {
+            let mut copy = registry.clone();
+            copy.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+            let safe = matches!(
+                reason,
+                PauseReason::ChecksFetchFailed | PauseReason::PullRequestStateUnknown
+            );
+            assert_eq!(
+                copy.take_overnight_retry(wt(1)),
+                safe.then_some(reason),
+                "{reason:?}"
+            );
+        }
+        let reason = PauseReason::ChecksFetchFailed;
+        registry.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+        let mut manual = registry.clone();
+        manual.flows.get_mut(&wt(1)).unwrap().overnight = None;
+        assert_eq!(manual.take_overnight_retry(wt(1)), None);
+        assert_eq!(registry.take_overnight_retry(wt(1)), Some(reason));
+        let mut restored: FlowRegistry =
+            serde_json::from_slice(&serde_json::to_vec(&registry).unwrap()).unwrap();
+        assert_eq!(
+            restored.get(wt(1)).unwrap().overnight_issue(),
+            Some(issue.url())
+        );
+        assert_eq!(restored.take_overnight_retry(wt(1)), None);
     }
 
     #[test]

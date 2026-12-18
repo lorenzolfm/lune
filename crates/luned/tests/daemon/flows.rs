@@ -641,7 +641,7 @@ fn a_flow_past_the_machine_limit_waits_queued_until_the_running_one_ends() {
     said(&lune(&owned.host, &second, &["flow", "abort"]));
 }
 
-fn github_clone(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
+pub(crate) fn github_clone(scratch: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let (up, clone) = (scratch.join("up"), scratch.join("n"));
     cloned_as_wt(scratch, &up, &clone);
     let bare = clone.join(".bare");

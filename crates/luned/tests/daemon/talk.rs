@@ -596,3 +596,179 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
         luned::talk::Starts::Resumed(luned::talk::Session::parse(&session).unwrap())
     );
 }
+
+fn configure_overnight(home: &Path, floor: u32) {
+    use std::time::SystemTime;
+    let hour = luned::talk::tz::local_now(SystemTime::now()).time.hour();
+    let (from, until) = if hour < 12 {
+        ("15:00", "14:00")
+    } else {
+        ("10:00", "09:00")
+    };
+    let cfg = home.join(".config/lune");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("config.toml"),
+        format!(
+            "[talk]\nqueue_from = \"{from}\"\nqueue_until = \"{until}\"\nqueue_free_gib = {floor}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn overnight_queue_holds_before_creating_a_worktree_when_below_the_disk_floor() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let home = host.home.path();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    configure_overnight(home, u32::MAX);
+    script(&host.bin().join("agy"), r#"touch "$HOME/agy-ran""#);
+    let output = answered(host.vars().command(&LUNE).args([
+        "talk",
+        "queue",
+        "add",
+        "--repo",
+        main.to_str().unwrap(),
+        "42",
+    ]));
+    assert!(output.status.success(), "{output:?}");
+    eventually("Talk holds before reading quota", || {
+        let state = fs::read_to_string(folder(home).join("ship-queue.json")).ok()?;
+        state.contains("disk below").then_some(())
+    });
+    assert!(!home.join("agy-ran").exists());
+    assert!(!clone.join("issue-42").exists());
+}
+
+#[test]
+fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journal() {
+    use crate::journal::journal;
+
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let home = host.home.path();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    let repo = main.to_str().unwrap();
+    let url = "https://github.com/owner/repo/issues/42";
+    let closed = "https://github.com/owner/repo/issues/41";
+    host.gh.issue_stands(url, "OPEN");
+    host.gh.issue_stands(closed, "CLOSED");
+    let busy = "https://github.com/owner/repo/issues/40";
+    host.gh.issue_stands(busy, "OPEN");
+    let active = clone.join("issue-40");
+    crate::worktree::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "issue-40",
+            active.to_str().unwrap(),
+        ],
+    );
+    let file = active.join("conflict.txt");
+    fs::write(&file, "unfinished").unwrap();
+    configure_overnight(home, 1);
+    script(
+        &host.bin().join("agy"),
+        r#"if [ "$*" = 'usage --json' ]; then
+    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":"2099-12-20T19:47:28Z"},{"id":"gemini-5h","remaining_fraction":0.4,"reset_time":"2099-12-18T11:34:12Z"}]}]}}}'
+    exit 0
+fi
+printf '%s\n' '{"event":"init","conversation_id":"conv-1177","init":{"cwd":"/w","permission_mode":"always-proceed"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1177","status":"SUCCESS","response":"Done"}}'
+"#,
+    );
+    let queue = |args: &[&str]| {
+        let output = answered(
+            host.vars()
+                .command(&LUNE)
+                .args(["talk", "queue"])
+                .args(args),
+        );
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let added = queue(&["add", "--repo", repo, "40", "41", "42", "42", "43"]);
+    assert_eq!(added.matches(url).count(), 1, "{added}");
+    assert!(!queue(&["remove", "https://github.com/owner/repo/issues/43"]).contains("issues/43"));
+    let stats = rustix::fs::statvfs(&main).unwrap();
+    if stats.f_bavail * stats.f_frsize < 21 << 30 {
+        eventually("Talk holds for disk before creating any worktree", || {
+            queue(&[]).contains("held: disk").then_some(())
+        });
+        assert!(!clone.join("issue-41").exists());
+        return;
+    }
+    lune_waits::eventually_or_stalled(
+        "Talk records a paused overnight flow",
+        || {
+            let log = fs::read_to_string(home.join(".local/state/lune/journal.jsonl")).ok()?;
+            log.lines()
+                .any(|line| line.contains("flow_paused") && line.contains(url))
+                .then_some(())
+        },
+        || format!("{}\n{:?}", queue(&[]), journal(host.vars(), &[])),
+    );
+    assert!(!clone.join("issue-41").exists());
+    assert!(clone.join("issue-42").is_dir());
+    let events = journal(host.vars(), &[]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unfinished");
+    assert!(events.iter().any(|e| {
+        e["kind"] == "talk_queue"
+            && e["action"] == "needs you"
+            && e["issue"] == busy
+            && e["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("already exists locally"))
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "flow_resumed" && e["issue"] == url)
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().any(|e| e["kind"] == "talk_queue"
+            && e["action"] == "needs you"
+            && e["issue"] == closed)
+    );
+    assert!(events.iter().any(|e| e["kind"] == "talk_queue"
+        && e["action"] == "started"
+        && e["agent"] == "agy"
+        && e["issue"] == url));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "flow_started")
+            .count(),
+        1
+    );
+    assert!(queue(&[]).contains("needs you"));
+    let reply = "Done. Started 42. Needs you. 40 in use, 41 closed and 42 paused.";
+    let brief = format!(
+        "lune journal --json > \"$HOME/overnight-events\" || exit 1\n{}",
+        fake_claude_interactive_and_headless(home, reply)
+    );
+    script(&host.bin().join("claude"), &brief);
+    schedule_brief_now(home);
+    let prepared = eventually("the scheduled brief reads the overnight journal", || {
+        luned::talk::store::load_brief(&folder(home)).unwrap()
+    });
+    assert_eq!(prepared.text, reply);
+    let read = fs::read_to_string(home.join("overnight-events")).unwrap();
+    assert!(
+        read.contains(url)
+            && read.contains(closed)
+            && read.contains(busy)
+            && read.contains("flow_paused")
+            && read.contains("flow_resumed"),
+        "{read}"
+    );
+}

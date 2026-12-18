@@ -1903,7 +1903,7 @@ fn issue_viewed(said: &[u8]) -> Result<(GitHubIssuePage, IssueState), String> {
     Ok((page, state))
 }
 
-fn issue_state(
+pub(crate) fn issue_state(
     dir: &Dir,
     issue: &GitHubIssuePage,
 ) -> Result<(GitHubIssuePage, IssueState), String> {

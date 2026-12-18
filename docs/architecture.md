@@ -184,6 +184,54 @@ none as it starts after a push, and a commit status and mergeability send none.
 So is every pull request whose gh is reconnecting, until it listens again. A gh with no `event` command, or an account GitHub
 refuses, leaves every pull request polled as before.
 
+### Overnight shipping
+
+Ask Talk to “ship #1154 and #1155 tonight” and name the repository. Talk
+runs `lune talk queue add --repo /absolute/path/to/main 1154 1155` against a
+GitHub clone managed by wt. The queue belongs to the local machine. Inspect
+it with `lune talk queue` or cancel a pending order with
+`lune talk queue remove https://github.com/owner/repo/issues/1154`.
+
+To change when Talk starts work or how much capacity it reserves, override
+these defaults in `config.toml`.
+
+```toml
+[talk]
+queue_from = "20:00"
+queue_until = "08:00"
+queue_free_gib = 20
+queue_min_percent = 10
+```
+
+Times are local and the interval crosses midnight. An order before the
+morning cutoff belongs to the night in progress. Later orders wait for
+the evening. At the cutoff Talk leaves unstarted orders for review and
+lets started flows finish. Set `brief_at = "08:00"` under `[talk]` for a
+scheduled morning brief, or ask for one when you return.
+
+While orders are pending, luned stays up and checks the private
+`Talk/ship-queue.json` file under its state directory. The CLI and worker
+lock updates and replace the file atomically. A start is claimed before
+creating a worktree. An interrupted claim needs inspection, so a crash
+cannot silently replay an order.
+
+Talk reserves 20 GiB per running overnight build plus the proposed build,
+above the free-space floor. It compares the smaller of the five-hour and
+weekly balances for each idle harness. Gemini comes from `agy usage --json`
+and Claude Code from local agent telemetry. Both windows must be current
+and meet the minimum. The higher balance wins, with agy winning ties.
+These estimates govern admission. Token costs and disk usage can change
+while a flow runs. Talk never stops a flow to enforce a limit.
+
+The worker rechecks the issue and origin and requires a fresh issue branch
+and worktree. An existing local branch, pushed branch or pull request needs
+review. Talk uses the normal unattended ship flow. If a slot is full, it checks
+the limits again before starting. The flow keeps its issue URL and a single
+retry for an unreadable checks result or unknown GitHub state across restarts.
+Standard flow recovery still handles idle steps, missing pull requests and
+GitHub waits. `lune journal --kind talk_queue --json` lists queue decisions.
+The full journal also includes each flow's pauses and recoveries.
+
 ### How a request flows
 
 `lune start feat/sidebar`, in a clone `wt clone` made:

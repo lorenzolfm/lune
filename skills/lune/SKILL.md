@@ -70,6 +70,9 @@ lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machin
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
+lune talk queue
+lune talk queue add --repo <absolute-main-worktree> <number>...
+lune talk queue remove <issue-url>
 lune talk --open
 lune talk --new
 lune talk --answered
@@ -214,7 +217,8 @@ lune update [--mux]
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
   `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
-  `orchestrator_note`, `needs_you` or `needs_you_done`, again for more.
+  `orchestrator_note`, `needs_you`, `needs_you_done`, `restart_resumed` or
+  `talk_queue`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
   `lune journal note "<text>"` writes an `orchestrator_note` for the project of
   the folder it runs in (`main` in any other folder): what a pass started,
@@ -246,6 +250,13 @@ lune update [--mux]
   **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
   `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
   Talk's agent to answer for listening. Don't run either yourself.
+- `talk queue` lists overnight ship orders on this machine and the local
+  window for starting them. On the user's request, `add` queues GitHub
+  issue numbers in a wt clone for tonight. It needs a running luned.
+  Talk checks both quota windows and free disk before starting a flow.
+  `remove` cancels a pending order or clears one left for review. It leaves
+  running flows alone. Read `lune journal --kind talk_queue --json` for
+  decisions and the full journal for the resulting flows.
 - `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
   in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
   in its own state folder (`--harness` picks the harness; Claude Code by default). Its
