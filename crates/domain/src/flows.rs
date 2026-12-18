@@ -3,13 +3,15 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
-use lune_protocol::github::{Checks, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage};
+use lune_protocol::github::{
+    Checks, GitHubIssuePage, GitHubPullPage, PULL_PAGE_BYTES_MAX, PullPage,
+};
 use lune_protocol::moonlight::Hue;
 use lune_protocol::said::Said;
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::FlowHarness;
+use crate::agent::{FlowHarness, Harness};
 use crate::git::{OsDir, ShortBranch};
 use crate::projects::{Dir, ProjectId, ViewId, WORKTREES_MAX, WorktreeId};
 use crate::reviews::{FINDINGS_MAX, FindingId, ReviewArtifact, ReviewMode};
@@ -118,6 +120,16 @@ const WORKFLOW_SCOPE_ADVICE: &str = "run `gh auth refresh -s workflow`, then res
 
 const WORKFLOW_SCOPE_RETRY_ADVICE: &str = "run `gh auth refresh -s workflow`, then retry the step";
 
+const QUOTA_ADVICE: &str = "out of quota; `lune flow retry --harness <another>`";
+
+const AGENT_QUOTA_SAID: [&str; 5] = [
+    "quota",
+    "usage limit",
+    "rate_limit_error",
+    "limit reached",
+    "hit your limit",
+];
+
 const REPORT_HINT: &str = "`lune flow report \"<why>\"` and stop";
 
 const NUDGE_BYTES_MAX: usize = REASON_BYTES_MAX + 256;
@@ -209,6 +221,7 @@ const _: () = assert!(TAKEN_OVER_FAILED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(TAKEN_OVER_LIMIT_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEATED_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_ADVICE.len() <= ADVICE_BYTES_MAX);
+const _: () = assert!(QUOTA_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(WORKFLOW_SCOPE_RETRY_ADVICE.len() <= ADVICE_BYTES_MAX);
 const _: () = assert!(REPEAT_WINDOW_SECS > 0);
 
@@ -381,9 +394,74 @@ impl From<ImplementPrompt> for StepPromptText {
     }
 }
 
+pub const BUILTIN_CORRECTNESS_REVIEW: &str = "correctness-review";
+
+pub const BUILTIN_STATE_INVARIANTS_REVIEW: &str = "state-invariants-review";
+
+const BUILTIN_CORRECTNESS_REVIEW_MD: &str =
+    include_str!("../../../skills/correctness-review/SKILL.md");
+
+const BUILTIN_STATE_INVARIANTS_REVIEW_MD: &str =
+    include_str!("../../../skills/state-invariants-review/SKILL.md");
+
+const fn has_nul_byte(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0 {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+const _: () = assert!(
+    !BUILTIN_CORRECTNESS_REVIEW_MD.is_empty(),
+    "built-in correctness review prompt is non-empty"
+);
+const _: () = assert!(
+    !BUILTIN_STATE_INVARIANTS_REVIEW_MD.is_empty(),
+    "built-in state invariants review prompt is non-empty"
+);
+const _: () = assert!(!has_nul_byte(BUILTIN_CORRECTNESS_REVIEW_MD.as_bytes()));
+const _: () = assert!(!has_nul_byte(BUILTIN_STATE_INVARIANTS_REVIEW_MD.as_bytes()));
+const _: () = assert!(
+    BUILTIN_CORRECTNESS_REVIEW_MD.len() + BUILTIN_STATE_INVARIANTS_REVIEW_MD.len()
+        < STEP_PROMPT_BYTES_MAX
+);
+
+pub struct BuiltinReviewPrompt {
+    pub description: &'static str,
+    pub body: &'static str,
+}
+
+#[must_use]
+pub fn builtin_review_prompt(skill: &str) -> Option<BuiltinReviewPrompt> {
+    let raw = match skill {
+        BUILTIN_CORRECTNESS_REVIEW => BUILTIN_CORRECTNESS_REVIEW_MD,
+        BUILTIN_STATE_INVARIANTS_REVIEW => BUILTIN_STATE_INVARIANTS_REVIEW_MD,
+        _ => return None,
+    };
+    let (header, body) = raw
+        .split_once("\n---\n")
+        .or_else(|| raw.split_once("\r\n---\r\n"))
+        .expect("embedded skill has frontmatter");
+    let description = header
+        .lines()
+        .find_map(|line| line.strip_prefix("description: "))
+        .expect("embedded skill has a one-line description")
+        .trim();
+    let body = body.trim();
+    assert_ne!(description, "");
+    assert_ne!(body, "");
+    Some(BuiltinReviewPrompt { description, body })
+}
+
 #[must_use]
 pub fn default_skill_label(skill: &str) -> &str {
     match skill {
+        BUILTIN_CORRECTNESS_REVIEW => "correctness",
+        BUILTIN_STATE_INVARIANTS_REVIEW => "state-invariants",
         "make-illegal-states-unrepresentable" => "illegal-states",
         "thermo-nuclear-review" => "thermo-nuclear",
         other => other,
@@ -394,8 +472,8 @@ pub fn default_skill_label(skill: &str) -> &str {
 pub fn default_review_skills() -> ReviewSkills {
     let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
     ReviewSkills::parse(
-        skill("make-illegal-states-unrepresentable"),
-        vec![skill("thermo-nuclear-review")],
+        skill(BUILTIN_CORRECTNESS_REVIEW),
+        vec![skill(BUILTIN_STATE_INVARIANTS_REVIEW)],
     )
     .expect("built-in default review skills are unique and bounded")
 }
@@ -690,6 +768,7 @@ impl MergeMethod {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSpec {
+    pub effort_override: Option<Effort>,
     pub name: String,
     pub stages: Vec<StageSpec>,
     pub policy: FlowPolicy,
@@ -929,27 +1008,22 @@ impl FlowPolicy {
 impl FlowSpec {
     #[must_use]
     pub fn default_spec() -> FlowSpec {
-        let skill = |raw: &str| SkillName::parse(raw).expect("built-in review skill name");
-        let review_skills = ReviewSkills::parse(
-            skill("thermo-nuclear-review"),
-            vec![
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
-            ],
-        )
-        .expect("built-in default review skills are unique and bounded");
         FlowSpec {
+            effort_override: None,
             name: FLOW_NAME_DEFAULT.to_owned(),
             stages: vec![
                 StageSpec {
+                    effort: None,
                     label: "implement".to_owned(),
                     kind: StageKind::Implement,
                 },
                 StageSpec {
+                    effort: None,
                     label: "review".to_owned(),
-                    kind: StageKind::ReviewSkill(review_skills),
+                    kind: StageKind::ReviewSkill(default_review_skills()),
                 },
                 StageSpec {
+                    effort: None,
                     label: "land".to_owned(),
                     kind: StageKind::Land,
                 },
@@ -1005,6 +1079,7 @@ impl FlowSpec {
                     "review".to_owned()
                 };
                 let replacement = StageSpec {
+                    effort: None,
                     label,
                     kind: StageKind::ReviewSkill(skills.clone()),
                 };
@@ -1013,7 +1088,10 @@ impl FlowSpec {
                     match &stage.kind {
                         StageKind::ReviewSkill(_) => {
                             if !inserted {
-                                stages.push(replacement.clone());
+                                stages.push(StageSpec {
+                                    effort: stage.effort,
+                                    ..replacement.clone()
+                                });
                                 inserted = true;
                             }
                         }
@@ -1033,6 +1111,7 @@ impl FlowSpec {
             }
         }
         let updated = FlowSpec {
+            effort_override: self.effort_override,
             name: self.name.clone(),
             stages,
             policy: self.policy.clone(),
@@ -1071,7 +1150,7 @@ impl FlowSpec {
             _ => (None, self.stages.as_slice()),
         };
         let mut stages = Vec::with_capacity(STAGES_MAX);
-        if let FlowEntry::Implement { prompt } = entry {
+        if let FlowEntry::Implement { prompt, .. } = entry {
             let prompt = ImplementPrompt::parse(prompt)?;
             if implement.is_none() && self.stages.len() >= STAGES_MAX {
                 return Err(format!(
@@ -1084,8 +1163,14 @@ impl FlowSpec {
                 implement.map_or("implement", |stage| stage.label.as_str()),
             )?;
             stages.push(RunStage {
+                effort: self
+                    .effort_override
+                    .or_else(|| implement.and_then(|stage| stage.effort)),
                 label,
-                kind: RunStageKind::Agent(AgentStage::Implement { prompt }),
+                kind: RunStageKind::Agent(AgentStage::Implement {
+                    prompt,
+                    pr: PrOpening::Ready,
+                }),
             });
         }
         for stage in rest {
@@ -1097,6 +1182,7 @@ impl FlowSpec {
                 StageKind::Land => RunStageKind::Land,
             };
             stages.push(RunStage {
+                effort: self.effort_override.or(stage.effort),
                 label: FlowLabel::parse("stage label", &stage.label)?,
                 kind,
             });
@@ -1164,12 +1250,14 @@ pub fn review_stages_for(skills: &ReviewSkills, include_audits: bool) -> Vec<Run
             let label = FlowLabel::parse("stage label", artifact.stage_label())
                 .expect("valid skill name yields valid stage label");
             stages.push(RunStage {
+                effort: None,
                 label,
                 kind: RunStageKind::Review(ReviewStage::Audit(artifact)),
             });
         }
     }
     stages.push(RunStage {
+        effort: None,
         label: FlowLabel::parse("stage label", "triage").expect("built-in stage label"),
         kind: RunStageKind::Review(ReviewStage::Triage),
     });
@@ -1181,6 +1269,7 @@ pub fn review_stages_for(skills: &ReviewSkills, include_audits: bool) -> Vec<Run
 pub fn review_fix_stages() -> Vec<RunStage> {
     let label = FlowLabel::parse("stage label", "fix").expect("built-in stage label");
     vec![RunStage {
+        effort: None,
         label,
         kind: RunStageKind::ReviewFix,
     }]
@@ -1203,6 +1292,9 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> 
     let mut saw_triage = false;
     let mut saw_fix = false;
     for (index, stage) in stages.iter().enumerate() {
+        if kind != FlowKind::Ship && stage.effort.is_some() {
+            return Err(format!("flow {flow_name}: only ship stages can set effort"));
+        }
         let last = index + 1 == stages.len();
         match &stage.kind {
             RunStageKind::Review(_)
@@ -1225,6 +1317,18 @@ fn validate_run_stages(flow_name: &str, stages: &[RunStage], kind: FlowKind) -> 
             }
             RunStageKind::Agent(AgentStage::Implement { .. }) if index != 0 => {
                 return Err(format!("flow {flow_name}: implement stage must come first"));
+            }
+            RunStageKind::Agent(AgentStage::Implement {
+                pr: PrOpening::Draft,
+                ..
+            }) if !stages
+                .iter()
+                .any(|stage| matches!(stage.kind, RunStageKind::Land)) =>
+            {
+                return Err(format!(
+                    "flow {flow_name}: implement stage opens a draft pull request only when a land \
+                     stage marks it ready"
+                ));
             }
             RunStageKind::Land if !last => {
                 return Err(format!(
@@ -1313,8 +1417,102 @@ fn validate_prompt(prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Effort(&'static str);
+
+impl Effort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    const fn levels(harness: FlowHarness) -> &'static [&'static str] {
+        match harness {
+            FlowHarness::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            FlowHarness::Codex => &[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ],
+        }
+    }
+
+    pub fn validate(self, harness: FlowHarness) -> Result<(), String> {
+        let levels = Self::levels(harness);
+        if !levels.contains(&self.0) {
+            return Err(format!(
+                "{} does not support effort {:?}. Choose from {}",
+                harness.program(),
+                self.0,
+                levels.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn args(self, harness: FlowHarness) -> [String; 2] {
+        assert!(Self::levels(harness).contains(&self.0));
+        match harness {
+            FlowHarness::Codex => [
+                "-c".to_owned(),
+                format!("model_reasoning_effort={}", self.0),
+            ],
+            FlowHarness::ClaudeCode | FlowHarness::Antigravity => {
+                ["--effort".to_owned(), self.0.to_owned()]
+            }
+            FlowHarness::Pi => ["--thinking".to_owned(), self.0.to_owned()],
+        }
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > NAME_BYTES_MAX {
+            return Err(format!("reasoning effort exceeds {NAME_BYTES_MAX} bytes"));
+        }
+        FlowHarness::ALL
+            .into_iter()
+            .flat_map(Self::levels)
+            .find(|&&level| level == raw)
+            .map(|level| Effort(level))
+            .ok_or_else(|| format!("unknown reasoning effort {raw:?}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Effort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_efforts(harness: FlowHarness, stages: &[RunStage]) -> Result<(), String> {
+    for stage in stages {
+        if let Some(effort) = stage.effort {
+            effort
+                .validate(harness)
+                .map_err(|why| format!("stage {}: {why}", stage.label))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     pub label: String,
     pub kind: StageKind,
 }
@@ -1329,6 +1527,8 @@ pub enum StageKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunStage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
     pub label: FlowLabel,
     pub kind: RunStageKind,
 }
@@ -1366,8 +1566,38 @@ impl RunStageKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum AgentStage {
-    Implement { prompt: ImplementPrompt },
+    Implement {
+        prompt: ImplementPrompt,
+        #[serde(default, skip_serializing_if = "PrOpening::is_ready")]
+        pr: PrOpening,
+    },
     ReviewSkill(ReviewSkills),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrOpening {
+    #[default]
+    Ready,
+    Draft,
+}
+
+impl PrOpening {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, PrOpening::Ready)
+    }
+
+    fn for_run(asked: PrOpening, mode: FlowMode, stages: &[RunStage]) -> PrOpening {
+        let lands = stages
+            .iter()
+            .any(|stage| matches!(stage.kind, RunStageKind::Land));
+        match (asked, mode, lands) {
+            (PrOpening::Draft, FlowMode::Unattended, true) => PrOpening::Draft,
+            (PrOpening::Ready, _, _)
+            | (PrOpening::Draft, FlowMode::Interactive, _)
+            | (PrOpening::Draft, FlowMode::Unattended, false) => PrOpening::Ready,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1822,10 +2052,17 @@ pub fn start_request(
     flow_name: Option<String>,
     prompt: Option<String>,
     review_skills: &ShipReviewSkills,
+    effort: Option<Effort>,
 ) -> api::StartFlowRequest {
-    let entry = match prompt {
-        Some(prompt) => api::start_flow_request::Entry::ImplementPrompt(prompt),
-        None => api::start_flow_request::Entry::PullRequest(()),
+    use api::start_flow_request::{Entry, ImplementWithEffort};
+    let entry = match (prompt, effort) {
+        (Some(prompt), None) => Entry::ImplementPrompt(prompt),
+        (None, None) => Entry::PullRequest(()),
+        (Some(prompt), Some(level)) => Entry::ImplementWithEffort(ImplementWithEffort {
+            prompt,
+            effort: level.as_str().to_owned(),
+        }),
+        (None, Some(level)) => Entry::PullRequestWithEffort(level.as_str().to_owned()),
     };
     api::StartFlowRequest {
         on: None,
@@ -1887,7 +2124,11 @@ pub enum InteractiveLandPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowEntry {
-    Implement { prompt: String },
+    Implement {
+        prompt: String,
+        #[serde(default)]
+        pr: PrOpening,
+    },
     PullRequest,
 }
 
@@ -2375,6 +2616,12 @@ impl PrSnapshot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StageGatePass {
+    Clean,
+    DraftPullRequest(PullPage),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageGateFailure {
     DirtyTree,
     NoOpenPr,
@@ -2513,7 +2760,7 @@ pub enum FlowEvent {
         exit: TerminalExit,
         failure: Option<StepFailure>,
     },
-    StagePostConditionsChecked(Result<(), StageGateFailure>),
+    StagePostConditionsChecked(Result<StageGatePass, StageGateFailure>),
     PushFinished {
         result: Result<LandingCheckout, String>,
         now_secs: u64,
@@ -2603,6 +2850,7 @@ pub enum FlowEffect {
         stage: UnattendedStage,
         limits: StepLimits,
         resume: Option<StageResume>,
+        handoff: Option<Handoff>,
         replaces: Option<ViewId>,
     },
     OpenUnattendedHelper {
@@ -2645,6 +2893,7 @@ pub enum FlowEffect {
     },
     PushIfAhead {
         worktree: WorktreeId,
+        mark_ready: Option<PullPage>,
     },
     PushForceWithLease {
         worktree: WorktreeId,
@@ -2727,7 +2976,7 @@ impl FlowEffect {
             | FlowEffect::CheckReviewFix { worktree, .. }
             | FlowEffect::OpenFindingsView { worktree }
             | FlowEffect::ClearReviewArtifact { worktree, .. }
-            | FlowEffect::PushIfAhead { worktree }
+            | FlowEffect::PushIfAhead { worktree, .. }
             | FlowEffect::PushForceWithLease { worktree, .. }
             | FlowEffect::ReconcileRemoteHead { worktree, .. }
             | FlowEffect::PollPr { worktree }
@@ -3573,7 +3822,7 @@ impl Nudge {
                  with {REPORT_HINT}."
             ),
             Nudge::NoPullRequest => format!(
-                "Your run ended without an open pull request. Open it with `gh pr create`, or \
+                "Your run ended without an open pull request. Open it as this prompt asks, or \
                  say what blocks it with {REPORT_HINT}."
             ),
             Nudge::Stopped(why) => format!(
@@ -4463,6 +4712,13 @@ impl PauseState {
             (false, true) => return (Remedy::RetryStep, REPEATED_ADVICE),
             (false, false) => {}
         }
+        let failed = matches!(
+            self.reason,
+            PauseReason::StepFailed | PauseReason::AuthFailed
+        );
+        if failed && !self.is_taken_over() && self.detail().is_some_and(names_an_agent_quota) {
+            return (Remedy::RetryStep, QUOTA_ADVICE);
+        }
         match &self.body {
             PauseBody::Continuing { .. } if self.reason == PauseReason::AuthFailed => (
                 Remedy::Resume,
@@ -4652,6 +4908,72 @@ impl PauseState {
                 StoppedResumes::Rebase | StoppedResumes::PushRebase { .. } => None,
             },
         }
+    }
+
+    fn let_go_of_session(&mut self) -> Option<(String, SessionId)> {
+        let (body, held) = match self.body.clone() {
+            PauseBody::Continuing {
+                detail,
+                step,
+                target,
+            } => {
+                let held = (step.view_name.clone(), step.session_id.clone());
+                let mut paused = step.into_paused();
+                paused.session_id = None;
+                let resumes = match target {
+                    PauseContinuation::Stage | PauseContinuation::FixChecks { .. } => {
+                        StoppedResumes::Restart { step: Some(paused) }
+                    }
+                    PauseContinuation::Rebase { onto } => {
+                        StoppedResumes::ResolveRebase { onto, step: paused }
+                    }
+                };
+                let body = PauseBody::Stopped {
+                    detail: PauseDetail::Because(detail),
+                    resumes,
+                    taken_over_agent: false,
+                };
+                (body, Some(held))
+            }
+            PauseBody::Stopped {
+                detail,
+                mut resumes,
+                taken_over_agent,
+            } => {
+                let held = match &mut resumes {
+                    StoppedResumes::Restart { step: Some(step) }
+                    | StoppedResumes::CheckStage { step: Some(step) }
+                    | StoppedResumes::ResolveRebase { step, .. } => step
+                        .session_id
+                        .take()
+                        .map(|session| (step.view_name.clone(), session)),
+                    StoppedResumes::WaitInteractive {
+                        view_name,
+                        session_id,
+                        ..
+                    } => session_id
+                        .take()
+                        .map(|session| (view_name.clone(), session)),
+                    StoppedResumes::Restart { step: None }
+                    | StoppedResumes::CheckStage { step: None }
+                    | StoppedResumes::Rebase
+                    | StoppedResumes::PushRebase { .. } => None,
+                };
+                let body = PauseBody::Stopped {
+                    detail,
+                    resumes,
+                    taken_over_agent,
+                };
+                (body, held)
+            }
+        };
+        self.body = body;
+        assert!(
+            self.held_step()
+                .is_none_or(|step| step.session_id.is_none()),
+            "a pause let go of its session holds none"
+        );
+        held
     }
 
     fn clamp_detail(self) -> PauseState {
@@ -5451,32 +5773,6 @@ impl FlowBadgeKind {
             | FlowBadgeKind::ReadyToMerge => false,
         }
     }
-
-    #[must_use]
-    pub const fn to_api(self) -> api::FlowBadgeKind {
-        match self {
-            FlowBadgeKind::Queued | FlowBadgeKind::Running => api::FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive => api::FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge => api::FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused => api::FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged => api::FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge => api::FlowBadgeKind::ReadyToMerge,
-        }
-    }
-
-    pub fn of_api(raw: i32) -> Result<FlowBadgeKind, String> {
-        match api::FlowBadgeKind::try_from(raw) {
-            Ok(api::FlowBadgeKind::Running) => Ok(FlowBadgeKind::Running),
-            Ok(api::FlowBadgeKind::WaitingInteractive) => Ok(FlowBadgeKind::WaitingInteractive),
-            Ok(api::FlowBadgeKind::ConfirmMerge) => Ok(FlowBadgeKind::ConfirmMerge),
-            Ok(api::FlowBadgeKind::Paused) => Ok(FlowBadgeKind::Paused),
-            Ok(api::FlowBadgeKind::Merged) => Ok(FlowBadgeKind::Merged),
-            Ok(api::FlowBadgeKind::ReadyToMerge) => Ok(FlowBadgeKind::ReadyToMerge),
-            Ok(api::FlowBadgeKind::Unspecified) | Err(_) => {
-                Err(format!("flow has unknown badge kind {raw}"))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5616,87 +5912,23 @@ impl FlowStatus {
     }
 
     pub fn of_api_summary(said: &api::FlowSummary) -> Result<FlowStatus, String> {
-        if let Some(status) = &said.status {
-            return match status {
-                api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
-                api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
-                api::flow_summary::Status::StoppingTakeOver(()) => {
-                    Ok(FlowStatus::StoppingForTakeOver)
-                }
-                api::flow_summary::Status::WaitingInteractive(()) => {
-                    Ok(FlowStatus::WaitingInteractive)
-                }
-                api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
-                api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
-                    reason: PauseReason::of_api(paused.reason)?,
-                    taken_over: paused.taken_over,
-                    notice_dismissed: paused.notice_dismissed,
-                }),
-                api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
-                api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
-                api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
-            };
-        }
-        let badge_kind = FlowBadgeKind::of_api(said.badge_kind)?;
-        let pause_reason = said.pause_reason.map(PauseReason::of_api).transpose()?;
-        FlowStatus::of_api(
-            badge_kind,
-            pause_reason,
-            said.taken_over,
-            said.notice_dismissed,
-            said.stopping_for_take_over,
-        )
-    }
-
-    pub fn of_api(
-        badge_kind: FlowBadgeKind,
-        pause_reason: Option<PauseReason>,
-        taken_over: bool,
-        notice_dismissed: bool,
-        stopping_for_take_over: bool,
-    ) -> Result<FlowStatus, String> {
-        match (
-            badge_kind,
-            pause_reason,
-            taken_over,
-            notice_dismissed,
-            stopping_for_take_over,
-        ) {
-            (FlowBadgeKind::Paused, Some(reason), taken_over, notice_dismissed, false) => {
-                Ok(FlowStatus::Paused {
-                    reason,
-                    taken_over,
-                    notice_dismissed,
-                })
-            }
-            (FlowBadgeKind::Paused, Some(_), _, _, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::Paused, None, _, _, _) | (_, Some(_), _, _, _) => {
-                Err("flow has a pause reason exactly when it is paused".to_owned())
-            }
-            (_, None, true, _, _) => Err("only a paused flow can be taken over".to_owned()),
-            (_, None, false, true, _) => {
-                Err("only a paused flow can have a dismissed notice".to_owned())
-            }
-            (FlowBadgeKind::Running, None, false, false, true) => {
-                Ok(FlowStatus::StoppingForTakeOver)
-            }
-            (FlowBadgeKind::Running, None, false, false, false) => Ok(FlowStatus::Running),
-            (FlowBadgeKind::Queued, None, false, false, false) => Ok(FlowStatus::Queued),
-            (_, None, false, false, true) => {
-                Err("only a running flow can be stopping for take-over".to_owned())
-            }
-            (FlowBadgeKind::WaitingInteractive, None, false, false, false) => {
-                Ok(FlowStatus::WaitingInteractive)
-            }
-            (FlowBadgeKind::ConfirmMerge, None, false, false, false) => {
-                Ok(FlowStatus::ConfirmMerge)
-            }
-            (FlowBadgeKind::Merged, None, false, false, false) => Ok(FlowStatus::Merged),
-            (FlowBadgeKind::ReadyToMerge, None, false, false, false) => {
-                Ok(FlowStatus::ReadyToMerge)
-            }
+        let Some(status) = &said.status else {
+            return Err("flow has no status".to_owned());
+        };
+        match status {
+            api::flow_summary::Status::Queued(()) => Ok(FlowStatus::Queued),
+            api::flow_summary::Status::Running(()) => Ok(FlowStatus::Running),
+            api::flow_summary::Status::StoppingTakeOver(()) => Ok(FlowStatus::StoppingForTakeOver),
+            api::flow_summary::Status::WaitingInteractive(()) => Ok(FlowStatus::WaitingInteractive),
+            api::flow_summary::Status::ConfirmMerge(()) => Ok(FlowStatus::ConfirmMerge),
+            api::flow_summary::Status::Paused(paused) => Ok(FlowStatus::Paused {
+                reason: PauseReason::of_api(paused.reason)?,
+                taken_over: paused.taken_over,
+                notice_dismissed: paused.notice_dismissed,
+            }),
+            api::flow_summary::Status::Merged(()) => Ok(FlowStatus::Merged),
+            api::flow_summary::Status::ReadyToMerge(()) => Ok(FlowStatus::ReadyToMerge),
+            api::flow_summary::Status::Reviewed(()) => Ok(FlowStatus::Reviewed),
         }
     }
 }
@@ -5705,6 +5937,12 @@ impl FlowStatus {
 pub struct PastStep {
     pub name: FlowLabel,
     pub session_id: SessionId,
+    #[serde(
+        default,
+        with = "opt_harness_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub harness: Option<FlowHarness>,
 }
 
 impl PastStep {
@@ -5717,12 +5955,95 @@ impl PastStep {
         }
         said.iter()
             .map(|step| {
+                let harness = match step.harness {
+                    Some(said) => Some(FlowHarness::of(Harness::said(Some(said))?)?),
+                    None => None,
+                };
                 Ok(PastStep {
                     name: FlowLabel::parse("past step name", &step.name)?,
                     session_id: SessionId::parse(&step.session_id)?,
+                    harness,
                 })
             })
             .collect()
+    }
+
+    #[must_use]
+    pub fn ran_on(&self, run_harness: FlowHarness) -> FlowHarness {
+        self.harness.unwrap_or(run_harness)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwitchedHarness {
+    pub switch: HarnessSwitch,
+    pub controlled: bool,
+    pub effects: Vec<FlowEffect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessSwitch {
+    Kept,
+    Now { from: FlowHarness },
+    AtNextStep { from: FlowHarness },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handoff {
+    #[serde(with = "harness_serde")]
+    from: FlowHarness,
+    stage_index: u32,
+    detail: Option<String>,
+}
+
+impl Handoff {
+    fn validate(&self, stages: usize) -> Result<(), String> {
+        let within = usize::try_from(self.stage_index).is_ok_and(|index| index < stages);
+        if !within {
+            return Err(format!(
+                "a handoff names stage {} of {stages}",
+                self.stage_index
+            ));
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.len() > REASON_BYTES_MAX)
+        {
+            return Err(format!(
+                "a handoff says why the last step stopped in at most {REASON_BYTES_MAX} bytes"
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub const fn from(&self) -> FlowHarness {
+        self.from
+    }
+
+    #[must_use]
+    pub fn lead(&self) -> String {
+        let stopped = match &self.detail {
+            Some(detail) => format!(
+                "The last step on {} stopped: {}.",
+                self.from.program(),
+                detail.trim_end_matches('.')
+            ),
+            None => format!("The last step on {} stopped.", self.from.program()),
+        };
+        let lead = format!(
+            "You pick up a step that already ran on another agent and stopped before it \
+             finished. {stopped} Its work so far is in this worktree: read `git status`, \
+             `git diff` and the branch's `git log` before you change anything, keep what is \
+             there, and finish the step rather than start it over."
+        );
+        assert!(
+            lead.len() <= NUDGE_BYTES_MAX + REASON_BYTES_MAX,
+            "a handoff fits a prompt's lead"
+        );
+        lead
     }
 }
 
@@ -5730,6 +6051,7 @@ struct ShownStep {
     view: ViewId,
     name: String,
     session_id: Option<SessionId>,
+    harness: FlowHarness,
     owned: bool,
 }
 
@@ -5799,10 +6121,12 @@ pub fn step_and_skill(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowSummary {
+    pub effort: Option<Effort>,
     pub worktree: WorktreeId,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub harness: FlowHarness,
+    pub harness_next: Option<FlowHarness>,
     pub step: StepAt,
     pub stage_label: FlowLabel,
     pub stage_skills: Option<ReviewSkills>,
@@ -5894,6 +6218,14 @@ impl Serialize for FlowContext {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overnight {
+    #[serde(with = "overnight_issue")]
+    issue: GitHubIssuePage,
+    retried: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "FlowRunOnDisk")]
 pub struct FlowRun {
     #[serde(with = "worktree_id")]
@@ -5918,6 +6250,8 @@ pub struct FlowRun {
     #[serde(default, skip_serializing_if = "Heals::is_unused")]
     heals: Heals,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    overnight: Option<Overnight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt", skip_serializing_if = "Option::is_none")]
     batch_pushed_head: Option<GitOid>,
@@ -5929,6 +6263,20 @@ pub struct FlowRun {
     network_wait: Option<NetworkWait>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     daemon_restart_attempts: u32,
+    #[serde(
+        default,
+        with = "opt_pull_page",
+        skip_serializing_if = "Option::is_none"
+    )]
+    opened_draft: Option<PullPage>,
+    #[serde(
+        default,
+        with = "opt_harness_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    harness_next: Option<FlowHarness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<Handoff>,
 }
 
 #[expect(
@@ -5966,6 +6314,8 @@ struct FlowRunOnDisk {
     #[serde(default)]
     heals: Heals,
     #[serde(default)]
+    overnight: Option<Overnight>,
+    #[serde(default)]
     resumed: Option<Resumed>,
     #[serde(default, with = "git_oid_opt")]
     batch_pushed_head: Option<GitOid>,
@@ -5977,6 +6327,12 @@ struct FlowRunOnDisk {
     network_wait: Option<NetworkWait>,
     #[serde(default)]
     daemon_restart_attempts: u32,
+    #[serde(default, with = "opt_pull_page")]
+    opened_draft: Option<PullPage>,
+    #[serde(default, with = "opt_harness_serde")]
+    harness_next: Option<FlowHarness>,
+    #[serde(default)]
+    handoff: Option<Handoff>,
     #[serde(default, rename = "landing_checkout")]
     _unlocated_checkout: Option<serde::de::IgnoredAny>,
 }
@@ -6042,12 +6398,16 @@ impl TryFrom<FlowRunOnDisk> for FlowRun {
             context,
             past_steps: said.past_steps,
             heals: said.heals,
+            overnight: said.overnight,
             resumed: said.resumed,
             batch_pushed_head: said.batch_pushed_head,
             local_checkout: said.local_checkout,
             merged_cleanup: said.merged_cleanup,
             network_wait: said.network_wait,
             daemon_restart_attempts: said.daemon_restart_attempts,
+            opened_draft: said.opened_draft,
+            harness_next: said.harness_next,
+            handoff: said.handoff,
         };
         run.name_paused_step_saved_unnamed()?;
         run.validate()?;
@@ -6062,6 +6422,8 @@ struct Entering<'a> {
     harness: FlowHarness,
     policy: &'a FlowPolicy,
     context: &'a FlowContext,
+    opened_draft: Option<&'a PullPage>,
+    handoff: Option<Handoff>,
 }
 
 impl Entering<'_> {
@@ -6085,6 +6447,7 @@ impl Entering<'_> {
                     stage: UnattendedStage::Ship(agent.clone()),
                     limits: self.policy.step_limits(),
                     resume: None,
+                    handoff: self.handoff.clone(),
                     replaces: None,
                 },
             },
@@ -6104,6 +6467,7 @@ impl Entering<'_> {
                     },
                     limits: self.policy.step_limits(),
                     resume: None,
+                    handoff: self.handoff.clone(),
                     replaces: None,
                 }
             }
@@ -6119,6 +6483,7 @@ impl Entering<'_> {
                     stage: UnattendedStage::ReviewFix(fix.clone()),
                     limits: self.policy.step_limits(),
                     resume: None,
+                    handoff: self.handoff.clone(),
                     replaces: None,
                 }
             }
@@ -6149,6 +6514,7 @@ impl Entering<'_> {
         }
         effects.push(FlowEffect::PushIfAhead {
             worktree: self.worktree,
+            mark_ready: self.opened_draft.cloned(),
         });
         FlowPhase::Landing(LandState::Pushing {
             turn: PushTurn::Unasked,
@@ -6187,12 +6553,16 @@ impl FlowRun {
             context,
             past_steps: Vec::new(),
             heals: Heals::default(),
+            overnight: None,
             resumed: None,
             batch_pushed_head: None,
             local_checkout: None,
             merged_cleanup: None,
             network_wait: None,
             daemon_restart_attempts: 0,
+            opened_draft: None,
+            harness_next: None,
+            handoff: None,
         };
         run.assert_invariants();
         run
@@ -6206,7 +6576,20 @@ impl FlowRun {
         entry: FlowEntry,
         order: u64,
     ) -> Result<FlowRun, String> {
-        let stages = spec.effective_stages(entry)?;
+        let asked = match &entry {
+            FlowEntry::Implement { pr, .. } => *pr,
+            FlowEntry::PullRequest => PrOpening::Ready,
+        };
+        let mut stages = spec.effective_stages(entry)?;
+        validate_efforts(harness, &stages)?;
+        let opening = PrOpening::for_run(asked, mode, &stages);
+        if let Some(RunStage {
+            kind: RunStageKind::Agent(AgentStage::Implement { pr, .. }),
+            ..
+        }) = stages.first_mut()
+        {
+            *pr = opening;
+        }
         let FlowSpec { name, policy, .. } = spec;
         let flow_name = FlowLabel::parse("flow name", &name)?;
         Ok(FlowRun::queued_with(
@@ -6281,7 +6664,12 @@ impl FlowRun {
         );
         assert_eq!(self.stage_index, 0, "a queued flow has not entered a stage");
         let mut effects = Vec::new();
-        self.phase = self.entering().phase(0, &mut effects);
+        self.settle_harness_at_step();
+        let handoff = self
+            .handoff
+            .take()
+            .filter(|handoff| handoff.stage_index == 0);
+        self.phase = self.entering(handoff).phase(0, &mut effects);
         self.assert_invariants();
         effects
     }
@@ -6322,6 +6710,11 @@ impl FlowRun {
         let mut run = FlowRun::queued_review_fix(worktree, policy, harness, fix, 0)?;
         let effects = run.leave_queue();
         Ok((run, effects))
+    }
+
+    #[must_use]
+    pub fn is_ship(&self) -> bool {
+        matches!(self.context, FlowContext::Ship)
     }
 
     #[must_use]
@@ -6405,9 +6798,7 @@ impl FlowRun {
                     RunStageKind::Agent(AgentStage::Implement { .. })
                 ),
             },
-            FlowPhase::Landing(LandState::Pushing { .. }) => FlowEffect::PushIfAhead {
-                worktree: self.worktree,
-            },
+            FlowPhase::Landing(LandState::Pushing { .. }) => self.push_if_ahead(),
             FlowPhase::Landing(LandState::PushingRebase { expected_head, .. }) => {
                 FlowEffect::PushForceWithLease {
                     worktree: self.worktree,
@@ -6503,9 +6894,49 @@ impl FlowRun {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(order) = &self.overnight {
+            let Some(RunStageKind::Agent(AgentStage::Implement { prompt, .. })) =
+                self.stages.first().map(|stage| &stage.kind)
+            else {
+                return Err("an overnight flow must implement an issue".to_owned());
+            };
+            if !self.is_ship()
+                || self.mode != FlowMode::Unattended
+                || self.is_queued()
+                || [Some(self.harness), self.harness_next]
+                    .into_iter()
+                    .flatten()
+                    .any(|harness| {
+                        !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
+                    })
+                || prompt.as_str() != format!("Tackle {}", order.issue.url())
+            {
+                return Err("invalid overnight ship flow for this issue".to_owned());
+            }
+        }
         self.policy.validate(self.flow_name.as_str())?;
         let kind = self.context.kind();
         validate_run_stages(self.flow_name.as_str(), &self.stages, kind)?;
+        validate_efforts(self.harness, &self.stages)?;
+        if let Some(next) = self.harness_next {
+            if next == self.harness {
+                return Err(format!(
+                    "a flow on {} cannot switch to {} again",
+                    self.harness.program(),
+                    next.program()
+                ));
+            }
+            if matches!(self.phase, FlowPhase::Done(_)) {
+                return Err("a finished flow switches to no other harness".to_owned());
+            }
+            validate_efforts(next, &self.stages)?;
+        }
+        if let Some(handoff) = &self.handoff {
+            if !matches!(self.phase, FlowPhase::Paused(_)) {
+                return Err("a handoff waits only in a pause".to_owned());
+            }
+            handoff.validate(self.stages.len())?;
+        }
         let expected_name = match kind {
             FlowKind::Ship => None,
             FlowKind::Review | FlowKind::ReviewFollowUp => Some(FLOW_NAME_REVIEW),
@@ -6585,6 +7016,12 @@ impl FlowRun {
                 self.past_steps.len()
             ));
         }
+        if self.opened_draft.is_some() && !self.opens_draft() {
+            return Err(
+                "only a flow whose implement stage opens a draft pull request marks one ready"
+                    .to_owned(),
+            );
+        }
         if self.merge_race_repolls > MERGE_RACE_REPOLL_MAX {
             return Err(format!(
                 "flow merge_race_repolls {} exceeds {MERGE_RACE_REPOLL_MAX}",
@@ -6613,12 +7050,13 @@ impl FlowRun {
     }
 
     #[must_use]
-    pub fn awaits_turn(&self) -> bool {
+    fn awaits_turn(&self) -> bool {
         self.phase.in_line_turn().is_some() || self.phase.awaits_push()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn holds_turn(&self) -> bool {
+    fn holds_turn(&self) -> bool {
         self.phase.held_turn().is_some()
     }
 
@@ -7120,6 +7558,19 @@ impl FlowRun {
         assert!(self.merge_race_repolls <= MERGE_RACE_REPOLL_MAX);
         assert!(self.daemon_restart_attempts <= DAEMON_RESTART_RESUMES_MAX);
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
+        assert_ne!(
+            self.harness_next,
+            Some(self.harness),
+            "a pending switch names another harness"
+        );
+        assert!(
+            self.harness_next.is_none() || !matches!(self.phase, FlowPhase::Done(_)),
+            "a finished flow holds no pending switch"
+        );
+        assert!(
+            self.opened_draft.is_none() || self.opens_draft(),
+            "only a flow that opens a draft pull request marks one ready"
+        );
         match &self.context {
             FlowContext::Ship => {}
             FlowContext::Review(_) => {
@@ -7160,7 +7611,29 @@ impl FlowRun {
         matches!(self.current_stage().kind, RunStageKind::Land)
     }
 
-    fn entering(&self) -> Entering<'_> {
+    fn opens_draft(&self) -> bool {
+        matches!(
+            self.stages.first().map(|stage| &stage.kind),
+            Some(RunStageKind::Agent(AgentStage::Implement {
+                pr: PrOpening::Draft,
+                ..
+            }))
+        )
+    }
+
+    #[must_use]
+    pub fn opened_draft(&self) -> Option<&PullPage> {
+        self.opened_draft.as_ref()
+    }
+
+    fn push_if_ahead(&self) -> FlowEffect {
+        FlowEffect::PushIfAhead {
+            worktree: self.worktree,
+            mark_ready: self.opened_draft.clone(),
+        }
+    }
+
+    fn entering(&self, handoff: Option<Handoff>) -> Entering<'_> {
         Entering {
             worktree: self.worktree,
             stages: &self.stages,
@@ -7168,7 +7641,39 @@ impl FlowRun {
             harness: self.harness,
             policy: &self.policy,
             context: &self.context,
+            opened_draft: self.opened_draft.as_ref(),
+            handoff,
         }
+    }
+
+    #[must_use]
+    pub fn overnight_retry(&self) -> Option<PauseReason> {
+        let order = self.overnight.as_ref()?;
+        if !self.landing() || self.batch_pushed_head.is_some() {
+            return None;
+        }
+        self.local_checkout.as_ref()?;
+        let FlowPhase::Paused(pause) = &self.phase else {
+            return None;
+        };
+        if order.retried
+            || pause.is_repeated()
+            || pause.is_taken_over()
+            || pause.is_notice_dismissed()
+            || self.mode != FlowMode::Unattended
+            || !matches!(
+                pause.reason(),
+                PauseReason::ChecksFetchFailed | PauseReason::PullRequestStateUnknown
+            )
+        {
+            return None;
+        }
+        Some(pause.reason())
+    }
+
+    #[must_use]
+    pub fn overnight_issue(&self) -> Option<&str> {
+        self.overnight.as_ref().map(|order| order.issue.url())
     }
 
     #[must_use]
@@ -7459,6 +7964,7 @@ impl FlowRun {
                 flow_name: self.flow_name.clone(),
                 mode: self.mode,
                 harness: self.harness,
+                harness_next: self.harness_next,
                 step,
                 stage_label,
                 stage_skills,
@@ -7469,6 +7975,7 @@ impl FlowRun {
                 resume_session: self.resume_session().cloned(),
                 controls: self.available_controls(),
                 past_steps: self.past_steps.clone(),
+                effort: stage.effort,
                 step_limits: self.policy.step_limits(),
                 landing: matches!(self.phase, FlowPhase::Landing(_)),
             };
@@ -7585,6 +8092,7 @@ impl FlowRun {
             flow_name: self.flow_name.clone(),
             mode: self.mode,
             harness: self.harness,
+            harness_next: self.harness_next,
             step,
             stage_label,
             stage_skills,
@@ -7595,6 +8103,7 @@ impl FlowRun {
             resume_session: self.resume_session().cloned(),
             controls: self.available_controls(),
             past_steps: self.past_steps.clone(),
+            effort: stage.effort,
             step_limits: self.policy.step_limits(),
             landing: matches!(self.phase, FlowPhase::Landing(_)),
         }
@@ -7702,6 +8211,7 @@ impl FlowRun {
             FlowEvent::DaemonRestarted => self.on_daemon_restarted(&mut effects),
         }
         self.retire_shown(shown, &mut effects);
+        self.settle_harness();
         self.assert_invariants();
         effects
     }
@@ -7748,6 +8258,7 @@ impl FlowRun {
                 view: *view,
                 name: self.current_stage().label.as_str().to_owned(),
                 session_id: session_id.clone(),
+                harness: self.harness,
                 owned: true,
             });
         }
@@ -7756,6 +8267,7 @@ impl FlowRun {
             view: step.view?,
             name: step.view_name.to_owned(),
             session_id: step.session_id.cloned(),
+            harness: self.harness,
             owned: step.owned,
         })
     }
@@ -7765,6 +8277,20 @@ impl FlowRun {
             &self.phase,
             FlowPhase::Paused(paused) if paused.holds_paused_view()
         )
+    }
+
+    fn remember_past_step(&mut self, name: &str, session_id: SessionId, harness: FlowHarness) {
+        if self.past_steps.len() == PAST_STEPS_MAX {
+            self.past_steps.remove(0);
+        }
+        let name =
+            FlowLabel::parse("past step name", name).expect("a held step's name was validated");
+        self.past_steps.push(PastStep {
+            name,
+            session_id,
+            harness: Some(harness),
+        });
+        assert!(self.past_steps.len() <= PAST_STEPS_MAX);
     }
 
     fn retire_shown(&mut self, shown: Option<ShownStep>, effects: &mut Vec<FlowEffect>) {
@@ -7781,12 +8307,7 @@ impl FlowRun {
         if let Some(session_id) = shown.session_id
             && self.resume_session() != Some(&session_id)
         {
-            if self.past_steps.len() == PAST_STEPS_MAX {
-                self.past_steps.remove(0);
-            }
-            let name = FlowLabel::parse("past step name", &shown.name)
-                .expect("a shown step's name was validated");
-            self.past_steps.push(PastStep { name, session_id });
+            self.remember_past_step(&shown.name, session_id, shown.harness);
         }
         assert!(self.past_steps.len() <= PAST_STEPS_MAX);
         if !shown.owned {
@@ -7811,6 +8332,108 @@ impl FlowRun {
                 view: shown.view,
             }),
         }
+    }
+
+    fn switch_harness(&mut self, to: FlowHarness) -> Result<HarnessSwitch, String> {
+        self.assert_invariants();
+        let from = self.harness;
+        if matches!(self.phase, FlowPhase::Done(_)) {
+            return Err(format!(
+                "the flow is {}, with no step left to run on {}",
+                self.summary().badge,
+                to.program()
+            ));
+        }
+        if to == from {
+            self.harness_next = None;
+            self.assert_invariants();
+            return Ok(HarnessSwitch::Kept);
+        }
+        if self.overnight.is_some()
+            && !matches!(to, FlowHarness::ClaudeCode | FlowHarness::Antigravity)
+        {
+            return Err(format!(
+                "an overnight flow runs on claude or agy, whose quota Talk checks, not on {}",
+                to.program()
+            ));
+        }
+        validate_efforts(to, &self.stages)
+            .map_err(|why| format!("the flow stays on {}: {why}", from.program()))?;
+        self.harness_next = Some(to);
+        let switch = if self.settle_harness() {
+            HarnessSwitch::Now { from }
+        } else {
+            HarnessSwitch::AtNextStep { from }
+        };
+        self.assert_invariants();
+        Ok(switch)
+    }
+
+    fn switches_now(&self) -> bool {
+        match &self.phase {
+            FlowPhase::Queued { .. } => true,
+            FlowPhase::Paused(paused) => {
+                !paused.holds_paused_view()
+                    && !matches!(
+                        paused.body,
+                        PauseBody::Stopped {
+                            resumes: StoppedResumes::WaitInteractive { .. },
+                            ..
+                        }
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn settle_harness(&mut self) -> bool {
+        if !matches!(self.phase, FlowPhase::Paused(_)) {
+            self.handoff = None;
+        }
+        if self.harness_next.is_none() || !self.switches_now() {
+            return false;
+        }
+        let from = self.harness;
+        if let FlowPhase::Paused(paused) = &mut self.phase {
+            let detail = paused.detail().map(clamp_reason);
+            let held = paused.let_go_of_session();
+            if let Some((name, session_id)) = held {
+                self.remember_past_step(&name, session_id, from);
+            }
+            let handoff = match self.handoff.take() {
+                Some(earlier) if earlier.stage_index == self.stage_index => earlier,
+                _ => Handoff {
+                    from,
+                    stage_index: self.stage_index,
+                    detail,
+                },
+            };
+            self.handoff = Some(handoff);
+        }
+        self.settle_harness_at_step();
+        true
+    }
+
+    fn settle_harness_at_step(&mut self) {
+        let Some(to) = self.harness_next.take() else {
+            return;
+        };
+        let from = self.harness;
+        assert_ne!(from, to, "a pending switch names another harness");
+        for step in &mut self.past_steps {
+            step.harness.get_or_insert(from);
+        }
+        self.harness = to;
+    }
+
+    #[must_use]
+    pub const fn harness_next(&self) -> Option<FlowHarness> {
+        self.harness_next
+    }
+
+    #[must_use]
+    pub const fn handoff(&self) -> Option<&Handoff> {
+        self.handoff.as_ref()
     }
 
     fn available(&self, control: FlowControl) -> Result<(), String> {
@@ -7854,6 +8477,7 @@ impl FlowRun {
         if !matches!(control, FlowControl::TakeOver | FlowControl::Abort) {
             assert_ne!(self.phase, before, "an available control moves the flow");
         }
+        self.settle_harness();
         self.assert_invariants();
         Ok(effects)
     }
@@ -7896,6 +8520,8 @@ impl FlowRun {
         let offset = usize::try_from(index).expect("STAGES_MAX fits usize");
         if offset >= self.stages.len() {
             self.daemon_restart_attempts = 0;
+            self.handoff = None;
+            self.harness_next = None;
             match self.context {
                 FlowContext::Review(_) => {
                     self.phase = FlowPhase::Done(FlowDone::Reviewed);
@@ -7942,7 +8568,12 @@ impl FlowRun {
         if index != self.stage_index {
             self.daemon_restart_attempts = 0;
         }
-        let phase = self.entering().phase(offset, effects);
+        self.settle_harness_at_step();
+        let handoff = self
+            .handoff
+            .take()
+            .filter(|handoff| handoff.stage_index == index);
+        let phase = self.entering(handoff).phase(offset, effects);
         self.stage_index = index;
         self.phase = phase;
         self.heals = Heals::default();
@@ -7980,7 +8611,15 @@ impl FlowRun {
         let paused = paused.clamp_detail();
         let detail = self.pause_said(&paused);
         let about = Alerted::Paused(paused.reason);
+        let fetching = matches!(
+            self.phase,
+            FlowPhase::Landing(LandState::FetchingChecks { .. })
+        );
         self.phase = FlowPhase::Paused(paused);
+        if fetching && self.overnight_retry() == Some(PauseReason::ChecksFetchFailed) {
+            assert!(self.fix_checks_attempts > 0);
+            self.fix_checks_attempts -= 1;
+        }
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
             title,
@@ -8564,7 +9203,7 @@ impl FlowRun {
 
     fn on_stage_post_conditions(
         &mut self,
-        result: Result<(), StageGateFailure>,
+        result: Result<StageGatePass, StageGateFailure>,
         now_secs: u64,
         effects: &mut Vec<FlowEffect>,
     ) {
@@ -8573,8 +9212,18 @@ impl FlowRun {
         };
         let step = step.clone();
         let (reason, detail) = match result {
-            Ok(()) => {
+            Ok(pass) => {
                 self.network_wait = None;
+                if let RunStageKind::Agent(AgentStage::Implement {
+                    pr: PrOpening::Draft,
+                    ..
+                }) = &self.current_stage().kind
+                {
+                    self.opened_draft = match pass {
+                        StageGatePass::DraftPullRequest(page) => Some(page),
+                        StageGatePass::Clean => None,
+                    };
+                }
                 if let RunStageKind::Review(ReviewStage::Audit(artifact)) =
                     &self.current_stage().kind
                 {
@@ -8670,6 +9319,7 @@ impl FlowRun {
                 let head = checkout.head.clone();
                 self.local_checkout = Some(checkout);
                 self.batch_pushed_head = None;
+                self.opened_draft = None;
                 self.wait_for_pr(head, now_secs, turn.into_wait(), effects);
             }
             Err(why) => {
@@ -8898,6 +9548,8 @@ impl FlowRun {
             None => MergedCleanup::Remove(checkout),
         });
         self.batch_pushed_head = None;
+        self.harness_next = None;
+        self.handoff = None;
         self.phase = FlowPhase::Done(FlowDone::Merged);
         effects.push(FlowEffect::Alert {
             worktree: self.worktree,
@@ -9387,14 +10039,13 @@ impl FlowRun {
                 self.phase = FlowPhase::Landing(LandState::Pushing {
                     turn: PushTurn::Held(turn),
                 });
-                effects.push(FlowEffect::PushIfAhead {
-                    worktree: self.worktree,
-                });
+                effects.push(self.push_if_ahead());
             }
             RebaseOutcome::Clean { new_head } => self.push_rebase(new_head, turn, effects),
             RebaseOutcome::Stopped { onto, prompt } => {
                 self.network_wait = None;
                 let view_name = rebase_view_name(self.rebase_attempts);
+                self.settle_harness_at_step();
                 self.phase = FlowPhase::Landing(LandState::ResolvingRebase {
                     onto,
                     step: RunningStep::fresh(view_name.clone()),
@@ -9492,6 +10143,7 @@ impl FlowRun {
             Ok(FetchedChecks::Fixable { prompt }) => {
                 self.network_wait = None;
                 let view_name = fix_checks_view_name(self.fix_checks_attempts);
+                self.settle_harness_at_step();
                 self.phase = FlowPhase::Landing(LandState::FixingChecks {
                     expected_head,
                     step: RunningStep::fresh(view_name.clone()),
@@ -9548,9 +10200,7 @@ impl FlowRun {
                 self.phase = FlowPhase::Landing(LandState::Pushing {
                     turn: PushTurn::from_place(place),
                 });
-                effects.push(FlowEffect::PushIfAhead {
-                    worktree: self.worktree,
-                });
+                effects.push(self.push_if_ahead());
                 return;
             }
             Err(FixChecksGateFailure::DirtyTree) => (
@@ -10084,6 +10734,7 @@ impl FlowRun {
                 session: session_id,
                 nudge,
             }),
+            handoff: None,
             replaces: None,
         });
     }
@@ -10582,7 +11233,14 @@ impl FlowRegistry {
                 self.flows.len()
             ));
         }
+        let mut overnight = BTreeSet::new();
         for (&worktree, run) in &self.flows {
+            if run.is_active()
+                && let Some(issue) = run.overnight_issue()
+                && !overnight.insert(issue.to_ascii_lowercase())
+            {
+                return Err(format!("duplicate overnight flow for {issue}"));
+            }
             if run.worktree != worktree {
                 return Err(format!(
                     "flow map key {worktree} disagrees with run worktree {}",
@@ -10883,7 +11541,7 @@ impl FlowRegistry {
         run.phase = FlowPhase::Landing(LandState::WaitingPush { order, place });
         run.assert_invariants();
         effects.retain(|effect| {
-            !matches!(effect, FlowEffect::PushIfAhead { worktree: target } if *target == worktree)
+            !matches!(effect, FlowEffect::PushIfAhead { worktree: target, .. } if *target == worktree)
         });
     }
 
@@ -11158,6 +11816,11 @@ impl FlowRegistry {
         Some(clamp_reason(&format!("#{place} in the queue: {waits}")))
     }
 
+    #[must_use]
+    pub const fn slots(&self) -> FlowSlots {
+        self.slots
+    }
+
     pub fn set_slots(&mut self, slots: FlowSlots) {
         self.slots = slots;
     }
@@ -11250,6 +11913,111 @@ impl FlowRegistry {
         now_secs: u64,
     ) -> Result<Vec<FlowEffect>, String> {
         self.start_impl(worktree, spec, mode, harness, entry, Some(now_secs))
+    }
+
+    pub fn check_overnight_capacity(&self, project: Option<ProjectId>) -> Result<(), String> {
+        if let Some(full) = self.running().full_for(self.slots, project) {
+            return Err(full.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn overnight_load(&self) -> impl Iterator<Item = FlowHarness> + '_ {
+        self.flows
+            .values()
+            .filter(|run| {
+                run.overnight.is_some()
+                    && run.is_active()
+                    && (!matches!(run.phase, FlowPhase::Paused(_))
+                        || run.github_limit().is_some()
+                        || run.waits_on_github()
+                        || run.paused_for_daemon_restart()
+                        || run.overnight_retry().is_some())
+            })
+            .map(FlowRun::harness)
+    }
+
+    pub fn start_overnight(
+        &mut self,
+        worktree: WorktreeId,
+        spec: FlowSpec,
+        harness: FlowHarness,
+        issue: &GitHubIssuePage,
+        now_secs: u64,
+    ) -> Result<Option<Vec<FlowEffect>>, String> {
+        if !issue.is_on_github() {
+            return Err("overnight orders require a github.com issue".to_owned());
+        }
+        if !matches!(harness, FlowHarness::ClaudeCode | FlowHarness::Antigravity) {
+            return Err("overnight shipping requires a metered harness".to_owned());
+        }
+        if self.flows.values().any(|run| {
+            run.is_active()
+                && run
+                    .overnight
+                    .as_ref()
+                    .is_some_and(|order| order.issue == *issue)
+        }) {
+            return Err(format!("Talk already started {}", issue.url()));
+        }
+        let running = self.running();
+        if self.full_for(&running, worktree).is_some()
+            || self.overnight_load().any(|busy| busy == harness)
+            || self
+                .queued()
+                .iter()
+                .any(|&id| self.full_for(&running, id).is_none())
+        {
+            return Ok(None);
+        }
+        let issue = GitHubIssuePage::on_github(issue.repository().clone(), issue.number());
+        let entry = FlowEntry::Implement {
+            prompt: format!("Tackle {}", issue.url()),
+            pr: PrOpening::Draft,
+        };
+        let effects = self.start_at(
+            worktree,
+            spec,
+            FlowMode::Unattended,
+            harness,
+            entry,
+            now_secs,
+        )?;
+        let run = self
+            .flows
+            .get_mut(&worktree)
+            .expect("a started flow is registered");
+        assert!(!run.is_queued());
+        run.overnight = Some(Overnight {
+            issue,
+            retried: false,
+        });
+        assert_eq!(run.validate(), Ok(()));
+        Ok(Some(effects))
+    }
+
+    pub fn retry_overnight_read(
+        &mut self,
+        worktree: WorktreeId,
+        now_secs: u64,
+    ) -> Option<Vec<FlowEffect>> {
+        let run = self.flows.get_mut(&worktree)?;
+        let reason = run.overnight_retry()?;
+        let head = run.local_checkout.as_ref()?.head.clone();
+        let FlowPhase::Paused(pause) = &run.phase else {
+            return None;
+        };
+        run.resumed = Some(Resumed {
+            reason,
+            detail: pause.detail().map(str::to_owned),
+            at_secs: now_secs,
+        });
+        run.overnight.as_mut()?.retried = true;
+        let mut effects = Vec::new();
+        run.wait_for_pr(head, now_secs, WaitTurn::Unasked, &mut effects);
+        assert!(run.expects_pr_snapshots());
+        assert!(run.overnight_retry().is_none());
+        Some(effects)
     }
 
     fn start_impl(
@@ -11599,7 +12367,7 @@ impl FlowRegistry {
             leader.phase = FlowPhase::Landing(LandState::Pushing {
                 turn: PushTurn::Held(turn),
             });
-            effects.push(FlowEffect::PushIfAhead { worktree });
+            effects.push(leader.push_if_ahead());
             return;
         }
         if leader.rebase_attempts == 0 {
@@ -11862,11 +12630,21 @@ impl FlowRegistry {
                 place: PushPlace::Placed(ticket.clone()),
             });
             if snapshot.state == PrState::Draft || snapshot.merge_state == MergeStateStatus::Draft {
-                run.pause_land_wait(
-                    PauseReason::PullRequestDraft,
-                    "the pull request is still a draft".to_owned(),
-                    &mut effects,
-                );
+                if run.opened_draft.as_ref() != Some(&snapshot.url) {
+                    run.pause_land_wait(
+                        PauseReason::PullRequestDraft,
+                        "the pull request is still a draft".to_owned(),
+                        &mut effects,
+                    );
+                    run.assert_invariants();
+                    return effects;
+                }
+                if turn_access == TurnAccess::Free {
+                    run.phase = FlowPhase::Landing(LandState::Pushing {
+                        turn: PushTurn::Held(ticket),
+                    });
+                    effects.push(run.push_if_ahead());
+                }
                 run.assert_invariants();
                 return effects;
             }
@@ -11891,7 +12669,7 @@ impl FlowRegistry {
             run.phase = FlowPhase::Landing(LandState::Pushing {
                 turn: PushTurn::Held(ticket),
             });
-            effects.push(FlowEffect::PushIfAhead { worktree });
+            effects.push(run.push_if_ahead());
             run.assert_invariants();
             return effects;
         }
@@ -11916,7 +12694,7 @@ impl FlowRegistry {
             run.phase = FlowPhase::Landing(LandState::Pushing {
                 turn: PushTurn::Held(ticket),
             });
-            effects.push(FlowEffect::PushIfAhead { worktree });
+            effects.push(run.push_if_ahead());
         } else {
             run.rebase_attempts = 1;
             run.phase = FlowPhase::Landing(LandState::Rebasing { turn: ticket });
@@ -12678,6 +13456,42 @@ impl FlowRegistry {
         run.revert_report_step();
     }
 
+    pub fn switch_harness(
+        &mut self,
+        worktree: WorktreeId,
+        to: FlowHarness,
+        then: FlowControl,
+        now_secs: u64,
+    ) -> Result<SwitchedHarness, String> {
+        assert!(
+            matches!(then, FlowControl::Resume | FlowControl::RetryStep),
+            "a harness switch goes with a resume or a retry"
+        );
+        let Some(run) = self.flows.get_mut(&worktree) else {
+            return Err("worktree has no active flow".to_owned());
+        };
+        let before = run.clone();
+        let switch = run.switch_harness(to)?;
+        if !matches!(run.phase, FlowPhase::Paused(_)) {
+            return Ok(SwitchedHarness {
+                switch,
+                controlled: false,
+                effects: Vec::new(),
+            });
+        }
+        match self.control(worktree, then, now_secs) {
+            Ok(effects) => Ok(SwitchedHarness {
+                switch,
+                controlled: true,
+                effects,
+            }),
+            Err(why) => {
+                self.flows.insert(worktree, before);
+                Err(why)
+            }
+        }
+    }
+
     pub fn control(
         &mut self,
         worktree: WorktreeId,
@@ -12915,6 +13729,11 @@ fn fix_checks_view_name(attempt: u32) -> FlowLabel {
         .expect("fix-checks view name is a valid label")
 }
 
+fn names_an_agent_quota(detail: &str) -> bool {
+    let lowered = detail.to_ascii_lowercase();
+    AGENT_QUOTA_SAID.iter().any(|said| lowered.contains(said))
+}
+
 fn lacks_workflow_scope(detail: &str) -> bool {
     detail.contains("without `workflow` scope") || detail.contains("without workflow scope")
 }
@@ -12939,7 +13758,31 @@ fn clamp_bytes(detail: &str, max: usize) -> String {
     clamped
 }
 
-mod checkout_folder {
+pub mod overnight_issue {
+    use lune_protocol::github::GitHubIssuePage;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(issue: &GitHubIssuePage, s: S) -> Result<S::Ok, S::Error> {
+        assert!(issue.is_on_github());
+        s.serialize_str(issue.url())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GitHubIssuePage, D::Error> {
+        let url = String::deserialize(d)?;
+        let issue = GitHubIssuePage::parse(&url).map_err(serde::de::Error::custom)?;
+        if !issue.is_on_github() {
+            return Err(serde::de::Error::custom(
+                "overnight orders require a github.com issue",
+            ));
+        }
+        Ok(GitHubIssuePage::on_github(
+            issue.repository().clone(),
+            issue.number(),
+        ))
+    }
+}
+
+pub mod checkout_folder {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use crate::projects::Dir;
@@ -12989,15 +13832,11 @@ mod opt_pull_page {
     }
 }
 
-mod worktree_id {
+pub mod worktree_id {
     use serde::{Deserialize, Deserializer, Serializer};
 
     use crate::projects::WorktreeId;
 
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde with requires passing the field by reference"
-    )]
     pub fn serialize<S: Serializer>(id: &WorktreeId, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_u64(id.get())
     }
@@ -13076,6 +13915,38 @@ mod harness_serde {
     }
 }
 
+mod opt_harness_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use crate::agent::{FlowHarness, Harness};
+
+    #[expect(
+        clippy::ref_option,
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde with requires passing the field by reference"
+    )]
+    pub fn serialize<S: Serializer>(
+        harness: &Option<FlowHarness>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match harness {
+            Some(harness) => s.serialize_some(harness.program()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FlowHarness>, D::Error> {
+        let Some(raw) = Option::<String>::deserialize(d)? else {
+            return Ok(None);
+        };
+        let harness = Harness::from_program(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown harness {raw:?}")))?;
+        FlowHarness::of(harness)
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 mod flow_map_serde {
     use std::collections::BTreeMap;
 
@@ -13096,7 +13967,6 @@ mod flow_map_serde {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Harness;
 
     fn wt(id: u64) -> WorktreeId {
         WorktreeId::of(id).unwrap()
@@ -13181,27 +14051,33 @@ mod tests {
 
     fn three_review_spec() -> FlowSpec {
         FlowSpec {
+            effort_override: None,
             name: "three-review".to_owned(),
             stages: vec![
                 StageSpec {
+                    effort: None,
                     label: "implement".to_owned(),
                     kind: StageKind::Implement,
                 },
                 StageSpec {
+                    effort: None,
                     label: "tigerstyle".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
                 },
                 StageSpec {
+                    effort: None,
                     label: "illegal-states".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill(
                         "make-illegal-states-unrepresentable",
                     )),
                 },
                 StageSpec {
+                    effort: None,
                     label: "thermo-nuclear".to_owned(),
                     kind: StageKind::ReviewSkill(single_review_skill("thermo-nuclear-review")),
                 },
                 StageSpec {
+                    effort: None,
                     label: "land".to_owned(),
                     kind: StageKind::Land,
                 },
@@ -13228,7 +14104,7 @@ mod tests {
                 .as_ref()
                 .map(ReviewSkills::comma_separated)
                 .as_deref(),
-            Some("thermo-nuclear-review, tigerstyle, make-illegal-states-unrepresentable")
+            Some("correctness-review, state-invariants-review")
         );
         assert!(matches!(
             effects.as_slice(),
@@ -13258,11 +14134,16 @@ mod tests {
                 require_open_pr: false,
             }]
         );
-        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert_eq!(
             effects,
             vec![
-                FlowEffect::PushIfAhead { worktree: wt(1) },
+                FlowEffect::PushIfAhead {
+                    worktree: wt(1),
+                    mark_ready: None,
+                },
                 FlowEffect::CloseStepView {
                     worktree: wt(1),
                     view: view(10),
@@ -13608,7 +14489,9 @@ mod tests {
             }],
             "the view stays while its stage is checked"
         );
-        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(
             matches!(
                 effects.as_slice(),
@@ -13622,6 +14505,7 @@ mod tests {
             vec![PastStep {
                 name: FlowLabel::parse("past step name", "tigerstyle").unwrap(),
                 session_id: session("typed"),
+                harness: Some(FlowHarness::ClaudeCode),
             }]
         );
     }
@@ -13729,6 +14613,7 @@ mod tests {
             FlowHarness::Antigravity,
             FlowEntry::Implement {
                 prompt: "Tackle #872".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -13857,11 +14742,190 @@ mod tests {
                 require_open_pr: true,
             }]
         );
-        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "review"
         ));
+    }
+
+    fn finish_step(run: &mut FlowRun, id: u64) -> Vec<FlowEffect> {
+        run.handle(FlowEvent::ViewOpened { view: view(id) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(id),
+            session_id: format!("s-{id}"),
+        });
+        run.handle(FlowEvent::TerminalExited {
+            view: view(id),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        })
+    }
+
+    fn implemented_as_draft() -> FlowRun {
+        let (mut run, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "Tackle #1346".to_owned(),
+                pr: PrOpening::Draft,
+            },
+        )
+        .unwrap();
+        finish_step(&mut run, 20);
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::DraftPullRequest(page()),
+        )));
+        assert!(matches!(
+            effects.as_slice(),
+            [FlowEffect::OpenUnattendedStage { view_name, .. }, ..] if view_name == "review"
+        ));
+        assert_eq!(run.opened_draft(), Some(&page()));
+        run
+    }
+
+    #[test]
+    fn a_draft_the_flow_opened_is_marked_ready_once_review_finishes() {
+        let mut run = implemented_as_draft();
+        let saved = serde_json::to_value(&run).unwrap();
+        assert_eq!(saved["opened_draft"], page().url());
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            loaded, run,
+            "a restarted daemon still knows it opened the draft"
+        );
+
+        assert_eq!(
+            finish_step(&mut run, 21),
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(2),
+                require_open_pr: false,
+            }]
+        );
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
+        assert!(
+            effects.contains(&FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: Some(page()),
+            }),
+            "landing marks the draft ready before it waits on CI: {effects:?}"
+        );
+
+        run.handle(FlowEvent::PushFinished {
+            result: Err("could not mark the pull request ready for review: HTTP 403".to_owned()),
+            now_secs: 100,
+        });
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::PushFailed)
+        );
+        assert_eq!(run.opened_draft(), Some(&page()));
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert!(
+            effects.contains(&FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: Some(page()),
+            }),
+            "a retried land marks the draft ready again: {effects:?}"
+        );
+
+        let effects = run.handle(FlowEvent::PushFinished {
+            result: Ok(pushed(oid('a'))),
+            now_secs: 110,
+        });
+        assert_eq!(effects, vec![FlowEffect::PollPr { worktree: wt(2) }]);
+        assert_eq!(
+            run.opened_draft(),
+            None,
+            "the flow marks its draft ready once"
+        );
+
+        run.handle(FlowEvent::PrSnapshot {
+            snapshot: pr(
+                'a',
+                PrState::Draft,
+                Mergeable::Mergeable,
+                MergeStateStatus::Draft,
+                0,
+                0,
+                3,
+            ),
+            now_secs: 120,
+        });
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::PullRequestDraft),
+            "a draft the user made again still holds the land"
+        );
+    }
+
+    #[test]
+    fn an_implement_gate_that_finds_a_ready_pull_request_leaves_nothing_to_mark() {
+        let (mut run, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "Tackle #1346".to_owned(),
+                pr: PrOpening::Draft,
+            },
+        )
+        .unwrap();
+        finish_step(&mut run, 20);
+        run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
+        assert_eq!(run.opened_draft(), None);
+        finish_step(&mut run, 21);
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
+        assert!(
+            effects.contains(&FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: None,
+            }),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_draft_the_flow_did_not_ask_for_is_never_marked_ready() {
+        let (mut run, _) = FlowRun::start(
+            wt(2),
+            FlowSpec::default_spec(),
+            FlowMode::Interactive,
+            FlowHarness::ClaudeCode,
+            FlowEntry::Implement {
+                prompt: "Tackle #1346".to_owned(),
+                pr: PrOpening::Draft,
+            },
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(20) });
+        run.control(FlowControl::Advance).unwrap();
+        run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::DraftPullRequest(page()),
+        )));
+        assert_eq!(run.opened_draft(), None);
+
+        let mut saved = serde_json::to_value(implemented_as_draft()).unwrap();
+        saved["stages"][0]["kind"]["Agent"]["Implement"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pr");
+        let refused = serde_json::from_value::<FlowRun>(saved).unwrap_err();
+        assert!(
+            refused.to_string().contains("draft pull request"),
+            "a flow that never asked for a draft cannot claim it opened one: {refused}"
+        );
     }
 
     #[test]
@@ -13892,7 +14956,9 @@ mod tests {
                 require_open_pr: false,
             }]
         );
-        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::OpenInteractiveStage { view_name, .. }] if view_name == "illegal-states"
@@ -13908,7 +14974,9 @@ mod tests {
                 require_open_pr: false,
             }]
         );
-        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let effects = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(matches!(
             effects.as_slice(),
             [FlowEffect::OpenUnattendedStage { view_name, .. }] if view_name == "thermo-nuclear"
@@ -13919,6 +14987,7 @@ mod tests {
     fn interactive_land_supports_both_stop_ready_and_confirm_merge() {
         let mut stop_spec = FlowSpec::default_spec();
         stop_spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -13936,6 +15005,7 @@ mod tests {
 
         let mut confirm_spec = FlowSpec::default_spec();
         confirm_spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -13990,6 +15060,7 @@ mod tests {
     fn land_evaluates_all_nine_priority_rules_in_strict_order() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14182,7 +15253,10 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                FlowEffect::PushIfAhead { worktree: wt(5) },
+                FlowEffect::PushIfAhead {
+                    worktree: wt(5),
+                    mark_ready: None,
+                },
                 FlowEffect::CloseStepView {
                     worktree: wt(5),
                     view: view(52),
@@ -14272,6 +15346,7 @@ mod tests {
     fn merge_race_repolls_once_and_rebases_within_budget() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14324,6 +15399,7 @@ mod tests {
     fn retry_caps_pause_safely_and_daemon_restart_pauses_in_flight() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14443,6 +15519,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
                 },
             )
             .unwrap();
@@ -14463,6 +15540,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
                 },
             )
             .unwrap();
@@ -14552,6 +15630,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
                 },
             )
             .unwrap();
@@ -14575,6 +15654,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
                 },
             )
             .unwrap();
@@ -14599,6 +15679,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "queued".to_owned(),
+                pr: PrOpening::Ready,
             },
             0,
         )
@@ -14612,6 +15693,7 @@ mod tests {
     fn repeated_merge_race_pauses_after_merge_race_repoll_max() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14674,10 +15756,12 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![
             StageSpec {
+                effort: None,
                 label: "tigerstyle".to_owned(),
                 kind: StageKind::ReviewSkill(single_review_skill("tigerstyle")),
             },
             StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             },
@@ -14706,6 +15790,7 @@ mod tests {
         );
 
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14766,6 +15851,7 @@ mod tests {
     fn unstable_merge_state_without_failing_checks_pauses() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -14929,39 +16015,40 @@ mod tests {
     }
 
     #[test]
-    fn every_pause_reason_and_badge_kind_crosses_the_wire_and_back() {
+    fn every_pause_reason_and_status_crosses_the_wire_and_back() {
         for reason in PauseReason::ALL {
             let raw = i32::from(reason.to_api());
             assert_eq!(PauseReason::of_api(raw), Ok(reason));
         }
         assert!(PauseReason::of_api(api::FlowPauseReason::Unspecified.into()).is_err());
         assert!(PauseReason::of_api(999).is_err());
-        for kind in [
-            FlowBadgeKind::Running,
-            FlowBadgeKind::WaitingInteractive,
-            FlowBadgeKind::ConfirmMerge,
-            FlowBadgeKind::Paused,
-            FlowBadgeKind::Merged,
-            FlowBadgeKind::ReadyToMerge,
+        for status in [
+            FlowStatus::Queued,
+            FlowStatus::Running,
+            FlowStatus::StoppingForTakeOver,
+            FlowStatus::WaitingInteractive,
+            FlowStatus::ConfirmMerge,
+            FlowStatus::Paused {
+                reason: PauseReason::DirtyTree,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            FlowStatus::Paused {
+                reason: PauseReason::StepFailed,
+                taken_over: true,
+                notice_dismissed: true,
+            },
+            FlowStatus::Merged,
+            FlowStatus::ReadyToMerge,
+            FlowStatus::Reviewed,
         ] {
-            assert_eq!(FlowBadgeKind::of_api(kind.to_api().into()), Ok(kind));
+            let wire = api::FlowSummary {
+                status: Some(status.to_api_status()),
+                ..api::FlowSummary::default()
+            };
+            assert_eq!(FlowStatus::of_api_summary(&wire), Ok(status));
         }
-        let mut reviewed_wire = api::FlowSummary {
-            badge_kind: FlowStatus::Reviewed.kind().to_api().into(),
-            status: Some(FlowStatus::Reviewed.to_api_status()),
-            ..api::FlowSummary::default()
-        };
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::Reviewed)
-        );
-        reviewed_wire.status = None;
-        assert_eq!(
-            FlowStatus::of_api_summary(&reviewed_wire),
-            Ok(FlowStatus::ReadyToMerge),
-            "an older client without oneof field 28 falls back cleanly to legacy badge_kind"
-        );
-        assert!(FlowBadgeKind::of_api(api::FlowBadgeKind::Unspecified.into()).is_err());
+        assert!(FlowStatus::of_api_summary(&api::FlowSummary::default()).is_err());
     }
 
     #[test]
@@ -14982,12 +16069,14 @@ mod tests {
     fn the_implement_prompt_rides_on_the_first_stage_and_only_there() {
         let entry = FlowEntry::Implement {
             prompt: "Tackle #872".to_owned(),
+            pr: PrOpening::Draft,
         };
         let stages = FlowSpec::default_spec().effective_stages(entry).unwrap();
         assert_eq!(
             stages[0].kind,
             RunStageKind::Agent(AgentStage::Implement {
-                prompt: ImplementPrompt::parse("Tackle #872".to_owned()).unwrap()
+                prompt: ImplementPrompt::parse("Tackle #872".to_owned()).unwrap(),
+                pr: PrOpening::Ready,
             })
         );
         let from_pr = FlowSpec::default_spec()
@@ -15001,18 +16090,104 @@ mod tests {
         late.insert(
             1,
             RunStage {
+                effort: None,
                 label: FlowLabel::parse("stage label", "implement").unwrap(),
                 kind: RunStageKind::Agent(AgentStage::Implement {
                     prompt: ImplementPrompt::parse("late".to_owned()).unwrap(),
+                    pr: PrOpening::Ready,
                 }),
             },
         );
         assert!(validate_run_stages("default", &late, FlowKind::Ship).is_err());
     }
 
+    #[test]
+    fn only_an_unattended_flow_that_lands_opens_its_pull_request_as_a_draft() {
+        let opening = |spec: FlowSpec, mode: FlowMode, asked: PrOpening| {
+            let (run, effects) = FlowRun::start(
+                wt(2),
+                spec,
+                mode,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "Tackle #1346".to_owned(),
+                    pr: asked,
+                },
+            )
+            .unwrap();
+            let RunStageKind::Agent(AgentStage::Implement { pr, .. }) = &run.stages[0].kind else {
+                panic!("an implement flow starts with implement: {:?}", run.stages);
+            };
+            let opened = match effects.as_slice() {
+                [
+                    FlowEffect::OpenUnattendedStage {
+                        stage: UnattendedStage::Ship(AgentStage::Implement { pr, .. }),
+                        ..
+                    }
+                    | FlowEffect::OpenInteractiveStage {
+                        stage: AgentStage::Implement { pr, .. },
+                        ..
+                    },
+                ] => *pr,
+                other => panic!("implement opens first: {other:?}"),
+            };
+            assert_eq!(opened, *pr, "the step runs as the stage says");
+            opened
+        };
+        assert_eq!(
+            opening(
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                PrOpening::Draft
+            ),
+            PrOpening::Draft
+        );
+        assert_eq!(
+            opening(
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                PrOpening::Ready
+            ),
+            PrOpening::Ready,
+            "a branch that already has a pull request keeps it as it is"
+        );
+        assert_eq!(
+            opening(
+                FlowSpec::default_spec(),
+                FlowMode::Interactive,
+                PrOpening::Draft
+            ),
+            PrOpening::Ready
+        );
+        let mut unlanded = FlowSpec::default_spec();
+        unlanded
+            .stages
+            .retain(|stage| stage.kind != StageKind::Land);
+        assert_eq!(
+            opening(unlanded.clone(), FlowMode::Unattended, PrOpening::Draft),
+            PrOpening::Ready
+        );
+
+        let mut drafted = unlanded
+            .effective_stages(FlowEntry::Implement {
+                prompt: "Tackle #1346".to_owned(),
+                pr: PrOpening::Draft,
+            })
+            .unwrap();
+        let RunStageKind::Agent(AgentStage::Implement { pr, .. }) = &mut drafted[0].kind else {
+            panic!("an implement flow starts with implement");
+        };
+        *pr = PrOpening::Draft;
+        assert!(
+            validate_run_stages("default", &drafted, FlowKind::Ship).is_err(),
+            "no land stage would mark the draft ready"
+        );
+    }
+
     fn land_only(mode: FlowMode) -> FlowRun {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15024,13 +16199,20 @@ mod tests {
             FlowEntry::PullRequest,
         )
         .unwrap();
-        assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(9) }]);
+        assert_eq!(
+            effects,
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(9),
+                mark_ready: None,
+            }]
+        );
         run
     }
 
     fn landing_in(registry: &mut FlowRegistry, worktree: u64, mode: FlowMode, head: char) {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -15046,7 +16228,8 @@ mod tests {
         assert_eq!(
             effects,
             vec![FlowEffect::PushIfAhead {
-                worktree: wt(worktree)
+                worktree: wt(worktree),
+                mark_ready: None,
             }]
         );
         registry.handle(
@@ -15162,7 +16345,8 @@ mod tests {
                 .control(wt(worktree), FlowControl::Resume, at_secs)
                 .unwrap(),
             vec![FlowEffect::PushIfAhead {
-                worktree: wt(worktree)
+                worktree: wt(worktree),
+                mark_ready: None,
             }]
         );
         registry.handle(
@@ -15179,6 +16363,7 @@ mod tests {
         let mut spec = FlowSpec::default_spec();
         if land_only {
             spec.stages = vec![StageSpec {
+                effort: None,
                 label: "land".to_owned(),
                 kind: StageKind::Land,
             }];
@@ -15214,6 +16399,103 @@ mod tests {
     }
 
     #[test]
+    fn overnight_admission_obeys_slots_and_never_defers_to_the_unmetered_queue() {
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::new());
+        registry.set_slots(FlowSlots::of(1, 1).unwrap());
+        let ship = |registry: &mut FlowRegistry, id| {
+            let issue =
+                GitHubIssuePage::parse(&format!("https://github.com/owner/repo/issues/{id}"))
+                    .unwrap();
+            registry.start_overnight(
+                wt(id),
+                queue_spec(false),
+                FlowHarness::ClaudeCode,
+                &issue,
+                100,
+            )
+        };
+        started(&mut registry, 1, false);
+        assert!(registry.check_overnight_capacity(None).is_err());
+        let project = ProjectId::of(1).unwrap();
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        registry.set_slots(FlowSlots::of(2, 1).unwrap());
+        assert!(registry.check_overnight_capacity(None).is_ok());
+        assert!(registry.check_overnight_capacity(Some(project)).is_err());
+        assert_eq!(ship(&mut registry, 2), Ok(None));
+        assert_eq!(registry.queued(), [] as [WorktreeId; 0]);
+        registry.control(wt(1), FlowControl::Abort, 101).unwrap();
+        assert!(opens_its_step(&ship(&mut registry, 2).unwrap().unwrap(), 2));
+        assert!(ship(&mut registry, 2).is_err());
+        registry.set_slots(FlowSlots::UNLIMITED);
+        assert_eq!(ship(&mut registry, 3), Ok(None));
+        assert!(registry.get(wt(3)).is_none());
+        assert_eq!(registry.retry_overnight_read(wt(2), 101), None);
+    }
+
+    #[test]
+    fn overnight_only_retries_a_safe_pause_once_even_across_restart() {
+        let mut registry = FlowRegistry::default();
+        let issue = GitHubIssuePage::parse("https://github.com/owner/repo/issues/42").unwrap();
+        registry
+            .start_overnight(
+                wt(1),
+                queue_spec(false),
+                FlowHarness::Antigravity,
+                &issue,
+                100,
+            )
+            .unwrap()
+            .unwrap();
+        let run = registry.flows.get_mut(&wt(1)).unwrap();
+        run.stage_index = (run.stages.len() - 1) as u32;
+        let pause =
+            |reason| FlowPhase::Paused(PauseState::bare_restart(reason, "unreadable".to_owned()));
+        run.phase = pause(PauseReason::ChecksFetchFailed);
+        assert_eq!(run.overnight_retry(), None);
+        run.local_checkout = Some(pushed(oid('a')));
+        run.wait_for_pr(oid('a'), 100, WaitTurn::Unasked, &mut Vec::new());
+        run.start_fix_checks(oid('a'), page(), None, &mut Vec::new());
+        assert_eq!(run.fix_checks_attempts, 1);
+        run.handle(FlowEvent::ChecksFetched(Err("unreadable".to_owned())));
+        assert_eq!(run.fix_checks_attempts, 0);
+        assert_eq!(run.overnight_retry(), Some(PauseReason::ChecksFetchFailed));
+        for reason in PauseReason::ALL {
+            let mut copy = registry.clone();
+            copy.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+            let safe = matches!(
+                reason,
+                PauseReason::ChecksFetchFailed | PauseReason::PullRequestStateUnknown
+            );
+            assert_eq!(
+                copy.get(wt(1)).unwrap().overnight_retry(),
+                safe.then_some(reason),
+                "{reason:?}"
+            );
+        }
+        let reason = PauseReason::ChecksFetchFailed;
+        registry.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+        let mut manual = registry.clone();
+        manual.flows.get_mut(&wt(1)).unwrap().overnight = None;
+        assert_eq!(manual.retry_overnight_read(wt(1), 101), None);
+        assert_eq!(
+            registry.retry_overnight_read(wt(1), 101),
+            Some(vec![FlowEffect::PollPr { worktree: wt(1) }])
+        );
+        assert!(matches!(registry.get(wt(1)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPr { expected_head, .. }) if *expected_head == oid('a')
+        ));
+        let mut restored: FlowRegistry =
+            serde_json::from_slice(&serde_json::to_vec(&registry).unwrap()).unwrap();
+        assert_eq!(
+            restored.get(wt(1)).unwrap().overnight_issue(),
+            Some(issue.url())
+        );
+        restored.flows.get_mut(&wt(1)).unwrap().phase = pause(reason);
+        assert_eq!(restored.retry_overnight_read(wt(1), 102), None);
+    }
+
+    #[test]
     fn flows_past_the_machine_limit_queue_and_start_oldest_first_as_slots_free() {
         let mut registry = FlowRegistry::default();
         registry.set_slots(FlowSlots::of(2, 2).unwrap());
@@ -15221,7 +16503,10 @@ mod tests {
 
         assert_eq!(
             started(&mut registry, 1, true),
-            [FlowEffect::PushIfAhead { worktree: wt(1) }]
+            [FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
         );
         assert!(opens_its_step(&started(&mut registry, 2, false), 2));
         assert_eq!(started(&mut registry, 3, false), []);
@@ -15428,7 +16713,10 @@ mod tests {
                 urgent: false,
                 ..
             },
-            FlowEffect::PushIfAhead { worktree },
+            FlowEffect::PushIfAhead {
+                worktree,
+                mark_ready: None,
+            },
         ] = resumed.as_slice()
         else {
             panic!("the cleared wait lands again: {resumed:?}");
@@ -15552,7 +16840,10 @@ mod tests {
             registry
                 .control(wt(1), FlowControl::RetryStep, 1160)
                 .unwrap(),
-            vec![FlowEffect::PushIfAhead { worktree: wt(1) }]
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
         );
     }
 
@@ -16410,7 +17701,10 @@ mod tests {
         registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
         assert_eq!(
             started(&mut registry, 1, true),
-            [FlowEffect::PushIfAhead { worktree: wt(1) }]
+            [FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
         );
         assert_eq!(started(&mut registry, 2, true), []);
         assert!(registry.get(wt(2)).unwrap().phase.awaits_push());
@@ -16420,6 +17714,98 @@ mod tests {
         let run = registry.get(wt(2)).unwrap();
         assert_eq!(run.phase, FlowPhase::Done(FlowDone::Merged));
         assert!(run.merged_cleanup().is_none());
+    }
+
+    #[test]
+    fn a_draft_the_flow_opened_is_marked_ready_when_its_push_waits_in_line() {
+        let mut registry = FlowRegistry::default();
+        let project = ProjectId::of(1).unwrap();
+        registry.set_slots(FlowSlots::of(2, 2).unwrap());
+        registry.place(BTreeMap::from([(wt(1), project), (wt(2), project)]));
+        started(&mut registry, 1, true);
+        let mut spec = FlowSpec::default_spec();
+        spec.stages
+            .retain(|stage| matches!(stage.kind, StageKind::Implement | StageKind::Land));
+        registry
+            .start(
+                wt(2),
+                spec,
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "Tackle #1346".to_owned(),
+                    pr: PrOpening::Draft,
+                },
+            )
+            .unwrap();
+        registry.handle(wt(2), FlowEvent::ViewOpened { view: view(20) }, 1000);
+        registry.handle(
+            wt(2),
+            FlowEvent::SessionCaptured {
+                view: view(20),
+                session_id: "s-20".to_owned(),
+            },
+            1000,
+        );
+        registry.handle(
+            wt(2),
+            FlowEvent::TerminalExited {
+                view: view(20),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            },
+            1000,
+        );
+        let draft = PullPage::parse("https://github.com/owner/repo/pull/43").unwrap();
+        let effects = registry.handle(
+            wt(2),
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::DraftPullRequest(
+                draft.clone(),
+            ))),
+            1000,
+        );
+        assert!(
+            registry.get(wt(2)).unwrap().phase.awaits_push(),
+            "{effects:?}"
+        );
+        let mut snapshot = green('b', MergeStateStatus::Draft);
+        snapshot.state = PrState::Draft;
+        snapshot.url = draft.clone();
+        assert_eq!(polled(&mut registry, 2, snapshot.clone(), 1100), []);
+        assert!(
+            registry.get(wt(2)).unwrap().phase.awaits_push(),
+            "the draft the flow opened waits in line instead of pausing land"
+        );
+
+        registry.control(wt(1), FlowControl::Abort, 1150).unwrap();
+        assert_eq!(
+            polled(&mut registry, 2, snapshot, 1200),
+            [FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: Some(draft.clone()),
+            }],
+            "its turn pushes and marks the draft ready"
+        );
+        let effects = registry.handle(
+            wt(2),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('b'))),
+                now_secs: 1210,
+            },
+            1210,
+        );
+        assert_eq!(effects, [FlowEffect::PollPr { worktree: wt(2) }]);
+        assert_eq!(registry.get(wt(2)).unwrap().opened_draft(), None);
+
+        let mut drafted_again = green('b', MergeStateStatus::Draft);
+        drafted_again.state = PrState::Draft;
+        drafted_again.url = draft;
+        polled(&mut registry, 2, drafted_again, 1300);
+        assert_eq!(
+            registry.summary(wt(2)).unwrap().status.pause_reason(),
+            Some(PauseReason::PullRequestDraft),
+            "a draft made again after land began still pauses land"
+        );
     }
 
     #[test]
@@ -17003,7 +18389,13 @@ mod tests {
         assert!(summary.detail.unwrap().starts_with(detail));
 
         let effects = run.control(FlowControl::Resume).unwrap();
-        assert_eq!(effects, vec![FlowEffect::PushIfAhead { worktree: wt(9) }]);
+        assert_eq!(
+            effects,
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(9),
+                mark_ready: None,
+            }]
+        );
     }
 
     #[test]
@@ -17028,7 +18420,10 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                FlowEffect::PushIfAhead { worktree: wt(9) },
+                FlowEffect::PushIfAhead {
+                    worktree: wt(9),
+                    mark_ready: None,
+                },
                 FlowEffect::CloseStepView {
                     worktree: wt(9),
                     view: view(90),
@@ -17704,6 +19099,7 @@ mod tests {
         run.stages.insert(
             0,
             RunStage {
+                effort: None,
                 label: FlowLabel::parse("stage label", "tigerstyle").unwrap(),
                 kind: RunStageKind::Agent(AgentStage::ReviewSkill(single_review_skill(
                     "tigerstyle",
@@ -17851,14 +19247,30 @@ mod tests {
         let step = |session_id: &str| api::FlowPastStep {
             name: "review".to_owned(),
             session_id: session_id.to_owned(),
+            harness: None,
         };
         assert_eq!(
             PastStep::list_of_api(&[step("s-1")]),
             Ok(vec![PastStep {
                 name: FlowLabel::parse("past step name", "review").unwrap(),
                 session_id: session("s-1"),
+                harness: None,
             }])
         );
+        let on_agy = api::FlowPastStep {
+            harness: Some(api::Harness::Antigravity.into()),
+            ..step("s-2")
+        };
+        assert_eq!(
+            PastStep::list_of_api(&[on_agy]).map(|steps| steps[0].harness),
+            Ok(Some(FlowHarness::Antigravity)),
+            "a past step names the harness that ran it"
+        );
+        let on_custom = api::FlowPastStep {
+            harness: Some(api::Harness::Custom.into()),
+            ..step("s-3")
+        };
+        assert!(PastStep::list_of_api(&[on_custom]).is_err());
         assert!(
             PastStep::list_of_api(&[step("--dangerously-skip-permissions")]).is_err(),
             "a session that reads as a flag is refused"
@@ -17892,7 +19304,9 @@ mod tests {
             exit: TerminalExit::Code(0),
             failure: None,
         });
-        run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         run.handle(FlowEvent::ViewOpened { view: view(11) });
         run.handle(FlowEvent::SessionCaptured {
             view: view(11),
@@ -18059,6 +19473,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "Tackle #986".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -18337,6 +19752,404 @@ mod tests {
         );
     }
 
+    fn failed_on_agy(session: Option<&str>) -> FlowRun {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        if let Some(session) = session {
+            run.handle(FlowEvent::SessionCaptured {
+                view: view(10),
+                session_id: session.to_owned(),
+            });
+        }
+        run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::Said(StepSaid::folded(
+                "Individual quota reached. Resets in 57h",
+            ))),
+        });
+        assert_eq!(
+            run.summary().status.pause_reason(),
+            Some(PauseReason::StepFailed)
+        );
+        run
+    }
+
+    fn switched(run: &FlowRun, then: FlowControl) -> (FlowRegistry, SwitchedHarness) {
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run.clone());
+        let switched = registry
+            .switch_harness(wt(1), FlowHarness::ClaudeCode, then, 0)
+            .unwrap();
+        (registry, switched)
+    }
+
+    #[test]
+    fn a_failed_step_switched_to_another_harness_reruns_there_briefed_and_keeps_its_progress() {
+        for then in [FlowControl::Resume, FlowControl::RetryStep] {
+            let mut run = failed_on_agy(Some("agy-1"));
+            run.rebase_attempts = 1;
+            run.last_pr_url = Some(page());
+            let (registry, switched) = switched(&run, then);
+            assert_eq!(
+                switched.switch,
+                HarnessSwitch::Now {
+                    from: FlowHarness::Antigravity
+                }
+            );
+            assert!(switched.controlled, "{then:?} runs once the flow switched");
+            let [
+                FlowEffect::OpenUnattendedStage {
+                    view_name,
+                    harness: FlowHarness::ClaudeCode,
+                    resume: None,
+                    handoff: Some(handoff),
+                    replaces: Some(replaced),
+                    ..
+                },
+            ] = switched.effects.as_slice()
+            else {
+                panic!("{then:?} reruns the step on Claude: {:?}", switched.effects);
+            };
+            assert_eq!(view_name, "review");
+            assert_eq!(*replaced, view(10));
+            assert_eq!(handoff.from(), FlowHarness::Antigravity);
+            let lead = handoff.lead();
+            assert!(lead.contains("Individual quota reached"), "{lead}");
+            assert!(lead.contains("`git status`"), "{lead}");
+
+            let after = registry.get(wt(1)).unwrap();
+            assert_eq!(after.harness(), FlowHarness::ClaudeCode);
+            assert_eq!(after.summary().harness, FlowHarness::ClaudeCode);
+            assert_eq!(after.harness_next(), None);
+            assert_eq!(
+                after.handoff(),
+                None,
+                "the brief went to the step it opened"
+            );
+            assert_eq!(after.stage_index, run.stage_index);
+            assert_eq!(after.rebase_attempts, 1);
+            assert_eq!(after.last_pr_url, run.last_pr_url);
+            assert_eq!(
+                after.past_steps,
+                [PastStep {
+                    name: FlowLabel::parse("past step name", "review").unwrap(),
+                    session_id: session("agy-1"),
+                    harness: Some(FlowHarness::Antigravity),
+                }],
+                "the agy session stays resumable with agy"
+            );
+            assert_eq!(after.resume_session(), None);
+        }
+    }
+
+    #[test]
+    fn a_step_out_of_agent_quota_points_at_another_harness() {
+        let run = failed_on_agy(Some("agy-1"));
+        let summary = run.summary();
+        assert_eq!(summary.controls.first(), Some(&FlowControl::RetryStep));
+        let detail = summary.detail.unwrap();
+        assert!(detail.ends_with(QUOTA_ADVICE), "{detail}");
+        for said in [
+            "Individual quota reached. Resets in 57h",
+            "Claude usage limit reached|1766000000",
+            "API Error: 429 {\"type\":\"rate_limit_error\"}",
+            "5-hour limit reached ∙ resets 3pm",
+            "You've hit your limit · resets 6pm",
+        ] {
+            assert!(names_an_agent_quota(said), "{said}");
+        }
+        for said in [
+            "error: unknown option '--bogus'",
+            "claude exited with exit status: 1",
+        ] {
+            assert!(!names_an_agent_quota(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_paused_flow_switches_at_once_and_resumes_fresh_on_its_new_harness() {
+        let mut run = failed_on_agy(Some("agy-1"));
+        let switch = run.switch_harness(FlowHarness::ClaudeCode).unwrap();
+        assert_eq!(
+            switch,
+            HarnessSwitch::Now {
+                from: FlowHarness::Antigravity
+            }
+        );
+        assert_eq!(run.harness(), FlowHarness::ClaudeCode);
+        assert_eq!(
+            run.resume_session(),
+            None,
+            "claude cannot resume agy's session"
+        );
+        assert!(run.handoff().is_some());
+        assert_eq!(
+            run.summary().controls.first(),
+            Some(&FlowControl::RetryStep),
+            "with no session left, retry is the remedy"
+        );
+
+        let saved = serde_json::to_value(&run).unwrap();
+        let loaded: FlowRun = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, run, "a switched pause saves and loads whole");
+
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenUnattendedStage {
+                    harness: FlowHarness::ClaudeCode,
+                    resume: None,
+                    handoff: Some(_),
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(
+            run.past_steps
+                .iter()
+                .map(|step| step.harness)
+                .collect::<Vec<_>>(),
+            [Some(FlowHarness::Antigravity)]
+        );
+    }
+
+    #[test]
+    fn a_running_flow_switches_at_its_next_step_not_mid_step() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            FlowSpec::default_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        run.handle(FlowEvent::SessionCaptured {
+            view: view(10),
+            session_id: "agy-1".to_owned(),
+        });
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run);
+        let switched = registry
+            .switch_harness(wt(1), FlowHarness::ClaudeCode, FlowControl::RetryStep, 0)
+            .unwrap();
+        assert_eq!(
+            switched,
+            SwitchedHarness {
+                switch: HarnessSwitch::AtNextStep {
+                    from: FlowHarness::Antigravity
+                },
+                controlled: false,
+                effects: Vec::new(),
+            },
+            "the running step is left to finish"
+        );
+        let mut run = registry.get(wt(1)).unwrap().clone();
+        assert_eq!(run.harness(), FlowHarness::Antigravity);
+        assert_eq!(run.summary().harness_next, Some(FlowHarness::ClaudeCode));
+        assert_eq!(run.resume_session().map(SessionId::as_str), Some("agy-1"));
+        let saved = serde_json::to_value(&run).unwrap();
+        assert_eq!(serde_json::from_value::<FlowRun>(saved).unwrap(), run);
+
+        run.handle(FlowEvent::TerminalExited {
+            view: view(10),
+            exit: TerminalExit::Code(1),
+            failure: Some(StepFailure::Said(StepSaid::folded("quota reached"))),
+        });
+        assert_eq!(
+            run.harness(),
+            FlowHarness::ClaudeCode,
+            "the step's end is the boundary the switch waited for"
+        );
+        assert_eq!(run.harness_next(), None);
+        assert_eq!(run.resume_session(), None);
+        assert_eq!(
+            run.past_steps,
+            [PastStep {
+                name: FlowLabel::parse("past step name", "review").unwrap(),
+                session_id: session("agy-1"),
+                harness: Some(FlowHarness::Antigravity),
+            }]
+        );
+        let effects = run.control(FlowControl::Resume).unwrap();
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenUnattendedStage {
+                    harness: FlowHarness::ClaudeCode,
+                    resume: None,
+                    handoff: Some(_),
+                    ..
+                }]
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_switch_waiting_for_the_next_stage_opens_it_on_the_new_harness() {
+        let (mut run, _) = FlowRun::start(
+            wt(1),
+            three_review_spec(),
+            FlowMode::Unattended,
+            FlowHarness::Antigravity,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        run.handle(FlowEvent::ViewOpened { view: view(10) });
+        assert_eq!(
+            run.switch_harness(FlowHarness::Codex).unwrap(),
+            HarnessSwitch::AtNextStep {
+                from: FlowHarness::Antigravity
+            }
+        );
+        let mut effects = Vec::new();
+        run.enter_stage(run.stage_index + 1, &mut effects);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [FlowEffect::OpenUnattendedStage {
+                    harness: FlowHarness::Codex,
+                    handoff: None,
+                    ..
+                }]
+            ),
+            "a step that passed hands nothing over: {effects:?}"
+        );
+        assert_eq!(run.harness(), FlowHarness::Codex);
+        assert_eq!(run.harness_next(), None);
+    }
+
+    #[test]
+    fn a_switch_the_flow_cannot_honour_changes_nothing() {
+        let mut run = failed_on_agy(Some("agy-1"));
+        run.stages[0].effort = Some("none".parse().unwrap());
+        let before = run.clone();
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), run.clone());
+        let refused = registry
+            .switch_harness(wt(1), FlowHarness::ClaudeCode, FlowControl::RetryStep, 0)
+            .unwrap_err();
+        assert!(
+            refused.contains("claude does not support effort \"none\""),
+            "{refused}"
+        );
+        assert!(refused.contains("stays on agy"), "{refused}");
+        assert_eq!(registry.get(wt(1)), Some(&before));
+        assert_eq!(run.switch_harness(FlowHarness::ClaudeCode), Err(refused));
+        assert_eq!(run, before);
+
+        let mut repeated = failed_on_agy(Some("agy-1"));
+        let FlowPhase::Paused(paused) = &mut repeated.phase else {
+            panic!("the step failed into a pause");
+        };
+        paused.repeated = true;
+        let mut registry = FlowRegistry::default();
+        registry.flows.insert(wt(1), repeated.clone());
+        assert!(
+            registry
+                .switch_harness(wt(1), FlowHarness::ClaudeCode, FlowControl::Resume, 0)
+                .is_err(),
+            "resume is not offered after it led back to the same pause"
+        );
+        assert_eq!(
+            registry.get(wt(1)),
+            Some(&repeated),
+            "a refused control takes the switch back"
+        );
+
+        let mut kept = failed_on_agy(None);
+        let unchanged = kept.clone();
+        assert_eq!(
+            kept.switch_harness(FlowHarness::Antigravity),
+            Ok(HarnessSwitch::Kept)
+        );
+        assert_eq!(kept, unchanged);
+
+        let mut done = failed_on_agy(None);
+        done.phase = FlowPhase::Done(FlowDone::ReadyToMerge);
+        assert!(done.switch_harness(FlowHarness::ClaudeCode).is_err());
+    }
+
+    #[test]
+    fn a_landing_flow_whose_pull_request_merges_drops_its_pending_switch() {
+        let mut registry = FlowRegistry::default();
+        landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
+        let switched = registry
+            .switch_harness(wt(1), FlowHarness::Codex, FlowControl::RetryStep, 1050)
+            .unwrap();
+        assert_eq!(
+            switched.switch,
+            HarnessSwitch::AtNextStep {
+                from: FlowHarness::ClaudeCode
+            }
+        );
+        let merged = pr(
+            'a',
+            PrState::Merged,
+            Mergeable::Unknown,
+            MergeStateStatus::Unknown,
+            0,
+            0,
+            0,
+        );
+        polled(&mut registry, 1, merged, 1100);
+        let run = registry.get(wt(1)).unwrap();
+        assert!(!run.is_active(), "the pull request merged");
+        assert_eq!(run.harness_next(), None, "a finished flow switches no more");
+        assert_eq!(run.handoff(), None);
+        assert!(registry.validate().is_ok());
+    }
+
+    #[test]
+    fn a_pending_switch_or_handoff_that_breaks_the_flow_does_not_load() {
+        let run = failed_on_agy(None);
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved["harness_next"] = serde_json::json!("agy");
+        assert!(serde_json::from_value::<FlowRun>(saved.clone()).is_err());
+        saved["harness_next"] = serde_json::json!("custom");
+        assert!(serde_json::from_value::<FlowRun>(saved.clone()).is_err());
+        saved["harness_next"] = serde_json::json!("claude");
+        assert!(serde_json::from_value::<FlowRun>(saved.clone()).is_ok());
+
+        let mut handoff = serde_json::to_value(&run).unwrap();
+        handoff["handoff"] = serde_json::json!({
+            "from": "agy",
+            "stage_index": 99,
+            "detail": null,
+        });
+        assert!(serde_json::from_value::<FlowRun>(handoff.clone()).is_err());
+        handoff["handoff"]["stage_index"] = serde_json::json!(run.stage_index);
+        handoff["handoff"]["detail"] = serde_json::json!("x".repeat(REASON_BYTES_MAX + 1));
+        assert!(serde_json::from_value::<FlowRun>(handoff).is_err());
+
+        let mut past = serde_json::to_value(failed_on_agy(Some("agy-1"))).unwrap();
+        past["past_steps"] = serde_json::json!([
+            {"name": "review", "session_id": "old"},
+            {"name": "review", "session_id": "new", "harness": "codex"},
+        ]);
+        let loaded: FlowRun = serde_json::from_value(past).unwrap();
+        assert_eq!(
+            loaded
+                .past_steps
+                .iter()
+                .map(|step| step.ran_on(loaded.harness()))
+                .collect::<Vec<_>>(),
+            [FlowHarness::Antigravity, FlowHarness::Codex],
+            "a step saved before switches ran on the flow's harness"
+        );
+    }
+
     #[test]
     fn a_timed_out_rebase_or_fix_checks_step_continues_the_same_session_and_take_over_switches_to_checking()
      {
@@ -18476,7 +20289,9 @@ mod tests {
                 require_open_pr: false,
             }]
         );
-        let next = from_running.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let next = from_running.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(
             matches!(
                 next.as_slice(),
@@ -18525,7 +20340,9 @@ mod tests {
                 require_open_pr: false,
             }]
         );
-        let next = from_failed.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let next = from_failed.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(
             matches!(
                 next.as_slice(),
@@ -18595,9 +20412,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr.clone(), head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
 
         let (mut run, effects) = FlowRun::start_review(
             wt(1),
@@ -18610,6 +20428,10 @@ mod tests {
         assert_eq!(run.flow_name.as_str(), FLOW_NAME_REVIEW);
         assert_eq!(run.stages.len(), 3);
         assert_eq!(run.review(), Some(&ctx));
+        let mut saved = serde_json::to_value(&run).unwrap();
+        saved["stages"][0]["effort"] = serde_json::json!("high");
+        let why = serde_json::from_value::<FlowRun>(saved).unwrap_err();
+        assert!(why.to_string().contains("only ship stages"), "{why}");
         assert_eq!(run.last_pr_url(), Some(pr.as_pull_page()));
         assert!(matches!(
             effects.as_slice(),
@@ -18620,9 +20442,9 @@ mod tests {
                     ..
                 },
                 ..
-            }] if view_name == "illegal-states" && *artifact == illegal
+            }] if view_name == "correctness" && *artifact == correctness
         ));
-        assert_eq!(run.summary().badge, "1/3 illegal-states");
+        assert_eq!(run.summary().badge, "1/3 correctness");
 
         run.handle(FlowEvent::ViewOpened { view: view(10) });
         let check1 = run.handle(FlowEvent::TerminalExited {
@@ -18635,11 +20457,13 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(illegal.clone()),
+                stage: ReviewStage::Audit(correctness.clone()),
             }]
         );
 
-        let step2 = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let step2 = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(matches!(
             step2.as_slice(),
             [FlowEffect::OpenUnattendedStage {
@@ -18651,12 +20475,12 @@ mod tests {
                 },
                 replaces: Some(replaced),
                 ..
-            }] if view_name == "thermo-nuclear"
-                && *artifact == thermo
+            }] if view_name == "state-invariants"
+                && *artifact == invariants
                 && *replaced == view(10)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Pending)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Pending)]
         ));
-        assert_eq!(run.summary().badge, "2/3 thermo-nuclear");
+        assert_eq!(run.summary().badge, "2/3 state-invariants");
 
         run.handle(FlowEvent::ViewOpened { view: view(11) });
         let check2 = run.handle(FlowEvent::TerminalExited {
@@ -18669,11 +20493,13 @@ mod tests {
             vec![FlowEffect::CheckReviewStage {
                 worktree: wt(1),
                 review: ctx.clone(),
-                stage: ReviewStage::Audit(thermo.clone()),
+                stage: ReviewStage::Audit(invariants.clone()),
             }]
         );
 
-        let step3 = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let step3 = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert!(matches!(
             step3.as_slice(),
             [FlowEffect::OpenUnattendedStage {
@@ -18687,7 +20513,7 @@ mod tests {
                 ..
             }] if view_name == "triage"
                 && *replaced == view(11)
-                && audits == &[(illegal.clone(), AuditOutcome::Produced), (thermo.clone(), AuditOutcome::Produced)]
+                && audits == &[(correctness.clone(), AuditOutcome::Produced), (invariants.clone(), AuditOutcome::Produced)]
         ));
         assert_eq!(run.summary().badge, "3/3 triage");
 
@@ -18734,7 +20560,9 @@ mod tests {
             }]
         );
 
-        let done = run.handle(FlowEvent::StagePostConditionsChecked(Ok(())));
+        let done = run.handle(FlowEvent::StagePostConditionsChecked(Ok(
+            StageGatePass::Clean,
+        )));
         assert_eq!(run.phase(), &FlowPhase::Done(FlowDone::Reviewed));
         assert_eq!(run.summary().badge, "reviewed");
         assert_eq!(run.summary().status, FlowStatus::Reviewed);
@@ -18754,9 +20582,10 @@ mod tests {
         let head_sha = GitOid::parse(&"a".repeat(40)).unwrap();
         let ctx = ReviewContext::new(pr, head_sha);
         let default_skills = default_review_skills();
-        let illegal =
-            ReviewArtifact::new(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
-        let thermo = ReviewArtifact::new(SkillName::parse("thermo-nuclear-review").unwrap());
+        let correctness =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_CORRECTNESS_REVIEW).unwrap());
+        let invariants =
+            ReviewArtifact::new(SkillName::parse(BUILTIN_STATE_INVARIANTS_REVIEW).unwrap());
         let (mut run, _) = FlowRun::start_review(
             wt(1),
             FlowPolicy::default_policy(),
@@ -18775,7 +20604,7 @@ mod tests {
                 review,
                 artifact,
                 ..
-            } if *review == ctx && *artifact == illegal
+            } if *review == ctx && *artifact == correctness
         )));
         assert!(skipped.iter().any(|effect| matches!(
             effect,
@@ -18786,8 +20615,8 @@ mod tests {
                     ..
                 },
                 ..
-            } if *artifact == thermo
-                && audits == &[(illegal.clone(), AuditOutcome::Skipped), (thermo.clone(), AuditOutcome::Pending)]
+            } if *artifact == invariants
+                && audits == &[(correctness.clone(), AuditOutcome::Skipped), (invariants.clone(), AuditOutcome::Pending)]
         )));
     }
 
@@ -18809,6 +20638,7 @@ mod tests {
         assert!(validate_run_stages(FLOW_NAME_REVIEW, &duplicate_audit, FlowKind::Review).is_err());
 
         let triage_only = vec![RunStage {
+            effort: None,
             label: FlowLabel::parse("stage label", "triage").unwrap(),
             kind: RunStageKind::Review(ReviewStage::Triage),
         }];
@@ -18889,16 +20719,99 @@ mod tests {
     }
 
     #[test]
+    fn codex_persistent_effort_survives_reload_and_is_rejected_for_other_harnesses() {
+        let level: Effort = "persistent".parse().unwrap();
+        assert_eq!(
+            level.args(FlowHarness::Codex),
+            ["-c", "model_reasoning_effort=persistent"]
+        );
+        let mut spec = FlowSpec::default_spec();
+        spec.stages[1].effort = Some(level);
+        let start = |harness| {
+            FlowRun::start(
+                wt(1),
+                spec.clone(),
+                FlowMode::Unattended,
+                harness,
+                FlowEntry::PullRequest,
+            )
+        };
+        let (run, _) = start(FlowHarness::Codex).unwrap();
+        let saved = serde_json::to_value(&run).unwrap();
+        let restored = serde_json::from_value::<FlowRun>(saved).unwrap();
+        assert_eq!(restored.summary().effort, Some(level));
+        for harness in [
+            FlowHarness::ClaudeCode,
+            FlowHarness::Pi,
+            FlowHarness::Antigravity,
+        ] {
+            let why = start(harness).unwrap_err();
+            assert!(why.contains("persistent"), "{why}");
+            assert!(why.contains(harness.program()), "{why}");
+        }
+        let too_long = "x".repeat(NAME_BYTES_MAX + 1);
+        assert!(!too_long.parse::<Effort>().unwrap_err().contains(&too_long));
+    }
+
+    #[test]
+    fn ship_effort_follows_the_stage_through_skill_selection_and_implicit_implementation() {
+        let mut spec = FlowSpec::default_spec();
+        spec.stages.remove(0);
+        let high = Some("high".parse().unwrap());
+        let low = Some("low".parse().unwrap());
+        spec.stages[0].effort = high;
+        spec.stages[1].effort = low;
+        let mut picked = spec
+            .with_review_skills(&ShipReviewSkills::Selected(single_review_skill(
+                "tigerstyle",
+            )))
+            .unwrap();
+        let entry = FlowEntry::Implement {
+            prompt: "build it".to_owned(),
+            pr: PrOpening::Ready,
+        };
+        let stages = picked.effective_stages(entry.clone()).unwrap();
+        assert_eq!(stages[0].effort, None);
+        assert_eq!(stages[1].effort, high);
+        assert_eq!(stages[2].effort, low);
+        let saved = serde_json::to_value(&stages).unwrap();
+        assert!(saved[0].get("effort").is_none());
+        assert_eq!(
+            serde_json::from_value::<Vec<RunStage>>(saved).unwrap(),
+            stages
+        );
+
+        picked.effort_override = Some("medium".parse().unwrap());
+        for stage in picked.effective_stages(entry).unwrap() {
+            assert_eq!(stage.effort, picked.effort_override);
+        }
+    }
+
+    #[test]
     fn flow_spec_with_review_skills_replaces_or_skips_review_stage() {
         let skill = |raw: &str| SkillName::parse(raw).unwrap();
         let default = FlowSpec::default_spec();
         assert_eq!(
             default.default_review_skills(),
             vec![
-                skill("thermo-nuclear-review"),
-                skill("tigerstyle"),
-                skill("make-illegal-states-unrepresentable"),
+                skill(BUILTIN_CORRECTNESS_REVIEW),
+                skill(BUILTIN_STATE_INVARIANTS_REVIEW),
             ]
+        );
+        for name in [BUILTIN_CORRECTNESS_REVIEW, BUILTIN_STATE_INVARIANTS_REVIEW] {
+            let prompt = builtin_review_prompt(name).expect("built-in review prompt exists");
+            assert!(prompt.description.starts_with("Audit "));
+            assert!(prompt.body.starts_with("Audit "));
+            assert!(prompt.description.len() < prompt.body.len());
+        }
+        assert!(builtin_review_prompt("custom-review").is_none());
+        assert_eq!(
+            default_skill_label(BUILTIN_CORRECTNESS_REVIEW),
+            "correctness"
+        );
+        assert_eq!(
+            default_skill_label(BUILTIN_STATE_INVARIANTS_REVIEW),
+            "state-invariants"
         );
 
         let unchanged = default
@@ -19322,6 +21235,7 @@ mod tests {
         let stages = spec
             .effective_stages(FlowEntry::Implement {
                 prompt: "Tackle #1102".to_owned(),
+                pr: PrOpening::Draft,
             })
             .unwrap();
         assert_eq!(stages.len(), 3);
@@ -19333,12 +21247,9 @@ mod tests {
             panic!("expected combined review stage: {:?}", stages[1].kind);
         };
         assert_eq!(skills, &summary_skills);
-        assert_eq!(skills.primary().as_str(), "thermo-nuclear-review");
+        assert_eq!(skills.primary().as_str(), BUILTIN_CORRECTNESS_REVIEW);
         let extras: Vec<&str> = skills.extra().iter().map(SkillName::as_str).collect();
-        assert_eq!(
-            extras,
-            ["tigerstyle", "make-illegal-states-unrepresentable"]
-        );
+        assert_eq!(extras, [BUILTIN_STATE_INVARIANTS_REVIEW]);
         assert_eq!(stages[2].label.as_str(), "land");
     }
 
@@ -19431,7 +21342,7 @@ mod tests {
         dup_disk["stages"][0]["kind"]["Agent"]["ReviewSkill"]["extra_skills"]
             .as_array_mut()
             .unwrap()
-            .push(serde_json::json!("tigerstyle"));
+            .push(serde_json::json!(BUILTIN_STATE_INVARIANTS_REVIEW));
         assert!(
             serde_json::from_value::<FlowRun>(dup_disk).is_err(),
             "duplicate extra skill on disk fails deserialization"
@@ -19504,7 +21415,11 @@ mod tests {
             [FlowEffect::CheckReviewFix { .. }]
         ));
 
-        let finished = registry.handle(wt(7), FlowEvent::StagePostConditionsChecked(Ok(())), 0);
+        let finished = registry.handle(
+            wt(7),
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+            0,
+        );
         assert!(
             finished
                 .iter()
@@ -20048,6 +21963,7 @@ mod tests {
         let project = ProjectId::of(1).unwrap();
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -20065,7 +21981,13 @@ mod tests {
                 1000,
             )
             .unwrap();
-        assert_eq!(first, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
+        assert_eq!(
+            first,
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
+        );
 
         for id in 2..=9_u64 {
             let effects = registry
@@ -20145,7 +22067,10 @@ mod tests {
                     2000,
                 )
                 .unwrap(),
-            vec![FlowEffect::PushIfAhead { worktree: wt(1) }]
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
         );
         assert_eq!(
             solo_reg
@@ -20424,6 +22349,7 @@ mod tests {
         let mut cross_reg = FlowRegistry::default();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -20628,6 +22554,7 @@ mod tests {
         let project = ProjectId::of(1).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -20671,7 +22598,10 @@ mod tests {
         );
         assert_eq!(
             push_effects,
-            vec![FlowEffect::PushIfAhead { worktree: wt(2) }],
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: None,
+            }],
             "blocked WaitingPush must push unpushed local commits before WaitingPr pauses"
         );
 
@@ -20759,6 +22689,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "fix it".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -20803,6 +22734,7 @@ mod tests {
             FlowHarness::Antigravity,
             FlowEntry::Implement {
                 prompt: "fix it".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -20830,6 +22762,7 @@ mod tests {
             FlowHarness::Antigravity,
             FlowEntry::Implement {
                 prompt: "fix it".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -20858,6 +22791,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "fix it".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -20877,6 +22811,7 @@ mod tests {
             FlowHarness::Pi,
             FlowEntry::Implement {
                 prompt: "fix it".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -20941,6 +22876,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "fix issue".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -21023,7 +22959,10 @@ mod tests {
         assert_eq!(wait3.attempts(), 3);
         assert_eq!(wait3.retry_at_secs(), 1035);
 
-        let advance_effects = run.handle_at(FlowEvent::StagePostConditionsChecked(Ok(())), 1035);
+        let advance_effects = run.handle_at(
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+            1035,
+        );
         assert_eq!(run.network_wait(), None);
         assert_eq!(run.current_step().number(), 2);
         assert_eq!(run.current_stage().label.as_str(), "review");
@@ -21046,6 +22985,7 @@ mod tests {
     fn push_and_lease_push_wait_out_connection_failures_and_land_with_no_pause() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21059,7 +22999,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             start_effects,
-            vec![FlowEffect::PushIfAhead { worktree: wt(2) }]
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: None,
+            }]
         );
 
         let push_drop = "git push in /repo/feat: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.";
@@ -21078,7 +23021,10 @@ mod tests {
         assert_eq!(run.summary().badge, "1/1 waiting for network");
         assert_eq!(
             run.network_retry_effect(2005),
-            Some(FlowEffect::PushIfAhead { worktree: wt(2) })
+            Some(FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: None,
+            })
         );
 
         let after_push = run.handle_at(
@@ -21196,6 +23142,7 @@ mod tests {
     fn refused_key_stale_lease_and_rejected_push_pause_at_once() {
         let mut spec = FlowSpec::default_spec();
         spec.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21248,6 +23195,7 @@ mod tests {
             FlowHarness::ClaudeCode,
             FlowEntry::Implement {
                 prompt: "fix issue".to_owned(),
+                pr: PrOpening::Draft,
             },
         )
         .unwrap();
@@ -21317,7 +23265,10 @@ mod tests {
             }]
         );
         assert!(matches!(run.phase(), FlowPhase::CheckingStage(_)));
-        let advanced = run.handle_at(FlowEvent::StagePostConditionsChecked(Ok(())), now + 10);
+        let advanced = run.handle_at(
+            FlowEvent::StagePostConditionsChecked(Ok(StageGatePass::Clean)),
+            now + 10,
+        );
         assert_eq!(run.current_stage().label.as_str(), "review");
         assert!(matches!(
             advanced.as_slice(),
@@ -21336,6 +23287,7 @@ mod tests {
                 FlowHarness::ClaudeCode,
                 FlowEntry::Implement {
                     prompt: "fix issue".to_owned(),
+                    pr: PrOpening::Draft,
                 },
                 5000,
             )
@@ -21399,6 +23351,7 @@ mod tests {
         let project = ProjectId::of(7).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];
@@ -21414,7 +23367,13 @@ mod tests {
                 1000,
             )
             .unwrap();
-        assert_eq!(first, vec![FlowEffect::PushIfAhead { worktree: wt(1) }]);
+        assert_eq!(
+            first,
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            }]
+        );
 
         let second = registry
             .start_at(
@@ -21451,7 +23410,10 @@ mod tests {
         assert!(registry.get(wt(1)).unwrap().is_waiting_for_network());
         assert_eq!(
             registry.network_retry_effect(wt(1), 1007),
-            Some(FlowEffect::PushIfAhead { worktree: wt(1) })
+            Some(FlowEffect::PushIfAhead {
+                worktree: wt(1),
+                mark_ready: None,
+            })
         );
     }
 
@@ -21460,6 +23422,7 @@ mod tests {
         let project = ProjectId::of(9).unwrap();
         let mut land_only = FlowSpec::default_spec();
         land_only.stages = vec![StageSpec {
+            effort: None,
             label: "land".to_owned(),
             kind: StageKind::Land,
         }];

@@ -1,12 +1,15 @@
 use std::io;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::rows;
+use lune_protocol::said::Said;
 use luned::LocalWatch;
 use luned::log::{self, Process};
 use ratatui::layout::Rect;
@@ -109,6 +112,7 @@ impl Worktree {
                 view,
             },
             opens: self.folder.clone(),
+            need: None,
         }
     }
 }
@@ -163,6 +167,7 @@ impl Orchestrator {
                 view: Some(self.view.id),
             },
             opens: self.folder.clone(),
+            need: None,
         }
     }
 }
@@ -207,20 +212,67 @@ impl Item {
         }
     }
 
-    fn entry(&self) -> Entry {
+    fn entry(&self, enabled: bool) -> Entry {
         match self {
             Item::Orchestrator(orchestrator) => {
-                Entry::Pick(orchestrator.view.title(), orchestrator.going())
+                if enabled {
+                    Entry::Pick(orchestrator.view.title(), orchestrator.going())
+                } else {
+                    Entry::Line(orchestrator.view.title())
+                }
             }
-            Item::Worktree(worktree) => submenu(worktree),
+            Item::Worktree(worktree) => submenu(worktree, enabled),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    on: Machine,
+    id: NonZeroU32,
+    title: String,
+    orchestrator: Option<NeedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NeedView {
+    project: ProjectId,
+    worktree: WorktreeId,
+    view: ViewId,
+    folder: Option<PathBuf>,
+}
+
+impl Ask {
+    fn entry(&self) -> Entry {
+        let mut entries = Vec::with_capacity(2);
+        if let Some(view) = &self.orchestrator {
+            let go = Pick::Go {
+                going: Goes {
+                    on: self.on.clone(),
+                    project: view.project,
+                    worktree: view.worktree,
+                    view: Some(view.view),
+                },
+                opens: view.folder.clone(),
+                need: Some(self.id),
+            };
+            entries.push(SubEntry::Pick("Go to orchestrator".to_owned(), go));
+        }
+        entries.push(SubEntry::Pick(
+            "Mark done".to_owned(),
+            Pick::Done {
+                on: self.on.clone(),
+                id: self.id,
+            },
+        ));
+        Entry::Sub(self.title.clone(), entries)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shown {
     Reaching,
-    Reached { items: Vec<Item>, asks: Vec<String> },
+    Reached { items: Vec<Item>, asks: Vec<Ask> },
     Lost { why: String, items: Vec<Item> },
 }
 
@@ -228,28 +280,53 @@ fn waiting_in(items: &[Item]) -> usize {
     items.iter().map(Item::waiting).sum()
 }
 
-fn waiting_on(items: &[Item], asks: &[String]) -> usize {
+fn waiting_on(items: &[Item], asks: &[Ask]) -> usize {
     waiting_in(items) + asks.len()
 }
 
 #[must_use]
-pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
-    let far = host
-        .remotes
-        .iter()
-        .filter_map(|remote| match &remote.reached {
-            Some(luned::api::remote::Reached::Host(far)) => Some(far.needs.as_slice()),
-            _ => None,
-        });
-    std::iter::once(host.needs.as_slice())
-        .chain(far)
-        .flatten()
-        .map(|need| {
+pub fn asks_of(host: &luned::api::Host) -> Vec<Ask> {
+    let mut asks = asks_on(&Machine::Local, &host.needs, host.projects.as_ref());
+    let remotes = &host.remotes[..host.remotes.len().min(luned::HOSTS_MAX)];
+    for (remote, destination) in remotes.iter().zip(machines::named_once(remotes)) {
+        if let Some(luned::api::remote::Reached::Host(far)) = &remote.reached
+            && let Some(destination) = destination
+        {
+            let on = Machine::Remote(destination);
+            asks.extend(asks_on(&on, &far.needs, far.projects.as_ref()));
+        }
+    }
+    assert!(asks.len() <= (1 + remotes.len()) * luned::needs::OPEN_MAX);
+    asks
+}
+
+fn asks_on(
+    on: &Machine,
+    needs: &[luned::api::Need],
+    projects: Option<&luned::api::Projects>,
+) -> Vec<Ask> {
+    if needs.is_empty() {
+        return Vec::new();
+    }
+    let projects = match projects.and_then(|listed| listed.held.as_ref()) {
+        Some(luned::api::projects::Held::Kept(kept)) => rows::listed(&kept.projects)
+            .unwrap_or_else(|why| {
+                log::say(&format!("tray cannot locate orchestrators: {why}"));
+                Vec::new()
+            }),
+        Some(luned::api::projects::Held::Unkept(_)) | None => Vec::new(),
+    };
+    lune_protocol::needs::open(needs)
+        .map(|(id, need)| {
+            let machine = on
+                .destination()
+                .map_or_else(String::new, |name| format!("{name}: "));
             let said = format!(
-                "{} needs you: {} — do: {}",
+                "{machine}{} needs you: {} — do: {}",
                 need.project, need.what, need.action
             );
-            said.chars()
+            let title = said
+                .chars()
                 .map(|character| {
                     if character.is_control() {
                         ' '
@@ -257,7 +334,22 @@ pub fn asks_of(host: &luned::api::Host) -> Vec<String> {
                         character
                     }
                 })
-                .collect()
+                .collect();
+            let orchestrator = crate::projected::orchestrator(&projects, &need.project).map(
+                |(project, worktree, view)| NeedView {
+                    project: project.id,
+                    worktree: worktree.id,
+                    view,
+                    folder: matches!(on, Machine::Local)
+                        .then(|| PathBuf::from(worktree.folder.as_str())),
+                },
+            );
+            Ask {
+                on: on.clone(),
+                id,
+                title,
+                orchestrator,
+            }
         })
         .collect()
 }
@@ -289,10 +381,21 @@ impl Shown {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     #[must_use]
     pub fn entries(&self) -> Vec<Entry> {
+        self.entries_with_error(None)
+    }
+
+    #[must_use]
+    pub fn entries_with_error(&self, error: Option<&Said>) -> Vec<Entry> {
         let mut entries = Vec::new();
-        let items = match self {
+        if let Some(message) = error {
+            entries.push(Entry::Line(format!("Error: {message}")));
+            entries.push(Entry::Pick("Clear error".to_owned(), Pick::ClearError));
+            entries.push(Entry::Gap);
+        }
+        let (items, enabled) = match self {
             Shown::Reaching => {
                 entries.push(Entry::Line("Reaching luned…".to_owned()));
                 entries.push(Entry::Gap);
@@ -301,35 +404,49 @@ impl Shown {
             }
             Shown::Lost { why, items } => {
                 entries.push(Entry::Line(format!("luned is not reached: {why}")));
+                entries.push(Entry::Pick("Retry connection".to_owned(), Pick::Retry));
                 if !items.is_empty() {
                     entries.push(Entry::Gap);
                 }
-                items.as_slice()
+                (items.as_slice(), false)
             }
             Shown::Reached { items, asks } => {
-                entries.extend(asks.iter().cloned().map(Entry::Line));
+                entries.extend(asks.iter().map(Ask::entry));
                 if !asks.is_empty() {
                     entries.push(Entry::Gap);
                 }
                 if items.is_empty() {
                     entries.push(Entry::Line("No worktree is open".to_owned()));
                 }
-                items.as_slice()
+                (items.as_slice(), true)
             }
         };
         let (first, rest): (Vec<_>, Vec<_>) = items.iter().partition(|item| item.needs_you());
-        entries.extend(first.iter().map(|item| item.entry()));
+        entries.extend(first.iter().map(|item| item.entry(enabled)));
         if !first.is_empty() && !rest.is_empty() {
             entries.push(Entry::Gap);
         }
-        entries.extend(rest.iter().map(|item| item.entry()));
+        entries.extend(rest.iter().map(|item| item.entry(enabled)));
         entries.push(Entry::Gap);
         entries.push(Entry::Pick("Quit the tray".to_owned(), Pick::Quit));
         entries
     }
 }
 
-fn submenu(worktree: &Worktree) -> Entry {
+fn submenu(worktree: &Worktree, enabled: bool) -> Entry {
+    if !enabled {
+        let mut entries = vec![DisabledSubEntry::Line(format!("Go to {}", worktree.name))];
+        if !worktree.views.is_empty() {
+            entries.push(DisabledSubEntry::Gap);
+        }
+        entries.extend(
+            worktree
+                .views
+                .iter()
+                .map(|view| DisabledSubEntry::Line(view.title())),
+        );
+        return Entry::DisabledSub(worktree.title(), entries);
+    }
     let mut entries = vec![SubEntry::Pick(
         format!("Go to {}", worktree.name),
         worktree.going(None),
@@ -351,6 +468,7 @@ pub enum Entry {
     Line(String),
     Pick(String, Pick),
     Sub(String, Vec<SubEntry>),
+    DisabledSub(String, Vec<DisabledSubEntry>),
     Gap,
 }
 
@@ -361,8 +479,24 @@ pub enum SubEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisabledSubEntry {
+    Line(String),
+    Gap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pick {
-    Go { going: Goes, opens: Option<PathBuf> },
+    Go {
+        going: Goes,
+        opens: Option<PathBuf>,
+        need: Option<NonZeroU32>,
+    },
+    Done {
+        on: Machine,
+        id: NonZeroU32,
+    },
+    Retry,
+    ClearError,
     Quit,
 }
 
@@ -371,7 +505,20 @@ impl Pick {
     #[must_use]
     pub fn key(&self) -> String {
         match self {
-            Pick::Go { going, .. } => going.said().trim_end().to_owned(),
+            Pick::Go { going, need, .. } => {
+                let route = going.said();
+                let route = route.trim_end();
+                match need {
+                    Some(id) => format!("need:{id}:{route}"),
+                    None => route.to_owned(),
+                }
+            }
+            Pick::Done { on, id } => match on {
+                Machine::Local => format!("done:local:{id}"),
+                Machine::Remote(destination) => format!("done:remote:{destination}:{id}"),
+            },
+            Pick::Retry => "retry".to_owned(),
+            Pick::ClearError => "clear-error".to_owned(),
             Pick::Quit => "quit".to_owned(),
         }
     }
@@ -500,10 +647,121 @@ enum Link {
     Lost(String),
 }
 
-fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
+type Feedback = Arc<dyn Fn(Option<Said>) + Send + Sync>;
+
+fn sanitize_error(message: &str) -> Option<Said> {
+    let cleaned: String = message
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    Said::new(cleaned.trim().to_owned())
+}
+
+fn report_error(feedback: &Feedback, message: &str) {
+    log::say(&format!("tray error: {message}"));
+    let sanitized = sanitize_error(message);
+    let notice = sanitized.as_deref().unwrap_or(message);
+    feedback(sanitized.clone());
+    crate::desktop::notify_tray_error("lune tray", notice);
+}
+
+struct Launched {
+    child: Option<Child>,
+    name: String,
+}
+
+impl Launched {
+    fn from_spec(
+        spec: &crate::terminal::LaunchSpec,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<Self, String> {
+        let mut command = Command::new(&spec.program);
+        configure(&mut command);
+        if let Some(cwd) = &spec.cwd {
+            command.current_dir(cwd);
+        }
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        for key in &spec.env_remove {
+            command.env_remove(key);
+        }
+        command.args(&spec.args);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                format!(
+                    "could not launch {}: {error}; check [tray].terminal in config.toml",
+                    spec.display_name
+                )
+            })?;
+        Ok(Self {
+            child: Some(child),
+            name: spec.display_name.clone(),
+        })
+    }
+
+    fn check_startup(&mut self) -> Result<(), String> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(());
+        };
+        match child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) if status.success() => {
+                self.child = None;
+                Ok(())
+            }
+            Ok(Some(status)) => {
+                self.child = None;
+                Err(format!(
+                    "{} exited with {status}; check [tray].terminal in config.toml",
+                    self.name
+                ))
+            }
+            Err(error) => {
+                self.child = None;
+                Err(format!("could not wait for {}: {error}", self.name))
+            }
+        }
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let name = self.name.clone();
+            thread::spawn(move || match child.wait() {
+                Ok(status) if status.success() => {}
+                Ok(status) => log::say(&format!("the tray's {name} exited with {status}")),
+                Err(error) => log::say(&format!("the tray could not wait for {name}: {error}")),
+            });
+        }
+    }
+}
+
+fn watch(
+    folder: PathBuf,
+    reconnect: crate::watch::Reconnect,
+    mut tell: impl FnMut(Shown) + Send + 'static,
+) {
+    let (events, heard) = crate::host::events();
+    let watch_guard = crate::watch::start_with_reconnect(
+        folder.clone(),
+        events.to_loop(),
+        LocalWatch::Stays,
+        reconnect,
+    );
     thread::spawn(move || {
-        let (events, heard) = crate::host::events();
-        let _watch = crate::watch::start(folder.clone(), events.to_loop(), LocalWatch::Stays);
+        let _watch = watch_guard;
         let news = News::within(&folder);
         let news_watched = news::watch(&news, events.to_loop());
         if let Err(why) = &news_watched {
@@ -519,7 +777,7 @@ fn watch(folder: PathBuf, mut tell: impl FnMut(Shown) + Send + 'static) {
             Moment::now(),
         );
         let mut link = Link::Reaching;
-        let mut asks: Vec<String> = Vec::new();
+        let mut asks: Vec<Ask> = Vec::new();
         let mut told: Option<Shown> = None;
         loop {
             let now = Moment::now();
@@ -571,25 +829,52 @@ fn go(
     folder: PathBuf,
     going: Goes,
     opens: Option<PathBuf>,
-    activate: fn(),
-    launch: fn(Option<&Path>) -> Result<(), String>,
+    activate: fn() -> Result<(), String>,
+    launch: fn(Option<&Path>) -> Result<Launched, String>,
+    feedback: Feedback,
 ) {
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,
         Err(busy) => {
-            log::say(&format!("the tray tells no lune where to go: {busy}"));
+            report_error(
+                &feedback,
+                &format!("the tray is busy: {busy}; try clicking again in a moment"),
+            );
             return;
         }
     };
     slot.run(move || match OPENING.tell(&folder, going) {
-        Ok(Told::Went) => activate(),
-        Ok(Told::Redirected) => {}
-        Ok(Told::Opens(opener)) => {
-            if let Err(why) = opened(&folder, opens.as_deref(), opener, launch) {
-                log::say(&format!("the tray opens no lune: {why}"));
-            }
+        Ok(Told::Went) => match activate() {
+            Ok(()) => feedback(None),
+            Err(why) => report_error(&feedback, &why),
+        },
+        Ok(Told::Redirected) => feedback(None),
+        Ok(Told::Opens(opener)) => match opened(&folder, opens.as_deref(), opener, launch) {
+            Ok(()) => feedback(None),
+            Err(why) => report_error(&feedback, &why),
+        },
+        Err(error) => report_error(&feedback, &format!("could not reach open lune: {error}")),
+    });
+}
+
+fn mark_done(folder: PathBuf, on: Machine, id: NonZeroU32, feedback: Feedback) {
+    let slot = match crate::jobs::try_slot() {
+        Ok(slot) => slot,
+        Err(busy) => {
+            report_error(
+                &feedback,
+                &format!("the tray is busy: {busy}; try clicking again in a moment"),
+            );
+            return;
         }
-        Err(error) => log::say(&format!("the tray tells no lune where to go: {error}")),
+    };
+    slot.run(move || {
+        let result = crate::reach::Luned::at(&folder, &on, crate::reach::ANSWER)
+            .and_then(|mut luned| luned.need_done(id));
+        match result {
+            Ok(()) => feedback(None),
+            Err(why) => report_error(&feedback, &format!("could not mark need {id} done: {why}")),
+        }
     });
 }
 
@@ -597,11 +882,13 @@ fn opened(
     folder: &Path,
     opens: Option<&Path>,
     mut opener: Opener<'static>,
-    launch: fn(Option<&Path>) -> Result<(), String>,
+    launch: fn(Option<&Path>) -> Result<Launched, String>,
 ) -> Result<(), String> {
-    launch(opens)?;
+    let mut launched = launch(opens)?;
+    launched.check_startup()?;
     for _ in 0..TRIES {
         thread::sleep(AGAIN);
+        launched.check_startup()?;
         let polled = opener
             .poll(folder)
             .map_err(|error| format!("the opened lune is not told: {error}"))?;
@@ -610,8 +897,9 @@ fn opened(
             Polled::Waiting(waiting) => opener = waiting,
         }
     }
+    launched.check_startup()?;
     Err(format!(
-        "the opened lune did not listen within {}s",
+        "lune did not listen within {}s after launch; check [tray].terminal in config.toml",
         OPENS_WITHIN.as_secs()
     ))
 }
@@ -1193,9 +1481,11 @@ mod mac {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitCode, Stdio};
+    use std::process::ExitCode;
+    use std::sync::Arc;
 
     use dispatch2::DispatchQueue;
+    use lune_protocol::said::Said;
     use luned::log;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -1204,13 +1494,21 @@ mod mac {
     };
     use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-    use super::{Due, Entry, ICON_PIXELS, Latest, Pick, Shown, SubEntry};
-    use crate::desktop::TERMINAL;
+    use super::{
+        DisabledSubEntry, Due, Entry, Feedback, ICON_PIXELS, Latest, Launched, Pick, Shown,
+        SubEntry,
+    };
+    use crate::desktop;
+    use crate::terminal;
+    use crate::watch::Reconnect;
 
     struct Bar {
         tray: TrayIcon,
         picks: HashMap<MenuId, Pick>,
         folder: PathBuf,
+        shown: Shown,
+        error: Option<Said>,
+        reconnect: Reconnect,
     }
 
     thread_local! {
@@ -1218,6 +1516,7 @@ mod mac {
     }
 
     static SHOWN: Latest<Shown> = Latest::new();
+    static ERROR: Latest<Option<Said>> = Latest::new();
 
     pub fn run(folder: &Path) -> ExitCode {
         let Some(main) = MainThreadMarker::new() else {
@@ -1228,24 +1527,26 @@ mod mac {
         let app = NSApplication::sharedApplication(main);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let at = folder.to_owned();
+        let reconnect = Reconnect::new();
         DispatchQueue::main().exec_async(move || {
-            if let Err(why) = put(at) {
+            if let Err(why) = put(at.clone(), reconnect.clone()) {
                 eprintln!("lune: the tray: {why}");
                 std::process::exit(1);
             }
+            super::watch(at, reconnect, tell);
         });
         MenuEvent::set_event_handler(Some(|event: MenuEvent| {
             DispatchQueue::main().exec_async(move || picked(&event.id));
         }));
-        super::watch(folder.to_owned(), tell);
         app.run();
         ExitCode::SUCCESS
     }
 
-    fn put(folder: PathBuf) -> Result<(), String> {
+    fn put(folder: PathBuf, reconnect: Reconnect) -> Result<(), String> {
         let icon = Icon::from_rgba(super::moon(), ICON_PIXELS, ICON_PIXELS)
             .map_err(|error| error.to_string())?;
-        let (menu, picks) = menu_of(&Shown::reaching().entries())?;
+        let shown = Shown::reaching();
+        let (menu, picks) = menu_of(&shown.entries())?;
         let tray = TrayIconBuilder::new()
             .with_icon_templated(icon)
             .with_tooltip("lune")
@@ -1258,6 +1559,9 @@ mod mac {
                 tray,
                 picks,
                 folder,
+                shown,
+                error: None,
+                reconnect,
             });
         });
         Ok(())
@@ -1269,30 +1573,73 @@ mod mac {
         }
     }
 
+    fn tell_error(error: Option<Said>) {
+        if let Some(due) = ERROR.put(error) {
+            DispatchQueue::main().exec_async(move || show_error(due));
+        }
+    }
+
+    fn refresh_menu(bar: &mut Bar) {
+        match menu_of(&bar.shown.entries_with_error(bar.error.as_ref())) {
+            Ok((menu, picks)) => {
+                bar.tray.set_menu(Some(Box::new(menu)));
+                bar.picks = picks;
+            }
+            Err(why) => log::say(&format!("the tray's menu: {why}")),
+        }
+        bar.tray.set_title(bar.shown.title());
+    }
+
     fn show(due: Due) {
         let shown = SHOWN.take(due);
         BAR.with_borrow_mut(|bar| {
             let bar = bar.as_mut().expect("the bar is put before the first show");
-            match menu_of(&shown.entries()) {
-                Ok((menu, picks)) => {
-                    bar.tray.set_menu(Some(Box::new(menu)));
-                    bar.picks = picks;
-                }
-                Err(why) => log::say(&format!("the tray's menu: {why}")),
-            }
-            bar.tray.set_title(shown.title());
+            bar.shown = shown;
+            refresh_menu(bar);
+        });
+    }
+
+    fn show_error(due: Due) {
+        let error = ERROR.take(due);
+        BAR.with_borrow_mut(|bar| {
+            let bar = bar
+                .as_mut()
+                .expect("the bar is put before an error is shown");
+            bar.error = error;
+            refresh_menu(bar);
         });
     }
 
     fn picked(id: &MenuId) {
-        let (pick, folder) = BAR.with_borrow(|bar| {
+        let (pick, folder, reconnect) = BAR.with_borrow(|bar| {
             let bar = bar
                 .as_ref()
                 .expect("the bar is put before its menu is clicked");
-            (bar.picks.get(id).cloned(), bar.folder.clone())
+            (
+                bar.picks.get(id).cloned(),
+                bar.folder.clone(),
+                bar.reconnect.clone(),
+            )
         });
         match pick {
-            Some(Pick::Go { going, opens }) => super::go(folder, going, opens, activate, open),
+            Some(Pick::Go { going, opens, .. }) => {
+                let feedback: Feedback = Arc::new(tell_error);
+                super::go(folder, going, opens, activate, open, feedback);
+            }
+            Some(Pick::Done { on, id }) => {
+                let feedback: Feedback = Arc::new(tell_error);
+                super::mark_done(folder, on, id, feedback);
+            }
+            Some(Pick::Retry) => reconnect.now(),
+            Some(Pick::ClearError) => {
+                BAR.with_borrow_mut(|bar| {
+                    let bar = bar
+                        .as_mut()
+                        .expect("the bar is put before clear error is clicked");
+                    bar.error = None;
+                    refresh_menu(bar);
+                });
+            }
             Some(Pick::Quit) => quit(),
             None => log::say(&format!("the tray's menu holds no {:?}", id.as_ref())),
         }
@@ -1311,6 +1658,7 @@ mod mac {
                 Entry::Line(text) => Box::new(MenuItem::new(text, false, None)),
                 Entry::Pick(text, pick) => Box::new(pick_item(text, pick, &mut picks)),
                 Entry::Sub(text, inside) => Box::new(submenu_of(text, inside, &mut picks)?),
+                Entry::DisabledSub(text, inside) => Box::new(disabled_submenu_of(text, inside)?),
                 Entry::Gap => Box::new(PredefinedMenuItem::separator()),
             };
             menu.append(item.as_ref())
@@ -1335,6 +1683,18 @@ mod mac {
         Ok(submenu)
     }
 
+    fn disabled_submenu_of(text: &str, entries: &[DisabledSubEntry]) -> Result<Submenu, String> {
+        let submenu = Submenu::new(text, false);
+        for entry in entries {
+            let appended = match entry {
+                DisabledSubEntry::Line(text) => submenu.append(&MenuItem::new(text, false, None)),
+                DisabledSubEntry::Gap => submenu.append(&PredefinedMenuItem::separator()),
+            };
+            appended.map_err(|error| error.to_string())?;
+        }
+        Ok(submenu)
+    }
+
     fn pick_item(text: &str, pick: &Pick, picks: &mut HashMap<MenuId, Pick>) -> MenuItem {
         let item = MenuItem::with_id(pick.key(), text, true, None);
         let replaced = picks.insert(item.id().clone(), pick.clone());
@@ -1345,37 +1705,22 @@ mod mac {
         item
     }
 
-    fn activate() {
-        if let Err(why) = ran(Command::new("open").args(["-b", TERMINAL])) {
-            log::say(&format!("the tray brings no terminal forward: {why}"));
-        }
+    fn activate() -> Result<(), String> {
+        desktop::raise_window(None)
     }
 
-    fn open(folder: Option<&Path>) -> Result<(), String> {
+    fn open(folder: Option<&Path>) -> Result<Launched, String> {
         let lune = std::env::current_exe().map_err(|error| error.to_string())?;
-        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
-        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
-        let mut open = Command::new("open");
-        open.args(["-n", "-b", TERMINAL, "--args"]);
-        if let Some(folder) = folder {
-            open.arg(format!("--working-directory={}", folder.display()));
-        }
-        open.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
-        ran(&mut open)
-    }
-
-    fn ran(command: &mut Command) -> Result<(), String> {
-        let status = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| format!("open: {error}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("open {status}"))
-        }
+        assert!(
+            !lune.as_os_str().is_empty(),
+            "current_exe must be non-empty"
+        );
+        let shell = std::env::var_os("SHELL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        assert!(!shell.is_empty(), "shell path must be non-empty");
+        let spec = terminal::launch_spec_for_current_env(&lune, &shell, folder)?;
+        Launched::from_spec(&spec, |_| {})
     }
 }
 
@@ -1383,35 +1728,60 @@ mod mac {
 mod linux {
     use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitCode, Stdio};
+    use std::process::ExitCode;
     use std::sync::Arc;
-    use std::thread;
 
     use ksni::menu::{StandardItem, SubMenu};
     use ksni::{Icon, MenuItem, OfflineReason, Status, Tray, TrayMethods as _};
+    use lune_protocol::said::Said;
     use luned::log;
 
     use super::pixmap;
-    use super::{Badge, Entry, Pick, Shown, SubEntry, dbusmenu_label, waiting_on};
+    use super::{
+        Badge, DisabledSubEntry, Entry, Feedback, Launched, Pick, Shown, SubEntry, dbusmenu_label,
+        waiting_on,
+    };
     use crate::desktop;
-
-    const TERMINAL: &str = "ghostty";
+    use crate::terminal;
+    use crate::watch::Reconnect;
 
     mod signal {
         use std::sync::{Arc, Mutex};
 
+        use lune_protocol::said::Said;
         use tokio::sync::Notify;
 
         use super::super::{Shown, UNPOISONED};
 
-        enum Pending {
-            Idle,
-            Show(Shown),
-            Quit,
+        enum ErrorUpdate {
+            Unchanged,
+            Clear,
+            Set(Said),
+        }
+
+        impl ErrorUpdate {
+            const fn is_pending(&self) -> bool {
+                !matches!(self, Self::Unchanged)
+            }
+
+            fn take_action(&mut self) -> Option<Action> {
+                match std::mem::replace(self, Self::Unchanged) {
+                    Self::Unchanged => None,
+                    Self::Clear => Some(Action::Error(None)),
+                    Self::Set(message) => Some(Action::Error(Some(message))),
+                }
+            }
+        }
+
+        struct Pending {
+            shown: Option<Shown>,
+            error: ErrorUpdate,
+            quit: bool,
         }
 
         pub(super) enum Action {
             Show(Shown),
+            Error(Option<Said>),
             Quit,
         }
 
@@ -1423,10 +1793,17 @@ mod linux {
         #[derive(Clone)]
         pub(super) struct QuitHandle(Arc<Signal>);
 
+        #[derive(Clone)]
+        pub(super) struct ErrorHandle(Arc<Signal>);
+
         impl Signal {
             pub(super) fn new() -> Arc<Self> {
                 Arc::new(Self {
-                    pending: Mutex::new(Pending::Idle),
+                    pending: Mutex::new(Pending {
+                        shown: None,
+                        error: ErrorUpdate::Unchanged,
+                        quit: false,
+                    }),
                     notify: Notify::new(),
                 })
             }
@@ -1435,16 +1812,36 @@ mod linux {
                 QuitHandle(Arc::clone(self))
             }
 
+            pub(super) fn error_handle(self: &Arc<Self>) -> ErrorHandle {
+                ErrorHandle(Arc::clone(self))
+            }
+
             pub(super) fn put(&self, shown: Shown) {
                 let mut slot = self.pending.lock().expect(UNPOISONED);
-                match &mut *slot {
-                    Pending::Idle => {
-                        *slot = Pending::Show(shown);
-                        drop(slot);
-                        self.notify.notify_one();
-                    }
-                    Pending::Show(waiting) => *waiting = shown,
-                    Pending::Quit => {}
+                if slot.quit {
+                    return;
+                }
+                let wake = slot.shown.is_none() && !slot.error.is_pending();
+                slot.shown = Some(shown);
+                drop(slot);
+                if wake {
+                    self.notify.notify_one();
+                }
+            }
+
+            pub(super) fn put_error(&self, error: Option<Said>) {
+                let mut slot = self.pending.lock().expect(UNPOISONED);
+                if slot.quit {
+                    return;
+                }
+                let wake = slot.shown.is_none() && !slot.error.is_pending();
+                slot.error = match error {
+                    Some(message) => ErrorUpdate::Set(message),
+                    None => ErrorUpdate::Clear,
+                };
+                drop(slot);
+                if wake {
+                    self.notify.notify_one();
                 }
             }
 
@@ -1452,13 +1849,14 @@ mod linux {
                 loop {
                     {
                         let mut slot = self.pending.lock().expect(UNPOISONED);
-                        match std::mem::replace(&mut *slot, Pending::Idle) {
-                            Pending::Idle => {}
-                            Pending::Show(shown) => return Action::Show(shown),
-                            Pending::Quit => {
-                                *slot = Pending::Quit;
-                                return Action::Quit;
-                            }
+                        if slot.quit {
+                            return Action::Quit;
+                        }
+                        if let Some(shown) = slot.shown.take() {
+                            return Action::Show(shown);
+                        }
+                        if let Some(action) = slot.error.take_action() {
+                            return action;
                         }
                     }
                     self.notify.notified().await;
@@ -1469,23 +1867,33 @@ mod linux {
         impl QuitHandle {
             pub(super) fn quit(&self) {
                 let mut slot = self.0.pending.lock().expect(UNPOISONED);
-                if !matches!(*slot, Pending::Quit) {
-                    *slot = Pending::Quit;
+                if !slot.quit {
+                    slot.quit = true;
+                    slot.shown = None;
+                    slot.error = ErrorUpdate::Unchanged;
                     drop(slot);
                     self.0.notify.notify_one();
                 }
+            }
+        }
+
+        impl ErrorHandle {
+            pub(super) fn set(&self, error: Option<Said>) {
+                self.0.put_error(error);
             }
         }
     }
 
     mod presented {
         use ksni::Icon;
+        use lune_protocol::said::Said;
 
-        use super::super::{Badge, Shown};
+        use super::super::{Badge, Entry, Shown};
         use super::icon_of;
 
         pub(super) struct Presented {
             shown: Shown,
+            error: Option<Said>,
             badge: Badge,
             icon: Icon,
         }
@@ -1494,7 +1902,12 @@ mod linux {
             pub(super) fn new(shown: Shown) -> Self {
                 let badge = shown.badge();
                 let icon = icon_of(badge);
-                Self { shown, badge, icon }
+                Self {
+                    shown,
+                    error: None,
+                    badge,
+                    icon,
+                }
             }
 
             pub(super) fn update(&mut self, shown: Shown) {
@@ -1506,8 +1919,16 @@ mod linux {
                 self.shown = shown;
             }
 
+            pub(super) fn update_error(&mut self, error: Option<Said>) {
+                self.error = error;
+            }
+
             pub(super) fn shown(&self) -> &Shown {
                 &self.shown
+            }
+
+            pub(super) fn entries(&self) -> Vec<Entry> {
+                self.shown.entries_with_error(self.error.as_ref())
             }
 
             pub(super) const fn badge(&self) -> Badge {
@@ -1521,20 +1942,30 @@ mod linux {
     }
 
     use presented::Presented;
-    use signal::{Action, QuitHandle, Signal};
+    use signal::{Action, ErrorHandle, QuitHandle, Signal};
 
     struct LuneTray {
         presented: Presented,
         folder: PathBuf,
         quit: QuitHandle,
+        error: ErrorHandle,
+        reconnect: Reconnect,
     }
 
     impl LuneTray {
-        fn new(shown: Shown, folder: PathBuf, quit: QuitHandle) -> Self {
+        fn new(
+            shown: Shown,
+            folder: PathBuf,
+            quit: QuitHandle,
+            error: ErrorHandle,
+            reconnect: Reconnect,
+        ) -> Self {
             Self {
                 presented: Presented::new(shown),
                 folder,
                 quit,
+                error,
+                reconnect,
             }
         }
 
@@ -1542,10 +1973,26 @@ mod linux {
             self.presented.update(shown);
         }
 
-        fn pick(&self, pick: Pick) {
+        fn update_error(&mut self, error: Option<Said>) {
+            self.presented.update_error(error);
+        }
+
+        fn pick(&mut self, pick: Pick) {
             match pick {
-                Pick::Go { going, opens } => {
-                    super::go(self.folder.clone(), going, opens, || {}, open);
+                Pick::Go { going, opens, .. } => {
+                    let error = self.error.clone();
+                    let feedback: Feedback = Arc::new(move |message| error.set(message));
+                    super::go(self.folder.clone(), going, opens, || Ok(()), open, feedback);
+                }
+                Pick::Done { on, id } => {
+                    let error = self.error.clone();
+                    let feedback: Feedback = Arc::new(move |message| error.set(message));
+                    super::mark_done(self.folder.clone(), on, id, feedback);
+                }
+                Pick::Retry => self.reconnect.now(),
+                Pick::ClearError => {
+                    self.presented.update_error(None);
+                    self.error.set(None);
                 }
                 Pick::Quit => self.quit.quit(),
             }
@@ -1591,14 +2038,21 @@ mod linux {
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
-            menu_items(&self.presented.shown().entries())
+            menu_items(&self.presented.entries())
         }
     }
 
     pub fn run(folder: &Path) -> ExitCode {
         super::start_logging();
         let signal = Signal::new();
-        let tray = LuneTray::new(Shown::reaching(), folder.to_owned(), signal.quit_handle());
+        let reconnect = Reconnect::new();
+        let tray = LuneTray::new(
+            Shown::reaching(),
+            folder.to_owned(),
+            signal.quit_handle(),
+            signal.error_handle(),
+            reconnect.clone(),
+        );
         luned::tasks::shared().block_on(async move {
             let handle = match tray.assume_sni_available(true).spawn().await {
                 Ok(handle) => handle,
@@ -1609,7 +2063,7 @@ mod linux {
                 }
             };
             let signal_for_watch = Arc::clone(&signal);
-            super::watch(folder.to_owned(), move |shown| {
+            super::watch(folder.to_owned(), reconnect, move |shown| {
                 signal_for_watch.put(shown);
             });
             loop {
@@ -1617,6 +2071,17 @@ mod linux {
                     Action::Show(shown) => {
                         if handle
                             .update(move |tray| tray.update_shown(shown))
+                            .await
+                            .is_none()
+                        {
+                            log::say("the tray service stopped");
+                            eprintln!("lune: the tray service stopped");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Action::Error(error) => {
+                        if handle
+                            .update(move |tray| tray.update_error(error))
                             .await
                             .is_none()
                         {
@@ -1671,6 +2136,14 @@ mod linux {
                 ..Default::default()
             }
             .into(),
+            Entry::DisabledSub(text, inside) => SubMenu {
+                label: dbusmenu_label(text),
+                enabled: false,
+                visible: true,
+                submenu: inside.iter().map(disabled_sub_entry_item).collect(),
+                ..Default::default()
+            }
+            .into(),
             Entry::Gap => MenuItem::Separator,
         }
     }
@@ -1679,6 +2152,19 @@ mod linux {
         match entry {
             SubEntry::Pick(text, pick) => pick_item(text, pick),
             SubEntry::Gap => MenuItem::Separator,
+        }
+    }
+
+    fn disabled_sub_entry_item(entry: &DisabledSubEntry) -> MenuItem<LuneTray> {
+        match entry {
+            DisabledSubEntry::Line(text) => StandardItem {
+                label: dbusmenu_label(text),
+                enabled: false,
+                visible: true,
+                ..Default::default()
+            }
+            .into(),
+            DisabledSubEntry::Gap => MenuItem::Separator,
         }
     }
 
@@ -1694,7 +2180,7 @@ mod linux {
         .into()
     }
 
-    fn open(folder: Option<&Path>) -> Result<(), String> {
+    fn open(folder: Option<&Path>) -> Result<Launched, String> {
         let lune = std::env::current_exe().map_err(|error| error.to_string())?;
         assert!(
             !lune.as_os_str().is_empty(),
@@ -1704,30 +2190,21 @@ mod linux {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "/bin/sh".into());
         assert!(!shell.is_empty(), "shell path must be non-empty");
-        let quoted = format!("exec '{}'", lune.to_string_lossy().replace('\'', r"'\''"));
-        let mut command = Command::new(TERMINAL);
-        if let Some(display) = desktop::wayland_display() {
-            command.env(desktop::WAYLAND_DISPLAY, display);
-        }
-        if let Some(signature) = desktop::hypr_signature() {
-            command.env(desktop::HYPRLAND_SIGNATURE, signature);
-        }
-        if let Some(folder) = folder {
-            command.arg(format!("--working-directory={}", folder.display()));
-        }
-        command.arg("-e").arg(shell).args(["-l", "-c", &quoted]);
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("{TERMINAL}: {error}"))?;
-        thread::spawn(move || match child.wait() {
-            Ok(status) if status.success() => {}
-            Ok(status) => log::say(&format!("the tray's {TERMINAL} exited with {status}")),
-            Err(error) => log::say(&format!("the tray could not wait for {TERMINAL}: {error}")),
-        });
-        Ok(())
+        let spec = terminal::launch_spec_for_current_env(&lune, &shell, folder)?;
+        Launched::from_spec(&spec, |command| {
+            if let Some(display) = desktop::wayland_display() {
+                command.env(desktop::WAYLAND_DISPLAY, display);
+            }
+            if let Some(signature) = desktop::hypr_signature() {
+                command.env(desktop::HYPRLAND_SIGNATURE, signature);
+            }
+            if let Some(socket) = desktop::sway_socket() {
+                command.env(desktop::SWAY_SOCKET, socket);
+            }
+            if let Some(socket) = desktop::niri_socket() {
+                command.env(desktop::NIRI_SOCKET, socket);
+            }
+        })
     }
 
     #[cfg(test)]
@@ -1736,7 +2213,13 @@ mod linux {
 
         fn sample_tray(shown: Shown) -> LuneTray {
             let signal = Signal::new();
-            LuneTray::new(shown, PathBuf::from("/tmp"), signal.quit_handle())
+            LuneTray::new(
+                shown,
+                PathBuf::from("/tmp"),
+                signal.quit_handle(),
+                signal.error_handle(),
+                Reconnect::new(),
+            )
         }
 
         fn icon_bytes(icons: &[Icon]) -> (i32, i32, &[u8]) {
@@ -1806,10 +2289,12 @@ mod linux {
                     Action::Show(Shown::Reached { .. })
                 ));
 
-                let tray = LuneTray::new(
+                let mut tray = LuneTray::new(
                     Shown::reaching(),
                     PathBuf::from("/tmp"),
                     signal.quit_handle(),
+                    signal.error_handle(),
+                    Reconnect::new(),
                 );
                 signal.put(Shown::Reached {
                     items: Vec::new(),
@@ -1884,6 +2369,79 @@ mod linux {
             assert_eq!(note.label, "Reaching luned…");
             assert!(!note.enabled);
         }
+
+        #[test]
+        fn lost_state_disables_stale_submenus_and_exposes_retry_and_error_clear() {
+            let mut tray = sample_tray(Shown::Lost {
+                why: "connection refused".to_owned(),
+                items: vec![super::super::Item::Worktree(super::super::Worktree {
+                    on: crate::machines::Machine::Local,
+                    project: lune_domain::projects::ProjectId::of(1).expect("a project id"),
+                    id: lune_domain::projects::WorktreeId::of(2).expect("a worktree id"),
+                    name: "lune/main".to_owned(),
+                    badge: None,
+                    flow: None,
+                    waiting: 0,
+                    needs_you: false,
+                    folder: None,
+                    views: vec![super::super::View {
+                        id: lune_domain::projects::ViewId::of(5).expect("a view id"),
+                        mark: None,
+                        new: false,
+                        label: "shell".to_owned(),
+                        age: None,
+                    }],
+                })],
+            });
+            tray.update_error(super::super::sanitize_error("no supported terminal found"));
+            let items = tray.menu();
+            let MenuItem::Standard(err_line) = &items[0] else {
+                panic!("first item should be transient error line");
+            };
+            assert_eq!(err_line.label, "Error: no supported terminal found");
+            assert!(!err_line.enabled);
+
+            let MenuItem::Standard(clear) = &items[1] else {
+                panic!("second item should be Clear error");
+            };
+            assert_eq!(clear.label, "Clear error");
+            assert!(clear.enabled);
+
+            assert!(matches!(items[2], MenuItem::Separator));
+
+            let MenuItem::Standard(lost_line) = &items[3] else {
+                panic!("lost reason line");
+            };
+            assert_eq!(lost_line.label, "luned is not reached: connection refused");
+            assert!(!lost_line.enabled);
+
+            let MenuItem::Standard(retry) = &items[4] else {
+                panic!("retry connection item");
+            };
+            assert_eq!(retry.label, "Retry connection");
+            assert!(retry.enabled);
+
+            assert!(matches!(items[5], MenuItem::Separator));
+
+            let MenuItem::SubMenu(stale_sub) = &items[6] else {
+                panic!("stale worktree submenu");
+            };
+            assert!(!stale_sub.enabled);
+            let MenuItem::Standard(stale_go) = &stale_sub.submenu[0] else {
+                panic!("stale go entry");
+            };
+            assert!(!stale_go.enabled);
+
+            tray.pick(Pick::ClearError);
+            let cleared = tray.menu();
+            let MenuItem::Standard(first_after_clear) = &cleared[0] else {
+                panic!("lost line should be first after clearing error");
+            };
+            assert_eq!(
+                first_after_clear.label,
+                "luned is not reached: connection refused"
+            );
+        }
     }
 }
 
@@ -1920,7 +2478,10 @@ mod tests {
         entries
             .iter()
             .map(|entry| match entry {
-                Entry::Line(text) | Entry::Pick(text, _) | Entry::Sub(text, _) => text.clone(),
+                Entry::Line(text)
+                | Entry::Pick(text, _)
+                | Entry::Sub(text, _)
+                | Entry::DisabledSub(text, _) => text.clone(),
                 Entry::Gap => "─".to_owned(),
             })
             .collect()
@@ -1979,7 +2540,7 @@ mod tests {
                         SubEntry::Gap => None,
                     }));
                 }
-                Entry::Line(_) | Entry::Gap => {}
+                Entry::Line(_) | Entry::DisabledSub(_, _) | Entry::Gap => {}
             }
         }
         keys
@@ -2094,13 +2655,18 @@ mod tests {
         );
         assert!(shown.badge().needs_attention());
 
-        let asked = "elo needs you: a login — do: gh auth login".to_owned();
+        let asked = Ask {
+            on: Machine::Local,
+            id: NonZeroU32::new(7).unwrap(),
+            title: "elo needs you: a login — do: gh auth login".to_owned(),
+            orchestrator: None,
+        };
         let shown = Shown::Reached {
             items: items.clone(),
             asks: vec![asked.clone()],
         };
         assert_eq!(shown.title().as_deref(), Some("4"), "an open need counts");
-        assert_eq!(titles(&shown.entries())[..2], [asked.as_str(), "─"]);
+        assert_eq!(titles(&shown.entries())[..2], [asked.title.as_str(), "─"]);
         let shown = Shown::Reached {
             items: Vec::new(),
             asks: vec![asked],
@@ -2317,5 +2883,304 @@ mod tests {
         assert_eq!(dbusmenu_label("issue_129"), "issue__129");
         assert_eq!(dbusmenu_label("plain"), "plain");
         assert_eq!(dbusmenu_label("a_b_c"), "a__b__c");
+    }
+
+    #[test]
+    fn shown_lost_renders_retry_and_disabled_stale_worktrees_without_picks() {
+        let shown = Shown::Lost {
+            why: "daemon down".to_owned(),
+            items: vec![Item::Worktree(worktree(
+                2,
+                "lune/main",
+                true,
+                vec![view(5, "●", "agent")],
+            ))],
+        };
+        let entries = shown.entries();
+        assert_eq!(
+            titles(&entries),
+            [
+                "luned is not reached: daemon down",
+                "Retry connection",
+                "─",
+                "●1  lune/main",
+                "─",
+                "Quit the tray"
+            ]
+        );
+        assert_eq!(
+            entries[1],
+            Entry::Pick("Retry connection".to_owned(), Pick::Retry)
+        );
+        let Entry::DisabledSub(_, inside) = &entries[3] else {
+            panic!("stale worktree must be a DisabledSub");
+        };
+        assert_eq!(
+            inside,
+            &[
+                DisabledSubEntry::Line("Go to lune/main".to_owned()),
+                DisabledSubEntry::Gap,
+                DisabledSubEntry::Line("● agent".to_owned()),
+            ]
+        );
+        assert_eq!(keys(&entries), ["retry", "quit"]);
+    }
+
+    #[test]
+    fn entries_with_error_prepends_sanitized_error_line_and_clear_action() {
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks: Vec::new(),
+        };
+        let sanitized = sanitize_error("  launch\nfailed\t ").expect("non-empty error");
+        assert_eq!(sanitized.as_str(), "launch failed");
+        assert_eq!(sanitize_error("  \n\t "), None);
+
+        let entries = shown.entries_with_error(Some(&sanitized));
+        assert_eq!(
+            titles(&entries),
+            [
+                "Error: launch failed",
+                "Clear error",
+                "─",
+                "No worktree is open",
+                "─",
+                "Quit the tray"
+            ]
+        );
+        assert_eq!(
+            entries[1],
+            Entry::Pick("Clear error".to_owned(), Pick::ClearError)
+        );
+        assert_eq!(keys(&entries), ["clear-error", "quit"]);
+    }
+
+    #[test]
+    fn asks_of_builds_orchestrator_and_mark_done_submenus_for_local_and_remote_needs() {
+        let project_orch = luned::api::Terminal {
+            id: 22,
+            folder: "/w/lune/main".to_owned(),
+            role: Some(luned::api::TerminalRole::ProjectOrchestrator.into()),
+            found: Some(luned::api::terminal::Found::Key(luned::api::TerminalKey {
+                id: 22,
+                made_at: Some(prost_types::Timestamp::default()),
+            })),
+            ..luned::api::Terminal::default()
+        };
+        let local_project = luned::api::Project {
+            id: 2,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(luned::api::project::Holds::Folder(luned::api::Worktree {
+                id: 20,
+                name: "main".to_owned(),
+                folder: "/w/lune/main".to_owned(),
+                seen: Some(luned::api::worktree::Seen::Unread(())),
+                terminals: vec![project_orch],
+                ..luned::api::Worktree::default()
+            })),
+            ..luned::api::Project::default()
+        };
+        let projects = Some(luned::api::Projects {
+            held: Some(luned::api::projects::Held::Kept(
+                luned::api::projects::Kept {
+                    projects: vec![local_project],
+                    version: None,
+                },
+            )),
+        });
+        let login = luned::api::Need {
+            id: 3,
+            project: "lune".to_owned(),
+            what: "token expired".to_owned(),
+            action: "gh auth login".to_owned(),
+            since: None,
+        };
+        let far_host = luned::api::remote::Host {
+            projects: projects.clone(),
+            needs: vec![
+                luned::api::Need {
+                    id: 5,
+                    project: "main".to_owned(),
+                    what: "disk full".to_owned(),
+                    action: "clean /tmp".to_owned(),
+                    since: None,
+                },
+                login.clone(),
+            ],
+            ..luned::api::remote::Host::default()
+        };
+        let host = luned::api::Host {
+            projects,
+            needs: vec![login],
+            remotes: vec![luned::api::Remote {
+                destination: "devbox".to_owned(),
+                reached: Some(luned::api::remote::Reached::Host(far_host)),
+            }],
+            ..luned::api::Host::default()
+        };
+
+        let asks = asks_of(&host);
+        assert_eq!(asks.len(), 3);
+        let shown = Shown::Reached {
+            items: Vec::new(),
+            asks,
+        };
+        assert_eq!(shown.title().as_deref(), Some("3"));
+        let entries = shown.entries();
+        let Entry::Sub(local_title, local_inside) = &entries[0] else {
+            panic!("local ask must be an enabled submenu");
+        };
+        assert_eq!(
+            local_title,
+            "lune needs you: token expired — do: gh auth login"
+        );
+        assert_eq!(local_inside.len(), 2);
+        assert_eq!(
+            local_inside[0],
+            SubEntry::Pick(
+                "Go to orchestrator".to_owned(),
+                Pick::Go {
+                    going: Goes {
+                        on: Machine::Local,
+                        project: ProjectId::of(2).expect("project id"),
+                        worktree: WorktreeId::of(20).expect("worktree id"),
+                        view: Some(ViewId::of(22).expect("view id")),
+                    },
+                    opens: Some(PathBuf::from("/w/lune/main")),
+                    need: NonZeroU32::new(3),
+                }
+            )
+        );
+        assert_eq!(
+            local_inside[1],
+            SubEntry::Pick(
+                "Mark done".to_owned(),
+                Pick::Done {
+                    on: Machine::Local,
+                    id: NonZeroU32::new(3).unwrap(),
+                }
+            )
+        );
+
+        let Entry::Sub(remote_title, remote_inside) = &entries[1] else {
+            panic!("remote ask must be an enabled submenu");
+        };
+        assert_eq!(
+            remote_title,
+            "devbox: main needs you: disk full — do: clean /tmp"
+        );
+        assert_eq!(
+            remote_inside,
+            &[SubEntry::Pick(
+                "Mark done".to_owned(),
+                Pick::Done {
+                    on: Machine::Remote("devbox".parse().expect("valid destination")),
+                    id: NonZeroU32::new(5).unwrap(),
+                }
+            )]
+        );
+        let Entry::Sub(_, linked) = &entries[2] else {
+            panic!("remote project need must be an enabled submenu");
+        };
+        let SubEntry::Pick(_, Pick::Go { going, opens, need }) = &linked[0] else {
+            panic!("remote project need must jump to its orchestrator");
+        };
+        assert_eq!(going.on, Machine::Remote("devbox".parse().unwrap()));
+        assert_eq!(going.view, ViewId::of(22));
+        assert_eq!(*opens, None);
+        assert_eq!(*need, NonZeroU32::new(3));
+        assert_ne!(
+            Pick::Done {
+                on: Machine::Local,
+                id: NonZeroU32::new(3).unwrap(),
+            }
+            .key(),
+            Pick::Done {
+                on: Machine::Remote("here".parse().expect("valid destination")),
+                id: NonZeroU32::new(3).unwrap(),
+            }
+            .key()
+        );
+    }
+
+    #[test]
+    fn needs_sharing_an_orchestrator_keep_distinct_menu_keys() {
+        let orchestrator = Orchestrator {
+            on: Machine::Local,
+            project: ProjectId::of(1).unwrap(),
+            worktree: WorktreeId::of(2).unwrap(),
+            view: view(3, "●", "Orchestrator"),
+            waiting: true,
+            folder: None,
+        };
+        let ask = |id| Ask {
+            on: Machine::Local,
+            id: NonZeroU32::new(id).unwrap(),
+            title: format!("request {id}"),
+            orchestrator: Some(NeedView {
+                project: orchestrator.project,
+                worktree: orchestrator.worktree,
+                view: orchestrator.view.id,
+                folder: None,
+            }),
+        };
+        let mut asks = vec![ask(1), ask(2)];
+        let first = keys(&[asks[0].entry()]);
+        asks.reverse();
+        let shown = Shown::Reached {
+            items: vec![Item::Orchestrator(orchestrator)],
+            asks,
+        };
+        let all = keys(&shown.entries());
+        assert_eq!(all.len(), 6);
+        assert_eq!(&all[2..4], first);
+        assert_eq!(
+            all.iter().collect::<std::collections::HashSet<_>>().len(),
+            all.len()
+        );
+    }
+
+    #[test]
+    fn opened_fails_fast_when_launched_terminal_exits_non_zero() {
+        fn launch_failing(_folder: Option<&Path>) -> Result<Launched, String> {
+            let spec = crate::terminal::LaunchSpec {
+                program: std::ffi::OsString::from("/bin/sh"),
+                args: vec![
+                    std::ffi::OsString::from("-c"),
+                    std::ffi::OsString::from("exit 7"),
+                ],
+                cwd: None,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                display_name: "broken-term".to_owned(),
+            };
+            Launched::from_spec(&spec, |_| {})
+        }
+
+        let folder = tempfile::tempdir().expect("tempdir");
+        let opening = Opening::new();
+        let Ok(Told::Opens(opener)) = opening.tell(folder.path(), goes(5)) else {
+            panic!("with no lune listening, a click opens one");
+        };
+        let began = lune_waits::Began::now();
+        let mut launched = launch_failing(None).expect("spawn failing shell");
+        let err = loop {
+            match launched.check_startup() {
+                Ok(()) => std::thread::yield_now(),
+                Err(why) => break why,
+            }
+            assert!(
+                began.lasted().is_under(lune_waits::OUTLASTING),
+                "failing process should exit promptly"
+            );
+        };
+        assert!(err.contains("broken-term"), "{err}");
+        assert!(err.contains("exited with"), "{err}");
+        drop(opener);
+        assert!(
+            matches!(opening.tell(folder.path(), goes(6)), Ok(Told::Opens(_))),
+            "dropping opener after failure frees the slot"
+        );
     }
 }

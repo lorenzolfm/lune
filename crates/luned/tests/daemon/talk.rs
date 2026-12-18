@@ -236,7 +236,6 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
     );
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: no"), "{said}");
-    assert!(said.contains("hands-free: no"), "{said}");
     let default_interrupt = if cfg!(target_os = "macos") {
         "interrupt reading: yes"
     } else {
@@ -247,11 +246,9 @@ fn talk_s_finished_answer_is_read_aloud_only_where_talk_speaks() {
     let talk_folder = folder(host.home.path());
     fs::create_dir_all(&talk_folder).unwrap();
     fs::write(talk_folder.join("speaks"), "").unwrap();
-    fs::write(talk_folder.join("hands-free"), "").unwrap();
     fs::write(talk_folder.join("interrupt"), "yes\n").unwrap();
     let said = String::from_utf8_lossy(&talk(&host, "--briefed").stdout).into_owned();
     assert!(said.contains("speaks answers: yes"), "{said}");
-    assert!(said.contains("hands-free: yes"), "{said}");
     assert!(said.contains("interrupt reading: yes"), "{said}");
     stop_hook(&host, &stop);
     assert_eq!(
@@ -453,9 +450,104 @@ fn phone_ask_tab_shares_the_exact_same_talk_session_as_desktop_talk() {
     }
 }
 
+fn schedule_brief_now(home: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::SystemTime;
+
+    let now_local = luned::talk::tz::local_now(SystemTime::now());
+    let brief_at = format!(
+        "{:02}:{:02}",
+        now_local.time.hour(),
+        now_local.time.minute()
+    );
+    let cfg_dir = home.join(".config/lune");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    fs::write(&cfg_path, format!("[talk]\nbrief_at = \"{brief_at}\"\n")).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn phone_retries_a_failed_preparation_only_on_request_and_keeps_the_saved_brief() {
+    use std::time::SystemTime;
+
+    use crate::host::folder_in;
+    use lune_phone::{Core, NonZeroDuration, waits};
+    use lune_waits::{PATIENCE, Patience};
+    use luned::talk::store::{PreparedBrief, save_brief};
+
+    let host = Host::new();
+    let home = host.home.path();
+    let talk_folder = luned::talk::Folder::at(folder(home));
+    let session = talk_folder.resolve_headless_session(|_| None).unwrap();
+    let saved = PreparedBrief {
+        session: session.session().clone(),
+        at: SystemTime::UNIX_EPOCH,
+        text: "Previous brief".to_owned(),
+    };
+    save_brief(talk_folder.root(), &saved).unwrap();
+    let claude = host.bin().join("claude");
+    script(
+        &claude,
+        r#"cat >/dev/null
+printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Try later\rdetails"}'
+exit 1"#,
+    );
+    schedule_brief_now(home);
+    let _daemon = start(host.vars()).unwrap();
+    let sock = folder_in(host.runtime.path()).unwrap().socket();
+    let core = Core::over_socket(
+        "here",
+        sock,
+        NonZeroDuration::new(PATIENCE).unwrap(),
+        waits::again,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fetch = || {
+        runtime
+            .block_on(Patience::begun().awaited("talk_brief", core.talk_brief(None)))
+            .unwrap()
+    };
+    let failed = eventually("phone receives the failed preparation", || {
+        let brief = fetch();
+        brief.error.is_some().then_some(brief)
+    });
+    assert_eq!(failed.error.as_deref(), Some("Try later"));
+    assert_eq!(failed.brief.as_deref(), Some(saved.text.as_str()));
+    assert_eq!(failed.briefed_at, Some(saved.at));
+    assert!(!failed.preparing);
+
+    script(
+        &claude,
+        &fake_claude_interactive_and_headless(home, "Recovered"),
+    );
+    assert_eq!(fetch(), failed);
+    let retry = || {
+        runtime
+            .block_on(Patience::begun().awaited("retry_talk_brief", core.retry_talk_brief(None)))
+            .unwrap()
+    };
+    let preparing = retry();
+    assert!(preparing.preparing);
+    assert_eq!(preparing.error, None);
+    assert_eq!(preparing.brief, failed.brief);
+    let recovered = eventually("a single retry prepares a new brief", || {
+        let brief = fetch();
+        (!brief.preparing).then_some(brief)
+    });
+    assert_eq!(recovered.error, None);
+    assert_eq!(recovered.brief.as_deref(), Some("Recovered"));
+    assert_eq!(recovered.session, failed.session);
+    assert_eq!(retry(), recovered);
+    assert!(!home.join("claude-ran-2").exists());
+}
+
 #[test]
 fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_desktop() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::SystemTime;
 
     use crate::host::folder_in;
@@ -469,18 +561,7 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
         &fake_claude_interactive_and_headless(&home, "Done: 3 PRs merged."),
     );
 
-    let now_local = luned::talk::tz::local_now(SystemTime::now());
-    let brief_at = format!(
-        "{:02}:{:02}",
-        now_local.time.hour(),
-        now_local.time.minute()
-    );
-    let cfg_dir = home.join(".config/lune");
-    fs::create_dir_all(&cfg_dir).unwrap();
-    let cfg_path = cfg_dir.join("config.toml");
-    fs::write(&cfg_path, format!("[talk]\nbrief_at = \"{brief_at}\"\n")).unwrap();
-    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
-
+    schedule_brief_now(&home);
     let _daemon = start(host.vars()).unwrap();
 
     let sock = folder_in(host.runtime.path()).unwrap().socket();
@@ -513,5 +594,233 @@ fn proactive_brief_prepares_at_configured_time_and_is_served_to_phone_and_deskto
     assert_eq!(
         opening.starts,
         luned::talk::Starts::Resumed(luned::talk::Session::parse(&session).unwrap())
+    );
+}
+
+fn configure_overnight(home: &Path, floor: u32) {
+    use std::time::SystemTime;
+    let hour = luned::talk::tz::local_now(SystemTime::now()).time.hour();
+    let (from, until) = if hour < 12 {
+        ("15:00", "14:00")
+    } else {
+        ("10:00", "09:00")
+    };
+    let cfg = home.join(".config/lune");
+    fs::create_dir_all(&cfg).unwrap();
+    fs::write(
+        cfg.join("config.toml"),
+        format!(
+            "[talk]\nqueue_from = \"{from}\"\nqueue_until = \"{until}\"\nqueue_free_gib = {floor}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn overnight_queue_holds_before_creating_a_worktree_when_below_the_disk_floor() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let home = host.home.path();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    configure_overnight(home, u32::MAX);
+    script(&host.bin().join("agy"), r#"touch "$HOME/agy-ran""#);
+    let output = answered(host.vars().command(&LUNE).args([
+        "talk",
+        "queue",
+        "add",
+        "--repo",
+        main.to_str().unwrap(),
+        "42",
+    ]));
+    assert!(output.status.success(), "{output:?}");
+    eventually("Talk holds before reading quota", || {
+        let state = fs::read_to_string(folder(home).join("ship-queue.json")).ok()?;
+        state.contains("disk below").then_some(())
+    });
+    assert!(!home.join("agy-ran").exists());
+    assert!(!clone.join("issue-42").exists());
+}
+
+fn overnight_agent(host: &Host) {
+    script(
+        &host.bin().join("agy"),
+        r#"if [ "$*" = 'usage --json' ]; then
+    echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.8,"reset_time":"2099-12-20T19:47:28Z"},{"id":"gemini-5h","remaining_fraction":0.4,"reset_time":"2099-12-18T11:34:12Z"}]}]}}}'
+    exit 0
+fi
+printf '%s\n' '{"event":"init","conversation_id":"conv-1177","init":{"cwd":"/w","permission_mode":"always-proceed"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-1177","status":"SUCCESS","response":"Done"}}'
+"#,
+    );
+}
+
+#[test]
+fn overnight_queue_refuses_a_clean_commit_made_while_held_across_a_restart() {
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let home = owned.host.home.path().to_owned();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    let filesystem = rustix::fs::statvfs(&main).unwrap();
+    if filesystem.f_bavail * filesystem.f_frsize < 21 << 30 {
+        return;
+    }
+    configure_overnight(&home, 1);
+    overnight_agent(&owned.host);
+    let url = "https://github.com/owner/repo/issues/42";
+    owned.host.gh.issue_stands(url, "OPEN");
+    owned.host.gh.fail("issue-42");
+    let output = answered(owned.host.vars().command(&LUNE).args([
+        "talk",
+        "queue",
+        "add",
+        "--repo",
+        main.to_str().unwrap(),
+        "42",
+    ]));
+    assert!(output.status.success(), "{output:?}");
+    let queue = folder(&home).join("ship-queue.json");
+    eventually("the order holds with its starting commit", || {
+        let state = fs::read_to_string(&queue).ok()?;
+        state.contains("\"head\"").then_some(())
+    });
+    owned.stop_daemon();
+    let dir = clone.join("issue-42");
+    crate::worktree::git(&dir, &["commit", "--allow-empty", "-m", "user work"]);
+    owned.host.gh.mend("issue-42");
+    owned.start_daemon();
+    eventually("Talk leaves the user's committed work alone", || {
+        let state = fs::read_to_string(&queue).ok()?;
+        state
+            .contains("expected an unchanged issue-42")
+            .then_some(())
+    });
+    assert!(
+        !crate::journal::journal(owned.host.vars(), &[])
+            .iter()
+            .any(|e| e["kind"] == "flow_started")
+    );
+}
+
+#[test]
+fn overnight_queue_starts_a_flow_leaves_closed_issues_and_briefs_from_the_journal() {
+    use crate::journal::journal;
+
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    let host = &owned.host;
+    let home = host.home.path();
+    let scratch = tempfile::tempdir().unwrap();
+    let (_, clone, main) = crate::flows::github_clone(&scratch.path().canonicalize().unwrap());
+    let repo = main.to_str().unwrap();
+    let url = "https://github.com/owner/repo/issues/42";
+    let closed = "https://github.com/owner/repo/issues/41";
+    host.gh.issue_stands(url, "OPEN");
+    host.gh.issue_stands(closed, "CLOSED");
+    let busy = "https://github.com/owner/repo/issues/40";
+    host.gh.issue_stands(busy, "OPEN");
+    let active = clone.join("issue-40");
+    crate::worktree::git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "issue-40",
+            active.to_str().unwrap(),
+        ],
+    );
+    let file = active.join("conflict.txt");
+    fs::write(&file, "unfinished").unwrap();
+    configure_overnight(home, 1);
+    overnight_agent(host);
+    let queue = |args: &[&str]| {
+        let output = answered(
+            host.vars()
+                .command(&LUNE)
+                .args(["talk", "queue"])
+                .args(args),
+        );
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let added = queue(&["add", "--repo", repo, "40", "41", "42", "42", "43"]);
+    assert_eq!(added.matches(url).count(), 1, "{added}");
+    assert!(!queue(&["remove", "https://github.com/owner/repo/issues/43"]).contains("issues/43"));
+    let stats = rustix::fs::statvfs(&main).unwrap();
+    if stats.f_bavail * stats.f_frsize < 21 << 30 {
+        eventually("Talk holds for disk before creating any worktree", || {
+            queue(&[]).contains("held: disk").then_some(())
+        });
+        assert!(!clone.join("issue-41").exists());
+        return;
+    }
+    lune_waits::eventually_or_stalled(
+        "Talk records a paused overnight flow",
+        || {
+            let log = fs::read_to_string(home.join(".local/state/lune/journal.jsonl")).ok()?;
+            log.lines()
+                .any(|line| line.contains("flow_paused") && line.contains(url))
+                .then_some(())
+        },
+        || format!("{}\n{:?}", queue(&[]), journal(host.vars(), &[])),
+    );
+    assert!(!clone.join("issue-41").exists());
+    assert!(clone.join("issue-42").is_dir());
+    let events = journal(host.vars(), &[]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "unfinished");
+    assert!(events.iter().any(|e| {
+        e["kind"] == "talk_queue"
+            && e["action"] == "needs you"
+            && e["issue"] == busy
+            && e["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("already exists locally"))
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "flow_resumed" && e["issue"] == url)
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().any(|e| e["kind"] == "talk_queue"
+            && e["action"] == "needs you"
+            && e["issue"] == closed)
+    );
+    assert!(events.iter().any(|e| e["kind"] == "talk_queue"
+        && e["action"] == "started"
+        && e["agent"] == "agy"
+        && e["issue"] == url));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "flow_started")
+            .count(),
+        1
+    );
+    assert!(queue(&[]).contains("needs you"));
+    let reply = "Done. Started 42. Needs you. 40 in use, 41 closed and 42 paused.";
+    let brief = format!(
+        "lune journal --json > \"$HOME/overnight-events\" || exit 1\n{}",
+        fake_claude_interactive_and_headless(home, reply)
+    );
+    script(&host.bin().join("claude"), &brief);
+    schedule_brief_now(home);
+    let prepared = eventually("the scheduled brief reads the overnight journal", || {
+        luned::talk::store::load_brief(&folder(home)).unwrap()
+    });
+    assert_eq!(prepared.text, reply);
+    let read = fs::read_to_string(home.join("overnight-events")).unwrap();
+    assert!(
+        read.contains(url)
+            && read.contains(closed)
+            && read.contains(busy)
+            && read.contains("flow_paused")
+            && read.contains("flow_resumed"),
+        "{read}"
     );
 }

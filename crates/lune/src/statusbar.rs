@@ -5,11 +5,12 @@ use std::time::{Duration, SystemTime};
 use lune_domain::flows::{FlowBadgeKind, FlowLabel, ReviewSkills, StepAt};
 use lune_protocol::forwards::Port;
 use lune_protocol::git::Changed;
-use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber, Verdict};
+use lune_protocol::github::{IssueNumber, IssueState, NameWithOwner, Others, PullNumber};
 use lune_protocol::linear::LinearIssuePage;
 use lune_protocol::telemetry::{
     AgentTelemetry, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
 };
+use luned::forwards::ForwardHealth;
 use luned::hardware::Use;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,8 +24,10 @@ use crate::agents;
 use crate::cadence::Cadence;
 use crate::hands_free;
 use crate::icons;
+use crate::indicators::{self, PullRequestState};
 use crate::menu;
 use crate::moonlight;
+use crate::notices::{Level, Notices};
 use crate::pull::{Link, PageLink};
 use crate::sidebar::{self, ACCENT, ERROR, LiveMark, SpinnerFrame};
 use crate::spots::Spots;
@@ -34,6 +37,7 @@ use crate::update;
 pub const ROWS: u16 = 1;
 
 const MOON: &str = "☾";
+const AWAY: &str = "☾ AWAY";
 const PILL_LEFT: &str = "\u{e0b6}";
 const PILL_RIGHT: &str = "\u{e0b4}";
 const NEW_DOT: &str = "•";
@@ -76,10 +80,7 @@ pub struct ProjectInfo {
 pub struct PullRequestInfo {
     pub number: PullNumber,
     pub link: Option<Link>,
-    pub colour: Color,
-    pub verdict: Option<Verdict>,
-    pub conflicting: bool,
-    pub stale: bool,
+    pub state: PullRequestState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,14 +95,6 @@ pub enum IssueSource {
 
 impl IssueSource {
     #[must_use]
-    pub fn label(&self) -> String {
-        match self {
-            IssueSource::GitHub { number, .. } => number.to_string(),
-            IssueSource::Linear(page) => page.key().to_string(),
-        }
-    }
-
-    #[must_use]
     pub fn link(&self) -> Option<PageLink> {
         match self {
             IssueSource::GitHub {
@@ -114,10 +107,12 @@ impl IssueSource {
     }
 
     #[must_use]
-    pub const fn colour(&self) -> Color {
+    pub fn span(&self) -> Span<'static> {
         match self {
-            IssueSource::GitHub { state, .. } => sidebar::issue_colour(*state),
-            IssueSource::Linear(_) => sidebar::LINEAR_ISSUE_COLOUR,
+            IssueSource::GitHub { number, state, .. } => {
+                indicators::github_issue_span(*number, *state)
+            }
+            IssueSource::Linear(page) => indicators::linear_issue_span(page.key().to_string()),
         }
     }
 }
@@ -130,18 +125,13 @@ pub struct IssueInfo {
 
 impl IssueInfo {
     #[must_use]
-    pub fn label(&self) -> String {
-        self.source.label()
-    }
-
-    #[must_use]
     pub fn link(&self) -> Option<PageLink> {
         self.source.link()
     }
 
     #[must_use]
-    pub const fn colour(&self) -> Color {
-        self.source.colour()
+    pub fn span(&self) -> Span<'static> {
+        self.source.span()
     }
 }
 
@@ -288,6 +278,41 @@ impl BarFocus {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardBadge {
+    pub port: Port,
+    pub health: ForwardHealth,
+}
+
+impl ForwardBadge {
+    #[must_use]
+    pub const fn new(port: Port, health: ForwardHealth) -> Self {
+        Self { port, health }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeInfo {
+    level: Level,
+    text: String,
+    more: usize,
+}
+
+impl NoticeInfo {
+    pub fn newest(notices: &Notices) -> Option<Self> {
+        let mut active = notices.toasts();
+        let newest = active.next()?;
+        let text = newest.text().replace(char::is_control, " ");
+        assert!(text.len() <= crate::notices::TEXT_MAX);
+        assert!(active.len() < crate::notices::TOASTS_MAX);
+        Some(Self {
+            level: newest.level(),
+            text,
+            more: active.len(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub focus: BarFocus,
@@ -295,9 +320,10 @@ pub struct Snapshot {
     pub tallies: CollapsedTallies,
     pub machine: Option<String>,
     pub hardware: Option<Use>,
-    pub forwards: Vec<Port>,
+    pub forwards: Vec<ForwardBadge>,
     pub update: Option<update::Mark>,
     pub talk: Option<hands_free::Mark>,
+    pub notice: Option<NoticeInfo>,
     pub project: Option<ProjectInfo>,
     pub worktree: Option<WorktreeInfo>,
     pub view: Option<ViewInfo>,
@@ -420,6 +446,10 @@ impl FitTier {
     const fn show_forwards(self) -> bool {
         (self as u8) <= (Self::NoProject as u8)
     }
+
+    const fn show_talk_word(self) -> bool {
+        (self as u8) <= (Self::NoContext as u8)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -476,8 +506,10 @@ const _: () = {
         index += 1;
     }
     assert!(FitTier::NoContext.show_lock_hint());
+    assert!(FitTier::NoContext.show_talk_word());
     assert!(!FitTier::NoContext.show_context());
     assert!(!FitTier::Minimal.show_lock_hint());
+    assert!(!FitTier::Minimal.show_talk_word());
     assert!(!FitTier::Minimal.show_issue());
     assert!(!FitTier::Minimal.show_view());
 };
@@ -553,6 +585,14 @@ struct Built {
 }
 
 impl Built {
+    fn notice_gap(&self) -> usize {
+        if self.right_width > 0 {
+            SEP.width()
+        } else {
+            usize::from(self.left_width > 0)
+        }
+    }
+
     fn needed_width(&self) -> usize {
         if self.left_width > 0 && self.right_width > 0 {
             self.left_width + 1 + self.right_width
@@ -592,13 +632,19 @@ pub fn draw(
 
     let built = fit(snapshot, inner, spinner_frame, wall);
     if built.needed_width() > inner {
-        let minimal = cut(MOON, inner);
+        let minimal = match snapshot.away {
+            false => MOON,
+            true if width >= AWAY.width() => AWAY,
+            true if width >= "AWAY".width() => "AWAY",
+            true => "!",
+        };
+        let pad = pad.min(width - minimal.width());
         let style = luneta_style(snapshot);
         buffer.set_stringn(
             area.x + u16::try_from(pad).unwrap_or(0),
             area.y,
             minimal,
-            inner,
+            width - pad,
             style,
         );
         return (Spots::default(), Cadence::default());
@@ -651,10 +697,46 @@ pub fn draw(
 }
 
 fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: SystemTime) -> Built {
+    let Some(notice) = &snapshot.notice else {
+        return fit_segments(snapshot, inner, spinner_frame, wall, 0);
+    };
+    let more = if notice.more > 0 {
+        format!(" +{} more", notice.more)
+    } else {
+        String::new()
+    };
+    let width = notice.level.name().width() + 1 + cells(&notice.text) + more.width();
+    let mut built = fit_segments(snapshot, inner, spinner_frame, wall, width);
+    let room = inner.saturating_sub(built.needed_width() + built.notice_gap());
+    if room >= notice.level.name().width() {
+        let mut right = build_notice(notice, more, room);
+        push_segment(&mut right, built.right);
+        built.right_width = spans_width(&right);
+        built.right = right;
+        assert!(built.needed_width() <= inner);
+    }
+    built
+}
+
+fn fit_segments(
+    snapshot: &Snapshot,
+    inner: usize,
+    spinner_frame: SpinnerFrame,
+    wall: SystemTime,
+    notice_width: usize,
+) -> Built {
+    let needed_width = |built: &Built| {
+        let extra = if notice_width == 0 {
+            0
+        } else {
+            built.notice_gap() + notice_width
+        };
+        built.needed_width() + extra
+    };
     let mut needed = 0;
     for tier in FitTier::WHOLE {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        needed = built.needed_width();
+        needed = needed_width(&built);
         if needed <= inner {
             return built;
         }
@@ -667,23 +749,20 @@ fn fit(snapshot: &Snapshot, inner: usize, spinner_frame: SpinnerFrame, wall: Sys
         {
             let cut = FitPolicy::CutLabel { room: trimmed };
             let built = build(snapshot, cut, spinner_frame, wall);
-            if built.needed_width() <= inner {
+            if needed_width(&built) <= inner {
                 return built;
             }
         }
     }
-    for tier in FitTier::DEGRADED {
+    let (minimal, tiers) = FitTier::DEGRADED.split_last().expect("a minimal bar tier");
+    assert_eq!(*minimal, FitTier::Minimal);
+    for &tier in tiers {
         let built = build(snapshot, FitPolicy::Tier(tier), spinner_frame, wall);
-        if built.needed_width() <= inner {
+        if needed_width(&built) <= inner {
             return built;
         }
     }
-    build(
-        snapshot,
-        FitPolicy::Tier(FitTier::Minimal),
-        spinner_frame,
-        wall,
-    )
+    build(snapshot, FitPolicy::Tier(*minimal), spinner_frame, wall)
 }
 
 fn build(
@@ -789,7 +868,8 @@ fn luneta_style(snapshot: &Snapshot) -> Style {
 
 fn build_luneta(snapshot: &Snapshot, policy: FitPolicy) -> Vec<Span<'static>> {
     let mode = snapshot.focus.mode();
-    let mut spans = vec![Span::styled(MOON, luneta_style(snapshot)), Span::raw(" ")];
+    let label = if snapshot.away { AWAY } else { MOON };
+    let mut spans = vec![Span::styled(label, luneta_style(snapshot)), Span::raw(" ")];
     spans.extend(mode.pill());
     if mode == Mode::Locked && policy.tier().show_lock_hint() {
         let key = menu::Label::Key(actions::LOCK.0, actions::LOCK.1);
@@ -940,14 +1020,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
-        spans.push(Span::styled(
-            icons::PULL_REQUEST,
-            Style::new().fg(pr.colour),
-        ));
-        spans.push(Span::styled(
-            pr.number.get().to_string(),
-            Style::new().fg(moonlight::MUTE),
-        ));
+        spans.extend(pr.state.badge(pr.number));
         let end = spans_width(&spans);
         let width =
             NonZeroUsize::new(end - start).expect("a pull request number has positive width");
@@ -955,12 +1028,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
             link_spots.pull_request = Some(LinkSpot::new(start, width, link.clone().into()));
         }
         if policy.tier().show_pr_marks() {
-            if let Some(verdict) = pr.verdict {
-                spans.push(sidebar::verdict_mark(verdict, pr.stale));
-            }
-            if pr.conflicting {
-                spans.push(conflict_span(pr.stale));
-            }
+            spans.extend(pr.state.marks());
         }
     }
     if policy.tier().show_issue()
@@ -968,7 +1036,7 @@ fn build_worktree(snapshot: &Snapshot, policy: FitPolicy) -> Option<WorktreeRend
     {
         spans.push(Span::raw(" "));
         let start = spans_width(&spans);
-        spans.push(Span::styled(issue.label(), Style::new().fg(issue.colour())));
+        spans.push(issue.span());
         let end = spans_width(&spans);
         let width = NonZeroUsize::new(end - start).expect("an issue label has positive width");
         if let Some(link) = issue.link() {
@@ -1007,15 +1075,6 @@ fn push_changed(spans: &mut Vec<Span<'static>>, changed: Changed) {
             Style::new().fg(moonlight::RED),
         ));
     }
-}
-
-fn conflict_span(stale: bool) -> Span<'static> {
-    let colour = if stale {
-        moonlight::MUTE
-    } else {
-        moonlight::RED
-    };
-    Span::styled("≠", Style::new().fg(colour))
 }
 
 fn build_taken_over_flow(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
@@ -1112,9 +1171,32 @@ fn build_view(
     Some(ViewRendered { spans, age_since })
 }
 
+fn build_notice(notice: &NoticeInfo, more: String, room: usize) -> Vec<Span<'static>> {
+    let level = notice.level.name();
+    assert!(room >= level.width());
+    let style = Style::new()
+        .fg(notice.level.colour())
+        .add_modifier(Modifier::BOLD);
+    let mut spans = vec![Span::styled(level, style)];
+    let available = room - level.width();
+    let count_width = more.width();
+    let show_count = !more.is_empty() && available >= count_width + 2;
+    let body_room = available.saturating_sub(1 + if show_count { count_width } else { 0 });
+    let body = cut(&notice.text, body_room);
+    if !body.is_empty() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(body, Style::new().fg(moonlight::TEXT)));
+    }
+    if show_count {
+        spans.push(Span::styled(more, Style::new().fg(moonlight::MUTE)));
+    }
+    assert!(spans_width(&spans) <= room);
+    spans
+}
+
 fn build_talk(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'static>>> {
     let mark = snapshot.talk?;
-    let shown = if policy.tier().show_forwards() {
+    let shown = if policy.tier().show_talk_word() {
         format!("{} {}", mark.icon(), mark.word())
     } else {
         mark.icon().to_owned()
@@ -1149,12 +1231,27 @@ fn build_forwards(snapshot: &Snapshot, policy: FitPolicy) -> Option<Vec<Span<'st
         return None;
     }
     let label = match snapshot.forwards.as_slice() {
-        [only] => format!("⇄ :{only}"),
+        [only] => format!("⇄ :{}", only.port),
         many => format!("⇄ {}", many.len()),
+    };
+    let colour = if snapshot
+        .forwards
+        .iter()
+        .any(|forward| matches!(forward.health, ForwardHealth::Error(_)))
+    {
+        ERROR
+    } else if snapshot
+        .forwards
+        .iter()
+        .any(|forward| matches!(forward.health, ForwardHealth::Disconnected(_)))
+    {
+        sidebar::WAITING
+    } else {
+        ACCENT
     };
     Some(vec![Span::styled(
         label,
-        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        Style::new().fg(colour).add_modifier(Modifier::BOLD),
     )])
 }
 
@@ -1466,6 +1563,8 @@ fn cut(text: &str, room: usize) -> String {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use crate::indicators::PullChecks;
+    use lune_protocol::github::Verdict;
     use lune_protocol::telemetry::AgentUsage;
 
     use super::*;
@@ -1521,6 +1620,7 @@ mod tests {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::BLUE,
@@ -1533,10 +1633,11 @@ mod tests {
                 pull_request: Some(PullRequestInfo {
                     number: PullNumber::of(334).unwrap(),
                     link: Link::parse("https://github.com/lorenzolfm/lune/pull/334"),
-                    colour: moonlight::GREEN,
-                    verdict: Some(Verdict::Passing),
-                    conflicting: false,
-                    stale: false,
+                    state: PullRequestState::Open(PullChecks {
+                        verdict: Some(Verdict::Passing),
+                        conflicting: false,
+                        stale: false,
+                    }),
                 }),
                 issue: Some(IssueInfo {
                     source: IssueSource::GitHub {
@@ -1579,7 +1680,7 @@ mod tests {
         assert!(rendered.contains("Opus 4.7 · high"), "{rendered}");
         assert!(
             rendered.contains(&format!(
-                " › {} lune › {} statusbar !⇡ +12 -3 {}334● #1018 › ",
+                " › {} lune › {} statusbar !⇡ +12 -3 {}334✓ #1018 › ",
                 icons::PROJECT,
                 icons::WORKTREE,
                 icons::PULL_REQUEST
@@ -1869,6 +1970,7 @@ mod tests {
             forwards: Vec::new(),
             update: None,
             talk: None,
+            notice: None,
             project: Some(ProjectInfo {
                 name: "lune".to_owned(),
                 colour: moonlight::MAUVE,
@@ -2181,11 +2283,11 @@ mod tests {
         let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered = row_text(&buffer, area);
         assert!(
-            rendered.contains(&format!("{}334● #42+2", icons::PULL_REQUEST)),
+            rendered.contains(&format!("{}334✓ #42✓+2", icons::PULL_REQUEST)),
             "{rendered}"
         );
 
-        let issue_at = rendered.find("#42").unwrap();
+        let issue_at = rendered.find("#42✓").unwrap();
         let issue_col = u16::try_from(rendered[..issue_at].width()).unwrap();
         assert_eq!(buffer[(issue_col, 0)].style().fg, Some(moonlight::MAUVE));
         assert_eq!(
@@ -2208,12 +2310,12 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
             let row = row_text(&buffer, area);
-            let has_issue = row.contains("#42+2");
-            assert_eq!(has_issue, row.contains("#42"), "width={width}: {row}");
+            let has_issue = row.contains("#42✓+2");
+            assert_eq!(has_issue, row.contains("#42✓"), "width={width}: {row}");
             assert_eq!(has_issue, row.contains('#'), "width={width}: {row}");
             if has_issue {
                 shown_widths += 1;
-                let col = u16::try_from(row[..row.find("#42").unwrap()].width()).unwrap();
+                let col = u16::try_from(row[..row.find("#42✓").unwrap()].width()).unwrap();
                 assert_eq!(
                     spots.at(ratatui::layout::Position::new(col, 0)),
                     Some(&issue_link),
@@ -2244,14 +2346,14 @@ mod tests {
         let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
         let rendered = row_text(&buffer, area);
         assert!(
-            rendered.contains(&format!("{}334● ENG-123+1", icons::PULL_REQUEST)),
+            rendered.contains(&format!("{}334✓ ENG-123+1", icons::PULL_REQUEST)),
             "{rendered}"
         );
         let linear_at = rendered.find("ENG-123").unwrap();
         let linear_col = u16::try_from(rendered[..linear_at].width()).unwrap();
         assert_eq!(
             buffer[(linear_col, 0)].style().fg,
-            Some(sidebar::LINEAR_ISSUE_COLOUR)
+            Some(indicators::LINEAR_ISSUE_COLOUR)
         );
         assert_eq!(
             spots.at(ratatui::layout::Position::new(linear_col, 0)),
@@ -2555,6 +2657,29 @@ mod tests {
     }
 
     #[test]
+    fn build_talk_keeps_its_word_on_narrow_tiers_above_minimal() {
+        let mark = hands_free::Mark::Listening;
+        let snapshot = Snapshot {
+            talk: Some(mark),
+            ..Snapshot::default()
+        };
+        let expected = format!("{} {}", mark.icon(), mark.word());
+        for tier in [
+            FitTier::NoWorktree,
+            FitTier::NoModel,
+            FitTier::ContextOnly,
+            FitTier::NoContext,
+        ] {
+            let spans = build_talk(&snapshot, FitPolicy::Tier(tier)).expect("talk shown");
+            let text: String = spans.iter().map(|span| span.content.as_ref()).collect();
+            assert_eq!(text, expected, "{tier:?}");
+        }
+        let minimal = build_talk(&snapshot, FitPolicy::Tier(FitTier::Minimal)).expect("talk shown");
+        let text: String = minimal.iter().map(|span| span.content.as_ref()).collect();
+        assert_eq!(text, mark.icon());
+    }
+
+    #[test]
     fn an_older_build_shows_an_update_mark_red_once_one_is_refused() {
         let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
         let area = Rect::new(0, 0, 80, 1);
@@ -2597,7 +2722,10 @@ mod tests {
 
         let one = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![Port::new(3000).unwrap()],
+            forwards: vec![ForwardBadge::new(
+                Port::new(3000).unwrap(),
+                ForwardHealth::Healthy,
+            )],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);
@@ -2607,12 +2735,268 @@ mod tests {
 
         let many = Snapshot {
             machine: Some("vps".to_owned()),
-            forwards: vec![Port::new(3000).unwrap(), Port::new(5173).unwrap()],
+            forwards: vec![
+                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Healthy),
+                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Healthy),
+            ],
             ..Snapshot::default()
         };
         let mut buffer = Buffer::empty(area);
         draw(&mut buffer, area, &many, SpinnerFrame::REST, wall);
         let row = row_text(&buffer, area);
         assert!(row.contains("⇄ 2"), "{row}");
+
+        let disconnected = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![ForwardBadge::new(
+                Port::new(3000).unwrap(),
+                ForwardHealth::Disconnected(None),
+            )],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &disconnected, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        let start = row.find("⇄ :3000").expect("disconnected badge rendered");
+        let col = u16::try_from(row[..start].width()).unwrap();
+        assert_eq!(buffer[(col, 0)].style().fg, Some(sidebar::WAITING), "{row}");
+
+        let errored = Snapshot {
+            machine: Some("vps".to_owned()),
+            forwards: vec![
+                ForwardBadge::new(Port::new(3000).unwrap(), ForwardHealth::Disconnected(None)),
+                ForwardBadge::new(Port::new(5173).unwrap(), ForwardHealth::Error(None)),
+            ],
+            ..Snapshot::default()
+        };
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &errored, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        let start = row.find("⇄ 2").expect("errored badge rendered");
+        let col = u16::try_from(row[..start].width()).unwrap();
+        assert_eq!(buffer[(col, 0)].style().fg, Some(ERROR), "{row}");
+    }
+
+    #[test]
+    fn daemon_away_renders_non_color_away_cue_in_normal_and_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let mut snapshot = Snapshot {
+            away: true,
+            ..Snapshot::default()
+        };
+
+        let wide = Rect::new(0, 0, 60, 1);
+        let mut buffer = Buffer::empty(wide);
+        draw(&mut buffer, wide, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, wide);
+        assert!(row.contains("☾ AWAY "), "{row}");
+
+        for width in 1..=10 {
+            let narrow = Rect::new(0, 0, width, 1);
+            let mut narrow_buf = Buffer::empty(narrow);
+            draw(&mut narrow_buf, narrow, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&narrow_buf, narrow);
+            let expected = match width {
+                1..=3 => "!",
+                4..=5 => "AWAY",
+                _ => "☾ AWAY",
+            };
+            assert!(row.contains(expected), "width={width}: {row}");
+        }
+
+        snapshot.away = false;
+        let mut connected = Buffer::empty(wide);
+        draw(&mut connected, wide, &snapshot, SpinnerFrame::REST, wall);
+        assert!(!row_text(&connected, wide).contains("AWAY"));
+    }
+
+    #[test]
+    fn pull_request_states_and_stale_marks_render_distinct_non_color_indicators() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_800_000_007);
+        let area = Rect::new(0, 0, 160, 1);
+        let pr_link =
+            PageLink::GitHub(Link::parse("https://github.com/lorenzolfm/lune/pull/334").unwrap());
+
+        let checks = PullChecks {
+            verdict: None,
+            conflicting: false,
+            stale: false,
+        };
+        for (state, expected_badge) in [
+            (
+                PullRequestState::Open(checks),
+                format!("{}334", icons::PULL_REQUEST),
+            ),
+            (
+                PullRequestState::Draft(checks),
+                format!("{}◌334", icons::PULL_REQUEST),
+            ),
+            (
+                PullRequestState::Merged,
+                format!("{}✓334", icons::PULL_REQUEST),
+            ),
+            (
+                PullRequestState::Closed,
+                format!("{}×334", icons::PULL_REQUEST),
+            ),
+        ] {
+            let mut snapshot = full_snapshot(wall);
+            let pr = snapshot
+                .worktree
+                .as_mut()
+                .unwrap()
+                .pull_request
+                .as_mut()
+                .unwrap();
+            pr.state = state;
+
+            let mut buffer = Buffer::empty(area);
+            let (spots, _) = draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(&format!(" {expected_badge} ")), "{row}");
+            let start = row.find(&expected_badge).unwrap();
+            let first = row[..start].width();
+            for col in first..first + expected_badge.width() {
+                assert_eq!(
+                    spots.at(ratatui::layout::Position::new(
+                        u16::try_from(col).unwrap(),
+                        0
+                    )),
+                    Some(&pr_link),
+                    "PR link covers badge for {state:?}"
+                );
+            }
+        }
+
+        let mut snapshot = full_snapshot(wall);
+        let pr = snapshot
+            .worktree
+            .as_mut()
+            .unwrap()
+            .pull_request
+            .as_mut()
+            .unwrap();
+        pr.state = PullRequestState::Open(PullChecks {
+            verdict: Some(Verdict::Failing),
+            conflicting: true,
+            stale: true,
+        });
+
+        let mut buffer = Buffer::empty(area);
+        draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+        let row = row_text(&buffer, area);
+        let expected = format!("{}334✗~≠~", icons::PULL_REQUEST);
+        assert!(row.contains(&expected), "{row}");
+
+        for mark in ["✗", "≠"] {
+            let idx = row.find(mark).unwrap();
+            let col = u16::try_from(row[..idx].width()).unwrap();
+            let style = buffer[(col, 0)].style();
+            assert_eq!(style.fg, Some(moonlight::MUTE));
+            assert!(style.add_modifier.contains(Modifier::DIM));
+            assert!(style.add_modifier.contains(Modifier::ITALIC));
+        }
+    }
+
+    #[test]
+    fn notice_renders_with_severity_colour_and_more_count() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let area = Rect::new(0, 0, 100, 1);
+        for (level, text, more, expected) in [
+            (
+                Level::Error,
+                "width: denied",
+                2,
+                "error width: denied +2 more",
+            ),
+            (
+                Level::Warn,
+                "folds: unread",
+                1,
+                "warn folds: unread +1 more",
+            ),
+            (
+                Level::Info,
+                "nothing needs you",
+                0,
+                "info nothing needs you",
+            ),
+        ] {
+            let snapshot = Snapshot {
+                notice: Some(NoticeInfo {
+                    level,
+                    text: text.to_owned(),
+                    more,
+                }),
+                ..Snapshot::default()
+            };
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(expected), "{level:?}: {row}");
+            let idx = row.find(level.name()).unwrap();
+            let col = u16::try_from(row[..idx].width()).unwrap();
+            assert_eq!(buffer[(col, 0)].fg, level.colour());
+            assert!(buffer[(col, 0)].modifier.contains(Modifier::BOLD));
+            if more == 0 {
+                assert!(!row.contains("more"), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_notice_never_displaces_the_mode_or_splits_a_wide_character() {
+        let now = Moment::now();
+        let mut notices = Notices::new(now);
+        let message = lune_protocol::said::Said::new("one\n二三四五".to_owned()).unwrap();
+        notices.push(Level::Error, message);
+        let snapshot = Snapshot {
+            focus: BarFocus::View {
+                mode: Mode::Locked,
+                collapsed: false,
+            },
+            notice: NoticeInfo::newest(&notices),
+            ..Snapshot::default()
+        };
+        let locked = mode_shown("LOCKED");
+        for width in u16::try_from(locked.width() + 2).unwrap()..=60 {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, now.system);
+            let row = row_text(&buffer, area);
+            assert!(row.contains(&locked), "{width}: {row}");
+        }
+        let text = |inner| {
+            let bar = fit(&snapshot, inner, SpinnerFrame::REST, now.system);
+            assert!(bar.needed_width() <= inner);
+            Line::from(bar.right).to_string()
+        };
+        assert_eq!(text(60), "error one 二三四五");
+        let before_wide = locked.width() + 1 + "error one ".width();
+        assert_eq!(text(before_wide + 2), "error one …");
+        assert_eq!(text(before_wide + 3), "error one 二…");
+    }
+
+    #[test]
+    fn long_notice_truncates_inside_bar_without_overflow_at_narrow_widths() {
+        let wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let long = "luned could not read all of lune's configuration file because it is very long";
+        let mut snapshot = full_snapshot(wall);
+        snapshot.notice = Some(NoticeInfo {
+            level: Level::Warn,
+            text: long.to_owned(),
+            more: 3,
+        });
+        for width in [80, 48, 32, 24, 16] {
+            let area = Rect::new(0, 0, width, 1);
+            let mut buffer = Buffer::empty(area);
+            draw(&mut buffer, area, &snapshot, SpinnerFrame::REST, wall);
+            let row = row_text(&buffer, area);
+            assert!(row.contains("warn") || width < 18, "width={width}: {row}");
+            if width >= 32 {
+                assert!(row.contains('…'), "width={width} truncates: {row}");
+                assert!(row.contains("+3 more"), "width={width} keeps count: {row}");
+            }
+        }
     }
 }

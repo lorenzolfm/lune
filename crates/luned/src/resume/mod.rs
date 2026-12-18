@@ -3,8 +3,6 @@ pub mod store;
 pub mod synthesize;
 pub mod trust;
 
-use lune_domain::agent::Harness;
-use lune_domain::projects::Dir;
 use lune_protocol::program_resume::{
     ResumeCwdSource, ResumePersistence, ResumeRecord, ResumeSource,
 };
@@ -17,39 +15,6 @@ use trust::{GlobalUntrustedReason, RuleUntrustedReason, TrustVerdict};
 #[must_use]
 pub fn running_as_root() -> bool {
     rustix::process::getuid().is_root() || rustix::process::geteuid().is_root()
-}
-
-#[must_use]
-pub fn allows_legacy_agent(
-    config_state: &ConfigState,
-    harness: Harness,
-    session: &str,
-    folder: &Dir,
-    as_root: bool,
-) -> bool {
-    let Some(config) = config_state.loaded() else {
-        return false;
-    };
-    if as_root && !config.allow_root {
-        return false;
-    }
-    let Some(rule) = config.rules.get(harness.program()) else {
-        return false;
-    };
-    let words = [
-        harness.program().to_owned(),
-        harness.resumes().to_owned(),
-        session.to_owned(),
-    ];
-    if words.len() != rule.command_len() || !trust::rule_matches_command(&words, rule, true) {
-        return false;
-    }
-    if let Some(dirs) = &rule.dirs {
-        return dirs
-            .iter()
-            .any(|base| trust::dir_allowed(folder.as_str(), base, true));
-    }
-    true
 }
 
 #[must_use]
@@ -219,54 +184,5 @@ fn rule_reason_to_api(reason: RuleUntrustedReason) -> api::RuleTrustReason {
         RuleUntrustedReason::FlagValue => api::RuleTrustReason::FlagValue,
         RuleUntrustedReason::FlagsDiffer => api::RuleTrustReason::FlagsDiffer,
         RuleUntrustedReason::DirNotAllowed => api::RuleTrustReason::DirNotAllowed,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-    use crate::resume::config::parse_config_toml;
-
-    #[test]
-    fn legacy_agent_enforces_command_shape_and_custom_rule_constraints() {
-        let uuid = "015d3962-6f9e-45c3-92bc-c7cef5068215";
-        let tmp = Dir::parse("/tmp").unwrap();
-        let default_cfg = parse_config_toml("", None, Some(Path::new("/home/u")));
-        assert!(allows_legacy_agent(
-            &default_cfg,
-            Harness::ClaudeCode,
-            uuid,
-            &tmp,
-            false
-        ));
-        assert!(!allows_legacy_agent(
-            &default_cfg,
-            Harness::ClaudeCode,
-            "not-a-uuid",
-            &tmp,
-            false
-        ));
-        assert!(!allows_legacy_agent(
-            &default_cfg,
-            Harness::ClaudeCode,
-            uuid,
-            &tmp,
-            true
-        ));
-
-        let pinned_cfg = parse_config_toml(
-            "[resume.trust.claude]\ncommand = [\"/opt/claude\", \"--resume\", { match = \"uuid\" }]\n",
-            None,
-            Some(Path::new("/home/u")),
-        );
-        assert!(!allows_legacy_agent(
-            &pinned_cfg,
-            Harness::ClaudeCode,
-            uuid,
-            &tmp,
-            false
-        ));
     }
 }

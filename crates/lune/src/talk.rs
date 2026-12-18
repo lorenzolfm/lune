@@ -1,4 +1,5 @@
 use std::io::{self, Read as _};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
@@ -140,6 +141,59 @@ fn first(order: &[ProjectId], talk: ProjectId) -> Option<Vec<ProjectId>> {
     wanted.extend(order.iter().copied().filter(|id| *id != talk));
     assert_eq!(wanted.len(), order.len(), "a reorder keeps every project");
     Some(wanted)
+}
+
+#[derive(clap::Subcommand)]
+pub enum Action {
+    #[command(about = "List or edit Talk's overnight ship queue on this machine")]
+    Queue {
+        #[command(subcommand)]
+        change: Option<QueueChange>,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum QueueChange {
+    #[command(about = "Ship these GitHub issue numbers tonight, subject to quota and disk limits")]
+    Add {
+        #[arg(
+            long,
+            value_name = "WORKTREE",
+            help = "Absolute path of the repository's main worktree"
+        )]
+        repo: String,
+        #[arg(required = true, value_name = "NUMBER")]
+        issues: Vec<NonZeroU32>,
+    },
+    #[command(about = "Remove an order by issue URL without stopping any flow")]
+    Remove { url: String },
+}
+
+impl Action {
+    pub fn run(&self, path: &Path) -> ExitCode {
+        use luned::talk::queue;
+        let Self::Queue { change } = self;
+        let result = match change {
+            None => queue::list(),
+            Some(QueueChange::Add { repo, issues }) => {
+                match luned::tasks::shared().block_on(crate::daemon::running(path)) {
+                    Ok(_daemon) => queue::add(repo, issues),
+                    Err(why) => Err(why.to_string()),
+                }
+            }
+            Some(QueueChange::Remove { url }) => queue::remove(url),
+        };
+        match result {
+            Ok(lines) => {
+                println!("{lines}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("lune: talk queue: {why}");
+                ExitCode::FAILURE
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,15 +338,14 @@ fn lines(briefed: bool) -> Result<String, String> {
     let session = session.map_or_else(|| "none yet".to_owned(), |it| it.to_string());
     let said = |yes: bool| if yes { "yes" } else { "no" };
     let speaks = said(folder.speaks().map_err(failed)?);
-    let hands_free = said(folder.hands_free().map_err(failed)?);
     let interrupts = said(
         folder
             .interrupts(crate::voiced::ECHO_CANCELLATION)
             .map_err(failed)?,
     );
     Ok(format!(
-        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\nhands-free: \
-         {hands_free}\ninterrupt reading: {interrupts}\nfolder: {}",
+        "last talk: {last}\nsession: {session}\nspeaks answers: {speaks}\ninterrupt reading: \
+         {interrupts}\nfolder: {}",
         folder.root().display()
     ))
 }
@@ -499,30 +552,6 @@ mod tests {
         assert!(said.ends_with(aloud::REST_ON_SCREEN), "{said}");
         let quick = "## Done\nNothing merged.\n## Needs you\nNothing.\n";
         assert_eq!(spoken(quick), "Done. Nothing merged. Needs you. Nothing.");
-    }
-
-    #[test]
-    fn hands_free_talk_speaks_and_keeps_both_choices() {
-        let root = scratch();
-        let folder = Folder::at(root.path().join("Talk"));
-        assert!(!folder.hands_free().unwrap(), "a new Talk waits on keys");
-        assert!(folder.free_hands_otherwise().unwrap());
-        let again = Folder::at(root.path().join("Talk"));
-        assert!(again.hands_free().unwrap());
-        assert!(again.speaks().unwrap(), "hands-free turns on Speak answers");
-        folder.prepare().unwrap();
-        assert!(
-            folder.hands_free().unwrap(),
-            "opening Talk keeps the choice"
-        );
-        assert!(!folder.free_hands_otherwise().unwrap());
-        assert!(!folder.hands_free().unwrap());
-        assert!(
-            folder.speaks().unwrap(),
-            "turning it off leaves Speak answers be"
-        );
-        folder.free_hands(false).unwrap();
-        assert!(!folder.hands_free().unwrap());
     }
 
     #[test]

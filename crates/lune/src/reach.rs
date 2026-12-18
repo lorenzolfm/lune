@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::task::Poll;
@@ -20,8 +21,8 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
+    StartFlowRequest, StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
     UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
     answer_request, waiting_response,
 };
@@ -587,6 +588,16 @@ impl Luned {
         Ok(reply.removed)
     }
 
+    pub fn need_done(&mut self, id: NonZeroU32) -> Result<(), String> {
+        let request = NeedDoneRequest {
+            id: id.get(),
+            on: self.asked_on(),
+        };
+        let reply =
+            self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })?;
+        lune_protocol::needs::confirmed(&reply, id)
+    }
+
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {
         let request = prunes::asked(self.asked_on(), dir);
         let answer = self.answer_of(prunes::PLANNING, |daemon, patience| async move {
@@ -664,6 +675,7 @@ impl Luned {
             on: self.asked_on(),
             worktree: worktree.get(),
             control: control.into(),
+            harness: None,
         };
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
@@ -675,17 +687,6 @@ impl Luned {
             on: self.asked_on(),
         };
         self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
-    }
-
-    pub fn default_ship_skills(
-        &mut self,
-    ) -> Result<Option<Vec<lune_domain::flows::SkillName>>, String> {
-        let listed = self.list_flows()?;
-        let Some(defaults) = listed.flow_defaults else {
-            return Ok(None);
-        };
-        let parsed = lune_domain::flows::parse_skill_selection(&defaults.ship_review_skills)?;
-        Ok(Some(parsed))
     }
 
     fn answer_of<T, F>(

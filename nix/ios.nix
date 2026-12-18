@@ -1,6 +1,9 @@
 { pkgs }:
 let
-  xcodeVersion = "27.2";
+  xcodeMajor = 27;
+  xcodeMinor = 2;
+  xcodeVersion = "${toString xcodeMajor}.${toString xcodeMinor}";
+  xcodeRequirement = "Xcode ${xcodeVersion} or a later ${toString xcodeMajor}.x release";
   deviceType = "com.apple.CoreSimulator.SimDeviceType.iPhone-17";
 
   system =
@@ -29,12 +32,13 @@ let
       trap 'rm -f "$errors"' EXIT
       if ! output="$(xcodebuild -version 2>"$errors")"; then
         cat "$errors" >&2
-        echo "dev ios: install Xcode ${xcodeVersion} and select it with xcode-select --switch, or name it in DEVELOPER_DIR" >&2
+        echo "dev ios: install ${xcodeRequirement} and select it with xcode-select --switch, or name it in DEVELOPER_DIR" >&2
         exit 2
       fi
       version="$(printf '%s\n' "$output" | sed -n '/^Xcode /{s///p;q}')"
-      if [ "$version" != ${xcodeVersion} ]; then
-        echo "dev ios: this is Xcode ''${version:-of no version}, and lune's app is built with ${xcodeVersion}: select that one with xcode-select --switch, or name it in DEVELOPER_DIR" >&2
+      if ! [[ "$version" =~ ^${toString xcodeMajor}\.([0-9]{1,18})(\.[0-9]{1,18})?$ ]] ||
+        ((10#''${BASH_REMATCH[1]} < ${toString xcodeMinor})); then
+        echo "dev ios: unsupported Xcode version ''${version:-unknown}. Select ${xcodeRequirement} with xcode-select --switch or DEVELOPER_DIR" >&2
         exit 2
       fi
     '';
@@ -146,6 +150,7 @@ in
 {
   inherit
     xcodeVersion
+    xcodeRequirement
     buildTools
     runTools
     ;

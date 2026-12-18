@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{ProjectId, Role, ViewId, WorktreeId};
 use lune_domain::rows::{self, Project, Worktree};
 
 use luned::Destination;
@@ -203,6 +203,29 @@ impl Projected {
         }
         out
     }
+}
+
+pub fn orchestrator<'a>(
+    projects: &'a [Project],
+    name: &str,
+) -> Option<(&'a Project, &'a Worktree, ViewId)> {
+    let role = if name == luned::needs::MAIN {
+        Role::MainOrchestrator
+    } else {
+        Role::ProjectOrchestrator
+    };
+    projects.iter().find_map(|project| {
+        if role == Role::ProjectOrchestrator && project.name.as_str() != name {
+            return None;
+        }
+        project.worktrees().iter().find_map(|worktree| {
+            let terminal = worktree.terminals().find(|terminal| {
+                terminal.orchestrator.is_some_and(|orch| orch.role == role)
+                    && matches!(terminal.found, rows::Found::Running { .. })
+            })?;
+            Some((project, worktree, terminal.id))
+        })
+    })
 }
 
 fn held(projects: Option<&api::Projects>) -> Result<Holding, String> {

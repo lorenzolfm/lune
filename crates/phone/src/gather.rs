@@ -3,10 +3,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use lune_protocol::machine::{MachineId, host_of};
+use lune_protocol::telemetry::AgentUsage;
 
 use crate::core::tailnet_name;
 use crate::marks::{self, Tally, Visited, Visits};
-use crate::model::{Agent, At, FlowAlert, Held, Machine, Model, Reached, Seated, Telling};
+use crate::model::{Agent, At, Harness, Held, Machine, Model, Need, Reached, Seated, Telling};
 use crate::unanswered::Unanswered;
 
 pub const MACHINES_MAX: usize = 16;
@@ -23,7 +24,8 @@ struct Route<'a> {
     id: Option<MachineId>,
     machine: Machine,
     agents: &'a [Agent],
-    flows: &'a [FlowAlert],
+    needs: &'a [Need],
+    usage: &'a [(Harness, AgentUsage)],
 }
 
 impl<'a> Route<'a> {
@@ -41,7 +43,8 @@ impl<'a> Route<'a> {
                     tally: Tally::default(),
                 },
                 agents: &[],
-                flows: &[],
+                needs: &[],
+                usage: &[],
             };
         };
         let own = &telling.own;
@@ -56,7 +59,8 @@ impl<'a> Route<'a> {
                 ..own.machine.clone()
             },
             agents: &own.agents,
-            flows: &own.flows,
+            needs: &own.needs,
+            usage: &own.usage,
         }
     }
 
@@ -72,7 +76,8 @@ impl<'a> Route<'a> {
                 ..far.machine.clone()
             },
             agents: &far.agents,
-            flows: &far.flows,
+            needs: &far.needs,
+            usage: &far.usage,
         }
     }
 
@@ -290,18 +295,22 @@ pub fn gathered(watched: &[Watched], visits: &Visits) -> Model {
     let visited = Visited::of(visits);
     let mut machines = Vec::with_capacity(shown.len());
     let mut inbox = Vec::new();
-    let mut flows = Vec::new();
+    let mut needs = Vec::new();
+    let mut usage = Vec::new();
     for (name, route) in names.iter().zip(shown) {
         let machine = route.machine.clone().shown_as(name);
         machines.push(marks::read_machine(machine, &visited));
         let agents = route.agents.iter().map(|agent| agent.on_machine(name));
         inbox.extend(agents.map(|agent| marks::read_agent(agent, &visited)));
-        flows.extend(route.flows.iter().map(|flow| FlowAlert {
-            machine: name.clone(),
-            ..flow.clone()
-        }));
+        needs.extend(route.needs.iter().map(|need| need.on_machine(name)));
+        usage.extend(
+            route
+                .usage
+                .iter()
+                .map(|(harness, reading)| (*harness, reading)),
+        );
     }
-    Model::newest_first(machines, inbox, flows)
+    Model::assemble(machines, inbox, needs, &usage)
 }
 
 #[cfg(test)]
@@ -320,7 +329,11 @@ mod tests {
     fn agent(machine: &str, name: &str, since: u64) -> Agent {
         Agent {
             machine: machine.to_owned(),
+            pid: 1,
+            started_at: None,
             terminal: None,
+            harness: None,
+            session_cost_micro_usd: None,
             name: name.to_owned(),
             placed: None,
             status: Status::Busy,
@@ -338,7 +351,8 @@ mod tests {
                 .iter()
                 .map(|&(agent_name, since)| agent(&name, agent_name, since))
                 .collect(),
-            flows: Vec::new(),
+            needs: Vec::new(),
+            usage: Vec::new(),
             machine: Machine {
                 name,
                 at: at.clone(),
