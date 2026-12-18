@@ -79,6 +79,9 @@ impl<'a> Vars<'a> {
             "TMPDIR",
             "HOME",
             "CLAUDE_CONFIG_DIR",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
             "CODEX_EXEC_SERVER_URL",
@@ -344,6 +347,16 @@ if [ "$*" = "api rate_limit" ]; then
     [ -f "$pulls/rate_limit" ] && exec cat "$pulls/rate_limit"
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
+fi
+if [ "$1 $2" = "pr ready" ]; then
+    echo "$3" >> "$pulls/readied"
+    for said in "$pulls"/*.json; do
+        [ -f "$said" ] || continue
+        grep -q "\"url\":\"$3\"" "$said" || continue
+        sed 's/"isDraft":true/"isDraft":false/' "$said" > "$said.readying"
+        mv "$said.readying" "$said"
+    done
+    exit 0
 fi
 if [ "$1 $2" = "pr merge" ]; then
     echo "$*" >> "$pulls/merges"
@@ -658,6 +671,14 @@ finish_pr_view "$?"
 
     pub fn lift_merge_limit(&self) {
         fs::remove_file(self.pulls.join("merges-limited")).unwrap();
+    }
+
+    pub fn readied(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("readied")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked to mark ready does not read: {error}"),
+        }
     }
 
     pub fn merges(&self) -> usize {

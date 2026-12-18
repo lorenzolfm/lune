@@ -285,6 +285,18 @@ pub fn is_agent_in_foreground<S: std::hash::BuildHasher>(
     front != root_pid && is_in_terminal(agent_pid, front, parent_cache)
 }
 
+pub fn agent_owns_foreground<S: std::hash::BuildHasher>(
+    agent_pid: u32,
+    root_pid: u32,
+    front_pid: Option<u32>,
+    parent_cache: &mut HashMap<u32, Option<u32>, S>,
+) -> bool {
+    if is_agent_in_foreground(agent_pid, root_pid, front_pid, parent_cache) {
+        return true;
+    }
+    front_pid == Some(root_pid) && crate::process::pgid(agent_pid) == Some(root_pid)
+}
+
 pub fn terminal_agents<'a, S: std::hash::BuildHasher>(
     key: TerminalKey,
     root_pid: u32,

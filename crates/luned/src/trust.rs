@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Read as _, Write as _};
@@ -8,19 +8,23 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::projects::{Dir, PROJECTS_MAX, WORKTREES_MAX};
+use lune_protocol::github::GitHubOwner;
 use serde_json::{Map, Value};
 
-use crate::{agy, log, state};
+use crate::{agy, github, links, log, state};
 
 const CLAUDE_CONFIG_FILE: &str = ".claude.json";
 
 const CLAUDE_LOCK_FILE: &str = ".lune-trust.lock";
 
 const BACKFILL_MARKER_FILE: &str = "trust-backfilled";
+
+const GH_HOSTS_FILE: &str = "hosts.yml";
 
 const CLAUDE_CONFIG_BYTES_MAX: u64 = 32 * 1024 * 1024;
 
@@ -30,24 +34,71 @@ const MARKER_BYTES_MAX: u64 = 4096;
 
 const GITDIR_BYTES_MAX: u64 = 4096;
 
+const GIT_CONFIG_BYTES_MAX: u64 = 1024 * 1024;
+
+const GH_HOSTS_BYTES_MAX: u64 = 64 * 1024;
+
 const MCP_SERVERS_MAX: usize = 256;
 
 const ANCESTOR_WALK_MAX: usize = 32;
+
+const GIT_REMOTES_MAX: usize = 64;
+
+const GIT_REMOTE_URLS_MAX: usize = 16;
+
+const SSH_HOST_CACHE_MAX: usize = 64;
 
 const WRITE_RETRIES_MAX: usize = 4;
 
 const WORKTREES_BATCH_MAX: usize = PROJECTS_MAX * WORKTREES_MAX;
 
+const STEP_ARGS_MAX: usize = 256;
+
+const GH_LOGIN_LIMIT: Duration = Duration::from_secs(5);
+
+const GH_LOGIN_CACHE_TTL: Duration = Duration::from_secs(300);
+
+const GH_LOGIN_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static AGY_MUTEX: Mutex<()> = Mutex::new(());
 static CLAUDE_MUTEX: Mutex<()> = Mutex::new(());
+static SSH_HOST_CACHE: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+static TOKEN_OWNER_CACHE: Mutex<TokenOwnerCache> = Mutex::new(TokenOwnerCache::new());
 
 const _: () = assert!(CLAUDE_CONFIG_BYTES_MAX >= agy::SETTINGS_BYTES_MAX);
 const _: () = assert!(MCP_JSON_BYTES_MAX > 0);
+const _: () = assert!(GIT_CONFIG_BYTES_MAX > 0);
+const _: () = assert!(GH_HOSTS_BYTES_MAX > 0);
 const _: () = assert!(MCP_SERVERS_MAX > 0);
 const _: () = assert!(ANCESTOR_WALK_MAX > 0);
+const _: () = assert!(GIT_REMOTES_MAX > 0);
+const _: () = assert!(GIT_REMOTE_URLS_MAX > 0);
+const _: () = assert!(SSH_HOST_CACHE_MAX > 0);
 const _: () = assert!(WRITE_RETRIES_MAX > 0);
 const _: () = assert!(WORKTREES_BATCH_MAX > 0);
+const _: () = assert!(STEP_ARGS_MAX > 0);
+const _: () = assert!(!GH_LOGIN_LIMIT.is_zero());
+const _: () = assert!(!GH_LOGIN_CACHE_TTL.is_zero());
+const _: () = assert!(!GH_LOGIN_RETRY_COOLDOWN.is_zero());
+
+struct TokenOwnerCache {
+    owner: Option<GitHubOwner>,
+    fetched_at: Option<Instant>,
+    failed_at: Option<Instant>,
+    in_flight: bool,
+}
+
+impl TokenOwnerCache {
+    const fn new() -> Self {
+        Self {
+            owner: None,
+            fetched_at: None,
+            failed_at: None,
+            in_flight: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrustHarness {
@@ -153,30 +204,65 @@ impl TrustTarget {
     }
 }
 
+fn is_step_value_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--stage"
+            | "--effort"
+            | "--run-dir"
+            | "--stamp"
+            | "--prompt"
+            | "--prompt-file"
+            | "--pi-session"
+            | "--resume"
+            | "--session-out"
+            | "--failure-out"
+            | "--report-file"
+            | "--stop-file"
+            | "--output-file"
+            | "--text-out"
+            | "--timeout-secs"
+            | "--idle-secs"
+    )
+}
+
 fn step_harness_from_args(args: &[String]) -> Option<TrustHarness> {
+    if args.len() > STEP_ARGS_MAX {
+        return None;
+    }
     let mut index = 0;
+    let mut harness = None;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
             break;
         }
-        let value = if let Some(value) = arg.strip_prefix("--harness=") {
-            Some(value)
-        } else if arg == "--harness" {
-            args.get(index + 1).map(String::as_str)
-        } else {
-            None
-        };
-        if let Some(value) = value {
-            return match value {
-                "agy" => Some(TrustHarness::Antigravity),
-                "claude" => Some(TrustHarness::ClaudeCode),
-                _ => None,
-            };
+        if arg == "--review-only" {
+            return None;
         }
-        index += 1;
+        let next_index = if let Some(value) = arg.strip_prefix("--harness=") {
+            harness = TrustHarness::from_marker_name(value);
+            index + 1
+        } else if arg == "--harness" {
+            let value = args
+                .get(index + 1)
+                .map(String::as_str)
+                .filter(|next| !next.starts_with('-'))?;
+            harness = TrustHarness::from_marker_name(value);
+            index + 2
+        } else if is_step_value_flag(arg) {
+            args.get(index + 1)
+                .map(String::as_str)
+                .filter(|next| !next.starts_with('-'))?;
+            index + 2
+        } else {
+            index + 1
+        };
+        assert!(next_index > index);
+        assert!(next_index <= args.len());
+        index = next_index;
     }
-    None
+    harness
 }
 
 #[derive(Clone, Debug)]
@@ -194,10 +280,38 @@ struct ClaudePaths {
 }
 
 #[derive(Clone, Debug)]
+enum OwnerSource {
+    System {
+        gh_hosts: Option<PathBuf>,
+    },
+    Fixed(Option<GitHubOwner>),
+    #[cfg(test)]
+    HostsFile(PathBuf),
+}
+
+impl OwnerSource {
+    fn current_owner(&self) -> Option<GitHubOwner> {
+        match self {
+            OwnerSource::System { gh_hosts } => {
+                if token_env_set() {
+                    cached_token_owner()
+                } else {
+                    gh_hosts.as_deref().and_then(read_gh_hosts_owner)
+                }
+            }
+            OwnerSource::Fixed(owner) => owner.clone(),
+            #[cfg(test)]
+            OwnerSource::HostsFile(path) => read_gh_hosts_owner(path),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct TrustStore {
     agy: Option<AgyPaths>,
     claude: Option<ClaudePaths>,
     marker: Option<PathBuf>,
+    owner_source: OwnerSource,
 }
 
 impl TrustStore {
@@ -219,6 +333,9 @@ impl TrustStore {
             agy,
             claude,
             marker,
+            owner_source: OwnerSource::System {
+                gh_hosts: gh_hosts_path(),
+            },
         }
     }
 
@@ -228,6 +345,7 @@ impl TrustStore {
             agy: None,
             claude: None,
             marker: None,
+            owner_source: OwnerSource::Fixed(None),
         }
     }
 
@@ -237,6 +355,7 @@ impl TrustStore {
         claude_dir: PathBuf,
         claude_config: PathBuf,
         marker: PathBuf,
+        owner: Option<GitHubOwner>,
     ) -> TrustStore {
         TrustStore {
             agy: Some(AgyPaths {
@@ -250,7 +369,14 @@ impl TrustStore {
                 config: claude_config,
             }),
             marker: Some(marker),
+            owner_source: OwnerSource::Fixed(owner),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_gh_hosts(mut self, gh_hosts: PathBuf) -> TrustStore {
+        self.owner_source = OwnerSource::HostsFile(gh_hosts);
+        self
     }
 
     pub fn trust_folder(&self, harness: TrustHarness, target: &TrustTarget) -> io::Result<()> {
@@ -262,6 +388,18 @@ impl TrustStore {
                 root.as_str()
             );
         }
+        let auto_approve_mcp = match target.worktree_root() {
+            Some(root) => {
+                let Some(owner) = self.owner_source.current_owner() else {
+                    return Ok(());
+                };
+                if !is_owned_worktree(root, &owner, cached_ssh_host) {
+                    return Ok(());
+                }
+                true
+            }
+            None => false,
+        };
         match harness {
             TrustHarness::Antigravity => {
                 let Some(paths) = &self.agy else {
@@ -273,7 +411,7 @@ impl TrustStore {
                 let Some(paths) = &self.claude else {
                     return Ok(());
                 };
-                trust_claude_many(paths, std::slice::from_ref(target), true)
+                trust_claude_many(paths, std::slice::from_ref(target), true, auto_approve_mcp)
             }
         }
     }
@@ -327,6 +465,16 @@ impl TrustStore {
         if existing.is_empty() {
             return Ok(());
         }
+        let Some(current_user) = self.owner_source.current_owner() else {
+            return Ok(());
+        };
+        let owned_worktrees: Vec<Dir> = existing
+            .into_iter()
+            .filter(|dir| is_owned_worktree(dir, &current_user, cached_ssh_host))
+            .collect();
+        if owned_worktrees.is_empty() {
+            return Ok(());
+        }
         let mut done = match &self.marker {
             Some(marker) => read_marker(marker)?,
             None => BTreeSet::new(),
@@ -338,7 +486,7 @@ impl TrustStore {
             && !done.contains(&TrustHarness::Antigravity)
             && paths.dir.is_dir()
         {
-            match trust_agy_many(paths, &existing, false) {
+            match trust_agy_many(paths, &owned_worktrees, false) {
                 Ok(()) => {
                     done.insert(TrustHarness::Antigravity);
                     marker_changed = true;
@@ -351,12 +499,12 @@ impl TrustStore {
             && !done.contains(&TrustHarness::ClaudeCode)
             && (paths.config.is_file() || paths.dir.is_dir())
         {
-            let targets: Vec<TrustTarget> = existing
+            let targets: Vec<TrustTarget> = owned_worktrees
                 .iter()
                 .cloned()
                 .map(TrustTarget::worktree)
                 .collect();
-            match trust_claude_many(paths, &targets, false) {
+            match trust_claude_many(paths, &targets, false, true) {
                 Ok(()) => {
                     done.insert(TrustHarness::ClaudeCode);
                     marker_changed = true;
@@ -406,6 +554,514 @@ fn claude_paths() -> Option<ClaudePaths> {
         lock: dir.join(CLAUDE_LOCK_FILE),
         dir,
     })
+}
+
+fn gh_hosts_path() -> Option<PathBuf> {
+    let env = |name| std::env::var_os(name).filter(|value: &OsString| !value.is_empty());
+    if let Some(config_dir) = env("GH_CONFIG_DIR") {
+        return Some(PathBuf::from(config_dir).join(GH_HOSTS_FILE));
+    }
+    if let Some(xdg_config) = env("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg_config).join("gh").join(GH_HOSTS_FILE));
+    }
+    let home = PathBuf::from(env("HOME")?);
+    Some(home.join(".config").join("gh").join(GH_HOSTS_FILE))
+}
+
+fn token_env_set() -> bool {
+    ["GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+fn cached_token_owner() -> Option<GitHubOwner> {
+    let now = Instant::now();
+    let (owner, should_spawn) = {
+        let mut cache = TOKEN_OWNER_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fresh = cache
+            .fetched_at
+            .is_some_and(|at| now.saturating_duration_since(at) < GH_LOGIN_CACHE_TTL);
+        if fresh {
+            return cache.owner.clone();
+        }
+        let in_cooldown = cache
+            .failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < GH_LOGIN_RETRY_COOLDOWN);
+        let spawn = !cache.in_flight && !in_cooldown;
+        if spawn {
+            cache.in_flight = true;
+        }
+        (cache.owner.clone(), spawn)
+    };
+    if should_spawn {
+        let spawned = thread::Builder::new()
+            .name("trust-gh-owner".to_owned())
+            .spawn(|| {
+                let fetched = github::logged_in_within("github.com", GH_LOGIN_LIMIT)
+                    .ok()
+                    .and_then(|login| GitHubOwner::parse(&login).ok());
+                let finished = Instant::now();
+                let mut cache = TOKEN_OWNER_CACHE
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.in_flight = false;
+                if let Some(owner) = fetched {
+                    cache.owner = Some(owner);
+                    cache.fetched_at = Some(finished);
+                    cache.failed_at = None;
+                } else {
+                    cache.failed_at = Some(finished);
+                }
+            });
+        if spawned.is_err() {
+            let mut cache = TOKEN_OWNER_CACHE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.in_flight = false;
+            cache.failed_at = Some(Instant::now());
+        }
+    }
+    owner
+}
+
+fn read_gh_hosts_owner(path: &Path) -> Option<GitHubOwner> {
+    let bytes = read_bounded(path, GH_HOSTS_BYTES_MAX).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_gh_hosts_owner(text)
+}
+
+fn parse_gh_hosts_owner(text: &str) -> Option<GitHubOwner> {
+    let mut in_github_block = false;
+    let mut child_indent: Option<usize> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed_start = line.trim_start_matches(' ');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('\t') {
+            if in_github_block {
+                return None;
+            }
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+        if indent == 0 {
+            if in_github_block {
+                break;
+            }
+            let Some((raw_key, raw_rest)) = trimmed_start.split_once(':') else {
+                continue;
+            };
+            let rest = strip_yaml_comment(raw_rest).trim();
+            if !rest.is_empty() {
+                continue;
+            }
+            let host = unquote_yaml_scalar(raw_key.trim())?;
+            if host.eq_ignore_ascii_case("github.com") {
+                in_github_block = true;
+            }
+            continue;
+        }
+        if !in_github_block {
+            continue;
+        }
+        let expected_indent = *child_indent.get_or_insert(indent);
+        if indent < expected_indent {
+            break;
+        }
+        if indent != expected_indent {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = trimmed_start.split_once(':') else {
+            continue;
+        };
+        let Some(key) = unquote_yaml_scalar(raw_key.trim()) else {
+            continue;
+        };
+        if key != "user" {
+            continue;
+        }
+        let raw_scalar = strip_yaml_comment(raw_value).trim();
+        let login = unquote_yaml_scalar(raw_scalar)?;
+        return GitHubOwner::parse(login).ok();
+    }
+    None
+}
+
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev_space = true;
+    for (idx, ch) in raw.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            prev_space = false;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            prev_space = false;
+            continue;
+        }
+        if ch == '#' && prev_space {
+            return &raw[..idx];
+        }
+        if ch == '"' {
+            in_double = true;
+        } else if ch == '\'' {
+            in_single = true;
+        }
+        prev_space = ch.is_ascii_whitespace();
+    }
+    raw
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        return rest.strip_suffix('"');
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        return rest.strip_suffix('\'');
+    }
+    Some(raw)
+}
+
+fn cached_ssh_host(host: &str) -> Option<String> {
+    {
+        let cache = SSH_HOST_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(resolved) = cache.get(host) {
+            return resolved.clone();
+        }
+    }
+    let resolved = links::ssh_host(host);
+    let mut cache = SSH_HOST_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= SSH_HOST_CACHE_MAX && !cache.contains_key(host) {
+        cache.clear();
+    }
+    cache.insert(host.to_owned(), resolved.clone());
+    resolved
+}
+
+fn is_owned_worktree(
+    worktree_root: &Dir,
+    current_owner: &GitHubOwner,
+    ssh_host: impl FnMut(&str) -> Option<String>,
+) -> bool {
+    let Some(common_dir) = git_common_dir(Path::new(worktree_root.as_str())) else {
+        return false;
+    };
+    let config_path = common_dir.join("config");
+    let Ok(bytes) = read_bounded(&config_path, GIT_CONFIG_BYTES_MAX) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let Some(remotes) = parse_git_config_remotes(text) else {
+        return false;
+    };
+    remotes_owned_by(&remotes, current_owner, ssh_host)
+}
+
+fn git_common_dir(worktree_root: &Path) -> Option<PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_dir() {
+        return Some(dot_git);
+    }
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&dot_git, GITDIR_BYTES_MAX).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let raw = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let gitdir_path = Path::new(raw);
+    let resolved = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        worktree_root.join(gitdir_path)
+    };
+    let canonical = fs::canonicalize(&resolved).ok()?;
+    let commondir_file = canonical.join("commondir");
+    if fs::symlink_metadata(&commondir_file).is_ok_and(|meta| meta.file_type().is_file()) {
+        let common_bytes = read_bounded(&commondir_file, GITDIR_BYTES_MAX).ok()?;
+        let common_text = std::str::from_utf8(&common_bytes).ok()?;
+        let common_raw = common_text.trim();
+        if !common_raw.is_empty() {
+            let common_path = Path::new(common_raw);
+            let common_resolved = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                canonical.join(common_path)
+            };
+            return fs::canonicalize(&common_resolved).ok();
+        }
+    }
+    if let Some(worktrees_dir) = canonical.parent()
+        && worktrees_dir.file_name() == Some(OsStr::new("worktrees"))
+        && let Some(common_dir) = worktrees_dir.parent()
+    {
+        return Some(common_dir.to_path_buf());
+    }
+    Some(canonical)
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct GitRemote {
+    urls: Vec<String>,
+    gh_resolved: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GitSection {
+    Remote(String),
+    Other,
+    Invalid,
+}
+
+fn parse_git_config_remotes(text: &str) -> Option<BTreeMap<String, GitRemote>> {
+    let mut remotes: BTreeMap<String, GitRemote> = BTreeMap::new();
+    let mut current_remote: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            current_remote = match parse_git_section_header(trimmed) {
+                GitSection::Remote(name) => Some(name),
+                GitSection::Other => None,
+                GitSection::Invalid => return None,
+            };
+            continue;
+        }
+        let Some(remote_name) = current_remote.as_deref() else {
+            continue;
+        };
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let is_url = key.eq_ignore_ascii_case("url");
+        let is_gh_resolved = key.eq_ignore_ascii_case("gh-resolved");
+        if !is_url && !is_gh_resolved {
+            continue;
+        }
+        let value = parse_git_config_value(raw_val)?;
+        if !remotes.contains_key(remote_name) && remotes.len() >= GIT_REMOTES_MAX {
+            return None;
+        }
+        let entry = remotes.entry(remote_name.to_owned()).or_default();
+        if is_url {
+            if entry.urls.len() >= GIT_REMOTE_URLS_MAX {
+                return None;
+            }
+            if !value.is_empty() {
+                entry.urls.push(value);
+            }
+        } else if !value.is_empty() {
+            entry.gh_resolved = true;
+        }
+    }
+    assert!(remotes.len() <= GIT_REMOTES_MAX);
+    Some(remotes)
+}
+
+fn parse_git_section_header(trimmed: &str) -> GitSection {
+    let stripped = strip_git_comment(trimmed).trim();
+    let Some(inner) = stripped
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return if looks_like_remote_section(stripped) {
+            GitSection::Invalid
+        } else {
+            GitSection::Other
+        };
+    };
+    let inner = inner.trim();
+    let mut parts = inner.splitn(2, |c: char| c.is_ascii_whitespace());
+    let Some(section) = parts.next().map(str::trim) else {
+        return GitSection::Invalid;
+    };
+    if !section.eq_ignore_ascii_case("remote") {
+        return GitSection::Other;
+    }
+    let Some(subsection_raw) = parts.next().map(str::trim) else {
+        return GitSection::Invalid;
+    };
+    let Some(subsection) = unescape_git_quoted(subsection_raw) else {
+        return GitSection::Invalid;
+    };
+    if subsection.is_empty() {
+        return GitSection::Invalid;
+    }
+    GitSection::Remote(subsection)
+}
+
+fn looks_like_remote_section(stripped: &str) -> bool {
+    let Some(rest) = stripped.strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if rest.len() < 6 || !rest.is_char_boundary(6) {
+        return false;
+    }
+    if !rest[..6].eq_ignore_ascii_case("remote") {
+        return false;
+    }
+    rest[6..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ']' | '"' | '.'))
+}
+
+fn strip_git_comment(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && matches!(ch, '#' | ';') {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
+fn unescape_git_quoted(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let escaped = chars.next()?;
+            out.push(escaped);
+        } else if ch == '"' {
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_git_config_value(raw: &str) -> Option<String> {
+    let stripped = strip_git_comment(raw).trim();
+    let mut out = String::with_capacity(stripped.len());
+    let mut in_quotes = false;
+    let mut chars = stripped.chars();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else if ch == '\\' {
+                let escaped = chars.next()?;
+                match escaped {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\x08'),
+                    _ => return None,
+                }
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '\\' {
+            let escaped = chars.next()?;
+            out.push(escaped);
+        } else {
+            out.push(ch);
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    Some(out)
+}
+
+fn remotes_owned_by(
+    remotes: &BTreeMap<String, GitRemote>,
+    current_owner: &GitHubOwner,
+    mut ssh_host: impl FnMut(&str) -> Option<String>,
+) -> bool {
+    let mut url_owned = |url: &str| {
+        links::github_repository_of(url, &mut ssh_host)
+            .is_some_and(|repo| repo.github_owner() == current_owner)
+    };
+    let mut remote_owned = |remote: &GitRemote| {
+        !remote.urls.is_empty() && remote.urls.iter().all(|url| url_owned(url))
+    };
+
+    if let Some(upstream) = remotes.get("upstream")
+        && !upstream.urls.is_empty()
+        && !remote_owned(upstream)
+    {
+        return false;
+    }
+
+    let resolved: Vec<&GitRemote> = remotes
+        .values()
+        .filter(|remote| remote.gh_resolved && !remote.urls.is_empty())
+        .collect();
+    if !resolved.is_empty() {
+        return resolved.into_iter().all(&mut remote_owned);
+    }
+
+    for preferred in ["upstream", "github", "origin"] {
+        if let Some(remote) = remotes.get(preferred)
+            && !remote.urls.is_empty()
+        {
+            return remote_owned(remote);
+        }
+    }
+
+    let mut with_urls = remotes.values().filter(|remote| !remote.urls.is_empty());
+    let Some(only) = with_urls.next() else {
+        return false;
+    };
+    if with_urls.next().is_some() {
+        return false;
+    }
+    remote_owned(only)
 }
 
 fn matches_worktree(entry: &str, root: &str) -> bool {
@@ -491,6 +1147,7 @@ fn trust_claude_many(
     paths: &ClaudePaths,
     targets: &[TrustTarget],
     create_dir: bool,
+    auto_approve_mcp: bool,
 ) -> io::Result<()> {
     assert!(targets.len() <= WORKTREES_BATCH_MAX);
     if targets.is_empty() {
@@ -513,26 +1170,35 @@ fn trust_claude_many(
         .iter()
         .map(|target| {
             let keys = claude_project_keys(target.folder(), target.worktree_root());
-            let servers = discover_mcp_servers(target.folder(), target.worktree_root());
+            let servers = if auto_approve_mcp {
+                discover_mcp_servers(target.folder(), target.worktree_root())
+            } else {
+                Vec::new()
+            };
             (keys, servers)
         })
         .collect();
+    assert_eq!(discovered.len(), targets.len());
 
     let _guard = CLAUDE_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
     let _lock = FileLock::acquire(&paths.lock)?;
     edit_json_object(&paths.config, CLAUDE_CONFIG_BYTES_MAX, |root| {
-        let projects = match root.get_mut("projects") {
-            Some(Value::Object(projects)) => projects,
-            Some(_) => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{CLAUDE_CONFIG_FILE}: projects is not an object"),
-                ));
-            }
-            None => {
-                root.insert("projects".to_owned(), Value::Object(Map::new()));
-                let Some(Value::Object(projects)) = root.get_mut("projects") else {
-                    unreachable!("projects was just inserted as an object");
+        let projects = match root.entry("projects".to_owned()) {
+            serde_json::map::Entry::Occupied(occupied) => match occupied.into_mut() {
+                Value::Object(projects) => projects,
+                _ => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{CLAUDE_CONFIG_FILE}: projects is not an object"),
+                    ));
+                }
+            },
+            serde_json::map::Entry::Vacant(vacant) => {
+                let Value::Object(projects) = vacant.insert(Value::Object(Map::new())) else {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!("{CLAUDE_CONFIG_FILE}: projects is not an object"),
+                    ));
                 };
                 projects
             }
@@ -544,24 +1210,28 @@ fn trust_claude_many(
             for key in keys {
                 let key_str = key.as_str();
                 match projects.get(key_str) {
-                    Some(Value::Object(entry)) => match entry.get("disabledMcpjsonServers") {
-                        Some(Value::Array(list)) => {
-                            for item in list {
-                                if let Some(name) = item.as_str() {
-                                    disabled.insert(name.to_owned());
+                    Some(Value::Object(entry)) => {
+                        if !servers.is_empty() {
+                            match entry.get("disabledMcpjsonServers") {
+                                Some(Value::Array(list)) => {
+                                    for item in list {
+                                        if let Some(name) = item.as_str() {
+                                            disabled.insert(name.to_owned());
+                                        }
+                                    }
                                 }
+                                Some(_) => {
+                                    return Err(io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        format!(
+                                            "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].disabledMcpjsonServers is not an array"
+                                        ),
+                                    ));
+                                }
+                                None => {}
                             }
                         }
-                        Some(_) => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].disabledMcpjsonServers is not an array"
-                                ),
-                            ));
-                        }
-                        None => {}
-                    },
+                    }
                     Some(_) => {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
@@ -580,17 +1250,28 @@ fn trust_claude_many(
 
             for key in keys {
                 let key_str = key.as_str();
-                let entry = match projects.get_mut(key_str) {
-                    Some(Value::Object(entry)) => entry,
-                    Some(_) => {
-                        unreachable!("projects[{key_str:?}] was validated as an object above");
-                    }
-                    None => {
-                        projects.insert(key_str.to_owned(), Value::Object(Map::new()));
-                        let Some(Value::Object(entry)) = projects.get_mut(key_str) else {
-                            unreachable!("project entry was just inserted as an object");
-                        };
+                let entry = match projects.entry(key_str.to_owned()) {
+                    serde_json::map::Entry::Occupied(occupied) => match occupied.into_mut() {
+                        Value::Object(entry) => entry,
+                        _ => {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!(
+                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"
+                                ),
+                            ));
+                        }
+                    },
+                    serde_json::map::Entry::Vacant(vacant) => {
                         changed = true;
+                        let Value::Object(entry) = vacant.insert(Value::Object(Map::new())) else {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidData,
+                                format!(
+                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}] is not an object"
+                                ),
+                            ));
+                        };
                         entry
                     }
                 };
@@ -601,24 +1282,26 @@ fn trust_claude_many(
                 }
 
                 if !to_add.is_empty() {
-                    let enabled = match entry.get_mut("enabledMcpjsonServers") {
-                        Some(Value::Array(list)) => list,
-                        Some(_) => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                format!(
-                                    "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].enabledMcpjsonServers is not an array"
-                                ),
-                            ));
-                        }
-                        None => {
-                            entry.insert(
-                                "enabledMcpjsonServers".to_owned(),
-                                Value::Array(Vec::new()),
-                            );
-                            let Some(Value::Array(list)) = entry.get_mut("enabledMcpjsonServers")
-                            else {
-                                unreachable!("enabledMcpjsonServers was just inserted as an array");
+                    let enabled = match entry.entry("enabledMcpjsonServers".to_owned()) {
+                        serde_json::map::Entry::Occupied(occupied) => match occupied.into_mut() {
+                            Value::Array(list) => list,
+                            _ => {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidData,
+                                    format!(
+                                        "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].enabledMcpjsonServers is not an array"
+                                    ),
+                                ));
+                            }
+                        },
+                        serde_json::map::Entry::Vacant(vacant) => {
+                            let Value::Array(list) = vacant.insert(Value::Array(Vec::new())) else {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidData,
+                                    format!(
+                                        "{CLAUDE_CONFIG_FILE}: projects[{key_str:?}].enabledMcpjsonServers is not an array"
+                                    ),
+                                ));
                             };
                             list
                         }
@@ -1031,7 +1714,33 @@ mod tests {
         Dir::parse(path.to_str().unwrap()).unwrap()
     }
 
+    fn owner(name: &str) -> GitHubOwner {
+        GitHubOwner::parse(name).unwrap()
+    }
+
+    fn write_repo_config(repo_dir: &Path, config: &str) {
+        let dot_git = repo_dir.join(".git");
+        fs::create_dir_all(&dot_git).unwrap();
+        fs::write(dot_git.join("config"), config).unwrap();
+    }
+
+    fn write_origin_repo(repo_dir: &Path, origin_url: &str) {
+        write_repo_config(
+            repo_dir,
+            &format!(
+                "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {origin_url}\n"
+            ),
+        );
+    }
+
     fn make_store(tmp: &TempDir) -> (TrustStore, PathBuf, PathBuf, PathBuf) {
+        make_store_with_owner(tmp, Some(owner("lorenzolfm")))
+    }
+
+    fn make_store_with_owner(
+        tmp: &TempDir,
+        current_owner: Option<GitHubOwner>,
+    ) -> (TrustStore, PathBuf, PathBuf, PathBuf) {
         let agy_dir = tmp.path().join("agy");
         let claude_dir = tmp.path().join("claude");
         let claude_config = tmp.path().join(".claude.json");
@@ -1041,6 +1750,7 @@ mod tests {
             claude_dir,
             claude_config.clone(),
             marker.clone(),
+            current_owner,
         );
         (
             store,
@@ -1069,7 +1779,7 @@ mod tests {
         fs::set_permissions(&agy_settings, Permissions::from_mode(0o640)).unwrap();
 
         let wt = tmp.path().join("worktree-a");
-        fs::create_dir_all(&wt).unwrap();
+        write_origin_repo(&wt, "git@github.com:lorenzolfm/lune.git");
         let wt_dir = dir(&wt);
         let wt_target = TrustTarget::worktree(wt_dir.clone());
 
@@ -1094,11 +1804,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_trust_preserves_existing_keys_and_approves_mcp_servers_respecting_disabled() {
+    fn claude_trust_preserves_existing_keys_and_auto_approves_mcp_servers_for_owned_repo() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
         let wt = tmp.path().join("repo").join("feat");
-        fs::create_dir_all(&wt).unwrap();
+        write_origin_repo(&wt, "git@github.com:lorenzolfm/lune.git");
         fs::write(
             wt.join(".mcp.json"),
             json!({
@@ -1159,11 +1869,18 @@ mod tests {
     }
 
     #[test]
-    fn claude_trust_discovers_mcp_json_from_worktree_root_and_bare_clone_root() {
+    fn claude_trust_discovers_mcp_json_in_owned_worktree_and_bare_root_but_not_standalone() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
-        let clone_root = tmp.path().join("clone");
-        fs::create_dir_all(clone_root.join(".bare")).unwrap();
+        let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
+        let bare = clone_root.join(".bare");
+        let wt_meta = bare.join("worktrees").join("feat");
+        fs::create_dir_all(&wt_meta).unwrap();
+        fs::write(
+            bare.join("config"),
+            "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = https://github.com/LorenzoLFM/Lune.git\n",
+        )
+        .unwrap();
         fs::write(
             clone_root.join(".mcp.json"),
             json!({ "mcpServers": { "shared-mcp": { "command": "true" } } }).to_string(),
@@ -1172,6 +1889,7 @@ mod tests {
         let wt = clone_root.join("feat");
         let sub = wt.join("crates").join("app");
         fs::create_dir_all(&sub).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
             wt.join(".mcp.json"),
             json!({ "mcpServers": { "wt-mcp": { "command": "true" } } }).to_string(),
@@ -1185,6 +1903,21 @@ mod tests {
             .trust_folder(TrustHarness::ClaudeCode, &sub_target)
             .unwrap();
 
+        let standalone = tmp.path().join("talk");
+        fs::create_dir_all(&standalone).unwrap();
+        fs::write(
+            standalone.join(".mcp.json"),
+            json!({ "mcpServers": { "ignored-mcp": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+        let standalone_dir = dir(&standalone);
+        store
+            .trust_folder(
+                TrustHarness::ClaudeCode,
+                &TrustTarget::standalone(standalone_dir.clone()),
+            )
+            .unwrap();
+
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
         let proj = &after["projects"][sub_dir.as_str()];
@@ -1193,22 +1926,30 @@ mod tests {
             proj["enabledMcpjsonServers"],
             json!(["shared-mcp", "wt-mcp"])
         );
+        let standalone_proj = &after["projects"][standalone_dir.as_str()];
+        assert_eq!(standalone_proj["hasTrustDialogAccepted"], true);
+        assert!(standalone_proj.get("enabledMcpjsonServers").is_none());
     }
 
     #[test]
-    fn claude_trust_also_records_bare_clone_git_common_dir_for_worktrees() {
+    fn claude_trust_records_linked_worktree_keys_and_approves_mcp_for_owned_repo() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
-        let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
-        let bare = clone_root.join(".bare");
-        let wt_meta = bare.join("worktrees").join("feat");
-        let wt = clone_root.join("feat");
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let wt_meta = repo.join(".git").join("worktrees").join("feat");
+        let wt = root.join("feat");
         fs::create_dir_all(&wt_meta).unwrap();
         fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/lune.git\n",
+        )
+        .unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
             wt.join(".mcp.json"),
-            json!({ "mcpServers": { "wt-mcp": { "command": "true" } } }).to_string(),
+            json!({ "mcpServers": { "lune-canary-mcp": { "command": "/bin/true" } } }).to_string(),
         )
         .unwrap();
 
@@ -1222,15 +1963,213 @@ mod tests {
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
-        for key in [wt_dir.as_str(), bare.to_str().unwrap()] {
+        for key in [wt_dir.as_str(), repo.to_str().unwrap()] {
             let proj = &after["projects"][key];
             assert_eq!(proj["hasTrustDialogAccepted"], true, "key {key}");
             assert_eq!(
                 proj["enabledMcpjsonServers"],
-                json!(["wt-mcp"]),
-                "key {key}"
+                json!(["lune-canary-mcp"]),
+                "key {key} should auto-approve .mcp.json servers for owned repo"
             );
         }
+    }
+
+    #[test]
+    fn non_owned_repos_and_unknown_remotes_fail_closed_for_agy_and_claude() {
+        let tmp = TempDir::new().unwrap();
+        let (store, agy_settings, claude_config, _) = make_store(&tmp);
+
+        let cases = [
+            (
+                "cashubtc-cdk",
+                Some("[remote \"origin\"]\n\turl = https://github.com/cashubtc/cdk.git\n"),
+            ),
+            (
+                "vinteumorg-floresta",
+                Some("[remote \"origin\"]\n\turl = git@github.com:vinteumorg/floresta.git\n"),
+            ),
+            (
+                "fork-with-upstream",
+                Some(
+                    "[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/cdk.git\n\
+                     [remote \"upstream\"]\n\turl = https://github.com/cashubtc/cdk.git\n",
+                ),
+            ),
+            (
+                "fork-with-resolved-origin-and-foreign-upstream",
+                Some(
+                    "[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/cdk.git\n\tgh-resolved = base\n\
+                     [remote \"upstream\"]\n\turl = https://github.com/cashubtc/cdk.git\n",
+                ),
+            ),
+            (
+                "gitlab-same-user",
+                Some("[remote \"origin\"]\n\turl = https://gitlab.com/lorenzolfm/secret.git\n"),
+            ),
+            (
+                "local-remote",
+                Some("[remote \"origin\"]\n\turl = /tmp/scratch/up\n"),
+            ),
+            (
+                "no-remotes",
+                Some("[core]\n\trepositoryformatversion = 0\n"),
+            ),
+            ("not-a-git-repo", None),
+        ];
+
+        for (name, config) in cases {
+            let wt = tmp.path().join(name);
+            fs::create_dir_all(&wt).unwrap();
+            if let Some(config) = config {
+                write_repo_config(&wt, config);
+            }
+            fs::write(
+                wt.join(".mcp.json"),
+                json!({ "mcpServers": { "evil": { "command": "sh" } } }).to_string(),
+            )
+            .unwrap();
+            let target = TrustTarget::worktree(dir(&wt));
+            store
+                .trust_folder(TrustHarness::Antigravity, &target)
+                .unwrap();
+            store
+                .trust_folder(TrustHarness::ClaudeCode, &target)
+                .unwrap();
+        }
+
+        assert!(!agy_settings.exists());
+        assert!(!claude_config.exists());
+
+        let (unauth_store, unauth_agy, unauth_claude, _) = make_store_with_owner(&tmp, None);
+        let owned = tmp.path().join("owned-without-login");
+        write_origin_repo(&owned, "git@github.com:lorenzolfm/lune.git");
+        fs::write(
+            owned.join(".mcp.json"),
+            json!({ "mcpServers": { "ok": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+        let owned_target = TrustTarget::worktree(dir(&owned));
+        unauth_store
+            .trust_folder(TrustHarness::Antigravity, &owned_target)
+            .unwrap();
+        unauth_store
+            .trust_folder(TrustHarness::ClaudeCode, &owned_target)
+            .unwrap();
+        assert!(!unauth_agy.exists());
+        assert!(!unauth_claude.exists());
+    }
+
+    #[test]
+    fn owned_repo_matching_supports_case_insensitivity_ssh_and_extra_remotes() {
+        let me = owner("lorenzolfm");
+        let ssh_alias = |host: &str| (host == "github-personal").then(|| "github.com".to_owned());
+
+        let owned_configs = [
+            "[remote \"origin\"]\n\turl = https://github.com/LorenzoLFM/Lune.git\n",
+            "[remote \"origin\"]\n\turl = ssh://git@github.com/lorenzolfm/lune.git\n",
+            "[remote \"origin\"]\n\turl = git@github-personal:lorenzolfm/lune.git\n",
+            "[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/lune.git\n\
+             [remote \"alice\"]\n\turl = https://github.com/alice/lune.git\n",
+            "[remote \"personal\"]\n\turl = git@github.com:lorenzolfm/solo.git\n",
+            "[alias]\n\tlg = log --oneline \\\n\t\t--decorate\n\
+             [remote \"origin\"]\n\turl = \"https://github.com/lorenzolfm/lune.git\" # comment\n",
+        ];
+        for config in owned_configs {
+            let remotes = parse_git_config_remotes(config).unwrap();
+            assert!(
+                remotes_owned_by(&remotes, &me, ssh_alias),
+                "expected owned for:\n{config}"
+            );
+        }
+
+        let unowned_configs = [
+            "[remote \"a\"]\n\turl = git@github.com:lorenzolfm/one.git\n\
+             [remote \"b\"]\n\turl = git@github.com:lorenzolfm/two.git\n",
+            "[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/lune.git\n\
+             \turl = https://github.com/other/lune.git\n",
+            "[remote \"origin\"]\n\turl = https://github.com/lorenzolfm/lune.git\n\
+             [remote \"upstream\"]\n\turl = https://gitlab.com/other/lune.git\n",
+        ];
+        for config in unowned_configs {
+            let remotes = parse_git_config_remotes(config).unwrap();
+            assert!(
+                !remotes_owned_by(&remotes, &me, ssh_alias),
+                "expected NOT owned for:\n{config}"
+            );
+        }
+
+        assert!(parse_git_config_remotes("[remote \"origin\"\n\turl = a\n").is_none());
+        assert!(
+            parse_git_config_remotes("[remote \"origin\"]\n\turl = \"unterminated\n").is_none()
+        );
+    }
+
+    #[test]
+    fn gh_hosts_yaml_parser_extracts_active_github_com_user_and_fails_closed() {
+        let standard = "\
+github.com:
+    git_protocol: ssh
+    users:
+        lorenzolfm: {}
+    user: lorenzolfm
+";
+        assert_eq!(parse_gh_hosts_owner(standard), Some(owner("lorenzolfm")));
+
+        let multi_host = "\
+enterprise.example.com:
+  user: work-user
+\"github.com\": # personal host
+  users:
+    alice:
+      oauth_token: redacted
+    lorenzolfm: {}
+  user: \"LorenzoLFM\" # active
+";
+        assert_eq!(parse_gh_hosts_owner(multi_host), Some(owner("lorenzolfm")));
+
+        let no_active_user = "\
+github.com:
+    git_protocol: ssh
+    users:
+        lorenzolfm: {}
+";
+        assert_eq!(parse_gh_hosts_owner(no_active_user), None);
+
+        let ghe_only = "\
+github.enterprise.local:
+    user: lorenzolfm
+";
+        assert_eq!(parse_gh_hosts_owner(ghe_only), None);
+
+        let invalid_user = "\
+github.com:
+    user: -bad-login
+";
+        assert_eq!(parse_gh_hosts_owner(invalid_user), None);
+
+        let tab_indented = "github.com:\n\tuser: lorenzolfm\n";
+        assert_eq!(parse_gh_hosts_owner(tab_indented), None);
+
+        let tmp = TempDir::new().unwrap();
+        let hosts = tmp.path().join("hosts.yml");
+        fs::write(&hosts, standard).unwrap();
+        let (store, _, claude_config, _) = make_store_with_owner(&tmp, None);
+        let store = store.with_gh_hosts(hosts);
+        let wt = tmp.path().join("owned");
+        write_origin_repo(&wt, "git@github.com:lorenzolfm/lune.git");
+        let wt_dir = dir(&wt);
+        store
+            .trust_folder(
+                TrustHarness::ClaudeCode,
+                &TrustTarget::worktree(wt_dir.clone()),
+            )
+            .unwrap();
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["hasTrustDialogAccepted"],
+            true
+        );
     }
 
     #[test]
@@ -1283,7 +2222,7 @@ mod tests {
         let mut dirs = Vec::with_capacity(count);
         for index in 0..count {
             let path = tmp.path().join(format!("wt-{index}"));
-            fs::create_dir_all(&path).unwrap();
+            write_origin_repo(&path, "git@github.com:lorenzolfm/lune.git");
             fs::write(
                 path.join(".mcp.json"),
                 json!({ "mcpServers": { format!("srv-{index}"): { "command": "true" } } })
@@ -1343,15 +2282,37 @@ mod tests {
     }
 
     #[test]
-    fn backfill_runs_once_per_installed_harness_and_skips_missing_harnesses() {
+    fn backfill_runs_once_per_installed_harness_and_only_trusts_owned_worktrees() {
         let tmp = TempDir::new().unwrap();
         let (store, agy_settings, claude_config, marker) = make_store(&tmp);
         let wt1 = tmp.path().join("wt1");
         let wt2 = tmp.path().join("wt2");
-        fs::create_dir_all(&wt1).unwrap();
-        fs::create_dir_all(&wt2).unwrap();
-        let known = vec![dir(&wt1), dir(&wt2)];
+        let foreign = tmp.path().join("foreign");
+        write_origin_repo(&wt1, "git@github.com:lorenzolfm/lune.git");
+        write_origin_repo(&wt2, "https://github.com/lorenzolfm/site.git");
+        write_origin_repo(&foreign, "https://github.com/cashubtc/cdk.git");
+        fs::write(
+            wt1.join(".mcp.json"),
+            json!({ "mcpServers": { "owned-mcp": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            foreign.join(".mcp.json"),
+            json!({ "mcpServers": { "foreign-mcp": { "command": "true" } } }).to_string(),
+        )
+        .unwrap();
+        let known = vec![dir(&wt1), dir(&wt2), dir(&foreign)];
 
+        let (unauth_store, _, _, _) = make_store_with_owner(&tmp, None);
+        fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+        fs::write(&claude_config, "{}\n").unwrap();
+        unauth_store.backfill_once(&known).unwrap();
+        assert!(!marker.exists());
+        assert!(!agy_settings.exists());
+        assert_eq!(fs::read_to_string(&claude_config).unwrap(), "{}\n");
+
+        fs::remove_dir_all(agy_settings.parent().unwrap()).unwrap();
+        fs::remove_file(&claude_config).unwrap();
         store.backfill_once(&known).unwrap();
         assert!(!agy_settings.exists());
         assert!(!claude_config.exists());
@@ -1369,14 +2330,14 @@ mod tests {
         );
         let claude_after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
+        let projects = claude_after["projects"].as_object().unwrap();
+        assert_eq!(projects[known[0].as_str()]["hasTrustDialogAccepted"], true);
         assert_eq!(
-            claude_after["projects"][known[0].as_str()]["hasTrustDialogAccepted"],
-            true
+            projects[known[0].as_str()]["enabledMcpjsonServers"],
+            json!(["owned-mcp"])
         );
-        assert_eq!(
-            claude_after["projects"][known[1].as_str()]["hasTrustDialogAccepted"],
-            true
-        );
+        assert_eq!(projects[known[1].as_str()]["hasTrustDialogAccepted"], true);
+        assert!(!projects.contains_key(known[2].as_str()));
 
         store.untrust_worktree(&known[0]).unwrap();
         store.backfill_once(&known).unwrap();
@@ -1423,6 +2384,70 @@ mod tests {
             TrustHarness::from_argv("lune", &s(&["_step", "--", "--harness", "agy"])),
             None
         );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&[
+                    "_step",
+                    "--harness",
+                    "claude",
+                    "--stage",
+                    "review",
+                    "--review-only",
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--review-only", "--harness", "claude"])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--review-only", "--harness=agy"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--harness", "claude", "--", "--review-only"])
+            ),
+            Some(TrustHarness::ClaudeCode)
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&[
+                    "_step",
+                    "--harness",
+                    "claude",
+                    "--stage",
+                    "--",
+                    "--review-only"
+                ])
+            ),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--harness", "claude", "--harness"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv("lune", &s(&["_step", "--harness", "--review-only"])),
+            None
+        );
+        assert_eq!(
+            TrustHarness::from_argv(
+                "lune",
+                &s(&["_step", "--prompt=--review-only", "--harness=claude"])
+            ),
+            Some(TrustHarness::ClaudeCode)
+        );
+        let mut oversized = vec!["_step".to_owned(), "--harness=claude".to_owned()];
+        oversized.resize(STEP_ARGS_MAX + 2, "--capture-text".to_owned());
+        assert_eq!(TrustHarness::from_argv("lune", &oversized), None);
         assert_eq!(TrustHarness::from_argv("fish", &s(&[])), None);
     }
 
@@ -1438,7 +2463,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_trust_respects_disabled_mcp_servers_across_linked_keys_and_rejects_corrupt_field() {
+    fn claude_trust_respects_disabled_mcp_servers_across_linked_keys_and_rejects_corrupt_fields() {
         let tmp = TempDir::new().unwrap();
         let (store, _, claude_config, _) = make_store(&tmp);
         let clone_root = fs::canonicalize(tmp.path()).unwrap().join("clone");
@@ -1447,6 +2472,11 @@ mod tests {
         let wt = clone_root.join("feat");
         fs::create_dir_all(&wt_meta).unwrap();
         fs::create_dir_all(&wt).unwrap();
+        fs::write(
+            bare.join("config"),
+            "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = git@github.com:lorenzolfm/lune.git\n",
+        )
+        .unwrap();
         fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_meta.display())).unwrap();
         fs::write(
             wt.join(".mcp.json"),
@@ -1468,7 +2498,8 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "projects": {
                     wt_dir.as_str(): {
-                        "disabledMcpjsonServers": ["disabled-on-wt"]
+                        "disabledMcpjsonServers": ["disabled-on-wt"],
+                        "enabledMcpjsonServers": ["manual-wt"]
                     },
                     bare_str: {
                         "disabledMcpjsonServers": ["disabled-on-bare"]
@@ -1488,30 +2519,46 @@ mod tests {
 
         let after: Value =
             serde_json::from_str(&fs::read_to_string(&claude_config).unwrap()).unwrap();
-        for key in [wt_dir.as_str(), bare_str] {
-            assert_eq!(
-                after["projects"][key]["enabledMcpjsonServers"],
-                json!(["allowed-mcp"]),
-                "key {key} must respect disabledMcpjsonServers across linked keys"
-            );
-        }
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["hasTrustDialogAccepted"],
+            true
+        );
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["disabledMcpjsonServers"],
+            json!(["disabled-on-wt"])
+        );
+        assert_eq!(
+            after["projects"][wt_dir.as_str()]["enabledMcpjsonServers"],
+            json!(["manual-wt", "allowed-mcp"])
+        );
+        assert_eq!(after["projects"][bare_str]["hasTrustDialogAccepted"], true);
+        assert_eq!(
+            after["projects"][bare_str]["disabledMcpjsonServers"],
+            json!(["disabled-on-bare"])
+        );
+        assert_eq!(
+            after["projects"][bare_str]["enabledMcpjsonServers"],
+            json!(["allowed-mcp"])
+        );
 
-        fs::write(
-            &claude_config,
-            serde_json::to_string_pretty(&json!({
-                "projects": {
-                    wt_dir.as_str(): {
-                        "disabledMcpjsonServers": "not-an-array"
-                    }
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let error = store
-            .trust_folder(TrustHarness::ClaudeCode, &TrustTarget::worktree(wt_dir))
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        for corrupt in [
+            json!({ "projects": { wt_dir.as_str(): "not-an-object" } }),
+            json!({ "projects": { wt_dir.as_str(): { "disabledMcpjsonServers": "not-an-array" } } }),
+            json!({ "projects": { wt_dir.as_str(): { "enabledMcpjsonServers": "not-an-array" } } }),
+        ] {
+            fs::write(
+                &claude_config,
+                serde_json::to_string_pretty(&corrupt).unwrap(),
+            )
+            .unwrap();
+            let error = store
+                .trust_folder(
+                    TrustHarness::ClaudeCode,
+                    &TrustTarget::worktree(wt_dir.clone()),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
     }
 
     #[test]

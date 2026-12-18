@@ -2,7 +2,7 @@ use std::fmt;
 
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
-use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{CloseTarget, ProjectId, ViewId, WorktreeId};
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::unread::Unplaced;
 use luned::api::Agent;
@@ -16,16 +16,25 @@ const UNTOLD: &str = "lune cannot tell which agents it ends";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     View(ViewKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
     Worktree(WorktreeId),
     Project,
+}
+
+impl From<CloseTarget> for Scope {
+    fn from(target: CloseTarget) -> Self {
+        match target {
+            CloseTarget::Terminal(key) => Self::View(ViewKey::of(key)),
+            CloseTarget::ViewById(view) => Self::ViewById(view),
+        }
+    }
 }
 
 impl Scope {
     #[must_use]
     pub fn action(self) -> Action {
         match self {
-            Scope::View(_) | Scope::NonTerminal(_) => Action::CloseTerminal,
+            Scope::View(_) | Scope::ViewById(_) => Action::CloseTerminal,
             Scope::Worktree(_) => Action::CloseWorktree,
             Scope::Project => Action::CloseProject,
         }
@@ -35,7 +44,7 @@ impl Scope {
     pub const fn title(self) -> &'static str {
         match self {
             Scope::View(_) => "Terminal",
-            Scope::NonTerminal(_) => "View",
+            Scope::ViewById(_) => "View",
             Scope::Worktree(_) => "Worktree",
             Scope::Project => "Project",
         }
@@ -93,7 +102,7 @@ pub fn unread_in<'a>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     View(ViewKey),
-    NonTerminal(ViewId),
+    ViewById(ViewId),
     Worktree {
         worktree: WorktreeId,
         views: Vec<TerminalKey>,
@@ -110,7 +119,7 @@ pub enum Act {
 impl Act {
     pub fn noun(&self) -> &'static str {
         match self {
-            Act::View(_) | Act::NonTerminal(_) => "view",
+            Act::View(_) | Act::ViewById(_) => "view",
             Act::Worktree { .. } => "worktree",
             Act::Project { .. } => "project",
         }
@@ -118,7 +127,7 @@ impl Act {
 
     fn what(&self) -> String {
         match self {
-            Act::View(_) | Act::NonTerminal(_) => "Close the view".to_owned(),
+            Act::View(_) | Act::ViewById(_) => "Close the view".to_owned(),
             Act::Worktree { .. } => "Close the worktree".to_owned(),
             Act::Project { session, .. } => format!("Close project {session}"),
         }
@@ -126,7 +135,7 @@ impl Act {
 
     fn always_asks(&self) -> bool {
         match self {
-            Act::View(_) | Act::NonTerminal(_) | Act::Worktree { .. } => false,
+            Act::View(_) | Act::ViewById(_) | Act::Worktree { .. } => false,
             Act::Project { .. } => true,
         }
     }
@@ -134,7 +143,7 @@ impl Act {
     pub fn takes(&self, terminal: TerminalKey) -> bool {
         match self {
             Act::View(view) => terminal == view.key(),
-            Act::NonTerminal(_) => false,
+            Act::ViewById(_) => false,
             Act::Worktree { views, .. } => views.contains(&terminal),
             Act::Project { .. } => true,
         }
@@ -143,7 +152,8 @@ impl Act {
     pub fn closes(&self, place: &Place) -> bool {
         match (self, place) {
             (Act::View(view), Place::View(at)) => at.view() == *view,
-            (Act::NonTerminal(view), Place::NonTerminal(at)) => at.view == *view,
+            (Act::ViewById(view), Place::Sleeping(at)) => at.view == *view,
+            (Act::ViewById(view), Place::NonTerminal(at)) => at.view == *view,
             (Act::Worktree { worktree, .. }, Place::Worktree(at)) => at.worktree == *worktree,
             (Act::Worktree { worktree, .. }, Place::View(at)) => {
                 at.worktree().worktree == *worktree
@@ -159,10 +169,7 @@ impl Act {
                 Act::View(_),
                 Place::Session(_) | Place::Worktree(_) | Place::Sleeping(_) | Place::NonTerminal(_),
             )
-            | (
-                Act::NonTerminal(_),
-                Place::Session(_) | Place::Worktree(_) | Place::View(_) | Place::Sleeping(_),
-            )
+            | (Act::ViewById(_), Place::Session(_) | Place::Worktree(_) | Place::View(_))
             | (Act::Worktree { .. }, Place::Session(_)) => false,
         }
     }
@@ -224,7 +231,7 @@ impl Ending {
 impl Plan {
     pub fn of(act: Act, agents: Result<&[(TerminalKey, Doing)], Untold>) -> Self {
         let ending = match &act {
-            Act::NonTerminal(_) => Ok(Ending::default()),
+            Act::ViewById(_) => Ok(Ending::default()),
             Act::View(_) | Act::Worktree { .. } | Act::Project { .. } => agents.map(|agents| {
                 let taken = agents.iter().filter(|(terminal, _)| act.takes(*terminal));
                 Ending::of(taken.map(|(_, doing)| *doing))

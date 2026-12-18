@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::{ArgGroup, Args, ValueEnum};
 use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{
-    STEP_FAILURE_BYTES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN,
+    Effort, STEP_FAILURE_BYTES_MAX, STEP_IDLE_SECS_DEFAULT, STEP_IDLE_SECS_MAX, STEP_IDLE_SECS_MIN,
     STEP_PROMPT_BYTES_MAX, STEP_SAID_NOTHING, STEP_TIMEOUT_SECS_DEFAULT, STEP_TIMEOUT_SECS_MAX,
     STEP_TIMEOUT_SECS_MIN, SessionId, StepFailure, StepFiles, StepReport, StepSaid, StepStamp,
 };
@@ -260,6 +260,8 @@ impl<'a> StepTargetRef<'a> {
 pub(crate) struct StepArgs {
     #[arg(long, value_enum)]
     harness: StepHarness,
+    #[arg(long)]
+    effort: Option<Effort>,
     #[arg(long)]
     stage: String,
     #[arg(
@@ -620,6 +622,9 @@ fn started<'a>(
         TIMEOUT_SECS_MAX,
     )?;
     let idle_secs = parse_secs_bounded("idle_secs", args.idle_secs, IDLE_SECS_MIN, IDLE_SECS_MAX)?;
+    if let Some(effort) = args.effort {
+        effort.validate(args.harness.flow())?;
+    }
     let prompt = read_prompt(files.prompt_source())?;
     let pi_session = parse_pi_session(args.harness, args.pi_session.as_deref())?;
     let resume_session = args
@@ -660,6 +665,7 @@ fn started<'a>(
         StepTarget::Standard(args.harness)
     };
     let step = StepPlan {
+        effort: args.effort,
         target,
         stage,
         prompt,
@@ -871,6 +877,7 @@ fn read_reported(path: Option<&Path>) -> Result<Option<StepSaid>, String> {
 
 struct StepPlan<'a> {
     target: StepTarget,
+    effort: Option<Effort>,
     stage: &'a str,
     prompt: Prompt,
     session: StepSession<'a>,
@@ -918,10 +925,17 @@ pub fn build_command(
     target: StepTargetRef<'_>,
     prompt: &Prompt,
     resume_handle: Option<&SessionId>,
+    effort: Option<Effort>,
 ) -> Command {
     let harness = target.harness();
     let review_guard = target.review_guard();
     let mut command = Command::new(harness.into_harness().program());
+    if harness == StepHarness::Codex {
+        command.arg("exec");
+    }
+    if let Some(level) = effort {
+        command.args(level.args(harness.flow()));
+    }
     match harness {
         StepHarness::Claude => {
             command.args([
@@ -964,7 +978,7 @@ pub fn build_command(
             command.args(["-p", "--", prompt.as_str()]);
         }
         StepHarness::Codex => {
-            command.args(["exec", "--json", "--color", "never"]);
+            command.args(["--json", "--color", "never"]);
             if let Some(guard) = review_guard {
                 guard.apply_harness_args(&mut command);
             } else {
@@ -1101,6 +1115,7 @@ fn run_turn(
         step.target.as_ref(),
         &step.prompt,
         step.session.resume_handle(),
+        step.effort,
     );
     if step_harness == StepHarness::Agy {
         let extra_env = luned::agy_auth::resolve_for_step().map_err(Unfinished::Auth)?;
@@ -2410,6 +2425,7 @@ mod tests {
             StepTargetRef::Standard(StepHarness::Codex),
             &prompt("$tigerstyle PR #1"),
             None,
+            None,
         );
         let args: Vec<&OsStr> = standard.get_args().collect();
         assert_eq!(standard.get_program(), OsStr::new("codex"));
@@ -2432,6 +2448,7 @@ mod tests {
             StepTargetRef::ReviewOnly(&guard),
             &prompt("$thermo-nuclear-review"),
             Some(&session("019a0000-0000-7000-8000-000000000001")),
+            None,
         );
         let review_args: Vec<&OsStr> = review.get_args().collect();
         assert_eq!(
@@ -2536,11 +2553,41 @@ mod tests {
     }
 
     #[test]
+    fn fresh_and_resumed_steps_put_effort_before_the_prompt_and_session() {
+        let id = session("session-1");
+        for (harness, flags) in [
+            (
+                StepHarness::Codex,
+                &["exec", "-c", "model_reasoning_effort=high"][..],
+            ),
+            (StepHarness::Claude, &["--effort", "high"]),
+            (StepHarness::Agy, &["--effort", "high"]),
+            (StepHarness::Pi, &["--thinking", "high"]),
+        ] {
+            for resume in [None, Some(&id)] {
+                let command = build_command(
+                    StepTargetRef::Standard(harness),
+                    &prompt("do work"),
+                    resume,
+                    Some("high".parse().unwrap()),
+                );
+                let args: Vec<_> = command.get_args().collect();
+                assert!(
+                    args.starts_with(&flags.iter().map(OsStr::new).collect::<Vec<_>>()),
+                    "{args:?}"
+                );
+                assert_eq!(args.contains(&OsStr::new(id.as_str())), resume.is_some());
+            }
+        }
+    }
+
+    #[test]
     fn build_command_matches_each_harness_cli_contract() {
         let worktree = tempfile::tempdir().unwrap();
         let claude1 = build_command(
             StepTargetRef::Standard(StepHarness::Claude),
             &prompt("/tigerstyle PR #1"),
+            None,
             None,
         );
         let args: Vec<&OsStr> = claude1.get_args().collect();
@@ -2564,6 +2611,7 @@ mod tests {
             StepTargetRef::ReviewOnly(&claude_guard),
             &prompt("/thermo-nuclear-review"),
             None,
+            None,
         );
         let review_args: Vec<&OsStr> = claude_review.get_args().collect();
         let expected_claude_rules =
@@ -2577,11 +2625,22 @@ mod tests {
             }),
             "{review_args:?}"
         );
+        assert!(
+            review_args.contains(&OsStr::new("--strict-mcp-config")),
+            "{review_args:?}"
+        );
+        assert!(
+            review_args
+                .windows(2)
+                .any(|w| w == [OsStr::new("--setting-sources"), OsStr::new("user")]),
+            "{review_args:?}"
+        );
 
         let claude2 = build_command(
             StepTargetRef::Standard(StepHarness::Claude),
             &prompt("act now"),
             Some(&session("sess-123")),
+            None,
         );
         let args: Vec<&OsStr> = claude2.get_args().collect();
         assert_eq!(
@@ -2604,6 +2663,7 @@ mod tests {
             StepTargetRef::Standard(StepHarness::Agy),
             &prompt("/tigerstyle"),
             None,
+            None,
         );
         let args: Vec<&OsStr> = agy1.get_args().collect();
         assert_eq!(agy1.get_program(), OsStr::new("agy"));
@@ -2624,6 +2684,7 @@ mod tests {
             StepTargetRef::ReviewOnly(&agy_guard),
             &prompt("/thermo-nuclear-review"),
             None,
+            None,
         );
         let agy_review_args: Vec<&OsStr> = agy_review.get_args().collect();
         let expected_agy_settings =
@@ -2639,6 +2700,7 @@ mod tests {
             StepTargetRef::Standard(StepHarness::Agy),
             &prompt("fix"),
             Some(&session("conv-9")),
+            None,
         );
         let args: Vec<&OsStr> = agy2.get_args().collect();
         assert_eq!(
@@ -2658,6 +2720,7 @@ mod tests {
             StepTargetRef::Standard(StepHarness::Agy),
             &prompt("--help"),
             None,
+            None,
         );
         let args: Vec<&OsStr> = agy_dash.get_args().collect();
         assert_eq!(
@@ -2675,6 +2738,7 @@ mod tests {
             StepTargetRef::Standard(StepHarness::Pi),
             &prompt("/skill:tigerstyle"),
             Some(&session("/tmp/pi-session.jsonl")),
+            None,
         );
         let args: Vec<&OsStr> = pi.get_args().collect();
         assert_eq!(pi.get_program(), OsStr::new("pi"));
@@ -2696,6 +2760,7 @@ mod tests {
         let pi_review = build_command(
             StepTargetRef::ReviewOnly(&pi_guard),
             &prompt("/skill:thermo-nuclear-review"),
+            None,
             None,
         );
         let pi_review_args: Vec<&OsStr> = pi_review.get_args().collect();
@@ -3182,6 +3247,7 @@ mod tests {
     #[test]
     fn started_rejects_conflicting_session_flags_and_out_of_range_timers() {
         let base = StepArgs {
+            effort: None,
             harness: StepHarness::Pi,
             stage: "review".to_owned(),
             run_dir: None,
@@ -3299,6 +3365,7 @@ mod tests {
         let pi_path = dir.path().join("pi.jsonl");
         let pi_id = SessionId::parse(pi_path.to_str().unwrap()).unwrap();
         let step = StepPlan {
+            effort: None,
             target: StepTarget::Standard(StepHarness::Pi),
             stage: "review",
             prompt: Prompt::parse("check it".to_owned()).unwrap(),
@@ -3330,6 +3397,7 @@ mod tests {
     #[test]
     fn heard_line_stops_immediately_on_plain_text_trust_prompt() {
         let step = StepPlan {
+            effort: None,
             target: StepTarget::Standard(StepHarness::Agy),
             stage: "implement",
             prompt: Prompt::parse("do work".to_owned()).unwrap(),

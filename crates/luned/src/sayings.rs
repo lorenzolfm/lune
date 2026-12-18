@@ -79,6 +79,14 @@ impl Sayings {
         self.kept.is_empty()
     }
 
+    #[must_use]
+    pub fn matches(&self, published: &[api::Saying]) -> bool {
+        self.kept
+            .iter()
+            .map(|(_, saying)| saying.number)
+            .eq(published.iter().map(|saying| saying.number))
+    }
+
     pub fn prune(&mut self, now: SystemTime) {
         self.kept.retain(|(at, _)| is_fresh(*at, now));
         assert!(self.kept.len() <= KEPT);

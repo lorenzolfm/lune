@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
-use std::fmt;
-use std::num::NonZeroUsize;
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt::{self, Write as _};
+use std::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -21,9 +21,17 @@ pub const SEARCH_QUERY_BYTES_MAX: usize = 256;
 
 const SEARCH_MATCHES_MAX: usize = 4096;
 
+const SEARCH_HISTORY_MATCHES_MAX: usize = SEARCH_MATCHES_MAX * 4;
+
 pub const EXCERPT_LINES_MAX: usize = 200;
 
 pub const EXCERPT_BYTES_MAX: usize = 16 * 1024;
+
+pub const LOCAL_COMMENTS_MAX: usize = 64;
+
+pub const LOCAL_COMMENT_BODY_BYTES_MAX: usize = 4 * 1024;
+
+pub const COMMENT_BATCH_BYTES_MAX: usize = 64 * 1024;
 
 const EXCERPT_TRUNCATED_MARKER: &str = "... [truncated]";
 
@@ -35,8 +43,12 @@ const EXCERPT_CONTENT_BYTES_MAX: usize =
 const _: () = assert!(SPLIT_HARD_MIN_WIDTH <= SPLIT_MIN_WIDTH);
 const _: () = assert!(SEARCH_QUERY_BYTES_MAX > 0);
 const _: () = assert!(SEARCH_MATCHES_MAX > 0);
+const _: () = assert!(SEARCH_HISTORY_MATCHES_MAX >= SEARCH_MATCHES_MAX);
 const _: () = assert!(EXCERPT_LINES_MAX > 0);
 const _: () = assert!(EXCERPT_BYTES_MAX >= EXCERPT_TRUNCATED_MARKER.len() + 64);
+const _: () = assert!(LOCAL_COMMENTS_MAX > 0);
+const _: () = assert!(LOCAL_COMMENT_BODY_BYTES_MAX > 0);
+const _: () = assert!(COMMENT_BATCH_BYTES_MAX >= LOCAL_COMMENT_BODY_BYTES_MAX);
 const _: () = assert!(
     EXCERPT_CONTENT_BYTES_MAX + EXCERPT_NEWLINE_BYTES + EXCERPT_TRUNCATED_MARKER.len()
         == EXCERPT_BYTES_MAX
@@ -378,6 +390,375 @@ impl SelectionExcerpt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommentSide {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommentId(NonZeroU64);
+
+impl CommentId {
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for CommentId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "C{}", self.0.get())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentError {
+    EmptyBody,
+    BodyTooLarge { bytes: usize },
+    BodyContainsNul,
+    BufferFull,
+    NotFound,
+    EmptyBatch,
+    BatchTooLarge { bytes: usize, max: usize },
+}
+
+impl fmt::Display for CommentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CommentError::EmptyBody => f.write_str("comment text cannot be empty"),
+            CommentError::BodyTooLarge { bytes } => write!(
+                f,
+                "comment text is {bytes} bytes, over {LOCAL_COMMENT_BODY_BYTES_MAX}"
+            ),
+            CommentError::BodyContainsNul => f.write_str("comment text must not contain NUL bytes"),
+            CommentError::BufferFull => {
+                write!(
+                    f,
+                    "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit"
+                )
+            }
+            CommentError::NotFound => f.write_str("comment not found"),
+            CommentError::EmptyBatch => f.write_str("no pending comments to send"),
+            CommentError::BatchTooLarge { bytes, max } => {
+                write!(f, "comment batch is {bytes} bytes, over {max} byte limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommentError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentAnchor {
+    path: FilePath,
+    lines: LineRange,
+    side: CommentSide,
+    snippet: ExcerptText,
+}
+
+impl CommentAnchor {
+    #[must_use]
+    pub fn new(
+        path: FilePath,
+        lines: LineRange,
+        side: CommentSide,
+        snippet: ExcerptText,
+    ) -> CommentAnchor {
+        CommentAnchor {
+            path,
+            lines,
+            side,
+            snippet,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &FilePath {
+        &self.path
+    }
+
+    #[must_use]
+    pub const fn lines(&self) -> LineRange {
+        self.lines
+    }
+
+    #[must_use]
+    pub const fn side(&self) -> CommentSide {
+        self.side
+    }
+
+    #[must_use]
+    pub fn snippet(&self) -> &ExcerptText {
+        &self.snippet
+    }
+
+    #[must_use]
+    pub fn location_label(&self) -> String {
+        let base = if self.lines.start() == self.lines.end() {
+            format!("{}:{}", self.path, self.lines.start())
+        } else {
+            format!("{}:{}-{}", self.path, self.lines.start(), self.lines.end())
+        };
+        match self.side {
+            CommentSide::Right => base,
+            CommentSide::Left => format!("{base} [old]"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineComment {
+    id: CommentId,
+    anchor: CommentAnchor,
+    body: String,
+}
+
+impl InlineComment {
+    #[must_use]
+    pub const fn id(&self) -> CommentId {
+        self.id
+    }
+
+    #[must_use]
+    pub fn anchor(&self) -> &CommentAnchor {
+        &self.anchor
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommentBatch {
+    snapshot: CommentBuffer,
+    prompt: String,
+}
+
+impl CommentBatch {
+    #[must_use]
+    pub fn snapshot(&self) -> &CommentBuffer {
+        &self.snapshot
+    }
+
+    #[must_use]
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    #[must_use]
+    pub fn into_prompt(self) -> String {
+        self.prompt
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentBuffer {
+    next_id: u64,
+    revision: u64,
+    comments: Arc<Vec<InlineComment>>,
+}
+
+fn validate_comment_body(body: &str) -> Result<String, CommentError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(CommentError::EmptyBody);
+    }
+    if trimmed.len() > LOCAL_COMMENT_BODY_BYTES_MAX {
+        return Err(CommentError::BodyTooLarge {
+            bytes: trimmed.len(),
+        });
+    }
+    if trimmed.as_bytes().contains(&0) {
+        return Err(CommentError::BodyContainsNul);
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn append_prompt_text(prompt: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_control() && !matches!(ch, '\n' | '\t') {
+            prompt.extend(ch.escape_unicode());
+        } else {
+            prompt.push(ch);
+        }
+    }
+}
+
+impl CommentBuffer {
+    #[must_use]
+    pub fn new() -> CommentBuffer {
+        CommentBuffer::default()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.comments.is_empty()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.comments.len()
+    }
+
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[must_use]
+    pub fn comments(&self) -> &[InlineComment] {
+        &self.comments
+    }
+
+    #[must_use]
+    pub fn get(&self, id: CommentId) -> Option<&InlineComment> {
+        self.comments.iter().find(|comment| comment.id == id)
+    }
+
+    pub fn add(&mut self, anchor: CommentAnchor, body: &str) -> Result<CommentId, CommentError> {
+        if self.comments.len() >= LOCAL_COMMENTS_MAX {
+            return Err(CommentError::BufferFull);
+        }
+        let body = validate_comment_body(body)?;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("comment ids do not wrap");
+        let id = CommentId(NonZeroU64::new(self.next_id).expect("incremented id is non-zero"));
+        Arc::make_mut(&mut self.comments).push(InlineComment { id, anchor, body });
+        self.revision = self.revision.wrapping_add(1);
+        assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
+        Ok(id)
+    }
+
+    pub fn edit(&mut self, id: CommentId, body: &str) -> Result<(), CommentError> {
+        let body = validate_comment_body(body)?;
+        let Some(entry) = Arc::make_mut(&mut self.comments)
+            .iter_mut()
+            .find(|comment| comment.id == id)
+        else {
+            return Err(CommentError::NotFound);
+        };
+        entry.body = body;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: CommentId) -> bool {
+        let before = self.comments.len();
+        Arc::make_mut(&mut self.comments).retain(|comment| comment.id != id);
+        let removed = self.comments.len() != before;
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    #[must_use]
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.comments, &other.comments)
+    }
+
+    pub fn remove_sent(&mut self, sent: &Self) {
+        if self.same_snapshot(sent) {
+            self.clear();
+            return;
+        }
+        let before = self.len();
+        Arc::make_mut(&mut self.comments).retain(|comment| sent.get(comment.id) != Some(comment));
+        if self.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        assert!(self.len() <= before);
+    }
+
+    pub fn clear(&mut self) {
+        if !self.comments.is_empty() {
+            self.comments = Arc::default();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn format_batch(&self, max_bytes: usize) -> Result<CommentBatch, CommentError> {
+        let max_bytes = max_bytes.min(COMMENT_BATCH_BYTES_MAX);
+        if self.comments.is_empty() {
+            return Err(CommentError::EmptyBatch);
+        }
+        assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
+        let mut prompt = String::new();
+        let count = self.comments.len();
+        let word = if count == 1 { "comment" } else { "comments" };
+        writeln!(
+            prompt,
+            "Please address the following {count} review {word} on the current diff:"
+        )
+        .expect("writing to String is infallible");
+
+        for (index, comment) in self.comments.iter().enumerate() {
+            let location = comment.anchor.location_label();
+            write!(prompt, "\n{}. `", index + 1).expect("writing to String is infallible");
+            for ch in location.chars() {
+                if ch.is_control() || ch == '`' {
+                    prompt.extend(ch.escape_unicode());
+                } else {
+                    prompt.push(ch);
+                }
+            }
+            prompt.push_str("`\n\n");
+            for line in comment.anchor.snippet().as_str().split('\n') {
+                prompt.push_str("    ");
+                append_prompt_text(&mut prompt, line);
+                prompt.push('\n');
+            }
+            prompt.push('\n');
+            append_prompt_text(&mut prompt, &comment.body);
+            prompt.push('\n');
+            if prompt.len() > max_bytes {
+                return Err(CommentError::BatchTooLarge {
+                    bytes: prompt.len(),
+                    max: max_bytes,
+                });
+            }
+        }
+        assert!(prompt.len() <= max_bytes);
+        Ok(CommentBatch {
+            snapshot: self.clone(),
+            prompt,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SearchHistory {
+    prefixes: VecDeque<Vec<SearchMatch>>,
+    match_count: usize,
+}
+
+impl SearchHistory {
+    fn push(&mut self, matches: Vec<SearchMatch>) {
+        assert!(matches.len() <= SEARCH_MATCHES_MAX);
+        assert!(self.prefixes.len() < SEARCH_QUERY_BYTES_MAX - 1);
+        while self.match_count + matches.len() > SEARCH_HISTORY_MATCHES_MAX {
+            let oldest = self.prefixes.pop_front().expect("history exceeds capacity");
+            self.match_count -= oldest.len();
+        }
+        self.match_count += matches.len();
+        self.prefixes.push_back(matches);
+        assert!(self.match_count <= SEARCH_HISTORY_MATCHES_MAX);
+    }
+
+    fn pop(&mut self) -> Option<Vec<SearchMatch>> {
+        let matches = self.prefixes.pop_back()?;
+        assert!(matches.len() <= self.match_count);
+        self.match_count -= matches.len();
+        assert!(!self.prefixes.is_empty() || self.match_count == 0);
+        Some(matches)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Viewer {
     patch: Arc<Patch>,
@@ -394,6 +775,7 @@ pub struct Viewer {
     cursor: usize,
     tree_cursor: usize,
     committed_search: Option<CommittedSearch>,
+    search_history: SearchHistory,
     viewed: BTreeSet<String>,
     folded: BTreeSet<String>,
 }
@@ -451,6 +833,7 @@ impl Viewer {
             cursor: 0,
             tree_cursor: 0,
             committed_search: None,
+            search_history: SearchHistory::default(),
             viewed: BTreeSet::new(),
             folded,
         }
@@ -551,6 +934,11 @@ impl Viewer {
                 self.committed_search.as_ref().map(CommittedSearch::query)
             }
         }
+    }
+
+    #[must_use]
+    pub fn active_search_matcher(&self) -> Option<SearchMatcher> {
+        PreparedNeedle::new(self.active_search_query()?).map(SearchMatcher)
     }
 
     #[must_use]
@@ -673,6 +1061,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         } else {
+            self.search_history = SearchHistory::default();
             self.sidebar_open = true;
             self.focus = ViewerFocus::Tree;
         }
@@ -971,7 +1360,46 @@ impl Viewer {
     }
 
     #[must_use]
+    pub fn selected_comment_anchor(&self) -> Option<CommentAnchor> {
+        let extracted = self.extract_selection()?;
+        let (lines, side) = match (extracted.new_lines, extracted.old_lines) {
+            (Some(lines), _) => (lines, CommentSide::Right),
+            (None, Some(lines)) => (lines, CommentSide::Left),
+            (None, None) => return None,
+        };
+        let snippet = extracted.selected.finish()?;
+        Some(CommentAnchor::new(extracted.path, lines, side, snippet))
+    }
+
+    #[must_use]
     pub fn selected_excerpt(&self) -> Option<SelectionExcerpt> {
+        let extracted = self.extract_selection()?;
+        let file = &self.patch.files[extracted.file_index];
+        if let Some(lines) = extracted.new_lines.or(extracted.old_lines) {
+            assert!(
+                !extracted.touched_hunks.is_empty(),
+                "code line selection touches at least one hunk"
+            );
+            let selected_snippet = extracted.selected.finish()?;
+            let enclosing =
+                format_hunks_excerpt(file.hunks(), extracted.touched_hunks.iter().copied())?;
+            Some(SelectionExcerpt::selected(
+                extracted.path,
+                lines,
+                selected_snippet,
+                Some(enclosing),
+            ))
+        } else if !extracted.touched_hunks.is_empty() {
+            let expanded =
+                format_hunks_excerpt(file.hunks(), extracted.touched_hunks.iter().copied())?;
+            Some(SelectionExcerpt::expanded(extracted.path, expanded))
+        } else {
+            let expanded = format_file_excerpt(file)?;
+            Some(SelectionExcerpt::expanded(extracted.path, expanded))
+        }
+    }
+
+    fn extract_selection(&self) -> Option<ExtractedSelection> {
         enum CodeLine {
             Old(u32),
             New(u32),
@@ -993,7 +1421,7 @@ impl Viewer {
         let path = file.path().clone();
         let mut new_lines: Option<LineRange> = None;
         let mut old_lines: Option<LineRange> = None;
-        let mut selected = ExcerptBuffer::new();
+        let mut selected = ExcerptBuffer::default();
         let mut touched_hunks = BTreeSet::new();
         let mut seen_context: BTreeSet<ContextRef> = BTreeSet::new();
         let mut seen_hunk_headers: BTreeSet<usize> = BTreeSet::new();
@@ -1164,30 +1592,19 @@ impl Viewer {
             }
         }
 
-        if let Some(lines) = new_lines.or(old_lines) {
-            assert!(
-                !touched_hunks.is_empty(),
-                "code line selection touches at least one hunk"
-            );
-            let selected_snippet = selected.finish()?;
-            let enclosing = format_hunks_excerpt(file.hunks(), touched_hunks.iter().copied())?;
-            Some(SelectionExcerpt::selected(
-                path,
-                lines,
-                selected_snippet,
-                Some(enclosing),
-            ))
-        } else if !touched_hunks.is_empty() {
-            let expanded = format_hunks_excerpt(file.hunks(), touched_hunks.iter().copied())?;
-            Some(SelectionExcerpt::expanded(path, expanded))
-        } else {
-            let expanded = format_file_excerpt(file)?;
-            Some(SelectionExcerpt::expanded(path, expanded))
-        }
+        Some(ExtractedSelection {
+            file_index,
+            path,
+            new_lines,
+            old_lines,
+            selected,
+            touched_hunks,
+        })
     }
 
     pub fn start_search(&mut self) {
         self.committed_search = None;
+        self.search_history = SearchHistory::default();
         self.focus = ViewerFocus::SearchEditing {
             query: String::new(),
             found: None,
@@ -1195,30 +1612,59 @@ impl Viewer {
     }
 
     pub fn search_push(&mut self, ch: char, viewport: usize) {
-        let ViewerFocus::SearchEditing { query, .. } = &mut self.focus else {
+        let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
             return;
         };
-        if query.len().saturating_add(ch.len_utf8()) > SEARCH_QUERY_BYTES_MAX {
+        if query.len() + ch.len_utf8() > SEARCH_QUERY_BYTES_MAX {
             return;
         }
+        let has_prefix = !query.is_empty();
+        let can_narrow = ch.is_ascii() || (!query.is_ascii() && ch != '\u{0307}');
+        let previous = found
+            .take()
+            .map_or_else(Vec::new, |matches| matches.matches);
         query.push(ch);
-        assert!(
-            query.len() <= SEARCH_QUERY_BYTES_MAX,
-            "search query stays within SEARCH_QUERY_BYTES_MAX"
-        );
-        self.recompute_search();
-        if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
-            self.jump_to_match(target, viewport);
+        assert!(query.len() <= SEARCH_QUERY_BYTES_MAX);
+        let needle = self
+            .active_search_query()
+            .expect("push makes query non-empty");
+        let matches = if has_prefix && can_narrow {
+            self.narrow_matches(needle, &previous)
+        } else {
+            self.compute_matches(needle)
+        };
+        if has_prefix {
+            self.search_history.push(previous);
         }
+        self.set_edit_matches(matches, viewport);
     }
 
     pub fn search_pop(&mut self, viewport: usize) {
-        let ViewerFocus::SearchEditing { query, .. } = &mut self.focus else {
+        let ViewerFocus::SearchEditing { query, found } = &mut self.focus else {
             return;
         };
-        query.pop();
-        self.recompute_search();
-        if let Some(target) = self.active_search_matches().map(SearchMatches::current) {
+        if query.pop().is_none() {
+            return;
+        }
+        if query.is_empty() {
+            *found = None;
+            assert!(self.search_history.prefixes.is_empty());
+            return;
+        }
+        let matches = match self.search_history.pop() {
+            Some(previous) => SearchMatches::new(previous, self.cursor),
+            None => self.compute_matches(self.active_search_query().expect("non-empty prefix")),
+        };
+        self.set_edit_matches(matches, viewport);
+    }
+
+    fn set_edit_matches(&mut self, matches: Option<SearchMatches>, viewport: usize) {
+        let ViewerFocus::SearchEditing { found, .. } = &mut self.focus else {
+            unreachable!("only search edits move to a new match");
+        };
+        *found = matches;
+        if let Some(target) = found.as_ref().map(SearchMatches::current) {
+            assert!(target.row < self.row_count());
             self.jump_to_match(target, viewport);
         }
     }
@@ -1232,6 +1678,7 @@ impl Viewer {
         );
         match previous {
             ViewerFocus::SearchEditing { query, found } => {
+                self.search_history = SearchHistory::default();
                 self.committed_search =
                     SearchQuery::new(query).map(|query| CommittedSearch { query, found });
             }
@@ -1247,6 +1694,7 @@ impl Viewer {
                 selection_anchor: None,
             };
         }
+        self.search_history = SearchHistory::default();
         self.committed_search = None;
     }
 
@@ -1292,60 +1740,65 @@ impl Viewer {
         }
     }
 
-    fn compute_matches(&self, needle: &str) -> Option<SearchMatches> {
-        if needle.is_empty() {
-            return None;
-        }
-        let mut found_matches = Vec::new();
-        let count = self.row_count();
-        for row_index in 0..count {
-            if found_matches.len() >= SEARCH_MATCHES_MAX {
-                break;
-            }
-            let column = match self.active_layout {
-                ActiveLayout::Split => match &self.split.rows[row_index] {
-                    SplitLine::FileHeader { file } => {
-                        find_case_insensitive_range(self.patch.files[*file].path().as_str(), needle)
-                    }
-                    SplitLine::BinaryNotice { .. } => {
-                        find_case_insensitive_range("Binary file changed", needle)
-                    }
-                    SplitLine::Pair(pair) => pair
-                        .right()
-                        .and_then(|right| {
-                            find_case_insensitive_range(right.text(&self.patch), needle)
-                        })
-                        .or_else(|| {
-                            pair.left().and_then(|left| {
-                                find_case_insensitive_range(left.text(&self.patch), needle)
-                            })
-                        }),
+    fn match_row(&self, row_index: usize, needle: &PreparedNeedle) -> Option<usize> {
+        match self.active_layout {
+            ActiveLayout::Split => match &self.split.rows[row_index] {
+                SplitLine::FileHeader { file } => {
+                    needle.find_in(self.patch.files[*file].path().as_str())
                 }
-                .map(|range| range.start),
-                ActiveLayout::Unified => find_case_insensitive_range(
-                    self.unified.rows[row_index].text(&self.patch),
-                    needle,
-                )
-                .map(|range| range.start),
-            };
-            if let Some(column) = column {
-                found_matches.push(SearchMatch {
-                    row: row_index,
-                    column,
-                });
-            }
+                SplitLine::BinaryNotice { .. } => needle.find_in("Binary file changed"),
+                SplitLine::Pair(pair) => pair
+                    .right()
+                    .and_then(|right| needle.find_in(right.text(&self.patch)))
+                    .or_else(|| {
+                        pair.left()
+                            .and_then(|left| needle.find_in(left.text(&self.patch)))
+                    }),
+            },
+            ActiveLayout::Unified => needle.find_in(self.unified.rows[row_index].text(&self.patch)),
         }
-        assert!(
-            found_matches.len() <= SEARCH_MATCHES_MAX,
-            "search matches stay within SEARCH_MATCHES_MAX"
-        );
-        SearchMatches::new(found_matches, self.cursor)
+        .map(|range| range.start)
+    }
+
+    fn compute_matches(&self, needle: &str) -> Option<SearchMatches> {
+        self.scan_matches(needle, 0..self.row_count())
+    }
+
+    fn narrow_matches(&self, needle: &str, previous: &[SearchMatch]) -> Option<SearchMatches> {
+        let last = previous.last()?;
+        assert!(previous.len() <= SEARCH_MATCHES_MAX);
+        assert!(last.row < self.row_count());
+        let resume = if previous.len() == SEARCH_MATCHES_MAX {
+            last.row + 1
+        } else {
+            self.row_count()
+        };
+        let candidates = previous.iter().map(|entry| entry.row);
+        self.scan_matches(needle, candidates.chain(resume..self.row_count()))
+    }
+
+    fn scan_matches(
+        &self,
+        needle: &str,
+        rows: impl Iterator<Item = usize>,
+    ) -> Option<SearchMatches> {
+        let prepared = PreparedNeedle::new(needle)?;
+        let matches: Vec<_> = rows
+            .filter_map(|row| {
+                let column = self.match_row(row, &prepared)?;
+                Some(SearchMatch { row, column })
+            })
+            .take(SEARCH_MATCHES_MAX)
+            .collect();
+        assert!(matches.len() <= SEARCH_MATCHES_MAX);
+        debug_assert!(matches.windows(2).all(|pair| pair[0].row < pair[1].row));
+        SearchMatches::new(matches, self.cursor)
     }
 
     fn recompute_search(&mut self) {
+        self.search_history = SearchHistory::default();
         if let ViewerFocus::SearchEditing { query, .. } = &self.focus {
-            let needle = query.clone();
-            let built = self.compute_matches(&needle);
+            let built = self.compute_matches(query);
             if let ViewerFocus::SearchEditing { found, .. } = &mut self.focus {
                 *found = built;
             }
@@ -1461,21 +1914,23 @@ impl Viewer {
     }
 }
 
-struct ExcerptBuffer {
+struct ExtractedSelection {
+    file_index: usize,
+    path: FilePath,
+    new_lines: Option<LineRange>,
+    old_lines: Option<LineRange>,
+    selected: ExcerptBuffer,
+    touched_hunks: BTreeSet<usize>,
+}
+
+#[derive(Default)]
+pub struct ExcerptBuffer {
     text: String,
     lines_count: usize,
     truncated: bool,
 }
 
 impl ExcerptBuffer {
-    fn new() -> ExcerptBuffer {
-        ExcerptBuffer {
-            text: String::new(),
-            lines_count: 0,
-            truncated: false,
-        }
-    }
-
     const fn at_line_limit(&self) -> bool {
         self.lines_count >= EXCERPT_LINES_MAX
     }
@@ -1484,7 +1939,8 @@ impl ExcerptBuffer {
         self.truncated = true;
     }
 
-    fn try_push_line(&mut self, prefix: Option<char>, line: &str) -> bool {
+    #[must_use]
+    pub fn try_push_line(&mut self, prefix: Option<char>, line: &str) -> bool {
         if self.lines_count < EXCERPT_LINES_MAX {
             let pushed = push_excerpt_line(&mut self.text, prefix, line, EXCERPT_CONTENT_BYTES_MAX);
             if pushed {
@@ -1500,7 +1956,8 @@ impl ExcerptBuffer {
         false
     }
 
-    fn finish(mut self) -> Option<ExcerptText> {
+    #[must_use]
+    pub fn finish(mut self) -> Option<ExcerptText> {
         assert!(
             self.lines_count <= EXCERPT_LINES_MAX,
             "excerpt line count stays within EXCERPT_LINES_MAX"
@@ -1549,7 +2006,7 @@ fn format_hunks_excerpt<I>(hunks: &[Hunk], indices: I) -> Option<ExcerptText>
 where
     I: IntoIterator<Item = usize>,
 {
-    let mut excerpt = ExcerptBuffer::new();
+    let mut excerpt = ExcerptBuffer::default();
 
     'hunks: for hunk_index in indices {
         assert!(
@@ -1616,71 +2073,214 @@ fn push_excerpt_line(
     true
 }
 
-#[must_use]
-pub fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
-    if needle.is_empty() || haystack.is_empty() {
-        return None;
+pub struct SearchMatcher(PreparedNeedle);
+
+impl SearchMatcher {
+    #[must_use]
+    pub fn find_in(&self, haystack: &str) -> Option<Range<usize>> {
+        self.0.find_in(haystack)
     }
-    if needle.is_ascii() {
-        let needle_bytes = needle.as_bytes();
-        let hay_bytes = haystack.as_bytes();
-        if needle_bytes.len() > hay_bytes.len() {
+}
+
+enum PreparedNeedle {
+    AsciiSingle {
+        lower: u8,
+        upper: u8,
+    },
+    AsciiMulti {
+        lower: Vec<u8>,
+        skip: Box<[NonZeroU8; 256]>,
+    },
+    Unicode {
+        folded: Vec<char>,
+        has_non_ascii: bool,
+    },
+}
+
+impl PreparedNeedle {
+    fn new(needle: &str) -> Option<PreparedNeedle> {
+        if needle.is_empty() {
             return None;
         }
-        for start in 0..=hay_bytes.len() - needle_bytes.len() {
-            if hay_bytes[start..start + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
-                && haystack.is_char_boundary(start)
-                && haystack.is_char_boundary(start + needle_bytes.len())
-            {
-                let end = start + needle_bytes.len();
+        if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            if bytes.len() == 1 {
+                let lower = bytes[0].to_ascii_lowercase();
+                return Some(PreparedNeedle::AsciiSingle {
+                    lower,
+                    upper: lower.to_ascii_uppercase(),
+                });
+            }
+            let lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let len = lower.len();
+            let shift_for = |distance| {
+                NonZeroU8::new(u8::try_from(distance).unwrap_or(u8::MAX))
+                    .expect("a mismatch always advances the search")
+            };
+            let default_shift = shift_for(len);
+            let mut skip = Box::new([default_shift; 256]);
+            for (index, &byte) in lower[..len - 1].iter().enumerate() {
+                let shift = shift_for(len - 1 - index);
+                skip[usize::from(byte)] = shift;
+                skip[usize::from(byte.to_ascii_uppercase())] = shift;
+            }
+            return Some(PreparedNeedle::AsciiMulti { lower, skip });
+        }
+        let folded: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+        assert!(!folded.is_empty(), "lowercasing preserves non-empty input");
+        let has_non_ascii = folded.iter().any(|ch| !ch.is_ascii());
+        Some(PreparedNeedle::Unicode {
+            folded,
+            has_non_ascii,
+        })
+    }
+
+    fn find_in(&self, haystack: &str) -> Option<Range<usize>> {
+        if haystack.is_empty() {
+            return None;
+        }
+        match self {
+            PreparedNeedle::AsciiSingle { lower, upper } => {
+                let hay_bytes = haystack.as_bytes();
+                let start = hay_bytes.iter().position(|&b| b == *lower || b == *upper)?;
+                let end = start + 1;
                 assert!(end <= haystack.len(), "ASCII match stays in haystack");
-                return Some(start..end);
+                assert!(
+                    haystack.is_char_boundary(start),
+                    "ASCII match start aligned"
+                );
+                assert!(haystack.is_char_boundary(end), "ASCII match end aligned");
+                Some(start..end)
             }
-        }
-        return None;
-    }
-    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle_lower.is_empty() {
-        return None;
-    }
-    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    for start_idx in 0..hay_chars.len() {
-        let mut matched = 0usize;
-        let mut cursor = start_idx;
-        let mut ok = true;
-        while matched < needle_lower.len() && cursor < hay_chars.len() {
-            let mut folded = hay_chars[cursor].1.to_lowercase();
-            let mut step_matched = true;
-            for ch in folded.by_ref() {
-                if matched < needle_lower.len() && ch == needle_lower[matched] {
-                    matched += 1;
-                } else {
-                    step_matched = false;
-                    break;
+            PreparedNeedle::AsciiMulti { lower, skip } => {
+                let hay_bytes = haystack.as_bytes();
+                let len = lower.len();
+                if len > hay_bytes.len() {
+                    return None;
                 }
+                let last = len - 1;
+                let last_lower = lower[last];
+                let last_upper = last_lower.to_ascii_uppercase();
+                let prefix = &lower[..last];
+                let max_start = hay_bytes.len() - len;
+                let mut start = 0;
+                while start <= max_start {
+                    let tail = hay_bytes[start + last];
+                    if (tail == last_lower || tail == last_upper)
+                        && hay_bytes[start..start + last].eq_ignore_ascii_case(prefix)
+                    {
+                        let end = start + len;
+                        assert!(end <= haystack.len(), "ASCII match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "ASCII match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "ASCII match end aligned");
+                        return Some(start..end);
+                    }
+                    start += usize::from(skip[usize::from(tail)].get());
+                }
+                None
             }
-            if !step_matched {
-                ok = false;
-                break;
+            PreparedNeedle::Unicode {
+                folded,
+                has_non_ascii,
+            } => {
+                if *has_non_ascii && haystack.is_ascii() {
+                    return None;
+                }
+                let first_folded = folded[0];
+                let mut starts = haystack.char_indices();
+                while let Some((start, first_ch)) = starts.next() {
+                    let mut matched = 0;
+                    let mut ok = true;
+                    let mut end = start + first_ch.len_utf8();
+
+                    if first_ch.is_ascii() {
+                        if first_ch.to_ascii_lowercase() != first_folded {
+                            continue;
+                        }
+                        matched = 1;
+                    } else {
+                        for ch in first_ch.to_lowercase() {
+                            if matched < folded.len() && ch == folded[matched] {
+                                matched += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                    }
+
+                    if matched == folded.len() {
+                        assert!(start < end, "Unicode match is non-empty");
+                        assert!(end <= haystack.len(), "Unicode match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "Unicode match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
+                        return Some(start..end);
+                    }
+
+                    let mut rest = starts.clone();
+                    for (pos, next_ch) in rest.by_ref() {
+                        if next_ch.is_ascii() {
+                            if next_ch.to_ascii_lowercase() == folded[matched] {
+                                matched += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            let mut step_matched = true;
+                            for ch in next_ch.to_lowercase() {
+                                if matched < folded.len() && ch == folded[matched] {
+                                    matched += 1;
+                                } else {
+                                    step_matched = false;
+                                    break;
+                                }
+                            }
+                            if !step_matched {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        end = pos + next_ch.len_utf8();
+                        if matched == folded.len() {
+                            break;
+                        }
+                    }
+                    if ok && matched == folded.len() {
+                        assert!(start < end, "Unicode match is non-empty");
+                        assert!(end <= haystack.len(), "Unicode match stays in haystack");
+                        assert!(
+                            haystack.is_char_boundary(start),
+                            "Unicode match start aligned"
+                        );
+                        assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
+                        return Some(start..end);
+                    }
+                }
+                None
             }
-            cursor += 1;
-        }
-        if ok && matched == needle_lower.len() {
-            let start = hay_chars[start_idx].0;
-            let end = hay_chars
-                .get(cursor)
-                .map_or(haystack.len(), |(pos, _)| *pos);
-            assert!(start < end, "Unicode match is non-empty");
-            assert!(end <= haystack.len(), "Unicode match stays in haystack");
-            assert!(
-                haystack.is_char_boundary(start),
-                "Unicode match start aligned"
-            );
-            assert!(haystack.is_char_boundary(end), "Unicode match end aligned");
-            return Some(start..end);
         }
     }
-    None
+}
+
+#[must_use]
+pub fn find_case_insensitive_range(haystack: &str, needle: &str) -> Option<Range<usize>> {
+    if needle.is_empty()
+        || haystack.is_empty()
+        || (needle.is_ascii() && needle.len() > haystack.len())
+    {
+        return None;
+    }
+    PreparedNeedle::new(needle)?.find_in(haystack)
 }
 
 #[cfg(test)]
@@ -2197,5 +2797,383 @@ diff --git a/src/shifted.rs b/src/shifted.rs
             None,
             "starting a new search clears stale committed search"
         );
+    }
+
+    #[test]
+    fn comment_anchor_and_buffer_lifecycle() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,3 +10,4 @@
+ fn keep() {
+-    old_call();
++    new_call();
++    extra_call();
+ }
+";
+        let mut viewer = Viewer::new(
+            Patch::parse(diff.as_bytes()),
+            "main".to_owned(),
+            "feat".to_owned(),
+        );
+        viewer.sync_layout(60);
+        viewer.click_diff_row(0, 20);
+        assert!(viewer.selected_comment_anchor().is_none());
+
+        viewer.click_diff_row(3, 20);
+        let deleted = viewer
+            .selected_comment_anchor()
+            .expect("deleted line anchors on left side");
+        assert_eq!(deleted.path().as_str(), "src/lib.rs");
+        assert_eq!(deleted.lines(), LineRange::single(11));
+        assert_eq!(deleted.side(), CommentSide::Left);
+        assert_eq!(deleted.location_label(), "src/lib.rs:11 [old]");
+
+        viewer.click_diff_row(4, 20);
+        viewer.toggle_select();
+        viewer.move_down(1, 20);
+        let added_range = viewer
+            .selected_comment_anchor()
+            .expect("added range anchors on right side");
+        assert_eq!(added_range.lines(), LineRange::new(11, 12).expect("valid"));
+        assert_eq!(added_range.side(), CommentSide::Right);
+        assert_eq!(added_range.location_label(), "src/lib.rs:11-12");
+        assert!(added_range.snippet().as_str().contains("+    new_call();"));
+        assert!(
+            added_range
+                .snippet()
+                .as_str()
+                .contains("+    extra_call();")
+        );
+
+        let mut buffer = CommentBuffer::new();
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.add(deleted.clone(), "   "),
+            Err(CommentError::EmptyBody)
+        );
+        let first = buffer
+            .add(deleted, "why remove old_call?")
+            .expect("first comment added");
+        let second = buffer
+            .add(added_range, "guard extra_call on error")
+            .expect("second comment added");
+        assert_eq!(buffer.len(), 2);
+
+        buffer
+            .edit(second, "handle error from extra_call")
+            .expect("second comment edited");
+        assert_eq!(
+            buffer.get(second).expect("exists").body(),
+            "handle error from extra_call"
+        );
+
+        let batch = buffer
+            .format_batch(COMMENT_BATCH_BYTES_MAX)
+            .expect("batch formats within limit");
+        assert!(batch.snapshot().same_snapshot(&buffer));
+        assert!(batch.prompt.contains("2 review comments"));
+        assert!(batch.prompt.contains("`src/lib.rs:11 [old]`"));
+        assert!(batch.prompt.contains("`src/lib.rs:11-12`"));
+        assert!(batch.prompt.contains("handle error from extra_call"));
+
+        let too_small = buffer.format_batch(32);
+        assert!(matches!(too_small, Err(CommentError::BatchTooLarge { .. })));
+
+        buffer.edit(second, "revised after sending").unwrap();
+        buffer.remove_sent(batch.snapshot());
+        assert!(buffer.get(first).is_none());
+        assert_eq!(buffer.get(second).unwrap().body(), "revised after sending");
+        assert_eq!(buffer.len(), 1);
+        assert!(buffer.delete(second));
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.format_batch(COMMENT_BATCH_BYTES_MAX),
+            Err(CommentError::EmptyBatch)
+        );
+    }
+
+    #[test]
+    fn sent_snapshot_preserves_replacements_and_escapes_terminal_controls() {
+        let anchor = CommentAnchor::new(
+            FilePath::parse("file`\n.rs").unwrap(),
+            LineRange::single(1),
+            CommentSide::Right,
+            ExcerptText::new("+\u{1b}text\n ```".to_owned()).unwrap(),
+        );
+        let mut comments = CommentBuffer::new();
+        let first = comments.add(anchor.clone(), "check this").unwrap();
+        let batch = comments.format_batch(COMMENT_BATCH_BYTES_MAX).unwrap();
+        assert!(!batch.prompt().contains('\u{1b}'));
+        assert!(batch.prompt().contains("file\\u{60}\\u{a}.rs"));
+        assert!(batch.prompt().contains("\n     ```\n"));
+        assert!(comments.delete(first));
+        let replacement = comments.add(anchor, "check this").unwrap();
+        assert_ne!(first, replacement);
+        comments.remove_sent(batch.snapshot());
+        assert_eq!(comments.get(replacement).unwrap().body(), "check this");
+    }
+
+    #[test]
+    fn comment_buffer_enforces_capacity_and_body_bounds() {
+        let anchor = CommentAnchor::new(
+            FilePath::parse("src/main.rs").expect("valid path"),
+            LineRange::single(1),
+            CommentSide::Right,
+            ExcerptText::new("+fn main() {}".to_owned()).expect("valid excerpt"),
+        );
+        let mut buffer = CommentBuffer::new();
+        let oversized = "x".repeat(LOCAL_COMMENT_BODY_BYTES_MAX + 1);
+        assert!(matches!(
+            buffer.add(anchor.clone(), &oversized),
+            Err(CommentError::BodyTooLarge { .. })
+        ));
+        assert_eq!(
+            buffer.add(anchor.clone(), "bad\0text"),
+            Err(CommentError::BodyContainsNul)
+        );
+        for index in 0..LOCAL_COMMENTS_MAX {
+            let _ = buffer
+                .add(anchor.clone(), &format!("note {index}"))
+                .expect("within capacity");
+        }
+        assert_eq!(
+            buffer.add(anchor, "overflow"),
+            Err(CommentError::BufferFull)
+        );
+    }
+
+    #[test]
+    fn prepared_needle_matches_ascii_bmh_and_unicode_folding_edges() {
+        assert_eq!(find_case_insensitive_range("", "a"), None);
+        assert_eq!(find_case_insensitive_range("abc", ""), None);
+        assert_eq!(find_case_insensitive_range("ab", "abc"), None);
+
+        assert_eq!(find_case_insensitive_range("xyzA123", "a"), Some(3..4));
+        assert_eq!(find_case_insensitive_range("aaa", "AA"), Some(0..2));
+        assert_eq!(find_case_insensitive_range("aaba", "ABA"), Some(1..4));
+        assert_eq!(find_case_insensitive_range("cbab", "AB"), Some(2..4));
+        assert_eq!(find_case_insensitive_range("İfoo Bar", "BAR"), Some(6..9));
+
+        let long_needle = format!("{}Z", "a".repeat(260));
+        let long_haystack = format!("prefix {}z suffix", "A".repeat(260));
+        let range = find_case_insensitive_range(&long_haystack, &long_needle).unwrap();
+        assert_eq!(range.len(), long_needle.len());
+        assert!(long_haystack[range].eq_ignore_ascii_case(&long_needle));
+
+        assert_eq!(
+            find_case_insensitive_range("foo K bar", "\u{212a}"),
+            Some(4..5)
+        );
+        assert_eq!(
+            find_case_insensitive_range("foo k bar", "\u{212a}"),
+            Some(4..5)
+        );
+        let kelvin_haystack = "foo \u{212a}é bar";
+        assert_eq!(
+            find_case_insensitive_range(kelvin_haystack, "ké").map(|r| &kelvin_haystack[r]),
+            Some("\u{212a}é")
+        );
+
+        assert_eq!(find_case_insensitive_range("üİ", "üi"), None);
+        assert_eq!(
+            find_case_insensitive_range("üİ", "üi\u{0307}").map(|r| &"üİ"[r]),
+            Some("üİ")
+        );
+        assert_eq!(
+            find_case_insensitive_range("i\u{307}foo", "İ").map(|r| &"i\u{307}foo"[r]),
+            Some("i\u{307}")
+        );
+    }
+
+    fn assert_matches_equal_full_scan(viewer: &Viewer, context: &str) {
+        let query = viewer.active_search_query().unwrap_or("");
+        let expected = viewer.compute_matches(query);
+        let actual = viewer.active_search_matches().cloned();
+        assert_eq!(actual, expected, "{context} (query={query:?})");
+    }
+
+    #[test]
+    fn backspace_reanchors_cached_matches_at_the_current_row() {
+        let patch = Patch::parse(SAMPLE.as_bytes());
+        let mut viewer = Viewer::new(patch, "main".to_owned(), "feat".to_owned());
+        viewer.start_search();
+        viewer.search_push('f', 20);
+        viewer.search_push('n', 20);
+        viewer.search_next(20);
+        assert_eq!(viewer.current_file(), Some(1));
+        let row = viewer.cursor();
+        viewer.search_pop(20);
+        assert_eq!(viewer.cursor(), row);
+        assert_matches_equal_full_scan(&viewer, "pop after navigation");
+        viewer.search_push('n', 20);
+        viewer.search_commit();
+        assert!(viewer.search_history.prefixes.is_empty());
+        assert_eq!(viewer.active_search_query(), Some("fn"));
+        viewer.search_cancel();
+        assert!(viewer.active_search_matcher().is_none());
+    }
+
+    #[test]
+    fn incremental_search_push_and_pop_match_full_scan_for_ascii_unicode_and_kelvin() {
+        let diff = "\
+diff --git a/src/search.rs b/src/search.rs
+--- a/src/search.rs
++++ b/src/search.rs
+@@ -1,8 +1,8 @@
+ fn alpha_one() {
+-    left_only_alpha();
++    right_alpha_beta();
+ }
+ fn unicode_cases() {
+-    let kelvin = \"\u{212a}é_old\";
++    let kelvin = \"\u{212a}é_new\";
+     let dotted = \"üİ_value\";
+     let plain = \"café_latte\";
+ }
+";
+        let patch = Arc::new(Patch::parse(diff.as_bytes()));
+        for width in [120, 60] {
+            let mut viewer = Viewer::new(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+            viewer.sync_layout(width);
+
+            viewer.start_search();
+            for ch in "alpha_beta_missing".chars() {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "ascii push");
+            }
+            assert!(viewer.active_search_matches().is_none());
+            for _ in 0.."_missing".len() {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "ascii pop from zero-match");
+            }
+            assert!(viewer.active_search_matches().is_some());
+
+            for _ in 0.."alpha_beta".len() {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "ascii pop to empty");
+            }
+            assert!(viewer.active_search_matches().is_none());
+            viewer.search_pop(20);
+            assert_eq!(viewer.active_search_query(), None);
+
+            viewer.start_search();
+            for ch in "left_only_alpha".chars() {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "left pane fallback push");
+            }
+            for _ in 0..5 {
+                viewer.search_pop(20);
+                assert_matches_equal_full_scan(&viewer, "left pane fallback pop");
+            }
+
+            viewer.start_search();
+            viewer.search_push('k', 20);
+            assert_matches_equal_full_scan(&viewer, "kelvin ascii prefix");
+            viewer.search_push('é', 20);
+            assert_matches_equal_full_scan(&viewer, "kelvin non-ascii transition");
+            assert!(
+                viewer.active_search_matches().is_some(),
+                "ké must match U+212A + é after transitioning from ASCII prefix k"
+            );
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "kelvin pop back to ascii");
+
+            viewer.start_search();
+            for ch in ['ü', 'i', '\u{0307}'] {
+                viewer.search_push(ch, 20);
+                assert_matches_equal_full_scan(&viewer, "combining dot above push");
+            }
+            assert!(viewer.active_search_matches().is_some());
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "combining dot above pop");
+        }
+    }
+
+    #[test]
+    fn incremental_search_resumes_after_truncation_and_clears_on_reload_or_layout_switch() {
+        use std::fmt::Write as _;
+
+        let mut content = String::new();
+        for index in 0..(SEARCH_MATCHES_MAX + 50) {
+            writeln!(content, "let item_head_{index} = 1;").unwrap();
+        }
+        for index in 0..20 {
+            writeln!(content, "let item_tail_{index} = 2;").unwrap();
+        }
+        let mut patch = Patch::parse(b"");
+        patch.push_untracked(FilePath::parse("src/many.rs").unwrap(), &content);
+        let patch = Arc::new(patch);
+
+        let mut viewer = Viewer::new(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+        viewer.sync_layout(120);
+        viewer.start_search();
+
+        for ch in "item_".chars() {
+            viewer.search_push(ch, 20);
+            assert_matches_equal_full_scan(&viewer, "truncated prefix push");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(SEARCH_MATCHES_MAX)
+        );
+        assert!(
+            viewer
+                .active_search_matches()
+                .unwrap()
+                .matches()
+                .last()
+                .unwrap()
+                .row
+                + 1
+                < viewer.row_count(),
+            "prefix scan should stop early at SEARCH_MATCHES_MAX"
+        );
+
+        for ch in "tail".chars() {
+            viewer.search_push(ch, 20);
+            assert_matches_equal_full_scan(&viewer, "resume after truncation push");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(20)
+        );
+
+        for _ in 0.."tail".len() {
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "pop back to truncated prefix");
+        }
+        assert_eq!(
+            viewer.active_search_matches().map(|m| m.count().get()),
+            Some(SEARCH_MATCHES_MAX)
+        );
+
+        viewer.sync_layout(60);
+        assert!(viewer.search_history.prefixes.is_empty());
+        assert_matches_equal_full_scan(&viewer, "after layout switch");
+        viewer.search_pop(20);
+        assert_matches_equal_full_scan(&viewer, "pop after layout switch");
+        viewer.search_push('_', 20);
+        assert_matches_equal_full_scan(&viewer, "push after layout switch");
+
+        viewer.reload(Arc::clone(&patch), "main".to_owned(), "feat".to_owned());
+        assert!(viewer.search_history.prefixes.is_empty());
+        assert_matches_equal_full_scan(&viewer, "after reload");
+        viewer.search_pop(20);
+        assert_matches_equal_full_scan(&viewer, "pop after reload");
+
+        viewer.start_search();
+        for ch in "let item_head_".chars() {
+            viewer.search_push(ch, 20);
+            assert!(viewer.search_history.match_count <= SEARCH_HISTORY_MATCHES_MAX);
+            assert_matches_equal_full_scan(&viewer, "bounded history push");
+        }
+        for _ in 0.."let item_head_".len() {
+            viewer.search_pop(20);
+            assert_matches_equal_full_scan(&viewer, "bounded history pop");
+        }
+        assert_eq!(viewer.active_search_query(), None);
+        assert_eq!(viewer.search_history.match_count, 0);
     }
 }

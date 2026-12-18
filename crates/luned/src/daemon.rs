@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -14,10 +15,10 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::{FlowHarness, Harness};
-use lune_domain::flows::{FlowEntry, StepLimitsUpdate, StepSaid, StepStamp};
+use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
-    AskedFolder, CloneTarget, Dir, Holders, Opens, OwnedFolder, ProjectName,
+    AskedFolder, CloneTarget, Dir, Holders, Name, Opens, OwnedFolder, ProjectName,
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
@@ -26,7 +27,6 @@ use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
 use lune_protocol::socket::{self, Bound, Found};
 use lune_protocol::watch::{HostVersion, LocalVersion};
-use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, oneshot};
@@ -54,9 +54,10 @@ use crate::api::{
     self, AnswerRequest, AskRequest, AskResponse, AskReviewRequest, BuildsRequest, BuildsResponse,
     ChangeProjectsRequest, ChangeProjectsResponse, CloneRepositoryRequest, CloneRepositoryResponse,
     CloseForwardRequest, CloseForwardResponse, ControlFlowRequest, CreateIssueRequest,
-    DraftIssueRequest, DraftIssueResponse, FileIssueRequest, FileIssueResponse, FlowStateResponse,
-    FramesRequest, HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse,
-    InfoResponse, InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
+    DraftIssueRequest, DraftIssueResponse, DumpTerminalRequest, DumpTerminalResponse,
+    FileIssueRequest, FileIssueResponse, FlowStateResponse, FocusViewRequest, FramesRequest,
+    HardwareRequest, HardwareResponse, HoldSizeRequest, HoldSizeResponse, InfoResponse,
+    InspectPullAckRequest, InspectPullAckResponse, InspectReviewPostRequest,
     InspectReviewPostResponse, IssueRepositoriesRequest, IssueRepositoriesResponse, JournalRequest,
     JournalResponse, KeepChecksRequest, KeepChecksResponse, KeepImageRequest, KeepImageResponse,
     KeepPrintedRequest, KeepPrintedResponse, ListAgentsResponse, ListContentsRequest,
@@ -65,18 +66,19 @@ use crate::api::{
     ListListeningPortsRequest, ListListeningPortsResponse, ListOrchestratorsRequest,
     ListOrchestratorsResponse, ListRepositoriesRequest, ListRepositoriesResponse,
     ListResumeRequest, ListResumeResponse, ListSkillsRequest, ListSkillsResponse, ListWorkRequest,
-    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NoteInputRequest,
-    OpenForwardRequest, OpenForwardResponse, PasteRequest, PasteResponse, PostPullAckRequest,
+    ListWorkResponse, MakeWorktreeRequest, MakeWorktreeResponse, NewProjectRequest,
+    NewProjectResponse, NoteInputRequest, OpenForwardRequest, OpenForwardResponse,
+    OpenTerminalRequest, OpenTerminalResponse, PasteRequest, PasteResponse, PostPullAckRequest,
     PostPullAckResponse, PostReviewCommentsRequest, PostReviewCommentsResponse, PruneRequest,
     PruneResponse, PrunesRequest, PrunesResponse, ReadDiffRequest, ReadDiffResponse, RebaseRequest,
     RebaseResponse, ReloadResumeRequest, ReloadResumeResponse, ReportFlowStepRequest,
-    ReportFlowStepResponse, SayRequest, SetFlowLimitsRequest, SetFlowLimitsResponse, ShowRequest,
-    ShowResponse, StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
-    StartReviewFixFlowRequest, StartReviewFlowRequest, StopOrchestratorRequest,
-    StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse, TranscriptEndsRequest,
-    TranscriptEndsResponse, TunnelFromClient, TunnelFromServer, UnwatchReviewRequest,
-    UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WaitingResponse,
-    WatchReviewRequest,
+    ReportFlowStepResponse, SayRequest, SendInputRequest, SetFlowLimitsRequest,
+    SetFlowLimitsResponse, ShowRequest, ShowResponse, StartFlowRequest, StartOrchestratorRequest,
+    StartOrchestratorResponse, StartReviewFixFlowRequest, StartReviewFlowRequest,
+    StopOrchestratorRequest, StopOrchestratorResponse, TalkBriefRequest, TalkBriefResponse,
+    TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, TunnelFromServer,
+    UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
+    WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
 use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
@@ -114,8 +116,8 @@ mod watching;
 use over_tailnet::OverTailnet;
 use status::{
     BridgeError, ChangeError, CloneUnopened, CoreError, DaemonError, HeldBridgeError, HoldersError,
-    IdField, InternalError, InvalidRequest, PreconditionFailed, RequestField, RootError,
-    StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
+    IdField, InternalError, InvalidRequest, NewUnopened, PreconditionFailed, RequestField,
+    RootError, StartError, UnsentBridge, UnservedCall, WorktreeUnopened,
 };
 use watching::{Counted, Waits, Watching};
 
@@ -294,7 +296,14 @@ pub async fn serve(
         log::say(why);
     }
     let (wake_owns, owns_woken) = mpsc::sync_channel(1);
-    let layouts = layouts::start(core.clone(), store, wake_owns.clone(), SWEEP)?;
+    let saved_flows = flows::open();
+    let layouts = layouts::start(
+        core.clone(),
+        store,
+        &saved_flows.ship_steps(),
+        wake_owns.clone(),
+        SWEEP,
+    )?;
     projects::follow(
         core.clone(),
         layouts.clone(),
@@ -339,7 +348,12 @@ pub async fn serve(
     let wake_fetches = fetches::follow(core.clone(), FETCH_SWEEP)?;
     let wake_github_flows = wake_github.clone();
     let wake_github_watch = wake_github.clone();
-    let (flows, flows_wake) = flows::start(core.clone(), layouts.clone(), wake_github_flows)?;
+    let (flows, flows_wake) = flows::start(
+        saved_flows,
+        core.clone(),
+        layouts.clone(),
+        wake_github_flows,
+    )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
     let orchestrators = orchestrators::start(core.clone(), layouts.clone(), projects_kept)?;
@@ -571,13 +585,10 @@ fn follow(
             let core = core.clone();
             let read = move || files.scan();
             let tell = move |found| core.send(Command::Agents(found)).is_ok();
-            let any = |_: &Path| true;
-            let mode = RecursiveMode::NonRecursive;
             watch::watch_ending(
                 "claude",
-                dir,
-                mode,
-                any,
+                watch::Target::Directory(dir),
+                None,
                 SWEEP,
                 read,
                 agent::Scan::pids,
@@ -586,12 +597,12 @@ fn follow(
         }
         None => log::say("neither CLAUDE_CONFIG_DIR nor HOME is set, to find agents in"),
     }
-    let any = |_: &Path| true;
-    let mode = RecursiveMode::NonRecursive;
-    let mut claude_status_files = claude_status::StatusFiles::new(
-        folder,
-        claude_folder.map(transcripts::Folder::into_path_buf),
-    );
+    let claude_path = claude_folder.map(transcripts::Folder::into_path_buf);
+    let claude_extra = claude_path.clone().map(|dir| watch::Target::Files {
+        dir,
+        names: claude_status::WATCHED_FILES,
+    });
+    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -606,15 +617,19 @@ fn follow(
     };
     watch::watch_ending(
         "claude-status",
-        dir,
-        mode,
-        any,
+        watch::Target::Directory(dir),
+        claude_extra,
         SWEEP,
         read,
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi_folder.map(transcripts::Folder::into_path_buf));
+    let pi_path = pi_folder.map(transcripts::Folder::into_path_buf);
+    let pi_extra = pi_path.as_ref().map(|dir| watch::Target::Files {
+        dir: dir.join("extensions"),
+        names: pi::WATCHED_FILES,
+    });
+    let mut files = pi::AgentFiles::new(folder, pi_path);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -627,16 +642,36 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
-    let mut files =
-        agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
+    watch::watch_ending(
+        "pi",
+        watch::Target::Directory(dir),
+        pi_extra,
+        SWEEP,
+        read,
+        agent::Scan::pids,
+        tell,
+    )?;
+    let agy_path = agy_folder.map(transcripts::Folder::into_path_buf);
+    let agy_extra = agy_path.clone().map(|dir| watch::Target::Files {
+        dir,
+        names: agy::WATCHED_FILES,
+    });
+    let mut files = agy::AgentFiles::new(folder, agy_path);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
-    watch::watch_ending("agy", dir, mode, any, SWEEP, read, pids, tell)?;
+    watch::watch_ending(
+        "agy",
+        watch::Target::Directory(dir),
+        agy_extra,
+        SWEEP,
+        read,
+        pids,
+        tell,
+    )?;
     let Some(codex_folder) = codex_folder else {
         log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
         return Ok(());
@@ -1132,13 +1167,20 @@ impl Daemon for Host {
         &self,
         request: Request<CloneRepositoryRequest>,
     ) -> Result<Response<Self::CloneRepositoryStream>, Status> {
-        let CloneRepositoryRequest { on, owner, name } = request.into_inner();
+        let CloneRepositoryRequest {
+            on,
+            owner,
+            name,
+            opens,
+        } = request.into_inner();
         let repository = NameWithOwner::parse(&owner, &name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             let asked = CloneRepositoryRequest {
                 on: None,
                 owner: repository.owner().to_owned(),
                 name: repository.name().to_owned(),
+                opens: Some(opens.to_api()),
             };
             let answer = daemon.clone_repository(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
@@ -1157,14 +1199,40 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let _guard = guard;
             let folder = repositories::clone_github(&repository, &kept_dirs)?;
-            let landed = match start_project(&layouts, &folder)
-                .map_err(|error| CloneUnopened { folder, error })?
-            {
-                StartedLanding::Worktree(worktree) => ClonedLanded::Worktree(worktree.get()),
-                StartedLanding::Project(project) => ClonedLanded::Project(project.get()),
-            };
+            let worktree = start_project(&layouts, &folder, opens)
+                .map_err(|error| CloneUnopened { folder, error })?;
             Ok(CloneRepositoryResponse {
-                landed: Some(landed),
+                landed: Some(ClonedLanded::Worktree(worktree.get())),
+            })
+        });
+        Ok(Response::new(self.counted(answer)))
+    }
+
+    type NewProjectStream = Counted<Result<NewProjectResponse, Status>>;
+
+    async fn new_project(
+        &self,
+        request: Request<NewProjectRequest>,
+    ) -> Result<Response<Self::NewProjectStream>, Status> {
+        let NewProjectRequest { on, name, opens } = request.into_inner();
+        let folder = repositories::NewFolder::parse(&name).map_err(InvalidRequest::new)?;
+        let opens = opens_first(opens)?;
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            let asked = NewProjectRequest {
+                on: None,
+                name: folder.as_str().to_owned(),
+                opens: Some(opens.to_api()),
+            };
+            let answer = daemon.new_project(asked).await?.into_inner();
+            return Ok(Response::new(self.counted(answer)));
+        }
+        let layouts = self.layouts.clone();
+        let answer = late(move || -> Result<_, DaemonError> {
+            let folder = repositories::new_project(&folder)?;
+            let worktree = start_project(&layouts, &folder, opens)
+                .map_err(|error| NewUnopened { folder, error })?;
+            Ok(NewProjectResponse {
+                worktree: worktree.get(),
             })
         });
         Ok(Response::new(self.counted(answer)))
@@ -1283,9 +1351,12 @@ impl Daemon for Host {
         self.trust_ask(asked.trust_target()).await;
         let sessions = Arc::clone(&self.ask_sessions);
         let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(sessions, mode, move |wanted, hear| {
-            asked.talk_with_gate(wanted, turn_gate.as_ref(), hear)
-        });
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
         Ok(Response::new(self.counted(steps)))
     }
 
@@ -1308,7 +1379,7 @@ impl Daemon for Host {
         let sessions = Arc::clone(&self.ask_sessions);
         let asked = Asked::from(asked);
         self.trust_ask(asked.trust_target()).await;
-        let steps = talked(sessions, AskMode::Review, move |wanted, hear| {
+        let steps = talked(sessions, AskMode::Review, None, move |wanted, hear| {
             asked.talk(wanted, hear)
         });
         Ok(Response::new(self.counted(steps)))
@@ -1923,6 +1994,9 @@ impl Daemon for Host {
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
         let api::NeedDoneRequest { id, on } = request.into_inner();
+        if id == 0 {
+            return Err(InvalidRequest::new("a need has a positive id").into());
+        }
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .need_done(api::NeedDoneRequest { id, on: None })
@@ -1968,22 +2042,189 @@ impl Daemon for Host {
         &self,
         request: Request<TalkBriefRequest>,
     ) -> Result<Response<TalkBriefResponse>, Status> {
-        let TalkBriefRequest { on } = request.into_inner();
+        let TalkBriefRequest { on, retry_failed } = request.into_inner();
         if let Some(mut daemon) = self.bridged(on).await? {
-            return daemon.talk_brief(TalkBriefRequest { on: None }).await;
+            return daemon
+                .talk_brief(TalkBriefRequest {
+                    on: None,
+                    retry_failed,
+                })
+                .await;
         }
-        let snapshot = self.talk.brief().await;
+        let snapshot = self.talk.get_brief(retry_failed).await;
         Ok(Response::new(TalkBriefResponse {
             session: snapshot.session,
             briefed_at: snapshot.briefed_at.map(prost_types::Timestamp::from),
             brief: snapshot.brief,
             preparing: snapshot.preparing,
+            error: snapshot.error.map(String::from),
         }))
     }
 
     async fn note_input(&self, _: Request<NoteInputRequest>) -> Result<Response<()>, Status> {
         self.talk.user_input(SystemTime::now());
         Ok(Response::new(()))
+    }
+
+    async fn open_terminal(
+        &self,
+        request: Request<OpenTerminalRequest>,
+    ) -> Result<Response<OpenTerminalResponse>, Status> {
+        let OpenTerminalRequest {
+            on,
+            worktree,
+            placement,
+            beside_terminal,
+            opens,
+            name,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .open_terminal(OpenTerminalRequest {
+                    on: None,
+                    worktree,
+                    placement,
+                    beside_terminal,
+                    opens,
+                    name,
+                })
+                .await;
+        }
+        let worktree = layouts::id("worktree", worktree)
+            .map(WorktreeId::new)
+            .map_err(InvalidRequest::new)?;
+        let beside = beside_terminal
+            .as_ref()
+            .map(TerminalKey::of)
+            .transpose()
+            .map_err(|why| InvalidRequest::new(format!("beside_terminal: {why}")))?;
+        let placement = match api::open_terminal_request::Placement::try_from(placement) {
+            Ok(api::open_terminal_request::Placement::Tab) if beside.is_none() => {
+                layouts::TerminalPlacement::Tab
+            }
+            Ok(api::open_terminal_request::Placement::Tab) => {
+                return Err(InvalidRequest::new("a tab takes no split target").into());
+            }
+            Ok(api::open_terminal_request::Placement::SplitRight) => {
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Right,
+                }
+            }
+            Ok(api::open_terminal_request::Placement::SplitDown) => {
+                layouts::TerminalPlacement::Split {
+                    beside,
+                    towards: lune_domain::projects::layout::Towards::Down,
+                }
+            }
+            Ok(api::open_terminal_request::Placement::Unspecified) | Err(_) => {
+                return Err(InvalidRequest::new(
+                    "placement: must be TAB, SPLIT_RIGHT, or SPLIT_DOWN",
+                )
+                .into());
+            }
+        };
+        let opens = match opens {
+            None => Opens::Shell,
+            some @ Some(_) => {
+                Opens::of_api(some).map_err(|why| InvalidRequest::new(format!("opens: {why}")))?
+            }
+        };
+        let name = name
+            .map(|raw| Name::parse(&raw).map_err(|why| InvalidRequest::new(format!("name: {why}"))))
+            .transpose()?;
+        let layouts = self.layouts.clone();
+        let opened = blocking(move || -> Result<_, DaemonError> {
+            let opened = ask_layouts(&layouts, |answer| layouts::Command::OpenTerminal {
+                worktree,
+                placement,
+                opens,
+                name,
+                answer,
+            })?;
+            opened.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(OpenTerminalResponse {
+            view: opened.view.get(),
+            terminal: Some(opened.key.into()),
+        }))
+    }
+
+    async fn focus_view(&self, request: Request<FocusViewRequest>) -> Result<Response<()>, Status> {
+        let FocusViewRequest { on, terminal } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .focus_view(FocusViewRequest { on: None, terminal })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let layouts = self.layouts.clone();
+        blocking(move || -> Result<_, DaemonError> {
+            let focused = ask_layouts(&layouts, |answer| layouts::Command::FocusTerminal {
+                key,
+                answer,
+            })?;
+            focused.map_err(|why| PreconditionFailed::new(why).into())
+        })
+        .await??;
+        Ok(Response::new(()))
+    }
+
+    async fn send_input(&self, request: Request<SendInputRequest>) -> Result<Response<()>, Status> {
+        let SendInputRequest {
+            on,
+            terminal,
+            pressed,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged_unsent(on).await? {
+            return daemon
+                .send_input(SendInputRequest {
+                    on: None,
+                    terminal,
+                    pressed,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let input = answers::SendInput::parse(pressed).map_err(InvalidRequest::new)?;
+        blocking(move || input.send(key)).await??;
+        Ok(Response::new(()))
+    }
+
+    async fn dump_terminal(
+        &self,
+        request: Request<DumpTerminalRequest>,
+    ) -> Result<Response<DumpTerminalResponse>, Status> {
+        let DumpTerminalRequest {
+            on,
+            terminal,
+            dumped,
+        } = request.into_inner();
+        if let Some(mut daemon) = self.bridged(on).await? {
+            return daemon
+                .dump_terminal(DumpTerminalRequest {
+                    on: None,
+                    terminal,
+                    dumped,
+                })
+                .await;
+        }
+        let (key, _) = terminal_named(terminal)?;
+        let dumped = match crate::mux::own::api::Dumped::try_from(dumped) {
+            Ok(crate::mux::own::api::Dumped::Screen) => crate::mux::own::api::Dumped::Screen,
+            Ok(crate::mux::own::api::Dumped::Text) => crate::mux::own::api::Dumped::Text,
+            Ok(crate::mux::own::api::Dumped::Unspecified) | Err(_) => {
+                return Err(
+                    InvalidRequest::new("dumped: must be DUMPED_SCREEN or DUMPED_TEXT").into(),
+                );
+            }
+        };
+        let response = blocking(move || answers::dump_terminal(key, dumped)).await??;
+        Ok(Response::new(DumpTerminalResponse {
+            text: response.text,
+            size: response.size,
+        }))
     }
 
     type KeepImageStream = Counted<Result<KeepImageResponse, Status>>;
@@ -2323,11 +2564,7 @@ impl Daemon for Host {
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let unopenable = |why: String| InvalidRequest::field(RequestField::Opens, why);
-        let opens = match opens {
-            None => Opens::Shell,
-            opens @ Some(_) => Opens::of_api(opens).map_err(unopenable)?,
-        };
+        let opens = opens_first(opens)?;
         let agent_asked = matches!(opens, Opens::Agent(_));
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
@@ -2365,6 +2602,7 @@ impl Daemon for Host {
                     })
                 }
                 MakeFinish::Join => change_projects_request::Change::Join(Join {
+                    prepare_ship: false,
                     folder: folder.to_string(),
                     opens,
                 }),
@@ -2529,6 +2767,7 @@ impl Daemon for Host {
         &self,
         request: Request<StartFlowRequest>,
     ) -> Result<Response<FlowStateResponse>, Status> {
+        use api::start_flow_request::Entry;
         let StartFlowRequest {
             on,
             worktree,
@@ -2555,11 +2794,14 @@ impl Daemon for Host {
                 return Err(InvalidRequest::new("harness: unknown harness").into());
             }
         };
-        let parsed_entry = match &entry {
-            Some(api::start_flow_request::Entry::ImplementPrompt(prompt)) => FlowEntry::Implement {
-                prompt: prompt.clone(),
-            },
-            Some(api::start_flow_request::Entry::PullRequest(())) => FlowEntry::PullRequest,
+        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let (prompt, effort) = match &entry {
+            Some(Entry::ImplementPrompt(prompt)) => (Some(prompt), None),
+            Some(Entry::PullRequest(())) => (None, None),
+            Some(Entry::ImplementWithEffort(implementation)) => {
+                (Some(&implementation.prompt), Some(&implementation.effort))
+            }
+            Some(Entry::PullRequestWithEffort(level)) => (None, Some(level)),
             None => {
                 return Err(InvalidRequest::new(
                     "entry: say whether the flow implements a prompt or starts from the pull request",
@@ -2567,6 +2809,13 @@ impl Daemon for Host {
                 .into());
             }
         };
+        let parsed_effort = effort
+            .map(|level| level.parse::<lune_domain::flows::Effort>())
+            .transpose()
+            .map_err(InvalidRequest::new)?;
+        if let Some(level) = parsed_effort {
+            level.validate(flow_harness).map_err(InvalidRequest::new)?;
+        }
         let parsed_review_skills = match review_skills.as_ref() {
             Some(selection) => {
                 lune_domain::flows::ShipReviewSkills::parse_selection(&selection.skills)
@@ -2587,12 +2836,19 @@ impl Daemon for Host {
                 })
                 .await;
         }
-        let flow_harness = FlowHarness::of(parsed_harness).map_err(PreconditionFailed::new)?;
+        let parsed_entry = match prompt {
+            Some(prompt) => FlowEntry::Implement {
+                prompt: prompt.clone(),
+                pr: PrOpening::Draft,
+            },
+            None => FlowEntry::PullRequest,
+        };
         let layouts = self.layouts.clone();
         let flows = self.flows.clone();
         let started = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id)?;
-            flows::ops::check_start(&folder.dir, &parsed_entry).map_err(PreconditionFailed::new)?;
+            let parsed_entry = flows::ops::check_start(&folder.dir, parsed_entry)
+                .map_err(PreconditionFailed::new)?;
             let result = flows::ask(&flows, |answer| flows::Command::Start {
                 worktree: worktree_id,
                 folder,
@@ -2601,6 +2857,7 @@ impl Daemon for Host {
                 harness: flow_harness,
                 entry: parsed_entry,
                 review_skills: parsed_review_skills,
+                effort: parsed_effort,
                 answer,
             })?;
             result.map_err(|why| PreconditionFailed::new(why).into())
@@ -2943,6 +3200,21 @@ impl Daemon for Host {
                     "no lune-mux on luned's PATH says its build, so none is there to update to",
                 )
             })?;
+        let layouts = self.layouts.clone();
+        match blocking(move || {
+            layouts::ask(&layouts, |answer| {
+                layouts::Command::SnapshotBeforeMuxRestart { answer }
+            })
+        })
+        .await
+        {
+            Ok(Some(())) => {}
+            Ok(None) => log::say("update_mux: layouts did not answer snapshot before mux restart"),
+            Err(error) => log::say(&format!(
+                "update_mux: snapshot before mux restart did not finish: {}",
+                Status::from(error).message()
+            )),
+        }
         let updated = server::update(&installed.path, installed.build)
             .await
             .map_err(Status::internal)?;
@@ -3429,6 +3701,7 @@ fn holders(projects: &api::projects::Held) -> Result<Holders, HoldersError> {
 fn talked<T>(
     sessions: Arc<SessionModes>,
     mode: AskMode,
+    resumed: Option<SessionId>,
     talk: T,
 ) -> ReceiverStream<Result<AskResponse, Status>>
 where
@@ -3455,11 +3728,31 @@ where
     });
     let failed = heard.clone();
     let talking = task::spawn_blocking(move || {
+        let first = Cell::new(true);
         let hear = |step: Step| {
-            if let Step::Session { id, .. } = &step {
-                sessions.record(id.clone(), mode);
-            }
-            match heard.blocking_send(Ok(step.answer())) {
+            let initial = first.replace(false);
+            let recorded = match (&step, mode) {
+                (Step::Session { id, runner }, AskMode::Chat(harness))
+                    if initial && *runner == harness =>
+                {
+                    match &resumed {
+                        None => sessions.start_chat(id, harness),
+                        Some(expected) if expected == id => Ok(()),
+                        Some(_) => Err("the agent changed chat sessions".to_owned()),
+                    }
+                }
+                (Step::Said(_), AskMode::Chat(_)) if !initial => Ok(()),
+                (_, AskMode::Chat(_)) => Err("unexpected reply for the chat session".to_owned()),
+                (Step::Session { id, .. }, _) => {
+                    sessions.record(id.clone(), mode);
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            let answer = recorded
+                .map(|()| step.answer())
+                .map_err(|why| Status::from(PreconditionFailed::new(why)));
+            match heard.blocking_send(answer) {
                 Ok(()) | Err(tokio::sync::mpsc::error::SendError(_)) => {}
             }
         };
@@ -3592,27 +3885,28 @@ fn worktree_folder(
     Ok(dir?)
 }
 
-enum StartedLanding {
-    Worktree(WorktreeId),
-    Project(ProjectId),
+fn opens_first(opens: Option<api::Opens>) -> Result<Opens, InvalidRequest> {
+    match opens {
+        None => Ok(Opens::Shell),
+        Some(opens) => Opens::of_api(Some(opens))
+            .map_err(|why| InvalidRequest::field(RequestField::Opens, why)),
+    }
 }
 
 fn start_project(
     layouts: &SyncSender<layouts::Command>,
     folder: &Dir,
-) -> Result<StartedLanding, StartError> {
-    let change = projects::start_ask(folder).map_err(InvalidRequest::new)?;
+    opens: Opens,
+) -> Result<WorktreeId, StartError> {
+    let change = projects::start_ask(folder, opens).map_err(InvalidRequest::new)?;
     let changed = ask_layouts(layouts, |answer| layouts::Command::Change {
         change,
         answer,
     })?;
     let Changed { outcome, .. } = changed?;
     match outcome {
-        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => {
-            Ok(StartedLanding::Worktree(worktree))
-        }
-        Outcome::Project(project) => Ok(StartedLanding::Project(project)),
-        Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
+        Outcome::Worktree { worktree, .. } | Outcome::Found { worktree, .. } => Ok(worktree),
+        Outcome::Project(_) | Outcome::Done | Outcome::Taken { .. } | Outcome::Untaken { .. } => {
             Err(StartError::UnexpectedOutcome(format!(
                 "starting {folder} returned unexpected layout outcome {outcome:?}"
             )))
@@ -3897,19 +4191,19 @@ impl Host {
             return;
         };
         let worktrees = match &target {
-            crate::asks::AskTrustTarget::WorktreeCwd { .. } => {
+            crate::asks::AskTrustTarget::ClaudeWorktreeCwd(_) => {
                 let Ok(worktrees) = self.ask(Command::WorktreeFolders).await else {
                     return;
                 };
                 Some(worktrees)
             }
-            crate::asks::AskTrustTarget::BareFolder { .. }
+            crate::asks::AskTrustTarget::AgyBareFolder
             | crate::asks::AskTrustTarget::TalkFolder => None,
         };
         let joined = tokio::task::spawn_blocking(move || {
             let trust = crate::trust::TrustStore::system();
             match target {
-                crate::asks::AskTrustTarget::WorktreeCwd { harness, cwd } => {
+                crate::asks::AskTrustTarget::ClaudeWorktreeCwd(cwd) => {
                     let Ok(canonical) = fs::canonicalize(&cwd) else {
                         return;
                     };
@@ -3931,11 +4225,13 @@ impl Host {
                     else {
                         return;
                     };
-                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::ClaudeCode, &trust_target)
+                    {
                         log::say(&format!("ask: trusting {}: {error}", cwd_dir.as_str()));
                     }
                 }
-                crate::asks::AskTrustTarget::BareFolder { harness } => {
+                crate::asks::AskTrustTarget::AgyBareFolder => {
                     let Ok(bare) = crate::headless::bare_folder() else {
                         return;
                     };
@@ -3946,7 +4242,9 @@ impl Host {
                         return;
                     };
                     let trust_target = crate::trust::TrustTarget::standalone(bare_dir.clone());
-                    if let Err(error) = trust.trust_folder(harness, &trust_target) {
+                    if let Err(error) =
+                        trust.trust_folder(crate::trust::TrustHarness::Antigravity, &trust_target)
+                    {
                         log::say(&format!("ask: trusting {}: {error}", bare_dir.as_str()));
                     }
                 }
@@ -4206,6 +4504,7 @@ mod tests {
             let steps = talked(
                 Arc::new(SessionModes::in_memory()),
                 AskMode::General,
+                None,
                 |_, hear| {
                     hear(Step::Said("Looking.".to_owned()));
                     panic!("the runner of the turn fails");
@@ -4583,6 +4882,48 @@ mod tests {
     }
 
     #[test]
+    fn older_daemons_see_no_start_entry_when_they_cannot_honor_the_effort() {
+        use lune_domain::agent::FlowHarness;
+        use lune_domain::flows::{FlowMode, ShipReviewSkills, start_request};
+        use lune_domain::projects::WorktreeId;
+        use prost::Message as _;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct LegacyStart {
+            #[prost(string, optional, tag = "6")]
+            implement_prompt: Option<String>,
+            #[prost(message, optional, tag = "7")]
+            pull_request: Option<()>,
+        }
+
+        for prompt in [None, Some("fix it".to_owned())] {
+            for effort in [None, Some("high".parse().unwrap())] {
+                let request = start_request(
+                    WorktreeId::of(1).unwrap(),
+                    FlowMode::Unattended,
+                    FlowHarness::Codex,
+                    None,
+                    prompt.clone(),
+                    &ShipReviewSkills::Default,
+                    effort,
+                );
+                let bytes = request.encode_to_vec();
+                assert_eq!(
+                    api::StartFlowRequest::decode(bytes.as_slice()).unwrap(),
+                    request
+                );
+                let legacy = LegacyStart::decode(bytes.as_slice()).unwrap();
+                if effort.is_some() {
+                    assert_eq!(legacy, LegacyStart::default());
+                } else {
+                    assert_eq!(legacy.implement_prompt, prompt);
+                    assert_eq!(legacy.pull_request.is_some(), prompt.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unsent_disconnected_bridge_mutations_report_failed_precondition() {
         use std::sync::mpsc;
 
@@ -4642,16 +4983,29 @@ mod tests {
                 }))
                 .await
                 .unwrap_err();
-            let start_flow = host
-                .start_flow(Request::new(StartFlowRequest {
+            let start = |entry| {
+                Request::new(StartFlowRequest {
                     on: far(),
                     worktree: 1,
                     flow_name: None,
                     mode: api::FlowMode::Interactive.into(),
                     harness: api::Harness::ClaudeCode.into(),
-                    entry: Some(api::start_flow_request::Entry::PullRequest(())),
+                    entry: Some(entry),
                     review_skills: None,
-                }))
+                })
+            };
+            for level in ["", "off", "bogus"] {
+                let invalid = host
+                    .start_flow(start(
+                        api::start_flow_request::Entry::PullRequestWithEffort(level.to_owned()),
+                    ))
+                    .await
+                    .unwrap_err();
+                assert_eq!(invalid.code(), Code::InvalidArgument);
+                assert!(invalid.message().contains("effort"), "{invalid}");
+            }
+            let start_flow = host
+                .start_flow(start(api::start_flow_request::Entry::PullRequest(())))
                 .await
                 .unwrap_err();
             let control_flow = host
@@ -4696,6 +5050,7 @@ mod tests {
                     on: far(),
                     owner: "cashubtc".to_owned(),
                     name: "cdk".to_owned(),
+                    opens: None,
                 }))
                 .await
                 .err()

@@ -78,7 +78,7 @@ struct OutboxNote: View {
             .accessibilityElement(children: .combine)
         case .failed(_, let why):
             VStack(alignment: .leading, spacing: 8) {
-                Text(why).foregroundStyle(Palette.red)
+                ErrorNotice(why)
                 Button("Retry", systemImage: "arrow.clockwise", action: retry)
                     .disabled(!enabled || !outbox.ready)
             }
@@ -97,8 +97,12 @@ extension View {
                     AccessibilityNotification.Announcement(told).post()
                 }
             }
-            .sensoryFeedback(.impact(weight: .light), trigger: outbox.outgoing) { _, now in
-                now.clears()
+            .sensoryFeedback(trigger: outbox.outgoing) { _, now in
+                switch now {
+                case .sent: .impact(weight: .light)
+                case .failed: .error
+                case .typing, .sending: nil
+                }
             }
     }
 }

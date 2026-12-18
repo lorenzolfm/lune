@@ -11,7 +11,6 @@
   devPackages,
   nextest,
   testTools,
-  atticPush,
   ciCacheExport,
   rustfmtWrapper,
 }:
@@ -153,7 +152,6 @@ pkgs.writeShellApplication {
         fmt
         hooks
         ;
-      attic-push = atticPush;
       ci-cache-export = ciCacheExport;
       ios-build = command (import ./commands/ios.nix args).build;
     };
