@@ -121,7 +121,9 @@ pub const TALK_BRIEF_ALLOWED_COMMANDS: [&str; 14] = [
     "df",
 ];
 
-pub const TALK_ALLOWED_COMMANDS: [&str; 22] = [
+pub const TALK_ALLOWED_COMMANDS: [&str; 24] = [
+    "lune talk queue add",
+    "lune talk queue remove",
     "lune journal",
     "lune flow list",
     "lune flow status",
@@ -1794,7 +1796,8 @@ fn claude_talk_allowed_tools(tools_mode: TalkTools) -> Vec<String> {
         TalkTools::BriefOnly => &TALK_BRIEF_ALLOWED_COMMANDS,
         TalkTools::Interactive => &TALK_ALLOWED_COMMANDS,
     };
-    let mut tools = Vec::with_capacity(prefixes.len() + 4);
+    let mut tools = Vec::with_capacity(prefixes.len() + 5);
+    tools.push("Bash(lune talk queue)".to_owned());
     tools.push("Bash(lune talk)".to_owned());
     tools.push("Bash(lune talk --briefed)".to_owned());
     tools.push("Bash(lune needs)".to_owned());
@@ -4531,8 +4534,21 @@ console.log(JSON.stringify({ entries, results }));
                 .any(|arg| arg == "Bash(lune needs --json)")
         );
         assert!(brief_args.iter().any(|arg| arg == "Bash(df:*)"));
+        for arg in [
+            "Bash(lune talk queue add:*)",
+            "Bash(lune talk queue remove:*)",
+        ] {
+            assert!(fresh_args.iter().any(|tool| tool == arg));
+            assert!(!brief_args.iter().any(|tool| tool == arg));
+        }
+        assert!(
+            brief_args
+                .iter()
+                .any(|tool| tool == "Bash(lune talk queue)")
+        );
         for forbidden in [
             "Bash(lune talk:*)",
+            "Bash(lune talk queue:*)",
             "Bash(lune needs:*)",
             "Bash(lune prune:*)",
             "Bash(lune flow abort:*)",

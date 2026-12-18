@@ -341,10 +341,14 @@ pub async fn serve(
         watchers.shown.subscribe(),
         SWEEP,
     )?;
+    let queued = Arc::new(AtomicBool::new(false));
+    let overnight = Arc::new(AtomicBool::new(false));
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
         has_forwards.clone(),
+        queued.clone(),
+        overnight.clone(),
         bound.clone(),
         end,
     )));
@@ -367,6 +371,7 @@ pub async fn serve(
         core.clone(),
         layouts.clone(),
         wake_github_flows,
+        overnight,
     )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
@@ -387,6 +392,14 @@ pub async fn serve(
     layouts
         .send(layouts::Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("layouts stopped before attaching flows"))?;
+    let _queue = projects_kept.then(|| {
+        AbortOnDrop::new(tokio::spawn(talk::queue::follow(
+            core.clone(),
+            layouts.clone(),
+            flows.clone(),
+            queued,
+        )))
+    });
     let bridges = Arc::new(Bridges::default());
     let forwards = Arc::new(Forwards::new(
         Arc::clone(&bridges),
@@ -698,6 +711,8 @@ async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
     has_forwards: Arc<AtomicBool>,
+    queued: Arc<AtomicBool>,
+    overnight: Arc<AtomicBool>,
     bound: Bound,
     end: oneshot::Sender<()>,
 ) {
@@ -736,7 +751,11 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let kept = standing != Standing::Idle || daemons || streams;
+        let kept = standing != Standing::Idle
+            || daemons
+            || streams
+            || queued.load(Ordering::Acquire)
+            || overnight.load(Ordering::Acquire);
         if alone
             .saw(!kept, Instant::now())
             .is_some_and(|for_| for_ >= ALONE)
@@ -2003,6 +2022,9 @@ impl Daemon for Host {
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
         let api::NeedDoneRequest { id, on } = request.into_inner();
+        if id == 0 {
+            return Err(InvalidRequest::new("a need has a positive id").into());
+        }
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .need_done(api::NeedDoneRequest { id, on: None })

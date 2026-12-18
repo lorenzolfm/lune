@@ -24,6 +24,10 @@ pub struct BriefAt(TimeOfDay);
 
 impl BriefAt {
     pub fn parse(raw: &str) -> Result<BriefAt, String> {
+        Self::setting("brief_at", raw)
+    }
+
+    fn setting(key: &str, raw: &str) -> Result<BriefAt, String> {
         let bytes = raw.as_bytes();
         if bytes.len() != 5
             || bytes[2] != b':'
@@ -33,14 +37,14 @@ impl BriefAt {
             || !bytes[4].is_ascii_digit()
         {
             return Err(format!(
-                "talk.brief_at must be \"HH:MM\" (00:00-23:59), got {raw:?}"
+                "talk.{key} must be \"HH:MM\" (00:00-23:59), got {raw:?}"
             ));
         }
         let hour = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
         let minute = (bytes[3] - b'0') * 10 + (bytes[4] - b'0');
         TimeOfDay::new(hour, minute)
             .map(BriefAt)
-            .ok_or_else(|| format!("talk.brief_at must be \"HH:MM\" (00:00-23:59), got {raw:?}"))
+            .ok_or_else(|| format!("talk.{key} must be \"HH:MM\" (00:00-23:59), got {raw:?}"))
     }
 
     #[must_use]
@@ -55,9 +59,29 @@ impl fmt::Display for BriefAt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueLimits {
+    pub from: BriefAt,
+    pub until: BriefAt,
+    pub free_gib: u32,
+    pub min_percent: u16,
+}
+
+impl Default for QueueLimits {
+    fn default() -> Self {
+        Self {
+            from: BriefAt(TimeOfDay::new(20, 0).expect("20:00")),
+            until: BriefAt(TimeOfDay::new(8, 0).expect("08:00")),
+            free_gib: 20,
+            min_percent: 10,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TalkConfig {
     pub brief_at: Option<BriefAt>,
+    pub queue: QueueLimits,
     pub warnings: Vec<String>,
 }
 
@@ -145,8 +169,8 @@ pub fn load_from(path: &Path) -> TalkConfig {
         Ok(Some(text)) => parse_toml(&text),
         Ok(None) => TalkConfig::default(),
         Err(why) => TalkConfig {
-            brief_at: None,
             warnings: vec![why],
+            ..TalkConfig::default()
         },
     }
 }
@@ -180,19 +204,35 @@ pub fn parse_toml(content: &str) -> TalkConfig {
             break;
         }
         match key.as_str() {
-            "brief_at" => {
+            "brief_at" | "queue_from" | "queue_until" => {
                 let Some(raw) = value.as_str() else {
                     push_warning(
                         &mut loaded.warnings,
-                        "talk.brief_at must be a string in \"HH:MM\" format".to_owned(),
+                        format!("talk.{key} must be a string in \"HH:MM\" format"),
                     );
                     continue;
                 };
-                match BriefAt::parse(raw) {
+                match BriefAt::setting(key, raw) {
+                    Ok(parsed) if key == "queue_from" => loaded.queue.from = parsed,
+                    Ok(parsed) if key == "queue_until" => loaded.queue.until = parsed,
                     Ok(parsed) => loaded.brief_at = Some(parsed),
                     Err(why) => push_warning(&mut loaded.warnings, why),
                 }
             }
+            "queue_free_gib" => match value.as_integer().and_then(|n| u32::try_from(n).ok()) {
+                Some(n @ 1..) => loaded.queue.free_gib = n,
+                _ => push_warning(
+                    &mut loaded.warnings,
+                    "talk.queue_free_gib must be a positive integer".to_owned(),
+                ),
+            },
+            "queue_min_percent" => match value.as_integer() {
+                Some(n @ 1..=100) => loaded.queue.min_percent = n as u16,
+                _ => push_warning(
+                    &mut loaded.warnings,
+                    "talk.queue_min_percent must be in 1..=100".to_owned(),
+                ),
+            },
             other => {
                 push_warning(
                     &mut loaded.warnings,
@@ -200,6 +240,13 @@ pub fn parse_toml(content: &str) -> TalkConfig {
                 );
             }
         }
+    }
+    if loaded.queue.from <= loaded.queue.until {
+        push_warning(
+            &mut loaded.warnings,
+            "talk.queue_from must be later than talk.queue_until for an overnight window"
+                .to_owned(),
+        );
     }
     assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
     loaded

@@ -14,11 +14,9 @@ use crate::state;
 
 pub const NAME: &str = "needs.json";
 
-pub const MAIN: &str = "main";
+pub use lune_protocol::needs::{MAIN, OPEN_MAX, TEXT_MAX};
 
-pub const OPEN_MAX: usize = 64;
-
-pub const TEXT_MAX: usize = journal::TEXT_MAX;
+const _: () = assert!(TEXT_MAX == journal::TEXT_MAX);
 
 const VERSION: u32 = 1;
 

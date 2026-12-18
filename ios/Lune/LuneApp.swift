@@ -52,7 +52,7 @@ private struct MainTabs: View {
             Tab("Inbox", systemImage: "tray") {
                 root("Inbox") { InboxView(model: model) }
             }
-            .badge(model.inbox.filter(\.waits).count)
+            .badge(model.needs.count + model.inbox.count { $0.waits })
             Tab("Work", systemImage: "folder") {
                 root("Work") { TreeView(model: model) }
             }

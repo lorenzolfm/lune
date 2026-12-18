@@ -260,7 +260,7 @@ fn load_proactive(path: &Path) -> Result<(StoredProactive, Option<Vec<u8>>), Str
     Ok((state, Some(bytes)))
 }
 
-fn read_private_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read_private_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     assert!(max_bytes > 0);
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(path, flags, Mode::empty()) {
@@ -298,7 +298,7 @@ fn read_private_file(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, S
     Ok(Some(bytes))
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err(format!("{} has no parent directory", path.display()));
     };

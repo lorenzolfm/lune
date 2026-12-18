@@ -114,11 +114,9 @@ struct TerminalPage: View {
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 0) {
                     if let failed {
-                        ErrorNotice(failed)
-                            .font(.caption)
-                            .padding(.horizontal)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Palette.surface)
+                        ErrorBanner(failed) {
+                            self.failed = nil
+                        }
                     }
                     if let notice = sizeMode.notice {
                         HStack {
@@ -165,7 +163,7 @@ struct TerminalPage: View {
     private var content: some View {
         switch seeing {
         case .opening:
-            ProgressView("Opening the terminal")
+            LabeledProgressView("Opening the terminal")
         case .shown(let grid, let view):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,

@@ -441,11 +441,14 @@ pub enum Command {
         stop: bool,
     },
     #[command(
+        args_conflicts_with_subcommands = true,
         about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
                  session, whether it speaks its answers, and its folder, which lune keeps \
                  under its state directory"
     )]
     Talk {
+        #[command(subcommand)]
+        action: Option<crate::talk::Action>,
         #[arg(
             long,
             conflicts_with_all = ["open", "new"],
@@ -666,6 +669,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
         Command::Talk {
+            action: Some(action),
+            ..
+        } => action.run(folder),
+        Command::Talk {
+            action: None,
             briefed,
             open,
             new,

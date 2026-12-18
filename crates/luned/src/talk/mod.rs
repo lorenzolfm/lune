@@ -1,5 +1,6 @@
 pub mod config;
 pub mod push;
+pub mod queue;
 pub mod schedule;
 pub mod store;
 pub mod tz;
@@ -76,6 +77,7 @@ const SETTINGS: &str = r#"{
   "permissions": {
     "allow": [
       "Bash(lune talk)",
+      "Bash(lune talk queue)",
       "Bash(lune talk --briefed)",
       "Bash(lune journal:*)",
       "Bash(lune needs)",

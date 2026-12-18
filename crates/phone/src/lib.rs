@@ -19,8 +19,8 @@ pub use crate::marks::{
 };
 pub use crate::model::{
     Agent, At, Flow, FlowControl, FlowEntry, FlowState, Found, Harness, Held, Holds, Machine,
-    Model, Placed, Project, ProjectTag, Reached, Seen, Status, Subscription, Telling, TerminalKey,
-    Unopened, UsageWindow, View, Why, Worktree, WorktreeFlow,
+    Model, Need, Placed, Project, ProjectTag, Reached, Seen, Status, Subscription, Telling,
+    TerminalKey, Unopened, UsageWindow, View, Why, Worktree, WorktreeFlow,
 };
 pub use crate::moonlight::{
     Moonlight, MoonlightContrast, MoonlightHue, MoonlightScheme, flow_hue, moonlight,

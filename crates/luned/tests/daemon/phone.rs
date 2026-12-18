@@ -579,6 +579,54 @@ fn held(model: &Model) -> Vec<(&str, &At, Vec<&str>)> {
 }
 
 #[test]
+fn the_phone_completes_only_the_need_on_the_selected_machine() {
+    let here = Host::new();
+    let far = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.vars());
+    let _far = start(far.vars()).unwrap();
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    for host in [&here, &far] {
+        let output = host
+            .vars()
+            .command(&crate::host::LUNE)
+            .current_dir("/")
+            .args(["needs", "login required", "--do", "sign in"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let phone = Phone::of(&here);
+    let both = phone.sees("both machines need a login", |model| model.needs.len() == 2);
+    assert!(both.needs.iter().all(|need| need.id == 1));
+    let remote = both
+        .machines
+        .iter()
+        .find(|machine| machine.name == "far")
+        .unwrap();
+    assert_eq!(remote.at.on.as_deref(), Some("far"));
+    phone
+        .block_on(phone.core.need_done(remote.at.on.clone(), 1))
+        .unwrap();
+    let remaining = phone.sees("only the local need remains", |model| {
+        model.needs.len() == 1
+    });
+    assert_eq!(remaining.needs[0].machine, HERE);
+    assert!(matches!(
+        phone.block_on(phone.core.need_done(remote.at.on.clone(), 1)),
+        Err(Unanswered::Refused { .. })
+    ));
+    assert_eq!(here.host().needs.len(), 1);
+    assert_eq!(far.host().needs, Vec::new());
+    phone.block_on(phone.core.need_done(None, 1)).unwrap();
+    phone.sees("the phone sees both needs cleared", |model| {
+        model.needs.is_empty()
+    });
+    assert_eq!(here.host().needs, Vec::new());
+}
+
+#[test]
 fn the_phone_watches_two_luneds_and_shows_each_machine_once_by_the_way_that_reaches_it() {
     let here = Host::new();
     let far = Host::new();

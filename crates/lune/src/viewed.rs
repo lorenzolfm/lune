@@ -3397,6 +3397,9 @@ impl Viewed {
                 DashboardAction::None => (plain, ReviewAction::None),
                 DashboardAction::Redraw => (Heeded::Changed, ReviewAction::None),
                 DashboardAction::Jump(jump) => (Heeded::Changed, ReviewAction::Jump(jump)),
+                DashboardAction::ResolveNeed(target) => {
+                    (Heeded::Changed, ReviewAction::ResolveNeed(target))
+                }
             };
         }
         if self.layout.showing_findings() {
