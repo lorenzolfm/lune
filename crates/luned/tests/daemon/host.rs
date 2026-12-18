@@ -173,6 +173,14 @@ pub fn install(from: &Path, to: &Path) {
     );
 }
 
+static PATH_SH: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path = std::env::var_os("PATH").expect("the tests run with a PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("sh"))
+        .find(|sh| sh.is_file())
+        .expect("sh is on the PATH")
+});
+
 pub fn script(path: &Path, text: &str) {
     assert!(
         path.file_name().is_some(),
@@ -192,7 +200,7 @@ pub fn script(path: &Path, text: &str) {
         .prefix(".script-")
         .tempfile_in(parent)
         .unwrap();
-    write!(source, "#!/bin/sh\n{text}").unwrap();
+    write!(source, "#!{}\n{text}", PATH_SH.display()).unwrap();
     let stage = tempfile::Builder::new()
         .prefix(".script-")
         .tempdir_in(parent)
@@ -210,6 +218,7 @@ pub fn shared_script(path: &Path, text: &str) {
 
 fn shared_copy(text: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
+    PATH_SH.hash(&mut hasher);
     text.hash(&mut hasher);
     let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tools");
     let copy = tools.join(format!("{:016x}", hasher.finish()));
