@@ -6794,12 +6794,13 @@ impl FlowRun {
     }
 
     #[must_use]
-    pub fn awaits_turn(&self) -> bool {
+    fn awaits_turn(&self) -> bool {
         self.phase.in_line_turn().is_some() || self.phase.awaits_push()
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn holds_turn(&self) -> bool {
+    fn holds_turn(&self) -> bool {
         self.phase.held_turn().is_some()
     }
 
