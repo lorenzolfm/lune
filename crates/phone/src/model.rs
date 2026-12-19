@@ -453,6 +453,17 @@ impl From<Harness> for api::Harness {
     }
 }
 
+impl From<Harness> for lune_domain::agent::FlowHarness {
+    fn from(harness: Harness) -> Self {
+        match harness {
+            Harness::ClaudeCode => Self::ClaudeCode,
+            Harness::Pi => Self::Pi,
+            Harness::Antigravity => Self::Antigravity,
+            Harness::Codex => Self::Codex,
+        }
+    }
+}
+
 impl From<lune_domain::agent::Harness> for Harness {
     fn from(harness: lune_domain::agent::Harness) -> Self {
         match harness {

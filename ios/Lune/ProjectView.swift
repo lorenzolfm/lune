@@ -150,10 +150,7 @@ struct ProjectView: View {
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
-                control,
-                harness: harness,
-                on: target,
-                in: luned,
+                control, harness: harness, on: target, in: luned,
                 onSensory: { sensory.fire($0) },
                 onFailure: { alert = .failed($0) }
             )
@@ -210,7 +207,7 @@ private enum ProjectAlert {
 
 private enum ProjectFlowAction {
     case start(interactive: Bool)
-    case control(FlowControl, harness: Harness? = nil, flow: Flow)
+    case control(FlowControl, harness: Harness?, flow: Flow)
 }
 
 private struct WorktreeHeader: View {

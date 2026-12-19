@@ -191,20 +191,11 @@ private struct FlowRow: View {
                 StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
                 AdaptiveStack(spacing: 7) {
                     Text(flow.progress).font(Palette.Typography.rowSubtitle)
-                    if let harness = flow.harness {
-                        if let next = flow.harnessNext {
-                            Text("\(harness.title) → \(next.title)")
-                                .font(Palette.Typography.metadata)
-                                .foregroundStyle(Palette.mute)
-                        } else {
-                            Text(harness.title)
-                                .font(Palette.Typography.metadata)
-                                .foregroundStyle(Palette.mute)
-                        }
-                    } else if let next = flow.harnessNext {
-                        Text("→ \(next.title)")
+                    if let harnesses = flow.harnessWords {
+                        Text(harnesses.shown)
                             .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
+                            .accessibilityLabel(harnesses.spoken)
                     }
                 }
             }

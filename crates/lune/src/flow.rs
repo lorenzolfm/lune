@@ -501,7 +501,6 @@ struct ListedFlow {
     effort: Option<flows::Effort>,
     worktree: WorktreeId,
     row: FlowRow,
-    harness_next: Option<FlowHarness>,
     past_steps: Vec<flows::PastStep>,
 }
 
@@ -511,15 +510,10 @@ impl ListedFlow {
             .ok_or_else(|| "luned told of a flow whose worktree id is 0".to_owned())?;
         let row = FlowRow::of_api(said)?;
         let past_steps = flows::PastStep::list_of_api(&said.past_steps)?;
-        let harness_next = match said.harness_next {
-            Some(next) => Some(FlowHarness::of(Harness::said(Some(next))?)?),
-            None => None,
-        };
         Ok(ListedFlow {
             effort: said.effort.as_deref().map(str::parse).transpose()?,
             worktree,
             row,
-            harness_next,
             past_steps,
         })
     }
@@ -528,14 +522,6 @@ impl ListedFlow {
         self.row
             .harness
             .and_then(|harness| FlowHarness::of(harness).ok())
-    }
-
-    fn harness_said(&self) -> String {
-        let now = self.row.harness.map_or("unknown", Harness::program);
-        match self.harness_next {
-            Some(next) => format!("{now} → {} at its next step", next.program()),
-            None => now.to_owned(),
-        }
     }
 
     fn finished(&self) -> bool {
@@ -674,7 +660,7 @@ fn picked_flows(
     let (taken_over, switched): (Vec<&ListedFlow>, Vec<&ListedFlow>) = listed
         .iter()
         .filter(|flow| !flow.finished())
-        .filter(|flow| flow.runs_on() != Some(to) || flow.harness_next.is_some())
+        .filter(|flow| flow.runs_on() != Some(to) || flow.row.harness_next.is_some())
         .filter(|flow| from.is_none_or(|from| flow.runs_on() == Some(from)))
         .filter(|flow| {
             project.is_none_or(|project| {
@@ -766,15 +752,8 @@ fn switch_one(
         .block_on(daemon.control_flow(luned::ANSWER, request))
         .map_err(|unasked| unasked.said(None))?;
     let flow = response.flow.as_ref().map(ListedFlow::of).transpose()?;
-    if let Some(flow) = &flow
-        && flow.runs_on() != Some(to)
-        && flow.harness_next != Some(to)
-    {
-        return Err(format!(
-            "luned left the flow on {}; a luned older than harness switching ignores \
-             --harness, so update it",
-            flow.harness_said()
-        ));
+    if let Some(flow) = &flow {
+        flow.row.took_switch(to)?;
     }
     Ok(flow)
 }
@@ -1047,7 +1026,7 @@ fn print_summary_line(listed: &ListedFlow, folders: &Folders) {
         "{}  {} ({mode})  {}  {}{}",
         folders.named(listed.worktree),
         flow.flow_name,
-        listed.harness_said(),
+        listed.row.harness_said(),
         flow.badge,
         listed
             .effort
@@ -1062,7 +1041,7 @@ fn print_summary_detail(listed: &ListedFlow, folders: &Folders) {
     let flow = &listed.row;
     println!("worktree: {}", folders.named(listed.worktree));
     println!("flow: {} ({})", flow.flow_name, mode_label(flow.mode));
-    println!("harness: {}", listed.harness_said());
+    println!("harness: {}", listed.row.harness_said());
     println!("stage: {} {}", flow.step, flow.stage_label);
     println!(
         "effort: {}",
@@ -1601,9 +1580,9 @@ mod tests {
             Some(FlowHarness::ClaudeCode),
             "running",
         );
-        assert_eq!(pending.harness_said(), "agy → claude at its next step");
+        assert_eq!(pending.row.harness_said(), "agy → claude at its next step");
         assert_eq!(pending.runs_on(), Some(FlowHarness::Antigravity));
         let settled = listed(1, Harness::ClaudeCode, None, "paused");
-        assert_eq!(settled.harness_said(), "claude");
+        assert_eq!(settled.row.harness_said(), "claude");
     }
 }

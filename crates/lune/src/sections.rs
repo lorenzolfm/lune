@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::FlowStatus;
 use lune_domain::projects::{PROJECTS_MAX, Role, ViewId, WorktreeId};
 use lune_domain::reviews::{ReviewMode, ReviewStage};
@@ -1167,7 +1167,7 @@ pub enum FlowGroup {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowEntry {
     pub harness: Option<Harness>,
-    pub harness_next: Option<Harness>,
+    pub harness_next: Option<FlowHarness>,
     pub on: Machine,
     pub machine: Option<String>,
     pub at: WorktreePlace,
@@ -1260,27 +1260,14 @@ impl Entry for FlowEntry {
         if let Some(machine) = &self.machine {
             pieces.push(Piece::shed(machine.clone(), mute));
         }
-        let indent = match (self.harness, self.harness_next) {
-            (Some(harness), Some(next)) => Line::from(vec![
-                Span::raw(" "),
-                Span::styled(icons::harness(harness), name),
-                Span::styled("→", mute),
-                Span::styled(icons::harness(next), name),
-                Span::raw(" "),
-            ]),
-            (Some(harness), None) => Line::from(vec![
-                Span::raw(" "),
-                Span::styled(icons::harness(harness), name),
-                Span::raw(" "),
-            ]),
-            (None, Some(next)) => Line::from(vec![
-                Span::raw(" "),
-                Span::styled("→", mute),
-                Span::styled(icons::harness(next), name),
-                Span::raw(" "),
-            ]),
-            (None, None) => Line::raw(" ".repeat(DETAIL_INDENT)),
-        };
+        let mut indent = Line::raw(" ");
+        if let Some(harness) = self.harness {
+            indent.push_span(Span::styled(icons::harness(harness), name));
+        }
+        indent.extend(sidebar::harness_next_spans(self.harness_next));
+        let gap = DETAIL_INDENT.saturating_sub(indent.width()).max(1);
+        indent.push_span(Span::raw(" ".repeat(gap)));
+        assert!(indent.width() >= DETAIL_INDENT);
         lines.extend(pieced(pieces, DOT, indent, width));
         if self.status == FlowStatus::Queued
             && let Some(detail) = self.detail.as_deref()

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
-use lune_domain::agent::Harness;
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowStatus, PauseReason, StepAt};
 use lune_domain::projects::{ViewId, WorktreeId};
 use lune_protocol::telemetry::{AgentUsage, TelemetryText, UsageWindow, UsedPermille};
@@ -1894,7 +1894,7 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
 fn dashboard_flow_row_shows_pending_harness_switch() {
     let flow = FlowLine {
         harness: Some(Harness::ClaudeCode),
-        harness_next: Some(Harness::Codex),
+        harness_next: Some(FlowHarness::Codex),
         name: "ship".to_owned(),
         place: place("lune", "switch-harness"),
         step: StepAt::of(2, 3).unwrap(),
@@ -1910,6 +1910,38 @@ fn dashboard_flow_row_shows_pending_harness_switch() {
     pane.show(Arc::new(board));
     let wide = screen(&mut pane, 160, 32).join("\n");
     assert!(wide.contains("→ codex"), "{wide}");
+}
+
+#[test]
+fn a_pending_harness_switch_outlasts_the_machine_name_on_a_narrow_row() {
+    let mut fixture = mock_fixture();
+    let machine = fixture.machines[0].0.name.clone();
+    fixture.machines[0].0.flows.truncate(1);
+    fixture.machines[1].0.flows.clear();
+    let flow = &mut fixture.machines[0].0.flows[0];
+    flow.harness_next = Some(FlowHarness::Antigravity);
+    let name = flow.place.named();
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(fixture));
+    let mut with_machine = 0;
+    let mut without_machine = 0;
+    for width in 40..160 {
+        let drawn = screen(&mut pane, width, 40);
+        let Some(row) = drawn
+            .iter()
+            .find(|row| row.contains(&name) && row.contains("→"))
+        else {
+            continue;
+        };
+        if row.contains(&machine) {
+            assert!(row.contains("→ agy"), "{width}: {row}");
+            with_machine += 1;
+        } else {
+            without_machine += 1;
+        }
+    }
+    assert!(with_machine > 0, "a wide row names the machine");
+    assert!(without_machine > 0, "a narrow row drops the machine first");
 }
 
 #[test]
