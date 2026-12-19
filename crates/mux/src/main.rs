@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     }
     let claim = match folder::claim(&path) {
         Ok(claim) => claim,
-        Err(refusal @ folder::Refusal::Running(_)) => {
+        Err(refusal @ folder::Refusal::Running { .. }) => {
             eprintln!("lune-mux: {refusal}");
             return ExitCode::from(folder::ANOTHER_RUNS);
         }
