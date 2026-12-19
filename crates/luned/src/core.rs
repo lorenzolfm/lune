@@ -247,7 +247,12 @@ fn orchestrator_standing<'a>(
     let api_key = api::TerminalKey::from(key);
     let agent = agents
         .iter()
-        .find(|agent| agent.terminal.as_ref() == Some(&api_key));
+        .filter(|agent| agent.terminal.as_ref() == Some(&api_key))
+        .min_by_key(|agent| {
+            let custom = Harness::said(agent.harness).is_err();
+            let started = agent.started_at.map(|at| (at.seconds, at.nanos));
+            (custom, started.is_none(), started, agent.pid)
+        });
     if agent.is_none() && at_prompt {
         return (Standing::Ended, None);
     }
@@ -469,6 +474,7 @@ pub struct HeldView {
     pub worktree: WorktreeId,
     pub terminal: Option<TerminalKey>,
     pub folder: Cwd,
+    pub ship_log: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -493,7 +499,7 @@ impl Local {
         &self,
         version: api::Version,
         remotes: Vec<api::Remote>,
-        unread_hosts: Option<u32>,
+        unread_hosts: u32,
         machine: Option<MachineId>,
         forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
@@ -507,7 +513,7 @@ impl Local {
             issues: (*self.issues).clone(),
             unread_files: (*self.unread_files).clone(),
             remotes,
-            unread_hosts,
+            unread_hosts: Some(unread_hosts),
             sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
                 held: Some((*self.projects).clone()),
@@ -582,7 +588,7 @@ impl AllSnapshot {
         self.local.to_api(
             self.version.to_api(),
             remotes,
-            Some(unread_hosts),
+            unread_hosts,
             machine,
             forwards,
         )
@@ -609,17 +615,6 @@ impl LocalSnapshot {
     #[must_use]
     pub fn to_remote_api(&self, machine: Option<MachineId>) -> api::remote::Host {
         self.local.to_remote_api(machine)
-    }
-
-    #[must_use]
-    pub fn to_legacy_api(&self, machine: Option<MachineId>) -> api::Host {
-        self.local.to_api(
-            self.version.to_legacy_api(),
-            Vec::new(),
-            None,
-            machine,
-            Vec::new(),
-        )
     }
 
     #[cfg(test)]
@@ -1966,12 +1961,19 @@ impl Known {
                 views: Vec::new(),
             };
         };
-        let agents = self.agents();
+        let mut orchestrators = projects.orchestrators().peekable();
+        if orchestrators.peek().is_none() {
+            return crate::orchestrators::OrchestratorFacts {
+                kept: true,
+                views: Vec::new(),
+            };
+        }
+        let agents: &[api::Agent] = &self.local.agents;
         let mut views = Vec::new();
-        for (project, worktree_id, terminal, role) in projects.orchestrators() {
+        for (project, worktree_id, terminal, role) in orchestrators {
             let view_id = terminal.id().view();
             let located = self.terminals.get(&view_id).unwrap_or(&Located::Looking);
-            let (standing, agent) = orchestrator_standing(located, &agents);
+            let (standing, agent) = orchestrator_standing(located, agents);
             let api_status = agent.and_then(|agent| match agent.status {
                 Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
                 _ => None,
@@ -2234,7 +2236,7 @@ impl Known {
         for project in projects.all() {
             for worktree in project.worktrees() {
                 for terminal in worktree.layout().terminals() {
-                    let (terminal, folder) = match self.terminals.get(&terminal.id().view()) {
+                    let (key, folder) = match self.terminals.get(&terminal.id().view()) {
                         Some(Located::Shown(Shown::Listed { key, cwd, .. })) => (
                             Some(*key),
                             cwd.clone()
@@ -2248,8 +2250,9 @@ impl Known {
                     };
                     held.push(HeldView {
                         worktree: worktree.id(),
-                        terminal,
+                        terminal: key,
                         folder,
+                        ship_log: terminal.is_ship_log(),
                     });
                 }
             }
@@ -2428,7 +2431,11 @@ impl Known {
                 let titled = titled.as_ref().map(Titled::to_api);
                 match program {
                     Program::Running { command, doing } => {
-                        let command = command.as_ref().map(|it| it.as_str().to_owned());
+                        let command = if terminal.is_ship_log() {
+                            terminal.name().map(|name| name.as_str().to_owned())
+                        } else {
+                            command.as_ref().map(|it| it.as_str().to_owned())
+                        };
                         let shell = doing.as_ref().map(Doing::to_api);
                         let state = State::Running(Running {
                             key: Some(api_key),
@@ -3315,6 +3322,36 @@ mod tests {
             stands(&at_prompt, &agents),
             Standing::Running { agent: Some(_), .. }
         ));
+    }
+
+    #[test]
+    fn an_orchestrator_is_the_first_started_of_the_agents_in_its_terminal() {
+        let started = |pid: u32, harness: api::Harness, seconds: Option<i64>| api::Agent {
+            pid,
+            harness: Some(harness.into()),
+            started_at: seconds.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+            status: Some(api::agent::Status::KnownStatus(api::Status::Idle.into())),
+            terminal: Some(key(1).into()),
+            ..api::Agent::default()
+        };
+        let custom = started(100, api::Harness::Custom, Some(5));
+        let undated = started(200, api::Harness::Codex, None);
+        let child = started(300, api::Harness::Pi, Some(20));
+        let elsewhere = api::Agent {
+            terminal: Some(key(2).into()),
+            ..started(400, api::Harness::Pi, Some(1))
+        };
+        let orchestrator = started(90_000, api::Harness::ClaudeCode, Some(10));
+        let located = Located::Shown(Shown::unlisted(key(1)));
+
+        let by_pid = [custom, undated, child, elsewhere, orchestrator];
+        let mut reversed = by_pid.clone();
+        reversed.reverse();
+        for agents in [&by_pid, &reversed] {
+            let (standing, agent) = orchestrator_standing(&located, agents);
+            assert_eq!(standing.harness(), Some(Harness::ClaudeCode));
+            assert_eq!(agent.map(|agent| agent.pid), Some(90_000));
+        }
     }
 
     #[test]
@@ -4795,9 +4832,6 @@ osc_7501_app = "opencode"
 
         let all_before = ask(&core, Command::HostAll).unwrap();
         let local_before = ask(&core, Command::HostLocal).unwrap();
-        let local_api = local_before.to_legacy_api(None);
-        assert_eq!(local_api.remotes, []);
-        assert_eq!(local_api.unread_hosts, None);
 
         let (all_tx, all_rx) = oneshot::channel();
         core.send(Command::WatchAll {
@@ -4859,9 +4893,7 @@ osc_7501_app = "opencode"
 
         let local_after = local_watch_rx.blocking_recv().unwrap();
         assert!(local_after.version.seq() > local_before.version.seq());
-        let local_after_api = local_after.to_legacy_api(None);
-        assert_eq!(local_after_api.remotes, []);
-        assert_eq!(local_after_api.unread_hosts, None);
+        let local_after_api = local_after.to_remote_api(None);
         assert_eq!(local_after_api.sayings.len(), 1);
     }
 
@@ -5699,5 +5731,128 @@ osc_7501_app = "opencode"
         known.projects = Err("gone".to_owned());
         known.update_projects_and_views();
         check(&known);
+    }
+
+    #[test]
+    fn orchestrator_facts_short_circuits_empty_and_uses_cached_local_agents() {
+        let mut known = Known::new();
+        let mut next_id = 0u64;
+        let mut fresh = || {
+            next_id += 1;
+            Ok(Id::of(next_id).unwrap())
+        };
+        let root = Dir::parse("/w/lune").unwrap();
+        let alpha_sub = Subfolder::parse("wt-a").unwrap();
+        let listed = Listed::of(BTreeSet::from([alpha_sub.clone()])).unwrap();
+        let (projects, made) = Projects::default()
+            .changed(
+                Change::AddProject {
+                    spot: Spot::in_clone(root.clone(), listed.clone(), None),
+                    name: None,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let Some(Made::Project(project)) = made else {
+            panic!("project made")
+        };
+        let (projects_without_orchestrators, _) = projects
+            .changed(
+                Change::AddWorktree {
+                    project,
+                    spot: Spot::in_clone(root, listed, Some(alpha_sub)),
+                    name: None,
+                    opens: Opens::Shell,
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let wt_a = Dir::parse("/w/lune/wt-a").unwrap();
+        let term_view = projects_without_orchestrators
+            .terminals()
+            .next()
+            .unwrap()
+            .1
+            .id()
+            .view();
+        let (projects_with_orchestrator, _) = projects_without_orchestrators
+            .changed(
+                Change::SetRole {
+                    terminal: term_view,
+                    role: Some(lune_domain::projects::Role::ProjectOrchestrator),
+                },
+                None,
+                &mut fresh,
+            )
+            .unwrap();
+        let located = Located::Shown(Shown::Listed {
+            key: key(1),
+            cwd: Some(cwd(wt_a.as_str())),
+            titled: None,
+            program: Program::Running {
+                command: None,
+                doing: None,
+            },
+        });
+        known.terminals = BTreeMap::from([(term_view, located.clone())]);
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        let start_id = process::start(std::process::id()).unwrap();
+        let id = AgentId::new(AgentPid::new(30_001).unwrap(), start_id);
+        let sighting = Sighting {
+            session_id: Said::new("sess-1".to_owned()),
+            cwd: Cwd::Folder(wt_a),
+            started_at: Some(now),
+            name: None,
+            entrypoint: Said::new("cli".to_owned()),
+            terminal: Some(key(1)),
+        };
+        let feed = RungUpdate::Active {
+            status: ActiveStatus::Working,
+            at: Some(now),
+        };
+        known.found = Scan {
+            agents: vec![ReportedAgent::new(
+                claude::READS,
+                id,
+                sighting,
+                feed,
+                Proof::Started { written: now },
+            )],
+            unread: Vec::new(),
+        };
+        known.settle_readers();
+        known.update_agents_and_unread();
+
+        known.projects = Ok(projects_without_orchestrators);
+        known.update_projects_and_views();
+        let empty = known.orchestrator_facts();
+        assert!(empty.kept);
+        assert!(empty.views.is_empty());
+
+        known.projects = Ok(projects_with_orchestrator);
+        known.update_projects_and_views();
+        let expected_agents = known.agents();
+        let (expected_standing, expected_agent) = orchestrator_standing(&located, &expected_agents);
+        let expected_api_status = expected_agent.and_then(|agent| match agent.status {
+            Some(api::agent::Status::KnownStatus(raw)) => api::Status::try_from(raw).ok(),
+            _ => None,
+        });
+
+        let active = known.orchestrator_facts();
+        assert!(active.kept);
+        assert_eq!(active.views.len(), 1);
+        assert_eq!(active.views[0].standing, expected_standing);
+        assert_eq!(active.views[0].api_status, expected_api_status);
+
+        known.found.agents.clear();
+        assert_eq!(known.agents(), Vec::new());
+        let from_cache = known.orchestrator_facts();
+        assert!(from_cache.kept);
+        assert_eq!(from_cache.views.len(), 1);
+        assert_eq!(from_cache.views[0].standing, expected_standing);
+        assert_eq!(from_cache.views[0].api_status, expected_api_status);
     }
 }

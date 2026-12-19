@@ -28,7 +28,8 @@ use crate::host::{Event, ToLoop};
 use crate::moonlight;
 use crate::review::LoadedDiff;
 use crate::review_findings::{
-    CommentDialog, CommentOutcome, LocalDraft, sanitize_display, wrap_box_text,
+    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, LocalDraft,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, wrap_box_text,
 };
 use crate::sidebar::ACCENT;
 
@@ -103,6 +104,7 @@ pub enum DiffPanelAction {
     Close,
     Reload,
     SendComments(CommentBatch),
+    Info(&'static str),
     Notice(String),
 }
 
@@ -1232,8 +1234,13 @@ impl DiffPanel {
             KeyCode::Char('i') if bare => {
                 self.open_edit_comment_at_cursor();
             }
-            KeyCode::Char('d') | KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
-                self.delete_comment_at_cursor();
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                if bare && key.kind == KeyEventKind::Press =>
+            {
+                return self.delete_comment_at_cursor();
+            }
+            KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                return self.undo_delete_comment(has_capacity);
             }
             _ => {}
         }
@@ -1243,21 +1250,32 @@ impl DiffPanel {
     fn modal_key(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
         let editor = self.editor.as_mut().expect("editor holds keys");
         match editor.key(key, &mut self.comments, has_capacity) {
-            CommentOutcome::Continue => {}
-            CommentOutcome::Cancel => self.editor = None,
+            CommentOutcome::Continue => DiffPanelAction::None,
+            CommentOutcome::Cancel => {
+                self.editor = None;
+                DiffPanelAction::None
+            }
             CommentOutcome::Changed => {
                 self.editor = None;
                 self.keep_visible();
+                DiffPanelAction::None
             }
+            CommentOutcome::Deleted => {
+                self.editor = None;
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+            }
+            CommentOutcome::Restored => {
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+            }
+            CommentOutcome::Notice(message) => DiffPanelAction::Notice(message),
         }
-        DiffPanelAction::None
     }
 
     fn open_new_comment_editor(&mut self) -> DiffPanelAction {
         if self.comments.len() >= LOCAL_COMMENTS_MAX {
-            return DiffPanelAction::Notice(format!(
-                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
-            ));
+            return DiffPanelAction::Notice(comment_buffer_full_notice());
         }
         let PanelState::Loaded(loaded) = &mut self.state else {
             return DiffPanelAction::None;
@@ -1302,12 +1320,31 @@ impl DiffPanel {
         self.editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
     }
 
-    fn delete_comment_at_cursor(&mut self) {
+    fn delete_comment_at_cursor(&mut self) -> DiffPanelAction {
         let Some(id) = self.current_comment_id() else {
-            return;
+            return DiffPanelAction::None;
         };
         if self.comments.delete(id) {
             self.keep_visible();
+            return DiffPanelAction::Info(COMMENT_DELETED_NOTICE);
+        }
+        DiffPanelAction::None
+    }
+
+    fn undo_delete_comment(&mut self, has_capacity: bool) -> DiffPanelAction {
+        if !self.comments.can_undo() {
+            return DiffPanelAction::None;
+        }
+        if self.comments.is_empty() && !has_capacity {
+            return DiffPanelAction::Notice(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
+        }
+        match self.comments.undo_delete() {
+            Ok(Some(_)) => {
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+            }
+            Ok(None) => DiffPanelAction::None,
+            Err(err) => DiffPanelAction::Notice(err.to_string()),
         }
     }
 
@@ -2612,6 +2649,7 @@ fn draw_rows(
                     line.new_line,
                     ' ',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::TEXT,
                         gutter: moonlight::MUTE,
@@ -2640,6 +2678,7 @@ fn draw_rows(
                     line.line,
                     '-',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::RED,
                         gutter: moonlight::RED,
@@ -2668,6 +2707,7 @@ fn draw_rows(
                     line.line,
                     '+',
                     &line.text,
+                    crate::indicators::DiffRowMark::of(active, selected),
                     CodeRowStyle {
                         text: moonlight::GREEN,
                         gutter: moonlight::GREEN,
@@ -2770,8 +2810,12 @@ fn draw_compact_comments(
     } else {
         HEADER_BACKGROUND
     };
+    let cue = crate::indicators::comment_focus_cue(active);
     let bar_style = Style::new().fg(bar_fg).bg(bg);
-    let header_style = Style::new().fg(moonlight::CYAN).bg(bg);
+    let mut header_style = Style::new().fg(moonlight::CYAN).bg(bg);
+    if cue.header_bold {
+        header_style = header_style.add_modifier(Modifier::BOLD);
+    }
     let text_style = Style::new().fg(moonlight::TEXT).bg(bg);
     for comment in comments {
         if *y >= body.bottom() {
@@ -2782,15 +2826,17 @@ fn draw_compact_comments(
             Rect::new(body.x, *y, body.width, 1),
             Style::new().bg(bg),
         );
-        buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+        buffer.set_stringn(body.x, *y, cue.bar, width, bar_style);
         if body.width > 1 {
-            buffer.set_stringn(
-                body.x + 1,
-                *y,
-                &comment.header,
-                width.saturating_sub(1),
-                header_style,
-            );
+            let room = width - 1;
+            let label = comment.header.trim_start();
+            let prefixed = format!(" {}{label}", cue.header_prefix);
+            let header = if prefixed.width() <= room {
+                prefixed.as_str()
+            } else {
+                comment.header.as_str()
+            };
+            buffer.set_stringn(body.x + 1, *y, header, room, header_style);
         }
         *y += 1;
         for line in &comment.wrapped_body {
@@ -2802,7 +2848,7 @@ fn draw_compact_comments(
                 Rect::new(body.x, *y, body.width, 1),
                 Style::new().bg(bg),
             );
-            buffer.set_stringn(body.x, *y, "▎", width, bar_style);
+            buffer.set_stringn(body.x, *y, cue.bar, width, bar_style);
             if body.width > 2 {
                 buffer.set_stringn(body.x + 2, *y, line, width.saturating_sub(2), text_style);
             }
@@ -3188,6 +3234,7 @@ fn draw_code_row(
     line_number: u32,
     sign: char,
     text: &str,
+    mark: crate::indicators::DiffRowMark,
     style: CodeRowStyle,
 ) {
     assert_eq!(area.height, 1, "code row draws into a single row");
@@ -3197,25 +3244,40 @@ fn draw_code_row(
         return;
     }
     let clean = sanitize_code(text);
+    let show_mark = width >= 10;
     let (gutter, sign_text) = if width >= 16 {
-        (format!(" {line_number:>4} "), format!("{sign} "))
+        (format!("{line_number:>4} "), format!("{sign} "))
     } else if width >= 10 {
         (format!("{line_number}"), format!("{sign}"))
     } else {
         (String::new(), format!("{sign}"))
     };
-    let prefix_width = gutter.width() + sign_text.width();
+    let mark_width = usize::from(show_mark);
+    let prefix_width = mark_width + gutter.width() + sign_text.width();
     let code_budget = width.saturating_sub(prefix_width);
-    let mut spans = vec![
-        Span::styled(gutter, Style::new().fg(style.gutter).bg(style.background)),
-        Span::styled(
-            sign_text,
+    let mut spans = Vec::with_capacity(4);
+    if show_mark {
+        let mark_style = if mark.is_active() {
             Style::new()
-                .fg(style.text)
+                .fg(moonlight::CYAN)
                 .bg(style.background)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(style.gutter).bg(style.background)
+        };
+        spans.push(Span::styled(mark.glyph(), mark_style));
+    }
+    spans.push(Span::styled(
+        gutter,
+        Style::new().fg(style.gutter).bg(style.background),
+    ));
+    spans.push(Span::styled(
+        sign_text,
+        Style::new()
+            .fg(style.text)
+            .bg(style.background)
+            .add_modifier(Modifier::BOLD),
+    ));
     if clean.width() <= code_budget {
         spans.push(Span::styled(
             clean,
@@ -4581,9 +4643,24 @@ new mode 100755\n";
         let (_, lines) = render_lines(&mut panel, 72, 16);
         assert!(lines.join("\n").contains("Pending comments"));
         press(&mut panel, KeyCode::Down);
-        press(&mut panel, KeyCode::Delete);
+        assert_eq!(
+            panel.key(&key(KeyCode::Delete)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         assert_eq!(panel.comments().len(), 1);
         assert_eq!(panel.comments().comments()[0].body(), "first");
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('u'))),
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 2);
+        press(&mut panel, KeyCode::Char('C'));
+        press(&mut panel, KeyCode::Down);
+        assert_eq!(
+            panel.key(&key(KeyCode::Backspace)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 1);
         press(&mut panel, KeyCode::Char('C'));
         press(&mut panel, KeyCode::Enter);
         assert!(panel.paste(" updated"));
@@ -4665,8 +4742,180 @@ new mode 100755\n";
         assert!(batch.prompt().contains("src/app.rs"));
         assert!(batch.prompt().contains("Combine these two calls now"));
 
-        assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('d'))),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         assert!(panel.comments().is_empty());
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('u'))),
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(
+            panel.key(&key(KeyCode::Backspace)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert!(panel.comments().is_empty());
+    }
+
+    #[test]
+    fn compact_comments_and_code_rows_render_non_color_cues_under_colourless() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,2 +1,3 @@\n\
+ fn run() {\n\
+-    old();\n\
++    step_one();\n\
++    step_two();\n\
+ }\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('c'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.paste("Check old call"));
+        assert_eq!(panel.key(&ctrl_s), DiffPanelAction::None);
+
+        let area = Rect::new(0, 0, 72, 16);
+        let mut active_buf = Buffer::empty(area);
+        panel.draw(&mut active_buf, area);
+        moonlight::Look::Colourless.recolour(&mut active_buf);
+        let active_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| active_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let active_screen = active_lines.join("\n");
+        assert!(active_screen.contains("┃ ▸ [C1]"), "{active_screen}");
+        let header_y = active_lines
+            .iter()
+            .position(|line| line.contains("┃ ▸ [C1]"))
+            .expect("active comment header row");
+        let header_y = u16::try_from(header_y).unwrap();
+        assert!(
+            active_buf[(3, header_y)].modifier.contains(Modifier::BOLD),
+            "active comment header is bold under Colourless"
+        );
+        assert!(
+            active_lines.iter().any(|line| line.starts_with("│▸   1 +")),
+            "cursor marker on added row:\n{active_screen}"
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('j'))), DiffPanelAction::None);
+        let mut inactive_buf = Buffer::empty(area);
+        panel.draw(&mut inactive_buf, area);
+        moonlight::Look::Colourless.recolour(&mut inactive_buf);
+        let inactive_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| inactive_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let inactive_screen = inactive_lines.join("\n");
+        assert!(inactive_screen.contains("▎ [C1]"), "{inactive_screen}");
+        assert!(!inactive_screen.contains("▸ [C1]"), "{inactive_screen}");
+        assert!(
+            inactive_lines
+                .iter()
+                .any(|line| line.starts_with("│▸   2 +")),
+            "cursor marker on second added row:\n{inactive_screen}"
+        );
+
+        assert_eq!(panel.key(&key(KeyCode::Char('v'))), DiffPanelAction::None);
+        assert_eq!(panel.key(&key(KeyCode::Char('k'))), DiffPanelAction::None);
+        let mut selected_buf = Buffer::empty(area);
+        panel.draw(&mut selected_buf, area);
+        moonlight::Look::Colourless.recolour(&mut selected_buf);
+        let selected_lines: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| selected_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let selected_screen = selected_lines.join("\n");
+        assert!(
+            selected_lines
+                .iter()
+                .any(|line| line.starts_with("│◆   1 +")),
+            "cursor-selected marker on added row:\n{selected_screen}"
+        );
+        assert!(
+            selected_lines
+                .iter()
+                .any(|line| line.starts_with("││   2 +")),
+            "selected marker on second added row:\n{selected_screen}"
+        );
+
+        for (width, expect_marker) in [(16u16, true), (10u16, true), (9u16, false)] {
+            let narrow = Rect::new(0, 0, width, 1);
+            let mut buf = Buffer::empty(narrow);
+            draw_code_row(
+                &mut buf,
+                narrow,
+                7,
+                '+',
+                "let x = 1;",
+                crate::indicators::DiffRowMark::Cursor,
+                CodeRowStyle {
+                    text: moonlight::GREEN,
+                    gutter: moonlight::GREEN,
+                    background: CURSOR_BACKGROUND,
+                },
+            );
+            let rendered: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+            assert_eq!(rendered.starts_with('▸'), expect_marker, "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn focused_comment_drops_its_prefix_before_it_clips_the_location() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn run() {}\n\
++fn stop() {}\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+        for code in [KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('c')] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.paste("Why"));
+        assert_eq!(
+            panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            DiffPanelAction::None
+        );
+
+        let label = panel.comments().comments()[0].anchor().location_label();
+        let plain = format!("┃ [C1] {label}");
+        let prefixed = format!("┃ ▸ [C1] {label}");
+        let border = 1;
+        let prefixed_width = u16::try_from(prefixed.width()).unwrap() + border;
+        for (width, expected) in [
+            (prefixed_width, &prefixed),
+            (prefixed_width - 1, &plain),
+            (prefixed_width - 2, &plain),
+        ] {
+            panel.resize(Rect::new(0, 0, width, 16));
+            let (_, lines) = render_lines(&mut panel, width, 16);
+            let screen = lines.join("\n");
+            assert!(screen.contains(expected.as_str()), "{width}:\n{screen}");
+        }
     }
 
     #[test]
@@ -4823,7 +5072,10 @@ new mode 100755\n";
         assert!(edited_lines.join("\n").contains("edited"));
 
         let rebuilds_before_delete = panel.comment_cache_rebuilds;
-        assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('d'))),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         let (_, deleted_lines) = render_lines(&mut panel, 60, 24);
         assert!(panel.comment_cache_rebuilds > rebuilds_before_delete);
         assert!(!deleted_lines.join("\n").contains("[C1]"));

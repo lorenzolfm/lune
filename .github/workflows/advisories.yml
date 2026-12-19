@@ -78,15 +78,59 @@ jobs:
             exit 1
           fi
           image="$(awk -v platform="$TRIVY_PLATFORM" '
-            toupper($1) == "FROM" {
-              sub(/\r$/, "")
-              image = $2
-              if ($2 == "--platform=" platform || $2 == "--platform=$TARGETPLATFORM" || $2 == "--platform=${TARGETPLATFORM}")
-                image = $3
+            function expand(str,    out, rest, tok, var) {
+              out = ""
+              rest = str
+              while (match(rest, /\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/)) {
+                out = out substr(rest, 1, RSTART - 1)
+                tok = substr(rest, RSTART, RLENGTH)
+                if (substr(tok, 1, 2) == "${") {
+                  var = substr(tok, 3, length(tok) - 3)
+                } else {
+                  var = substr(tok, 2)
+                }
+                if (var in args) {
+                  out = out args[var]
+                } else {
+                  out = out tok
+                }
+                rest = substr(rest, RSTART + RLENGTH)
+              }
+              return out rest
             }
-            END { print image }
+            {
+              sub(/\r$/, "")
+            }
+            !seen_from && toupper($1) == "ARG" {
+              rest = $0
+              sub(/^[ \t]*[Aa][Rr][Gg][ \t]+/, "", rest)
+              sub(/[ \t]+$/, "", rest)
+              eq = index(rest, "=")
+              if (eq > 1) {
+                name = substr(rest, 1, eq - 1)
+                val = substr(rest, eq + 1)
+                if (name ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                  if (val ~ /^\047.*\047$/) {
+                    args[name] = substr(val, 2, length(val) - 2)
+                  } else {
+                    if (val ~ /^".*"$/) {
+                      val = substr(val, 2, length(val) - 2)
+                    }
+                    args[name] = expand(val)
+                  }
+                }
+              }
+            }
+            toupper($1) == "FROM" {
+              seen_from = 1
+              image = $2
+              if ($2 == "--platform=" platform || $2 == "--platform=$TARGETPLATFORM" || $2 == "--platform=${TARGETPLATFORM}") {
+                image = $3
+              }
+            }
+            END { print expand(image) }
           ' site/Dockerfile)"
-          if [[ ! $image =~ ^[[:alnum:]][^@[:space:]]*@sha256:[0-9a-f]{64}$ ]]; then
+          if [[ ! $image =~ ^[[:alnum:]][[:alnum:]._:/-]*@sha256:[0-9a-f]{64}$ ]]; then
             echo "container-scan: expected a SHA-256-pinned image for $TRIVY_PLATFORM in the final FROM of site/Dockerfile, got: ${image:-<empty>}" >&2
             exit 1
           fi
