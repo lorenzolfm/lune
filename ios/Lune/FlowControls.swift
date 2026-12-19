@@ -70,6 +70,7 @@ final class FlowControlCoordinator {
 
     func request(
         _ control: FlowControl,
+        harness: Harness? = nil,
         on target: FlowControlTarget,
         in luned: Luned,
         onSensory: @escaping (SensoryFeedback) -> Void,
@@ -81,7 +82,7 @@ final class FlowControlCoordinator {
             pendingAbort = target
         } else {
             execute(
-                control, on: target, in: luned,
+                control, harness: harness, on: target, in: luned,
                 onSensory: onSensory, onFailure: onFailure)
         }
     }
@@ -103,12 +104,14 @@ final class FlowControlCoordinator {
 
     private func execute(
         _ control: FlowControl,
+        harness: Harness? = nil,
         on target: FlowControlTarget,
         in luned: Luned,
         onSensory: @escaping (SensoryFeedback) -> Void,
         onFailure: @escaping (String) -> Void
     ) {
         precondition(target.flow.controls.contains(control))
+        precondition(harness == nil || control.supportsHarnessSwitch)
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
             onSensory(.warning)
@@ -127,7 +130,8 @@ final class FlowControlCoordinator {
             }
             do {
                 try await luned.controlFlow(
-                    on: target.seat.machine, worktree: target.seat.worktree, control: control)
+                    on: target.seat.machine, worktree: target.seat.worktree, control: control,
+                    harness: harness)
                 onSensory(.success)
             } catch {
                 onFailure(reason(error))
@@ -166,7 +170,7 @@ final class FlowControlCoordinator {
 struct FlowControlButtons: View {
     let controls: [FlowControl]
     let disabled: Bool
-    let perform: (FlowControl) -> Void
+    let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         ForEach(controls, id: \.self) { control in
@@ -175,9 +179,22 @@ struct FlowControlButtons: View {
                 systemImage: control.systemImage,
                 role: control.isDestructive ? .destructive : nil
             ) {
-                perform(control)
+                perform(control, nil)
             }
             .disabled(disabled)
+            if control.supportsHarnessSwitch {
+                Menu("\(control.title) with harness", systemImage: control.systemImage) {
+                    ForEach(Harness.choices, id: \.self) { harness in
+                        Button {
+                            perform(control, harness)
+                        } label: {
+                            Label(harness.title, image: "harness-\(harness.program)")
+                        }
+                        .disabled(disabled)
+                    }
+                }
+                .disabled(disabled)
+            }
         }
     }
 }
@@ -186,7 +203,7 @@ struct FlowControlMenu: View {
     let controls: [FlowControl]
     let label: String
     let disabled: Bool
-    let perform: (FlowControl) -> Void
+    let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         Menu {

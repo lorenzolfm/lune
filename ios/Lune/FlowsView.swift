@@ -81,9 +81,10 @@ struct FlowsView: View {
                                 FlowRow(
                                     entry: entry, now: clock.date,
                                     busy: flowCoordinator.isBusy(entry.seat)
-                                ) { control in
+                                ) { control, harness in
                                     flowCoordinator.request(
                                         control,
+                                        harness: harness,
                                         on: FlowControlTarget(entry: entry),
                                         in: luned,
                                         onSensory: { sensory.fire($0) },
@@ -153,7 +154,7 @@ struct FlowsView: View {
             overnightQueues[machine] = queue
             sensory.fire(.success)
         } catch {
-            failed = reason(error)
+            failed = ActionFailure("Couldn’t update overnight queue", detail: reason(error))
             sensory.fire(.error)
             await loadOvernightQueue(on: machine)
         }
@@ -182,7 +183,7 @@ private struct FlowRow: View {
     let entry: FlowEntry
     let now: Date
     let busy: Bool
-    let perform: (FlowControl) -> Void
+    let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         HStack {
@@ -209,7 +210,7 @@ private struct FlowRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             ForEach(swipeControls, id: \.self) { control in
-                Button(control.title, systemImage: control.systemImage) { perform(control) }
+                Button(control.title, systemImage: control.systemImage) { perform(control, nil) }
                     .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
                     .disabled(busy)
             }
@@ -255,10 +256,11 @@ private struct FlowRow: View {
                 StatusDot(tint: Palette.flow(flow.state), status: entry.group.rawValue)
                 AdaptiveStack(spacing: 7) {
                     Text(flow.progress).font(Palette.Typography.rowSubtitle)
-                    if let harness = flow.harness {
-                        Text(harness.title)
+                    if let harnesses = flow.harnessWords {
+                        Text(harnesses.shown)
                             .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
+                            .accessibilityLabel(harnesses.spoken)
                     }
                 }
             }

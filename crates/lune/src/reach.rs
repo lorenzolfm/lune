@@ -6,9 +6,11 @@ use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use lune_domain::agent::FlowHarness;
 use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
+use lune_domain::rows::FlowRow;
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, NameWithOwner};
 use lune_protocol::said::Said;
 use luned::ack::{
@@ -550,15 +552,14 @@ impl Luned {
         &mut self,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<FlowHarness>,
     ) -> Result<Option<FlowSummary>, String> {
-        let request = ControlFlowRequest {
-            on: self.asked_on(),
-            worktree: worktree.get(),
-            control: control.into(),
-            harness: None,
-        };
+        let request = control_flow_request(self.asked_on(), worktree, control, harness);
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
+        if let (Some(to), Some(flow)) = (harness, &reply.flow) {
+            FlowRow::of_api(flow)?.took_switch(to)?;
+        }
         Ok(reply.flow)
     }
 
@@ -1159,6 +1160,24 @@ fn github_repositories_of(answer: ListGithubRepositoriesResponse) -> FoundGitHub
         "another machine's GitHub notes stop at the most"
     );
     found.with_unread(unread)
+}
+
+fn control_flow_request(
+    on: Option<On>,
+    worktree: WorktreeId,
+    control: FlowControl,
+    harness: Option<FlowHarness>,
+) -> ControlFlowRequest {
+    assert!(
+        harness.is_none() || matches!(control, FlowControl::Resume | FlowControl::RetryStep),
+        "a harness switch goes with a resume or a retry"
+    );
+    ControlFlowRequest {
+        on,
+        worktree: worktree.get(),
+        control: control.into(),
+        harness: harness.map(|harness| harness.harness().to_api().into()),
+    }
 }
 
 #[cfg(test)]
@@ -1848,5 +1867,26 @@ mod tests {
                 GITHUB_REPOSITORIES_MAX + 1
             )
         );
+    }
+
+    #[test]
+    fn control_flow_request_forwards_optional_harness() {
+        let worktree = WorktreeId::of(7).unwrap();
+        let switched = control_flow_request(
+            None,
+            worktree,
+            FlowControl::RetryStep,
+            Some(FlowHarness::Codex),
+        );
+        assert_eq!(switched.worktree, 7);
+        assert_eq!(switched.control, i32::from(FlowControl::RetryStep));
+        assert_eq!(
+            switched.harness,
+            Some(i32::from(luned::api::Harness::Codex))
+        );
+
+        let plain = control_flow_request(None, worktree, FlowControl::Resume, None);
+        assert_eq!(plain.control, i32::from(FlowControl::Resume));
+        assert_eq!(plain.harness, None);
     }
 }

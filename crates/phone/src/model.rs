@@ -398,6 +398,7 @@ impl FlowControl {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct Flow {
     pub harness: Option<Harness>,
+    pub harness_next: Option<Harness>,
     pub flow_name: String,
     pub progress: String,
     pub active_view: Option<u64>,
@@ -448,6 +449,17 @@ impl From<Harness> for api::Harness {
             Harness::Antigravity => Self::Antigravity,
             Harness::Codex => Self::Codex,
             Harness::Pi => Self::Pi,
+        }
+    }
+}
+
+impl From<Harness> for lune_domain::agent::FlowHarness {
+    fn from(harness: Harness) -> Self {
+        match harness {
+            Harness::ClaudeCode => Self::ClaudeCode,
+            Harness::Pi => Self::Pi,
+            Harness::Antigravity => Self::Antigravity,
+            Harness::Codex => Self::Codex,
         }
     }
 }
@@ -1273,6 +1285,10 @@ pub(crate) fn flow_of(worktree: u64, said: &api::FlowSummary) -> Result<Flow, St
     Ok(Flow {
         harness: lune_domain::agent::Harness::said(Some(said.harness))
             .ok()
+            .map(Into::into),
+        harness_next: said
+            .harness_next
+            .and_then(|next| lune_domain::agent::Harness::said(Some(next)).ok())
             .map(Into::into),
         flow_name: flow_name.as_str().to_owned(),
         progress: if said.badge.starts_with(&step.to_string()) {
@@ -3660,5 +3676,31 @@ mod tests {
         let parsed = flow_of(5, &summary).unwrap();
         assert_eq!(parsed.state, FlowState::Queued);
         assert_eq!(parsed.detail, None);
+    }
+
+    #[test]
+    fn flow_of_maps_harness_next() {
+        let mut summary = api::FlowSummary {
+            worktree: 5,
+            harness: api::Harness::ClaudeCode.into(),
+            harness_next: Some(api::Harness::Codex.into()),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+        let parsed = flow_of(5, &summary).unwrap();
+        assert_eq!(parsed.harness, Some(Harness::ClaudeCode));
+        assert_eq!(parsed.harness_next, Some(Harness::Codex));
+
+        summary.harness_next = None;
+        assert_eq!(flow_of(5, &summary).unwrap().harness_next, None);
+
+        summary.harness_next = Some(api::Harness::Unspecified.into());
+        assert_eq!(flow_of(5, &summary).unwrap().harness_next, None);
     }
 }

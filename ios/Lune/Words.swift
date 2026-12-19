@@ -197,6 +197,16 @@ extension WorktreeFlow {
 }
 
 extension Flow {
+    var harnessWords: (shown: String, spoken: String)? {
+        switch (harness, harnessNext) {
+        case (nil, nil): nil
+        case (let now?, nil): (now.title, now.title)
+        case (nil, let next?): ("→ \(next.title)", "switching to \(next.title)")
+        case (let now?, let next?):
+            ("\(now.title) → \(next.title)", "\(now.title), switching to \(next.title)")
+        }
+    }
+
     var canStartNew: Bool {
         switch state {
         case .merged, .readyToMerge, .reviewed: true
@@ -246,5 +256,9 @@ extension FlowControl {
 
     var isDestructive: Bool {
         self == .abort
+    }
+
+    var supportsHarnessSwitch: Bool {
+        self == .resume || self == .retryStep
     }
 }
