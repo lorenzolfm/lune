@@ -474,11 +474,14 @@ pub enum CommandHarness {
 }
 
 impl CommandHarness {
-    #[must_use]
-    pub const fn from_picked(harness: Harness) -> Self {
+    pub fn from_picked(harness: Harness) -> Result<Self, String> {
         match harness {
-            Harness::ClaudeCode | Harness::Antigravity | Harness::Codex => Self::ClaudeCode,
-            Harness::Pi => Self::Pi,
+            Harness::ClaudeCode => Ok(Self::ClaudeCode),
+            Harness::Pi => Ok(Self::Pi),
+            Harness::Antigravity | Harness::Codex => Err(format!(
+                "general ask supports claude and pi only, not {}; switch to claude or pi",
+                harness.program()
+            )),
         }
     }
 
@@ -1402,6 +1405,7 @@ impl Asked {
         }
         let turn = Turn::new(turn, before)?;
         let marked = Marked::read(marked_issues, marked_pulls)?;
+        let harness = CommandHarness::from_picked(harness)?;
         let asked = Asked::general_scoped(
             scope,
             cwd,
@@ -1409,7 +1413,7 @@ impl Asked {
             resumed,
             highlighted,
             turn,
-            CommandHarness::from_picked(harness),
+            harness,
             marked,
         )?;
         Ok((on, asked))
@@ -3361,17 +3365,11 @@ mod tests {
                 .asked(None)
                 .unwrap()
         };
-        let downgraded = Asked::of(legacy_agy_commands).unwrap().1;
-        assert_eq!(
-            downgraded.runner(),
-            Harness::ClaudeCode,
-            "nothing holds agy to lune's commands"
+        let agy_err = Asked::of(legacy_agy_commands).unwrap_err();
+        assert!(
+            agy_err.contains("claude") && agy_err.contains("pi") && agy_err.contains("agy"),
+            "general ask rejects agy instead of silently running claude: {agy_err}"
         );
-        let Run {
-            command, reader, ..
-        } = downgraded.run().unwrap();
-        assert_eq!(command.get_program(), "claude");
-        assert!(matches!(reader, Reader::Claude));
 
         let reviewed = ReviewAsk::follow_up(
             Some(PathBuf::from("/w/lune")),
@@ -3444,10 +3442,10 @@ mod tests {
                 .asked(None)
                 .unwrap()
         };
-        assert_eq!(
-            Asked::of(legacy_codex_commands).unwrap().1.runner(),
-            Harness::ClaudeCode,
-            "nothing holds Codex to lune's commands"
+        let codex_err = Asked::of(legacy_codex_commands).unwrap_err();
+        assert!(
+            codex_err.contains("claude") && codex_err.contains("pi") && codex_err.contains("codex"),
+            "general ask rejects codex instead of silently running claude: {codex_err}"
         );
         let begun = Asked::review_start(
             Some(PathBuf::from("/w/lune")),
@@ -4329,6 +4327,51 @@ console.log(JSON.stringify(results));
         ];
         for request in invalid {
             assert!(Asked::of(request.clone()).is_err(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn general_ask_rejects_codex_and_antigravity_without_coercing_to_claude() {
+        assert_eq!(
+            CommandHarness::from_picked(Harness::ClaudeCode),
+            Ok(CommandHarness::ClaudeCode)
+        );
+        assert_eq!(
+            CommandHarness::from_picked(Harness::Pi),
+            Ok(CommandHarness::Pi)
+        );
+        for unsupported in [Harness::Antigravity, Harness::Codex] {
+            let err = CommandHarness::from_picked(unsupported).unwrap_err();
+            assert!(err.contains("claude") && err.contains("pi"), "{err}");
+            assert!(err.contains(unsupported.program()), "{err}");
+
+            let request = AskRequest {
+                harness: Some(unsupported.to_api().into()),
+                ..Asked::new(
+                    None,
+                    "what runs here",
+                    None,
+                    String::new(),
+                    Turn::after(None),
+                )
+                .unwrap()
+                .asked(None)
+                .unwrap()
+            };
+            let asked_err = Asked::of(request).unwrap_err();
+            assert!(
+                asked_err.contains("claude") && asked_err.contains("pi"),
+                "{asked_err}"
+            );
+
+            let review = Asked::review_start(
+                Some(PathBuf::from("/w/lune")),
+                "diff context",
+                "explain this",
+                unsupported,
+            )
+            .unwrap();
+            assert!(review.run().is_ok());
         }
     }
 

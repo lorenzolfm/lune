@@ -6,6 +6,7 @@ use lune_protocol::github::GitHubPullPage;
 use lune_protocol::v1 as api;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{FlowHarness, Harness};
 use crate::projects::Dir;
 
 pub const WATCHED_REVIEWS_FILE: &str = "watched_reviews.json";
@@ -430,6 +431,7 @@ pub enum WatchEffect {
     StartCycle {
         pr: GitHubPullPage,
         worktree_dir: Option<Dir>,
+        harness: Option<FlowHarness>,
         previous_head: GitOid,
         target_head: GitOid,
     },
@@ -448,6 +450,8 @@ struct WatchedPrOnDisk {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<PrActivitySnapshot>,
     phase: WatchPhase,
 }
@@ -458,6 +462,7 @@ pub struct WatchedPr {
     pr: GitHubPullPage,
     last_reviewed_head: GitOid,
     worktree_dir: Option<Dir>,
+    harness: Option<FlowHarness>,
     baseline: Option<PrActivitySnapshot>,
     phase: WatchPhase,
 }
@@ -468,6 +473,15 @@ impl TryFrom<WatchedPrOnDisk> for WatchedPr {
     fn try_from(raw: WatchedPrOnDisk) -> Result<WatchedPr, String> {
         let pr = GitHubPullPage::parse(&raw.pr)?;
         let worktree_dir = raw.worktree_dir.map(|dir| Dir::parse(&dir)).transpose()?;
+        let harness = raw
+            .harness
+            .as_deref()
+            .map(|program| {
+                let harness = Harness::from_program(program)
+                    .ok_or_else(|| format!("unknown review watch harness {program:?}"))?;
+                FlowHarness::of(harness)
+            })
+            .transpose()?;
         if let Some(baseline) = &raw.baseline {
             baseline.validate()?;
         }
@@ -514,6 +528,7 @@ impl TryFrom<WatchedPrOnDisk> for WatchedPr {
             pr,
             last_reviewed_head: raw.last_reviewed_head,
             worktree_dir,
+            harness,
             baseline: raw.baseline,
             phase: raw.phase,
         })
@@ -526,6 +541,7 @@ impl From<WatchedPr> for WatchedPrOnDisk {
             pr: watched.pr.url().to_owned(),
             last_reviewed_head: watched.last_reviewed_head,
             worktree_dir: watched.worktree_dir.map(|dir| dir.as_str().to_owned()),
+            harness: watched.harness.map(|harness| harness.program().to_owned()),
             baseline: watched.baseline,
             phase: watched.phase,
         }
@@ -546,6 +562,11 @@ impl WatchedPr {
     #[must_use]
     pub fn worktree_dir(&self) -> Option<&Dir> {
         self.worktree_dir.as_ref()
+    }
+
+    #[must_use]
+    pub const fn harness(&self) -> Option<FlowHarness> {
+        self.harness
     }
 
     #[must_use]
@@ -802,6 +823,7 @@ impl WatchRegistry {
         pr: GitHubPullPage,
         reviewed_head: GitOid,
         worktree_dir: Option<Dir>,
+        harness: Option<FlowHarness>,
     ) -> Result<(), String> {
         let key = pr_key(&pr);
         if let Some(existing) = self.watched.get_mut(&key) {
@@ -809,6 +831,7 @@ impl WatchRegistry {
             if let Some(dir) = worktree_dir {
                 existing.worktree_dir = Some(dir);
             }
+            existing.harness = existing.harness.or(harness);
             existing.baseline = None;
             existing.phase = WatchPhase::Quiet;
             return Ok(());
@@ -824,6 +847,7 @@ impl WatchRegistry {
                 pr,
                 last_reviewed_head: reviewed_head,
                 worktree_dir,
+                harness,
                 baseline: None,
                 phase: WatchPhase::Quiet,
             },
@@ -1026,6 +1050,7 @@ impl WatchRegistry {
             effects.push(WatchEffect::StartCycle {
                 pr: item.pr.clone(),
                 worktree_dir: item.worktree_dir.clone(),
+                harness: item.harness,
                 previous_head,
                 target_head,
             });
@@ -1148,7 +1173,8 @@ mod tests {
     fn burst_of_pushes_and_replies_starts_one_cycle_after_quiet_window() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(2736);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, Some(FlowHarness::Pi))
+            .unwrap();
 
         let mut base = PrActivitySnapshot::open(sha('a'));
         base.user_threads.insert(10, thread(10, false, false, &[]));
@@ -1190,6 +1216,7 @@ mod tests {
             vec![WatchEffect::StartCycle {
                 pr: page.clone(),
                 worktree_dir: None,
+                harness: Some(FlowHarness::Pi),
                 previous_head: sha('a'),
                 target_head: sha('c'),
             }]
@@ -1216,10 +1243,30 @@ mod tests {
     }
 
     #[test]
+    fn posting_again_keeps_the_harness_the_watch_began_with() {
+        let mut reg = WatchRegistry::with_quiet_window(180);
+        let page = pr(61);
+        let mut posted = |harness| {
+            reg.on_user_posted(page.clone(), sha('a'), None, harness)
+                .unwrap();
+            reg.get(&page).unwrap().harness()
+        };
+        assert_eq!(posted(None), None);
+        assert_eq!(posted(Some(FlowHarness::Pi)), Some(FlowHarness::Pi));
+        assert_eq!(posted(Some(FlowHarness::Codex)), Some(FlowHarness::Pi));
+        assert_eq!(posted(None), Some(FlowHarness::Pi));
+        assert!(reg.unwatch(&page));
+        reg.on_user_posted(page.clone(), sha('a'), None, Some(FlowHarness::Codex))
+            .unwrap();
+        assert_eq!(reg.get(&page).unwrap().harness(), Some(FlowHarness::Codex));
+    }
+
+    #[test]
     fn merged_or_closed_pr_is_unwatched_automatically() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(42);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, None)
+            .unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100),
             (Vec::new(), true)
@@ -1240,7 +1287,8 @@ mod tests {
         assert!(reg.get(&page).is_none());
 
         let page2 = pr(43);
-        reg.on_user_posted(page2.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page2.clone(), sha('a'), None, None)
+            .unwrap();
         let mut closed = PrActivitySnapshot::open(sha('a'));
         closed.state = PullActivityState::Closed;
         assert_eq!(
@@ -1260,7 +1308,8 @@ mod tests {
     fn viewer_resolving_own_thread_does_not_trigger_cycle() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(99);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, None)
+            .unwrap();
 
         let mut base = PrActivitySnapshot::open(sha('a'));
         base.user_threads.insert(10, thread(10, false, false, &[]));
@@ -1285,7 +1334,8 @@ mod tests {
     fn events_during_running_cycle_queue_a_follow_up_debounce() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(7);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, None)
+            .unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100),
             (Vec::new(), true)
@@ -1308,6 +1358,7 @@ mod tests {
             vec![WatchEffect::StartCycle {
                 pr: page.clone(),
                 worktree_dir: None,
+                harness: None,
                 previous_head: sha('b'),
                 target_head: sha('c'),
             }]
@@ -1318,7 +1369,8 @@ mod tests {
     fn json_round_trip_recovers_running_cycle_cleanly() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(55);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, Some(FlowHarness::Pi))
+            .unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 10),
             (Vec::new(), true)
@@ -1330,18 +1382,46 @@ mod tests {
         let _ = reg.tick(200);
         let encoded = reg.to_json().unwrap();
         let loaded = WatchRegistry::parse_json(&encoded).unwrap();
+        assert_eq!(loaded.get(&page).unwrap().harness(), Some(FlowHarness::Pi));
         assert_eq!(loaded.get(&page).unwrap().phase(), &WatchPhase::Quiet);
         assert_eq!(
             loaded.get(&page).unwrap().baseline().unwrap().head_sha,
             sha('b')
         );
+
+        let legacy_json = format!(
+            r#"{{"watched":[{{"pr":"{}","last_reviewed_head":"{}","phase":{{"phase":"quiet"}}}}]}}"#,
+            page.url(),
+            sha('a')
+        );
+        let legacy = WatchRegistry::parse_json(&legacy_json).unwrap();
+        assert_eq!(legacy.get(&page).unwrap().harness(), None);
+
+        let codex_json = format!(
+            r#"{{"watched":[{{"pr":"{}","last_reviewed_head":"{}","harness":"codex","phase":{{"phase":"quiet"}}}}]}}"#,
+            page.url(),
+            sha('a')
+        );
+        let codex = WatchRegistry::parse_json(&codex_json).unwrap();
+        assert_eq!(
+            codex.get(&page).unwrap().harness(),
+            Some(FlowHarness::Codex)
+        );
+
+        let unknown_json = format!(
+            r#"{{"watched":[{{"pr":"{}","last_reviewed_head":"{}","harness":"unknown","phase":{{"phase":"quiet"}}}}]}}"#,
+            page.url(),
+            sha('a')
+        );
+        assert!(WatchRegistry::parse_json(&unknown_json).is_err());
     }
 
     #[test]
     fn stray_cycle_notifications_preserve_debouncing_and_ready_phases() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(77);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, None)
+            .unwrap();
         let _ = reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('a')), 100);
         let _ = reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 200);
         let debouncing = reg.get(&page).unwrap().phase().clone();
@@ -1365,7 +1445,8 @@ mod tests {
     fn head_moved_before_initial_baseline_starts_debouncing() {
         let mut reg = WatchRegistry::with_quiet_window(180);
         let page = pr(88);
-        reg.on_user_posted(page.clone(), sha('a'), None).unwrap();
+        reg.on_user_posted(page.clone(), sha('a'), None, None)
+            .unwrap();
         assert_eq!(
             reg.observe_snapshot(&page, PrActivitySnapshot::open(sha('b')), 100),
             (Vec::new(), true)
@@ -1376,6 +1457,7 @@ mod tests {
             vec![WatchEffect::StartCycle {
                 pr: page.clone(),
                 worktree_dir: None,
+                harness: None,
                 previous_head: sha('a'),
                 target_head: sha('b'),
             }]

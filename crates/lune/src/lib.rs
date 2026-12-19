@@ -16,6 +16,7 @@ mod clipboard;
 mod clock;
 mod close;
 mod commands;
+mod comments;
 mod copied;
 mod daemon;
 mod dashboard;

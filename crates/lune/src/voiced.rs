@@ -10,7 +10,7 @@ mod voiceless;
 #[cfg(not(feature = "voice"))]
 pub use voiceless::{
     ECHO_CANCELLATION, Ears, Echo, Ends, Hearing, Mouth, Quiet, SpeechFile, VoiceFiles, Voiced,
-    ears, mouth, speakers_there,
+    ears, microphone_there, mouth, speakers_there,
 };
 
 use crate::speech::Spoken;
@@ -30,7 +30,7 @@ impl fmt::Display for NoVoice {
 }
 
 #[cfg(feature = "voice")]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Voiced(());
 
 #[cfg(feature = "voice")]
@@ -46,6 +46,11 @@ pub fn ears(_: Voiced, model: SpeechFile, echo: Echo) -> Ears {
 #[cfg(feature = "voice")]
 pub fn mouth(_: Voiced, files: VoiceFiles, echo: Echo) -> Mouth {
     Mouth::new(files, echo)
+}
+
+#[cfg(feature = "voice")]
+pub fn microphone_there(_: Voiced) -> Result<(), String> {
+    lune_voice::microphone_there()
 }
 
 #[cfg(feature = "voice")]

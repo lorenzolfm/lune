@@ -131,6 +131,12 @@ impl Projected {
     }
 
     #[must_use]
+    pub fn lacks_worktree(&self, on: &Machine, worktree: WorktreeId) -> bool {
+        let read = matches!(self.held_on(on), Some(Holding::Read(_)));
+        read && self.holding(on, worktree).is_none()
+    }
+
+    #[must_use]
     pub fn terminal_presence(
         &self,
         on: &Machine,

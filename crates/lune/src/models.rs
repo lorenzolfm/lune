@@ -86,7 +86,7 @@ pub const fn bytes(pins: &[Pin]) -> u64 {
 pub fn fetch(
     pins: &'static [Pin],
     events: &Events,
-    event: fn(Fetched) -> Event,
+    event: impl Fn(Fetched) -> Event + Copy + Send + Sync + 'static,
     useful: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<Asking, jobs::Busy> {
     let slot = jobs::try_slot()?;
@@ -118,7 +118,20 @@ fn all(pins: &[Pin], wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(),
 
 fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(), String> {
     let path = pin.path()?;
-    if pin.whole(&path) {
+    let mut sum = Command::new(SUM[0]);
+    sum.args(&SUM[1..]);
+    fetching_at(pin, &path, Command::new("curl"), sum, wanted, tell)
+}
+
+fn fetching_at(
+    pin: &Pin,
+    path: &Path,
+    mut curl: Command,
+    sum: Command,
+    wanted: &Wanted,
+    tell: &(dyn Fn(u64) + Sync),
+) -> Result<(), String> {
+    if pin.whole(path) {
         return Ok(());
     }
     let folder = path.parent().ok_or("the model is kept in no folder")?;
@@ -157,13 +170,16 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
     if !locked {
         return Err("another fetch held the model lock too long".to_owned());
     }
-    if pin.whole(&path) {
+    if pin.whole(path) {
         return Ok(());
+    }
+    if fs::metadata(&part).is_ok_and(|kept| kept.len() > pin.bytes) {
+        fs::remove_file(&part)
+            .map_err(|error| format!("a model file too long to go on with stays: {error}"))?;
     }
     let fetched = if pin.whole(&part) {
         Ok(())
     } else {
-        let mut curl = Command::new("curl");
         curl.args([
             "--fail",
             "--location",
@@ -171,6 +187,8 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
             "--show-error",
             "--retry",
             "3",
+            "--continue-at",
+            "-",
         ]);
         curl.arg("--output").arg(&part).arg(pin.url);
         let held = lock
@@ -203,39 +221,47 @@ fn fetching(pin: &Pin, wanted: &Wanted, tell: &(dyn Fn(u64) + Sync)) -> Result<(
             Err(error) => Err(format!("lune fetches the model with curl: {error}")),
         }
     };
-    let checked = fetched.and_then(|()| check(pin, &part, wanted));
-    let kept = checked.and_then(|()| {
-        fs::rename(&part, &path).map_err(|error| format!("the model is not kept: {error}"))
-    });
-    if kept.is_err() {
-        let _ = fs::remove_file(&part);
+    fetched?;
+    if let Err(error) = check(pin, &part, sum, wanted) {
+        let why = match error {
+            CheckError::Mismatch(why) => {
+                let _ = fs::remove_file(&part);
+                why
+            }
+            CheckError::Other(why) => why,
+        };
+        return Err(why);
     }
-    kept
+    fs::rename(&part, path).map_err(|error| format!("the model is not kept: {error}"))
 }
 
-fn check(pin: &Pin, file: &Path, wanted: &Wanted) -> Result<(), String> {
+enum CheckError {
+    Mismatch(String),
+    Other(String),
+}
+
+fn check(pin: &Pin, file: &Path, mut sum: Command, wanted: &Wanted) -> Result<(), CheckError> {
     let bytes = fs::metadata(file)
-        .map_err(|error| format!("the model is gone: {error}"))?
+        .map_err(|error| CheckError::Other(format!("the model is gone: {error}")))?
         .len();
     if bytes != pin.bytes {
-        return Err(format!(
+        return Err(CheckError::Mismatch(format!(
             "{} came {bytes} bytes long, and not {}",
             pin.file, pin.bytes
-        ));
+        )));
     }
-    let mut sum = Command::new(SUM[0]);
-    sum.args(&SUM[1..]).arg(file);
+    sum.arg(file);
     let said = program::run_while(&mut sum, CHECK, wanted)
-        .map_err(|error| format!("{}: {error}", SUM[0]))?
-        .ok_or("given up")?
+        .map_err(|error| CheckError::Other(format!("{}: {error}", SUM[0])))?
+        .ok_or_else(|| CheckError::Other("given up".to_owned()))?
         .answer()
-        .map_err(|why| format!("{}: {why}", SUM[0]))?;
+        .map_err(|why| CheckError::Other(format!("{}: {why}", SUM[0])))?;
     match String::from_utf8_lossy(&said).split_whitespace().next() {
         Some(sum) if sum == pin.sha256 => Ok(()),
-        _ => Err(format!(
+        _ => Err(CheckError::Mismatch(format!(
             "the {} that came is not lune's pin: its SHA-256 differs",
             pin.file
-        )),
+        ))),
     }
 }
 
@@ -288,5 +314,173 @@ mod tests {
         };
         let why = "this machine has no speakers".to_owned();
         assert_eq!(fetched, Fetched::Ended(Err(why)));
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "curl"]);
+        command
+    }
+
+    #[test]
+    fn part_file_is_kept_on_cancel_and_network_error_and_deleted_on_mismatch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+
+        fs::write(&part, b"partial").unwrap();
+        let (cancel, wanted) = program::cancel();
+        cancel.give_up();
+        let pin = Pin {
+            file: "model.gguf",
+            url: "https://example.invalid/model.gguf",
+            bytes: 16,
+            sha256: "0000",
+        };
+        let cancelled = fetching_at(
+            &pin,
+            &path,
+            shell("exit 0"),
+            shell("printf '0000  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert_eq!(cancelled, Err("given up".to_owned()));
+        assert_eq!(fs::read(&part).unwrap(), b"partial");
+
+        let (_cancel, wanted) = program::cancel();
+        let network_err = fetching_at(
+            &pin,
+            &path,
+            shell("exit 22"),
+            shell("printf '0000  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert!(
+            network_err
+                .as_ref()
+                .is_err_and(|why| why.starts_with("curl:")),
+            "{network_err:?}"
+        );
+        assert_eq!(fs::read(&part).unwrap(), b"partial");
+
+        let size_mismatch = fetching_at(
+            &pin,
+            &path,
+            shell("exit 0"),
+            shell("printf '0000  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert!(
+            size_mismatch
+                .as_ref()
+                .is_err_and(|why| why.contains("came 7 bytes long")),
+            "{size_mismatch:?}"
+        );
+        assert!(!part.exists());
+
+        fs::write(&part, b"0123456789abcdef").unwrap();
+        let mismatch = fetching_at(
+            &pin,
+            &path,
+            shell("exit 0"),
+            shell("printf 'deadbeef  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert!(
+            mismatch
+                .as_ref()
+                .is_err_and(|why| why.contains("SHA-256 differs")),
+            "{mismatch:?}"
+        );
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_part_file_longer_than_its_pin_is_fetched_anew() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+        fs::write(&part, b"longer than the pin").unwrap();
+        let pin = Pin {
+            file: "model.gguf",
+            url: "https://example.invalid/model.gguf",
+            bytes: 5,
+            sha256: "abcd",
+        };
+        let (_cancel, wanted) = program::cancel();
+        let from_nothing = r#"
+set -eu
+while [ "$1" != "--output" ]; do shift; done
+test ! -e "$2"
+printf 'model' > "$2"
+"#;
+        let fetched = fetching_at(
+            &pin,
+            &path,
+            shell(from_nothing),
+            shell("printf 'abcd  %s\\n' \"$1\""),
+            &wanted,
+            &|_| {},
+        );
+        assert_eq!(fetched, Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), b"model");
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn curl_resumes_from_existing_part_file() {
+        let body = b"hello resumable model";
+        let sha256 = "f6c85a21641291a0c7f88b837f4b5ea7dec05d1d775290f721d7cf90f9a98602";
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("model.gguf");
+        let part = path.with_added_extension("part");
+        fs::write(&part, &body[..6]).unwrap();
+
+        let pin = Pin {
+            file: "model.gguf",
+            url: "https://example.invalid/model.gguf",
+            bytes: body.len() as u64,
+            sha256,
+        };
+        let resume_script = r#"
+set -eu
+resume=0
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --continue-at)
+      if [ "${2:-}" = "-" ]; then resume=1; fi
+      shift 2
+      ;;
+    --output)
+      out="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+test "$resume" -eq 1
+test -n "$out"
+printf '%s' 'resumable model' >> "$out"
+"#;
+        let sum_script = format!("printf '{sha256}  %s\\n' \"$1\"");
+        let (_cancel, wanted) = program::cancel();
+        let result = fetching_at(
+            &pin,
+            &path,
+            shell(resume_script),
+            shell(&sum_script),
+            &wanted,
+            &|_| {},
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert!(!part.exists());
     }
 }
