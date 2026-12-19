@@ -6341,6 +6341,13 @@ mod tests {
             &["clone", "-q", "-b", "feat-1", origin_str, leader_str],
         )
         .unwrap();
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git::scratch(&leader, &["config", key, value]).unwrap();
+        }
         for branch in ["feat-2", "feat-3"] {
             let at = root.join(branch);
             git::scratch(
