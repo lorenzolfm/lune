@@ -1549,6 +1549,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 2,
             step_total: 4,
             stage_label: "illegal-states".to_owned(),
@@ -2615,6 +2616,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Interactive.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 4,
             step_total: 4,
             stage_label: "land".to_owned(),
@@ -3171,6 +3173,7 @@ mod tests {
                     seconds: last_pass_main,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };
@@ -3185,6 +3188,7 @@ mod tests {
                     seconds: last_pass_lune,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };

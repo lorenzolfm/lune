@@ -45,12 +45,14 @@ use luned::issues::{DraftIssue, Filed, ListedRemotes, OnGitHub, Unfiled};
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
+use luned::orchestrators::Target;
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
+use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth};
@@ -103,10 +105,11 @@ use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
+use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
-use crate::projected::{self, Projected, TerminalPresence};
+use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
 use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
@@ -209,6 +212,7 @@ const DIFF_PANICKED: ActionKind = ActionKind::LoadChanges;
 
 const FLOW_PANICKED: ActionKind = ActionKind::RunFlow;
 const SLEEP_PANICKED: ActionKind = ActionKind::SleepView;
+const ORCHESTRATOR_PANICKED: ActionKind = ActionKind::StartOrchestrator;
 const WAKE_PANICKED: ActionKind = ActionKind::WakeView;
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
@@ -272,6 +276,10 @@ pub enum Event {
     Revived {
         on: Machine,
         revived: Result<worktrees::Revived, Unchanged>,
+    },
+    OrchestratorStarted {
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
     },
     Unclosed {
         on: Machine,
@@ -2657,6 +2665,10 @@ enum Effect {
         on: Machine,
         view: ViewId,
     },
+    StartOrchestrator {
+        on: Machine,
+        target: Target,
+    },
     Close {
         on: Machine,
         act: Act,
@@ -3080,6 +3092,7 @@ pub struct App {
     alerts: Alerts,
     desktop: Desktop,
     seen_restart_notices: HashMap<Machine, (u32, u64)>,
+    heard_orchestrator_ends: HashMap<(Machine, ViewId), SystemTime>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -4229,6 +4242,9 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::StartOrchestrator { on, target } => {
+                self.perform_start_orchestrator(app, on, target, now);
+            }
             Effect::Close { on, act, ticket } => self.perform_close(app, on, act, ticket, now),
             Effect::Make(asked) => self.perform_make(app, asked),
             Effect::StartFlow {
@@ -5122,6 +5138,40 @@ impl Runner {
         }));
     }
 
+    fn perform_start_orchestrator(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        target: Target,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, unstarted(&busy.to_string()), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let started = caught(ORCHESTRATOR_PANICKED, || {
+                let started =
+                    Luned::at(&luned, &on, orchestrate::ASKING)?.start_orchestrator(&target)?;
+                let worktree = WorktreeId::of(started.worktree).ok_or("luned said no worktree")?;
+                let view = ViewId::of(started.view).ok_or("luned said no view")?;
+                Ok((worktree, view))
+            });
+            events.deliver(Event::OrchestratorStarted { on, started });
+        }));
+    }
+
     fn perform_wake_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
         let luned = match self.luned() {
             Ok(luned) => luned.to_owned(),
@@ -5373,6 +5423,7 @@ impl App {
             alerts: Alerts::new(focused),
             desktop,
             seen_restart_notices: HashMap::new(),
+            heard_orchestrator_ends: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -5796,6 +5847,9 @@ impl App {
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
             }
+            Effect::StartOrchestrator { .. } => {
+                self.notice_at(Level::Error, unstarted(&why), now);
+            }
             Effect::Move { ticket, order, .. } => {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
                 self.pacing.mark_dirty();
@@ -5898,6 +5952,10 @@ fn doubted<T>(
             copy_format(CatalogEntry::Service(ServiceState::RequestFailed(action))).render(),
         ))
     })
+}
+
+fn unstarted(why: &str) -> String {
+    format!("orchestrator not started: {why}")
 }
 
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
@@ -6616,6 +6674,7 @@ impl App {
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 changed |= self.hear_restart_notices(restart_notices);
+                changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -6720,6 +6779,10 @@ impl App {
             }
             Event::Clicked(key) => self.clicked(&key, now.system),
             Event::Goes(going) => self.goes(going, now.system),
+            Event::OrchestratorStarted { on, started } => {
+                self.orchestrator_started(on, started, now);
+                true
+            }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
                 self.queue_effect(Effect::BrowseLink(link.into()));
@@ -9789,6 +9852,68 @@ impl App {
         }
     }
 
+    fn orchestrator_started(
+        &mut self,
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
+        now: Moment,
+    ) {
+        let (worktree, view) = match started {
+            Ok(started) => started,
+            Err(why) => {
+                self.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        match self.holder() {
+            Holder::Sidebar(Holding::Nothing)
+            | Holder::Log(Beneath::Sidebar)
+            | Holder::DiffPanel(Beneath::Sidebar) => {}
+            Holder::Sidebar(
+                Holding::Chord
+                | Holding::Search
+                | Holding::Flash
+                | Holding::Reorder
+                | Holding::Menu
+                | Holding::Afloat
+                | Holding::Press,
+            )
+            | Holder::Terminal(_)
+            | Holder::Log(Beneath::Terminal)
+            | Holder::DiffPanel(Beneath::Terminal)
+            | Holder::Box(_) => return,
+        }
+        let mode = flash::LandMode::Insert;
+        let landing = Asked::FocusTile {
+            on,
+            worktree,
+            view,
+            mode,
+        };
+        self.follow(landing, now);
+    }
+
+    fn hear_orchestrator_ends(&mut self, now: SystemTime) -> bool {
+        let fresh = |at: SystemTime| now.duration_since(at).map_or(true, |age| age <= STALE);
+        self.heard_orchestrator_ends.retain(|_, at| fresh(*at));
+        let unheard: Vec<OrchestratorEnd> = self
+            .projected
+            .orchestrator_ends()
+            .into_iter()
+            .filter(|end| fresh(end.at))
+            .filter(|end| {
+                let key = (end.on.clone(), end.view);
+                self.heard_orchestrator_ends.get(&key) != Some(&end.at)
+            })
+            .collect();
+        for end in &unheard {
+            self.heard_orchestrator_ends
+                .insert((end.on.clone(), end.view), end.at);
+            self.sidebar.notify(Level::Warn, end.said());
+        }
+        !unheard.is_empty()
+    }
+
     fn revive_refused(&mut self, why: String) {
         assert_eq!(
             self.reviving,
@@ -10260,6 +10385,9 @@ impl App {
             }
             Asked::WakeView { on, view } => {
                 self.queue_effect(Effect::WakeView { on, view });
+            }
+            Asked::StartOrchestrator { on, target } => {
+                self.queue_effect(Effect::StartOrchestrator { on, target });
             }
             Asked::Take => {
                 assert!(
@@ -19410,6 +19538,7 @@ mod tests {
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
                 harness: luned::api::Harness::ClaudeCode.into(),
+                harness_next: None,
                 step_number,
                 step_total: 5,
                 stage_label: stage_label.to_owned(),
@@ -30371,6 +30500,115 @@ diff --git a/src/lib.rs b/src/lib.rs
                 .iter()
                 .any(|effect| matches!(effect, Effect::FileIssue(_))),
             "stale modal must not file an issue after disk finding became fixed"
+        );
+    }
+
+    fn ended_orchestrator_host(noted: Option<SystemTime>) -> Host {
+        let mut host = busy_host(1, "work");
+        let Some(luned::api::projects::Held::Kept(kept)) =
+            host.projects.as_mut().unwrap().held.as_mut()
+        else {
+            panic!("kept projects");
+        };
+        let Some(luned::api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let terminal = &mut clone.worktrees[0].terminals[0];
+        terminal.role = Some(luned::api::TerminalRole::ProjectOrchestrator.into());
+        terminal.orchestrator = Some(luned::api::OrchestratorStatus {
+            pacing: true,
+            last_pass: None,
+            state: luned::api::OrchestratorState::Ended.into(),
+            end_noted_at: noted.map(Into::into),
+        });
+        host.agents.clear();
+        host
+    }
+
+    #[test]
+    fn an_orchestrator_that_ends_is_told_once_per_end_while_it_is_fresh() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let told = |app: &App| -> Vec<(Level, String)> {
+            let toasts = app.sidebar.notices().toasts();
+            toasts
+                .map(|notice| (notice.level(), notice.text().to_owned()))
+                .filter(|(_, text)| text.contains("orchestrator"))
+                .collect()
+        };
+        let stale = now.system - STALE - Duration::from_secs(1);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(None))), now);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(Some(stale)))), now);
+        assert_eq!(told(&app), [], "an end unpaced or long past is not told");
+
+        let first = now.system - Duration::from_secs(2);
+        for _ in 0..2 {
+            let host = ended_orchestrator_host(Some(first));
+            app.handle_at(Event::Daemon(Ok(host)), now);
+        }
+        let here = (
+            Level::Warn,
+            "lune's orchestrator ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), std::slice::from_ref(&here));
+
+        let mut host = ended_orchestrator_host(Some(first));
+        host.remotes.push(luned::api::Remote {
+            destination: "nixos".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: host.projects.clone(),
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let there = (
+            Level::Warn,
+            "lune's orchestrator on nixos ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), [there, here]);
+    }
+
+    #[test]
+    fn an_orchestrator_started_again_takes_the_keys_only_from_a_resting_sidebar() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let host = ended_orchestrator_host(None);
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let view = ViewId::of(200).unwrap();
+        let started = || Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Ok((worktree, view)),
+        };
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('/')), now));
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        app.handle_at(started(), now);
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        assert!(app.pane.is_sidebar(), "a search being typed keeps the keys");
+        assert!(app.pane.right().is_none());
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Esc), now));
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        app.handle_at(started(), now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+    }
+
+    #[test]
+    fn an_orchestrator_not_started_again_says_why() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let started = Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Err("claude is not installed".to_owned()),
+        };
+        app.handle_at(started, Moment::now());
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Error);
+        assert_eq!(
+            newest.text(),
+            "orchestrator not started: claude is not installed"
         );
     }
 

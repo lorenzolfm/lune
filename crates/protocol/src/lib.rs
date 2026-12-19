@@ -7,6 +7,7 @@ pub mod clipboard;
 pub mod copy;
 pub mod diff;
 pub mod env;
+pub mod folder;
 pub mod forwards;
 pub mod git;
 pub mod github;

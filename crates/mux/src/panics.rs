@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Containment {
@@ -44,32 +44,44 @@ pub(crate) fn contained<T>(run: impl FnOnce() -> T) -> Result<T, Panicked> {
     panic::catch_unwind(AssertUnwindSafe(run)).map_err(|_| Panicked)
 }
 
-pub(crate) struct Shared<T>(Mutex<T>);
+pub(crate) struct Shared<T>(RwLock<T>);
 
 impl<T> Shared<T> {
     pub(crate) fn new(value: T) -> Shared<T> {
-        Shared(Mutex::new(value))
+        Shared(RwLock::new(value))
     }
 
-    pub(crate) fn lock(&self) -> Held<'_, T> {
+    pub(crate) fn read(&self) -> ReadHeld<'_, T> {
         let uncontained = uncontained();
         let held = self
             .0
-            .lock()
+            .read()
             .expect("a thread panicked while it held shared state");
-        Held {
+        ReadHeld {
+            held,
+            _uncontained: uncontained,
+        }
+    }
+
+    pub(crate) fn write(&self) -> WriteHeld<'_, T> {
+        let uncontained = uncontained();
+        let held = self
+            .0
+            .write()
+            .expect("a thread panicked while it held shared state");
+        WriteHeld {
             held,
             _uncontained: uncontained,
         }
     }
 }
 
-pub(crate) struct Held<'a, T> {
-    held: MutexGuard<'a, T>,
+pub(crate) struct ReadHeld<'a, T> {
+    held: RwLockReadGuard<'a, T>,
     _uncontained: Uncontained,
 }
 
-impl<T> Deref for Held<'_, T> {
+impl<T> Deref for ReadHeld<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -77,7 +89,20 @@ impl<T> Deref for Held<'_, T> {
     }
 }
 
-impl<T> DerefMut for Held<'_, T> {
+pub(crate) struct WriteHeld<'a, T> {
+    held: RwLockWriteGuard<'a, T>,
+    _uncontained: Uncontained,
+}
+
+impl<T> Deref for WriteHeld<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.held
+    }
+}
+
+impl<T> DerefMut for WriteHeld<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.held
     }
@@ -146,6 +171,7 @@ mod tests {
         UncontainedInContained,
         ContainedAfterUncontained,
         TheModelInContained,
+        TheModelReadInContained,
         ContainedInUncontained,
         UncontainedInUncontained,
         EndedOutOfOrder,
@@ -153,13 +179,14 @@ mod tests {
     }
 
     impl Way {
-        const ALL: [Way; 10] = [
+        const ALL: [Way; 11] = [
             Way::InATask,
             Way::Caught,
             Way::Contained,
             Way::UncontainedInContained,
             Way::ContainedAfterUncontained,
             Way::TheModelInContained,
+            Way::TheModelReadInContained,
             Way::ContainedInUncontained,
             Way::UncontainedInUncontained,
             Way::EndedOutOfOrder,
@@ -174,6 +201,7 @@ mod tests {
                 Way::UncontainedInContained => "uncontained in contained",
                 Way::ContainedAfterUncontained => "contained after uncontained",
                 Way::TheModelInContained => "the model in contained",
+                Way::TheModelReadInContained => "the model read in contained",
                 Way::ContainedInUncontained => "contained in uncontained",
                 Way::UncontainedInUncontained => "uncontained in uncontained",
                 Way::EndedOutOfOrder => "ended out of order",
@@ -277,6 +305,10 @@ mod tests {
                 let ran = std::thread::spawn(|| contained(mux::tests::panic_holding_the_model));
                 assert!(ran.join().unwrap().is_err(), "the panic was contained");
             }
+            Way::TheModelReadInContained => {
+                let ran = std::thread::spawn(|| contained(mux::tests::panic_reading_the_model));
+                assert!(ran.join().unwrap().is_err(), "the panic was contained");
+            }
             Way::ContainedInUncontained => {
                 let _uncontained = uncontained();
                 assert!(contained(|| ()).is_ok(), "the run was contained");
@@ -321,6 +353,11 @@ mod tests {
     #[test]
     fn a_panic_while_a_contained_run_holds_the_model_aborts() {
         assert_aborts(Way::TheModelInContained);
+    }
+
+    #[test]
+    fn a_panic_while_a_contained_run_reads_the_model_aborts() {
+        assert_aborts(Way::TheModelReadInContained);
     }
 
     #[test]

@@ -50,7 +50,7 @@ lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|co
 lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
@@ -70,6 +70,9 @@ lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machin
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
+lune talk queue
+lune talk queue add --repo <absolute-main-worktree> <number>...
+lune talk queue remove <issue-url>
 lune talk --open
 lune talk --new
 lune talk --answered
@@ -158,7 +161,16 @@ lune update [--mux]
   (or `--timeout-secs <secs>` / `--idle-secs <secs>`) changes a paused flow's
   step limits without aborting it, and `resume` uses the new limits. After a
   timeout with a captured session, `resume` continues the same session while
-  `retry` starts the stage over. After `takeover`, `resume` checks the stage and
+  `retry` starts the stage over. `resume --harness <h>` and `retry --harness <h>`
+  switch a paused or failed flow to another harness and rerun its step there,
+  keeping its stage, pull request, review files and counters; the new agent
+  cannot resume the old one's session, so it starts fresh, told why the last
+  step stopped and to read the worktree's diff first. A running flow switches
+  at its next step and shows `agy → claude at its next step`. `--project <name>`
+  or `--from <h>` (without `--dir`) switch every unfinished flow of a project or
+  on a harness at once, leaving out flows you took over. An effort level the new harness lacks is refused and
+  nothing changes. A step that failed on its agent's quota says `out of quota`
+  and offers `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
   records a blocker the agent cannot fix and pauses the flow when the step ends.
   In the final message, mention any check deferred to CI because it needs another platform.
@@ -168,7 +180,7 @@ lune update [--mux]
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from
-  the worktree's folder.
+  the worktree's folder, with the harness that ran it.
 - `agents` lists the agents that run on this machine.
 - `prune` deletes the worktrees of a repository's merged pull requests: see
   [Merged worktrees](#merged-worktrees).
@@ -204,17 +216,20 @@ lune update [--mux]
   keys whose terminal was recreated are refused. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
-  paused (with why), resumed, retried, taken over, aborted, landed and done, step
+  paused (with why), resumed, retried, switched to another harness, taken over,
+  aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
   issues filed, a `lune start --ship` that started no flow (with why),
-  orchestrators' notes, and needs opened and done.
+  orchestrators' notes and paced orchestrators that ended, and needs opened and done.
   `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
-  `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
+  `flow_resumed`, `flow_retried`, `flow_switched`, `flow_taken_over`, `flow_aborted`,
+  `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
   `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
-  `orchestrator_note`, `needs_you` or `needs_you_done`, again for more.
+  `orchestrator_note`, `orchestrator_ended`, `needs_you`, `needs_you_done`,
+  `restart_resumed` or `talk_queue`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
   `lune journal note "<text>"` writes an `orchestrator_note` for the project of
   the folder it runs in (`main` in any other folder): what a pass started,
@@ -246,14 +261,25 @@ lune update [--mux]
   **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
   `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
   Talk's agent to answer for listening. Don't run either yourself.
+- `talk queue` lists overnight ship orders on this machine and the local
+  window for starting them. On the user's request, `add` queues GitHub
+  issue numbers in a wt clone for tonight. It needs a running luned.
+  Talk checks both quota windows and free disk before starting a flow.
+  `remove` cancels a pending order or clears one left for review. It leaves
+  running flows alone. Read `lune journal --kind talk_queue --json` for
+  decisions and the full journal for the resulting flows.
 - `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
   in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
-  in its own state folder (`--harness` picks the harness; Claude Code by default). Its
+  in its own state folder (`--harness` picks the harness; without it, the one it ran
+  before, or Claude Code). One whose agent or program has exited is started again in
+  its place, with its brief sent anew. Its
   brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
   `main.md`, and tells it to follow the `lune-orchestrator` skill. luned paces
   passes on `orchestrators.pass_secs` in `config.toml`
-  (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
-  orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
+  (600s by default) and sooner when a flow pauses, lands, or fails. A pass due wakes
+  a paced orchestrator that sleeps. `--list` lists orchestrators as `pacing`,
+  `stopped` or `ended`, with each one's last pass. luned notes a paced one's end in the
+  journal and never starts it again by itself; `--stop <project>|--main` stops passes and
   leaves the view open.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with

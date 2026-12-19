@@ -824,6 +824,7 @@ impl Core {
             on: self::on(on),
             worktree,
             control: control.to_api().into(),
+            harness: None,
         };
         self.on_runtime(async move {
             rpc.unary(Refusals::Changes, |mut daemon| async move {

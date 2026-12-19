@@ -33,6 +33,7 @@ pub enum ActionKind {
     SleepView,
     WakeView,
     ResolveNeed,
+    StartOrchestrator,
 }
 
 impl ActionKind {
@@ -53,6 +54,7 @@ impl ActionKind {
             ActionKind::SleepView => "put the view to sleep",
             ActionKind::WakeView => "wake the view",
             ActionKind::ResolveNeed => "mark the need done",
+            ActionKind::StartOrchestrator => "start the orchestrator",
         }
     }
 }
@@ -402,6 +404,7 @@ mod tests {
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::SleepView)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::WakeView)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ResolveNeed)),
+            CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::StartOrchestrator)),
             CatalogEntry::Service(ServiceState::ProjectUnavailable),
             CatalogEntry::Service(ServiceState::AgentUnavailable),
             CatalogEntry::Service(ServiceState::WorktreesUnavailable),
