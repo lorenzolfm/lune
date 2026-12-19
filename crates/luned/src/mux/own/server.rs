@@ -40,9 +40,12 @@ use crate::process::{self, AgentPid, Exit, ReadyLine, ReadyPrefix};
 use crate::watch::{FolderNames, FolderWatch};
 use crate::{folder, log, release, tasks};
 
-pub const SOCKET: &str = "mux.sock";
+pub use lune_protocol::folder::ANOTHER_RUNS;
+use lune_protocol::folder::Claimant;
 
-const LOCK: &str = "mux.lock";
+pub const SOCKET: &str = Claimant::LuneMux.socket();
+
+const LOCK: &str = Claimant::LuneMux.lock();
 
 const FOLDER_NAMES: FolderNames =
     FolderNames::try_new(SOCKET, LOCK).expect("mux socket and lock names are valid");
@@ -50,8 +53,6 @@ const FOLDER_NAMES: FolderNames =
 const LISTENING: ReadyPrefix = lune_protocol::MUX_LISTENING;
 
 const PROGRAM: &str = "lune-mux";
-
-pub const ANOTHER_RUNS: u8 = 3;
 
 const CONNECT: Duration = Duration::from_millis(500);
 

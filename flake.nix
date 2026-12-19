@@ -1149,6 +1149,9 @@
               LUNE_TEST_RUN = devPackages;
 
               shellHook = ''
+                if [ -f "$(${pkgs.lib.getExe pkgs.git} rev-parse --show-toplevel 2>/dev/null)/crates/luned/Cargo.toml" ]; then
+                  dev hooks install || true
+                fi
                 echo "lune — rust $(rustc --version | cut -d' ' -f2); run 'dev help' for the command set"
               '';
             }

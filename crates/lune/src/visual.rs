@@ -225,10 +225,6 @@ impl Viewport {
         }
     }
 
-    fn at_bottom(self) -> Self {
-        self.with_back(0)
-    }
-
     fn scroll_up(self, lines: u32) -> Self {
         self.with_back(self.scrollback.back().saturating_add(lines))
     }
@@ -350,97 +346,6 @@ impl std::error::Error for RowError {}
 
 pub trait RowSource {
     fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError>;
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinesBuffer {
-    size: Size,
-    scrollback: u32,
-    rows: Vec<VisualRow>,
-}
-
-impl LinesBuffer {
-    #[must_use]
-    pub fn new(columns: u16, screen_rows: u16, rows: Vec<Vec<Shows>>) -> Option<Self> {
-        let columns_side = Side::new(columns)?;
-        let rows_side = Side::new(screen_rows)?;
-        let total = u32::try_from(rows.len()).ok()?;
-        let scrollback = total.checked_sub(u32::from(rows_side.get()))?;
-        Scrollback::new(scrollback, 0)?;
-        let mut validated = Vec::with_capacity(rows.len());
-        for line in rows {
-            validated.push(VisualRow::new(line, columns_side)?);
-        }
-        Some(Self {
-            size: Size {
-                columns: columns_side,
-                rows: rows_side,
-            },
-            scrollback,
-            rows: validated,
-        })
-    }
-
-    #[must_use]
-    pub fn from_frame_lines(
-        columns: u16,
-        screen_rows: u16,
-        lines: &[frames::Line],
-    ) -> Option<Self> {
-        let columns_side = Side::new(columns)?;
-        let rows_side = Side::new(screen_rows)?;
-        let total = u32::try_from(lines.len()).ok()?;
-        let scrollback = total.checked_sub(u32::from(rows_side.get()))?;
-        Scrollback::new(scrollback, 0)?;
-        let mut validated = Vec::with_capacity(lines.len());
-        for line in lines {
-            if line.columns() > columns_side {
-                return None;
-            }
-            validated.push(VisualRow::from_line(line));
-        }
-        Some(Self {
-            size: Size {
-                columns: columns_side,
-                rows: rows_side,
-            },
-            scrollback,
-            rows: validated,
-        })
-    }
-
-    #[must_use]
-    pub const fn total_rows(&self) -> u32 {
-        self.scrollback + (self.size.rows.get() as u32)
-    }
-
-    #[must_use]
-    pub const fn columns(&self) -> Side {
-        self.size.columns
-    }
-
-    #[must_use]
-    pub fn viewport(&self, scrolled_back: u32) -> Option<Viewport> {
-        let scrollback = Scrollback::new(self.scrollback, scrolled_back)?;
-        Some(Viewport::from_parts(self.size, scrollback))
-    }
-
-    #[must_use]
-    pub fn visible_rows(&self, viewport: Viewport) -> Vec<VisualRow> {
-        let top = usize::try_from(viewport.viewport_top()).expect("u32 fits in usize");
-        let count = usize::from(viewport.rows());
-        let start = top.min(self.rows.len());
-        let end = start.saturating_add(count).min(self.rows.len());
-        assert!(end - start <= count);
-        self.rows[start..end].to_vec()
-    }
-}
-
-impl RowSource for LinesBuffer {
-    fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
-        let index = usize::try_from(row).expect("u32 fits in usize");
-        Ok(self.rows.get(index).map(Cow::Borrowed))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1153,14 +1058,6 @@ impl MoveOutcome {
     }
 
     #[must_use]
-    pub const fn scroll_delta(self) -> i32 {
-        match self.scroll {
-            Some(scroll) => scroll.delta.get(),
-            None => 0,
-        }
-    }
-
-    #[must_use]
     pub const fn scroll_event(self) -> Option<api::Scroll> {
         match self.scroll {
             Some(scroll) => Some(scroll.event()),
@@ -1250,21 +1147,6 @@ impl VisualCursor {
             }),
             None => None,
         }
-    }
-
-    pub fn start_selection(&mut self, kind: SelectionKind) {
-        let current = self.pos();
-        self.selection = match self.selection {
-            Some(state) => Some(SelectionState {
-                anchor: state.anchor,
-                kind,
-            }),
-            None => Some(SelectionState {
-                anchor: current,
-                kind,
-            }),
-        };
-        self.assert_invariants();
     }
 
     pub fn toggle_selection(&mut self, kind: SelectionKind) {
@@ -1410,14 +1292,6 @@ impl VisualCursor {
         self.assert_invariants();
         let target = self.viewport.from_screen_pos(at);
         self.commit_move(self.viewport, target)
-    }
-
-    pub fn to_bottom(&mut self) -> MoveOutcome {
-        self.assert_invariants();
-        self.selection = None;
-        let next_viewport = self.viewport.at_bottom();
-        let target = Pos::new(next_viewport.last_row(), 0);
-        self.commit_move(next_viewport, target)
     }
 
     fn commit_move(&mut self, candidate_viewport: Viewport, candidate_pos: Pos) -> MoveOutcome {
@@ -2068,36 +1942,6 @@ impl TextFlash {
         }
     }
 
-    #[must_use]
-    pub fn match_at(&self, at: ScreenPos) -> Option<FlashMatch> {
-        match &self.stage {
-            FlashStage::Empty => None,
-            FlashStage::Typing { entries, .. } => {
-                entries
-                    .iter()
-                    .find(|entry| entry.at == at)
-                    .map(|entry| FlashMatch {
-                        at: entry.at,
-                        columns: entry.columns,
-                        badge: entry.label.map(Badge::from_label),
-                    })
-            }
-            FlashStage::Prefix {
-                lead, first, rest, ..
-            } => std::iter::once(first)
-                .chain(rest.iter())
-                .find(|entry| entry.at == at)
-                .map(|entry| FlashMatch {
-                    at: entry.at,
-                    columns: entry.columns,
-                    badge: Some(Badge::Second {
-                        first: *lead,
-                        second: entry.second,
-                    }),
-                }),
-        }
-    }
-
     pub fn key(&mut self, key: &KeyEvent) -> FlashOutcome {
         if key.kind == KeyEventKind::Release {
             return FlashOutcome::Stay;
@@ -2673,6 +2517,51 @@ mod tests {
         VisualRow::new(shows_row(columns, text), Side::new(columns).unwrap()).unwrap()
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LinesBuffer {
+        size: Size,
+        scrollback: u32,
+        rows: Vec<VisualRow>,
+    }
+
+    impl LinesBuffer {
+        fn new(columns: u16, screen_rows: u16, rows: Vec<Vec<Shows>>) -> Option<Self> {
+            let columns_side = Side::new(columns)?;
+            let rows_side = Side::new(screen_rows)?;
+            let total = u32::try_from(rows.len()).ok()?;
+            let scrollback = total.checked_sub(u32::from(rows_side.get()))?;
+            Scrollback::new(scrollback, 0)?;
+            let mut validated = Vec::with_capacity(rows.len());
+            for line in rows {
+                validated.push(VisualRow::new(line, columns_side)?);
+            }
+            Some(Self {
+                size: Size {
+                    columns: columns_side,
+                    rows: rows_side,
+                },
+                scrollback,
+                rows: validated,
+            })
+        }
+
+        fn viewport(&self, scrolled_back: u32) -> Option<Viewport> {
+            let scrollback = Scrollback::new(self.scrollback, scrolled_back)?;
+            Some(Viewport::from_parts(self.size, scrollback))
+        }
+    }
+
+    impl RowSource for LinesBuffer {
+        fn row(&self, row: u32) -> Result<Option<Cow<'_, VisualRow>>, RowError> {
+            let index = usize::try_from(row).expect("u32 fits in usize");
+            Ok(self.rows.get(index).map(Cow::Borrowed))
+        }
+    }
+
+    fn scroll_delta(outcome: MoveOutcome) -> i32 {
+        outcome.scroll().map_or(0, |scroll| scroll.delta().get())
+    }
+
     fn buffer_from_lines(columns: u16, screen_rows: u16, lines: &[&str]) -> LinesBuffer {
         let rows: Vec<Vec<Shows>> = lines.iter().map(|line| shows_row(columns, line)).collect();
         LinesBuffer::new(columns, screen_rows, rows).unwrap()
@@ -2729,7 +2618,7 @@ mod tests {
 
         let right1 = cursor.motion(Motion::Right, &buffer).unwrap();
         assert_eq!(right1.pos(), Pos::new(8, 7));
-        assert_eq!(right1.scroll_delta(), 0);
+        assert_eq!(scroll_delta(right1), 0);
 
         let right_over_wide = cursor.motion(Motion::Right, &buffer).unwrap();
         assert_eq!(right_over_wide.pos(), Pos::new(8, 9));
@@ -2740,13 +2629,13 @@ mod tests {
         let up_scrolls = cursor.motion(Motion::Up, &buffer).unwrap();
         assert_eq!(up_scrolls.pos(), Pos::new(7, 7));
         assert_eq!(up_scrolls.scrolled_back(), 1);
-        assert_eq!(up_scrolls.scroll_delta(), 1);
+        assert_eq!(scroll_delta(up_scrolls), 1);
         assert_eq!(up_scrolls.scroll_event(), Some(api::Scroll { back: 1 }));
         assert_eq!(cursor.screen_pos(), ScreenPos::new(0, 7));
 
         for _ in 0..3 {
             let outcome = cursor.motion(Motion::Down, &buffer).unwrap();
-            assert_eq!(outcome.scroll_delta(), 0);
+            assert_eq!(scroll_delta(outcome), 0);
         }
         assert_eq!(cursor.pos(), Pos::new(10, 7));
         assert_eq!(cursor.viewport().scrolled_back(), 1);
@@ -2754,7 +2643,7 @@ mod tests {
         let down_scrolls = cursor.motion(Motion::Down, &buffer).unwrap();
         assert_eq!(down_scrolls.pos(), Pos::new(11, 7));
         assert_eq!(down_scrolls.scrolled_back(), 0);
-        assert_eq!(down_scrolls.scroll_delta(), -1);
+        assert_eq!(scroll_delta(down_scrolls), -1);
         assert_eq!(down_scrolls.scroll_event(), Some(api::Scroll { back: -1 }));
     }
 
@@ -2806,7 +2695,7 @@ mod tests {
         let into_screen = cursor.motion(Motion::WordNext, &buffer).unwrap();
         assert_eq!(into_screen.pos(), Pos::new(3, 0));
         assert_eq!(into_screen.scrolled_back(), 1);
-        assert_eq!(into_screen.scroll_delta(), -1);
+        assert_eq!(scroll_delta(into_screen), -1);
 
         assert_eq!(
             cursor.motion(Motion::WordNext, &buffer).unwrap().pos(),
@@ -2839,7 +2728,7 @@ mod tests {
         let back_to_scrollback = cursor.motion(Motion::WordPrev, &buffer).unwrap();
         assert_eq!(back_to_scrollback.pos(), Pos::new(0, 21));
         assert_eq!(back_to_scrollback.scrolled_back(), 2);
-        assert_eq!(back_to_scrollback.scroll_delta(), 2);
+        assert_eq!(scroll_delta(back_to_scrollback), 2);
 
         assert_eq!(
             cursor.motion(Motion::WordPrev, &buffer).unwrap().pos(),
@@ -2884,34 +2773,35 @@ mod tests {
         let up1 = cursor.motion(Motion::HalfPageUp, &buffer).unwrap();
         assert_eq!(up1.pos(), Pos::new(24, 0));
         assert_eq!(up1.scrolled_back(), 5);
-        assert_eq!(up1.scroll_delta(), 5);
+        assert_eq!(scroll_delta(up1), 5);
 
         let up2 = cursor.motion(Motion::HalfPageUp, &buffer).unwrap();
         assert_eq!(up2.pos(), Pos::new(19, 0));
         assert_eq!(up2.scrolled_back(), 10);
-        assert_eq!(up2.scroll_delta(), 5);
+        assert_eq!(scroll_delta(up2), 5);
 
         let top = cursor.motion(Motion::Top, &buffer).unwrap();
         assert_eq!(top.pos(), Pos::new(0, 0));
         assert_eq!(top.scrolled_back(), 20);
-        assert_eq!(top.scroll_delta(), 10);
+        assert_eq!(scroll_delta(top), 10);
 
         let down1 = cursor.motion(Motion::HalfPageDown, &buffer).unwrap();
         assert_eq!(down1.pos(), Pos::new(5, 0));
         assert_eq!(down1.scrolled_back(), 15);
-        assert_eq!(down1.scroll_delta(), -5);
+        assert_eq!(scroll_delta(down1), -5);
 
         let bottom = cursor.motion(Motion::Bottom, &buffer).unwrap();
         assert_eq!(bottom.pos(), Pos::new(29, 0));
         assert_eq!(bottom.scrolled_back(), 0);
-        assert_eq!(bottom.scroll_delta(), -15);
+        assert_eq!(scroll_delta(bottom), -15);
 
         cursor.motion(Motion::Top, &buffer).unwrap();
-        cursor.start_selection(SelectionKind::Line);
-        let reset = cursor.to_bottom();
+        cursor.toggle_selection(SelectionKind::Line);
+        cursor.clear_selection();
+        let reset = cursor.motion(Motion::Bottom, &buffer).unwrap();
         assert_eq!(reset.pos(), Pos::new(29, 0));
         assert_eq!(reset.scrolled_back(), 0);
-        assert_eq!(reset.scroll_delta(), -20);
+        assert_eq!(scroll_delta(reset), -20);
         assert_eq!(cursor.selection(), None);
     }
 
@@ -2950,12 +2840,12 @@ mod tests {
         let first = cursor.search_forward(&foo, &buffer).unwrap().unwrap();
         assert_eq!(first.pos(), Pos::new(0, 6));
         assert_eq!(first.scrolled_back(), 3);
-        assert_eq!(first.scroll_delta(), 3);
+        assert_eq!(scroll_delta(first), 3);
         assert_eq!(cursor.search_query(), Some("foo"));
 
         let second = cursor.search_next(&buffer).unwrap().unwrap();
         assert_eq!(second.pos(), Pos::new(0, 14));
-        assert_eq!(second.scroll_delta(), 0);
+        assert_eq!(scroll_delta(second), 0);
 
         let third = cursor.search_next(&buffer).unwrap().unwrap();
         assert_eq!(third.pos(), Pos::new(2, 7));
@@ -2963,7 +2853,7 @@ mod tests {
         let fourth = cursor.search_next(&buffer).unwrap().unwrap();
         assert_eq!(fourth.pos(), Pos::new(3, 8));
         assert_eq!(fourth.scrolled_back(), 2);
-        assert_eq!(fourth.scroll_delta(), -1);
+        assert_eq!(scroll_delta(fourth), -1);
 
         let wrapped = cursor.search_next(&buffer).unwrap().unwrap();
         assert_eq!(wrapped.pos(), Pos::new(0, 6));
@@ -3013,7 +2903,7 @@ mod tests {
         );
 
         let mut cursor = VisualCursor::at(viewport, Pos::new(10, 5));
-        cursor.start_selection(SelectionKind::Char);
+        cursor.toggle_selection(SelectionKind::Char);
         cursor.motion(Motion::Top, &paged).unwrap();
         cursor.motion(Motion::Down, &paged).unwrap();
         cursor.motion(Motion::Right, &paged).unwrap();
@@ -3078,7 +2968,7 @@ mod tests {
             let mouse_text = attached::text(&screen, MouseSelection { from, to });
             let mut cursor =
                 VisualCursor::at(viewport, Pos::new(top + u32::from(from.row), from.column));
-            cursor.start_selection(SelectionKind::Char);
+            cursor.toggle_selection(SelectionKind::Char);
             cursor.jump_to_screen(ScreenPos::new(to.row, to.column));
             let visual_text = cursor.selected_text(&source).unwrap().unwrap();
             assert_eq!(
@@ -3105,7 +2995,7 @@ mod tests {
                 },
             );
             let mut cursor = VisualCursor::at(viewport, Pos::new(top + u32::from(from_row), 3));
-            cursor.start_selection(SelectionKind::Line);
+            cursor.toggle_selection(SelectionKind::Line);
             cursor.jump_to_screen(ScreenPos::new(to_row, 1));
             let visual_text = cursor.selected_text(&source).unwrap().unwrap();
             assert_eq!(
@@ -3157,7 +3047,7 @@ mod tests {
 
         let mut cursor =
             VisualCursor::enter(Viewport::of_screen(&screen), Some(ScreenPos::new(0, 0)));
-        cursor.start_selection(SelectionKind::Char);
+        cursor.toggle_selection(SelectionKind::Char);
         cursor.jump_to_screen(ScreenPos::new(2, 8));
         assert_eq!(cursor.pos(), Pos::new(2, 8));
         assert_eq!(cursor.selection().unwrap().anchor, Pos::new(0, 0));
@@ -3224,7 +3114,7 @@ mod tests {
     fn sync_viewport_clamps_cursor_and_anchor_and_paged_rows_evicts_bounded_cache() {
         let viewport = Viewport::new(10, 4, 6, 2).unwrap();
         let mut cursor = VisualCursor::at(viewport, Pos::new(5, 8));
-        cursor.start_selection(SelectionKind::Char);
+        cursor.toggle_selection(SelectionKind::Char);
         cursor.sync_viewport(Viewport::new(5, 2, 1, 0).unwrap());
         assert_eq!(cursor.pos(), Pos::new(2, 4));
         assert_eq!(cursor.selection().unwrap().anchor, Pos::new(2, 4));
@@ -3305,7 +3195,8 @@ mod tests {
         assert_eq!(scrolled_cursor.search_query(), None);
         assert_eq!(scrolled_cursor.pos(), Pos::new(9, 2));
 
-        let reset = scrolled_cursor.to_bottom();
+        scrolled_cursor.clear_selection();
+        let reset = scrolled_cursor.motion(Motion::Bottom, &failing).unwrap();
         assert_eq!(reset.scrolled_back(), 0);
         assert_eq!(scrolled_cursor.screen_pos(), ScreenPos::new(3, 0));
     }
@@ -3441,7 +3332,7 @@ mod tests {
         let needle = SearchQuery::parse("needle").unwrap();
         assert!(cursor.search_forward(&needle, &failing).is_err());
         assert_eq!(fetches.get(), 1, "search stops on first fetch error");
-        cursor.start_selection(SelectionKind::Line);
+        cursor.toggle_selection(SelectionKind::Line);
         assert!(cursor.selected_text(&failing).is_err());
 
         let small_vp = Viewport::new(8, 4, 0, 0).unwrap();
@@ -3519,17 +3410,17 @@ mod tests {
 
         let prev = cursor.motion(Motion::WordPrev, &source).unwrap();
         assert_eq!(prev.pos(), Pos::new(500, 0));
-        assert_eq!(prev.scroll_delta(), 0);
+        assert_eq!(scroll_delta(prev), 0);
         assert_eq!(prev.scrolled_back(), 0);
 
         let at_top = cursor.motion(Motion::WordPrev, &source).unwrap();
         assert_eq!(at_top.pos(), Pos::new(500, 0));
-        assert_eq!(at_top.scroll_delta(), 0);
+        assert_eq!(scroll_delta(at_top), 0);
 
         let mut unavailable = VisualCursor::enter(viewport, Some(ScreenPos::new(2, 5)));
         let stayed = unavailable.motion(Motion::WordPrev, &EmptySource).unwrap();
         assert_eq!(stayed.pos(), Pos::new(502, 5));
-        assert_eq!(stayed.scroll_delta(), 0);
+        assert_eq!(scroll_delta(stayed), 0);
     }
 
     #[test]

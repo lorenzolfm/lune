@@ -229,6 +229,8 @@ const TRANSIENT_WAITS: [Duration; 3] = [
     Duration::from_secs(60),
 ];
 
+const MERGE_MOVED_ON: &str = "the flow moved on before the merge was sent";
+
 const MERGE_RACE_MARKERS: [&str; 6] = [
     "base branch was modified",
     "head branch is out of date",
@@ -2607,6 +2609,7 @@ pub fn merge_pr_checked(
     merge_method: MergeMethod,
     expected_head: &GitOid,
     check_arrived: bool,
+    still_current: impl Fn() -> bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
     if check_arrived {
         match github::confirm_merge(page, expected_head) {
@@ -2621,6 +2624,9 @@ pub fn merge_pr_checked(
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
             Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
         }
+    }
+    if !still_current() {
+        return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
     let args = [
@@ -2999,6 +3005,7 @@ pub fn merge_batch_checked(
     expected_head: &GitOid,
     riders: &[StackedMember],
     check_arrived: bool,
+    still_current: impl Fn() -> bool,
 ) -> Result<MergeOutcome, RateLimitHit> {
     assert!(!riders.is_empty(), "a batch merge has at least one rider");
     assert!(
@@ -3015,6 +3022,9 @@ pub fn merge_batch_checked(
             Err(GitHubError::RateLimited(hit)) => return Err(hit),
             Err(GitHubError::Failed(why)) => return Ok(MergeOutcome::Failed(why)),
         }
+    }
+    if !still_current() {
+        return Ok(MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
     }
     let mut gh = Command::new("gh");
     let mut args = vec![
@@ -6221,6 +6231,7 @@ mod tests {
                 &stack_head,
                 &included,
                 false,
+                || true,
             )
             .unwrap();
             assert_eq!(merged, MergeOutcome::Merged);
@@ -6458,6 +6469,36 @@ mod tests {
             let arrived_head = GitOid::parse(&"a".repeat(40)).unwrap();
             let other_head = GitOid::parse(&"b".repeat(40)).unwrap();
 
+            let moved_on = merge_batch_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &other_head,
+                &riders,
+                true,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(moved_on, MergeOutcome::Failed(MERGE_MOVED_ON.to_owned()));
+            let moved_on_alone = merge_pr_checked(
+                &dir,
+                &leader_pr,
+                MergeMethod::Squash,
+                &other_head,
+                true,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                moved_on_alone,
+                MergeOutcome::Failed(MERGE_MOVED_ON.to_owned())
+            );
+            let log_after_moving_on = std::fs::read_to_string(log_path).unwrap_or_default();
+            assert!(
+                !log_after_moving_on.contains("merge --squash"),
+                "a flow that moved on must not merge:\n{log_after_moving_on}"
+            );
+
             let wrong_head = merge_batch_checked(
                 &dir,
                 &leader_pr,
@@ -6465,6 +6506,7 @@ mod tests {
                 &other_head,
                 &riders,
                 true,
+                || true,
             )
             .unwrap();
             assert!(
@@ -6489,6 +6531,7 @@ mod tests {
                 &arrived_head,
                 &riders,
                 true,
+                || true,
             )
             .unwrap();
             assert_eq!(right_head, MergeOutcome::Merged);

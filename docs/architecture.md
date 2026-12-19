@@ -354,8 +354,13 @@ as not served:
 - `Frames`: a terminal's frames, with keys, pastes and scrolls typed into it,
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
-- `Ask`, `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and
-  `Rebase`.
+- `Ask`, in a registered project or with no folder. Its agent runs fewer
+  commands than at the ask box: no `lune start`, `luned worktree` or
+  `git worktree add`, and Talk gets no `lune start` or `lune ask`. A session
+  started at the ask box can't be resumed from the phone, nor the other way
+  round; Talk is one session for both. Only Chat, which runs no tools, reaches a
+  bridged machine.
+- `ListWork`, `FileIssue`, `IssueRepositories`, `Prunes`, `Prune` and `Rebase`.
 - `MakeWorktree`, only when it opens an agent.
 - `ChangeProjects`, only to close a view or a worktree, rename a project, a
   worktree or a terminal, reorder projects or worktrees, or reorder a
