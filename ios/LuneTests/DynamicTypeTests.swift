@@ -18,7 +18,6 @@ struct DynamicTypeTests {
         for size in standardSizes {
             #expect(AdaptiveLineLimit.resolved(2, for: size) == 2)
             #expect(AdaptiveLineLimit.resolved(1, for: size) == 1)
-            #expect(AdaptiveLineLimit.resolved(nil, for: size) == nil)
         }
     }
 
@@ -33,7 +32,6 @@ struct DynamicTypeTests {
         for size in accessibilitySizes {
             #expect(AdaptiveLineLimit.resolved(2, for: size) == nil)
             #expect(AdaptiveLineLimit.resolved(1, for: size) == nil)
-            #expect(AdaptiveLineLimit.resolved(nil, for: size) == nil)
         }
     }
 }
