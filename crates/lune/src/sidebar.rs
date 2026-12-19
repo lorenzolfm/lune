@@ -103,8 +103,8 @@ use crate::pull::{
 };
 use crate::review::ReviewCommand;
 use crate::sections::{
-    self, Entry, FlowEntry, OrchestratorEntry, OrchestratorView, ReviewEntry, Section, Sheet,
-    Showing,
+    self, Entry, FlowEntry, FlowItem, OrchestratorEntry, OrchestratorView, OvernightQueueView,
+    ReviewEntry, Section, Sheet, Showing,
 };
 use crate::skills::{Name, Skill};
 use crate::spots::{Drawn, Keyed, SidebarBottom, Spots};
@@ -3064,6 +3064,13 @@ pub enum Asked {
         worktree: WorktreeId,
         control: FlowControl,
     },
+    RemoveOvernightOrder {
+        on: Machine,
+        issue_url: String,
+    },
+    PruneOvernightQueue {
+        on: Machine,
+    },
     Pull {
         menu: MenuId,
         on: Machine,
@@ -4221,7 +4228,8 @@ pub struct SidebarState {
     showing: Showing,
     project_filter: Option<(Machine, ProjectId)>,
     all_reviews: Vec<Arc<SavedReview>>,
-    flows: Sheet<FlowEntry>,
+    overnight_queue: OvernightQueueView,
+    flows: Sheet<FlowItem>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
     single_key_shortcuts: SingleKeyShortcuts,
@@ -5079,6 +5087,10 @@ impl Sidebar {
         self.edit(|state| state.listed_reviews(saved));
     }
 
+    pub fn overnight_queue_listed(&mut self, queue: OvernightQueueView, wall: SystemTime) {
+        self.edit(|state| state.listed_overnight_queue(queue, wall));
+    }
+
     #[must_use]
     pub fn showing(&self) -> Showing {
         self.state().showing()
@@ -5531,6 +5543,7 @@ impl SidebarState {
             showing: Showing::Work,
             project_filter: None,
             all_reviews: Vec::new(),
+            overnight_queue: OvernightQueueView::default(),
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
@@ -6578,7 +6591,7 @@ impl SidebarState {
                 .filter(|spot| self.row_of(spot).is_some())
                 .map(Spot::machine),
             Showing::Orchestrators => self.orchestrators.lit().map(|entry| entry.on.clone()),
-            Showing::Flows => self.flows.lit().map(|flow| flow.on.clone()),
+            Showing::Flows => self.flows.lit().map(|item| item.on().clone()),
             Showing::Reviews => None,
         }
     }
@@ -7099,8 +7112,13 @@ impl SidebarState {
     }
 
     fn reflow(&mut self, wall: SystemTime) {
+        self.flows.set_header(self.overnight_queue.header_lines());
         let Some(host) = self.host.as_ref() else {
-            self.flows.set(Vec::new());
+            self.flows.set(sections::sorted_flow_items(
+                Vec::new(),
+                self.overnight_queue.orders.clone(),
+                wall,
+            ));
             self.orchestrators.set(Vec::new());
             return;
         };
@@ -7148,7 +7166,11 @@ impl SidebarState {
                 }
             }
         }
-        self.flows.set(sections::sorted_flows(flows, wall));
+        self.flows.set(sections::sorted_flow_items(
+            flows,
+            self.overnight_queue.orders.clone(),
+            wall,
+        ));
         orchestrators.sort_by_key(|entry| entry.orchestrator.role != Role::MainOrchestrator);
         self.orchestrators.set(orchestrators);
     }
@@ -7216,6 +7238,7 @@ impl SidebarState {
                 Showing::Flows => self
                     .flows
                     .lit()
+                    .and_then(FlowItem::flow)
                     .map(|entry| (entry.on.clone(), entry.at.project.id())),
                 Showing::Orchestrators => self
                     .orchestrators
@@ -7235,6 +7258,11 @@ impl SidebarState {
     fn listed_reviews(&mut self, saved: Vec<SavedReview>) {
         self.all_reviews = sections::sorted_reviews(saved);
         self.refresh_reviews();
+    }
+
+    fn listed_overnight_queue(&mut self, queue: OvernightQueueView, wall: SystemTime) {
+        self.overnight_queue = queue;
+        self.reflow(wall);
     }
 
     fn refresh_reviews(&mut self) {
@@ -7403,7 +7431,7 @@ impl SidebarState {
     fn go_section(&mut self) -> Asked {
         match self.showing {
             Showing::Work => Asked::Nothing,
-            Showing::Flows => match self.flows.lit() {
+            Showing::Flows => match self.flows.lit().and_then(FlowItem::flow) {
                 Some(flow) => Asked::Go {
                     on: flow.on.clone(),
                     place: flow.go.clone(),
@@ -7504,14 +7532,14 @@ impl SidebarState {
                 };
                 match self.showing {
                     Showing::Work => Asked::Take,
-                    Showing::Flows => {
-                        self.flows
-                            .pick(shown, width)
-                            .map_or(Asked::Take, |flow| Asked::Show {
-                                on: flow.on.clone(),
-                                place: flow.go.clone(),
-                            })
-                    }
+                    Showing::Flows => self
+                        .flows
+                        .pick(shown, width)
+                        .and_then(FlowItem::flow)
+                        .map_or(Asked::Take, |flow| Asked::Show {
+                            on: flow.on.clone(),
+                            place: flow.go.clone(),
+                        }),
                     Showing::Reviews => self
                         .reviews
                         .pick(shown, width)
@@ -9186,6 +9214,42 @@ impl SidebarState {
             }
             KeyCode::Enter if key.is_repeat() => Asked::Nothing,
             KeyCode::Enter => self.enter_section(),
+            KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('x')
+                if self.showing == Showing::Flows && !key.is_repeat() =>
+            {
+                if let Some(order) = self.flows.lit().and_then(FlowItem::overnight) {
+                    if order.is_starting() {
+                        self.notify(
+                            Level::Warn,
+                            format!("{} is already starting", order.issue_url),
+                        );
+                        Asked::Nothing
+                    } else {
+                        Asked::RemoveOvernightOrder {
+                            on: order.on.clone(),
+                            issue_url: order.issue_url.clone(),
+                        }
+                    }
+                } else {
+                    Asked::Nothing
+                }
+            }
+            KeyCode::Char('P') if self.showing == Showing::Flows && !key.is_repeat() => {
+                if self
+                    .overnight_queue
+                    .orders
+                    .iter()
+                    .any(super::sections::OvernightOrderEntry::waits)
+                {
+                    Asked::PruneOvernightQueue { on: Machine::Local }
+                } else {
+                    self.notify(
+                        Level::Info,
+                        "No expired overnight orders to prune".to_owned(),
+                    );
+                    Asked::Nothing
+                }
+            }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::FilterProject) => return None,
                 Some(
@@ -9781,7 +9845,7 @@ impl SidebarState {
                 .orchestrators
                 .lit()
                 .and_then(|entry| self.context_at(&entry.on, entry.place()?, Origin::Sidebar)),
-            Showing::Flows => self.flows.lit().and_then(|flow| {
+            Showing::Flows => self.flows.lit().and_then(FlowItem::flow).and_then(|flow| {
                 self.context_at(&flow.on, Place::Worktree(flow.at.clone()), Origin::Sidebar)
             }),
             Showing::Reviews => None,
@@ -30006,7 +30070,10 @@ mod tests {
         ]);
         type_in(&mut sidebar, "2");
         assert_eq!(sidebar.flows.entries().len(), 1);
-        assert_eq!(sidebar.flows.lit().unwrap().at.project.id(), project);
+        assert_eq!(
+            sidebar.flows.lit().unwrap().flow().unwrap().at.project.id(),
+            project
+        );
         assert_eq!(sidebar.section_counts().flows, 1);
         type_in(&mut sidebar, "3");
         assert_eq!(sidebar.reviews.entries().len(), 1);
@@ -30251,7 +30318,11 @@ mod tests {
         let _ = pressed(&mut sidebar, KeyCode::Char('2'));
         let _ = pressed(&mut sidebar, KeyCode::Char('j'));
         assert_eq!(
-            sidebar.flows.lit().map(|it| it.at.worktree),
+            sidebar
+                .flows
+                .lit()
+                .and_then(|it| it.flow())
+                .map(|it| it.at.worktree),
             Some(tab_of(1, 2))
         );
 
@@ -30274,7 +30345,11 @@ mod tests {
         assert_eq!(lit_place(&sidebar), Some(tab_view_of("s", 1, 2, 3)));
         let _ = pressed(&mut sidebar, KeyCode::Char('2'));
         assert_eq!(
-            sidebar.flows.lit().map(|it| it.at.worktree),
+            sidebar
+                .flows
+                .lit()
+                .and_then(|it| it.flow())
+                .map(|it| it.at.worktree),
             Some(tab_of(1, 2))
         );
         let _ = pressed(&mut sidebar, KeyCode::Char('3'));

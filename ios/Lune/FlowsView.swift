@@ -37,6 +37,9 @@ struct FlowsView: View {
     @State private var aborting: FlowEntry?
     @State private var failed: String?
     @State private var sensory = SensoryCue()
+    @State private var overnightQueues: [OvernightQueueEntry] = []
+    @State private var busyOvernight: Set<OvernightOrderKey> = []
+    @State private var pruningOvernight: Set<String> = []
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
@@ -45,6 +48,7 @@ struct FlowsView: View {
                 return clock.date.timeIntervalSince(since) <= 86_400
             }
             let groups = Dictionary(grouping: visible, by: \.group)
+            let hasOvernight = overnightQueues.contains(where: \.hasContent)
             MoonList {
                 ForEach(FlowGroup.allCases, id: \.self) { group in
                     if let rows = groups[group] {
@@ -63,14 +67,27 @@ struct FlowsView: View {
                         }
                     }
                 }
+                OvernightQueueSection(
+                    entries: overnightQueues,
+                    busyOrders: busyOvernight,
+                    pruningMachines: pruningOvernight,
+                    onRemove: { machine, order in removeOvernight(order, on: machine) },
+                    onPrune: { machine in pruneOvernight(on: machine) }
+                )
             }
             .overlay {
-                if visible.isEmpty {
+                if visible.isEmpty && !hasOvernight {
                     ContentUnavailableView(
                         "No recent flows", systemImage: "arrow.triangle.branch",
                         description: Text("Start a flow from a worktree in Work."))
                 }
             }
+        }
+        .task(id: luned.machineNames) {
+            await loadOvernightQueues()
+        }
+        .refreshable {
+            await loadOvernightQueues()
         }
         .confirmationDialog(
             "Abort flow on \(aborting?.worktreeName ?? "this worktree")?",
@@ -91,6 +108,67 @@ struct FlowsView: View {
             Text(why)
         }
         .sensoryCue(sensory)
+    }
+
+    private func loadOvernightQueues() async {
+        let targets: [String?] = luned.machineNames.isEmpty ? [nil] : luned.machineNames
+        var loaded: [OvernightQueueEntry] = []
+        for target in targets {
+            do {
+                let queue = try await luned.overnightQueue(on: target)
+                guard !Task.isCancelled else { return }
+                loaded.append(OvernightQueueEntry(machine: target, queue: queue))
+            } catch {
+                if Task.isCancelled || error is CancellationError { return }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        overnightQueues = loaded
+    }
+
+    private func updateOvernightQueue(_ queue: OvernightQueue, for machine: String?) {
+        let entry = OvernightQueueEntry(machine: machine, queue: queue)
+        if let index = overnightQueues.firstIndex(where: { $0.machine == machine }) {
+            overnightQueues[index] = entry
+        } else {
+            overnightQueues.append(entry)
+        }
+    }
+
+    private func removeOvernight(_ order: OvernightOrder, on machine: String?) {
+        guard order.state != .starting else { return }
+        let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
+        guard busyOvernight.insert(key).inserted else { return }
+        sensory.fire(.impact(weight: .light))
+        Task {
+            defer { _ = busyOvernight.remove(key) }
+            do {
+                let updated = try await luned.removeOvernightOrder(
+                    on: machine, issueUrl: order.issueUrl)
+                updateOvernightQueue(updated, for: machine)
+                sensory.fire(.success)
+            } catch {
+                failed = reason(error)
+                sensory.fire(.error)
+            }
+        }
+    }
+
+    private func pruneOvernight(on machine: String?) {
+        let key = machine ?? ""
+        guard pruningOvernight.insert(key).inserted else { return }
+        sensory.fire(.impact(weight: .light))
+        Task {
+            defer { _ = pruningOvernight.remove(key) }
+            do {
+                let result = try await luned.pruneOvernightQueue(on: machine)
+                updateOvernightQueue(result.queue, for: machine)
+                sensory.fire(.success)
+            } catch {
+                failed = reason(error)
+                sensory.fire(.error)
+            }
+        }
     }
 
     private func perform(_ control: FlowControl, on entry: FlowEntry) {

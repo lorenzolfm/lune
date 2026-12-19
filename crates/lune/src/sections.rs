@@ -427,6 +427,7 @@ pub struct Laid {
 
 pub struct Sheet<E: Entry> {
     entries: Vec<E>,
+    header: Vec<String>,
     at: Option<(E::Key, usize)>,
     top: usize,
 }
@@ -435,6 +436,7 @@ impl<E: Entry> Default for Sheet<E> {
     fn default() -> Self {
         Sheet {
             entries: Vec::new(),
+            header: Vec::new(),
             at: None,
             top: 0,
         }
@@ -442,6 +444,10 @@ impl<E: Entry> Default for Sheet<E> {
 }
 
 impl<E: Entry> Sheet<E> {
+    pub fn set_header(&mut self, header: Vec<String>) {
+        self.header = header;
+    }
+
     pub fn set(&mut self, entries: Vec<E>) {
         assert!(entries.len() <= E::LIMIT, "a sheet lists a bounded count");
         let was = self.lit_index();
@@ -507,6 +513,18 @@ impl<E: Entry> Sheet<E> {
         let mut lines = Vec::new();
         let mut entries = Vec::with_capacity(self.entries.len());
         let mut sinces = Vec::new();
+        if !self.header.is_empty() {
+            let mute = Style::new().fg(moonlight::MUTE);
+            for header_line in &self.header {
+                lines.extend(pieced(
+                    vec![Piece::kept(header_line.clone(), mute)],
+                    "",
+                    Line::raw(" ".repeat(NAME_INDENT)),
+                    width,
+                ));
+            }
+            lines.push(Line::default());
+        }
         if self.entries.is_empty() {
             let style = Style::new().add_modifier(Modifier::DIM);
             lines.extend(pieced(
@@ -934,6 +952,7 @@ pub enum FlowGroup {
     Running,
     Landing,
     Queued,
+    Overnight,
     Done,
 }
 
@@ -1007,6 +1026,7 @@ impl Entry for FlowEntry {
             FlowGroup::Running => "Running",
             FlowGroup::Landing => "Landing",
             FlowGroup::Queued => "Queued",
+            FlowGroup::Overnight => "Overnight queue",
             FlowGroup::Done => "Done today",
         })
     }
@@ -1064,6 +1084,293 @@ impl Entry for FlowEntry {
     fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
         Some((lines.start, self.since?))
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OvernightOrderState {
+    Queued,
+    Held(String),
+    Starting,
+    Left(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OvernightOrderEntry {
+    pub on: Machine,
+    pub repo: String,
+    pub issue_url: String,
+    pub repository: String,
+    pub issue_number: u32,
+    pub night: String,
+    pub state: OvernightOrderState,
+}
+
+impl OvernightOrderEntry {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        matches!(self.state, OvernightOrderState::Left(_))
+    }
+
+    #[must_use]
+    pub fn is_starting(&self) -> bool {
+        matches!(self.state, OvernightOrderState::Starting)
+    }
+
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let (glyph, hue, bold, label, detail) = match &self.state {
+            OvernightOrderState::Queued => ("◦ ", moonlight::MUTE, false, "queued", None),
+            OvernightOrderState::Held(why) => {
+                ("⏸ ", moonlight::YELLOW, false, "held", Some(why.as_str()))
+            }
+            OvernightOrderState::Starting => ("● ", moonlight::ACCENT, true, "starting", None),
+            OvernightOrderState::Left(why) => (
+                "● ",
+                moonlight::ACCENT,
+                true,
+                "needs you",
+                Some(why.as_str()),
+            ),
+        };
+        let weight = if bold {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+        let style = Style::new().fg(hue).add_modifier(weight);
+        let name = format!("{} #{}", self.repository, self.issue_number);
+        let mut lines = named_lines(
+            &Span::styled(glyph, style),
+            &name,
+            Style::new().fg(moonlight::TEXT),
+            width,
+        );
+        let mute = Style::new().fg(moonlight::MUTE);
+        let pieces = vec![
+            Piece::kept(label.to_owned(), style),
+            Piece::shed(self.night.clone(), mute),
+        ];
+        lines.extend(pieced(
+            pieces,
+            DOT,
+            Line::raw(" ".repeat(DETAIL_INDENT)),
+            width,
+        ));
+        if let Some(why) = detail {
+            let clean: String = why
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                lines.extend(pieced(
+                    vec![Piece::kept(clean.to_owned(), mute)],
+                    DOT,
+                    Line::raw(" ".repeat(DETAIL_INDENT)),
+                    width,
+                ));
+            }
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OvernightQueueLimitsInfo {
+    pub from: String,
+    pub until: String,
+    pub free_gib: u32,
+    pub per_build_gib: u32,
+    pub min_percent: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OvernightQueueView {
+    pub orders: Vec<OvernightOrderEntry>,
+    pub limits: Option<OvernightQueueLimitsInfo>,
+    pub stopped: Option<String>,
+    pub notices: Vec<String>,
+}
+
+impl OvernightQueueView {
+    #[must_use]
+    pub fn of_api(on: &Machine, response: &luned::api::ListOvernightQueueResponse) -> Self {
+        let orders = response
+            .orders
+            .iter()
+            .filter_map(|order| {
+                let state = match luned::api::OvernightOrderState::try_from(order.state).ok()? {
+                    luned::api::OvernightOrderState::Queued => OvernightOrderState::Queued,
+                    luned::api::OvernightOrderState::Held => {
+                        OvernightOrderState::Held(order.detail.clone().unwrap_or_default())
+                    }
+                    luned::api::OvernightOrderState::Starting => OvernightOrderState::Starting,
+                    luned::api::OvernightOrderState::Left => {
+                        OvernightOrderState::Left(order.detail.clone().unwrap_or_default())
+                    }
+                    luned::api::OvernightOrderState::Unspecified => return None,
+                };
+                Some(OvernightOrderEntry {
+                    on: on.clone(),
+                    repo: order.repo.clone(),
+                    issue_url: order.issue_url.clone(),
+                    repository: order.repository.clone(),
+                    issue_number: order.issue_number,
+                    night: order.night.clone(),
+                    state,
+                })
+            })
+            .collect();
+        let limits = response
+            .limits
+            .as_ref()
+            .map(|limits| OvernightQueueLimitsInfo {
+                from: limits.from.clone(),
+                until: limits.until.clone(),
+                free_gib: limits.free_gib,
+                per_build_gib: limits.per_build_gib,
+                min_percent: limits.min_percent,
+            });
+        OvernightQueueView {
+            orders,
+            limits,
+            stopped: response.stopped.clone(),
+            notices: response.notices.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn header_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(limits) = &self.limits {
+            lines.push(format!(
+                "Overnight {}–{} · {} GiB floor (+{} GiB/build) · {}% min",
+                limits.from,
+                limits.until,
+                limits.free_gib,
+                limits.per_build_gib,
+                limits.min_percent
+            ));
+        } else if let Some(stopped) = &self.stopped {
+            lines.push(format!("Overnight stopped: {stopped}"));
+        }
+        for notice in &self.notices {
+            lines.push(format!("notice: {notice}"));
+        }
+        if !self.orders.is_empty() {
+            let has_left = self.orders.iter().any(OvernightOrderEntry::waits);
+            if has_left {
+                lines.push("x remove order · P prune expired".to_owned());
+            } else {
+                lines.push("x remove order".to_owned());
+            }
+        }
+        lines
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowItemKey {
+    Flow(Machine, WorktreeId),
+    Overnight(Machine, String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FlowItem {
+    Flow(FlowEntry),
+    Overnight(OvernightOrderEntry),
+}
+
+impl FlowItem {
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        match self {
+            FlowItem::Flow(flow) => flow.waits(),
+            FlowItem::Overnight(order) => order.waits(),
+        }
+    }
+
+    #[must_use]
+    pub fn on(&self) -> &Machine {
+        match self {
+            FlowItem::Flow(flow) => &flow.on,
+            FlowItem::Overnight(order) => &order.on,
+        }
+    }
+
+    #[must_use]
+    pub fn flow(&self) -> Option<&FlowEntry> {
+        match self {
+            FlowItem::Flow(flow) => Some(flow),
+            FlowItem::Overnight(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn overnight(&self) -> Option<&OvernightOrderEntry> {
+        match self {
+            FlowItem::Flow(_) => None,
+            FlowItem::Overnight(order) => Some(order),
+        }
+    }
+}
+
+impl Entry for FlowItem {
+    type Key = FlowItemKey;
+    type Group = FlowGroup;
+
+    fn key(&self) -> FlowItemKey {
+        match self {
+            FlowItem::Flow(flow) => FlowItemKey::Flow(flow.on.clone(), flow.at.worktree),
+            FlowItem::Overnight(order) => {
+                FlowItemKey::Overnight(order.on.clone(), order.issue_url.clone())
+            }
+        }
+    }
+
+    fn group(&self) -> FlowGroup {
+        match self {
+            FlowItem::Flow(flow) => flow.group(),
+            FlowItem::Overnight(_) => FlowGroup::Overnight,
+        }
+    }
+
+    fn heading(group: FlowGroup) -> Option<&'static str> {
+        FlowEntry::heading(group)
+    }
+
+    fn lines(&self, width: usize, wall: SystemTime) -> Vec<Line<'static>> {
+        match self {
+            FlowItem::Flow(flow) => flow.lines(width, wall),
+            FlowItem::Overnight(order) => order.lines(width),
+        }
+    }
+
+    fn age_at(&self, lines: Range<usize>) -> Option<(usize, SystemTime)> {
+        match self {
+            FlowItem::Flow(flow) => flow.age_at(lines),
+            FlowItem::Overnight(_) => None,
+        }
+    }
+}
+
+#[must_use]
+pub fn sorted_flow_items(
+    flows: Vec<FlowEntry>,
+    overnight: Vec<OvernightOrderEntry>,
+    wall: SystemTime,
+) -> Vec<FlowItem> {
+    let mut items: Vec<FlowItem> = sorted_flows(flows, wall)
+        .into_iter()
+        .map(FlowItem::Flow)
+        .collect();
+    let done_at = items
+        .iter()
+        .position(|item| item.group() == FlowGroup::Done)
+        .unwrap_or(items.len());
+    let overnight_items = overnight.into_iter().map(FlowItem::Overnight);
+    items.splice(done_at..done_at, overnight_items);
+    items.truncate(ENTRIES_MAX);
+    items
 }
 
 #[must_use]
@@ -1559,5 +1866,60 @@ mod tests {
         let control_text = text(&control.lines(48, wall)).join("\n");
         assert!(!control_text.contains('\x1b'), "{control_text}");
         assert!(control_text.contains("#1"), "{control_text}");
+    }
+
+    #[test]
+    fn overnight_queue_renders_limits_per_build_notices_and_orders_in_flows_sheet() {
+        let response = luned::api::ListOvernightQueueResponse {
+            orders: vec![
+                luned::api::OvernightOrder {
+                    repo: "/tmp/repo".to_owned(),
+                    issue_url: "https://github.com/o/r/issues/11".to_owned(),
+                    repository: "o/r".to_owned(),
+                    issue_number: 11,
+                    night: "2026-06-01".to_owned(),
+                    state: luned::api::OvernightOrderState::Held.into(),
+                    detail: Some("only Gemini and Claude Code run overnight".to_owned()),
+                },
+                luned::api::OvernightOrder {
+                    repo: "/tmp/repo".to_owned(),
+                    issue_url: "https://github.com/o/r/issues/12".to_owned(),
+                    repository: "o/r".to_owned(),
+                    issue_number: 12,
+                    night: "2026-06-01".to_owned(),
+                    state: luned::api::OvernightOrderState::Left.into(),
+                    detail: Some("night ended".to_owned()),
+                },
+            ],
+            limits: Some(luned::api::OvernightQueueLimits {
+                from: "22:00".to_owned(),
+                until: "07:00".to_owned(),
+                free_gib: 10,
+                per_build_gib: 20,
+                min_percent: 25,
+            }),
+            stopped: None,
+            notices: vec!["brief_at invalid".to_owned()],
+        };
+        let view = OvernightQueueView::of_api(&Machine::Local, &response);
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
+        let items = sorted_flow_items(
+            vec![flow(1, "active-wt", FlowStatus::Running, 3540)],
+            view.orders.clone(),
+            wall,
+        );
+        let mut sheet = Sheet::default();
+        sheet.set_header(view.header_lines());
+        sheet.set(items);
+        let rendered = text(&sheet.laid(64, wall, "").lines).join("\n");
+        assert!(
+            rendered.contains("10 GiB floor (+20 GiB/build)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("notice: brief_at invalid"), "{rendered}");
+        assert!(rendered.contains("Overnight queue 2"), "{rendered}");
+        assert!(rendered.contains("o/r #11"), "{rendered}");
+        assert!(rendered.contains("x remove order"), "{rendered}");
+        assert!(rendered.contains("P prune expired"), "{rendered}");
     }
 }

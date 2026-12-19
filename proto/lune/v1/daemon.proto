@@ -75,6 +75,10 @@ service Daemon {
   rpc NeedDone(NeedDoneRequest) returns (NeedDoneResponse);
   rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
   rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
+  rpc ListOvernightQueue(ListOvernightQueueRequest) returns (ListOvernightQueueResponse);
+  rpc AddOvernightQueue(AddOvernightQueueRequest) returns (AddOvernightQueueResponse);
+  rpc RemoveOvernightQueue(RemoveOvernightQueueRequest) returns (RemoveOvernightQueueResponse);
+  rpc PruneOvernightQueue(PruneOvernightQueueRequest) returns (PruneOvernightQueueResponse);
   rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
   rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
   rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
@@ -2517,4 +2521,72 @@ message DumpTerminalRequest {
 message DumpTerminalResponse {
   string text = 1;
   lune.mux.v1.Size size = 2;
+}
+
+enum OvernightOrderState {
+  OVERNIGHT_ORDER_STATE_UNSPECIFIED = 0;
+  OVERNIGHT_ORDER_STATE_QUEUED = 1;
+  OVERNIGHT_ORDER_STATE_HELD = 2;
+  OVERNIGHT_ORDER_STATE_STARTING = 3;
+  OVERNIGHT_ORDER_STATE_LEFT = 4;
+}
+
+message OvernightOrder {
+  string repo = 1;
+  string issue_url = 2;
+  string repository = 3;
+  uint32 issue_number = 4;
+  string night = 5;
+  OvernightOrderState state = 6;
+  optional string detail = 7;
+}
+
+message OvernightQueueLimits {
+  string from = 1;
+  string until = 2;
+  uint32 free_gib = 3;
+  uint32 per_build_gib = 4;
+  uint32 min_percent = 5;
+}
+
+message ListOvernightQueueRequest {
+  On on = 1;
+}
+
+message ListOvernightQueueResponse {
+  repeated OvernightOrder orders = 1;
+  optional OvernightQueueLimits limits = 2;
+  optional string stopped = 3;
+  repeated string notices = 4;
+}
+
+message AddOvernightQueueRequest {
+  On on = 1;
+  string repo = 2;
+  repeated uint32 issues = 3;
+}
+
+message AddOvernightQueueResponse {
+  repeated string added = 1;
+  repeated string skipped = 2;
+  ListOvernightQueueResponse queue = 3;
+}
+
+message RemoveOvernightQueueRequest {
+  On on = 1;
+  repeated string issue_urls = 2;
+}
+
+message RemoveOvernightQueueResponse {
+  repeated string removed = 1;
+  ListOvernightQueueResponse queue = 2;
+}
+
+message PruneOvernightQueueRequest {
+  On on = 1;
+}
+
+message PruneOvernightQueueResponse {
+  uint32 pruned = 1;
+  ListOvernightQueueResponse queue = 2;
 }

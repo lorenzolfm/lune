@@ -71,8 +71,9 @@ lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
 lune talk queue
-lune talk queue add --repo <absolute-main-worktree> <number>...
-lune talk queue remove <issue-url>
+lune talk queue add [--repo <worktree>] <number>...
+lune talk queue remove <issue>...
+lune talk queue prune
 lune talk --open
 lune talk --new
 lune talk --answered
