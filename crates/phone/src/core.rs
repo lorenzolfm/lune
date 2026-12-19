@@ -814,6 +814,7 @@ impl Core {
             on: self::on(on),
             worktree,
             control: control.to_api().into(),
+            harness: None,
         };
         self.on_runtime(async move {
             rpc.unary(Refusals::Changes, |mut daemon| async move {
@@ -821,6 +822,25 @@ impl Core {
             })
             .await
             .map(drop)
+        })
+        .await
+    }
+
+    pub async fn need_done(&self, on: Option<String>, id: u32) -> Result<(), Unanswered> {
+        let rpc = self.rpc.clone();
+        let id =
+            NonZeroU32::new(id).ok_or_else(|| Unanswered::refused("a need has a positive id"))?;
+        let request = api::NeedDoneRequest {
+            id: id.get(),
+            on: self::on(on),
+        };
+        self.on_runtime(async move {
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.need_done(request).await
+                })
+                .await?;
+            lune_protocol::needs::confirmed(&reply, id).map_err(Unanswered::unread)
         })
         .await
     }

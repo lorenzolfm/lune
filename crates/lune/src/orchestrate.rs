@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use lune_domain::agent::Harness;
 use lune_domain::projects::{Role, WorktreeId};
+use lune_domain::rows::OrchestratorState;
 use luned::api::{
     self, ListOrchestratorsRequest, OrchestratorEntry, StartOrchestratorRequest,
     StopOrchestratorRequest,
@@ -14,12 +15,17 @@ use luned::{Answer, log};
 use crate::daemon;
 use crate::start::StartHarness;
 
-const ASKING: Answer = Answer::of(Duration::from_secs(15));
+pub const ASKING: Answer = Answer::of(Duration::from_secs(15));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    Start { target: Target, harness: Harness },
-    Stop { target: Target },
+    Start {
+        target: Target,
+        harness: Option<Harness>,
+    },
+    Stop {
+        target: Target,
+    },
     List,
 }
 
@@ -50,7 +56,7 @@ impl Action {
         if stop {
             return Ok(Action::Stop { target });
         }
-        let harness = harness.map_or(Harness::ClaudeCode, StartHarness::into_harness);
+        let harness = harness.map(StartHarness::into_harness);
         Ok(Action::Start { target, harness })
     }
 }
@@ -63,7 +69,7 @@ pub fn run(action: Action, folder: &Path) -> ExitCode {
     }
 }
 
-fn run_start(target: &Target, harness: Harness, folder: &Path) -> ExitCode {
+fn run_start(target: &Target, harness: Option<Harness>, folder: &Path) -> ExitCode {
     let tasks = luned::tasks::shared();
     let daemon = match tasks.block_on(daemon::current(folder)) {
         Ok(current) => current.daemon,
@@ -75,7 +81,7 @@ fn run_start(target: &Target, harness: Harness, folder: &Path) -> ExitCode {
     let request = StartOrchestratorRequest {
         on: None,
         target: Some(target.to_api()),
-        harness: Some(harness.to_api().into()),
+        harness: harness.map(|harness| harness.to_api().into()),
     };
     let response = match tasks.block_on(daemon.start_orchestrator(ASKING, request)) {
         Ok(response) => response,
@@ -173,7 +179,12 @@ fn format_entry(entry: &OrchestratorEntry) -> String {
         Ok(Some(Role::ProjectOrchestrator)) => entry.project.as_deref().unwrap_or("unknown"),
         Ok(None) | Err(_) => "unknown",
     };
-    let pacing = if entry.pacing { "pacing" } else { "stopped" };
+    let state = OrchestratorState::of_api(entry.state, None).ok().flatten();
+    let pacing = match (state, entry.pacing) {
+        (Some(OrchestratorState::Ended { .. }), _) => "ended",
+        (_, true) => "pacing",
+        (_, false) => "stopped",
+    };
     let harness = entry
         .harness
         .and_then(|raw| Harness::said(Some(raw)).ok())
@@ -181,7 +192,14 @@ fn format_entry(entry: &OrchestratorEntry) -> String {
     let status = entry
         .agent_status
         .and_then(|raw| api::Status::try_from(raw).ok())
-        .map_or("-", status_label);
+        .map_or_else(
+            || match state {
+                Some(OrchestratorState::Asleep) => "asleep",
+                Some(OrchestratorState::Looking) => "looking",
+                Some(OrchestratorState::Running | OrchestratorState::Ended { .. }) | None => "-",
+            },
+            status_label,
+        );
     let last_pass = entry
         .last_pass
         .and_then(|ts| SystemTime::try_from(ts).ok())
@@ -212,14 +230,14 @@ mod tests {
             Action::parse(Some("lune"), false, false, false, None),
             Ok(Action::Start {
                 target: Target::Project("lune".to_owned()),
-                harness: Harness::ClaudeCode,
+                harness: None,
             })
         );
         assert_eq!(
             Action::parse(None, true, false, false, Some(StartHarness::Agy)),
             Ok(Action::Start {
                 target: Target::Main,
-                harness: Harness::Antigravity,
+                harness: Some(Harness::Antigravity),
             })
         );
         assert_eq!(
@@ -240,5 +258,46 @@ mod tests {
         );
         assert!(Action::parse(None, false, false, false, None).is_err());
         assert!(Action::parse(None, false, false, true, None).is_err());
+    }
+
+    #[test]
+    fn a_listed_orchestrator_says_its_state() {
+        let entry = |state: api::OrchestratorState, pacing| OrchestratorEntry {
+            role: api::TerminalRole::MainOrchestrator.into(),
+            pacing,
+            harness: Some(api::Harness::ClaudeCode.into()),
+            state: state.into(),
+            ..OrchestratorEntry::default()
+        };
+        for (state, pacing, said) in [
+            (api::OrchestratorState::Ended, true, "ended  claude  -"),
+            (api::OrchestratorState::Ended, false, "ended  claude  -"),
+            (
+                api::OrchestratorState::Asleep,
+                true,
+                "pacing  claude  asleep",
+            ),
+            (
+                api::OrchestratorState::Asleep,
+                false,
+                "stopped  claude  asleep",
+            ),
+            (
+                api::OrchestratorState::Looking,
+                true,
+                "pacing  claude  looking",
+            ),
+            (api::OrchestratorState::Running, true, "pacing  claude  -"),
+            (
+                api::OrchestratorState::Unspecified,
+                true,
+                "pacing  claude  -",
+            ),
+        ] {
+            assert_eq!(
+                format_entry(&entry(state, pacing)),
+                format!("main  {said}  last pass: never")
+            );
+        }
     }
 }

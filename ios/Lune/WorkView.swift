@@ -7,13 +7,21 @@ struct WorkView: View {
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
     @State private var listing: Listing?
-    @State private var failed: String?
+    @State private var request = Request.idle
     @State private var tackling: Marked?
+
+    private enum Request {
+        case idle
+        case loading
+        case failed(String)
+    }
 
     var body: some View {
         MoonList {
-            if let failed {
-                ErrorNotice(failed)
+            if case .failed(let failed) = request {
+                Section {
+                    ErrorNotice(failed, retry: { Task { await load() } })
+                }
             }
             switch listing?.listed {
             case .work(let open, let shownPulls, let morePulls)?:
@@ -73,7 +81,7 @@ struct WorkView: View {
                 Text("\(project.tag.name) has no repository on GitHub")
                     .foregroundStyle(Palette.mute)
             case nil:
-                if failed == nil {
+                if case .loading = request {
                     LabeledProgressView("Loading issues and pull requests")
                 }
             }
@@ -110,12 +118,14 @@ struct WorkView: View {
     }
 
     private func load() async {
+        if case .loading = request { return }
+        request = .loading
         do {
             let listed = try await luned.work(on: machine, project: project.tag.id)
             listing = Listing(listed, keeping: listing)
-            failed = nil
+            request = .idle
         } catch {
-            failed = reason(error)
+            request = .failed(reason(error))
         }
     }
 }

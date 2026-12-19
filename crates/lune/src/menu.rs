@@ -298,7 +298,7 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('?'), "Ask about selected lines"),
 ];
 
-pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
     (Label::two('j', 'k'), "Next row, row before"),
@@ -306,6 +306,7 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
     (Label::code(KeyCode::PageUp), "Scroll section up"),
     (Label::code(KeyCode::PageDown), "Scroll section down"),
     (Label::code(KeyCode::Enter), "Open item or unfold"),
+    (Label::char('r'), "Resolve open need"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -756,6 +757,26 @@ pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifier
 
 const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
 
+#[must_use]
+pub fn filter_clear_hint(mode: SingleKeyShortcuts) -> String {
+    match mode {
+        SingleKeyShortcuts::Enabled => format!("{FILTER_PROJECT} clears"),
+        SingleKeyShortcuts::Alt => {
+            let key = ALT_REMAPS
+                .into_iter()
+                .find_map(|(plain, alternate)| (plain == FILTER_PROJECT).then_some(alternate))
+                .unwrap_or(FILTER_PROJECT);
+            format!("Alt+{key} clears")
+        }
+        SingleKeyShortcuts::Disabled => {
+            let Placement::Sub { domain, key, .. } = Action::FilterProject.placement() else {
+                unreachable!("the project filter is in the Space menu")
+            };
+            format!("Space {} {key} clears", domain.key())
+        }
+    }
+}
+
 impl BareKey {
     pub(crate) fn shortcut(key: &KeyEvent, mode: SingleKeyShortcuts) -> Option<Self> {
         if matches!(key.code, KeyCode::Modifier(_)) || key.kind == KeyEventKind::Release {
@@ -1011,6 +1032,7 @@ enum Typing {
     },
     Link {
         kind: LinkKind,
+        project: Option<ProjectId>,
         from: Option<Dir>,
     },
 }
@@ -1142,10 +1164,15 @@ impl Typing {
                     }
                 }
             }
-            Typing::Link { kind, from } => match kind.parse(typed, from) {
+            Typing::Link {
+                kind,
+                project,
+                from,
+            } => match kind.parse(typed, from) {
                 Ok(target) => match Pulls::of(kind.pull(), harness) {
                     Ok(pulls) => Entered::Done(Done::Pull {
                         on: on.clone(),
+                        project,
                         target,
                         pulls,
                     }),
@@ -2746,16 +2773,19 @@ impl Context {
             Action::OpenWorktree => Offer::OpenWorktree(self.project()?),
             Action::WorktreeFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Worktree,
+                project: self.project_row().map(ProjectRow::id),
                 from: self.link_dir(),
             }),
             Action::RenameWorktree => Offer::RenameWorktree(self.worktree_row()?),
             Action::CloseWorktree => Offer::CloseWorktree(self.worktree_row()?),
             Action::DeleteMerged => Offer::DeleteMerged(self.merged_in()?),
             Action::Projects => Offer::Shortcut(Shortcut::Projects),
+            Action::FilterProject => Offer::Shortcut(Shortcut::FilterProject),
             Action::RenameProject => Offer::RenameProject(self.project_row()?),
             Action::CloseProject => Offer::CloseProject(self.project_row()?.listed()),
             Action::ShipFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Ship,
+                project: self.project_row().map(ProjectRow::id),
                 from: self.link_dir(),
             }),
             Action::FlowStartPrAuto => {
@@ -2839,6 +2869,7 @@ impl Context {
             }
             Action::ReviewFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Review,
+                project: self.project_row().map(ProjectRow::id),
                 from: self.link_dir(),
             }),
             Action::AckPull => {
@@ -2912,6 +2943,7 @@ impl Context {
             Action::FileIssue => Offer::FileIssue,
             Action::IssueFromLink => Offer::Typed(Typing::Link {
                 kind: LinkKind::Tackle,
+                project: self.project_row().map(ProjectRow::id),
                 from: self.link_dir(),
             }),
             Action::NewAgent => Offer::NewAgent(self.open_place()?),
@@ -3633,6 +3665,7 @@ pub enum Done {
     Shortcut(Shortcut),
     Pull {
         on: Machine,
+        project: Option<ProjectId>,
         target: PullTarget,
         pulls: Pulls,
     },
@@ -8825,6 +8858,7 @@ mod tests {
             at(project_on(Machine::Local), Some('p')),
             [
                 " o  Open",
+                " f  Filter or clear filter",
                 " r  Rename…",
                 " d  Close",
                 " <BS> - Back, <ESC> - Close",
@@ -10405,6 +10439,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Work(link()),
                 pulls: Pulls::review(FlowHarness::Pi, None),
             }
@@ -10430,6 +10465,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Issue {
                     dir: main_dir(),
                     number: github::IssueNumber::of(892).unwrap(),
@@ -10458,6 +10494,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Work(link()),
                 pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
             }
@@ -10478,6 +10515,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Work(link()),
                 pulls: Pulls::review(FlowHarness::Codex, None),
             }
@@ -10523,6 +10561,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Work(link()),
                 pulls: Pulls::ship(FlowHarness::Codex, ShipReviewSkills::Default),
             }
@@ -10541,6 +10580,7 @@ mod tests {
             closed(menu.key(&enter)),
             Done::Pull {
                 on: Machine::Local,
+                project: view_row().project().map(|project| project.id()),
                 target: PullTarget::Work(link()),
                 pulls: Pulls::ship(FlowHarness::ClaudeCode, ShipReviewSkills::Default),
             }
@@ -11141,6 +11181,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+        assert!(text.contains("Resolve open need"), "{text}");
     }
 
     #[test]
@@ -11244,5 +11285,15 @@ mod tests {
         assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
+    }
+
+    #[test]
+    fn filter_clear_hint_adapts_to_single_key_shortcuts_mode() {
+        assert_eq!(filter_clear_hint(SingleKeyShortcuts::Enabled), "p clears");
+        assert_eq!(filter_clear_hint(SingleKeyShortcuts::Alt), "Alt+f clears");
+        assert_eq!(
+            filter_clear_hint(SingleKeyShortcuts::Disabled),
+            "Space p f clears"
+        );
     }
 }

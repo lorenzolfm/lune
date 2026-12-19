@@ -48,7 +48,6 @@ jobs:
           push: false
           outputs: type=local,dest=${{ runner.temp }}/site-image
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Validate the packaged site
         run: node site/validate.js "$RUNNER_TEMP/site-image/usr/share/nginx/html"
@@ -60,6 +59,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      id-token: write
+      attestations: write
 
     steps:
       - name: actions/checkout v7
@@ -86,6 +87,14 @@ jobs:
           tags: docker.io/lorenzolfm/lune-site:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: actions/attest-build-provenance v4.2.2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: docker.io/lorenzolfm/lune-site
+          subject-digest: ${{ steps.build.outputs.digest }}
 
       - name: actions/checkout v7 (homelab)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

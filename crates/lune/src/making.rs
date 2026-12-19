@@ -1,3 +1,4 @@
+use lune_domain::projects::ProjectId;
 use lune_protocol::said::Said;
 use luned::links::{DOINGS_MAX, Progress};
 use ratatui::buffer::Buffer;
@@ -39,6 +40,7 @@ struct Step {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Making {
     on: Machine,
+    project: Option<ProjectId>,
     of: String,
     steps: Vec<Step>,
     opening: bool,
@@ -58,7 +60,7 @@ pub enum Shown<'a> {
 
 impl Making {
     #[must_use]
-    pub fn new(on: Machine, of: String) -> Making {
+    pub fn new(on: Machine, project: Option<ProjectId>, of: String) -> Making {
         assert!(!of.trim().is_empty(), "a making names what it makes");
         let asking = Step {
             said: Said::new(ASKING.to_owned()).expect("asking luned is said in words"),
@@ -66,6 +68,7 @@ impl Making {
         };
         Making {
             on,
+            project,
             of,
             steps: vec![asking],
             opening: false,
@@ -75,6 +78,11 @@ impl Making {
     #[must_use]
     pub fn on(&self) -> &Machine {
         &self.on
+    }
+
+    #[must_use]
+    pub fn project(&self) -> Option<ProjectId> {
+        self.project
     }
 
     #[must_use]
@@ -210,6 +218,11 @@ impl Unmade {
     }
 
     #[must_use]
+    pub fn project(&self) -> Option<ProjectId> {
+        self.making.project()
+    }
+
+    #[must_use]
     pub fn of(&self) -> &str {
         self.making.of()
     }
@@ -226,6 +239,14 @@ impl Shown<'_> {
         match self {
             Shown::Going(making) => making.on(),
             Shown::Unmade(unmade) => unmade.on(),
+        }
+    }
+
+    #[must_use]
+    pub fn project(&self) -> Option<ProjectId> {
+        match self {
+            Shown::Going(making) => making.project(),
+            Shown::Unmade(unmade) => unmade.project(),
         }
     }
 
@@ -291,7 +312,7 @@ mod tests {
 
     #[test]
     fn what_luned_did_is_ticked_and_what_it_does_spins_below_it() {
-        let mut making = Making::new(Machine::Local, "#921".to_owned());
+        let mut making = Making::new(Machine::Local, None, "#921".to_owned());
         assert!(told(
             &mut making,
             &["asking GitHub what #921 is", "fetching origin/main"]
@@ -318,7 +339,11 @@ mod tests {
 
     #[test]
     fn a_failure_stops_what_was_going_and_says_why() {
-        let mut making = Making::new(Machine::Remote("far".parse().unwrap()), "#7".to_owned());
+        let mut making = Making::new(
+            Machine::Remote("far".parse().unwrap()),
+            None,
+            "#7".to_owned(),
+        );
         assert!(told(&mut making, &["fetching origin/main"]));
         assert!(told_stopped(&mut making, &[], &["fetching origin/main"]));
         let unmade = making.fail("git fetch: it failed".to_owned());
@@ -338,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_step_that_stopped_is_not_ticked_and_ticks_once_it_goes_again_and_ends() {
-        let mut making = Making::new(Machine::Local, "#1".to_owned());
+        let mut making = Making::new(Machine::Local, None, "#1".to_owned());
         assert!(told(&mut making, &["fetching origin/main"]));
         assert!(told_stopped(
             &mut making,
@@ -363,7 +388,7 @@ mod tests {
 
     #[test]
     fn a_step_that_stopped_stays_stopped_while_another_machine_and_lune_go_on() {
-        let mut making = Making::new(Machine::Local, "#7".to_owned());
+        let mut making = Making::new(Machine::Local, None, "#7".to_owned());
         assert!(told(&mut making, &["looking for a clone of o/n"]));
         assert!(told_stopped(
             &mut making,
@@ -391,7 +416,7 @@ mod tests {
 
     #[test]
     fn a_luned_that_says_too_much_is_heard_only_up_to_a_bound() {
-        let mut making = Making::new(Machine::Local, "#1".to_owned());
+        let mut making = Making::new(Machine::Local, None, "#1".to_owned());
         for round in 0..STEPS_MAX {
             let many: Vec<String> = (0..DOINGS_MAX)
                 .map(|at| format!("step {round}.{at}"))

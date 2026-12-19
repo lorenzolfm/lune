@@ -19,11 +19,11 @@ struct InboxSectionHeader: View {
             Text(title)
         } trailing: {
             Text("\(count)")
-                .font(.caption.weight(.semibold))
+                .font(Palette.Typography.badge)
                 .monospacedDigit()
                 .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, Palette.Spacing.chipHorizontal)
+                .padding(.vertical, Palette.Spacing.chipVertical)
                 .background(tint.opacity(0.16), in: Capsule())
                 .textCase(nil)
         }
@@ -44,6 +44,78 @@ private struct AgentSection: Hashable {
     func precedes(_ other: Self) -> Bool {
         (project?.name ?? "", machine, project?.id ?? 0)
             < (other.project?.name ?? "", other.machine, other.project?.id ?? 0)
+    }
+}
+
+struct NeedRow: View {
+    let need: Need
+    @Binding var failed: String?
+    @Environment(Luned.self) private var luned
+    @State private var resolving = false
+
+    var body: some View {
+        Group {
+            if let terminal = need.terminal {
+                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
+                    row
+                }
+            } else {
+                row
+            }
+        }
+        .swipeActions {
+            Button("Mark done") {
+                resolve()
+            }
+            .tint(Palette.accent)
+            .disabled(resolving)
+        }
+    }
+
+    private var title: String {
+        need.project == "main" ? "Main orchestrator" : "\(need.project) · Orchestrator"
+    }
+
+    private var row: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AdaptiveRowHeader {
+                Text(need.project)
+                    .font(Palette.Typography.rowTitle)
+                    .foregroundStyle(Palette.accent)
+            } trailing: {
+                if let since = need.since {
+                    Text(since, style: .relative)
+                        .font(Palette.Typography.metadata)
+                        .foregroundStyle(Palette.mute)
+                        .monospacedDigit()
+                }
+            }
+            AdaptiveStack {
+                MachineChip(name: need.machine)
+                Text("need \(need.id)")
+            }
+            .font(Palette.Typography.metadata)
+            .foregroundStyle(Palette.mute)
+            Text(need.what)
+                .font(Palette.Typography.rowSubtitle)
+                .foregroundStyle(Palette.text)
+            Text("Do: \(need.action)")
+                .font(Palette.Typography.rowSubtitle)
+                .foregroundStyle(Palette.mute)
+        }
+    }
+
+    private func resolve() {
+        guard !resolving else { return }
+        resolving = true
+        Task {
+            do {
+                try await luned.needDone(need)
+            } catch {
+                failed = reason(error)
+            }
+            resolving = false
+        }
     }
 }
 
@@ -79,6 +151,7 @@ struct AgentRow: View {
     let askPlace: AskPlace?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Group {
@@ -124,11 +197,11 @@ struct AgentRow: View {
                     systemImage: agent.waits
                         ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
                 )
-                .font(.headline)
+                .font(Palette.Typography.rowTitle)
             } trailing: {
                 if let since = agent.since {
                     Text(since, style: .relative)
-                        .font(.caption)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
@@ -136,12 +209,13 @@ struct AgentRow: View {
             HStack(spacing: 7) {
                 StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                     .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words).lineLimit(2)
+                Text(agent.status.words)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 if agent.mark.isNews { NewDot() }
             }
-            .font(.subheadline)
+            .font(Palette.Typography.rowSubtitle)
             .foregroundStyle(Palette.status(waits: agent.waits))
-            HStack {
+            AdaptiveStack {
                 if showProject { MachineChip(name: agent.machine) }
                 if let placed = agent.placed {
                     Text(
@@ -150,7 +224,7 @@ struct AgentRow: View {
                             : placed.worktreeName)
                 }
             }
-            .font(.caption)
+            .font(Palette.Typography.metadata)
             .foregroundStyle(Palette.mute)
         }
     }

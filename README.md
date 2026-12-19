@@ -8,8 +8,8 @@ and on the others you watch, and what the agent in each terminal is doing.
 ![lune: a sidebar of three projects, with the lune project's main worktree open in a fish shell](docs/media/lune.png)
 
 - A **project** is a folder: the root of a clone that
-  [`wt clone`](https://github.com/lorenzolfm/wt) made, which holds each of its
-  worktrees, or a plain folder, whose one worktree is the folder itself.
+  [`wt clone`](https://github.com/lorenzolfm/wt) or `git clone` made, which holds
+  each of its worktrees, or a plain folder, whose one worktree is the folder itself.
 - A **worktree** has a row in the sidebar once you open it. Its **terminals** are
   terminals of `lune-mux`, lune's own multiplexer, each running a shell or an
   agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold diff
@@ -93,8 +93,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   from this machine and every other one reached.
 - **Orchestrators**: `lune orchestrate <project>` and `lune orchestrate --main`
   start agents that keep projects shipping, paced by luned, and taught by the
-  `lune-orchestrator` skill. They note each pass with `lune journal note`, and
-  ask you for what only you can do with `lune needs "<what>" --do "<action>"`:
+  `lune-orchestrator` skill. A pass that comes due wakes one that sleeps. When
+  one ends, lune says so once and waits for you to start it again: press
+  `Enter` on its row, or run the same command. They note each pass with
+  `lune journal note`, and ask you for what only you can do with
+  `lune needs "<what>" --do "<action>"`:
   said aloud once per cause, and shown in the Dashboard's Needs you, the tray
   and Talk's brief until `lune needs --done <id>`.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
@@ -147,8 +150,9 @@ lune calls these programs when it finds them on the `PATH`:
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
 in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
-clone with a folder per worktree, as lune expects of a project with several
-worktrees.
+clone with a folder per worktree. In a clone `git clone` made, lune uses git
+itself, and keeps the worktrees it makes in
+`$XDG_DATA_HOME/lune/worktrees` (`~/.local/share/lune/worktrees` by default).
 
 When Lune opens or resumes interactive Codex in a managed worktree, it can
 supply folder trust for that launch. Lune defers to folder trust decisions in
@@ -285,18 +289,20 @@ with its worktree, step and how long it has been there), **Reviews** (the pull
 requests `lune review` reviewed, grouped into findings to act on, ready to
 post, posted and ACKed), **Dashboard** (opens the dashboard view) and
 **Orchestrators** (main first, then each project's orchestrator with its agent
-status, last pass and active flow count). A count beside a
-section's name says how many there need you. In Normal in the sidebar, `1`
+status, last pass and active flow count, or `ended` once its agent or program
+has exited). A count beside a section's name says how many there need you. In Normal in the sidebar, `1`
 through `5` pick a section. `Tab` and `Shift Tab` cycle through the lists.
 Click a tab or use `Space l w`, `Space l f`, `Space l r`, `Space l d` or
 `Space l o`. The sections are also in the command palette (`Cmd+K`).
 `Enter` opens the selected orchestrator's view, a flow's worktree or a review's
-findings. `y y` yanks the flow's or the review's pull request link. Each list keeps
-its own cursor and scroll, and the sidebar opens on the list it showed last.
+findings. On an orchestrator that ended, here or on its row in Work, `Enter`
+starts it again in the same place. `y y` yanks the flow's or the review's pull
+request link. Each list keeps its own cursor and scroll, and the sidebar opens
+on the list it showed last.
 
 Press `p` on a project, worktree, view, flow or orchestrator to filter the
 sidebar to that project. Press `p` again in any sidebar section to show all
-projects. To switch the filter directly, open Projects (`Super o`), highlight
+projects. `Space p f` does the same when single-key shortcuts are off. To switch the filter directly, open Projects (`Super o`), highlight
 an open project and press `Ctrl f`. While filtered, Reviews shows saved reviews
 whose pull requests are linked to the project's worktrees. Opening a review
 from this list takes you to its matching worktree on the selected machine.
@@ -304,7 +310,9 @@ from this list takes you to its matching worktree on the selected machine.
 In Normal on a terminal view, a cursor moves through the screen and scrollback
 with `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/` (`n`/`N`), and `S` (text
 flash on screen). `v`/`V` enter Visual by character or line, `y` copies the
-selection over OSC52 and returns to Normal, and `Esc` leaves Visual.
+selection and returns to Normal, and `Esc` leaves Visual. Every copy goes over
+OSC52 and, unless lune runs over ssh, to the system clipboard too (`pbcopy`, or
+the first of `wl-copy`, `xclip` and `xsel` that works).
 
 ### Commands
 
@@ -364,12 +372,21 @@ and macOS, checks the iOS app when its inputs change, and builds the release
 on pushes to `main`.
 
 ```sh
-nix develop          # the pinned toolchain, and `dev`
+nix develop          # the pinned toolchain, `dev`, and automatic pre-commit hooks
 dev help             # every recipe
+dev fmt --check      # check Rust, Nix, and Proto formatting (`dev fmt` fixes it)
 dev install          # build this checkout into ~/.cargo/bin, and end luned for lune to start yours
 dev test             # the tests, on nextest
 dev clippy && dev lint
 ```
+
+Entering `nix develop` (or `direnv` via `.envrc`) runs `dev hooks install`, setting
+local Git `core.hooksPath` to a Nix-built `pre-commit` hook that runs `dev fmt --check`
+and `dev lint` on every commit (including in `wt` worktrees and plain shells outside
+`nix develop`). Existing custom `core.hooksPath` settings are preserved with a warning
+until you run `dev hooks install --force`, and client-side hooks already in `.git/hooks`
+still run. Use `dev hooks status`, `dev hooks run`, or
+`dev hooks uninstall` to inspect, trigger, or remove the hook.
 
 Dev builds keep line tables, so panics and backtraces name the file and line,
 but no local variables. For a debugger, the `debugger` profile builds with full

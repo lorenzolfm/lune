@@ -7,12 +7,15 @@ struct InboxView: View {
     @State private var naming = false
     @State private var only: String?
     @State private var asking: AskPlace?
+    @State private var failed: String?
     @State private var triageTriggers: UInt64 = 0
 
     var body: some View {
         InboxList(
             model: model,
             only: shown(in: model),
+            clearFilter: { only = nil },
+            failed: $failed,
             onOpenTerminal: openTerminal,
             onAsk: openAsk
         )
@@ -52,7 +55,16 @@ struct InboxView: View {
         .sheet(item: $asking) { place in
             NavigationStack { AskView(place: place, opening: nil) }
         }
+        .alert("luned did not do it", isPresented: failedShown, presenting: failed) { _ in
+            Button("OK") {}
+        } message: { why in
+            Text(why)
+        }
         .sensoryFeedback(.impact(weight: .light), trigger: triageTriggers)
+    }
+
+    private var failedShown: Binding<Bool> {
+        Binding(get: { failed != nil }, set: { if !$0 { failed = nil } })
     }
 
     private func shown(in model: Model) -> String? {
@@ -72,31 +84,73 @@ struct InboxView: View {
     }
 }
 
+private struct NeedID: Hashable {
+    let machine: String
+    let id: UInt32
+}
+
+extension Need {
+    fileprivate var identity: NeedID { NeedID(machine: machine, id: id) }
+}
+
 private struct InboxList: View {
     let model: Model
     let only: String?
+    let clearFilter: () -> Void
+    @Binding var failed: String?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
     @Environment(Luned.self) private var luned
 
     var body: some View {
         let away = model.machines.filter { !$0.reached.isReached && shows($0.name) }
+        let needs = model.needs.filter { shows($0.machine) }
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
         MoonList {
             if !away.isEmpty {
                 Section {
                     ForEach(away, id: \.name) { machine in
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                             Label(machine.name, systemImage: "wifi.exclamationmark")
-                            ReachWords(reached: machine.reached).font(.subheadline)
+                                .font(Palette.Typography.rowTitle)
+                            ReachWords(reached: machine.reached, via: machine.at.via)
+                                .font(Palette.Typography.rowSubtitle)
                         }
                     }
                 }
             }
+            if !needs.isEmpty {
+                Section {
+                    ForEach(needs, id: \.identity) { need in
+                        NeedRow(need: need, failed: $failed)
+                    }
+                } header: {
+                    InboxSectionHeader(title: "Needs you", count: needs.count, tint: Palette.accent)
+                }
+            }
             Section {
                 if waiting.isEmpty {
-                    Text("No agent waits for you").foregroundStyle(Palette.mute)
+                    ContentUnavailableView {
+                        if away.isEmpty {
+                            Label("No agents waiting", systemImage: "tray")
+                        } else {
+                            Label("Waiting status incomplete", systemImage: "wifi.exclamationmark")
+                        }
+                    } description: {
+                        if !away.isEmpty {
+                            Text("Waiting agents will appear here when machines reconnect.")
+                        } else if let only {
+                            Text("No agents on \(only) are waiting for a reply.")
+                        } else {
+                            Text("Agents that need a reply will appear here.")
+                        }
+                    } actions: {
+                        if only != nil {
+                            Button("Show every machine", action: clearFilter)
+                                .touchTarget()
+                        }
+                    }
                 }
                 ForEach(waiting, id: \.identity) { agent in
                     row(agent, showProject: true)
@@ -112,6 +166,7 @@ private struct InboxList: View {
                 row(agent, showProject: false)
             }
         }
+        .refreshable { await luned.refresh() }
     }
 
     private func row(_ agent: Agent, showProject: Bool) -> some View {

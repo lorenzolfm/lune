@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
-use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
+use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
     Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
     Placed, ReviveWorktree, Role, Spot, Subfolder,
@@ -84,7 +84,7 @@ const COMMANDS_MAX: usize = 64;
 
 const CLOSED_VIEWS_MAX: usize = 64;
 
-const REVIVE_FOLDER_CACHE_MAX: usize = 3 * CLOSED_VIEWS_MAX;
+const REVIVE_FOLDER_CACHE_MAX: usize = 4 * CLOSED_VIEWS_MAX;
 
 const TAG: &str = "lune terminal ";
 
@@ -259,7 +259,11 @@ pub enum Command {
     OpenOrchestrator {
         target: crate::orchestrators::Target,
         harness: Harness,
+        ended: Option<ViewId>,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
+    },
+    WakeSleeping {
+        view: ViewId,
     },
     OpenTerminal {
         worktree: WorktreeId,
@@ -331,6 +335,7 @@ pub struct RunningTerminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Root {
     Clone(Dir),
+    Git(Dir),
     Folder { dir: Dir, name: ProjectName },
 }
 
@@ -338,7 +343,7 @@ impl Root {
     #[must_use]
     pub fn dir(&self) -> &Dir {
         match self {
-            Root::Clone(dir) | Root::Folder { dir, .. } => dir,
+            Root::Clone(dir) | Root::Git(dir) | Root::Folder { dir, .. } => dir,
         }
     }
 }
@@ -966,18 +971,28 @@ enum ClosedPlace {
         subfolder: Subfolder,
         worktree_name: Option<Name>,
     },
+    Git {
+        project: ProjectId,
+        worktree: WorktreeId,
+        folder: Dir,
+        worktree_name: Option<Name>,
+    },
 }
 
 impl ClosedPlace {
     fn project(&self) -> ProjectId {
         match self {
-            ClosedPlace::Folder { project, .. } | ClosedPlace::Clone { project, .. } => *project,
+            ClosedPlace::Folder { project, .. }
+            | ClosedPlace::Clone { project, .. }
+            | ClosedPlace::Git { project, .. } => *project,
         }
     }
 
     fn worktree(&self) -> WorktreeId {
         match self {
-            ClosedPlace::Folder { worktree, .. } | ClosedPlace::Clone { worktree, .. } => *worktree,
+            ClosedPlace::Folder { worktree, .. }
+            | ClosedPlace::Clone { worktree, .. }
+            | ClosedPlace::Git { worktree, .. } => *worktree,
         }
     }
 }
@@ -1019,6 +1034,12 @@ enum PreparedTarget {
         project: ProjectId,
         listed: Listed,
         subfolder: Subfolder,
+        name: Option<Name>,
+    },
+    ReopenGit {
+        project: ProjectId,
+        listed: Listed,
+        folder: Dir,
         name: Option<Name>,
     },
 }
@@ -1892,8 +1913,9 @@ impl Layouts {
             Command::OpenOrchestrator {
                 target,
                 harness,
+                ended,
                 answer,
-            } => match self.open_orchestrator(target, harness) {
+            } => match self.open_orchestrator(target, harness, ended) {
                 Ok(OrchestratorOutcome::Ready(opened)) => {
                     let _ = answer.send(Ok(opened));
                 }
@@ -1905,6 +1927,7 @@ impl Layouts {
                     let _ = answer.send(Err(why));
                 }
             },
+            Command::WakeSleeping { view } => self.wake_sleeping(view),
             Command::OpenTerminal {
                 worktree,
                 placement,
@@ -2468,7 +2491,7 @@ impl Layouts {
         if shown_anew {
             self.wake_visible_in(worktree, Some(pane));
         } else {
-            self.wake_focused_view(pane);
+            self.wake_sleeping(pane);
         }
         Ok(())
     }
@@ -3038,7 +3061,7 @@ impl Layouts {
             if shown_anew {
                 self.wake_visible_in(worktree, heir);
             } else if let Some(heir) = heir {
-                self.wake_focused_view(heir);
+                self.wake_sleeping(heir);
             }
         }
     }
@@ -3229,7 +3252,7 @@ impl Layouts {
             .map(|terminal| terminal.id().view())
             .collect();
         match project.holds() {
-            Holds::Clone(_) => self.close_worktree(worktree, &seen),
+            Holds::Clone(_) | Holds::Git(_) => self.close_worktree(worktree, &seen),
             Holds::Folder(_) => {
                 self.close_project(project.id(), &BTreeSet::from([worktree]), &seen)
             }
@@ -3531,6 +3554,7 @@ impl Layouts {
         let dir = held.dir().clone();
         Ok(match held.holds() {
             Holds::Clone(_) => Root::Clone(dir),
+            Holds::Git(_) => Root::Git(dir),
             Holds::Folder(_) => Root::Folder {
                 dir,
                 name: held.name().clone(),
@@ -3722,7 +3746,7 @@ impl Layouts {
         self.spawned(terminal, &cwd, opens, inner)
     }
 
-    fn is_orchestrator_live(&self, terminal: TerminalViewId) -> bool {
+    fn is_orchestrator_live(&self, terminal: TerminalViewId, ended: Option<ViewId>) -> bool {
         let view = terminal.view();
         if !self.looked
             || self.sleep_store.contains(view)
@@ -3731,6 +3755,9 @@ impl Layouts {
             || self.restore_round.contains(&terminal)
         {
             return true;
+        }
+        if ended == Some(view) {
+            return false;
         }
         match self.known.get(&terminal) {
             Some(known) => match self.listed.get(&known.key) {
@@ -3745,17 +3772,22 @@ impl Layouts {
         &mut self,
         target: crate::orchestrators::Target,
         harness: Harness,
+        ended: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
         let argv = Argv::bare(harness);
         match target {
-            crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv),
+            crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv, ended),
             crate::orchestrators::Target::Project(name) => {
-                self.open_project_orchestrator(&name, &argv)
+                self.open_project_orchestrator(&name, &argv, ended)
             }
         }
     }
 
-    fn open_main_orchestrator(&mut self, argv: &Argv) -> Result<OrchestratorOutcome, String> {
+    fn open_main_orchestrator(
+        &mut self,
+        argv: &Argv,
+        ended: Option<ViewId>,
+    ) -> Result<OrchestratorOutcome, String> {
         let role = Role::MainOrchestrator;
         let existing = self.kept()?.main_orchestrator().map(|(project, wt, term)| {
             (
@@ -3768,12 +3800,12 @@ impl Layouts {
         let mut replaced = None;
         if let Some((project, project_name, worktree, terminal)) = existing {
             let view = terminal.view();
-            if self.is_orchestrator_live(terminal) {
+            if self.is_orchestrator_live(terminal, ended) {
                 if let Err(why) = self.focus_view(view) {
                     self.troubles
                         .say(format!("main orchestrator view {view} not focused: {why}"));
                 }
-                self.wake_focused_view(view);
+                self.wake_sleeping(view);
                 return Ok(OrchestratorOutcome::Ready(
                     crate::orchestrators::OpenedOrchestrator {
                         project,
@@ -3828,6 +3860,7 @@ impl Layouts {
         &mut self,
         name: &str,
         argv: &Argv,
+        ended: Option<ViewId>,
     ) -> Result<OrchestratorOutcome, String> {
         let role = Role::ProjectOrchestrator;
         let (project_id, project_name) = {
@@ -3853,13 +3886,13 @@ impl Layouts {
                 ));
             }
             let view = terminal.view();
-            if self.is_orchestrator_live(terminal) {
+            if self.is_orchestrator_live(terminal, ended) {
                 if let Err(why) = self.focus_view(view) {
                     self.troubles.say(format!(
                         "orchestrator view {view} for {project_name} not focused: {why}"
                     ));
                 }
-                self.wake_focused_view(view);
+                self.wake_sleeping(view);
                 return Ok(OrchestratorOutcome::Ready(
                     crate::orchestrators::OpenedOrchestrator {
                         project: project_id,
@@ -3925,6 +3958,15 @@ impl Layouts {
                     {
                         return Ok(MainWorktree::Unopened(folder));
                     }
+                }
+                Err(format!("project {} has no main worktree", project.name()))
+            }
+            Holds::Git(rows) => {
+                if let Some((_, wt)) = rows.iter().find(|(dir, _)| dir == project.dir()) {
+                    return Ok(MainWorktree::Open(wt.id()));
+                }
+                if Path::new(project.dir().as_str()).is_dir() {
+                    return Ok(MainWorktree::Unopened(project.dir().clone()));
                 }
                 Err(format!("project {} has no main worktree", project.name()))
             }
@@ -4449,7 +4491,7 @@ impl Layouts {
         if shown_anew {
             self.wake_visible_in(worktree, Some(view));
         } else {
-            self.wake_focused_view(view);
+            self.wake_sleeping(view);
         }
         Ok(())
     }
@@ -5841,7 +5883,7 @@ impl Layouts {
             if shown_anew {
                 self.wake_visible_in(worktree, heir);
             } else if let Some(heir) = heir {
-                self.wake_focused_view(heir);
+                self.wake_sleeping(heir);
             }
         }
         Ok(())
@@ -5956,6 +5998,17 @@ impl Layouts {
                     project: project.id(),
                     worktree: worktree.id(),
                     subfolder,
+                    worktree_name: worktree.renamed().cloned(),
+                }
+            }
+            Holds::Git(_) => {
+                let folder = project
+                    .folder(worktree.id())
+                    .expect("a git worktree has a folder");
+                ClosedPlace::Git {
+                    project: project.id(),
+                    worktree: worktree.id(),
+                    folder,
                     worktree_name: worktree.renamed().cloned(),
                 }
             }
@@ -6174,7 +6227,10 @@ impl Layouts {
                             else {
                                 return Ok(TargetResolution::Gone);
                             };
-                            if !listed.subfolders().contains(subfolder) {
+                            if !listed
+                                .subfolders()
+                                .is_some_and(|all| all.contains(subfolder))
+                            {
                                 return Ok(TargetResolution::Gone);
                             }
                             (
@@ -6188,8 +6244,50 @@ impl Layouts {
                             )
                         }
                     }
-                    (Holds::Folder(_), ClosedPlace::Clone { .. })
-                    | (Holds::Clone(_), ClosedPlace::Folder { .. }) => {
+                    (
+                        Holds::Git(rows),
+                        ClosedPlace::Git {
+                            folder,
+                            worktree_name,
+                            ..
+                        },
+                    ) => {
+                        if let Some((_, existing)) = rows.iter().find(|(it, _)| it == folder) {
+                            (
+                                folder.clone(),
+                                self.prepared_existing_laid(existing.id(), existing.layout()),
+                            )
+                        } else {
+                            if !is_folder_cached(folder, folder_cache).map_err(Failed::Refused)? {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            let Some(listed) = clone_listed_cached(
+                                project.id(),
+                                project.dir(),
+                                folder_cache,
+                                clone_cache,
+                            )
+                            .map_err(Failed::Refused)?
+                            else {
+                                return Ok(TargetResolution::Gone);
+                            };
+                            if !listed.dirs().is_some_and(|dirs| dirs.contains(folder)) {
+                                return Ok(TargetResolution::Gone);
+                            }
+                            (
+                                folder.clone(),
+                                PreparedTarget::ReopenGit {
+                                    project: project.id(),
+                                    listed,
+                                    folder: folder.clone(),
+                                    name: worktree_name.clone(),
+                                },
+                            )
+                        }
+                    }
+                    (Holds::Folder(_), ClosedPlace::Clone { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Clone(_), ClosedPlace::Folder { .. } | ClosedPlace::Git { .. })
+                    | (Holds::Git(_), ClosedPlace::Folder { .. } | ClosedPlace::Clone { .. }) => {
                         return Ok(TargetResolution::Gone);
                     }
                 }
@@ -6363,6 +6461,28 @@ impl Layouts {
                         project,
                         listed,
                         subfolder,
+                        name,
+                        view,
+                    })
+                    .map_err(ReviveFailure::Requeue)?;
+                (
+                    RevivedWorktree::Reopened(worktree),
+                    worktree,
+                    layout::lone(UNSHOWN_SIZE),
+                )
+            }
+            PreparedTarget::ReopenGit {
+                project,
+                listed,
+                folder,
+                name,
+            } => {
+                let worktree = self
+                    .store
+                    .revive_git_worktree(lune_domain::projects::ReviveGitWorktree {
+                        project,
+                        listed,
+                        folder,
                         name,
                         view,
                     })
@@ -7177,7 +7297,7 @@ impl Layouts {
         Ok(Changing::Done(Outcome::Done))
     }
 
-    fn wake_focused_view(&mut self, view: ViewId) {
+    fn wake_sleeping(&mut self, view: ViewId) {
         let terminal = self
             .store
             .projects()
@@ -7523,7 +7643,7 @@ impl Layouts {
                     .ok_or_else(|| format!("no worktree {to}"))?;
                 (target.layout(), Some(*to))
             }
-            MoveTo::Made { .. } => (LayoutRef::EMPTY, None),
+            MoveTo::Made { .. } | MoveTo::MadeGit { .. } => (LayoutRef::EMPTY, None),
         };
         let shown = self
             .clients
@@ -7583,6 +7703,7 @@ impl Layouts {
             &self.sleep_store,
             &self.awaiting,
             &self.restore_round,
+            &self.restore_attempts,
             self.looked,
         );
     }
@@ -7950,6 +8071,7 @@ fn tell_core_terminals(
     sleep_store: &SleepStore,
     awaiting: &Awaiting,
     restore_round: &BTreeSet<TerminalViewId>,
+    restore_attempts: &Attempts,
     looked: bool,
 ) {
     let settling = |terminal: TerminalViewId| {
@@ -7973,7 +8095,9 @@ fn tell_core_terminals(
                 .or_else(|| awaiting.going_to_sleep(id))
             {
                 Some(asleep) => Located::Sleeping(asleep.clone()),
-                None if looked && !settling(id) => Located::Lost,
+                None if looked && !settling(id) => Located::Lost {
+                    restores: restore_attempts.wanted(id.view()),
+                },
                 None => Located::Looking,
             },
         };
@@ -8530,12 +8654,12 @@ fn clone_listed_cached(
     if let Some(cached) = clone_cache.get(&project) {
         return Ok(cached.clone());
     }
-    let bare_subfolder = Subfolder::parse(BARE).expect(".bare is a valid subfolder");
-    let Ok(bare_dir) = root.try_at(&bare_subfolder) else {
-        clone_cache.insert(project, None);
-        return Ok(None);
+    let held = |name: &str, folders: &mut BTreeMap<Dir, bool>| {
+        let name = Subfolder::parse(name).expect("git metadata folder is a valid subfolder");
+        root.try_at(&name)
+            .map_or(Ok(false), |dir| is_folder_cached(&dir, folders))
     };
-    if !is_folder_cached(&bare_dir, folder_cache)? {
+    if !held(GIT, folder_cache)? && !held(BARE, folder_cache)? {
         clone_cache.insert(project, None);
         return Ok(None);
     }
@@ -9428,24 +9552,27 @@ mod tests {
         };
         let (core, commands) = mpsc::sync_channel(8);
         let sleep_store = SleepStore::in_memory();
-        let located = |awaiting: &Awaiting, restore_round: &BTreeSet<TerminalViewId>| {
-            tell_core_terminals(
-                &core,
-                &mut None,
-                &mut Troubles::default(),
-                &projects,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-                &sleep_store,
-                awaiting,
-                restore_round,
-                true,
-            );
-            let Ok(Core::Terminals(told)) = commands.try_recv() else {
-                panic!("the core hears the terminals");
+        let mut attempts = Attempts::default();
+        let located =
+            |awaiting: &Awaiting, restore_round: &BTreeSet<TerminalViewId>, attempts: &Attempts| {
+                tell_core_terminals(
+                    &core,
+                    &mut None,
+                    &mut Troubles::default(),
+                    &projects,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &sleep_store,
+                    awaiting,
+                    restore_round,
+                    attempts,
+                    true,
+                );
+                let Ok(Core::Terminals(told)) = commands.try_recv() else {
+                    panic!("the core hears the terminals");
+                };
+                told[&terminal.view()].clone()
             };
-            told[&terminal.view()].clone()
-        };
         let asleep = Asleep {
             harness: Harness::ClaudeCode,
             topic: None,
@@ -9463,18 +9590,30 @@ mod tests {
             },
         );
         assert_eq!(
-            located(&putting, &BTreeSet::new()),
+            located(&putting, &BTreeSet::new(), &attempts),
             Located::Sleeping(asleep),
             "a view going to sleep reads asleep at once, so no frame drops it"
         );
         assert_eq!(
-            located(&Awaiting::default(), &BTreeSet::from([terminal])),
+            located(&Awaiting::default(), &BTreeSet::from([terminal]), &attempts),
             Located::Looking,
             "a view waiting to wake is looked for, not lost"
         );
+        for failures in 1..=RESTORE_ATTEMPTS_MAX {
+            assert_eq!(
+                located(&Awaiting::default(), &BTreeSet::new(), &attempts),
+                Located::Lost { restores: true },
+                "a view lost is restored until its attempts run out"
+            );
+            let _ = attempts.failed(terminal.view(), "lune-mux is away");
+            assert_eq!(
+                attempts.wanted(terminal.view()),
+                failures < RESTORE_ATTEMPTS_MAX
+            );
+        }
         assert_eq!(
-            located(&Awaiting::default(), &BTreeSet::new()),
-            Located::Lost
+            located(&Awaiting::default(), &BTreeSet::new(), &attempts),
+            Located::Lost { restores: false }
         );
     }
 
@@ -9574,6 +9713,7 @@ mod tests {
                 &sleep_store,
                 &Awaiting::default(),
                 &BTreeSet::new(),
+                &Attempts::default(),
                 true,
             );
             commands.try_recv().ok()

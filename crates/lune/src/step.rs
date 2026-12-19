@@ -2781,6 +2781,34 @@ mod tests {
     }
 
     #[test]
+    fn build_command_review_only_runs_harness_directly_and_scrubs_credentials() {
+        let worktree = tempfile::tempdir().unwrap();
+        for harness in [StepHarness::Claude, StepHarness::Agy, StepHarness::Pi] {
+            let guard = ReviewGuard::prepare(harness, worktree.path()).unwrap();
+            let command = build_command(
+                StepTargetRef::ReviewOnly(&guard),
+                &prompt("audit PR"),
+                None,
+                None,
+            );
+            assert_eq!(
+                command.get_program(),
+                OsStr::new(harness.into_harness().program()),
+                "review-only {harness:?} must invoke the harness directly so API access and session state work"
+            );
+            let envs: std::collections::BTreeMap<&OsStr, Option<&OsStr>> =
+                command.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("GIT_TERMINAL_PROMPT")),
+                Some(&Some(OsStr::new("0")))
+            );
+            assert_eq!(envs.get(OsStr::new("GH_TOKEN")), Some(&None));
+            assert_eq!(envs.get(OsStr::new("GITHUB_TOKEN")), Some(&None));
+            assert_eq!(envs.get(OsStr::new("SSH_AUTH_SOCK")), Some(&None));
+        }
+    }
+
+    #[test]
     fn parses_claude_stream_json_events() {
         let init = r#"{"type":"system","subtype":"init","session_id":"abc-123"}"#;
         assert_eq!(

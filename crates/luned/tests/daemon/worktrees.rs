@@ -177,8 +177,19 @@ fn a_branch_starts_in_a_worktree_of_the_clone_wt_made_and_only_there() {
         &scratch,
         &["clone", "-q", &up.display().to_string(), "plain"],
     );
-    let plain = refused(&started(&owned.host, &scratch.join("plain"), "feat", &[]));
-    assert!(plain.contains("is a standard git clone"), "{plain}");
+    let plain_out = said(&started(&owned.host, &scratch.join("plain"), "feat", &[]));
+    let plain_dir = Path::new(plain_out.trim_end());
+    let xdg_root = fs::canonicalize(owned.host.home.path())
+        .unwrap()
+        .join(".local/share/lune/worktrees");
+    assert!(
+        plain_dir.starts_with(&xdg_root),
+        "expected {} under {}",
+        plain_dir.display(),
+        xdg_root.display()
+    );
+    assert!(plain_dir.join(".git").is_file());
+    assert!(!scratch.join("plain/.git/feat").exists());
     git(
         &scratch,
         &[

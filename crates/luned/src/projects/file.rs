@@ -408,6 +408,24 @@ impl Store {
         Ok(worktree)
     }
 
+    pub fn revive_git_worktree(
+        &mut self,
+        revive: lune_domain::projects::ReviveGitWorktree,
+    ) -> Result<WorktreeId, Failed> {
+        let (changed, worktree) = self
+            .kept()?
+            .revive_git_worktree(revive, random_id)
+            .map_err(Failed::Refused)?;
+        assert_ne!(
+            self.projects(),
+            Some(&changed),
+            "reviving a git worktree changes the projects"
+        );
+        self.written_as(&changed)?;
+        self.took(changed)?;
+        Ok(worktree)
+    }
+
     pub fn relaid(&mut self, relaid: Relaid) -> Result<(), Failed> {
         let changed = self.kept()?.relaid(relaid).map_err(Failed::Refused)?;
         let Keeping::Kept { projects, .. } = &mut self.keeping else {
@@ -886,11 +904,11 @@ pub(crate) mod tests {
             ("{", "EOF"),
             (
                 r#"{"version": 14, "projects": []}"#,
-                "version 14, and this luned reads only 15 to 18",
+                "version 14, and this luned reads only 15 to 19",
             ),
             (
-                r#"{"version": 19, "projects": []}"#,
-                "version 19, and this luned reads only 15 to 18",
+                r#"{"version": 20, "projects": []}"#,
+                "version 20, and this luned reads only 15 to 19",
             ),
             (
                 r#"{"version": 17, "projects": [], "views": []}"#,
