@@ -21,9 +21,9 @@ struct KeyBar: View {
         KeySpec(face: "|", accessibilityLabel: "Pipe"),
         KeySpec(face: "~", accessibilityLabel: "Tilde"),
     ]
-    private static let keyHeightMin: CGFloat = 36
+    private static let keyHeightMin: CGFloat = Palette.Spacing.touchTarget
     private static let keyHeightMax: CGFloat = 64
-    private static let keyWidthMin: CGFloat = 40
+    private static let keyWidthMin: CGFloat = Palette.Spacing.touchTarget
     private static let keyWidthMax: CGFloat = 64
     private static let keyPaddingMin: CGFloat = 10
     private static let keyPaddingMax: CGFloat = 16
@@ -83,7 +83,8 @@ struct KeyBar: View {
                             .foregroundStyle(ctrl ? Palette.ink : Palette.accent)
                             .background(
                                 ctrl ? Palette.accent : .clear,
-                                in: RoundedRectangle(cornerRadius: 8))
+                                in: RoundedRectangle(cornerRadius: Palette.Spacing.chipCornerRadius)
+                            )
                     }
                     .accessibilityLabel(KeyBar.controlKey.accessibilityLabel)
                     .accessibilityInputLabels(["ctrl", "Control"])
@@ -96,24 +97,27 @@ struct KeyBar: View {
                         key(symbol) { type(symbol.face) }
                     }
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, Palette.Spacing.detailStack)
             }
-            .scrollIndicators(.hidden)
+            .scrollIndicatorsFlash(onAppear: true)
             Divider()
                 .frame(height: dividerHeight)
-            Button(
-                typing ? "Hide the keyboard" : "Show the keyboard",
-                systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
-            ) {
+            Button {
                 sensory.fire(.impact(weight: .light))
                 typing.toggle()
+            } label: {
+                Label(
+                    typing ? "Hide the keyboard" : "Show the keyboard",
+                    systemImage: typing ? "keyboard.chevron.compact.down" : "keyboard"
+                )
+                .labelStyle(.iconOnly)
+                .frame(minWidth: keyboardWidth, minHeight: keyHeight)
+                .contentShape(Rectangle())
             }
-            .labelStyle(.iconOnly)
-            .frame(minWidth: keyboardWidth, minHeight: keyHeight)
         }
         .buttonStyle(.borderless)
         .font(.system(.body, design: .monospaced))
-        .padding(.vertical, 4)
+        .padding(.vertical, Palette.Spacing.detailStack)
         .background(Palette.surface)
         .sensoryCue(sensory)
     }
@@ -131,18 +135,21 @@ struct KeyBar: View {
     private func arrow(_ label: LocalizedStringKey, _ systemImage: String, _ key: KeyName)
         -> some View
     {
-        Button(label, systemImage: systemImage) {
+        Button {
             sensory.fire(.impact(weight: .light))
             press(key)
+        } label: {
+            Label(label, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .frame(minWidth: keyWidth, minHeight: keyHeight)
+                .contentShape(Rectangle())
         }
-        .labelStyle(.iconOnly)
-        .frame(minWidth: keyWidth, minHeight: keyHeight)
     }
 
     private func keyFace(_ label: String) -> some View {
         Text(label)
-            .fixedSize()
             .padding(.horizontal, keyPadding)
             .frame(minWidth: keyWidth, minHeight: keyHeight)
+            .contentShape(Rectangle())
     }
 }

@@ -24,7 +24,7 @@ struct FlowBadge: View {
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.detailStack) {
             if let harness = flow.harness {
                 Image("harness-\(harness.program)")
                     .resizable()
@@ -34,10 +34,10 @@ struct FlowBadge: View {
                     .accessibilityLabel(harness.program)
             }
             Text(flow.badge)
-                .font(.caption.weight(.semibold))
+                .font(Palette.Typography.badge)
                 .textCase(nil)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.horizontal, Palette.Spacing.chipHorizontal)
+                .padding(.vertical, Palette.Spacing.chipVertical)
                 .foregroundStyle(Palette.flow(flow.state))
                 .background(Palette.flow(flow.state).opacity(0.16), in: Capsule())
         }
@@ -62,21 +62,6 @@ struct BadgeMark: View {
         case .busy:
             StatusDot(tint: Palette.yellow, status: "busy")
         }
-    }
-}
-
-struct ErrorNotice: View {
-    let message: String
-
-    init(_ message: String) {
-        self.message = message
-    }
-
-    var body: some View {
-        Label(message, systemImage: "exclamationmark.triangle")
-            .foregroundStyle(Palette.red)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("Error: \(message)")
     }
 }
 

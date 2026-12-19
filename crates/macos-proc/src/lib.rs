@@ -1,8 +1,10 @@
 #![cfg(target_os = "macos")]
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fmt;
 use std::io;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::PathBuf;
 use std::ptr;
 
 #[derive(Debug)]
@@ -186,6 +188,71 @@ pub fn procargs(pid: libc::pid_t, bytes_max: usize) -> Result<Vec<u8>, ProcargsE
     Ok(bytes)
 }
 
+const KINFO_PROC_BYTES: usize = 648;
+
+const KINFO_START_SECONDS_AT: usize = 0;
+
+const KINFO_STAT_AT: usize = 36;
+
+const KINFO_PID_AT: usize = 40;
+
+pub fn kern_proc_start(pid: libc::pid_t) -> io::Result<Option<u64>> {
+    assert!(pid >= 0, "kern_proc_start asked for pid {pid}");
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let name_count = libc::c_uint::try_from(name.len()).expect("four names fit a c_uint");
+    let mut kinfo = [0_u8; KINFO_PROC_BYTES];
+    let mut size: libc::size_t = kinfo.len();
+    #[expect(
+        unsafe_code,
+        reason = "sysctl writes into the buffer it is handed, and no further than the length it is \
+                  told"
+    )]
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name_count,
+            kinfo.as_mut_ptr().cast::<c_void>(),
+            &raw mut size,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size == 0 {
+        return Ok(None);
+    }
+    if size != KINFO_PROC_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "sysctl KERN_PROC_PID wrote {size} bytes, not a {KINFO_PROC_BYTES}-byte kinfo_proc"
+            ),
+        ));
+    }
+    let said = i32::from_ne_bytes(
+        kinfo[KINFO_PID_AT..KINFO_PID_AT + 4]
+            .try_into()
+            .expect("p_pid is four bytes"),
+    );
+    assert_eq!(said, pid, "sysctl KERN_PROC_PID said another process");
+    if u32::from(kinfo[KINFO_STAT_AT]) == libc::SZOMB {
+        return Ok(None);
+    }
+    let seconds = i64::from_ne_bytes(
+        kinfo[KINFO_START_SECONDS_AT..KINFO_START_SECONDS_AT + 8]
+            .try_into()
+            .expect("p_starttime.tv_sec is eight bytes"),
+    );
+    u64::try_from(seconds).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("sysctl KERN_PROC_PID says pid {pid} started at {seconds}"),
+        )
+    })
+}
+
 #[must_use]
 pub fn pid_exe(pid: u32) -> Option<String> {
     let native = libc::c_int::try_from(pid).ok()?;
@@ -210,8 +277,7 @@ pub struct VnodePaths {
     pub root: String,
 }
 
-#[must_use]
-pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
+fn vnode_info(pid: u32) -> Option<libc::proc_vnodepathinfo> {
     let native = libc::c_int::try_from(pid).ok()?;
     let size = libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>())
         .expect("vnodepathinfo is small");
@@ -225,9 +291,23 @@ pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
         let written = libc::proc_pidinfo(native, libc::PROC_PIDVNODEPATHINFO, 0, ptr, size);
         (written, info)
     };
-    if written != size {
+    (written == size).then_some(info)
+}
+
+#[must_use]
+pub fn cwd(pid: u32) -> Option<PathBuf> {
+    let dir = vnode_info(pid)?.pvi_cdir;
+    if dir.vip_vi.vi_stat.vst_dev == 0 {
         return None;
     }
+    let bytes = c_char_bytes(dir.vip_path.as_flattened());
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    path.is_absolute().then_some(path)
+}
+
+#[must_use]
+pub fn vnode_paths(pid: u32) -> Option<VnodePaths> {
+    let info = vnode_info(pid)?;
     let cwd = c_char_array_to_string(info.pvi_cdir.vip_path.as_flattened());
     let root = c_char_array_to_string(info.pvi_rdir.vip_path.as_flattened());
     Some(VnodePaths { cwd, root })
@@ -249,12 +329,15 @@ pub fn same_root(pid: u32, root_pid: u32) -> bool {
 
 #[must_use]
 pub fn c_char_array_to_string(chars: &[libc::c_char]) -> String {
-    let bytes: Vec<u8> = chars
+    String::from_utf8_lossy(&c_char_bytes(chars)).into_owned()
+}
+
+fn c_char_bytes(chars: &[libc::c_char]) -> Vec<u8> {
+    chars
         .iter()
         .map(|ch| ch.cast_unsigned())
         .take_while(|byte| *byte != 0)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -286,6 +369,10 @@ mod tests {
         assert_eq!(bsd.pbi_pid, pid);
         assert!(pid_exe(pid).is_some());
         assert!(vnode_paths(pid).is_some());
+        assert_eq!(
+            cwd(pid),
+            Some(std::env::current_dir().unwrap().canonicalize().unwrap())
+        );
         assert!(same_root(pid, pid));
         assert!(procargs(signed, 256 * 1024).is_ok());
     }

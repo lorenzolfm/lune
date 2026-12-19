@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
 use std::mem;
 use std::num::NonZeroU32;
@@ -22,12 +22,12 @@ use lune_domain::projects::{
     folder_has_one_worktree,
 };
 use lune_domain::projects::{ProjectId, WorktreeId};
+use lune_protocol::folder::Claimant;
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::machine::MachineId;
 use lune_protocol::said::Said;
-use lune_protocol::socket::{self, Bound, Found};
+use lune_protocol::socket::{Bound, Found};
 use lune_protocol::watch::{HostVersion, LocalVersion};
-use notify::RecursiveMode;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, oneshot};
@@ -81,10 +81,10 @@ use crate::api::{
     UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
     WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
-use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
+use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
-use crate::folder::{self, Folder, LOCK, Refusal};
+use crate::folder::{self, Refusal};
 use crate::forwards::{self, CloseTarget, Forwards, OpenError, OpenSpec};
 use crate::hardware;
 use crate::images::{self, Keeping, Size};
@@ -104,10 +104,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
-    fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
-    ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
-    tailnet, talk, terminate, topics, watch, work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices,
+    discovery, eza, fetches, flows, git, github, journal, keeps, log, machine, needs,
+    orchestrators, owns, pi, ports, printed, program, projects, release, remote, repositories,
+    review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -174,7 +174,24 @@ const STEPS_WAITING: usize = 64;
 pub(super) const UNTALKED: &str =
     "the turn ended with no answer, as the daemon's runner of it failed";
 
-const IN_FLIGHT: u32 = 128 * 1024;
+pub(crate) const BRIDGED_STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+
+pub(crate) const fn connection_window_bytes(stream_window_bytes: u32) -> u32 {
+    QUESTIONS_MAX * stream_window_bytes
+}
+
+const _: () = assert!(
+    connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES) <= i32::MAX as u32,
+    "a window of every unread stream fits in what HTTP/2 lets a connection hold"
+);
+
+pub(crate) fn configure_server(server: Server) -> Server {
+    server
+        .max_concurrent_streams(QUESTIONS_MAX)
+        .http2_adaptive_window(Some(false))
+        .initial_stream_window_size(BRIDGED_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES))
+}
 
 pub const ALONE: Duration = Duration::from_secs(30);
 
@@ -194,54 +211,26 @@ const _: () = assert!(
     "a fresh luned waits out the last one's projects lock within the time it has to listen"
 );
 
-pub struct Claim {
-    folder: Folder,
-    socket: PathBuf,
-    _lock: File,
-}
+pub struct Claim(lune_protocol::folder::Claim);
 
 impl Claim {
     pub fn take(folder: &Path) -> Result<Claim, Refusal> {
-        let folder = folder::make(folder)?;
-        let path = folder.path().join(LOCK);
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|error| Refusal::Io(path.clone(), error))?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(Refusal::Running(folder.path().to_owned()));
-            }
-            Err(TryLockError::Error(error)) => return Err(Refusal::Io(path, error)),
-        }
-        let socket = folder.socket();
-        match fs::remove_file(&socket) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(Refusal::Io(socket, error)),
-        }
-        Ok(Claim {
-            folder,
-            socket,
-            _lock: lock,
-        })
+        let uid = rustix::process::getuid().as_raw();
+        lune_protocol::folder::claim(folder, uid, Claimant::Luned).map(Claim)
     }
 
     #[must_use]
     pub fn folder(&self) -> &Path {
-        self.folder.path()
+        self.0.folder()
     }
 
     #[must_use]
     pub fn socket(&self) -> &Path {
-        &self.socket
+        self.0.socket()
     }
 
     fn bind(&self) -> io::Result<(UnixListener, Bound)> {
-        let (listener, bound) = socket::bind(&self.socket)?;
+        let (listener, bound) = self.0.bind()?;
         listener.set_nonblocking(true)?;
         Ok((UnixListener::from_std(listener)?, bound))
     }
@@ -327,11 +316,29 @@ pub async fn serve(
     let owns = Arc::new(AtomicBool::new(false));
     let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
-    custom_agents::follow(core.clone(), Arc::clone(&custom_registry), SWEEP)?;
+    let codex_folder = folders
+        .codex
+        .clone()
+        .map(transcripts::Folder::into_path_buf);
+    if codex_folder.is_none() {
+        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
+    }
+    discovery::follow(
+        core.clone(),
+        codex_folder,
+        Arc::clone(&custom_registry),
+        watchers.standing.subscribe(),
+        watchers.shown.subscribe(),
+        SWEEP,
+    )?;
+    let queued = Arc::new(AtomicBool::new(false));
+    let overnight = Arc::new(AtomicBool::new(false));
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
         has_forwards.clone(),
+        queued.clone(),
+        overnight.clone(),
         bound.clone(),
         end,
     )));
@@ -354,6 +361,7 @@ pub async fn serve(
         core.clone(),
         layouts.clone(),
         wake_github_flows,
+        overnight,
     )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
@@ -374,6 +382,14 @@ pub async fn serve(
     layouts
         .send(layouts::Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("layouts stopped before attaching flows"))?;
+    let _queue = projects_kept.then(|| {
+        AbortOnDrop::new(tokio::spawn(talk::queue::follow(
+            core.clone(),
+            layouts.clone(),
+            flows.clone(),
+            queued,
+        )))
+    });
     let bridges = Arc::new(Bridges::default());
     let forwards = Arc::new(Forwards::new(
         Arc::clone(&bridges),
@@ -399,7 +415,7 @@ pub async fn serve(
     )?;
     publish_needs(&core);
     let _sweeping = AbortOnDrop::new(tokio::spawn(sweep_keeps(claim.folder().to_owned())));
-    log::say(&format!("listening on {}", claim.socket.display()));
+    log::say(&format!("listening on {}", claim.socket().display()));
     if let Some(why) = unkept {
         log::say(&format!("what goes wrong is kept in no log: {why}"));
     }
@@ -441,12 +457,9 @@ pub async fn serve(
         }
     };
     let router = |server: Server| {
-        server
-            .max_concurrent_streams(QUESTIONS_MAX)
-            .initial_stream_window_size(IN_FLIGHT)
-            .layer(layer_fn(|routes| {
-                client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
-            }))
+        configure_server(server).layer(layer_fn(|routes| {
+            client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
+        }))
     };
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
@@ -577,7 +590,7 @@ fn follow(
         claude: claude_folder,
         agy: agy_folder,
         pi: pi_folder,
-        codex: codex_folder,
+        codex: _,
     } = folders;
     match &claude_folder {
         Some(claude_dir) => {
@@ -586,13 +599,10 @@ fn follow(
             let core = core.clone();
             let read = move || files.scan();
             let tell = move |found| core.send(Command::Agents(found)).is_ok();
-            let any = |_: &Path| true;
-            let mode = RecursiveMode::NonRecursive;
             watch::watch_ending(
                 "claude",
-                dir,
-                mode,
-                any,
+                watch::Target::Directory(dir),
+                None,
                 SWEEP,
                 read,
                 agent::Scan::pids,
@@ -601,12 +611,12 @@ fn follow(
         }
         None => log::say("neither CLAUDE_CONFIG_DIR nor HOME is set, to find agents in"),
     }
-    let any = |_: &Path| true;
-    let mode = RecursiveMode::NonRecursive;
-    let mut claude_status_files = claude_status::StatusFiles::new(
-        folder,
-        claude_folder.map(transcripts::Folder::into_path_buf),
-    );
+    let claude_path = claude_folder.map(transcripts::Folder::into_path_buf);
+    let claude_extra = claude_path.clone().map(|dir| watch::Target::Files {
+        dir,
+        names: claude_status::WATCHED_FILES,
+    });
+    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -621,15 +631,19 @@ fn follow(
     };
     watch::watch_ending(
         "claude-status",
-        dir,
-        mode,
-        any,
+        watch::Target::Directory(dir),
+        claude_extra,
         SWEEP,
         read,
         claude_status_pids,
         tell,
     )?;
-    let mut files = pi::AgentFiles::new(folder, pi_folder.map(transcripts::Folder::into_path_buf));
+    let pi_path = pi_folder.map(transcripts::Folder::into_path_buf);
+    let pi_extra = pi_path.as_ref().map(|dir| watch::Target::Files {
+        dir: dir.join("extensions"),
+        names: pi::WATCHED_FILES,
+    });
+    let mut files = pi::AgentFiles::new(folder, pi_path);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
@@ -642,21 +656,36 @@ fn follow(
             .map(|agent| agent.seen().id.pid().get())
             .collect()
     };
-    watch::watch_ending("pi", dir, mode, any, SWEEP, read, agent::Scan::pids, tell)?;
-    let mut files =
-        agy::AgentFiles::new(folder, agy_folder.map(transcripts::Folder::into_path_buf));
+    watch::watch_ending(
+        "pi",
+        watch::Target::Directory(dir),
+        pi_extra,
+        SWEEP,
+        read,
+        agent::Scan::pids,
+        tell,
+    )?;
+    let agy_path = agy_folder.map(transcripts::Folder::into_path_buf);
+    let agy_extra = agy_path.clone().map(|dir| watch::Target::Files {
+        dir,
+        names: agy::WATCHED_FILES,
+    });
+    let mut files = agy::AgentFiles::new(folder, agy_path);
     let dir = files.dir().to_owned();
     let read = move || files.scan();
     let tell = {
         let core = core.clone();
         move |found| core.send(Command::AgyAgents(found)).is_ok()
     };
-    watch::watch_ending("agy", dir, mode, any, SWEEP, read, pids, tell)?;
-    let Some(codex_folder) = codex_folder else {
-        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
-        return Ok(());
-    };
-    codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
+    watch::watch_ending(
+        "agy",
+        watch::Target::Directory(dir),
+        agy_extra,
+        SWEEP,
+        read,
+        pids,
+        tell,
+    )
 }
 
 fn signal_end(end: oneshot::Sender<()>) {
@@ -669,6 +698,8 @@ async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
     has_forwards: Arc<AtomicBool>,
+    queued: Arc<AtomicBool>,
+    overnight: Arc<AtomicBool>,
     bound: Bound,
     end: oneshot::Sender<()>,
 ) {
@@ -707,7 +738,11 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let kept = standing != Standing::Idle || daemons || streams;
+        let kept = standing != Standing::Idle
+            || daemons
+            || streams
+            || queued.load(Ordering::Acquire)
+            || overnight.load(Ordering::Acquire);
         if alone
             .saw(!kept, Instant::now())
             .is_some_and(|for_| for_ >= ALONE)
@@ -1317,27 +1352,7 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
-            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(steps)));
-        }
-        let mode = asked.mode();
-        if let Some(session) = asked.resumed() {
-            self.ask_sessions
-                .check_resume(session, mode)
-                .map_err(PreconditionFailed::new)?;
-        }
-        self.trust_ask(asked.trust_target()).await;
-        let sessions = Arc::clone(&self.ask_sessions);
-        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(
-            sessions,
-            mode,
-            asked.resumed().cloned(),
-            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
-        );
-        Ok(Response::new(self.counted(steps)))
+        self.ask_served(request, AskScope::Local).await
     }
 
     type AskReviewStream = Counted<Result<AskResponse, Status>>;
@@ -1835,7 +1850,10 @@ impl Daemon for Host {
         } = request.into_inner();
         let parsed_target =
             orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
-        let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        let parsed_harness = harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_orchestrator(StartOrchestratorRequest {
@@ -1974,6 +1992,9 @@ impl Daemon for Host {
         request: Request<api::NeedDoneRequest>,
     ) -> Result<Response<api::NeedDoneResponse>, Status> {
         let api::NeedDoneRequest { id, on } = request.into_inner();
+        if id == 0 {
+            return Err(InvalidRequest::new("a need has a positive id").into());
+        }
         if let Some(mut daemon) = self.bridged(on).await? {
             return daemon
                 .need_done(api::NeedDoneRequest { id, on: None })
@@ -2547,7 +2568,7 @@ impl Daemon for Host {
         let answer = late(move || -> Result<_, DaemonError> {
             let (root, finish) = match target {
                 MakeTarget::Project(project) => match rooted(&layouts, project)? {
-                    Root::Clone(root) => (root, MakeFinish::AddWorktree(project)),
+                    Root::Clone(root) | Root::Git(root) => (root, MakeFinish::AddWorktree(project)),
                     Root::Folder { name, .. } => {
                         let one = folder_has_one_worktree(name.as_str());
                         return Err(PreconditionFailed::new(one).into());
@@ -3011,18 +3032,28 @@ impl Daemon for Host {
             on,
             worktree,
             control,
+            harness,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
         let parsed_control =
             lune_domain::flows::FlowControl::of_api(control).map_err(InvalidRequest::new)?;
+        let switch_to = match harness {
+            Some(said) => Some(
+                Harness::said(Some(said))
+                    .and_then(FlowHarness::of)
+                    .map_err(InvalidRequest::new)?,
+            ),
+            None => None,
+        };
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .control_flow(ControlFlowRequest {
                     on: None,
                     worktree,
                     control,
+                    harness,
                 })
                 .await;
         }
@@ -3030,7 +3061,12 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id).ok();
-            let result = flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?;
+            let result = match switch_to {
+                Some(to) => {
+                    flows::switch(&flows, worktree_id, folder.as_ref(), to, parsed_control)?
+                }
+                None => flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?,
+            };
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
@@ -3931,6 +3967,35 @@ impl Host {
         S: Stream + Send + 'static,
     {
         Counted::on(Arc::clone(&self.watchers), stream)
+    }
+
+    async fn ask_served(
+        &self,
+        request: Request<AskRequest>,
+        scope: AskScope,
+    ) -> Result<Response<<Host as Daemon>::AskStream>, Status> {
+        let (on, asked) =
+            Asked::of_scoped(request.into_inner(), scope).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
+            return Ok(Response::new(self.counted(steps)));
+        }
+        let mode = asked.mode();
+        if let Some(session) = asked.resumed() {
+            self.ask_sessions
+                .check_resume(session, mode)
+                .map_err(PreconditionFailed::new)?;
+        }
+        self.trust_ask(asked.trust_target()).await;
+        let sessions = Arc::clone(&self.ask_sessions);
+        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
+        Ok(Response::new(self.counted(steps)))
     }
 
     async fn frames_served(
@@ -4990,6 +5055,7 @@ mod tests {
                     on: far(),
                     worktree: 1,
                     control: api::FlowControl::Pause.into(),
+                    harness: None,
                 }))
                 .await
                 .unwrap_err();

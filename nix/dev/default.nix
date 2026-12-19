@@ -11,7 +11,6 @@
   devPackages,
   nextest,
   testTools,
-  atticPush,
   ciCacheExport,
   rustfmtWrapper,
 }:
@@ -42,7 +41,13 @@ let
       nextest
       testKit
       rustfmtWrapper
+      hooks
       ;
+  };
+
+  hooks = import ../hooks.nix {
+    inherit pkgs;
+    inherit (commands) fmt lint;
   };
 
   commandFiles = lib.filterAttrs (name: kind: kind == "regular" && lib.hasSuffix ".nix" name) (
@@ -138,11 +143,18 @@ in
 pkgs.writeShellApplication {
   name = "dev";
   meta.description = "lune build recipes on the flake-pinned toolchain";
-  passthru.commands = {
-    inherit (commands) lint deny fmt;
-    attic-push = atticPush;
-    ci-cache-export = ciCacheExport;
-    ios-build = command (import ./commands/ios.nix args).build;
+  passthru = {
+    inherit hooks;
+    commands = {
+      inherit (commands)
+        lint
+        deny
+        fmt
+        hooks
+        ;
+      ci-cache-export = ciCacheExport;
+      ios-build = command (import ./commands/ios.nix args).build;
+    };
   };
   text = ''
     paint() {

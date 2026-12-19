@@ -29,7 +29,9 @@ use tower::{BoxError, Service, service_fn};
 
 use crate::api;
 use crate::api::daemon_client::DaemonClient;
-use crate::daemon::{ANSWERING_MAX, QUESTIONS_MAX};
+use crate::daemon::{
+    ANSWERING_MAX, BRIDGED_STREAM_WINDOW_BYTES, QUESTIONS_MAX, connection_window_bytes,
+};
 use crate::folder::{self, Claimed, Folder};
 use crate::{log, release, remote, tasks};
 
@@ -62,7 +64,10 @@ pub const ASKED_WAITING_MAX: usize = 32;
 
 const STREAM_WINDOW_BYTES: u32 = 64 * 1024;
 
-const CONNECTION_WINDOW_BYTES: u32 = QUESTIONS_MAX * STREAM_WINDOW_BYTES;
+const _: () = assert!(
+    STREAM_WINDOW_BYTES < BRIDGED_STREAM_WINDOW_BYTES,
+    "a stream over a bridge has a longer round trip to fill than one on this machine"
+);
 
 const REACH_ATTEMPTS_MAX: usize = 2;
 
@@ -81,10 +86,6 @@ const _: () = assert!(
 const _: () = assert!(
     HELD_MAX + ASKED_MAX <= QUESTIONS_MAX as usize,
     "the one connection to luned holds every stream and question lune puts on it"
-);
-const _: () = assert!(
-    CONNECTION_WINDOW_BYTES as u64 <= i32::MAX as u64,
-    "a window of every stream lune does not read fits in what HTTP/2 lets a connection hold"
 );
 
 struct Slots<const MAX: usize>(Semaphore);
@@ -1755,15 +1756,15 @@ async fn connect_matched(socket: PathBuf, verify: Answer) -> Result<Connected, U
     }
 }
 
-fn http2_endpoint() -> Endpoint {
+fn http2_endpoint(stream_window_bytes: u32) -> Endpoint {
     Endpoint::from_static("http://luned")
         .http2_adaptive_window(false)
-        .initial_stream_window_size(STREAM_WINDOW_BYTES)
-        .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
+        .initial_stream_window_size(stream_window_bytes)
+        .initial_connection_window_size(connection_window_bytes(stream_window_bytes))
 }
 
 fn endpoint() -> Endpoint {
-    http2_endpoint().connect_timeout(CONNECT)
+    http2_endpoint(STREAM_WINDOW_BYTES).connect_timeout(CONNECT)
 }
 
 async fn open(socket: PathBuf) -> Result<Opened, Error> {
@@ -2067,15 +2068,19 @@ pub async fn connect(folder: &Folder, answer: Answer) -> Result<Daemon, Error> {
     Ok(daemon(channel, None, answer, HERE))
 }
 
+fn bridged_endpoint(round_trip: RoundTrip) -> Endpoint {
+    http2_endpoint(BRIDGED_STREAM_WINDOW_BYTES)
+        .http2_keep_alive_interval(QUIET)
+        .keep_alive_timeout(round_trip.pong)
+        .keep_alive_while_idle(true)
+}
+
 pub async fn through(
     command: std::process::Command,
     round_trip: RoundTrip,
 ) -> Result<Daemon, Error> {
     let mut command = Some(command);
-    let channel = http2_endpoint()
-        .http2_keep_alive_interval(QUIET)
-        .keep_alive_timeout(round_trip.pong)
-        .keep_alive_while_idle(true)
+    let channel = bridged_endpoint(round_trip)
         .connect_with_connector(service_fn(move |_: Uri| {
             let command = command.take();
             async move {
@@ -2218,7 +2223,7 @@ mod tests {
     use std::time::Duration;
 
     use lune_protocol::socket::SocketId;
-    use lune_waits::{Began, Patience, eventually_async};
+    use lune_waits::{Began, Gap, Lasted, Patience, eventually_async};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{Notify, mpsc, oneshot};
@@ -2311,6 +2316,12 @@ mod tests {
         }
 
         fn serve(&self, folder: &Folder) -> Served {
+            self.serve_with(folder, |server| {
+                server.max_concurrent_streams(QUESTIONS_MAX)
+            })
+        }
+
+        fn serve_with(&self, folder: &Folder, configure: fn(Server) -> Server) -> Served {
             let tasks = tasks::shared();
             let lock = std::fs::OpenOptions::new()
                 .create(true)
@@ -2339,8 +2350,7 @@ mod tests {
                 let shutdown = async move {
                     let _ = stopping.await;
                 };
-                let _ = Server::builder()
-                    .max_concurrent_streams(QUESTIONS_MAX)
+                let _ = configure(Server::builder())
                     .add_service(DaemonServer::new(stub))
                     .serve_with_incoming_shutdown(incoming, shutdown)
                     .await;
@@ -3019,9 +3029,11 @@ mod tests {
 
         async fn tunnel(
             &self,
-            _: GrpcRequest<Streaming<api::TunnelFromClient>>,
+            request: GrpcRequest<Streaming<api::TunnelFromClient>>,
         ) -> Result<GrpcResponse<Self::TunnelStream>, Status> {
-            Err(unserved())
+            Ok(GrpcResponse::new(Box::pin(crate::forwards::serve_tunnel(
+                request.into_inner(),
+            ))))
         }
     }
 
@@ -3546,6 +3558,42 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_answered_over_a_bridge_while_unread_streams_fill_their_windows() {
+        const FLOODERS: usize = super::HELD_MAX;
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(1));
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve_with(&folder, crate::daemon::configure_server);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let mut daemon = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let mut flooders = Vec::new();
+            for _ in 0..FLOODERS {
+                let request = AskRequest {
+                    words: "flood".to_owned(),
+                    ..AskRequest::default()
+                };
+                flooders.push(daemon.ask(request).await.unwrap().into_inner());
+            }
+            let filled = FLOODERS * (super::BRIDGED_STREAM_WINDOW_BYTES as usize);
+            eventually_async("unread streams fill their stream windows", async || {
+                (stub.flooded.load(Ordering::Relaxed) >= filled).then_some(())
+            })
+            .await;
+
+            let listed = daemon
+                .list_contents(ListContentsRequest::default())
+                .await
+                .expect("a question gets its answer while unread streams fill their windows")
+                .into_inner();
+            assert_eq!(listed.listed.len(), stub.contents.len());
+            assert_eq!(served.accepted(), 1);
+            drop(flooders);
+        });
+    }
+
+    #[test]
     fn an_expired_deadline_refuses_an_ask_without_sending_it() {
         let tasks = tasks::shared();
         tasks.block_on(async {
@@ -3978,5 +4026,338 @@ mod tests {
             unanswered(Duration::from_millis(250)),
             "luned did not answer in 0.25s"
         );
+    }
+
+    fn spawn_delay_pipe<R, W>(mut src: R, mut dst: W, one_way: Gap)
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel::<(Began, Vec<u8>)>();
+        tokio::spawn(async move {
+            let mut buf = vec![0_u8; 64 * 1024];
+            loop {
+                match src.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if tx.send((Began::now(), buf[..read].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((sent, chunk)) = rx.recv().await {
+                lune_waits::apart_since(one_way, sent).await;
+                if dst.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = dst.shutdown().await;
+        });
+    }
+
+    async fn connect_bridged_with_delay(folder: &Folder, one_way: Gap) -> super::Daemon {
+        let mut socket = Some(folder.socket());
+        let round_trip = RoundTrip::of(Duration::from_secs(30));
+        let channel = super::bridged_endpoint(round_trip)
+            .connect_with_connector(service_fn(move |_: tonic::transport::Uri| {
+                let socket = socket.take();
+                async move {
+                    let socket = socket.ok_or_else(super::went)?;
+                    let stream = UnixStream::connect(socket).await?;
+                    let (client_end, proxy_end) = tokio::io::duplex(4 * 1024 * 1024);
+                    let (stream_read, stream_write) = stream.into_split();
+                    let (proxy_read, proxy_write) = tokio::io::split(proxy_end);
+                    spawn_delay_pipe(proxy_read, stream_write, one_way);
+                    spawn_delay_pipe(stream_read, proxy_write, one_way);
+                    std::io::Result::Ok(hyper_util::rt::TokioIo::new(client_end))
+                }
+            }))
+            .await
+            .unwrap();
+        super::daemon(channel, None, round_trip.answer, super::THERE)
+    }
+
+    async fn measure_tunnel_download(
+        forwards: &Arc<crate::forwards::Forwards>,
+        destination: &Destination,
+        total_bytes: usize,
+        connections: usize,
+    ) -> Lasted {
+        use std::net::Ipv4Addr;
+
+        use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::task::JoinSet;
+
+        assert_eq!(total_bytes % connections, 0);
+        let per_conn = total_bytes / connections;
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            let chunk = vec![0xAB_u8; 64 * 1024];
+            let mut handlers = JoinSet::new();
+            for _ in 0..connections {
+                let (mut stream, _) = backend.accept().await.unwrap();
+                let chunk = chunk.clone();
+                handlers.spawn(async move {
+                    let mut remaining = per_conn;
+                    while remaining > 0 {
+                        let send = remaining.min(chunk.len());
+                        stream.write_all(&chunk[..send]).await.unwrap();
+                        remaining -= send;
+                    }
+                    stream.shutdown().await.unwrap();
+                });
+            }
+            while let Some(res) = handlers.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        let opened = forwards
+            .open(crate::forwards::OpenSpec {
+                destination: destination.clone(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(backend_port).unwrap(),
+                local_port: None,
+                bind_address: BindAddress::localhost(),
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap();
+        let local_port = opened.entry.local_port.get();
+
+        let began = Began::now();
+        let mut clients = JoinSet::new();
+        for _ in 0..connections {
+            clients.spawn(async move {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
+                    .await
+                    .unwrap();
+                let mut buf = vec![0_u8; 64 * 1024];
+                let mut total = 0usize;
+                loop {
+                    let read = stream.read(&mut buf).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    total += read;
+                }
+                assert_eq!(total, per_conn);
+            });
+        }
+        while let Some(res) = clients.join_next().await {
+            res.unwrap();
+        }
+        let lasted = began.lasted();
+        backend_task.await.unwrap();
+        assert_eq!(
+            forwards.close(&crate::forwards::CloseTarget::Id(opened.entry.id)),
+            1
+        );
+        lasted
+    }
+
+    async fn measure_tunnel_upload(
+        forwards: &Arc<crate::forwards::Forwards>,
+        destination: &Destination,
+        total_bytes: usize,
+        connections: usize,
+    ) -> Lasted {
+        use std::net::Ipv4Addr;
+
+        use lune_protocol::forwards::{BindAddress, Port, RemoteHost};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::task::JoinSet;
+
+        assert_eq!(total_bytes % connections, 0);
+        let per_conn = total_bytes / connections;
+        let backend = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            let mut handlers = JoinSet::new();
+            for _ in 0..connections {
+                let (mut stream, _) = backend.accept().await.unwrap();
+                handlers.spawn(async move {
+                    let mut buf = vec![0_u8; 64 * 1024];
+                    let mut total = 0usize;
+                    loop {
+                        let read = stream.read(&mut buf).await.unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        total += read;
+                    }
+                    assert_eq!(total, per_conn);
+                    stream.write_all(b"!").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                });
+            }
+            while let Some(res) = handlers.join_next().await {
+                res.unwrap();
+            }
+        });
+
+        let opened = forwards
+            .open(crate::forwards::OpenSpec {
+                destination: destination.clone(),
+                remote_host: RemoteHost::localhost(),
+                remote_port: Port::new(backend_port).unwrap(),
+                local_port: None,
+                bind_address: BindAddress::localhost(),
+                process_name: None,
+                terminal: None,
+            })
+            .await
+            .unwrap();
+        let local_port = opened.entry.local_port.get();
+
+        let began = Began::now();
+        let chunk = vec![0xCD_u8; 64 * 1024];
+        let mut clients = JoinSet::new();
+        for _ in 0..connections {
+            let chunk = chunk.clone();
+            clients.spawn(async move {
+                let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
+                    .await
+                    .unwrap();
+                let mut remaining = per_conn;
+                while remaining > 0 {
+                    let send = remaining.min(chunk.len());
+                    stream.write_all(&chunk[..send]).await.unwrap();
+                    remaining -= send;
+                }
+                stream.shutdown().await.unwrap();
+                let mut ack = [0_u8; 1];
+                stream.read_exact(&mut ack).await.unwrap();
+                assert_eq!(&ack, b"!");
+            });
+        }
+        while let Some(res) = clients.join_next().await {
+            res.unwrap();
+        }
+        let lasted = began.lasted();
+        backend_task.await.unwrap();
+        assert_eq!(
+            forwards.close(&crate::forwards::CloseTarget::Id(opened.entry.id)),
+            1
+        );
+        lasted
+    }
+
+    #[test]
+    fn bridged_tunnel_scales_past_fixed_window_ceiling_over_50ms_rtt() {
+        const TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
+        const MAX_TRANSFER_TIME: Duration = Duration::from_secs(4);
+
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve_with(&folder, crate::daemon::configure_server);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let daemon_client = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let bridges = Arc::new(crate::remote::Bridges::default());
+            let destination: Destination = "bench".parse().unwrap();
+            let test_bridge =
+                crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+            test_bridge.connected(daemon_client);
+
+            let (core_tx, _core_rx) = std::sync::mpsc::sync_channel(64);
+            let active = Arc::new(AtomicBool::new(false));
+            let forwards = Arc::new(crate::forwards::Forwards::new(bridges, core_tx, active));
+
+            let dl_1 = measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 1).await;
+            let ul_1 = measure_tunnel_upload(&forwards, &destination, TOTAL_BYTES, 1).await;
+            let dl_16 = measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 16).await;
+            let ul_16 = measure_tunnel_upload(&forwards, &destination, TOTAL_BYTES, 16).await;
+
+            eprintln!(
+                "50ms RTT 16 MiB tunnel transfer durations: dl_1={dl_1:?}, ul_1={ul_1:?}, dl_16={dl_16:?}, ul_16={ul_16:?}"
+            );
+
+            assert!(
+                dl_1.is_under(MAX_TRANSFER_TIME),
+                "1-conn download took {dl_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+            );
+            assert!(
+                ul_1.is_under(MAX_TRANSFER_TIME),
+                "1-conn upload took {ul_1:?}, exceeding {MAX_TRANSFER_TIME:?}"
+            );
+            assert!(
+                dl_16.is_under(MAX_TRANSFER_TIME),
+                "16-conn download took {dl_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+            );
+            assert!(
+                ul_16.is_under(MAX_TRANSFER_TIME),
+                "16-conn upload took {ul_16:?}, exceeding {MAX_TRANSFER_TIME:?}"
+            );
+
+            drop(test_bridge);
+            served.stop().await;
+        });
+    }
+
+    #[test]
+    fn unary_rpcs_succeed_on_bridged_channel_during_bulk_tunnel_transfer() {
+        const TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        const ONE_WAY: Gap = Gap::of(Duration::from_millis(25));
+
+        let (_dir, folder) = temp_folder();
+        let stub = Stub::own();
+        let served = stub.serve_with(&folder, crate::daemon::configure_server);
+
+        let tasks = tasks::shared();
+        tasks.block_on(async {
+            let daemon_client = connect_bridged_with_delay(&folder, ONE_WAY).await;
+            let mut rpc_client = daemon_client.clone();
+            let bridges = Arc::new(crate::remote::Bridges::default());
+            let destination: Destination = "concurrent".parse().unwrap();
+            let test_bridge =
+                crate::remote::TestBridge::new(Arc::clone(&bridges), destination.clone());
+            test_bridge.connected(daemon_client);
+
+            let (core_tx, _core_rx) = std::sync::mpsc::sync_channel(64);
+            let active = Arc::new(AtomicBool::new(false));
+            let forwards = Arc::new(crate::forwards::Forwards::new(bridges, core_tx, active));
+
+            let transfer = tokio::spawn({
+                let forwards = Arc::clone(&forwards);
+                let destination = destination.clone();
+                async move {
+                    measure_tunnel_download(&forwards, &destination, TOTAL_BYTES, 4).await
+                }
+            });
+
+            let mut rounds = 0_usize;
+            while !transfer.is_finished() {
+                let info = rpc_client
+                    .info(())
+                    .await
+                    .expect("info RPC succeeds during bulk tunnel transfer")
+                    .into_inner();
+                assert_eq!(info.pid, stub.pid);
+
+                let listed = rpc_client
+                    .list_contents(ListContentsRequest::default())
+                    .await
+                    .expect("list_contents RPC succeeds during bulk tunnel transfer")
+                    .into_inner();
+                assert_eq!(listed.listed.len(), stub.contents.len());
+                rounds += 1;
+            }
+            assert!(rounds > 0, "no question was asked during the transfer");
+
+            let _lasted = transfer.await.unwrap();
+            assert_eq!(served.accepted(), 1);
+
+            drop(test_bridge);
+            served.stop().await;
+        });
     }
 }

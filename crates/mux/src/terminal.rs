@@ -3254,6 +3254,12 @@ impl StandIn {
         self.wants.borrow().clone()
     }
 
+    pub(crate) fn take_wanted_changed(&mut self) -> bool {
+        let changed = self.wants.has_changed().unwrap_or(false);
+        let _ = self.wants.borrow_and_update();
+        changed
+    }
+
     pub(crate) fn matches_sender(&self, sender: &TerminalSender) -> bool {
         self.to.same_channel(&sender.to)
     }
