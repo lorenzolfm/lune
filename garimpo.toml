@@ -1,0 +1,46 @@
+[project]
+slug = "lune"
+repo_url = "https://github.com/lorenzolfm/lune"
+default_branch = "main"
+
+[triggers]
+on_push = false
+on_pull_request = false
+branches = ["main"]
+
+[[fuzz_targets]]
+name = "screen_write"
+image = "ghcr.io/lorenzolfm/lune-fuzz:main"
+binary = "/targets/screen_write"
+seed_corpus_dir = "/corpus/screen_write"
+max_len = 4096
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[fuzz_targets]]
+name = "frame_delta"
+image = "ghcr.io/lorenzolfm/lune-fuzz:main"
+binary = "/targets/frame_delta"
+seed_corpus_dir = "/corpus/frame_delta"
+max_len = 4096
+timeout_seconds = 10
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+idle_eligible = true
+stop_on_crash = true
+
+[[mutation_targets]]
+name = "lune-mux-mutants"
+image = "ghcr.io/lorenzolfm/lune-mutants:main"
+tool = "cargo_mutants"
+package = "lune-mux"
+scope = ["--test-workspace=false", "--jobs", "1", "--exclude", "crates/mux/src/process/macos.rs"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096

@@ -1,0 +1,237 @@
+let
+  lune = builtins.getFlake (toString ../.);
+  inherit (lune.inputs) nixpkgs rust-overlay crane;
+  system = builtins.currentSystem;
+  pkgs = import nixpkgs {
+    inherit system;
+    overlays = [ rust-overlay.overlays.default ];
+  };
+  inherit (pkgs) lib;
+  inherit (lune.packages.${system}.luned) src cargoVendorDir buildInputs;
+  toolchain = pkgs.rust-bin.fromRustupToolchain {
+    inherit ((builtins.fromTOML (builtins.readFile ../rust-toolchain.toml)).toolchain) channel;
+    profile = "minimal";
+  };
+  craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+  manifest = builtins.fromTOML (builtins.readFile ../garimpo.toml);
+  fuzzName = "lune-fuzz";
+  mutantsName = "lune-mutants";
+  mutationArgs =
+    target:
+    lib.escapeShellArgs (
+      [
+        "--package"
+        target.package
+      ]
+      ++ target.scope
+    );
+  limits =
+    target:
+    "--cpus=${toString (target.cpu_millicores / 1000.0)} --memory=${toString target.memory_mib}m";
+  runner =
+    import
+      (builtins.fetchurl {
+        url = "https://raw.githubusercontent.com/lorenzolfm/garimpo/88584c119a18244bf9de45ad6240f6522ed6a849/nix/runner-entrypoint.nix";
+        sha256 = "8d1eee22cd14b60f0bae8c5b60828dacae5495170dae5082eefc3b93c16739fa";
+      })
+      {
+        inherit pkgs;
+        systems = lib.platforms.linux;
+      };
+
+  image =
+    {
+      name,
+      commands,
+      tools ? [ ],
+      env ? [ ],
+      workdir ? "/",
+    }:
+    pkgs.dockerTools.buildLayeredImage {
+      inherit name;
+      tag = "local";
+      contents = [
+        runner.package
+        pkgs.dockerTools.binSh
+        pkgs.dockerTools.fakeNss
+      ];
+      extraCommands = ''
+        mkdir data tmp
+        chmod 1777 tmp
+        ${commands}
+      '';
+      config = {
+        Entrypoint = [ "garimpo-job-run" ];
+        User = "65532:65532";
+        WorkingDir = workdir;
+        Env = [
+          "PATH=${lib.makeBinPath (tools ++ [ runner.package ])}:/bin"
+          "RUST_BACKTRACE=1"
+        ]
+        ++ env;
+        Labels = {
+          "org.opencontainers.image.source" = manifest.project.repo_url;
+          "org.opencontainers.image.revision" = lune.rev or "dirty";
+        };
+      };
+    };
+
+  host = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+  installTarget =
+    target:
+    let
+      inherit (target) name;
+    in
+    assert target.image == "ghcr.io/lorenzolfm/${fuzzName}:main";
+    assert target.binary == "/targets/${name}";
+    assert target.seed_corpus_dir == "/corpus/${name}";
+    ''
+      mkdir -p "$out/corpus/${name}"
+      printf '\x06abc\x00\x01\x19\x03\x0d\x00' > "$out/corpus/${name}/resize"
+      printf '\x0b1\n2\n3\n4\n\x02\x00\x00' > "$out/corpus/${name}/scroll"
+      printf '\x05\e[\x09?2004h\x03\x02\x00' > "$out/corpus/${name}/split"
+      install -Dm755 target/${host}/release/${name} "$out/targets/${name}"
+      remove-references-to -t ${toolchain} -t ${fuzzVendor} "$out/targets/${name}"
+      "$out/targets/${name}" -runs=0 "$out/corpus/${name}"
+    '';
+
+  fuzzVendor = craneLib.vendorCargoDeps {
+    cargoLock = ../fuzz/Cargo.lock;
+    outputHashes = {
+      "git+https://github.com/uzaaft/libghostty-rs?rev=cd4d497e8c698b27054a677ce19d1bd1a1a4d8bf#cd4d497e8c698b27054a677ce19d1bd1a1a4d8bf" =
+        "sha256-VkLyG0Y3V8ugEl2emA7Zpe0StQnwqu8Ay2xMQWr8Kn8=";
+    };
+  };
+  fuzzSrc = lib.fileset.toSource {
+    root = ../fuzz;
+    fileset = lib.fileset.unions [
+      ../fuzz/Cargo.toml
+      ../fuzz/Cargo.lock
+      ../fuzz/fuzz_targets
+    ];
+  };
+  fuzz = craneLib.mkCargoDerivation {
+    inherit src buildInputs;
+    postUnpack = ''
+      cp -r ${fuzzSrc} "$sourceRoot/fuzz"
+    '';
+    pname = "lune-mux-fuzz";
+    version = "0.0.0";
+    cargoVendorDir = fuzzVendor;
+    nativeBuildInputs = [
+      pkgs.protobuf
+      pkgs.pkg-config
+      pkgs.removeReferencesTo
+    ];
+    cargoArtifacts = null;
+    doInstallCargoArtifacts = false;
+    doCheck = false;
+    strictDeps = true;
+    RUSTFLAGS = lib.concatStringsSep " " [
+      "-C passes=sancov-module"
+      "-C llvm-args=-sanitizer-coverage-level=4"
+      "-C llvm-args=-sanitizer-coverage-inline-8bit-counters"
+      "-C llvm-args=-sanitizer-coverage-pc-table"
+      "-C llvm-args=-sanitizer-coverage-trace-compares"
+      "-C debug-assertions=on"
+      "-C overflow-checks=on"
+      "--cfg fuzzing"
+    ];
+    buildPhaseCargoCommand = ''
+      cargo build --manifest-path fuzz/Cargo.toml --release --locked --bins \
+        --target ${host} --target-dir target
+    '';
+    installPhaseCommand = lib.concatMapStrings installTarget manifest.fuzz_targets;
+  };
+
+  tools = [
+    toolchain
+    pkgs.cargo-mutants
+    pkgs.cargo-nextest
+    pkgs.protobuf
+    pkgs.pkg-config
+    pkgs.stdenv.cc
+    pkgs.coreutils
+    pkgs.procps
+    pkgs.bash
+  ];
+  workspace = pkgs.runCommand "lune-mutants-workspace" { nativeBuildInputs = tools; } ''
+    cp -r --no-preserve=mode ${src} "$out"
+    cd "$out"
+    mkdir -p .cargo .config
+    cp ${../.cargo/mutants.toml} .cargo/mutants.toml
+    cp ${../.config/nextest.toml} .config/nextest.toml
+    cp ${cargoVendorDir}/config.toml .cargo/config.toml
+    export HOME="$TMPDIR" CARGO_NET_OFFLINE=true
+    cargo metadata --offline --locked --format-version 1 > /dev/null
+    ${lib.concatMapStrings (
+      target:
+      assert target.image == "ghcr.io/lorenzolfm/${mutantsName}:main";
+      assert target.tool == "cargo_mutants";
+      ''
+        cargo mutants --list ${mutationArgs target} > "$TMPDIR/list"
+        test -s "$TMPDIR/list"
+      ''
+    ) manifest.mutation_targets}
+  '';
+
+  fuzzImage = image {
+    name = fuzzName;
+    commands = ''
+      cp -r ${fuzz}/targets ${fuzz}/corpus .
+    '';
+  };
+
+  mutantsImage = image {
+    name = mutantsName;
+    inherit tools;
+    workdir = "/workspace";
+    commands = ''
+      cp -r --no-preserve=mode ${workspace} workspace
+    '';
+    env = [
+      "CARGO_NET_OFFLINE=true"
+      "CARGO_PROFILE_TEST_DEBUG=0"
+      "CARGO_INCREMENTAL=0"
+      "CARGO_BUILD_JOBS=2"
+      "NEXTEST_TEST_THREADS=2"
+      "PKG_CONFIG_PATH=${lib.makeSearchPath "lib/pkgconfig" buildInputs}"
+      "GARIMPO_CARGO_VENDOR=${cargoVendorDir}"
+    ];
+  };
+
+in
+assert pkgs.stdenv.hostPlatform.isLinux;
+{
+  inherit fuzzImage mutantsImage;
+
+  smoke = pkgs.writeShellApplication {
+    name = "check-garimpo-images";
+    text = ''
+      docker load --input ${fuzzImage}
+      docker load --input ${mutantsImage}
+      options=(
+        --rm --pull never --read-only --network none --cap-drop ALL --init
+        --tmpfs "/data:rw,nosuid,nodev,size=64m,mode=1777"
+        -e HOME=/tmp -e TMPDIR=/tmp -e GARIMPO_PROJECT=${manifest.project.slug}
+        -e GARIMPO_COMMIT_REF=${lune.rev or "0000000"} -e GARIMPO_RUN_ID=smoke
+      )
+      ${lib.concatMapStrings (target: ''
+        docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
+          -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=fuzz -e GARIMPO_TIME_BUDGET_SECONDS=2 \
+          -e GARIMPO_SEED_CORPUS_DIR=${target.seed_corpus_dir} \
+          ${fuzzName}:local ${target.binary} -max_len=${toString target.max_len} -timeout=${toString target.timeout_seconds}
+      '') manifest.fuzz_targets}
+      ${lib.concatMapStrings (target: ''
+        status=0
+        docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,exec,nosuid,nodev,size=2048m \
+          -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=mutation -e GARIMPO_TIME_BUDGET_SECONDS=540 \
+          ${mutantsName}:local cargo mutants ${mutationArgs target} --shard 0/10000 || status=$?
+        case "$status" in
+          0 | 2 | 3) ;;
+          *) exit "$status" ;;
+        esac
+      '') manifest.mutation_targets}
+    '';
+  };
+}
