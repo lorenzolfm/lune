@@ -245,7 +245,7 @@ The full journal also includes each flow's pauses and recoveries.
 `lune start feat/sidebar`, in a clone `wt clone` made:
 
 1. lune reaches luned on `luned.sock`, starting it if need be, and asks its
-   `Watch` which worktrees the projects already hold
+   `WatchChanges` which worktrees the projects already hold
    (`worktrees::holders` in `lune/src/worktrees.rs`).
 2. `lune/src/start.rs` makes the worktree with wt's code, in lune's own process,
    unless one of the branch is there already. It builds a `Change::Join` for it
@@ -263,17 +263,19 @@ The full journal also includes each flow's pauses and recoveries.
 7. Run in a terminal of lune-mux, lune then sends a `Change::Bring`, which
    takes each lune whose focus is on that terminal to the new worktree.
 8. The sidebar of every lune open, and the phone, get the new `Host` on their
-   next `Watch`, and show the new worktree.
+   next `WatchChanges`, and show the new worktree.
 
 ### How state reaches clients
 
-`Watch` sends the whole `Host` each time, never a delta. Each `Host` carries a
-version, luned's pid and a sequence number that core bumps when the `Host`
-changes. A client sends the version it has. core answers at once if it differs,
-which covers a luned that restarted, and otherwise parks the call until the
-`Host` changes. The handler waits on core for 4s at most, and then answers with
-the `Host` as it is. `lune watch --after <pid>:<seq>` is the same call
-from the shell.
+`WatchChanges` sends the whole `Host` when it has changed, never a delta. Each
+`Host` carries a version, luned's pid and a sequence number that core bumps when
+the `Host` changes. A client sends the version it has. core answers at once if
+it differs, which covers a luned that restarted, and otherwise parks the call
+until the `Host` changes. The handler waits on core for 4s at most, and then
+answers that the version is unchanged. `lune watch --changes --after
+<pid>:<seq>` is the same call from the shell. Without `--changes`, it writes out
+the `Host` even when nothing changed. `Watch`, the call before `WatchChanges`,
+is retired: luned answers it as unimplemented.
 
 The frames of a terminal come another way. For one on this machine, lune asks
 luned which terminals the worktree's views are (`Show`) and then reads their
@@ -349,8 +351,8 @@ same user, and its ID is in the `devices` file. Over the tailnet, luned serves
 only what `luned/src/daemon/over_tailnet.rs` lets through, and refuses the rest
 as not served:
 
-- `Watch`, `Waiting` and `Answer`: what the hosts hold, and the agents waiting
-  on you.
+- `WatchChanges`, `Waiting` and `Answer`: what the hosts hold, and the agents
+  waiting on you.
 - `Frames`: a terminal's frames, with keys, pastes and scrolls typed into it,
   but no mouse or focus.
 - `HoldSize`: take over one terminal's size while the phone shows it.
