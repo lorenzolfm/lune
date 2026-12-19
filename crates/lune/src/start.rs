@@ -13,6 +13,7 @@ use luned::journal::{self, Kind, Noted};
 use luned::links::{self, Branch, Link, Of, Pasted, Unready, Wanted, Worked};
 use luned::mux::own::terminal_here;
 use luned::program;
+use luned::tools::{self, Tool};
 
 use crate::agents;
 use crate::flow;
@@ -871,15 +872,19 @@ fn linked(path: &Path, cwd: &Path, plan: LinkedPlan<'_>) -> Result<Started, Stri
 }
 
 fn numbered(number: NonZeroU32, cwd: &Path) -> Result<Link, String> {
-    let mut gh = Command::new("gh");
+    numbered_with("gh", number, cwd)
+}
+
+fn numbered_with(binary: &str, number: NonZeroU32, cwd: &Path) -> Result<Link, String> {
+    let mut gh = Command::new(binary);
     let number = number.to_string();
     gh.current_dir(cwd)
         .args(["issue", "view", &number, "--json", "url", "--jq", ".url"]);
     let ran = program::run(&mut gh, ASKING)
-        .map_err(|error| format!("gh issue view could not be run: {error}"))?;
+        .map_err(|error| tools::unrun(Tool::Gh, "gh issue view", &error))?;
     let said = ran
         .answer()
-        .map_err(|why| format!("gh issue view: {why}"))?;
+        .map_err(|why| tools::gh_failed("gh issue view", &why))?;
     let said = String::from_utf8_lossy(&said);
     let said = said.trim();
     Link::parse(said).ok_or_else(|| format!("gh issue view said {said}, which is no link"))
@@ -1190,6 +1195,33 @@ mod tests {
                 "{harness:?}"
             );
         }
+    }
+
+    #[test]
+    fn numbered_reports_missing_and_unauthenticated_gh_with_recovery_commands() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let number = NonZeroU32::new(42).expect("non-zero");
+        let missing = numbered_with("lune-missing-gh-binary", number, temp.path())
+            .expect_err("missing gh should fail");
+        assert!(missing.contains("gh"), "{missing}");
+        assert!(missing.contains("gh auth login"), "{missing}");
+
+        let fake_gh = temp.path().join("fake-gh");
+        std::fs::write(
+            &fake_gh,
+            "#!/bin/sh\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\nexit 1\n",
+        )
+        .expect("write fake gh");
+        let mut perms = std::fs::metadata(&fake_gh).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_gh, perms).expect("chmod fake gh");
+
+        let unauth = numbered_with(fake_gh.to_str().expect("utf-8 path"), number, temp.path())
+            .expect_err("unauthenticated gh should fail");
+        assert!(unauth.contains("not authenticated"), "{unauth}");
+        assert!(unauth.contains("gh auth login"), "{unauth}");
     }
 
     #[test]

@@ -14098,10 +14098,22 @@ fn row_lines(
             let age = since.map_or_default(|since| age(since, now));
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let room = width.saturating_sub(MACHINE_LEAD + reserve + 1);
-            let word = format!(" · {word}");
             let (text, word) = match machine {
-                Machine::Local => (name.clone(), word),
-                Machine::Remote(_) => (format!("{name}{word}"), String::new()),
+                Machine::Local => {
+                    let word = format!(" · {word}");
+                    let hinted = format!(
+                        "{word} · {} to open",
+                        menu::spelled(Action::Projects, Origin::Sidebar)
+                    );
+                    let hint_fits = cells(name) + cells(&hinted) <= room;
+                    let word = if away.is_none() && hint_fits {
+                        hinted
+                    } else {
+                        word
+                    };
+                    (name.clone(), word)
+                }
+                Machine::Remote(_) => (format!("{name} · {word}"), String::new()),
             };
             let named = room.saturating_sub(cells(&word)).max(room.min(1));
             let shown = cut(&text, named);
@@ -16949,11 +16961,11 @@ mod tests {
             here.remotes = vec![remote("nixos", nixos)];
             sidebar.hear(here);
             let lines = screen(&mut sidebar, false, 80, 9);
-            let rows = [
-                " ▸ \u{f108} MAC · no projects",
-                "",
-                " ▸ \u{f108} NIXOS · no projects",
-            ];
+            let local_empty = format!(
+                " ▸ \u{f108} MAC · no projects · {} to open",
+                menu::spelled(Action::Projects, Origin::Sidebar)
+            );
+            let rows = [local_empty.as_str(), "", " ▸ \u{f108} NIXOS · no projects"];
             assert_eq!(lines[2..5], rows);
             assert!(!lines.iter().any(|line| line.contains(why)), "{lines:#?}");
             let refused = |on: &str| (Level::Error, format!("{on}'s projects: {why}"));
@@ -32545,6 +32557,26 @@ mod tests {
             !matches!(sidebar.state().modes.mode(), Mode::Reorder(_)),
             "promoting a selected view to orchestrator exits reorder mode"
         );
+    }
+
+    #[test]
+    fn an_empty_local_machine_row_hints_how_to_open_a_project_only_where_the_hint_fits_whole() {
+        let mut sidebar = fresh();
+        sidebar.hear(host(Vec::new(), Vec::new()));
+        assert!(sidebar.knows_of_no_projects());
+
+        let bare = format!(" ▸ \u{f108} MAC · {NO_PROJECTS}");
+        let shortcut = menu::spelled(Action::Projects, Origin::Sidebar);
+        let hinted = format!("{bare} · {shortcut} to open");
+        let (margin, border) = (1, 1);
+        let fits = u16::try_from(cells(&hinted) + margin + border).expect("a row fits a u16");
+        let mut row = |width: u16| screen(&mut sidebar, false, width, 8)[HEADER].clone();
+        assert_eq!(row(fits), hinted);
+        assert_eq!(row(fits - 1), bare, "no hint is cut");
+        assert_eq!(row(80), hinted);
+        let narrowest = row(NARROWEST);
+        assert!(cells(&narrowest) <= usize::from(NARROWEST), "{narrowest:?}");
+        assert!(!narrowest.contains(&shortcut), "{narrowest:?}");
     }
 
     #[test]
