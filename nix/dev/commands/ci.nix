@@ -50,8 +50,8 @@
       fi
     }
 
-    fields=number,state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository
-    shape='[.number, .state, .headRefOid, .headRefName, .baseRefName, .mergeable, .isCrossRepository] | @tsv'
+    fields=number,state,headRefOid,headRefName,baseRefName,mergeable,isCrossRepository,isDraft
+    shape='[.number, .state, .headRefOid, .headRefName, .baseRefName, .mergeable, .isCrossRepository, .isDraft] | @tsv'
 
     branch="$(git symbolic-ref -q HEAD)" || branch=""
     branch="''${branch#refs/heads/}"
@@ -81,8 +81,9 @@
 
     state=OPEN
     base=main
+    draft=false
     if [ -n "$pr" ]; then
-      IFS=$'\t' read -r number state head name base mergeable fork <<<"$pr"
+      IFS=$'\t' read -r number state head name base mergeable fork draft <<<"$pr"
       echo "PR #$number, $name, $state"
       here=""
       if [ -z "''${1:-}" ]; then
@@ -103,6 +104,10 @@
       if [ "$state" = OPEN ] && [ "$mergeable" = CONFLICTING ]; then
         line head "conflicts with $base"
         reasons+=("it conflicts with $base")
+      fi
+      if [ "$state" = OPEN ] && [ "$draft" = true ]; then
+        line head "a draft, so the platform jobs are skipped"
+        reasons+=("it is a draft")
       fi
     else
       head="$(git rev-parse HEAD)"
@@ -141,7 +146,7 @@
       report_run "$event" "$progress" "$conclusion" "$url"
     fi
     if [ -n "$pr" ] && [ "$state" = OPEN ]; then
-      if [ "$fork" = false ] && [ -z "$garimpo" ]; then
+      if [ -z "$garimpo" ]; then
         line run "none for garimpo / all"
         reasons+=("no matching garimpo / all check for this head")
       fi

@@ -361,14 +361,14 @@ plus the `ios` simulator build on `xcode-27` when iOS inputs change on
 in-repository pull requests, summarized by `platforms`. For a contribution
 from a fork, a maintainer needs to review the changes, push them to a branch
 in this repository, and open a pull request from that branch so Garimpo and
-the self-hosted `xcode-27` runner can run. Draft pull requests skip the
-platform jobs until marked ready for review; marking a draft ready triggers
-the GitHub Actions run automatically, while for Garimpo, if `garimpo / all`
-is missing after marking ready, push another commit or close and reopen the
-pull request. Docs-only pull requests skip `daemon` and `ios` and pass
-`platforms` immediately. Merging to `main` requires passing `garimpo / all`
-and `platforms`. Pushes to `main` also run the full lint suite and build the
-release packages.
+the `ios` job can run. Draft pull requests skip the platform jobs and report
+`platforms (draft)` instead of `platforms` until marked ready for review;
+marking a draft ready triggers the GitHub Actions run automatically, while for
+Garimpo, if `garimpo / all` is missing after marking ready, push another commit
+or close and reopen the pull request. Docs-only pull requests skip `daemon` and
+`ios` and pass `platforms` immediately. Merging to `main` requires passing
+`garimpo / all` and `platforms`. Pushes to `main` also run the full lint suite
+and build the release packages.
 
 ```sh
 nix develop          # the pinned toolchain, `dev`, and automatic pre-commit hooks

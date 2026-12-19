@@ -1052,7 +1052,7 @@ jobs:
       && (github.event_name == 'push'
       || (github.event_name == 'pull_request'
       && !github.event.pull_request.draft
-      && !github.event.pull_request.head.repo.fork)) }}
+      && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: xcode-27
     timeout-minutes: &ios-timeout 40
     permissions:
@@ -1186,6 +1186,7 @@ jobs:
           retention-days: 7
 
   platforms:
+    name: ${{ github.event.pull_request.draft && 'platforms (draft)' || 'platforms' }}
     needs: [code, daemon, ios]
     if: ${{ !cancelled() && always() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
@@ -1199,7 +1200,7 @@ jobs:
           DAEMON: ${{ needs.daemon.result }}
           IOS: ${{ needs.ios.result }}
           DRAFT: ${{ github.event.pull_request.draft }}
-          FORK: ${{ github.event.pull_request.head.repo.fork }}
+          IN_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
           echo "code: $CODE"
@@ -1213,7 +1214,7 @@ jobs:
           else
             [[ $DAEMON == success || $DAEMON == skipped ]]
           fi
-          if [[ $DRAFT != true && $FORK != true && $kind == code && $ios_needed == true ]]; then
+          if [[ $DRAFT != true && $IN_REPOSITORY == true && $kind == code && $ios_needed == true ]]; then
             [[ $IOS == success ]]
           else
             [[ $IOS == success || $IOS == skipped ]]
