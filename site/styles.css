@@ -5,6 +5,7 @@
   --surface-raised: #222235;
   --hairline: rgba(255, 255, 255, 0.08);
   --hairline-strong: rgba(255, 255, 255, 0.15);
+  --control-border: rgba(255, 255, 255, 0.36);
   --text: #f4f4f8;
   --text-secondary: #b4b4c6;
   --text-muted: #8a8aa3;
@@ -36,6 +37,7 @@
     --surface-raised: #d4d0e6;
     --hairline: rgba(28, 27, 41, 0.12);
     --hairline-strong: rgba(28, 27, 41, 0.22);
+    --control-border: rgba(28, 27, 41, 0.50);
     --text: #1c1b29;
     --text-secondary: #46435e;
     --text-muted: #5f5b7a;
@@ -63,6 +65,7 @@
     --surface-raised: #2e2b47;
     --hairline: rgba(174, 170, 203, 0.35);
     --hairline-strong: rgba(174, 170, 203, 0.55);
+    --control-border: rgba(174, 170, 203, 0.65);
     --text: #ffffff;
     --text-secondary: #dedbe8;
     --text-muted: #aeaacb;
@@ -90,6 +93,7 @@
     --surface-raised: #dcd9ed;
     --hairline: rgba(9, 8, 18, 0.25);
     --hairline-strong: rgba(9, 8, 18, 0.42);
+    --control-border: rgba(9, 8, 18, 0.54);
     --text: #090812;
     --text-secondary: #262438;
     --text-muted: #4b4764;
@@ -328,7 +332,7 @@ a {
   gap: 16px;
   max-width: 100%;
   background-color: var(--ink-elevated);
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-md);
   padding: 6px 6px 6px 16px;
 }
@@ -426,7 +430,7 @@ a {
   height: 6px;
   border-radius: 50%;
   background-color: transparent;
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--control-border);
   flex-shrink: 0;
   transition: background-color 160ms ease, border-color 160ms ease, transform 160ms ease;
 }
@@ -719,7 +723,7 @@ a {
 .mode-tab {
   min-height: 38px;
   padding: 8px 16px;
-  border: 1px solid var(--hairline-strong);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
   background-color: transparent;
   color: var(--text-secondary);
@@ -1038,6 +1042,7 @@ a {
 @media (forced-colors: active) {
   .install-bar,
   .btn-primary,
+  .chapter-dot,
   .mode-tab,
   .stage-surface,
   .modes-showcase,

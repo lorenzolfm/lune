@@ -286,22 +286,23 @@ private struct AgentStatusHeader: View {
     var body: some View {
         if let agent {
             Section {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                     AdaptiveRowHeader {
-                        HStack(spacing: 6) {
+                        HStack(spacing: Palette.Spacing.inline) {
                             StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                                 .accessibilityHidden(agent.mark.words == agent.status.words)
                             Text(agent.status.words)
+                                .font(Palette.Typography.rowSubtitle)
                                 .foregroundStyle(Palette.status(waits: agent.waits))
                         }
                     } trailing: {
                         Label(agent.machine, systemImage: "desktopcomputer")
-                            .font(.footnote)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.mute)
                     }
                     if let placed = agent.placed {
                         ProjectLabel(project: placed.project, worktree: placed.worktreeName)
-                            .font(.footnote)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.mute)
                     }
                 }
@@ -335,13 +336,13 @@ private struct AgentScreenCard: View {
                 }
                 if wrapScreen {
                     Text(screen)
-                        .font(.system(.footnote, design: .monospaced))
+                        .font(Palette.Typography.monoLog)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView(.horizontal) {
                         Text(screen)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(Palette.Typography.monoLog)
                             .textSelection(.enabled)
                             .fixedSize()
                     }
