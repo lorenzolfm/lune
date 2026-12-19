@@ -146,7 +146,7 @@
       if [ -n "$run" ]; then
         IFS=$'\t' read -r id progress conclusion url <<<"$run"
         report_run "the release build" "$progress" "$conclusion" "$url"
-      elif [ "$branch" = main ]; then
+      elif [ "$ref" = refs/heads/main ]; then
         line run "none for the release build"
         reasons+=("no release build for this head")
       fi
