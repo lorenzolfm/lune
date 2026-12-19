@@ -34,6 +34,9 @@ pub enum ActionKind {
     WakeView,
     ResolveNeed,
     StartOrchestrator,
+    ListOvernightQueue,
+    RemoveOvernightOrder,
+    ClearOvernightOrders,
 }
 
 impl ActionKind {
@@ -55,6 +58,9 @@ impl ActionKind {
             ActionKind::WakeView => "wake the view",
             ActionKind::ResolveNeed => "mark the need done",
             ActionKind::StartOrchestrator => "start the orchestrator",
+            ActionKind::ListOvernightQueue => "list the overnight queue",
+            ActionKind::RemoveOvernightOrder => "remove the overnight order",
+            ActionKind::ClearOvernightOrders => "clear the overnight orders",
         }
     }
 }
@@ -410,6 +416,13 @@ mod tests {
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::WakeView)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ResolveNeed)),
             CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::StartOrchestrator)),
+            CatalogEntry::Service(ServiceState::RequestFailed(ActionKind::ListOvernightQueue)),
+            CatalogEntry::Service(ServiceState::RequestFailed(
+                ActionKind::RemoveOvernightOrder,
+            )),
+            CatalogEntry::Service(ServiceState::RequestFailed(
+                ActionKind::ClearOvernightOrders,
+            )),
             CatalogEntry::Service(ServiceState::RequestUnconfirmed(ActionKind::Rename)),
             CatalogEntry::Service(ServiceState::ProjectUnavailable),
             CatalogEntry::Service(ServiceState::AgentUnavailable),

@@ -6,7 +6,8 @@ use crate::api::{
     self, ask_response, list_work_response, make_worktree_response, waiting_response,
 };
 use lune_protocol::github::{
-    IssueNumber as WireIssueNumber, Mergeability as WireMergeability, PullNumber as WirePullNumber,
+    GitHubIssuePage, IssueNumber as WireIssueNumber, Mergeability as WireMergeability,
+    PullNumber as WirePullNumber,
 };
 use lune_protocol::talk::BriefError;
 use lune_protocol::work::{LABELS_MAX, LISTED_MAX, WorkField, check_full, check_name, check_title};
@@ -398,6 +399,100 @@ impl TalkBrief {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OvernightOrderState {
+    Queued,
+    Held { why: String },
+    Starting,
+    Left { why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightOrder {
+    pub issue_url: String,
+    pub repository: String,
+    pub issue_number: u32,
+    pub night: String,
+    pub state: OvernightOrderState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightQueueLimits {
+    pub from: String,
+    pub until: String,
+    pub free_gib: u32,
+    pub per_build_gib: u32,
+    pub min_percent: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OvernightAdmission {
+    Open { limits: OvernightQueueLimits },
+    Stopped { why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightQueue {
+    pub orders: Vec<OvernightOrder>,
+    pub admission: OvernightAdmission,
+    pub notices: Vec<String>,
+}
+
+impl OvernightOrder {
+    fn of(said: api::OvernightOrder) -> Result<OvernightOrder, Unanswered> {
+        use api::overnight_order::State;
+        let issue = GitHubIssuePage::parse(&said.issue_url)
+            .map_err(|why| Unanswered::unread(format!("an overnight order's issue: {why}")))?;
+        let state = said
+            .state
+            .ok_or_else(|| Unanswered::unread("an overnight order with no known state"))?;
+        Ok(OvernightOrder {
+            issue_url: issue.url().to_owned(),
+            repository: issue.repository().to_string(),
+            issue_number: issue.number().get().get(),
+            night: said.night,
+            state: match state {
+                State::Queued(()) => OvernightOrderState::Queued,
+                State::Held(why) => OvernightOrderState::Held { why },
+                State::Starting(()) => OvernightOrderState::Starting,
+                State::Left(why) => OvernightOrderState::Left { why },
+            },
+        })
+    }
+}
+
+impl OvernightQueue {
+    pub(crate) fn of(
+        said: Option<api::ListOvernightQueueResponse>,
+    ) -> Result<OvernightQueue, Unanswered> {
+        use api::list_overnight_queue_response::Admission;
+        let said = said.ok_or_else(|| Unanswered::unread("no overnight queue"))?;
+        let admission = said
+            .admission
+            .ok_or_else(|| Unanswered::unread("an overnight queue with no limits"))?;
+        Ok(OvernightQueue {
+            orders: said
+                .orders
+                .into_iter()
+                .map(OvernightOrder::of)
+                .collect::<Result<_, _>>()?,
+            admission: match admission {
+                Admission::Limits(limits) => OvernightAdmission::Open {
+                    limits: OvernightQueueLimits {
+                        from: limits.from,
+                        until: limits.until,
+                        free_gib: limits.free_gib,
+                        per_build_gib: limits.per_build_gib,
+                        min_percent: limits.min_percent,
+                    },
+                },
+                Admission::Stopped(why) => OvernightAdmission::Stopped { why },
+            },
+            notices: said.notices,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +649,77 @@ mod tests {
         });
         assert_eq!(failed.error.as_deref(), Some("failure"));
         assert_eq!(failed.brief.as_deref(), Some("previous brief"));
+    }
+
+    fn overnight_order(state: Option<api::overnight_order::State>) -> api::OvernightOrder {
+        api::OvernightOrder {
+            repo: "/tmp/repo".to_owned(),
+            issue_url: "https://github.com/o/r/issues/7".to_owned(),
+            night: "2026-06-01".to_owned(),
+            state,
+        }
+    }
+
+    #[test]
+    fn overnight_queue_maps_states_limits_and_notices() {
+        use api::list_overnight_queue_response::Admission;
+        use api::overnight_order::State;
+        let said = api::ListOvernightQueueResponse {
+            orders: vec![
+                overnight_order(Some(State::Held("waiting for quota".to_owned()))),
+                overnight_order(Some(State::Starting(()))),
+            ],
+            admission: Some(Admission::Limits(api::OvernightQueueLimits {
+                from: "22:00".to_owned(),
+                until: "07:00".to_owned(),
+                free_gib: 10,
+                per_build_gib: 20,
+                min_percent: 25,
+            })),
+            notices: vec!["brief_at ignored".to_owned()],
+        };
+        let mapped = OvernightQueue::of(Some(said.clone())).unwrap();
+        assert_eq!(mapped.orders.len(), 2);
+        assert_eq!(
+            mapped.orders[0].state,
+            OvernightOrderState::Held {
+                why: "waiting for quota".to_owned()
+            }
+        );
+        assert_eq!(mapped.orders[0].repository, "o/r");
+        assert_eq!(mapped.orders[0].issue_number, 7);
+        assert_eq!(mapped.orders[1].state, OvernightOrderState::Starting);
+        let OvernightAdmission::Open { limits } = &mapped.admission else {
+            panic!("the queue is open");
+        };
+        assert_eq!(limits.per_build_gib, 20);
+        assert_eq!(mapped.notices, ["brief_at ignored"]);
+
+        let stopped = OvernightQueue::of(Some(api::ListOvernightQueueResponse {
+            admission: Some(Admission::Stopped("bad settings".to_owned())),
+            ..said.clone()
+        }));
+        assert_eq!(
+            stopped.unwrap().admission,
+            OvernightAdmission::Stopped {
+                why: "bad settings".to_owned()
+            }
+        );
+
+        assert!(OvernightQueue::of(None).is_err());
+        assert!(
+            OvernightQueue::of(Some(api::ListOvernightQueueResponse {
+                admission: None,
+                ..said.clone()
+            }))
+            .is_err()
+        );
+        assert!(
+            OvernightQueue::of(Some(api::ListOvernightQueueResponse {
+                orders: vec![overnight_order(None)],
+                ..said
+            }))
+            .is_err()
+        );
     }
 }

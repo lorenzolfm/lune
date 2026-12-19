@@ -71,8 +71,9 @@ lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
 lune talk queue
-lune talk queue add --repo <absolute-main-worktree> <number>...
-lune talk queue remove <issue-url>
+lune talk queue add [--repo <worktree>] <number>...
+lune talk queue remove <issue>...
+lune talk queue prune
 lune talk --open
 lune talk --new
 lune talk --answered
@@ -264,11 +265,14 @@ lune update [--mux]
   Talk's agent to answer for listening. Don't run either yourself.
 - `talk queue` lists overnight ship orders on this machine and the local
   window for starting them. On the user's request, `add` queues GitHub
-  issue numbers in a clone for tonight. It needs a running luned.
+  issue numbers for tonight in the clone `--repo` names, or without it in
+  the repository of the current folder. It needs a running luned.
   Talk checks both quota windows and free disk before starting a flow.
-  `remove` cancels a pending order or clears one left for review. It leaves
-  running flows alone. Read `lune journal --kind talk_queue --json` for
-  decisions and the full journal for the resulting flows.
+  `remove` takes issue URLs, or numbers in the current repository, and cancels
+  pending orders or clears ones left for review. `prune` clears every order
+  left for review. Both leave running flows alone. Read
+  `lune journal --kind talk_queue --json` for decisions and the full journal
+  for the resulting flows.
 - `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
   in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
   in its own state folder (`--harness` picks the harness; without it, the one it ran
