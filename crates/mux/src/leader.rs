@@ -265,7 +265,7 @@ mod tests {
         let terminal = TerminalId::next(&mut None);
         let (leader, exits) = Leader::waited(terminal, led, &leaders, || {}).unwrap();
         let model = Shared::new(());
-        let held = model.lock();
+        let held = model.write();
         drop(leader);
         drop(held);
         reaped(&leaders);

@@ -3264,7 +3264,8 @@ fn draw_unified_single_row(
                 new_line,
                 at,
             } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     format_line_number(*old_line),
                     format_line_number(*new_line),
@@ -3273,12 +3274,13 @@ fn draw_unified_single_row(
                     row_bg(Color::Reset, is_cursor, is_selected),
                     None,
                     line.text.as_str(),
-                    line.syntax.as_slice(),
+                    at.syntax(patch),
                     &[][..],
                 )
             }
             UnifiedRow::Deleted { old_line, at } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     format_line_number(*old_line),
                     blank_line_number(),
@@ -3287,12 +3289,13 @@ fn draw_unified_single_row(
                     row_bg(DEL_BG, is_cursor, is_selected),
                     Some(DEL_EMPH_BG),
                     line.text.as_str(),
-                    line.syntax.as_slice(),
-                    line.emphasis.as_slice(),
+                    at.syntax(patch),
+                    at.emphasis(patch),
                 )
             }
             UnifiedRow::Added { new_line, at } => {
-                let line = at.get(viewer.patch());
+                let patch = viewer.patch();
+                let line = at.get(patch);
                 (
                     blank_line_number(),
                     format_line_number(*new_line),
@@ -3301,8 +3304,8 @@ fn draw_unified_single_row(
                     row_bg(ADD_BG, is_cursor, is_selected),
                     Some(ADD_EMPH_BG),
                     line.text.as_str(),
-                    line.syntax.as_slice(),
-                    line.emphasis.as_slice(),
+                    at.syntax(patch),
+                    at.emphasis(patch),
                 )
             }
         };
@@ -3839,13 +3842,14 @@ fn draw_left_row(
                 is_cursor,
                 is_selected,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
-                &entry.emphasis,
+                at.syntax(patch),
+                at.emphasis(patch),
                 base_bg,
                 Some(DEL_EMPH_BG),
                 search,
@@ -3863,12 +3867,13 @@ fn draw_left_row(
                 is_cursor,
                 is_selected,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
+                at.syntax(patch),
                 &[],
                 base_bg,
                 None,
@@ -3922,13 +3927,14 @@ fn draw_right_row(
                 is_cursor,
                 is_selected,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
-                &entry.emphasis,
+                at.syntax(patch),
+                at.emphasis(patch),
                 base_bg,
                 Some(ADD_EMPH_BG),
                 search,
@@ -3946,12 +3952,13 @@ fn draw_right_row(
                 is_cursor,
                 is_selected,
             );
-            let entry = at.get(viewer.patch());
+            let patch = viewer.patch();
+            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
                 &entry.text,
-                &entry.syntax,
+                at.syntax(patch),
                 &[],
                 base_bg,
                 None,
@@ -4284,6 +4291,51 @@ diff --git a/src/lib.rs b/src/lib.rs
                 assert_eq!(highlighted, "letlet");
                 pane.key(&KeyEvent::from(key));
             }
+        }
+    }
+
+    #[test]
+    fn both_layouts_draw_syntax_and_word_emphasis_and_decorate_only_visible_lines() {
+        let mut patch = SAMPLE.to_owned();
+        patch.push_str("@@ -100,200 +100,200 @@\n");
+        for _ in 0..200 {
+            patch.push_str(" let hidden = 1;\n");
+        }
+        for width in [160, 60] {
+            let loaded = loaded_diff(&patch);
+            let mut pane = ReviewPane::loading();
+            assert!(pane.loaded(Ok(Arc::clone(&loaded)), rev(1)));
+            let area = Rect::new(0, 0, width, 12);
+            let mut buffer = Buffer::empty(area);
+            pane.draw(&mut buffer, area, true, None);
+
+            let drawn = |symbol: &str, fg: Color, bg: Color| {
+                area.positions().any(|position| {
+                    let cell = &buffer[position];
+                    cell.symbol() == symbol && cell.fg == fg && cell.bg == bg
+                })
+            };
+            let number = role_color(SyntaxRole::Number);
+            let keyword = role_color(SyntaxRole::Keyword);
+            assert!(drawn("1", number, DEL_EMPH_BG), "deleted at width {width}");
+            assert!(drawn("2", number, ADD_EMPH_BG), "added at width {width}");
+            assert!(drawn("l", keyword, DEL_BG), "deleted at width {width}");
+            assert!(drawn("l", keyword, ADD_BG), "added at width {width}");
+            assert!(
+                area.positions()
+                    .any(|position| buffer[position].symbol() == "f"
+                        && buffer[position].fg == keyword),
+                "context at width {width}"
+            );
+
+            let hunks = loaded.patch().files[0].hunks();
+            let lune_diff::Block::Context(lines) = &hunks[1].blocks[0] else {
+                panic!("the second hunk is context");
+            };
+            assert!(
+                !lines[199].is_syntax_cached(),
+                "off-screen at width {width}"
+            );
         }
     }
 
