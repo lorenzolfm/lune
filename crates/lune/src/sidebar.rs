@@ -12868,7 +12868,7 @@ impl SidebarState {
         if self.has_keys() {
             Style::new().fg(ACCENT)
         } else {
-            Style::new().fg(moonlight::LIFTED)
+            Style::new().fg(moonlight::RULE)
         }
     }
 
@@ -16866,7 +16866,7 @@ mod tests {
         let accent = ("│".to_owned(), ACCENT, Color::Reset, Modifier::empty());
         let dim = (
             "│".to_owned(),
-            moonlight::LIFTED,
+            moonlight::RULE,
             Color::Reset,
             Modifier::empty(),
         );
@@ -16879,6 +16879,7 @@ mod tests {
         sidebar.place_rows(area);
         sidebar.draw_rows(&mut lent, area, test_wall());
         assert_eq!(edge(&lent), vec![dim.clone(); 10]);
+        moonlight::assert_buffer_contrast(&lent, "sidebar without the keys");
         assert_eq!(
             edge(&drawn(&mut sidebar, false, COLUMNS, 10)),
             vec![dim.clone(); 10]

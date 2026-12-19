@@ -296,11 +296,7 @@ private struct ChatTranscript: View {
                             .padding(.vertical, 6)
                             .touchTarget()
                             .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-                            .overlay {
-                                if selected {
-                                    RoundedRectangle(cornerRadius: 16).stroke(Palette.accent)
-                                }
-                            }
+                            .controlBorder(cornerRadius: 16, selected: selected)
                         }
                         .buttonStyle(.plain)
                         .accessibilitySelected(selected)

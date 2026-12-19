@@ -47,7 +47,12 @@ enum Palette {
     static let cyan = adapting(\.cyan)
     static let peach = adapting(\.peach)
     static let mute = adapting(\.mute)
+    static let rule = adapting(\.rule)
+    static let edge = adapting(\.edge)
     static let accent = adapting(\.accent)
+    static let fillAccent = adapting(\.fillAccent)
+    static let fillBlue = adapting(\.fillBlue)
+    static let border = adapting(\.border)
 
     static func hue(_ hue: MoonlightHue) -> Color {
         switch hue {
@@ -85,6 +90,17 @@ struct MoonList<Content: View>: View {
     }
 }
 
+private struct ProminentAction: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderedProminent)
+            .tint(isEnabled ? Palette.fillAccent : Palette.accent)
+            .foregroundStyle(isEnabled ? Color.white : Palette.text)
+    }
+}
+
 extension View {
     func moonlit() -> some View {
         frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -95,6 +111,20 @@ extension View {
     func touchTarget() -> some View {
         frame(minWidth: Palette.Spacing.touchTarget, minHeight: Palette.Spacing.touchTarget)
             .contentShape(Rectangle())
+    }
+
+    func prominentAction() -> some View {
+        modifier(ProminentAction())
+    }
+
+    func controlBorder(cornerRadius: CGFloat, selected: Bool) -> some View {
+        overlay {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    selected ? Palette.accent : Palette.border,
+                    lineWidth: selected ? 1.5 : 1
+                )
+        }
     }
 }
 

@@ -19,6 +19,30 @@ struct NewDot: View {
     }
 }
 
+struct StatusPill: View {
+    let text: String
+    let hue: MoonlightHue
+
+    init(_ text: String, hue: MoonlightHue) {
+        precondition(!text.isEmpty, "status pill text must not be empty")
+        self.text = text
+        self.hue = hue
+    }
+
+    var body: some View {
+        let tint = Palette.hue(hue)
+        let foreground = hue == .mute ? Palette.text : tint
+        Text(text)
+            .font(Palette.Typography.badge)
+            .monospacedDigit()
+            .textCase(nil)
+            .padding(.horizontal, Palette.Spacing.chipHorizontal)
+            .padding(.vertical, Palette.Spacing.chipVertical)
+            .foregroundStyle(foreground)
+            .background(tint.opacity(0.16), in: Capsule())
+    }
+}
+
 struct FlowBadge: View {
     let flow: Flow
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
@@ -45,13 +69,7 @@ struct FlowBadge: View {
                     .foregroundStyle(Palette.text)
                     .accessibilityLabel(next.program)
             }
-            Text(flow.badge)
-                .font(Palette.Typography.badge)
-                .textCase(nil)
-                .padding(.horizontal, Palette.Spacing.chipHorizontal)
-                .padding(.vertical, Palette.Spacing.chipVertical)
-                .foregroundStyle(Palette.flow(flow.state))
-                .background(Palette.flow(flow.state).opacity(0.16), in: Capsule())
+            StatusPill(flow.badge, hue: flowHue(state: flow.state))
         }
         .accessibilityElement(children: .combine)
     }

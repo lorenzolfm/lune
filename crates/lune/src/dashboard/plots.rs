@@ -63,8 +63,8 @@ pub fn text() -> Style {
 }
 
 #[must_use]
-pub fn lifted() -> Style {
-    Style::new().fg(moonlight::LIFTED)
+pub fn rule() -> Style {
+    Style::new().fg(moonlight::RULE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,14 +181,14 @@ pub fn meter(used: UsedPermille, cells: usize) -> Vec<Seg> {
     let filled = ((usize::from(used.get()) * cells + 500) / 1000).min(cells);
     let empty = cells - filled;
     let mut segs = Vec::with_capacity(4);
-    segs.push(Seg::new("▕", lifted()));
+    segs.push(Seg::new("▕", rule()));
     if filled > 0 {
         segs.push(Seg::new("█".repeat(filled), Style::new().fg(fill_colour)));
     }
     if empty > 0 {
-        segs.push(Seg::new("░".repeat(empty), lifted()));
+        segs.push(Seg::new("░".repeat(empty), rule()));
     }
-    segs.push(Seg::new("▏", lifted()));
+    segs.push(Seg::new("▏", rule()));
     debug_assert_eq!(
         segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
         cells + 2
@@ -203,7 +203,7 @@ pub fn quota_meter(used: UsedPermille, pace: Option<Pace>, cells: usize) -> Vec<
     let filled = ((usize::from(used.get()) * cells + 500) / 1000).min(cells);
     let marker = pace.map(|pace| pace.column(cells));
     let mut segs = Vec::with_capacity(6);
-    segs.push(Seg::new("▕", lifted()));
+    segs.push(Seg::new("▕", rule()));
     let mut run = String::new();
     let mut run_style: Option<Style> = None;
     for col in 0..cells {
@@ -212,7 +212,7 @@ pub fn quota_meter(used: UsedPermille, pace: Option<Pace>, cells: usize) -> Vec<
         } else if col < filled {
             ('█', Style::new().fg(fill_colour))
         } else {
-            ('░', lifted())
+            ('░', rule())
         };
         if run_style == Some(style) {
             run.push(ch);
@@ -226,7 +226,7 @@ pub fn quota_meter(used: UsedPermille, pace: Option<Pace>, cells: usize) -> Vec<
     if let Some(prev) = run_style {
         segs.push(Seg::new(run, prev));
     }
-    segs.push(Seg::new("▏", lifted()));
+    segs.push(Seg::new("▏", rule()));
     debug_assert_eq!(
         segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
         cells + 2
@@ -253,14 +253,14 @@ pub fn spend_bar(cost: u64, max: u64, cells: usize) -> Vec<Seg> {
     };
     let empty = cells - filled;
     let mut segs = Vec::with_capacity(4);
-    segs.push(Seg::new("▕", lifted()));
+    segs.push(Seg::new("▕", rule()));
     if filled > 0 {
         segs.push(Seg::new("█".repeat(filled), mute()));
     }
     if empty > 0 {
-        segs.push(Seg::new(" ".repeat(empty), lifted()));
+        segs.push(Seg::new(" ".repeat(empty), rule()));
     }
-    segs.push(Seg::new("▏", lifted()));
+    segs.push(Seg::new("▏", rule()));
     debug_assert_eq!(
         segs.iter().map(|seg| seg.text.width()).sum::<usize>(),
         cells + 2
