@@ -39,6 +39,8 @@ const LEFT: &str = "\x1b[104;5u";
 
 const RIGHT: &str = "\x1b[108;5u";
 
+const WINDOW: &str = "\x1b[119;5u";
+
 const GROW: &str = "\x1b[61;3u";
 
 const SHRINK: &str = "\x1b[45;3u";
@@ -667,6 +669,47 @@ fn ctrl_h_and_ctrl_l_move_between_views_and_alt_equals_and_minus_resize_the_focu
     window.send("i");
     eventually("i returns the cursor to the left view", || {
         (side(&window, split) == Some(Side::Left)).then_some(())
+    });
+}
+
+#[test]
+fn ctrl_w_splits_stretches_zooms_and_swaps_the_focused_pane() {
+    let owned = Owned::new();
+    let dir = work_in(&owned, "work");
+    let mut window = Window::open(&owned.host, &dir, &[]);
+    eventually("lune shows work", || shown(&owned, &dir.path));
+    window.seated("work/main");
+    window.send(&format!("{NORMAL}{RIGHT}{WINDOW}v"));
+    let split = eventually("Ctrl w v opens a pane to the right", || seam(&window));
+    window.send("i");
+    eventually("the pane opened is focused", || {
+        (side(&window, split) == Some(Side::Right)).then_some(())
+    });
+    window.send(&format!("{NORMAL}{RIGHT}{WINDOW}>"));
+    let wider = eventually("Ctrl w > widens the last pane", || {
+        seam(&window).filter(|at| *at < split)
+    });
+    window.send(&format!("{WINDOW}<"));
+    eventually("Ctrl w < narrows the last pane", || {
+        seam(&window).filter(|at| *at > wider)
+    });
+    window.send(&format!("{WINDOW}z"));
+    eventually("Ctrl w z fills the tab with the pane", || {
+        (seam(&window).is_none() && window.shows(" ZOOM ╮")).then_some(())
+    });
+    window.send(&format!("{WINDOW}z"));
+    eventually("Ctrl w z again tiles the panes", || {
+        (seam(&window).is_some() && !window.shows(" ZOOM ╮")).then_some(())
+    });
+    window.send(&format!("{WINDOW}Hi"));
+    eventually("Ctrl w H swaps the pane to the left, still focused", || {
+        (side(&window, split) == Some(Side::Left)).then_some(())
+    });
+    window.send(&format!("{NORMAL}{RIGHT}{WINDOW}s"));
+    eventually("Ctrl w s opens a pane below", || {
+        let tops = tops(&window);
+        let below = tops.iter().filter(|(row, _)| *row > tops[0].0);
+        (tops.len() == 3 && below.count() == 1).then_some(())
     });
 }
 

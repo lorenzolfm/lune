@@ -355,6 +355,9 @@ and `Space l d`. When they ask you for one, tell them which:
   they are on, and **Terminal** => "Tab" (`t t`) opens one in a new tab after
   the current one (each tab holds its own panes; `g t` and `g T` in Normal on a
   view step through the tabs, and `Ctrl w h/j/k/l` stays inside the tab);
+  "Split right" (`t v`) and "Split down" (`t x`) pick the side of the split;
+  **Layout** => "Zoom pane" (`l z`) fills the tab with the focused pane, or
+  puts it back;
   **Terminal** => "Revive" (`Super T`, or `t u`) reopens the most recently
   closed terminal; **Terminal** => "Unread" (`t m`) marks or clears the unread
   dot on the focused terminal; **Terminal** => "Close" (`t d`), **Worktree** =>

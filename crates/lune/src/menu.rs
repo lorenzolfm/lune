@@ -15,11 +15,11 @@ use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
-use luned::Destination;
 use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
+use luned::{Destination, Towards};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -2741,6 +2741,12 @@ impl Context {
     fn offer(&self, action: Action) -> Option<Offer<'_>> {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
+            Action::SplitRight => {
+                Offer::OpenTerminal(self.open_place()?, Placing::SplitTowards(Towards::Right))
+            }
+            Action::SplitDown => {
+                Offer::OpenTerminal(self.open_place()?, Placing::SplitTowards(Towards::Down))
+            }
             Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
             Action::CloseTerminal => {
                 Offer::CloseView(self.project_row()?.listed(), self.focus.close_target()?)
@@ -3073,6 +3079,19 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
+            Action::ZoomPane
+            | Action::SwapLeft
+            | Action::SwapDown
+            | Action::SwapUp
+            | Action::SwapRight
+            | Action::GrowLeft
+            | Action::GrowDown
+            | Action::GrowUp
+            | Action::GrowRight
+            | Action::ShrinkLeft
+            | Action::ShrinkDown
+            | Action::ShrinkUp
+            | Action::ShrinkRight => Offer::Shortcut(action.shortcut()?),
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
@@ -6381,6 +6400,10 @@ impl AllKeys {
             SingleKeyShortcuts::Alt => "Alt i / Alt a / Enter",
         };
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
+        let window_row = |then: &str, does: &str| KeysRow {
+            keys: format!("{window_prefix} {then}"),
+            does: does.to_owned(),
+        };
         let modes = vec![
             chord_row(actions::NORMAL, "Normal in sidebar"),
             KeysRow {
@@ -6396,10 +6419,13 @@ impl AllKeys {
                 keys: insert_keys.to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
-            KeysRow {
-                keys: format!("{window_prefix} h/j/k/l"),
-                does: "Move views or sidebar (Normal)".to_owned(),
-            },
+            window_row("h/j/k/l", "Move views or sidebar (Normal)"),
+            window_row("z", "Zoom the pane, or back (Normal)"),
+            window_row("v/s", "Split right, or down (Normal)"),
+            window_row("H/J/K/L", "Swap panes that way (Normal)"),
+            window_row(">/<", "Wider, or narrower pane (Normal)"),
+            window_row("+/-", "Taller, or shorter pane (Normal)"),
+            window_row("Shift ←", "Grow that way, any arrow (Normal)"),
             KeysRow {
                 keys: "Ctrl h/j/k/l".to_owned(),
                 does: "Move views or sidebar (Normal)".to_owned(),
@@ -6921,6 +6947,7 @@ mod tests {
 
     use lune_domain::flows::StepAt;
     use lune_domain::projects::Dir;
+    use luned::{Direction, Growth};
     use ratatui::layout::Position;
 
     use super::*;
@@ -7298,10 +7325,12 @@ mod tests {
         let (menu, wants) = stays(opened(own_view(), Some('t')));
         assert_eq!(wants, InteractiveWants::Nothing);
         assert_eq!(
-            text(&menu.lines(31, 10, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
                 "─ Terminal ──────── lune/main ─",
                 " s  Split",
+                " v  Split right",
+                " x  Split down",
                 " t  Tab",
                 " d  Close",
                 " r  Rename…",
@@ -7311,7 +7340,12 @@ mod tests {
                 " <BS> - Back, <ESC> - Close",
             ]
         );
-        for (key, placing) in [('s', Placing::Split), ('t', Placing::Tab)] {
+        for (key, placing) in [
+            ('s', Placing::Split),
+            ('v', Placing::SplitTowards(Towards::Right)),
+            ('x', Placing::SplitTowards(Towards::Down)),
+            ('t', Placing::Tab),
+        ] {
             let (menu, _) = stays(opened(own_view(), Some('t')));
             let done = closed(menu.key(&char(key)));
             let opens = Opens::Shell;
@@ -11249,6 +11283,83 @@ mod tests {
         );
         assert!(text.contains("Open item or unfold"), "{text}");
         assert!(text.contains("Resolve open need"), "{text}");
+    }
+
+    #[test]
+    fn layout_menu_offers_zoom_swap_and_directional_border_resize_shortcuts() {
+        for (key, shortcut) in [
+            ('s', Shortcut::Swap),
+            ('+', Shortcut::Grow),
+            ('-', Shortcut::Shrink),
+            ('z', Shortcut::ZoomPane),
+            ('H', Shortcut::SwapPane(Direction::Left)),
+            ('J', Shortcut::SwapPane(Direction::Down)),
+            ('K', Shortcut::SwapPane(Direction::Up)),
+            ('L', Shortcut::SwapPane(Direction::Right)),
+            (
+                'h',
+                Shortcut::ResizePane {
+                    side: Direction::Left,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'j',
+                Shortcut::ResizePane {
+                    side: Direction::Down,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'k',
+                Shortcut::ResizePane {
+                    side: Direction::Up,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'l',
+                Shortcut::ResizePane {
+                    side: Direction::Right,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                '<',
+                Shortcut::ResizePane {
+                    side: Direction::Left,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                'v',
+                Shortcut::ResizePane {
+                    side: Direction::Down,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                '^',
+                Shortcut::ResizePane {
+                    side: Direction::Up,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                '>',
+                Shortcut::ResizePane {
+                    side: Direction::Right,
+                    growth: Growth::Shrink,
+                },
+            ),
+        ] {
+            let (menu, _) = stays(opened(own_view(), Some('l')));
+            assert_eq!(
+                closed(menu.key(&char(key))),
+                Done::Shortcut(shortcut),
+                "Layout menu key {key:?} maps to {shortcut:?}"
+            );
+        }
     }
 
     #[test]

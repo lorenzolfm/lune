@@ -114,7 +114,9 @@ impl PeerEcho {
     }
 }
 
-pub use lune_domain::projects::layout::{Direction, Growth, Order, Rect};
+pub use lune_domain::projects::layout::{Direction, Growth, Order, Rect, Sides, Towards};
+
+pub use crate::layouts::Step;
 
 fn right(rect: Rect) -> u32 {
     u32::from(rect.column) + u32::from(rect.columns)
@@ -588,13 +590,15 @@ pub enum Beside {
     Alone,
     Largest,
     Focused,
+    Towards(Towards),
     Tab,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutAsked {
     Size(Size),
-    Resize(Growth),
+    Resize { sides: Sides, growth: Growth },
+    Move(Step),
     Fullscreen,
     Arrange(Arranged),
     TakeBack(ViewId),
@@ -632,8 +636,13 @@ impl Outgoing {
             Outgoing::Layout(asked) => {
                 let event = match asked {
                     LayoutAsked::Size(size) => Event::Size(size_said(size)),
-                    LayoutAsked::Resize(growth) => {
-                        let sides = Some(show_request::resize::Sides::Every(()));
+                    LayoutAsked::Resize { sides, growth } => {
+                        let sides = Some(match sides {
+                            Sides::One(direction) => show_request::resize::Sides::Direction(
+                                direction_said(direction).into(),
+                            ),
+                            Sides::Every => show_request::resize::Sides::Every(()),
+                        });
                         let growth = match growth {
                             Growth::Grow => show_request::Growth::Grow,
                             Growth::Shrink => show_request::Growth::Shrink,
@@ -642,6 +651,17 @@ impl Outgoing {
                             sides,
                             growth: growth.into(),
                         })
+                    }
+                    LayoutAsked::Move(step) => {
+                        let to = match step {
+                            Step::Direction(direction) => show_request::r#move::To::Direction(
+                                direction_said(direction).into(),
+                            ),
+                            Step::Order(order) => {
+                                show_request::r#move::To::Order(order_said(order).into())
+                            }
+                        };
+                        Event::Move(show_request::Move { to: Some(to) })
                     }
                     LayoutAsked::Fullscreen => Event::Fullscreen(()),
                     LayoutAsked::Arrange(arranged) => Event::Arrange(arranged.to_api().into()),
@@ -658,6 +678,7 @@ impl Outgoing {
                             Beside::Alone => Said::Alone(()),
                             Beside::Largest => Said::Largest(()),
                             Beside::Focused => Said::Focused(()),
+                            Beside::Towards(towards) => Said::Towards(towards_said(towards).into()),
                             Beside::Tab => Said::Tab(()),
                         };
                         let (beside, opens) = (Some(beside), Some(opens.to_api()));
@@ -684,10 +705,7 @@ impl Outgoing {
                         })
                     }
                     FocusAsked::Tab(order) => {
-                        let order = match order {
-                            Order::Next => show_request::Order::Next,
-                            Order::Previous => show_request::Order::Previous,
-                        };
+                        let order = order_said(order);
                         Event::Focus(show_request::Focus {
                             to: Some(show_request::focus::To::Tab(order.into())),
                             step: 0,
@@ -724,6 +742,20 @@ pub(crate) fn direction_said(direction: Direction) -> show_request::Direction {
         Direction::Right => Said::Right,
         Direction::Up => Said::Up,
         Direction::Down => Said::Down,
+    }
+}
+
+fn towards_said(towards: Towards) -> show_request::Towards {
+    match towards {
+        Towards::Right => show_request::Towards::Right,
+        Towards::Down => show_request::Towards::Down,
+    }
+}
+
+fn order_said(order: Order) -> show_request::Order {
+    match order {
+        Order::Next => show_request::Order::Next,
+        Order::Previous => show_request::Order::Previous,
     }
 }
 
@@ -1274,5 +1306,88 @@ mod tests {
         let word = Outgoing::Layout(LayoutAsked::TakeBack(ViewId::of(7).unwrap())).said();
         assert_eq!(word.event, Some(show_request::Event::TakeBack(7)));
         assert_eq!(word.asked, 0);
+    }
+
+    #[test]
+    fn directional_split_resize_move_and_fullscreen_encode_as_daemon_expects() {
+        let ask = AskNumber::HELLO.next();
+        for (towards, wire) in [
+            (Towards::Right, show_request::Towards::Right),
+            (Towards::Down, show_request::Towards::Down),
+        ] {
+            let word = Outgoing::Focus(
+                ask,
+                FocusAsked::Open {
+                    beside: Beside::Towards(towards),
+                    opens: Opens::Shell,
+                },
+            )
+            .said();
+            assert_eq!(word.asked, ask.get());
+            assert_eq!(
+                word.event,
+                Some(show_request::Event::Open(show_request::Open {
+                    beside: Some(show_request::open::Beside::Towards(wire.into())),
+                    opens: Some(Opens::Shell.to_api()),
+                }))
+            );
+        }
+
+        let one = Outgoing::Layout(LayoutAsked::Resize {
+            sides: Sides::One(Direction::Right),
+            growth: Growth::Grow,
+        })
+        .said();
+        assert_eq!(one.asked, 0);
+        assert_eq!(
+            one.event,
+            Some(show_request::Event::Resize(show_request::Resize {
+                sides: Some(show_request::resize::Sides::Direction(
+                    show_request::Direction::Right.into()
+                )),
+                growth: show_request::Growth::Grow.into(),
+            }))
+        );
+
+        let every = Outgoing::Layout(LayoutAsked::Resize {
+            sides: Sides::Every,
+            growth: Growth::Shrink,
+        })
+        .said();
+        assert_eq!(every.asked, 0);
+        assert_eq!(
+            every.event,
+            Some(show_request::Event::Resize(show_request::Resize {
+                sides: Some(show_request::resize::Sides::Every(())),
+                growth: show_request::Growth::Shrink.into(),
+            }))
+        );
+
+        let swapped_dir =
+            Outgoing::Layout(LayoutAsked::Move(Step::Direction(Direction::Left))).said();
+        assert_eq!(swapped_dir.asked, 0);
+        assert_eq!(
+            swapped_dir.event,
+            Some(show_request::Event::Move(show_request::Move {
+                to: Some(show_request::r#move::To::Direction(
+                    show_request::Direction::Left.into()
+                )),
+            }))
+        );
+
+        let swapped_ord = Outgoing::Layout(LayoutAsked::Move(Step::Order(Order::Next))).said();
+        assert_eq!(swapped_ord.asked, 0);
+        assert_eq!(
+            swapped_ord.event,
+            Some(show_request::Event::Move(show_request::Move {
+                to: Some(show_request::r#move::To::Order(
+                    show_request::Order::Next.into()
+                )),
+            }))
+        );
+
+        let full = Outgoing::Layout(LayoutAsked::Fullscreen).said();
+        assert_eq!(full.asked, 0);
+        assert_eq!(full.event, Some(show_request::Event::Fullscreen(())));
     }
 }
