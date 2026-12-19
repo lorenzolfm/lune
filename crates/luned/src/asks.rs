@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_domain::agent::{Effort, LaunchOptions, ModelName};
 use lune_protocol::github::{ISSUE_PREFIX, IssueNumber, PULL_PREFIX, PullNumber, WorkNumber};
 use lune_protocol::said::Said;
 use serde_json::{Value, json};
@@ -908,7 +909,7 @@ pub enum AskWire {
 pub struct Asked {
     cwd: Option<PathBuf>,
     kind: AskKind,
-    launch_options: lune_domain::agent::LaunchOptions,
+    launch_options: LaunchOptions,
 }
 
 struct Run {
@@ -1159,7 +1160,7 @@ impl From<ReviewAsk> for Asked {
                 turn: review.turn,
                 harness: review.harness,
             },
-            launch_options: lune_domain::agent::LaunchOptions::default(),
+            launch_options: LaunchOptions::default(),
         }
     }
 }
@@ -1231,7 +1232,7 @@ impl Asked {
                 harness,
                 marked,
             },
-            launch_options: lune_domain::agent::LaunchOptions::default(),
+            launch_options: LaunchOptions::default(),
         })
     }
 
@@ -1258,7 +1259,7 @@ impl Asked {
         Ok(Asked {
             cwd: None,
             kind: AskKind::Talk { scope, words, turn },
-            launch_options: lune_domain::agent::LaunchOptions::default(),
+            launch_options: LaunchOptions::default(),
         })
     }
 
@@ -1318,11 +1319,11 @@ impl Asked {
         }
     }
 
-    pub fn with_defaults(
-        &mut self,
-        defaults: &lune_domain::agent::LaunchOptions,
-    ) -> Result<(), String> {
-        let merged = self.launch_options.with_defaults(defaults);
+    pub fn with_defaults(&mut self, defaults: &LaunchOptions) -> Result<(), String> {
+        let merged = LaunchOptions {
+            permission_mode: None,
+            ..self.launch_options.with_defaults(defaults)
+        };
         merged.validate(self.harness())?;
         self.launch_options = merged;
         Ok(())
@@ -1349,8 +1350,11 @@ impl Asked {
             chat_words,
             launch_options,
         } = request;
-        let launch_options = lune_domain::agent::LaunchOptions::of_api(launch_options)
+        let launch_options = LaunchOptions::of_api(launch_options)
             .map_err(|why| format!("launch_options: {why}"))?;
+        if launch_options.permission_mode.is_some() {
+            return Err("launch_options: an ask takes no permission mode".to_owned());
+        }
         if chat_words.is_some()
             && (talk
                 || review_only
@@ -1675,6 +1679,7 @@ impl Asked {
                     &session,
                     Some(*turn),
                     TalkTools::Interactive(*scope),
+                    &self.launch_options,
                 );
                 Ok(Run {
                     command,
@@ -1757,7 +1762,15 @@ impl Asked {
         }
     }
 
-    fn claude_base(model: Option<&str>, effort: Option<lune_domain::agent::Effort>) -> Command {
+    fn claude_tuned(options: &LaunchOptions) -> Command {
+        let model = options
+            .model
+            .as_ref()
+            .map_or(MODEL.as_str(), ModelName::as_str);
+        Self::claude_base(Some(model), options.effort)
+    }
+
+    fn claude_base(model: Option<&str>, effort: Option<Effort>) -> Command {
         let mut claude = Command::new(Harness::ClaudeCode.program());
         claude.arg("-p");
         if let Some(model) = model {
@@ -1783,12 +1796,7 @@ impl Asked {
         highlighted: Option<&PromptText>,
         turn: Turn,
     ) -> Command {
-        let model = self
-            .launch_options
-            .model
-            .as_deref()
-            .unwrap_or(MODEL.as_str());
-        let mut claude = Self::claude_base(Some(model), self.launch_options.effort);
+        let mut claude = Self::claude_tuned(&self.launch_options);
         claude.args([
             "--tools",
             "Bash",
@@ -1819,7 +1827,8 @@ impl Asked {
         let model = self
             .launch_options
             .model
-            .as_deref()
+            .as_ref()
+            .map(ModelName::as_str)
             .or_else(|| (!chat).then_some(MODEL.as_str()));
         let mut claude = Self::claude_base(model, self.launch_options.effort);
         claude.args([
@@ -2009,8 +2018,9 @@ fn claude_talk(
     session: &HeadlessSession,
     turn: Option<Turn>,
     tools_mode: TalkTools,
+    options: &LaunchOptions,
 ) -> Command {
-    let mut claude = Asked::claude_base(Some(MODEL.as_str()), None);
+    let mut claude = Asked::claude_tuned(options);
     claude.args([
         "--tools",
         "Bash",
@@ -2047,7 +2057,13 @@ pub(crate) fn run_talk_brief(folder: &talk::Folder) -> Result<(talk::Session, St
         .resolve_headless_session(talk::transcript)
         .map_err(failed)?;
     let session = resolved.session().clone();
-    let command = claude_talk(folder.root(), &resolved, None, TalkTools::BriefOnly);
+    let command = claude_talk(
+        folder.root(),
+        &resolved,
+        None,
+        TalkTools::BriefOnly,
+        &LaunchOptions::default(),
+    );
     let wanted = Wanted::always();
     let said = Mutex::new(String::new());
     let hear = |step: Step| {
@@ -3739,6 +3755,32 @@ console.log(JSON.stringify({ entries, results }));
         );
         assert!(prompt.starts_with(TAILNET_SYSTEM));
 
+        let with_mode = AskRequest {
+            launch_options: Some(crate::api::LaunchOptions {
+                permission_mode: Some(crate::api::PermissionMode::FullAccess.into()),
+                ..crate::api::LaunchOptions::default()
+            }),
+            ..request.clone()
+        };
+        assert!(Asked::of_scoped(with_mode, AskScope::Tailnet).is_err());
+        let mut tuned = asked;
+        tuned
+            .with_defaults(&LaunchOptions {
+                model: Some("opus".parse().unwrap()),
+                effort: Some("high".parse().unwrap()),
+                permission_mode: Some(lune_domain::agent::PermissionMode::FullAccess),
+            })
+            .unwrap();
+        let tuned_args = args(&tuned.run().unwrap().command);
+        for pair in [["--model", "opus"], ["--effort", "high"]] {
+            assert!(tuned_args.windows(2).any(|it| it == pair), "{tuned_args:?}");
+        }
+        assert!(
+            !tuned_args
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+
         let pi_request = AskRequest {
             harness: Some(crate::api::Harness::Pi.into()),
             ..request
@@ -4939,6 +4981,7 @@ console.log(JSON.stringify(results));
             &HeadlessSession::Fresh(id.clone()),
             None,
             TalkTools::Interactive(AskScope::Local),
+            &LaunchOptions::default(),
         );
         assert_eq!(fresh.get_current_dir(), Some(dir));
         let fresh_args = args(&fresh);
@@ -4969,8 +5012,18 @@ console.log(JSON.stringify(results));
             &HeadlessSession::Resumed(id.clone()),
             None,
             TalkTools::Interactive(*scope),
+            &LaunchOptions {
+                model: Some("opus".parse().unwrap()),
+                ..LaunchOptions::default()
+            },
         );
         let tailnet_args = args(&tailnet);
+        let model_of = |args: &[String]| {
+            let at = args.iter().position(|arg| arg == "--model").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(model_of(&fresh_args), MODEL.as_str());
+        assert_eq!(model_of(&tailnet_args), "opus");
         for allowed in ["Bash(lune journal:*)", "Bash(lune flow resume:*)"] {
             assert!(tailnet_args.iter().any(|arg| arg == allowed), "{allowed}");
         }
@@ -4991,6 +5044,7 @@ console.log(JSON.stringify(results));
             &HeadlessSession::Resumed(id.clone()),
             None,
             TalkTools::BriefOnly,
+            &LaunchOptions::default(),
         );
         let brief_args = args(&brief);
         assert!(

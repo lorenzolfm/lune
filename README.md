@@ -206,6 +206,37 @@ Update luned before using stage effort, including on remote machines. Older
 daemons reject starts with `--effort` as missing the flow entry and cannot
 read stages saved with an explicit effort.
 
+### Launch options for agents
+
+An agent you start yourself takes a model, a reasoning effort and a permission
+mode. Set them with `--model`, `--effort` and `--permission-mode` on
+`lune start`, with `m`, `e` and `p` in `Agent` › `New` and the menu of an issue,
+or under `Launch options` on the iPhone. Lune's menus remember the last options
+of each harness.
+
+What you leave unset comes from the machine's `~/.config/lune/config.toml`, and
+then from the harness's own settings:
+
+```toml
+[agents.defaults.claude]
+model = "opus"
+effort = "high"
+permission_mode = "auto-accept-edits"
+```
+
+The tables are `claude`, `pi`, `agy` and `codex`. Lune reads them at each
+launch. Asks also use the model and effort, but never the permission mode.
+
+| Mode | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| `supervised` | `--permission-mode default` | read-only sandbox, asks for the rest | its own settings |
+| `auto-accept-edits` | `--permission-mode acceptEdits` | workspace sandbox, asks for the rest | `--mode accept-edits` |
+| `auto` | `--permission-mode auto` | workspace sandbox, never asks | `--mode auto` |
+| `full-access` | skips every permission check | no sandbox, never asks | skips every permission check |
+
+Pi has no permission modes: it runs every tool without asking. Agents no longer
+start with full access unless you choose it.
+
 ### Modes
 
 Lune has four modes, shown on the status bar:

@@ -5343,12 +5343,13 @@ impl Sidebar {
         self.edit(|state| state.keep_agent(harness));
     }
 
-    #[must_use]
-    pub fn kept_launch_options(
-        &self,
-        harness: agents::Harness,
-    ) -> lune_domain::agent::LaunchOptions {
-        self.state().agent.launch_options(harness)
+    pub fn bare_agent(&mut self) -> Argv {
+        self.edit(|state| {
+            let harness = state.agent.harness();
+            let options = state.launch_choices().resolved(harness);
+            Argv::launch(harness, &options, None)
+                .expect("kept options fit their harness and a command line")
+        })
     }
 
     pub fn act_in_menu(
@@ -9809,9 +9810,9 @@ impl SidebarState {
 
     fn open_menu_for(&mut self, context: Context) {
         let agent = self.agent_for(&context);
-        let presets = self.agent.launch_presets();
+        let launch = self.launch_choices();
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
-            InteractiveMenu::new_with_presets(number, context, agent, presets)
+            InteractiveMenu::new_with_launch(number, context, agent, launch)
         });
     }
 
@@ -9834,6 +9835,14 @@ impl SidebarState {
                 format!("agent: {name} launch options were not kept: {why}"),
             );
         }
+    }
+
+    fn launch_choices(&mut self) -> agents::LaunchChoices {
+        let (choices, warnings) = self.agent.launch_choices();
+        for warning in warnings {
+            self.notify(Level::Warn, format!("config.toml: {warning}"));
+        }
+        choices
     }
 
     fn agent_for(&self, context: &Context) -> agents::Picked {
@@ -10137,10 +10146,10 @@ impl SidebarState {
     fn float_menu(&mut self, context: Context) {
         self.clear_pending_worktree_focus();
         let agent = self.agent_for(&context);
-        let presets = self.agent.launch_presets();
+        let launch = self.launch_choices();
         let _ = self.let_go();
         let _ = self.modes.open_fresh(Placed::Afloat, |number| {
-            InteractiveMenu::new_with_presets(number, context, agent, presets)
+            InteractiveMenu::new_with_launch(number, context, agent, launch)
         });
     }
 
@@ -10161,8 +10170,8 @@ impl SidebarState {
             self.close_search(wall);
             let slot = self.modes.clear_for_menu(Placed::of(origin));
             let number = self.modes.next_menu();
-            let presets = self.agent.launch_presets();
-            let did = Menu::acting_with_presets(number, context, action, agent, begun, presets);
+            let launch = self.launch_choices();
+            let did = Menu::acting_with_launch(number, context, action, agent, begun, launch);
             if origin == Origin::Views {
                 let _ = self.let_go();
             }
@@ -10221,9 +10230,9 @@ impl SidebarState {
             Placed::Sidebar
         };
         let harness = self.agent.harness();
-        let presets = self.agent.launch_presets();
+        let launch = self.launch_choices();
         let _ = self.modes.open_fresh(placed, |number| {
-            InteractiveMenu::pull_with_presets(number, context, work, harness, presets)
+            InteractiveMenu::pull_with_launch(number, context, work, harness, launch)
         });
         if was_flash {
             Asked::Take
@@ -10267,6 +10276,7 @@ impl SidebarState {
     }
 
     fn pull_in_menu(&mut self, context: Context, work: Work, pulls: Pulls) -> Asked {
+        let pulls = pulls.launching(&self.launch_choices());
         let origin = context.origin();
         if let Some(notice) = self.on_its_way(&work) {
             if origin == Origin::Views {
@@ -10295,6 +10305,7 @@ impl SidebarState {
         target: PullTarget,
         pulls: Pulls,
     ) -> Asked {
+        let pulls = pulls.launching(&self.launch_choices());
         let placed = match taken {
             Taken::Open(placed) => placed,
             Taken::Kept => Placed::Sidebar,
@@ -10448,7 +10459,8 @@ impl SidebarState {
                 match asks.wrong().map(str::to_owned) {
                     Some(wrong) if floats => {
                         self.making_here = Some(MakingHere::Unmade(menu, making.fail(wrong)));
-                        let opened = self.modes.open_when_idle(Placed::Afloat, *asks);
+                        let asks = asks.choosing_from(self.launch_choices());
+                        let opened = self.modes.open_when_idle(Placed::Afloat, asks);
                         assert!(opened, "a floating pull choice opens when idle");
                         Asked::Nothing
                     }
@@ -22134,7 +22146,7 @@ mod tests {
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5\n", test_wall()),
             Asked::Nothing
         );
-        let lines = screen(&mut sidebar, true, 32, 20);
+        let lines = screen(&mut sidebar, true, 32, 17);
         assert_eq!(
             lines[11..],
             [
@@ -22143,9 +22155,6 @@ mod tests {
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
-                " m  Model: default",
-                " e  Effort: default",
-                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -23165,7 +23174,7 @@ mod tests {
                 " \u{ec82} claude  <TAB> another agent",
                 " m  Model: default",
                 " e  Effort: default",
-                " p  Mode: Supervised",
+                " p  Mode: default",
                 " <ESC> - Close",
             ]
         );

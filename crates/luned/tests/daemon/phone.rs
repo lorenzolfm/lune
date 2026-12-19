@@ -563,6 +563,42 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         assert!(args.contains(&words), "{program}: {args}");
         assert!(!asked.exists(), "{program} must not start Claude");
     }
+
+    let config = host.home.path().join(".config/lune");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[agents.defaults.claude]\npermission_mode = \"full-access\"\n",
+    )
+    .unwrap();
+    for (branch, mode, flags) in [
+        ("unsaid", None, "--dangerously-skip-permissions\n"),
+        (
+            "supervised",
+            Some(lune_phone::PermissionMode::Supervised),
+            "--permission-mode\ndefault\n",
+        ),
+    ] {
+        let options = lune_phone::LaunchOptions {
+            permission_mode: mode,
+            ..lune_phone::LaunchOptions::default()
+        };
+        let request = phone.core.new_agent(
+            None,
+            lune,
+            branch.to_owned(),
+            Harness::ClaudeCode,
+            words.clone(),
+            Some(options),
+        );
+        assert!(matches!(
+            phone.block_on(request).unwrap(),
+            Landed::Started { .. }
+        ));
+        let told = eventually("claude starts as asked", || fs::read_to_string(&asked).ok());
+        assert_eq!(told, format!("{flags}--\n{words}\n"), "{branch}");
+        fs::remove_file(&asked).unwrap();
+    }
 }
 
 fn kept(held: &Held) -> Vec<&str> {

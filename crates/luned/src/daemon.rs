@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use lune_domain::agent::{FlowHarness, Harness};
+use lune_domain::agent::{FlowHarness, Harness, LaunchOptions};
 use lune_domain::flows::{FlowEntry, PrOpening, StepLimitsUpdate, StepSaid, StepStamp};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{
@@ -104,10 +104,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices,
-    discovery, eza, fetches, flows, git, github, journal, keeps, log, machine, needs,
-    orchestrators, owns, pi, ports, printed, program, projects, release, remote, repositories,
-    review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
+    agent, agent_defaults, agy, builds, checks, claude, claude_status, client, codex,
+    custom_agents, devices, discovery, eza, fetches, flows, git, github, journal, keeps, log,
+    machine, needs, orchestrators, owns, pi, ports, printed, program, projects, release, remote,
+    repositories, review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -1158,6 +1158,7 @@ impl Daemon for Host {
             let answer = daemon.clone_repository(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
+        let opens = opens_here(opens)?;
         let Some(guard) = CloningGuard::try_acquire(&self.cloning, &repository) else {
             return Err(repositories::CloneError::AlreadyCloned(format!(
                 "{repository} is already being cloned"
@@ -1199,6 +1200,7 @@ impl Daemon for Host {
             let answer = daemon.new_project(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
+        let opens = opens_here(opens)?;
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
             let folder = repositories::new_project(&folder)?;
@@ -1813,7 +1815,7 @@ impl Daemon for Host {
             .map(|harness| Harness::said(Some(harness)))
             .transpose()
             .map_err(InvalidRequest::new)?;
-        let parsed_launch = lune_domain::agent::LaunchOptions::of_api(launch_options.clone())
+        let parsed_launch = LaunchOptions::of_api(launch_options.clone())
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         if let Some(parsed_harness) = parsed_harness {
             parsed_launch
@@ -2530,7 +2532,7 @@ impl Daemon for Host {
             let answer = daemon.make_worktree(asked).await?.into_inner();
             return Ok(Response::new(self.counted(answer)));
         }
-        let opens = opens_first(opens)?;
+        let opens = opens_here(opens_first(opens)?)?;
         let agent_asked = matches!(opens, Opens::Agent(_));
         let layouts = self.layouts.clone();
         let answer = late(move || -> Result<_, DaemonError> {
@@ -3877,20 +3879,18 @@ fn worktree_folder(
 fn opens_first(opens: Option<api::Opens>) -> Result<Opens, InvalidRequest> {
     match opens {
         None => Ok(Opens::Shell),
-        Some(opens) => {
-            let parsed = Opens::of_api(Some(opens))
-                .map_err(|why| InvalidRequest::field(RequestField::Opens, why))?;
-            match parsed {
-                Opens::Agent(prompted) => {
-                    let defaults = crate::agent_defaults::load().for_harness(prompted.harness());
-                    let resolved = prompted
-                        .with_defaults(&defaults)
-                        .map_err(|why| InvalidRequest::field(RequestField::Opens, why))?;
-                    Ok(Opens::Agent(resolved))
-                }
-                other => Ok(other),
-            }
-        }
+        Some(opens) => Opens::of_api(Some(opens))
+            .map_err(|why| InvalidRequest::field(RequestField::Opens, why)),
+    }
+}
+
+fn opens_here(opens: Opens) -> Result<Opens, InvalidRequest> {
+    match opens {
+        Opens::Agent(prompted) => prompted
+            .with_defaults(&agent_defaults::load_for(prompted.harness()))
+            .map(Opens::Agent)
+            .map_err(|why| InvalidRequest::field(RequestField::Opens, why)),
+        Opens::Shell | Opens::Command(_) => Ok(opens),
     }
 }
 
@@ -3971,7 +3971,7 @@ impl Host {
             let steps = daemon.ask(request).await?.into_inner();
             return Ok(Response::new(self.counted(steps)));
         }
-        let defaults = crate::agent_defaults::load().for_harness(asked.harness());
+        let defaults = agent_defaults::load_for(asked.harness());
         asked
             .with_defaults(&defaults)
             .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;

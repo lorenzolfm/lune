@@ -532,6 +532,53 @@ fn start_harness_overrides_issue_agent_without_changing_kept_harness_and_refuses
     );
 }
 
+#[test]
+fn launch_options_start_an_agent_on_a_branch_whether_or_not_it_is_open() {
+    let owned = Owned::new();
+    let host = &owned.host;
+    let scratch = tempfile::tempdir().unwrap();
+    let scratch = fs::canonicalize(scratch.path()).unwrap();
+    let (up, clone) = (scratch.join("up"), scratch.join("n"));
+    cloned_as_wt(&scratch, &up, &clone);
+    let (main, feat) = (clone.join("main"), clone.join("feat"));
+    let config = host.home.path().join(".config/lune");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[agents.defaults.claude]\neffort = \"high\"\npermission_mode = \"full-access\"\n",
+    )
+    .unwrap();
+    let asked = host.home.path().join("claude-asked");
+    let claude = format!(
+        "printf '%s\\n' \"$@\" > {0}.part && mv {0}.part {0}\nexec sleep 600\n",
+        asked.display()
+    );
+    script(&host.bin().join("claude"), &claude);
+
+    let start = |model: &str| {
+        let args = [
+            "start",
+            "feat",
+            "--harness",
+            "claude",
+            "--model",
+            model,
+            "--permission-mode",
+            "supervised",
+        ];
+        assert_eq!(said(&started_args(host, &main, &args)), shown(&feat));
+        let told = eventually("claude starts on the branch", || {
+            fs::read_to_string(&asked).ok()
+        });
+        fs::remove_file(&asked).unwrap();
+        told
+    };
+    let told =
+        |model: &str| format!("--model\n{model}\n--effort\nhigh\n--permission-mode\ndefault\n");
+    assert_eq!(start("opus"), told("opus"), "in the worktree it makes");
+    assert_eq!(start("sonnet"), told("sonnet"), "and in the one it finds");
+}
+
 fn ship_clone(scratch: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let (up, clone) = (scratch.join("up"), scratch.join("n"));
     cloned_as_wt(scratch, &up, &clone);

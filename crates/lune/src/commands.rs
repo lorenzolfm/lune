@@ -179,7 +179,7 @@ pub enum Command {
             value_name = "MODEL",
             help = "Override model for this interactive agent"
         )]
-        model: Option<String>,
+        model: Option<lune_domain::agent::ModelName>,
         #[arg(
             long,
             value_enum,
@@ -788,18 +788,12 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             } else if flow.is_some() || *interactive || skills.is_some() {
                 Err("--flow, --interactive and --skills require --ship".to_owned())
             } else {
-                let model = model
-                    .as_deref()
-                    .map(lune_domain::agent::validate_model)
-                    .transpose();
-                model.map(|model| {
-                    let launch = lune_domain::agent::LaunchOptions {
-                        model,
-                        effort: *effort,
-                        permission_mode: permission_mode.map(start::StartPermissionMode::into_mode),
-                    };
-                    start::Mode::open_with(*harness, launch)
-                })
+                let launch = lune_domain::agent::LaunchOptions {
+                    model: model.clone(),
+                    effort: *effort,
+                    permission_mode: permission_mode.map(start::StartPermissionMode::into_mode),
+                };
+                Ok(start::Mode::open_with(*harness, launch))
             };
             match mode {
                 Ok(mode) => start::run(what, &mode, folder),

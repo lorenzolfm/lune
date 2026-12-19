@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{FlowHarness, LaunchOptions, PermissionMode};
 use lune_domain::flows::{
     AgentStage, AuditOutcome, BUILTIN_CORRECTNESS_REVIEW, BatchStackOutcome, CheckoutLocation,
     Effort, FetchedChecks, FixChecksGateFailure, FixedChecks, FlowEntry, GitOid, LAND_BATCH_MAX,
@@ -3470,10 +3470,10 @@ pub fn interactive_stage_argv(
 ) -> Result<Argv, String> {
     match stage {
         AgentStage::Implement { prompt, .. } => {
-            let options = lune_domain::agent::LaunchOptions {
+            let options = LaunchOptions {
                 model: None,
                 effort,
-                permission_mode: Some(lune_domain::agent::PermissionMode::FullAccess),
+                permission_mode: Some(PermissionMode::FullAccess),
             };
             Argv::launch(
                 harness.harness(),

@@ -316,10 +316,9 @@ impl fmt::Display for Effort {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
-    #[default]
     Supervised,
     AutoAcceptEdits,
     Auto,
@@ -355,12 +354,70 @@ impl PermissionMode {
     }
 
     #[must_use]
-    pub const fn next(self) -> PermissionMode {
-        match self {
-            PermissionMode::Supervised => PermissionMode::AutoAcceptEdits,
-            PermissionMode::AutoAcceptEdits => PermissionMode::Auto,
-            PermissionMode::Auto => PermissionMode::FullAccess,
-            PermissionMode::FullAccess => PermissionMode::Supervised,
+    pub const fn next_of(current: Option<PermissionMode>) -> Option<PermissionMode> {
+        match current {
+            None => Some(PermissionMode::Supervised),
+            Some(PermissionMode::Supervised) => Some(PermissionMode::AutoAcceptEdits),
+            Some(PermissionMode::AutoAcceptEdits) => Some(PermissionMode::Auto),
+            Some(PermissionMode::Auto) => Some(PermissionMode::FullAccess),
+            Some(PermissionMode::FullAccess) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn args_for_harness(self, harness: Harness) -> &'static [&'static str] {
+        match (harness, self) {
+            (Harness::ClaudeCode, PermissionMode::Supervised) => &["--permission-mode", "default"],
+            (Harness::ClaudeCode, PermissionMode::AutoAcceptEdits) => {
+                &["--permission-mode", "acceptEdits"]
+            }
+            (Harness::ClaudeCode, PermissionMode::Auto) => &["--permission-mode", "auto"],
+            (Harness::Antigravity, PermissionMode::AutoAcceptEdits) => &["--mode", "accept-edits"],
+            (Harness::Antigravity, PermissionMode::Auto) => &["--mode", "auto"],
+            (Harness::Codex, PermissionMode::Supervised) => {
+                &["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+            }
+            (Harness::Codex, PermissionMode::AutoAcceptEdits) => &[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+            ],
+            (Harness::Codex, PermissionMode::Auto) => &[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "never",
+            ],
+            (Harness::ClaudeCode | Harness::Antigravity, PermissionMode::FullAccess) => {
+                &["--dangerously-skip-permissions"]
+            }
+            (Harness::Codex, PermissionMode::FullAccess) => {
+                &["--dangerously-bypass-approvals-and-sandbox"]
+            }
+            (Harness::Antigravity, PermissionMode::Supervised) | (Harness::Pi, _) => &[],
+        }
+    }
+
+    #[must_use]
+    pub fn notice(self, harness: Harness) -> Option<String> {
+        match (harness, self) {
+            (
+                Harness::Pi,
+                PermissionMode::Supervised | PermissionMode::AutoAcceptEdits | PermissionMode::Auto,
+            ) => Some(format!(
+                "pi has no permission modes and runs every tool without asking, so {self} has no effect"
+            )),
+            (Harness::Antigravity, PermissionMode::Supervised) => Some(
+                "agy has no flag for supervised, so its own settings decide what it asks about"
+                    .to_owned(),
+            ),
+            (Harness::Pi, PermissionMode::FullAccess)
+            | (
+                Harness::Antigravity,
+                PermissionMode::AutoAcceptEdits | PermissionMode::Auto | PermissionMode::FullAccess,
+            )
+            | (Harness::ClaudeCode | Harness::Codex, _) => None,
         }
     }
 
@@ -408,8 +465,49 @@ impl fmt::Display for PermissionMode {
     }
 }
 
-pub fn validate_model(raw: &str) -> Result<String, String> {
-    if raw.is_empty() || raw.trim().is_empty() {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ModelName(String);
+
+impl ModelName {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for ModelName {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        validate_model(raw)?;
+        Ok(ModelName(raw.to_owned()))
+    }
+}
+
+impl TryFrom<String> for ModelName {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        validate_model(&raw)?;
+        Ok(ModelName(raw))
+    }
+}
+
+impl From<ModelName> for String {
+    fn from(model: ModelName) -> String {
+        model.0
+    }
+}
+
+impl fmt::Display for ModelName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn validate_model(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
         return Err("model must not be empty".to_owned());
     }
     if raw.trim() != raw {
@@ -423,20 +521,23 @@ pub fn validate_model(raw: &str) -> Result<String, String> {
     }
     let allowed = |byte: u8| {
         byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'@' | b'+')
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b':' | b'/' | b'@' | b'+' | b'[' | b']'
+            )
     };
     if !raw.bytes().all(allowed) {
         return Err(format!(
-            "model {raw:?} contains disallowed characters; use ASCII letters, digits, or -_.:/@+"
+            "model {raw:?} contains disallowed characters; use ASCII letters, digits, or -_.:/@+[]"
         ));
     }
-    Ok(raw.to_owned())
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    pub model: Option<ModelName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,14 +551,6 @@ impl LaunchOptions {
     }
 
     #[must_use]
-    pub const fn effective_permission_mode(&self) -> PermissionMode {
-        match self.permission_mode {
-            Some(mode) => mode,
-            None => PermissionMode::Supervised,
-        }
-    }
-
-    #[must_use]
     pub fn with_defaults(&self, defaults: &LaunchOptions) -> LaunchOptions {
         LaunchOptions {
             model: self.model.clone().or_else(|| defaults.model.clone()),
@@ -467,32 +560,20 @@ impl LaunchOptions {
     }
 
     pub fn validate(&self, harness: Harness) -> Result<(), String> {
-        if let Some(model) = &self.model {
-            validate_model(model)?;
-        }
-        if let Some(effort) = self.effort {
-            effort.validate_for_harness(harness)?;
-        }
-        Ok(())
+        self.effort
+            .map_or(Ok(()), |effort| effort.validate_for_harness(harness))
     }
 
     #[must_use]
     pub fn permission_notice(&self, harness: Harness) -> Option<String> {
-        let mode = self.effective_permission_mode();
-        if harness == Harness::Pi && mode != PermissionMode::Supervised {
-            return Some(format!(
-                "pi does not support permission mode {}; using default supervised permissions",
-                mode.as_str()
-            ));
-        }
-        None
+        self.permission_mode.and_then(|mode| mode.notice(harness))
     }
 
     pub fn of_api(raw: Option<api::LaunchOptions>) -> Result<LaunchOptions, String> {
         let Some(raw) = raw else {
             return Ok(LaunchOptions::default());
         };
-        let model = raw.model.as_deref().map(validate_model).transpose()?;
+        let model = raw.model.map(ModelName::try_from).transpose()?;
         let effort = raw
             .effort
             .as_deref()
@@ -516,10 +597,41 @@ impl LaunchOptions {
             return None;
         }
         Some(api::LaunchOptions {
-            model: self.model.clone(),
+            model: self.model.clone().map(String::from),
             effort: self.effort.map(|effort| effort.as_str().to_owned()),
             permission_mode: self.permission_mode.map(|mode| mode.to_api().into()),
         })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchPresets {
+    claude: LaunchOptions,
+    pi: LaunchOptions,
+    antigravity: LaunchOptions,
+    codex: LaunchOptions,
+}
+
+impl LaunchPresets {
+    #[must_use]
+    pub const fn get(&self, harness: Harness) -> &LaunchOptions {
+        match harness {
+            Harness::ClaudeCode => &self.claude,
+            Harness::Pi => &self.pi,
+            Harness::Antigravity => &self.antigravity,
+            Harness::Codex => &self.codex,
+        }
+    }
+
+    pub fn set(&mut self, harness: Harness, options: LaunchOptions) -> Result<(), String> {
+        options.validate(harness)?;
+        match harness {
+            Harness::ClaudeCode => self.claude = options,
+            Harness::Pi => self.pi = options,
+            Harness::Antigravity => self.antigravity = options,
+            Harness::Codex => self.codex = options,
+        }
+        Ok(())
     }
 }
 
@@ -1377,6 +1489,93 @@ mod tests {
             ]
         );
         assert_eq!(FlowHarness::of(Harness::Codex), Ok(FlowHarness::Codex));
+    }
+
+    #[test]
+    fn a_model_name_is_one_plain_word_that_is_never_a_flag() {
+        for good in ["opus", "opus[1m]", "openai/gpt-5.4:high", "claude-opus-4-6"] {
+            assert_eq!(good.parse::<ModelName>().unwrap().as_str(), good);
+        }
+        let long = "a".repeat(MODEL_BYTES_MAX + 1);
+        for bad in [
+            "",
+            "   ",
+            " lead",
+            "trail ",
+            "--dangerously-skip-permissions",
+            "gpt 5",
+            "model;rm",
+            "model\nnext",
+            long.as_str(),
+        ] {
+            assert!(bad.parse::<ModelName>().is_err(), "{bad:?}");
+            assert!(ModelName::try_from(bad.to_owned()).is_err(), "{bad:?}");
+        }
+        assert!(long[1..].parse::<ModelName>().is_ok());
+    }
+
+    #[test]
+    fn full_access_is_the_flag_that_skips_permissions() {
+        for harness in Harness::ALL {
+            let args = PermissionMode::FullAccess.args_for_harness(harness);
+            assert_eq!(args.first().copied(), harness.skip_permissions());
+            assert!(args.len() <= 1);
+        }
+    }
+
+    #[test]
+    fn a_mode_without_a_flag_says_so_unless_it_changes_nothing() {
+        for harness in Harness::ALL {
+            for mode in PermissionMode::ALL {
+                let unsaid = mode.args_for_harness(harness).is_empty();
+                let told = mode.notice(harness).is_some();
+                let already = harness == Harness::Pi && mode == PermissionMode::FullAccess;
+                assert_eq!(told, unsaid && !already, "{harness:?} {mode}");
+            }
+            assert_eq!(LaunchOptions::default().permission_notice(harness), None);
+        }
+    }
+
+    #[test]
+    fn cycling_permission_modes_visits_each_once_and_ends_unsaid() {
+        let mut mode = None;
+        for expected in PermissionMode::ALL {
+            mode = PermissionMode::next_of(mode);
+            assert_eq!(mode, Some(expected));
+        }
+        assert_eq!(PermissionMode::next_of(mode), None);
+    }
+
+    #[test]
+    fn launch_options_cross_the_wire_whole_and_an_unknown_mode_is_refused() {
+        for mode in PermissionMode::ALL {
+            let options = LaunchOptions {
+                model: Some("opus".parse().unwrap()),
+                effort: Some("high".parse().unwrap()),
+                permission_mode: Some(mode),
+            };
+            assert_eq!(LaunchOptions::of_api(options.to_api()), Ok(options));
+        }
+        assert_eq!(LaunchOptions::default().to_api(), None);
+        let unknown = api::LaunchOptions {
+            permission_mode: Some(99),
+            ..api::LaunchOptions::default()
+        };
+        assert!(LaunchOptions::of_api(Some(unknown)).is_err());
+    }
+
+    #[test]
+    fn presets_keep_only_options_their_harness_takes() {
+        let ultra = LaunchOptions {
+            effort: Some("ultra".parse().unwrap()),
+            ..LaunchOptions::default()
+        };
+        let mut presets = LaunchPresets::default();
+        assert!(presets.set(Harness::ClaudeCode, ultra.clone()).is_err());
+        assert_eq!(presets, LaunchPresets::default());
+        presets.set(Harness::Codex, ultra.clone()).unwrap();
+        assert_eq!(presets.get(Harness::Codex), &ultra);
+        assert!(presets.get(Harness::Pi).is_empty());
     }
 
     #[test]

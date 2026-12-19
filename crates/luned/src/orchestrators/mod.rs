@@ -13,6 +13,7 @@ use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId}
 use lune_domain::rows::OrchestratorState;
 use tokio::sync::oneshot;
 
+use crate::agent_defaults;
 use crate::answers;
 use crate::api;
 use crate::core;
@@ -274,11 +275,7 @@ impl Actor {
         launch_options
             .validate(harness)
             .map_err(|why| format!("launch_options: {why}"))?;
-        let defaults = crate::agent_defaults::load().for_harness(harness);
-        let merged_launch = launch_options.with_defaults(&defaults);
-        merged_launch
-            .validate(harness)
-            .map_err(|why| format!("launch_options: {why}"))?;
+        let merged_launch = launch_options.with_defaults(&agent_defaults::load_for(harness));
         let ended = held
             .filter(|fact| fact.standing == Standing::Ended)
             .map(|fact| fact.view_id);

@@ -1,234 +1,124 @@
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::time::SystemTime;
 
-use lune_domain::agent::{Effort, Harness, LaunchOptions, PermissionMode, validate_model};
+use lune_domain::agent::{
+    Effort, Harness, LaunchOptions, LaunchPresets, ModelName, PermissionMode,
+};
 use serde::Deserialize;
 use toml::Value;
 
-use crate::flows::config::config_path;
-
-pub const CONFIG_BYTES_MAX: usize = 1024 * 1024;
+use crate::config_file::{OwnerPolicy, config_path, read_config_file};
+use crate::log;
 
 const DEFAULTS_ENTRIES_MAX: usize = 32;
 
-const CONFIG_WARNINGS_MAX: usize = 64;
-
-const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(DEFAULTS_ENTRIES_MAX >= Harness::ALL.len());
-const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefaults {
-    defaults: BTreeMap<u8, LaunchOptions>,
+    pub presets: LaunchPresets,
     pub warnings: Vec<String>,
-}
-
-impl AgentDefaults {
-    #[must_use]
-    pub fn for_harness(&self, harness: Harness) -> LaunchOptions {
-        self.defaults
-            .get(&(harness as u8))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.defaults.is_empty()
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileStamp {
-    Missing,
-    Present {
-        dev: u64,
-        ino: u64,
-        len: u64,
-        modified: Option<SystemTime>,
-        ctime: i64,
-        ctime_nsec: i64,
-    },
-}
-
-fn stamp_of(path: &Path) -> Option<FileStamp> {
-    match std::fs::metadata(path) {
-        Ok(meta) => Some(FileStamp::Present {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        }),
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(FileStamp::Missing),
-        Err(_) => None,
-    }
-}
-
-#[derive(Default)]
-pub struct CachedAgentDefaults {
-    stamp: Option<FileStamp>,
-    loaded: AgentDefaults,
-}
-
-impl CachedAgentDefaults {
-    pub fn current(&mut self) -> &AgentDefaults {
-        let Some(path) = config_path() else {
-            self.stamp = None;
-            self.loaded = AgentDefaults::default();
-            return &self.loaded;
-        };
-        let stamp = stamp_of(&path);
-        if stamp.is_some() && stamp == self.stamp {
-            return &self.loaded;
-        }
-        self.loaded = load_from(&path);
-        self.stamp = stamp;
-        &self.loaded
-    }
 }
 
 #[must_use]
 pub fn load() -> AgentDefaults {
-    let Some(path) = config_path() else {
-        return AgentDefaults::default();
-    };
-    load_from(&path)
+    config_path().map_or_else(AgentDefaults::default, |path| load_from(&path))
 }
 
 #[must_use]
-pub fn load_from(path: &Path) -> AgentDefaults {
-    let content = match read_config_file(path) {
-        Ok(Some(content)) => content,
-        Ok(None) => return AgentDefaults::default(),
-        Err(why) => {
-            let mut empty = AgentDefaults::default();
-            push_warning(&mut empty.warnings, format!("{}: {why}", path.display()));
-            return empty;
-        }
-    };
-    parse_agent_defaults_toml(&content)
+pub(crate) fn load_for(harness: Harness) -> LaunchOptions {
+    let loaded = load();
+    for warning in &loaded.warnings {
+        log::say(&format!("config.toml: {warning}"));
+    }
+    loaded.presets.get(harness).clone()
 }
 
-#[must_use]
-pub fn parse_agent_defaults_toml(content: &str) -> AgentDefaults {
+fn load_from(path: &Path) -> AgentDefaults {
+    match read_config_file(path, OwnerPolicy::CurrentUserOrRoot) {
+        Ok(Some(content)) => parse(&content),
+        Ok(None) => AgentDefaults::default(),
+        Err(error) => AgentDefaults {
+            presets: LaunchPresets::default(),
+            warnings: vec![error.format_with_path(path)],
+        },
+    }
+}
+
+fn parse(content: &str) -> AgentDefaults {
     let mut loaded = AgentDefaults::default();
-    let table: Value = match toml::from_str(content) {
-        Ok(value) => value,
+    let table: toml::Table = match toml::from_str(content) {
+        Ok(table) => table,
         Err(error) => {
-            push_warning(
-                &mut loaded.warnings,
-                format!("config.toml did not parse: {error}"),
-            );
+            loaded.warnings.push(format!("it did not parse: {error}"));
             return loaded;
         }
     };
-    let Some(agents) = table.get("agents") else {
+    let Some(defaults) = table
+        .get("agents")
+        .and_then(Value::as_table)
+        .and_then(|agents| agents.get("defaults"))
+    else {
         return loaded;
     };
-    let Some(agents_table) = agents.as_table() else {
+    let Some(defaults) = defaults.as_table() else {
+        loaded
+            .warnings
+            .push("[agents.defaults] must be a table keyed by harness".to_owned());
         return loaded;
     };
-    let Some(defaults) = agents_table.get("defaults") else {
+    if defaults.len() > DEFAULTS_ENTRIES_MAX {
+        loaded.warnings.push(format!(
+            "[agents.defaults] has more than {DEFAULTS_ENTRIES_MAX} entries, so none of them apply"
+        ));
         return loaded;
-    };
-    let Some(defaults_table) = defaults.as_table() else {
-        push_warning(
-            &mut loaded.warnings,
-            "[agents.defaults] must be a table keyed by harness".to_owned(),
-        );
-        return loaded;
-    };
-    for (seen, (key, value)) in defaults_table.iter().enumerate() {
-        if seen >= DEFAULTS_ENTRIES_MAX {
-            push_warning(
-                &mut loaded.warnings,
-                format!(
-                    "[agents.defaults] has more than {DEFAULTS_ENTRIES_MAX} entries; remaining entries skipped"
-                ),
-            );
-            break;
-        }
+    }
+    let mut named = [None::<&str>; Harness::ALL.len()];
+    for (key, value) in defaults {
         let Some(harness) = Harness::from_config_key(key) else {
-            push_warning(
-                &mut loaded.warnings,
-                format!(
-                    "agents.defaults.{key}: unknown harness {key:?}; expected claude, pi, agy, or codex"
-                ),
-            );
+            loaded.warnings.push(format!(
+                "agents.defaults.{key}: unknown harness {key:?}; expected claude, pi, agy, or codex"
+            ));
             continue;
         };
-        match parse_harness_defaults(harness, value) {
-            Ok(options) => {
-                loaded.defaults.insert(harness as u8, options);
-            }
-            Err(why) => {
-                push_warning(
-                    &mut loaded.warnings,
-                    format!("agents.defaults.{key}: {why}"),
-                );
-            }
+        if let Some(first) = named[harness as usize].replace(key) {
+            loaded.warnings.push(format!(
+                "agents.defaults.{key}: {first:?} already names this harness"
+            ));
+            continue;
+        }
+        let set = parse_options(value).and_then(|options| loaded.presets.set(harness, options));
+        if let Err(why) = set {
+            loaded
+                .warnings
+                .push(format!("agents.defaults.{key}: {why}"));
         }
     }
-    assert!(loaded.defaults.len() <= Harness::ALL.len());
-    assert!(loaded.warnings.len() <= CONFIG_WARNINGS_MAX);
+    assert!(loaded.warnings.len() <= DEFAULTS_ENTRIES_MAX);
     loaded
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLaunchDefaults {
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
+    model: Option<ModelName>,
     effort: Option<Effort>,
-    #[serde(default)]
     permission_mode: Option<PermissionMode>,
 }
 
-fn parse_harness_defaults(harness: Harness, value: &Value) -> Result<LaunchOptions, String> {
-    let raw: RawLaunchDefaults = value
+fn parse_options(value: &Value) -> Result<LaunchOptions, String> {
+    let RawLaunchDefaults {
+        model,
+        effort,
+        permission_mode,
+    } = value
         .clone()
         .try_into()
         .map_err(|error: toml::de::Error| error.to_string())?;
-    let model = raw.model.as_deref().map(validate_model).transpose()?;
-    let options = LaunchOptions {
+    Ok(LaunchOptions {
         model,
-        effort: raw.effort,
-        permission_mode: raw.permission_mode,
-    };
-    options.validate(harness)?;
-    Ok(options)
-}
-
-fn read_config_file(path: &Path) -> Result<Option<String>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("could not open: {error}")),
-    };
-    let mut bytes = Vec::new();
-    let limit = (CONFIG_BYTES_MAX + 1) as u64;
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read: {error}"))?;
-    if bytes.len() > CONFIG_BYTES_MAX {
-        return Err(format!("config.toml exceeds {CONFIG_BYTES_MAX} bytes"));
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|error| format!("config.toml is not valid UTF-8: {error}"))
-}
-
-fn push_warning(warnings: &mut Vec<String>, warning: String) {
-    if warnings.len() < CONFIG_WARNINGS_MAX {
-        warnings.push(warning);
-    }
+        effort,
+        permission_mode,
+    })
 }
 
 #[cfg(test)]
@@ -237,7 +127,7 @@ mod tests {
 
     #[test]
     fn parses_per_harness_defaults_from_config_toml() {
-        let parsed = parse_agent_defaults_toml(
+        let parsed = parse(
             r#"
 [agents.defaults.claude]
 model = "claude-opus-4-6"
@@ -260,33 +150,33 @@ effort = "minimal"
         );
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(
-            parsed.for_harness(Harness::ClaudeCode),
-            LaunchOptions {
-                model: Some("claude-opus-4-6".to_owned()),
+            parsed.presets.get(Harness::ClaudeCode),
+            &LaunchOptions {
+                model: Some("claude-opus-4-6".parse().unwrap()),
                 effort: Some("high".parse().unwrap()),
                 permission_mode: Some(PermissionMode::AutoAcceptEdits),
             }
         );
         assert_eq!(
-            parsed.for_harness(Harness::Codex),
-            LaunchOptions {
-                model: Some("gpt-5.4".to_owned()),
+            parsed.presets.get(Harness::Codex),
+            &LaunchOptions {
+                model: Some("gpt-5.4".parse().unwrap()),
                 effort: Some("xhigh".parse().unwrap()),
                 permission_mode: Some(PermissionMode::Auto),
             }
         );
         assert_eq!(
-            parsed.for_harness(Harness::Antigravity),
-            LaunchOptions {
+            parsed.presets.get(Harness::Antigravity),
+            &LaunchOptions {
                 model: None,
                 effort: Some("none".parse().unwrap()),
                 permission_mode: Some(PermissionMode::Supervised),
             }
         );
         assert_eq!(
-            parsed.for_harness(Harness::Pi),
-            LaunchOptions {
-                model: Some("pi-fast".to_owned()),
+            parsed.presets.get(Harness::Pi),
+            &LaunchOptions {
+                model: Some("pi-fast".parse().unwrap()),
                 effort: Some("minimal".parse().unwrap()),
                 permission_mode: None,
             }
@@ -295,7 +185,7 @@ effort = "minimal"
 
     #[test]
     fn rejects_invalid_models_efforts_and_unknown_harnesses_with_warnings() {
-        let parsed = parse_agent_defaults_toml(
+        let parsed = parse(
             r#"
 [agents.defaults.claude]
 model = "--bad-flag"
@@ -308,14 +198,48 @@ model = "foo"
 "#,
         );
         assert_eq!(parsed.warnings.len(), 3, "{:?}", parsed.warnings);
-        assert!(parsed.is_empty());
+        assert_eq!(parsed.presets, LaunchPresets::default());
     }
 
     #[test]
     fn missing_file_returns_empty_defaults_without_warnings() {
         let dir = tempfile::tempdir().unwrap();
         let loaded = load_from(&dir.path().join("missing.toml"));
-        assert!(loaded.is_empty());
-        assert_eq!(loaded.warnings, Vec::<String>::new());
+        assert_eq!(loaded, AgentDefaults::default());
+    }
+
+    #[test]
+    fn a_second_name_for_one_harness_is_told_and_changes_nothing() {
+        let parsed = parse(
+            r#"
+[agents.defaults.claude]
+permission_mode = "supervised"
+
+[agents.defaults.claude-code]
+permission_mode = "full-access"
+"#,
+        );
+        assert_eq!(parsed.warnings.len(), 1, "{:?}", parsed.warnings);
+        assert_eq!(
+            parsed.presets.get(Harness::ClaudeCode).permission_mode,
+            Some(PermissionMode::Supervised)
+        );
+    }
+
+    #[test]
+    fn a_config_others_can_write_sets_no_defaults() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[agents.defaults.claude]\npermission_mode = \"full-access\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let loaded = load_from(&path);
+        assert_eq!(loaded.presets, LaunchPresets::default());
+        assert_eq!(loaded.warnings.len(), 1);
     }
 }

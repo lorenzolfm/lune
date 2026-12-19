@@ -12831,10 +12831,11 @@ impl App {
                 self.give(self.pane.side().session(ViewMode::Insert), None, wall);
             }
             Picked::Clone { on, repository } => {
+                let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::Clone {
                     on: on.clone(),
                     repository: repository.name_with_owner().clone(),
-                    opens: self.first_agent(),
+                    opens,
                 }) {
                     let notice = match &on {
                         Machine::Local => format!(
@@ -12854,10 +12855,11 @@ impl App {
             }
             Picked::New { on, folder } => {
                 let target = folder.target();
+                let opens = self.first_agent();
                 if self.make_worktree(MakeWorktree::New {
                     on: on.clone(),
                     folder,
-                    opens: self.first_agent(),
+                    opens,
                 }) {
                     let notice = match &on {
                         Machine::Local => format!("making {target}"),
@@ -12931,14 +12933,8 @@ impl App {
         }
     }
 
-    fn first_agent(&self) -> Opens {
-        let harness = self.sidebar.kept_harness();
-        let options = self.sidebar.kept_launch_options(harness);
-        let argv = Argv::launch(harness, &options, None).unwrap_or_else(|_| {
-            Argv::launch(harness, &lune_domain::agent::LaunchOptions::default(), None)
-                .expect("default launch options are always valid")
-        });
-        Opens::Command(argv)
+    fn first_agent(&mut self) -> Opens {
+        Opens::Command(self.sidebar.bare_agent())
     }
 
     fn converse(&mut self) {

@@ -48,7 +48,7 @@ struct NewAgentView: View {
     @State private var harness = Harness.claudeCode
     @State private var model = ""
     @State private var effort = ""
-    @State private var permissionMode = PermissionMode.supervised
+    @State private var permissionMode: PermissionMode?
     @State private var branch = ""
     @State private var outbox = Outbox()
     @State private var dictation = VoiceDictation()
@@ -147,6 +147,7 @@ struct NewAgentView: View {
         }
         .disabled(outbox.locked)
         .onChange(of: harness) { _, nextHarness in
+            model = ""
             if !effort.isEmpty && !effortLevels(harness: nextHarness).contains(effort) {
                 effort = ""
             }
@@ -165,13 +166,16 @@ struct NewAgentView: View {
                 }
             }
             Picker("Permission mode", selection: $permissionMode) {
-                Text("Supervised").tag(PermissionMode.supervised)
-                Text("Auto-accept edits").tag(PermissionMode.autoAcceptEdits)
-                Text("Auto").tag(PermissionMode.auto)
-                Text("Full access").tag(PermissionMode.fullAccess)
+                Text("Default").tag(PermissionMode?.none)
+                Text("Supervised").tag(PermissionMode?.some(.supervised))
+                Text("Auto-accept edits").tag(PermissionMode?.some(.autoAcceptEdits))
+                Text("Auto").tag(PermissionMode?.some(.auto))
+                Text("Full access").tag(PermissionMode?.some(.fullAccess))
             }
-            if harness == .pi && permissionMode != .supervised {
-                Text("Pi manages its own permissions; permission mode is ignored.")
+            if let permissionMode,
+                let notice = permissionNotice(harness: harness, mode: permissionMode)
+            {
+                Text(notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -364,15 +368,13 @@ extension NewAgentView {
         let trimmedModel = model.trimmingCharacters(in: .whitespaces)
         let selectedModel = trimmedModel.isEmpty ? nil : trimmedModel
         let selectedEffort = effort.isEmpty ? nil : effort
-        let selectedMode: PermissionMode? =
-            permissionMode == .supervised ? nil : permissionMode
-        if selectedModel == nil && selectedEffort == nil && selectedMode == nil {
+        if selectedModel == nil && selectedEffort == nil && permissionMode == nil {
             return nil
         }
         return LaunchOptions(
             model: selectedModel,
             effort: selectedEffort,
-            permissionMode: selectedMode
+            permissionMode: permissionMode
         )
     }
 

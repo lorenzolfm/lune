@@ -482,7 +482,7 @@ pub enum PermissionMode {
     FullAccess,
 }
 
-impl From<PermissionMode> for api::PermissionMode {
+impl From<PermissionMode> for lune_domain::agent::PermissionMode {
     fn from(mode: PermissionMode) -> Self {
         match mode {
             PermissionMode::Supervised => Self::Supervised,
@@ -515,9 +515,11 @@ impl LaunchOptions {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        let permission_mode = self
-            .permission_mode
-            .map(|mode| api::PermissionMode::from(mode).into());
+        let permission_mode = self.permission_mode.map(|mode| {
+            lune_domain::agent::PermissionMode::from(mode)
+                .to_api()
+                .into()
+        });
         if model.is_none() && effort.is_none() && permission_mode.is_none() {
             None
         } else {
@@ -528,6 +530,12 @@ impl LaunchOptions {
             })
         }
     }
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn permission_notice(harness: Harness, mode: PermissionMode) -> Option<String> {
+    lune_domain::agent::PermissionMode::from(mode).notice(harness.into())
 }
 
 #[uniffi::export]

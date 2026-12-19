@@ -21,7 +21,7 @@ pub use crate::model::{
     Agent, At, Flow, FlowControl, FlowEntry, FlowState, Found, Harness, Held, Holds, LaunchOptions,
     Machine, Model, Need, PermissionMode, Placed, Project, ProjectTag, Reached, Seen, Status,
     Subscription, Telling, TerminalKey, Unopened, UsageWindow, View, Why, Worktree, WorktreeFlow,
-    effort_levels,
+    effort_levels, permission_notice,
 };
 pub use crate::moonlight::{
     Moonlight, MoonlightContrast, MoonlightHue, MoonlightScheme, flow_hue, moonlight,
