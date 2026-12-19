@@ -12,13 +12,19 @@ exec nix run .#dev.commands.lint -- --breaking "$GARIMPO_BASE_SHA"
 ''']
 
 [[steps]]
+name = "package-linux"
+when.event = ["push"]
+when.branch = ["main"]
+command = ["nix", "build", "-L", "--no-link", ".#packages.x86_64-linux.luned"]
+
+[[steps]]
 name = "macos"
 when.event = ["push"]
 when.branch = ["main"]
 arch = "aarch64-darwin"
 labels = ["aarch64-darwin"]
 timeout_secs = 3600
-command = ["nix", "build", "-L", "--no-link", ".#checks.aarch64-darwin.luned"]
+command = ["nix", "build", "-L", "--no-link", ".#checks.aarch64-darwin.luned", ".#packages.aarch64-darwin.luned"]
 
 [[steps]]
 name = "ios"
