@@ -974,8 +974,9 @@ mod tests {
             name: Said::new("main".to_owned()).expect("valid name"),
             folder: dir.clone(),
             tab: 0,
-            views: vec![rows::View::Terminal(Terminal {
+            views: vec![rows::View::Terminal(Box::new(Terminal {
                 id: ViewId::of(20).expect("non-zero view"),
+                name: None,
                 cwd: dir.clone(),
                 found: Found::Running {
                     key,
@@ -984,7 +985,7 @@ mod tests {
                     told: Told::Unhooked,
                 },
                 orchestrator: None,
-            })],
+            }))],
             used: None,
             seen: Seen::Missing,
             arranged: None,

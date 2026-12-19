@@ -9,7 +9,7 @@ use super::{Runs, Subfolder, Terminal, TerminalViewId, Used, View};
 
 const VERSION_FIRST: u32 = SchemaVersion::V15 as u32;
 
-const VERSION: u32 = SchemaVersion::V19 as u32;
+const VERSION: u32 = SchemaVersion::V20 as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -19,6 +19,7 @@ enum SchemaVersion {
     V17 = 17,
     V18 = 18,
     V19 = 19,
+    V20 = 20,
 }
 
 impl SchemaVersion {
@@ -29,6 +30,7 @@ impl SchemaVersion {
             17 => Ok(SchemaVersion::V17),
             18 => Ok(SchemaVersion::V18),
             19 => Ok(SchemaVersion::V19),
+            20 => Ok(SchemaVersion::V20),
             _ => {
                 let read = format!("this luned reads only {VERSION_FIRST} to {VERSION}");
                 Err(format!("it is of version {version}, and {read}"))
@@ -41,25 +43,23 @@ impl SchemaVersion {
     }
 
     fn allows_findings(self) -> bool {
-        matches!(
-            self,
-            SchemaVersion::V16 | SchemaVersion::V17 | SchemaVersion::V18 | SchemaVersion::V19
-        )
+        self.number() >= SchemaVersion::V16.number()
     }
 
     fn allows_dashboards(self) -> bool {
-        matches!(
-            self,
-            SchemaVersion::V17 | SchemaVersion::V18 | SchemaVersion::V19
-        )
+        self.number() >= SchemaVersion::V17.number()
     }
 
     fn allows_roles(self) -> bool {
-        matches!(self, SchemaVersion::V18 | SchemaVersion::V19)
+        self.number() >= SchemaVersion::V18.number()
     }
 
     fn allows_git(self) -> bool {
-        matches!(self, SchemaVersion::V19)
+        self.number() >= SchemaVersion::V19.number()
+    }
+
+    fn allows_ship_logs(self) -> bool {
+        self.number() >= SchemaVersion::V20.number()
     }
 }
 
@@ -255,6 +255,7 @@ enum KeptRuns {
     Shell,
     Command(String),
     Unrun(String),
+    ShipLog,
 }
 
 pub fn parse(text: &str) -> Result<Projects, String> {
@@ -308,6 +309,20 @@ fn bounded(version: SchemaVersion, kept: &[KeptProject]) -> Result<(), String> {
     {
         return Err(format!(
             "it is of version {number}, which holds no git clone"
+        ));
+    }
+    let logs_ship = |node: &KeptNode| {
+        matches!(
+            node,
+            KeptNode::Terminal(KeptTerminal {
+                runs: KeptRuns::ShipLog,
+                ..
+            })
+        )
+    };
+    if !version.allows_ship_logs() && nodes().any(logs_ship) {
+        return Err(format!(
+            "it is of version {number}, which holds no ship's log"
         ));
     }
     Ok(())
@@ -604,6 +619,7 @@ impl KeptTerminal {
             KeptRuns::Shell => Runs::Shell,
             KeptRuns::Command(line) => Runs::Command(Line::parse(&line).map_err(why)?),
             KeptRuns::Unrun(line) => Runs::Unrun(Line::parse(&line).map_err(why)?),
+            KeptRuns::ShipLog => Runs::ShipLog,
         };
         let role = self.role.map(KeptRole::read);
         Ok(Terminal::new(id, folder, runs).named(name).roled(role))
@@ -614,6 +630,7 @@ impl KeptTerminal {
             Runs::Shell => KeptRuns::Shell,
             Runs::Command(line) => KeptRuns::Command(line.as_str().to_owned()),
             Runs::Unrun(line) => KeptRuns::Unrun(line.as_str().to_owned()),
+            Runs::ShipLog => KeptRuns::ShipLog,
         };
         KeptTerminal {
             id: terminal.id().to_string(),
@@ -706,17 +723,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_layout_family_versions_15_to_19_are_read() {
-        for version in [0, 1, 14, 20] {
+    fn only_the_active_layout_family_versions_15_to_20_are_read() {
+        for version in [0, 1, 14, 21] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(
                 parse(&text).err(),
                 Some(format!(
-                    "it is of version {version}, and this luned reads only 15 to 19"
+                    "it is of version {version}, and this luned reads only 15 to 20"
                 ))
             );
         }
-        for version in [15, 16, 17, 18, 19] {
+        for version in [15, 16, 17, 18, 19, 20] {
             let text = format!(r#"{{"version": {version}, "projects": []}}"#);
             assert_eq!(parse(&text), Ok(Projects::default()));
         }
@@ -745,7 +762,7 @@ mod tests {
         };
         (projects, _) = projects.changed(change, None, &mut draw).unwrap();
         let want = r#"{
-  "version": 19,
+  "version": 20,
   "projects": [
     {
       "id": "0000000000000001",
@@ -815,8 +832,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19] {
-            let text = want.replace(r#""version": 19"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20] {
+            let text = want.replace(r#""version": 20"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let unopened = r#""clone": [
@@ -824,9 +841,9 @@ mod tests {
             "id": "0000000000000008",
             "worktree": "old"
           },"#;
-        for version in [15, 16, 17, 18, 19] {
+        for version in [15, 16, 17, 18, 19, 20] {
             let missing = want
-                .replace(r#""version": 19"#, &format!(r#""version": {version}"#))
+                .replace(r#""version": 20"#, &format!(r#""version": {version}"#))
                 .replace(r#""clone": ["#, unopened);
             let refused = parse(&missing).unwrap_err();
             assert!(
@@ -904,7 +921,7 @@ mod tests {
             })
             .unwrap();
         let want = r#"{
-  "version": 19,
+  "version": 20,
   "projects": [
     {
       "id": "0000000000000001",
@@ -971,8 +988,8 @@ mod tests {
 }
 "#;
         assert_eq!(written(&projects), want);
-        for version in [15, 16, 17, 18, 19] {
-            let text = want.replace(r#""version": 19"#, &format!(r#""version": {version}"#));
+        for version in [15, 16, 17, 18, 19, 20] {
+            let text = want.replace(r#""version": 20"#, &format!(r#""version": {version}"#));
             assert_eq!(parse(&text), Ok(projects.clone()));
         }
         let (_, top) = projects.find(worktree).unwrap();
@@ -1237,7 +1254,7 @@ mod tests {
             Some(Role::MainOrchestrator)
         );
         let serialized = written(&kept);
-        assert!(serialized.contains(r#""version": 19"#));
+        assert!(serialized.contains(r#""version": 20"#));
         assert!(serialized.contains(r#""role": "project-orchestrator""#));
         assert!(serialized.contains(r#""role": "main-orchestrator""#));
         assert_eq!(parse(&serialized), Ok(kept));
@@ -1292,7 +1309,7 @@ mod tests {
             ]}}]}"#;
         let kept = parse(v19).unwrap();
         let serialized = written(&kept);
-        assert!(serialized.contains(r#""version": 19"#));
+        assert!(serialized.contains(r#""version": 20"#));
         assert!(serialized.contains(r#""git":"#));
         assert!(serialized.contains(r#""folder": "/data/lune/worktrees/app-1234/feat""#));
         assert_eq!(parse(&serialized), Ok(kept));

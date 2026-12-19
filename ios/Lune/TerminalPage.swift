@@ -141,6 +141,8 @@ struct TerminalContent: View {
                 }
             }
             .safeAreaInset(edge: .top) { topBanner }
+            .announce(isActive ? status : nil)
+            .announce(isActive ? sizeMode.notice.map { Spoken($0) } : nil)
             .safeAreaInset(edge: .bottom) {
                 if case .shown(_, let view) = seeing {
                     KeyBar(
@@ -203,6 +205,15 @@ struct TerminalContent: View {
             } actions: {
                 Button("Retry", action: retry)
             }
+        }
+    }
+
+    private var status: Spoken? {
+        switch seeing {
+        case .ended(let why, _): Spoken("Disconnected: \(why)", .high)
+        case .reopening: Spoken("Reconnecting to the terminal")
+        case .closed: Spoken("The terminal closed")
+        case .opening, .shown, .paused: failed.map(Spoken.error)
         }
     }
 

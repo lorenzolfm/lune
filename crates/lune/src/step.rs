@@ -22,6 +22,7 @@ use lune_domain::flows::{
 };
 use lune_protocol::TERMINAL_END_GRACE;
 use luned::AgentPid;
+use luned::flows::ship_log::Orders;
 use luned::program::Alone;
 use rustix::process::Signal;
 use serde::de::DeserializeOwned;
@@ -36,8 +37,10 @@ mod view;
 use render::Renderer;
 pub use tool::{ToolCall, ToolOutcome};
 use tool::{reported_exit, tool_output};
+pub(crate) use view::{Shown, View};
 
 use crate::review_guard::ReviewGuard;
+use crate::ship;
 
 pub const TIMEOUT_SECS_DEFAULT: u64 = STEP_TIMEOUT_SECS_DEFAULT;
 
@@ -284,6 +287,8 @@ pub(crate) struct StepArgs {
     stamp: Option<String>,
     #[arg(long, requires = "run_dir")]
     capture_text: bool,
+    #[arg(long, value_name = "DIR", requires = "run_dir")]
+    ship_log: Option<PathBuf>,
     #[arg(long)]
     prompt: Option<String>,
     #[arg(long, value_name = "PATH")]
@@ -350,8 +355,24 @@ enum LineItem {
     Error(io::Error),
 }
 
+struct Ordered {
+    ship: PathBuf,
+    stamp: StepStamp,
+}
+
+impl Ordered {
+    fn is_withdrawn(&self) -> bool {
+        match Orders::read(&self.ship) {
+            Ok(Some(orders)) => !orders.wants(self.stamp.as_str()),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+}
+
 struct Stopping {
     file: Option<PathBuf>,
+    ordered: Option<Ordered>,
     signalled: Arc<AtomicBool>,
 }
 
@@ -364,6 +385,11 @@ impl Stopping {
         if self.signalled() {
             return Some(Unfinished::Said(
                 "the step was interrupted by a signal".to_owned(),
+            ));
+        }
+        if self.ordered.as_ref().is_some_and(Ordered::is_withdrawn) {
+            return Some(Unfinished::StoppedByFlow(
+                "the flow stopped the step".to_owned(),
             ));
         }
         let file = self.file.as_ref()?;
@@ -463,12 +489,24 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (stopping, step) = match started(args, &files) {
+    let terminated = Arc::new(AtomicBool::new(false));
+    let ended_well = ran(args, &files, &terminated);
+    match (&args.ship_log, &files.exit_file) {
+        (Some(ship), Some(exit)) if !terminated.load(Ordering::SeqCst) => {
+            ship::resumed(ship, exit, ended_well)
+        }
+        _ if ended_well => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn ran(args: &StepArgs, files: &ResolvedStepFiles, terminated: &Arc<AtomicBool>) -> bool {
+    let (stopping, step) = match started(args, files, terminated) {
         Ok(started) => started,
         Err(why) => {
             eprintln!("lune _step: {why}");
             leave_failure(files.failure_out.as_deref(), &StepFailure::said(why));
-            return ExitCode::FAILURE;
+            return false;
         }
     };
     let mut renderer = Renderer::new(io::stdout().lock());
@@ -476,6 +514,12 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
         && std::env::var_os("TERM").as_deref() != Some(std::ffi::OsStr::new("dumb"))
     {
         renderer.terminal();
+    }
+    if let Some(ship) = &args.ship_log {
+        match ship::KeptLog::open(ship) {
+            Ok(log) => renderer.keep_in_ship(log),
+            Err(error) => eprintln!("lune _step: the ship's log does not keep this step: {error}"),
+        }
     }
     if let Some(path) = &files.output_file {
         renderer.keep_in(path);
@@ -485,7 +529,7 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
     }
     let result = execute(&step, &stopping, &mut renderer);
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => true,
         Err(mut unfinished) => {
             match unfinished {
                 Unfinished::StoppedByFlow(_)
@@ -515,7 +559,7 @@ pub(crate) fn run(args: &StepArgs) -> ExitCode {
                 step.stage,
                 &status,
             ));
-            ExitCode::FAILURE
+            false
         }
     }
 }
@@ -532,6 +576,7 @@ struct ResolvedStepFiles {
     report_file: Option<PathBuf>,
     stop_file: Option<PathBuf>,
     output_file: Option<PathBuf>,
+    exit_file: Option<PathBuf>,
     text_out: Option<PathBuf>,
 }
 
@@ -567,6 +612,7 @@ impl ResolvedStepFiles {
                 report_file: Some(files.report_file),
                 stop_file: Some(files.stop),
                 output_file: Some(files.output),
+                exit_file: Some(files.exit),
                 text_out: files.text_out,
             });
         }
@@ -588,6 +634,7 @@ impl ResolvedStepFiles {
             report_file: args.report_file.clone(),
             stop_file: args.stop_file.clone(),
             output_file: args.output_file.clone(),
+            exit_file: None,
             text_out: args.text_out.clone(),
         })
     }
@@ -610,6 +657,7 @@ fn parse_secs_bounded(flag: &str, raw: u64, min: u64, max: u64) -> Result<NonZer
 fn started<'a>(
     args: &'a StepArgs,
     files: &'a ResolvedStepFiles,
+    terminated: &Arc<AtomicBool>,
 ) -> Result<(Stopping, StepPlan<'a>), String> {
     let stage = args.stage.trim();
     if stage.is_empty() {
@@ -653,8 +701,20 @@ fn started<'a>(
         signal_hook::flag::register(signal, Arc::clone(&signalled))
             .map_err(|error| format!("signal {signal} could not be handled: {error}"))?;
     }
+    for signal in [SIGHUP, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(terminated))
+            .map_err(|error| format!("signal {signal} could not be handled: {error}"))?;
+    }
+    let ordered = match (&args.ship_log, &args.stamp) {
+        (Some(ship), Some(stamp)) => Some(Ordered {
+            ship: ship.clone(),
+            stamp: StepStamp::parse(stamp).map_err(|why| format!("--stamp: {why}"))?,
+        }),
+        _ => None,
+    };
     let stopping = Stopping {
         file: files.stop_file.clone(),
+        ordered,
         signalled,
     };
     let target = if args.review_only {
@@ -1538,7 +1598,7 @@ fn write_session_id(path: &Path, id: &SessionId) -> Result<(), String> {
     write_atomically(path, &format!("{}\n", id.as_str()))
 }
 
-fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
@@ -3257,6 +3317,7 @@ mod tests {
         };
         let stopping = Stopping {
             file: None,
+            ordered: None,
             signalled: Arc::new(AtomicBool::new(false)),
         };
 
@@ -3281,6 +3342,7 @@ mod tests {
             run_dir: None,
             stamp: None,
             capture_text: false,
+            ship_log: None,
             prompt: Some("check it".to_owned()),
             prompt_file: None,
             pi_session: None,
@@ -3296,11 +3358,12 @@ mod tests {
             idle_secs: IDLE_SECS_DEFAULT,
         };
         let files = ResolvedStepFiles::from_args(&base).unwrap();
+        let terminated = Arc::new(AtomicBool::new(false));
 
         let mut both_sessions = base.clone();
         both_sessions.pi_session = Some(PathBuf::from("/tmp/pi.jsonl"));
         both_sessions.resume_session = Some("existing-session".to_owned());
-        let err = started(&both_sessions, &files).err().unwrap();
+        let err = started(&both_sessions, &files, &terminated).err().unwrap();
         assert!(err.contains("--pi-session"), "{err}");
         assert!(err.contains("--resume"), "{err}");
 
@@ -3308,18 +3371,18 @@ mod tests {
         same_path.output_file = Some(PathBuf::from("/tmp/same.txt"));
         same_path.text_out = Some(PathBuf::from("/tmp/same.txt"));
         let same_files = ResolvedStepFiles::from_args(&same_path).unwrap();
-        let same_err = started(&same_path, &same_files).err().unwrap();
+        let same_err = started(&same_path, &same_files, &terminated).err().unwrap();
         assert!(same_err.contains("--output-file"), "{same_err}");
         assert!(same_err.contains("--text-out"), "{same_err}");
 
         let mut over_timeout = base.clone();
         over_timeout.timeout_secs = u64::MAX;
-        let err = started(&over_timeout, &files).err().unwrap();
+        let err = started(&over_timeout, &files, &terminated).err().unwrap();
         assert!(err.contains("timeout_secs"), "{err}");
 
         let mut over_idle = base.clone();
         over_idle.idle_secs = IDLE_SECS_MAX + 1;
-        let err = started(&over_idle, &files).err().unwrap();
+        let err = started(&over_idle, &files, &terminated).err().unwrap();
         assert!(err.contains("idle_secs"), "{err}");
 
         let mut with_run_dir = base.clone();

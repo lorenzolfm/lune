@@ -2160,6 +2160,7 @@ impl KnownTerminal {
             } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: command.as_ref().map(|said| said.as_str().to_owned()),
                 topic: titled
@@ -2173,6 +2174,7 @@ impl KnownTerminal {
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: None,
                 topic: titled
@@ -2186,6 +2188,7 @@ impl KnownTerminal {
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: None,
                 topic: None,
@@ -2300,6 +2303,7 @@ impl SleepingTerminal {
 struct FoundTerminal {
     id: ViewId,
     key: TerminalKey,
+    name: Option<Said>,
     cwd: Dir,
     command: Option<String>,
     topic: Option<String>,
@@ -13658,9 +13662,9 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
             .or(view_topic)
             .or_else(|| auto_name(agent));
         let name = given_name(agent).or(topic);
-        name.map_or_else(|| cwd_label(&view.cwd), str::to_owned)
+        name.map_or_else(|| standing_label(view), str::to_owned)
     } else if view.ended {
-        view_topic.map_or_else(|| cwd_label(&view.cwd), str::to_owned)
+        view_topic.map_or_else(|| standing_label(view), str::to_owned)
     } else {
         let mut words = view
             .command
@@ -13685,12 +13689,19 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
                     .chain(words)
                     .collect::<Vec<_>>()
                     .join(" "),
-                _ => cwd_label(&view.cwd),
+                _ => standing_label(view),
             }
         }
     };
     assert!(!label.trim().is_empty(), "a view label is non-empty");
     label
+}
+
+fn standing_label(view: &FoundTerminal) -> String {
+    match &view.name {
+        Some(name) => name.as_str().to_owned(),
+        None => cwd_label(&view.cwd),
+    }
 }
 
 fn cwd_label(cwd: &Dir) -> String {
@@ -15397,6 +15408,7 @@ mod tests {
         FoundTerminal {
             id: ViewId::of(u64::from(view.id)).unwrap(),
             key: TerminalKey::of(&key_in(1, view.id)).unwrap(),
+            name: None,
             cwd: Dir::parse(&view.cwd).unwrap(),
             command: view.command.clone(),
             topic: view.titled.as_ref().and_then(|titled| titled.topic.clone()),
@@ -17625,6 +17637,17 @@ mod tests {
             named("/nix/store/a1p5-neovim/bin/nvim --clean"),
             "nvim --clean"
         );
+    }
+
+    #[test]
+    fn a_ship_s_log_goes_by_its_name_whether_or_not_a_step_s_agent_runs_in_it() {
+        let log = FoundTerminal {
+            name: Said::new("Ship log".to_owned()),
+            ..known(&view(3, 0, "/w/lune/issue-1", "fish"))
+        };
+        assert_eq!(label(None, &log), "Ship log");
+        let step = agent("s", 1, Status::Idle, None);
+        assert_eq!(label(Some(&step), &log), "Ship log");
     }
 
     #[test]
