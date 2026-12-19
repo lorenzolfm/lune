@@ -749,7 +749,7 @@ fn the_cli_asks_no_incompatible_daemon_and_info_says_it_is_one() {
         assert!(!output.status.success(), "{said}");
         assert!(said.contains(&incompatible), "{said}");
         let log = fs::read_to_string(host.home.path().join(".local/state/lune/lune.log")).unwrap();
-        assert!(log.contains(&build), "{log}");
+        assert!(log.contains(build), "{log}");
         let theirs = format!("luned {build} (pid {}", other.pid());
         let verbose = answered(host.vars().command(&LUNE).args(["--verbose", "agents"]));
         let verbose_said = String::from_utf8_lossy(&verbose.stderr);
