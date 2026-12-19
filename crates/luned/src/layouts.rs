@@ -12155,7 +12155,10 @@ mod tests {
         layouts.store = projects::store_at(Ok(file), core);
         layouts.resume_store = ResumeStore::in_memory();
         layouts.sleep_store = SleepStore::in_memory();
-        layouts.shell = Shell::of(std::ffi::OsString::from("/bin/bash")).unwrap();
+        let shell_path = scratch.join("bash");
+        fs::write(&shell_path, "").unwrap();
+        fs::set_permissions(&shell_path, fs::Permissions::from_mode(0o755)).unwrap();
+        layouts.shell = Shell::of(shell_path.into_os_string()).unwrap();
         layouts.resume_config = resume::config::parse_config_toml("", None, Some(scratch));
         let made = layouts.store.change(Change::AddProject {
             spot: Spot::in_folder(home.clone(), None),
