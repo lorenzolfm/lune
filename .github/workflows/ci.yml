@@ -381,8 +381,9 @@ jobs:
           now="$(date +%s)"
           deadline=$((now + 15))
           attempt=0
-          max_attempts=5
+          max_attempts=15
           ready=false
+          curl_error=""
           while (( attempt < max_attempts )); do
             now="$(date +%s)"
             remaining=$((deadline - now))
@@ -394,7 +395,7 @@ jobs:
               attempt_timeout=$remaining
             fi
             attempt=$((attempt + 1))
-            if curl -sSf --connect-timeout "$attempt_timeout" --max-time "$attempt_timeout" -o /dev/null "$cache_info" 2>/dev/null; then
+            if curl_error="$(curl -sSf --connect-timeout "$attempt_timeout" --max-time "$attempt_timeout" -o /dev/null "$cache_info" 2>&1)"; then
               ready=true
               break
             fi
@@ -418,7 +419,7 @@ jobs:
             fi
           else
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Garimpo cache did not answer within 15s, so this job goes on without it"
+            echo "::warning::Garimpo cache was not ready after $attempt attempts in 15s, so this job goes on without it: $curl_error"
           fi
 
       - name: Build the dev CLI, when what it is built from changed
@@ -1109,7 +1110,6 @@ jobs:
       checks: read
     env:
       JOB_TIMEOUT_MINUTES: *ios-timeout
-      USE_GARIMPO_CACHE: "false"
 
     steps:
       - *cache-deadline

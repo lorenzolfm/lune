@@ -665,8 +665,24 @@ let
             end
           )
       ] | flatten as $early_private_cache_errors
+    | [
+        $root.jobs | to_entries[]
+        | .key as $job_name
+        | [(.value.steps // []) | to_entries[]] as $steps
+        | [$steps[] | select((.value.uses // "") | startswith("tailscale/github-action@")) | .key] as $tailscale_idx
+        | [$steps[] | select((.value.run // "") | contains("networksetup -setdnsservers")) | .key] as $dns_idx
+        | [$steps[] | select(.value.id == "garimpo-probe") | .key] as $probe_idx
+        | select(($tailscale_idx | length) > 0)
+        | if ($probe_idx | length) != 1 then
+            "${ciPath}: job \($job_name) must probe Garimpo exactly once after joining the tailnet"
+          elif $probe_idx[0] < ($tailscale_idx + $dns_idx | max) then
+            "${ciPath}: job \($job_name) must probe Garimpo after the Tailscale and macOS DNS steps"
+          else
+            empty
+          end
+      ] as $probe_errors
     | {
-        errors: ([$root | cache_write_errors] + $step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $prefetch_errors + $tailscale_ping_errors + $early_private_cache_errors),
+        errors: ([$root | cache_write_errors] + $step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $prefetch_errors + $tailscale_ping_errors + $early_private_cache_errors + $probe_errors),
         hash_patterns: [$hash_file_tokens[] | select(test("^'[^']+'$")) | .[1:-1]]
       }
   '';
@@ -784,6 +800,8 @@ let
               | (.jobs."lint-linux".steps[] | select(.id == "tailscale").with.ping) = "garimpo-cache.tail174781.ts.net"
               | (.jobs."lint-linux".steps[] | select(.id == "nix-caches").run) += "\nurls+=(\"https://garimpo-cache.tail174781.ts.net/cache/main\")\n"
               | (.jobs."lint-linux".steps[] | select((.uses // "") | startswith("cachix/install-nix-action@")).with.extra_nix_config) += "\nextra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main\n"
+              | .jobs."lint-cross".steps |= map(select(.id != "garimpo-probe"))
+              | .jobs.daemon.steps |= (map(select(.id == "garimpo-probe")) + map(select(.id != "garimpo-probe")))
             ' <<<"$ci_json" | audit_workflow)"
             jq -e '
               any(.errors[]; endswith("cache export must require an open window")) and
@@ -792,7 +810,9 @@ let
               any(.errors[]; endswith("restore prefix must match the cache group, version and system")) and
               any(.errors[]; endswith("tailscale/github-action must not set ping")) and
               any(.errors[]; endswith("collect-nix-caches must not inject private cache URLs before readiness verification")) and
-              any(.errors[]; endswith("install-nix must not inject private cache URLs before readiness verification"))
+              any(.errors[]; endswith("install-nix must not inject private cache URLs before readiness verification")) and
+              any(.errors[]; endswith("job lint-cross must probe Garimpo exactly once after joining the tailnet")) and
+              any(.errors[]; endswith("job daemon must probe Garimpo after the Tailscale and macOS DNS steps"))
             ' <<<"$invalid_writes" >/dev/null
 
             site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
