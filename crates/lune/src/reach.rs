@@ -584,6 +584,41 @@ impl Luned {
         self.ask(|daemon, patience| async move { daemon.list_flows(patience, request).await })
     }
 
+    pub fn list_overnight_queue(
+        &mut self,
+    ) -> Result<luned::api::ListOvernightQueueResponse, String> {
+        let request = luned::api::ListOvernightQueueRequest {
+            on: self.asked_on(),
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.list_overnight_queue(patience, request).await },
+        )
+    }
+
+    pub fn remove_overnight_queue(
+        &mut self,
+        issue_urls: Vec<String>,
+    ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
+        let request = luned::api::RemoveOvernightQueueRequest {
+            on: self.asked_on(),
+            issue_urls,
+        };
+        self.ask(|daemon, patience| async move {
+            daemon.remove_overnight_queue(patience, request).await
+        })
+    }
+
+    pub fn prune_overnight_queue(
+        &mut self,
+    ) -> Result<luned::api::PruneOvernightQueueResponse, String> {
+        let request = luned::api::PruneOvernightQueueRequest {
+            on: self.asked_on(),
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.prune_overnight_queue(patience, request).await },
+        )
+    }
+
     fn answer_if_wanted<T, F>(
         &mut self,
         late: Duration,

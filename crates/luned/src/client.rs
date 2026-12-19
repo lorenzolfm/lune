@@ -1138,6 +1138,50 @@ impl Shared {
         .await
     }
 
+    pub async fn list_overnight_queue(
+        &self,
+        answer: Answer,
+        request: api::ListOvernightQueueRequest,
+    ) -> Result<api::ListOvernightQueueResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.list_overnight_queue(request).await
+        })
+        .await
+    }
+
+    pub async fn add_overnight_queue(
+        &self,
+        answer: Answer,
+        request: api::AddOvernightQueueRequest,
+    ) -> Result<api::AddOvernightQueueResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.add_overnight_queue(request).await
+        })
+        .await
+    }
+
+    pub async fn remove_overnight_queue(
+        &self,
+        answer: Answer,
+        request: api::RemoveOvernightQueueRequest,
+    ) -> Result<api::RemoveOvernightQueueResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.remove_overnight_queue(request).await
+        })
+        .await
+    }
+
+    pub async fn prune_overnight_queue(
+        &self,
+        answer: Answer,
+        request: api::PruneOvernightQueueRequest,
+    ) -> Result<api::PruneOvernightQueueResponse, Unasked> {
+        self.ask_unary(answer, |mut daemon| async move {
+            daemon.prune_overnight_queue(request).await
+        })
+        .await
+    }
+
     pub async fn note_input(&self, answer: Answer) -> Result<(), Unasked> {
         self.ask_unary(answer, |mut daemon| async move {
             daemon.note_input(api::NoteInputRequest {}).await
@@ -2751,6 +2795,34 @@ mod tests {
             &self,
             _: GrpcRequest<api::TalkBriefRequest>,
         ) -> Result<GrpcResponse<api::TalkBriefResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn list_overnight_queue(
+            &self,
+            _: GrpcRequest<api::ListOvernightQueueRequest>,
+        ) -> Result<GrpcResponse<api::ListOvernightQueueResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn add_overnight_queue(
+            &self,
+            _: GrpcRequest<api::AddOvernightQueueRequest>,
+        ) -> Result<GrpcResponse<api::AddOvernightQueueResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn remove_overnight_queue(
+            &self,
+            _: GrpcRequest<api::RemoveOvernightQueueRequest>,
+        ) -> Result<GrpcResponse<api::RemoveOvernightQueueResponse>, Status> {
+            Err(unserved())
+        }
+
+        async fn prune_overnight_queue(
+            &self,
+            _: GrpcRequest<api::PruneOvernightQueueRequest>,
+        ) -> Result<GrpcResponse<api::PruneOvernightQueueResponse>, Status> {
             Err(unserved())
         }
 

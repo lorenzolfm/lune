@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
-    cost_usd_to_micro_usd, share_windows, strip_effort_suffix,
+    cost_usd_to_micro_usd, freshest_windows, share_windows, strip_effort_suffix,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -139,6 +139,7 @@ pub struct StatusFiles {
     install_note: Option<String>,
     efforts: EffortSettings,
     scanner: HookScanner<ClaudeTelemetry>,
+    last_saved_usage: Vec<UsageWindow>,
     troubles: Troubles,
 }
 
@@ -153,6 +154,7 @@ impl StatusFiles {
             install_note: None,
             efforts: EffortSettings::default(),
             scanner: HookScanner::new(lune.join(FOLDER)),
+            last_saved_usage: Vec::new(),
             troubles: Troubles::default(),
         }
     }
@@ -239,6 +241,15 @@ impl StatusFiles {
                 });
         self.troubles.done();
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
+        let usages: Vec<AgentUsage> = entries
+            .iter()
+            .filter_map(|entry| entry.telemetry.usage().cloned())
+            .collect();
+        let freshest = freshest_windows(&usages);
+        if !freshest.is_empty() && freshest != self.last_saved_usage {
+            crate::talk::queue::save_claude_usage(&usages);
+            self.last_saved_usage = freshest;
+        }
         (entries, install_retry || scan_retry)
     }
 }

@@ -258,12 +258,27 @@ impl Worker {
         };
         let agents =
             core::ask(&self.core, core::Command::List).ok_or("luned cannot read agents")?;
+        let live_claude: Vec<_> = agents
+            .agents
+            .iter()
+            .filter(|agent| agent.runs_in() == crate::api::Harness::ClaudeCode)
+            .filter_map(|agent| {
+                lune_protocol::telemetry::AgentUsage::of_api(
+                    agent.telemetry.as_ref()?.usage.as_ref()?,
+                )
+            })
+            .collect();
+        if !live_claude.is_empty() {
+            budget::save_claude_usage(&live_claude);
+        }
+        let cached_claude = budget::load_claude_usage();
         let checked = Instant::now();
         let choice = budget::pick(
             limits,
             &running,
             agy.as_deref(),
             &agents.agents,
+            cached_claude.as_ref(),
             SystemTime::now(),
         )?;
         Ok(Admission {

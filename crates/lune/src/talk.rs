@@ -159,14 +159,19 @@ pub enum QueueChange {
         #[arg(
             long,
             value_name = "WORKTREE",
-            help = "Absolute path of the repository's main worktree"
+            help = "Absolute path of the repository's main worktree (defaults to current repository)"
         )]
-        repo: String,
+        repo: Option<String>,
         #[arg(required = true, value_name = "NUMBER")]
         issues: Vec<NonZeroU32>,
     },
-    #[command(about = "Remove an order by issue URL without stopping any flow")]
-    Remove { url: String },
+    #[command(about = "Remove orders by issue URL or number without stopping any flow")]
+    Remove {
+        #[arg(required = true, value_name = "ISSUE")]
+        issues: Vec<String>,
+    },
+    #[command(about = "Remove all expired needs-you orders from the overnight queue")]
+    Prune,
 }
 
 impl Action {
@@ -177,11 +182,12 @@ impl Action {
             None => queue::list(),
             Some(QueueChange::Add { repo, issues }) => {
                 match luned::tasks::shared().block_on(crate::daemon::running(path)) {
-                    Ok(_daemon) => queue::add(repo, issues),
+                    Ok(_daemon) => queue::add(repo.as_deref(), issues),
                     Err(why) => Err(why.to_string()),
                 }
             }
-            Some(QueueChange::Remove { url }) => queue::remove(url),
+            Some(QueueChange::Remove { issues }) => queue::remove(issues),
+            Some(QueueChange::Prune) => queue::prune(),
         };
         match result {
             Ok(lines) => {

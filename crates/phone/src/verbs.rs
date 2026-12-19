@@ -398,6 +398,88 @@ impl TalkBrief {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OvernightOrderState {
+    Queued,
+    Held,
+    Starting,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightOrder {
+    pub repo: String,
+    pub issue_url: String,
+    pub repository: String,
+    pub issue_number: u32,
+    pub night: String,
+    pub state: OvernightOrderState,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightQueueLimits {
+    pub from: String,
+    pub until: String,
+    pub free_gib: u32,
+    pub per_build_gib: u32,
+    pub min_percent: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightQueue {
+    pub orders: Vec<OvernightOrder>,
+    pub limits: Option<OvernightQueueLimits>,
+    pub stopped: Option<String>,
+    pub notices: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct OvernightQueuePruneResult {
+    pub pruned: u32,
+    pub queue: OvernightQueue,
+}
+
+impl OvernightQueue {
+    pub(crate) fn of(said: api::ListOvernightQueueResponse) -> OvernightQueue {
+        let orders = said
+            .orders
+            .into_iter()
+            .filter_map(|order| {
+                let state = match api::OvernightOrderState::try_from(order.state).ok()? {
+                    api::OvernightOrderState::Queued => OvernightOrderState::Queued,
+                    api::OvernightOrderState::Held => OvernightOrderState::Held,
+                    api::OvernightOrderState::Starting => OvernightOrderState::Starting,
+                    api::OvernightOrderState::Left => OvernightOrderState::Left,
+                    api::OvernightOrderState::Unspecified => return None,
+                };
+                Some(OvernightOrder {
+                    repo: order.repo,
+                    issue_url: order.issue_url,
+                    repository: order.repository,
+                    issue_number: order.issue_number,
+                    night: order.night,
+                    state,
+                    detail: order.detail,
+                })
+            })
+            .collect();
+        let limits = said.limits.map(|limits| OvernightQueueLimits {
+            from: limits.from,
+            until: limits.until,
+            free_gib: limits.free_gib,
+            per_build_gib: limits.per_build_gib,
+            min_percent: limits.min_percent,
+        });
+        OvernightQueue {
+            orders,
+            limits,
+            stopped: said.stopped,
+            notices: said.notices,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,5 +636,45 @@ mod tests {
         });
         assert_eq!(failed.error.as_deref(), Some("failure"));
         assert_eq!(failed.brief.as_deref(), Some("previous brief"));
+    }
+
+    #[test]
+    fn overnight_queue_maps_states_limits_and_notices() {
+        let mapped = OvernightQueue::of(api::ListOvernightQueueResponse {
+            orders: vec![
+                api::OvernightOrder {
+                    repo: "/tmp/repo".to_owned(),
+                    issue_url: "https://github.com/o/r/issues/7".to_owned(),
+                    repository: "o/r".to_owned(),
+                    issue_number: 7,
+                    night: "2026-06-01".to_owned(),
+                    state: api::OvernightOrderState::Held.into(),
+                    detail: Some("waiting for quota".to_owned()),
+                },
+                api::OvernightOrder {
+                    repo: "/tmp/repo".to_owned(),
+                    issue_url: "https://github.com/o/r/issues/8".to_owned(),
+                    repository: "o/r".to_owned(),
+                    issue_number: 8,
+                    night: "2026-06-01".to_owned(),
+                    state: api::OvernightOrderState::Unspecified.into(),
+                    detail: None,
+                },
+            ],
+            limits: Some(api::OvernightQueueLimits {
+                from: "22:00".to_owned(),
+                until: "07:00".to_owned(),
+                free_gib: 10,
+                per_build_gib: 20,
+                min_percent: 25,
+            }),
+            stopped: None,
+            notices: vec!["brief_at ignored".to_owned()],
+        });
+        assert_eq!(mapped.orders.len(), 1);
+        assert_eq!(mapped.orders[0].state, OvernightOrderState::Held);
+        assert_eq!(mapped.orders[0].issue_number, 7);
+        assert_eq!(mapped.limits.as_ref().unwrap().per_build_gib, 20);
+        assert_eq!(mapped.notices, vec!["brief_at ignored".to_owned()]);
     }
 }

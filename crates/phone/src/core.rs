@@ -26,7 +26,10 @@ use crate::api::{self, On};
 use crate::model::{Flow, FlowControl, Harness, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
-use crate::verbs::{Answer, Heard, Landed, Listed, Marked, Screen, Step, TalkBrief, Waiting};
+use crate::verbs::{
+    Answer, Heard, Landed, Listed, Marked, OvernightQueue, OvernightQueuePruneResult, Screen, Step,
+    TalkBrief, Waiting,
+};
 use crate::waits::{self, NonZeroDuration, positive};
 
 type Daemon = DaemonClient<Channel>;
@@ -596,6 +599,68 @@ impl Core {
 
     pub async fn retry_talk_brief(&self, on: Option<String>) -> Result<TalkBrief, Unanswered> {
         self.get_talk_brief(on, true).await
+    }
+
+    pub async fn list_overnight_queue(
+        &self,
+        on: Option<String>,
+    ) -> Result<OvernightQueue, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::ListOvernightQueueRequest { on: self::on(on) };
+        self.on_runtime(async move {
+            let said = rpc
+                .unary_or_unimplemented(Refusals::Others, |mut daemon| async move {
+                    daemon.list_overnight_queue(request).await
+                })
+                .await?;
+            Ok(said.map_or_else(OvernightQueue::default, OvernightQueue::of))
+        })
+        .await
+    }
+
+    pub async fn remove_overnight_queue(
+        &self,
+        on: Option<String>,
+        issue_urls: Vec<String>,
+    ) -> Result<OvernightQueue, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::RemoveOvernightQueueRequest {
+            on: self::on(on),
+            issue_urls,
+        };
+        self.on_runtime(async move {
+            let said = rpc
+                .unary(Refusals::Others, |mut daemon| async move {
+                    daemon.remove_overnight_queue(request).await
+                })
+                .await?;
+            Ok(said
+                .queue
+                .map_or_else(OvernightQueue::default, OvernightQueue::of))
+        })
+        .await
+    }
+
+    pub async fn prune_overnight_queue(
+        &self,
+        on: Option<String>,
+    ) -> Result<OvernightQueuePruneResult, Unanswered> {
+        let rpc = self.rpc.clone();
+        let request = api::PruneOvernightQueueRequest { on: self::on(on) };
+        self.on_runtime(async move {
+            let said = rpc
+                .unary(Refusals::Others, |mut daemon| async move {
+                    daemon.prune_overnight_queue(request).await
+                })
+                .await?;
+            Ok(OvernightQueuePruneResult {
+                pruned: said.pruned,
+                queue: said
+                    .queue
+                    .map_or_else(OvernightQueue::default, OvernightQueue::of),
+            })
+        })
+        .await
     }
 
     #[must_use]
