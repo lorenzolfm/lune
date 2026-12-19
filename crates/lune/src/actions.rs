@@ -295,6 +295,7 @@ pub enum Shortcut {
     Shrink,
     WidenSidebar,
     NarrowSidebar,
+    FilterProject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +366,7 @@ actions! {
     CloseWorktree,
     DeleteMerged,
     Projects,
+    FilterProject,
     RenameProject,
     CloseProject,
     ShipFromLink,
@@ -736,6 +738,12 @@ impl Action {
                 ChordScope::Anywhere,
                 "Open",
                 &["finder", "folder", "directory", "repository", "new", "add"],
+            ),
+            Action::FilterProject => sub(
+                Domain::Project,
+                'f',
+                "Filter or clear filter",
+                &["sidebar", "only", "show", "all"],
             ),
             Action::RenameProject => {
                 sub(Domain::Project, 'r', "Rename…", &["name", "title", "label"])
@@ -1380,6 +1388,7 @@ impl Action {
             Action::Shrink => Some(Shortcut::Shrink),
             Action::WidenSidebar => Some(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Some(Shortcut::NarrowSidebar),
+            Action::FilterProject => Some(Shortcut::FilterProject),
             _ => None,
         }
     }

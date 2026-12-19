@@ -47,12 +47,18 @@ private struct AgentSection: Hashable {
     }
 }
 
+private enum Resolution {
+    case open
+    case marking
+    case done
+}
+
 struct NeedRow: View {
     let need: Need
     @Binding var failed: ActionFailure?
     @Environment(Luned.self) private var luned
     @Environment(SensoryBus.self) private var sensory
-    @State private var resolving = false
+    @State private var resolution: Resolution = .open
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -70,13 +76,13 @@ struct NeedRow: View {
                 resolve()
             }
             .tint(Palette.accent)
-            .disabled(resolving)
+            .disabled(resolution != .open)
         }
         .contextMenu {
             Button("Mark done", systemImage: "checkmark.circle") {
                 resolve()
             }
-            .disabled(resolving)
+            .disabled(resolution != .open)
         }
     }
 
@@ -112,9 +118,8 @@ struct NeedRow: View {
 
     @ViewBuilder
     private var triageBar: some View {
-        if resolving {
-            InlineBusyLabel("Marking done…")
-        } else {
+        switch resolution {
+        case .open:
             Button(action: resolve) {
                 Label("Mark done", systemImage: "checkmark.circle")
                     .font(.subheadline.weight(.medium))
@@ -122,21 +127,28 @@ struct NeedRow: View {
                     .touchTarget()
             }
             .buttonStyle(.borderless)
+        case .marking:
+            InlineBusyLabel("Marking done…")
+        case .done:
+            Label("Marked done", systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Palette.mute)
         }
     }
 
     private func resolve() {
-        guard !resolving else { return }
-        resolving = true
+        guard resolution == .open else { return }
+        resolution = .marking
         Task {
             do {
                 try await luned.needDone(need)
+                resolution = .done
                 sensory.fire(.success)
             } catch {
                 failed = ActionFailure("Couldn’t mark done", detail: reason(error))
                 sensory.fire(.error)
+                resolution = .open
             }
-            resolving = false
         }
     }
 }

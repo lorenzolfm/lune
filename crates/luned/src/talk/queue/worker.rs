@@ -5,7 +5,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::FlowHarness;
-use lune_domain::projects::{Ask, Change, Dir, ShipAt};
+use lune_domain::projects::{Ask, Change, CloneTarget, Dir, ShipAt};
 use lune_protocol::github::{IssuePage, IssueState};
 
 use super::{
@@ -232,8 +232,17 @@ impl Worker {
     }
 
     fn running(&self, root: Dir) -> Result<Vec<FlowHarness>, String> {
-        flows::ask(&self.flows, |answer| flows::Command::OvernightLoad {
+        let target = layouts::ask(&self.layouts, |answer| layouts::Command::CloneTarget {
             root,
+            answer,
+        })
+        .ok_or("layouts stopped")??;
+        let project = match target {
+            CloneTarget::Existing(project) => Some(project),
+            CloneTarget::New => None,
+        };
+        flows::ask(&self.flows, |answer| flows::Command::OvernightLoad {
+            project,
             answer,
         })
         .map_err(|error| error.to_string())?
