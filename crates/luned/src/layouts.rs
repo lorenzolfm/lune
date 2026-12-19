@@ -49,13 +49,15 @@ use crate::resume::store::{
     OwnedResumeRecord, RecordSource, ResumeAttempt, ResumeStore, StoredResume,
 };
 use crate::resume::synthesize::{
-    LiveTerminal, SynthesizedResume, Synthesizer, agent_owns_foreground, is_agent_in_foreground,
-    primary_agent_in_terminal, terminal_agents,
+    LiveTerminal, SweepIndex, SynthesizedResume, Synthesizer, agent_owns_foreground,
+    is_agent_in_foreground, primary_agent_among, terminal_agents,
 };
 use crate::resume::{self, trust};
 use crate::shells::Shell;
 use crate::shows::{AskNumber, direction_said};
 use crate::sleep::{self, Asleep, IdleTracker, SleepConfig, SleepStore};
+#[cfg(test)]
+use crate::sleep::{NEGATIVE_SESSION_COOLDOWN, SleepBlocker};
 use crate::statuses::ActiveStatus;
 use crate::transcripts::{self, SessionId};
 use crate::watch::Troubles;
@@ -7038,27 +7040,33 @@ impl Layouts {
             return;
         };
         assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
-        self.read_runs_with_agents(&facts.agents);
-        self.check_sleep(&facts);
-    }
-
-    fn read_runs(&mut self) {
-        let agents = core::ask(&self.core, Core::AllAgents).unwrap_or_default();
-        self.read_runs_with_agents(&agents);
-    }
-
-    fn read_runs_with_agents(&mut self, agents: &[crate::agent::Agent]) {
-        if self.listed.is_empty() {
-            if !self.resume_synth.is_empty() {
-                self.resume_synth
-                    .refresh(&[], &[], &self.resume_config, Instant::now());
-            }
-            return;
-        }
         let now = Instant::now();
+        let mut index = self.build_sweep_index(&facts.agents);
+        self.read_runs_with_index(&mut index, now);
+        self.check_sleep(&facts, &mut index, now);
+    }
+
+    fn build_sweep_index<'a>(&self, agents: &'a [crate::agent::Agent]) -> SweepIndex<'a> {
+        self.build_sweep_index_with_parent(agents, crate::process::parent)
+    }
+
+    fn build_sweep_index_with_parent<'a>(
+        &self,
+        agents: &'a [crate::agent::Agent],
+        parent_lookup: impl FnMut(u32) -> Option<u32>,
+    ) -> SweepIndex<'a> {
+        let ship_logs: BTreeSet<TerminalViewId> = self
+            .store
+            .projects()
+            .into_iter()
+            .flat_map(Projects::terminals)
+            .filter(|(_, terminal)| terminal.is_ship_log())
+            .map(|(_, terminal)| terminal.id())
+            .collect();
         let live_terminals: Vec<LiveTerminal> = self
             .known
             .iter()
+            .filter(|(terminal, _)| !ship_logs.contains(terminal))
             .filter_map(|(&terminal, known)| {
                 let listed = self.listed.get(&known.key)?;
                 let Is::Running {
@@ -7070,9 +7078,6 @@ impl Layouts {
                 else {
                     return None;
                 };
-                if self.is_ship_log(terminal.view()) {
-                    return None;
-                }
                 Some(LiveTerminal {
                     terminal,
                     key: known.key,
@@ -7082,8 +7087,28 @@ impl Layouts {
                 })
             })
             .collect();
-        self.resume_synth
-            .refresh(&live_terminals, agents, &self.resume_config, now);
+        SweepIndex::build(live_terminals, agents, parent_lookup)
+    }
+
+    fn read_runs(&mut self) {
+        let agents = core::ask(&self.core, Core::AllAgents).unwrap_or_default();
+        self.read_runs_with_agents(&agents);
+    }
+
+    fn read_runs_with_agents(&mut self, agents: &[crate::agent::Agent]) {
+        let now = Instant::now();
+        let mut index = self.build_sweep_index(agents);
+        self.read_runs_with_index(&mut index, now);
+    }
+
+    fn read_runs_with_index(&mut self, index: &mut SweepIndex<'_>, now: Instant) {
+        if self.listed.is_empty() && self.resume_synth.is_empty() {
+            return;
+        }
+        self.resume_synth.refresh(index, &self.resume_config, now);
+        if self.listed.is_empty() {
+            return;
+        }
         let Layouts {
             store,
             known,
@@ -7097,31 +7122,31 @@ impl Layouts {
         let Some(projects) = store.projects() else {
             return;
         };
+        let held_terminals = held_terminals(projects);
         let mut ran = Vec::new();
         let mut elsewhere = Vec::new();
-        let mut parent_cache: HashMap<u32, Option<u32>> = HashMap::new();
         for (terminal, known) in known.iter_mut() {
             let Some(listed) = listed.get(&known.key) else {
                 continue;
             };
-            let Some((_, held)) = projects.holding_terminal(terminal.view()) else {
+            let Some(&held) = held_terminals.get(&terminal.view()) else {
                 continue;
             };
             if held.is_ship_log() {
                 continue;
             }
-            let chosen_osc = match &listed.is {
+            let chosen = match &listed.is {
                 Is::Running {
                     resumes: Some(resumes),
                     ..
-                } => Some(resumes.chosen().clone()),
-                Is::Running { resumes: None, .. } | Is::Ended { .. } => None,
+                } => Some((RecordSource::Osc7577, resumes.chosen())),
+                Is::Running { resumes: None, .. } | Is::Ended { .. } => resume_synth
+                    .get(*terminal)
+                    .map(|owned| (RecordSource::Synthesized, owned.as_record())),
             };
-            let chosen_synth = resume_synth.get(*terminal).cloned();
-            let has_live_resume = chosen_osc.is_some() || chosen_synth.is_some();
             if let Some(remade) = &mut known.remade
                 && let Some(Restored::Resuming { deadline }) = &remade.restored
-                && (has_live_resume || now >= *deadline)
+                && (chosen.is_some() || now >= *deadline)
             {
                 remade.restored = None;
             }
@@ -7132,29 +7157,25 @@ impl Layouts {
                     .and_then(|remade| remade.restored.as_ref()),
                 Some(Restored::Resuming { .. })
             );
-            let was_working =
-                terminal_is_working_agent(known.key, listed, agents, &mut parent_cache);
-            let store_result = if let Some(record) = chosen_osc {
-                match OwnedResumeRecord::try_for_current_user(record) {
-                    Some(owned) => resume_store.upsert_working(
-                        terminal.view(),
-                        RecordSource::Osc7577,
-                        owned,
-                        was_working,
-                    ),
-                    None => Err("resume record uid does not match current user".to_owned()),
+            let (terminal_agents, parent_cache) = index.agents_and_parent_cache(*terminal);
+            let was_working = terminal_is_working_agent(listed, terminal_agents, parent_cache);
+            let view = terminal.view();
+            let store_result = match chosen {
+                Some((source, record))
+                    if resume_store.matches_pending(view, source, record, was_working) =>
+                {
+                    Ok(())
                 }
-            } else if let Some(owned) = chosen_synth {
-                resume_store.upsert_working(
-                    terminal.view(),
-                    RecordSource::Synthesized,
-                    owned,
-                    was_working,
-                )
-            } else if !still_resuming {
-                resume_store.remove(terminal.view())
-            } else {
-                Ok(())
+                Some((source, record)) => {
+                    match OwnedResumeRecord::try_for_current_user(record.clone()) {
+                        Some(owned) => {
+                            resume_store.upsert_working(view, source, owned, was_working)
+                        }
+                        None => Err("resume record uid does not match current user".to_owned()),
+                    }
+                }
+                None if still_resuming => Ok(()),
+                None => resume_store.remove(view),
             };
             if let Err(why) = store_result {
                 troubles.say(format!(
@@ -7216,12 +7237,18 @@ impl Layouts {
         response
     }
 
-    fn check_sleep(&mut self, facts: &SleepFacts) {
+    fn check_sleep(&mut self, facts: &SleepFacts, index: &mut SweepIndex<'_>, now: Instant) {
         assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
-        let observations = self.sleep_observations(facts);
+        let projects_dir = claude::folder().map(|folder| folder.as_path().join("projects"));
+        let mut sessions = ClaudeSessions::new(
+            projects_dir.as_deref(),
+            Rescans::AfterCooldown,
+            transcripts::claude_project_dirs,
+        );
+        let observations = self.sleep_observations(facts, index, &mut sessions, now);
         let due: Vec<(TerminalViewId, Harness, crate::process::AgentPid)> = self
             .idle_tracker
-            .check(&self.sleep_config, &observations, Instant::now())
+            .check(&self.sleep_config, &observations, now)
             .into_iter()
             .map(|obs| (obs.terminal, obs.harness, obs.agent_pid))
             .collect();
@@ -7234,21 +7261,27 @@ impl Layouts {
         }
     }
 
-    fn sleep_observations(&self, facts: &SleepFacts) -> Vec<sleep::Observation> {
+    fn sleep_observations<Scan: FnMut(&Path) -> Vec<std::path::PathBuf>>(
+        &mut self,
+        facts: &SleepFacts,
+        index: &mut SweepIndex<'_>,
+        sessions: &mut ClaudeSessions<'_, Scan>,
+        now: Instant,
+    ) -> Vec<sleep::Observation> {
         assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
         assert!(self.known.len() <= VIEWS_MAX);
+        self.idle_tracker
+            .retain(|terminal| self.known.contains_key(&terminal));
         let Some(projects) = self.store.projects() else {
             return Vec::new();
         };
         let in_view = self.views_in_view(projects);
+        let held_terminals = held_terminals(projects);
         let host_keys: BTreeSet<TerminalKey> = self
             .clients
             .values()
             .filter_map(|client| client.runs_in)
             .collect();
-        let claude_projects = claude::folder().map(|folder| folder.as_path().join("projects"));
-        let mut claude_dirs: Option<Vec<std::path::PathBuf>> = None;
-        let mut parent_cache = HashMap::new();
         let mut observations = Vec::new();
         for (&terminal, known) in &self.known {
             assert!(!self.sleep_store.contains(terminal.view()));
@@ -7258,7 +7291,7 @@ impl Layouts {
             {
                 continue;
             }
-            let Some((_, held)) = projects.holding_terminal(terminal.view()) else {
+            let Some(&held) = held_terminals.get(&terminal.view()) else {
                 continue;
             };
             let Some(listed) = self.listed.get(&known.key) else {
@@ -7275,35 +7308,26 @@ impl Layouts {
                 continue;
             };
             let front_pid = front.as_ref().map(|f| f.pid.get());
-            let Some(agent) = primary_agent_in_terminal(
-                known.key,
-                root.get(),
-                front_pid,
-                &facts.agents,
-                &mut parent_cache,
-            ) else {
+            let (candidates, parent_cache) = index.agents_and_parent_cache(terminal);
+            let Some(agent) = primary_agent_among(root.get(), front_pid, candidates, parent_cache)
+            else {
                 continue;
             };
             let in_foreground =
-                is_agent_in_foreground(agent.pid.get(), root.get(), front_pid, &mut parent_cache);
-            let sibling_active =
-                terminal_agents(known.key, root.get(), &facts.agents, &mut parent_cache)
-                    .into_iter()
-                    .any(|other| {
-                        other.pid != agent.pid
-                            && (!matches!(
-                                other.status.status(),
-                                Some(
-                                    ActiveStatus::Done { .. }
-                                        | ActiveStatus::Idle
-                                        | ActiveStatus::Stopped
-                                )
-                            ) || other
-                                .status
-                                .subagents()
-                                .iter()
-                                .any(sleep::is_subagent_active))
-                    });
+                is_agent_in_foreground(agent.pid.get(), root.get(), front_pid, parent_cache);
+            let sibling_active = candidates.iter().copied().any(|other| {
+                other.pid != agent.pid
+                    && (!matches!(
+                        other.status.status(),
+                        Some(
+                            ActiveStatus::Done { .. } | ActiveStatus::Idle | ActiveStatus::Stopped
+                        )
+                    ) || other
+                        .status
+                        .subagents()
+                        .iter()
+                        .any(sleep::is_subagent_active))
+            });
             let can_resume = self.resume_store.unkept().is_none()
                 && self.sleep_store.unkept().is_none()
                 && self
@@ -7332,7 +7356,7 @@ impl Layouts {
             } else if matches!(status, Some(ActiveStatus::Idle | ActiveStatus::Stopped))
                 && !saw_working
             {
-                agent_has_saved_session(agent, claude_projects.as_deref(), &mut claude_dirs)
+                sessions.saved(terminal, known.key, agent, &mut self.idle_tracker, now)
             } else {
                 false
             };
@@ -7558,8 +7582,16 @@ impl Layouts {
             return Err(Failed::Refused("daemon state is unavailable".to_owned()));
         };
         assert!(facts.agents.len() <= crate::statuses::AGENTS_MAX);
-        self.read_runs_with_agents(&facts.agents);
-        let observations = self.sleep_observations(&facts);
+        let now = Instant::now();
+        let mut index = self.build_sweep_index(&facts.agents);
+        self.read_runs_with_index(&mut index, now);
+        let projects_dir = claude::folder().map(|folder| folder.as_path().join("projects"));
+        let mut sessions = ClaudeSessions::new(
+            projects_dir.as_deref(),
+            Rescans::Always,
+            transcripts::claude_project_dirs,
+        );
+        let observations = self.sleep_observations(&facts, &mut index, &mut sessions, now);
         let Some(observation) = observations
             .into_iter()
             .find(|observation| observation.terminal == terminal)
@@ -8273,32 +8305,96 @@ fn visible_views(layout: LayoutRef<'_>, focus: Option<ViewId>) -> Vec<ViewId> {
     views
 }
 
-fn agent_has_saved_session(
-    agent: &crate::agent::Agent,
-    claude_projects: Option<&Path>,
-    claude_dirs: &mut Option<Vec<std::path::PathBuf>>,
-) -> bool {
-    match agent.harness {
-        Harness::ClaudeCode => {
-            let Some(projects_dir) = claude_projects else {
-                return false;
-            };
-            let Some(id) = agent
-                .session_id
-                .as_ref()
-                .and_then(|id| SessionId::parse(id.as_str()))
-            else {
-                return false;
-            };
-            let dirs =
-                claude_dirs.get_or_insert_with(|| transcripts::claude_project_dirs(projects_dir));
-            transcripts::find_in(dirs, &id).is_some()
+fn held_terminals(projects: &Projects) -> HashMap<ViewId, &Terminal> {
+    let held: HashMap<ViewId, &Terminal> = projects
+        .terminals()
+        .map(|(_, terminal)| (terminal.id().view(), terminal))
+        .collect();
+    assert!(held.len() <= VIEWS_MAX);
+    held
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rescans {
+    Always,
+    AfterCooldown,
+}
+
+struct ClaudeProjects {
+    modified_at: Option<SystemTime>,
+    dirs: Option<Vec<std::path::PathBuf>>,
+}
+
+struct ClaudeSessions<'a, Scan> {
+    folder: Option<&'a Path>,
+    rescans: Rescans,
+    scan: Scan,
+    read: Option<ClaudeProjects>,
+}
+
+impl<'a, Scan: FnMut(&Path) -> Vec<std::path::PathBuf>> ClaudeSessions<'a, Scan> {
+    fn new(folder: Option<&'a Path>, rescans: Rescans, scan: Scan) -> Self {
+        Self {
+            folder,
+            rescans,
+            scan,
+            read: None,
         }
-        Harness::Pi => agent
-            .transcript
-            .as_ref()
-            .is_some_and(|transcript| transcript.path().is_file()),
-        Harness::Antigravity | Harness::Codex => agent.session_id.is_some(),
+    }
+
+    fn saved(
+        &mut self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        agent: &crate::agent::Agent,
+        idle_tracker: &mut IdleTracker,
+        now: Instant,
+    ) -> bool {
+        match agent.harness {
+            Harness::ClaudeCode => {
+                let Some(folder) = self.folder else {
+                    return false;
+                };
+                let Some(session_id) = agent
+                    .session_id
+                    .as_ref()
+                    .and_then(|session| SessionId::parse(session.as_str()))
+                else {
+                    return false;
+                };
+                if transcripts::find_in_expected_dir(folder, &agent.cwd, &session_id).is_some() {
+                    return true;
+                }
+                let read = self.read.get_or_insert_with(|| ClaudeProjects {
+                    modified_at: std::fs::metadata(folder)
+                        .and_then(|meta| meta.modified())
+                        .ok(),
+                    dirs: None,
+                });
+                let lookup = sleep::SessionLookup {
+                    key,
+                    agent_pid: agent.pid,
+                    session_id,
+                    projects_modified_at: read.modified_at,
+                };
+                if self.rescans == Rescans::AfterCooldown
+                    && idle_tracker.missed_lately(terminal, &lookup, now)
+                {
+                    return false;
+                }
+                let dirs = read.dirs.get_or_insert_with(|| (self.scan)(folder));
+                let found = transcripts::find_in(dirs, &lookup.session_id).is_some();
+                if !found {
+                    idle_tracker.missed(terminal, lookup, now);
+                }
+                found
+            }
+            Harness::Pi => agent
+                .transcript
+                .as_ref()
+                .is_some_and(|transcript| transcript.path().is_file()),
+            Harness::Antigravity | Harness::Codex => agent.session_id.is_some(),
+        }
     }
 }
 
@@ -8571,9 +8667,8 @@ fn is_plain_shell_without_agent(
 }
 
 fn terminal_is_working_agent(
-    key: TerminalKey,
     listed: &server::Terminal,
-    agents: &[crate::agent::Agent],
+    found: &[&crate::agent::Agent],
     parent_cache: &mut HashMap<u32, Option<u32>>,
 ) -> bool {
     let Is::Running {
@@ -8602,7 +8697,6 @@ fn terminal_is_working_agent(
         return false;
     }
     let front_pid = front.as_ref().map(|f| f.pid.get());
-    let found = terminal_agents(key, root.get(), agents, parent_cache);
     if found.is_empty() {
         return false;
     }
@@ -11962,6 +12056,548 @@ mod tests {
         assert!(!is_shell_alone(self_agent_pid, None, "bash"));
         assert!(!is_shell_alone(self_agent_pid, Some(&agent_front), "bash"));
         assert!(!is_shell_alone(other_agent_pid, Some(&bash_front), "bash"));
+    }
+
+    fn decided_status(
+        harness: Harness,
+        identity: &crate::process::AgentId,
+        status: ActiveStatus,
+    ) -> crate::statuses::Decided {
+        let rung = match harness {
+            Harness::ClaudeCode => lune_domain::agent::Rung::Feed,
+            Harness::Codex | Harness::Pi | Harness::Antigravity => {
+                lune_domain::agent::Rung::Transcript
+            }
+        };
+        let mut statuses = crate::statuses::Statuses::default();
+        statuses.record(crate::statuses::Report::new(
+            lune_domain::agent::Declared::of(harness, rung),
+            identity.clone(),
+            crate::statuses::RungUpdate::Active { status, at: None },
+        ));
+        statuses.decide(identity)
+    }
+
+    fn kept_layouts_with_terminals(
+        scratch: &Path,
+        count: usize,
+        home: &Dir,
+    ) -> (
+        Layouts,
+        Vec<(TerminalViewId, TerminalKey)>,
+        mpsc::Receiver<Core>,
+    ) {
+        let file = scratch.join("lune").join("projects");
+        let (core, told) = mpsc::sync_channel(128);
+        let (follower, _woken) = mpsc::sync_channel(8);
+        let mut layouts = unkept_layouts(core.clone(), follower);
+        layouts.store = projects::store_at(Ok(file), core);
+        layouts.resume_store = ResumeStore::in_memory();
+        layouts.sleep_store = SleepStore::in_memory();
+        let shell_path = scratch.join("bash");
+        fs::write(&shell_path, "").unwrap();
+        fs::set_permissions(&shell_path, fs::Permissions::from_mode(0o755)).unwrap();
+        layouts.shell = Shell::of(shell_path.into_os_string()).unwrap();
+        layouts.resume_config = resume::config::parse_config_toml("", None, Some(scratch));
+        let made = layouts.store.change(Change::AddProject {
+            spot: Spot::in_folder(home.clone(), None),
+            name: None,
+        });
+        let Ok(Some(Made::Project(project))) = made else {
+            panic!("a folder is made a project");
+        };
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .project_of(project)
+            .unwrap()
+            .worktrees()
+            .next()
+            .unwrap()
+            .id();
+        let mut terminals = Vec::with_capacity(count);
+        for idx in 0..count {
+            let terminal = layouts.store.fresh_terminal().unwrap();
+            let view = terminal.view();
+            let (placed, _) = placement(
+                layouts.layout(worktree).unwrap(),
+                None,
+                BesideLaid::Largest,
+                view,
+                UNSHOWN_SIZE,
+            )
+            .unwrap();
+            layouts
+                .changed(Change::Open {
+                    worktree,
+                    view: View::Terminal(Terminal::new(terminal, home.clone(), Runs::Shell)),
+                    placed,
+                    size: UNSHOWN_SIZE,
+                })
+                .unwrap();
+            let key = TerminalKey {
+                id: u32::try_from(idx + 1).unwrap().try_into().unwrap(),
+                made: OwnMade::from_nanos(5),
+            };
+            layouts.made(terminal, key, Instant::now(), None, None);
+            terminals.push((terminal, key));
+        }
+        (layouts, terminals, told)
+    }
+
+    fn running_with_pids(
+        root_pid: u32,
+        front_pid: u32,
+        front_argv: &[&str],
+        cwd: &str,
+        resumes: Option<Box<lune_protocol::program_resume::TerminalResumes>>,
+    ) -> server::Terminal {
+        let mut terminal = listed(Is::Running {
+            root: crate::process::AgentPid::new(root_pid).unwrap(),
+            front: Some(server::Foreground {
+                pid: crate::process::AgentPid::new(front_pid).unwrap(),
+                argv: front_argv.iter().map(|part| (*part).to_owned()).collect(),
+            }),
+            doing: None,
+            viewers: 0,
+            last_input_at: None,
+            statuses: ProgramStatuses::default(),
+            resumes,
+        });
+        terminal.cwd = Some(Cwd::parse(cwd).unwrap());
+        terminal
+    }
+
+    fn test_agent(
+        pid: u32,
+        harness: Harness,
+        session_id: &str,
+        cwd: &str,
+        status: ActiveStatus,
+        terminal: Option<TerminalKey>,
+    ) -> crate::agent::Agent {
+        let agent_pid = crate::process::AgentPid::new(pid).unwrap();
+        let identity = crate::process::AgentId::new(
+            agent_pid,
+            crate::process::Start::spelled("100".to_owned()).unwrap(),
+        );
+        crate::agent::Agent {
+            pid: agent_pid,
+            harness,
+            session_id: Some(Said::new(session_id.to_owned()).unwrap()),
+            cwd: Cwd::parse(cwd).unwrap(),
+            status: decided_status(harness, &identity, status),
+            started_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            name: None,
+            entrypoint: None,
+            terminal,
+            transcript: None,
+        }
+    }
+
+    fn osc_resumes(
+        pid: u32,
+        cwd: &str,
+        session_id: &str,
+    ) -> Box<lune_protocol::program_resume::TerminalResumes> {
+        let uid = rustix::process::getuid().as_raw();
+        let record = ResumeRecord::new(
+            lune_protocol::program_resume::ProcessPid::new(pid).unwrap(),
+            lune_protocol::program_resume::ProcStart::parse("100".to_owned()).unwrap(),
+            uid,
+            lune_protocol::program_resume::ProcessName::parse("claude".to_owned()).unwrap(),
+            None,
+            Some(lune_protocol::program_resume::ProcessArgv::bounded(vec![
+                "claude".to_owned(),
+            ])),
+            lune_protocol::program_resume::ProcessPlacement::ShellHosted,
+            ResumeArgv::parse(vec![
+                "claude".to_owned(),
+                "--resume".to_owned(),
+                session_id.to_owned(),
+            ])
+            .unwrap(),
+            Some(ResumeCwdSource::Explicit(
+                lune_protocol::program_resume::ResumeCwd::parse(cwd).unwrap(),
+            )),
+            ReportedAt::from_parts(1_700_000_000, 0).unwrap(),
+        );
+        Box::new(lune_protocol::program_resume::TerminalResumes::new(record, Vec::new()).unwrap())
+    }
+
+    #[test]
+    fn unified_sweep_matches_ran_stored_resume_and_sleep_observations() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let moved_dir = scratch.path().join("moved");
+        std::fs::create_dir_all(&moved_dir).unwrap();
+        let (mut layouts, terminals, _told) = kept_layouts_with_terminals(scratch.path(), 3, &home);
+
+        let (t1, k1) = terminals[0];
+        let (t2, k2) = terminals[1];
+        let (t3, k3) = terminals[2];
+
+        let sid1 = "11111111-1111-1111-1111-111111111111";
+        let sid2 = "22222222-2222-2222-2222-222222222222";
+        let sid3 = "33333333-3333-3333-3333-333333333333";
+
+        layouts.listed.insert(
+            k1,
+            running_with_pids(
+                1000,
+                1001,
+                &["claude"],
+                moved_dir.to_str().unwrap(),
+                Some(osc_resumes(1001, work_dir.to_str().unwrap(), sid1)),
+            ),
+        );
+        layouts.listed.insert(
+            k2,
+            running_with_pids(
+                2000,
+                2001,
+                &["claude"],
+                work_dir.to_str().unwrap(),
+                Some(osc_resumes(2001, work_dir.to_str().unwrap(), sid2)),
+            ),
+        );
+        layouts.listed.insert(
+            k3,
+            running_with_pids(
+                3000,
+                3000,
+                &["bash"],
+                work_dir.to_str().unwrap(),
+                Some(osc_resumes(3001, work_dir.to_str().unwrap(), sid3)),
+            ),
+        );
+
+        let agents = vec![
+            test_agent(
+                1001,
+                Harness::ClaudeCode,
+                sid1,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Working,
+                None,
+            ),
+            test_agent(
+                2001,
+                Harness::Codex,
+                sid2,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Idle,
+                None,
+            ),
+            test_agent(
+                2002,
+                Harness::Codex,
+                "22222222-2222-2222-2222-222222222223",
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Working,
+                None,
+            ),
+            test_agent(
+                3001,
+                Harness::Codex,
+                sid3,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Idle,
+                None,
+            ),
+        ];
+        let parents = HashMap::from([
+            (1001, Some(1000)),
+            (1000, Some(1)),
+            (2001, Some(2000)),
+            (2002, Some(2000)),
+            (2000, Some(1)),
+            (3001, Some(3000)),
+            (3000, Some(1)),
+        ]);
+        let now = Instant::now();
+        let mut index = layouts
+            .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
+        layouts.read_runs_with_index(&mut index, now);
+
+        let projects = layouts.kept().unwrap();
+        let (_, held1) = projects.holding_terminal(t1.view()).unwrap();
+        assert_eq!(held1.folder().as_str(), moved_dir.to_str().unwrap());
+        assert!(layouts.resume_store.get(t1.view()).unwrap().was_working);
+        assert!(!layouts.resume_store.get(t2.view()).unwrap().was_working);
+        assert!(!layouts.resume_store.get(t3.view()).unwrap().was_working);
+
+        let facts = SleepFacts {
+            agents: agents.clone(),
+            topics: BTreeMap::new(),
+            flow_views: BTreeSet::new(),
+            orchestrator_views: BTreeSet::new(),
+        };
+        let observations = layouts.sleep_observations(
+            &facts,
+            &mut index,
+            &mut ClaudeSessions::new(
+                None,
+                Rescans::AfterCooldown,
+                transcripts::claude_project_dirs,
+            ),
+            now,
+        );
+        assert_eq!(observations.len(), 3);
+        let obs1 = observations.iter().find(|obs| obs.terminal == t1).unwrap();
+        assert_eq!(obs1.agent_pid.get(), 1001);
+        assert_eq!(obs1.status, Some(ActiveStatus::Working));
+        assert_eq!(obs1.blocker, None);
+
+        let obs2 = observations.iter().find(|obs| obs.terminal == t2).unwrap();
+        assert_eq!(obs2.agent_pid.get(), 2001);
+        assert_eq!(obs2.blocker, Some(SleepBlocker::SiblingAgentActive));
+
+        let obs3 = observations.iter().find(|obs| obs.terminal == t3).unwrap();
+        assert_eq!(obs3.agent_pid.get(), 3001);
+        assert_eq!(obs3.blocker, Some(SleepBlocker::NotForeground));
+    }
+
+    #[test]
+    fn the_sweep_index_leaves_out_the_agents_of_a_ship_s_log() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, terminals, _told) = kept_layouts_with_terminals(scratch.path(), 1, &home);
+        let (shell, shell_key) = terminals[0];
+        let worktree = layouts
+            .kept()
+            .unwrap()
+            .holding_terminal(shell.view())
+            .unwrap()
+            .0
+            .id();
+        let log = layouts.store.fresh_terminal().unwrap();
+        let (placed, _) = placement(
+            layouts.layout(worktree).unwrap(),
+            None,
+            BesideLaid::Largest,
+            log.view(),
+            UNSHOWN_SIZE,
+        )
+        .unwrap();
+        layouts
+            .changed(Change::Open {
+                worktree,
+                view: View::Terminal(Terminal::ship_log(log, home)),
+                placed,
+                size: UNSHOWN_SIZE,
+            })
+            .unwrap();
+        let log_key = TerminalKey {
+            id: 2.try_into().unwrap(),
+            made: OwnMade::from_nanos(5),
+        };
+        layouts.made(log, log_key, Instant::now(), None, None);
+
+        let work = work_dir.to_str().unwrap();
+        let mut agents = Vec::new();
+        for (key, root) in [(shell_key, 1000), (log_key, 2000)] {
+            let running = running_with_pids(root, root, &["claude"], work, None);
+            layouts.listed.insert(key, running);
+            agents.push(test_agent(
+                root,
+                Harness::ClaudeCode,
+                "11111111-1111-1111-1111-111111111111",
+                work,
+                ActiveStatus::Idle,
+                None,
+            ));
+        }
+        let index = layouts.build_sweep_index_with_parent(&agents, |_| None);
+        let indexed: Vec<TerminalViewId> = index
+            .live_terminals()
+            .iter()
+            .map(|live| live.terminal)
+            .collect();
+        assert_eq!(indexed, [shell]);
+        assert_eq!(index.agents_for(shell).len(), 1);
+        assert_eq!(index.agents_for(log).len(), 0);
+    }
+
+    #[test]
+    fn idle_claude_negative_transcript_scan_throttles_and_detects_new_transcript() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work_dir = scratch.path().join("work");
+        let projects_dir = scratch.path().join("claude").join("projects");
+        let other_proj = projects_dir.join("other-project");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&other_proj).unwrap();
+        let home = Dir::parse(work_dir.to_str().unwrap()).unwrap();
+        let (mut layouts, terminals, _told) = kept_layouts_with_terminals(scratch.path(), 3, &home);
+
+        let (t1, k1) = terminals[0];
+        let (t2, k2) = terminals[1];
+        let (t3, k3) = terminals[2];
+        layouts.listed.insert(
+            k1,
+            running_with_pids(1000, 1001, &["claude"], work_dir.to_str().unwrap(), None),
+        );
+        layouts.listed.insert(
+            k2,
+            running_with_pids(2000, 2001, &["claude"], work_dir.to_str().unwrap(), None),
+        );
+        layouts.listed.insert(
+            k3,
+            running_with_pids(3000, 3001, &["claude"], work_dir.to_str().unwrap(), None),
+        );
+
+        let sid1 = "11111111-1111-1111-1111-111111111111";
+        let sid2 = "22222222-2222-2222-2222-222222222222";
+        let sid3 = "33333333-3333-3333-3333-333333333333";
+        let agents = vec![
+            test_agent(
+                1001,
+                Harness::ClaudeCode,
+                sid1,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Idle,
+                Some(k1),
+            ),
+            test_agent(
+                2001,
+                Harness::ClaudeCode,
+                sid2,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Idle,
+                Some(k2),
+            ),
+            test_agent(
+                3001,
+                Harness::ClaudeCode,
+                sid3,
+                work_dir.to_str().unwrap(),
+                ActiveStatus::Idle,
+                Some(k3),
+            ),
+        ];
+        let parents = HashMap::from([(1001, Some(1000)), (2001, Some(2000)), (3001, Some(3000))]);
+        let facts = SleepFacts {
+            agents: agents.clone(),
+            topics: BTreeMap::new(),
+            flow_views: BTreeSet::new(),
+            orchestrator_views: BTreeSet::new(),
+        };
+        let mut scans = 0usize;
+        let t0 = Instant::now();
+
+        let mut index = layouts
+            .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
+        let obs = layouts.sleep_observations(
+            &facts,
+            &mut index,
+            &mut ClaudeSessions::new(
+                Some(projects_dir.as_path()),
+                Rescans::AfterCooldown,
+                |dir| {
+                    scans += 1;
+                    transcripts::claude_project_dirs(dir)
+                },
+            ),
+            t0,
+        );
+        assert_eq!(scans, 1);
+        assert!(obs.iter().all(|item| !item.has_saved_session));
+
+        for step in 1..=5 {
+            let mut index = layouts
+                .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
+            let obs = layouts.sleep_observations(
+                &facts,
+                &mut index,
+                &mut ClaudeSessions::new(
+                    Some(projects_dir.as_path()),
+                    Rescans::AfterCooldown,
+                    |dir| {
+                        scans += 1;
+                        transcripts::claude_project_dirs(dir)
+                    },
+                ),
+                t0 + Duration::from_secs(step * 2),
+            );
+            assert_eq!(scans, 1);
+            assert!(obs.iter().all(|item| !item.has_saved_session));
+        }
+
+        let expected_dir = projects_dir.join(transcripts::claude_project_dir_name(
+            &Cwd::parse(work_dir.to_str().unwrap()).unwrap(),
+        ));
+        std::fs::create_dir_all(&expected_dir).unwrap();
+        std::fs::write(expected_dir.join(format!("{sid3}.jsonl")), "{}\n").unwrap();
+        std::fs::write(other_proj.join(format!("{sid1}.jsonl")), "{}\n").unwrap();
+
+        let mut index = layouts
+            .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
+        let obs = layouts.sleep_observations(
+            &facts,
+            &mut index,
+            &mut ClaudeSessions::new(
+                Some(projects_dir.as_path()),
+                Rescans::AfterCooldown,
+                |dir| {
+                    scans += 1;
+                    transcripts::claude_project_dirs(dir)
+                },
+            ),
+            t0 + NEGATIVE_SESSION_COOLDOWN,
+        );
+        assert_eq!(scans, 2);
+        assert!(
+            obs.iter()
+                .find(|item| item.terminal == t1)
+                .unwrap()
+                .has_saved_session
+        );
+        assert!(
+            !obs.iter()
+                .find(|item| item.terminal == t2)
+                .unwrap()
+                .has_saved_session
+        );
+        assert!(
+            obs.iter()
+                .find(|item| item.terminal == t3)
+                .unwrap()
+                .has_saved_session
+        );
+
+        let new_proj = projects_dir.join("brand-new-project");
+        std::fs::create_dir_all(&new_proj).unwrap();
+        std::fs::write(new_proj.join(format!("{sid2}.jsonl")), "{}\n").unwrap();
+        let later = projects_dir.metadata().unwrap().modified().unwrap() + Duration::from_secs(2);
+        std::fs::File::open(&projects_dir)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let mut index = layouts
+            .build_sweep_index_with_parent(&agents, |pid| parents.get(&pid).copied().flatten());
+        let obs = layouts.sleep_observations(
+            &facts,
+            &mut index,
+            &mut ClaudeSessions::new(
+                Some(projects_dir.as_path()),
+                Rescans::AfterCooldown,
+                |dir| {
+                    scans += 1;
+                    transcripts::claude_project_dirs(dir)
+                },
+            ),
+            t0 + NEGATIVE_SESSION_COOLDOWN + Duration::from_secs(2),
+        );
+        assert!(
+            obs.iter()
+                .find(|item| item.terminal == t2)
+                .unwrap()
+                .has_saved_session
+        );
     }
 
     #[test]
