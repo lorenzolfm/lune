@@ -30,6 +30,11 @@ enum Palette {
     static let peach = adapting(\.peach)
     static let mute = adapting(\.mute)
     static let accent = adapting(\.accent)
+    static let fillAccent = adapting(\.fillAccent)
+    static let fillBlue = adapting(\.fillBlue)
+    static let fillRed = adapting(\.fillRed)
+    static let fillMute = adapting(\.fillMute)
+    static let border = adapting(\.border)
 
     static func hue(_ hue: MoonlightHue) -> Color {
         switch hue {
@@ -76,6 +81,16 @@ extension View {
 
     func touchTarget() -> some View {
         frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
+
+    func controlBorder(cornerRadius: CGFloat, selected: Bool = false) -> some View {
+        overlay {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    selected ? Palette.accent : Palette.border,
+                    lineWidth: selected ? 1.5 : 1
+                )
+        }
     }
 }
 

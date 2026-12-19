@@ -247,6 +247,7 @@ struct AskComposer: View {
             .padding(.horizontal, 5)
             .padding(.vertical, 4)
             .background(Palette.lifted, in: RoundedRectangle(cornerRadius: 26))
+            .controlBorder(cornerRadius: 26, selected: typing.wrappedValue)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
