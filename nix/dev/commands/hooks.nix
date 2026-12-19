@@ -11,7 +11,11 @@ in
   name = "hooks";
   usage = "<install [--force]|run|status|uninstall>";
   help = "manage Nix-built git pre-commit hooks (dev fmt --check and dev lint)";
-  tools = [ pkgs.git ];
+  tools = [
+    pkgs.coreutils
+    pkgs.git
+    pkgs.nix
+  ];
   text = ''
     hooks_dir=${qHooksDir}
 
@@ -34,18 +38,29 @@ in
       fi
     }
 
+    gc_root() {
+      printf '%s/lune-git-hooks\n' "$(git rev-parse --path-format=absolute --git-common-dir)"
+    }
+
     install_hooks() {
-      local force="$1" current
+      local force="$1" current root
       require_git
+      root="$(gc_root)"
       current="$(git config --get core.hooksPath 2>/dev/null || true)"
-      if [ "$current" = "$hooks_dir" ]; then
+      if [ "$current" = "$hooks_dir" ] && [ "$(readlink "$root")" = "$hooks_dir" ]; then
         return 0
       fi
       if [ -n "$current" ] && ! is_lune_hooks_path "$current" && [ "$force" != true ]; then
         printf 'dev hooks: keeping custom core.hooksPath %s (run "dev hooks install --force" to replace it)\n' "$current" >&2
         return 1
       fi
+      nix-store --realise "$hooks_dir" --add-root "$root" >/dev/null
       git config --local core.hooksPath "$hooks_dir"
+      current="$(git config --get core.hooksPath)"
+      if [ "$current" != "$hooks_dir" ]; then
+        printf 'dev hooks: core.hooksPath %s still overrides the local one, so the lune hooks do not run; unset it first\n' "$current" >&2
+        return 1
+      fi
     }
 
     show_status() {
@@ -83,6 +98,7 @@ in
         return 1
       fi
       git config --local --unset core.hooksPath
+      rm -f "$(gc_root)"
       echo "dev hooks: uninstalled pre-commit hooks"
     }
 

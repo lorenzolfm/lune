@@ -5,6 +5,36 @@
 }:
 let
   inherit (pkgs) lib;
+
+  clientHooks = [
+    "applypatch-msg"
+    "commit-msg"
+    "post-applypatch"
+    "post-checkout"
+    "post-commit"
+    "post-merge"
+    "post-rewrite"
+    "pre-applypatch"
+    "pre-auto-gc"
+    "pre-merge-commit"
+    "pre-push"
+    "pre-rebase"
+    "prepare-commit-msg"
+    "sendemail-validate"
+  ];
+
+  checkoutHook =
+    name:
+    pkgs.writeShellApplication {
+      inherit name;
+      text = ''
+        hook="$(${lib.getExe pkgs.git} rev-parse --git-common-dir)/hooks/${name}"
+        if [ -x "$hook" ]; then
+          exec "$hook" "$@"
+        fi
+      '';
+    };
+
   preCommit = pkgs.writeShellApplication {
     name = "pre-commit";
     text = ''
@@ -14,12 +44,21 @@ let
       exit "$status"
     '';
   };
-  hooksDir = pkgs.linkFarm "lune-git-hooks" [
-    {
-      name = "pre-commit";
-      path = lib.getExe preCommit;
+
+  preCommitThenCheckoutHook = pkgs.writeShellApplication {
+    name = "pre-commit";
+    text = ''
+      ${lib.getExe preCommit}
+      exec ${lib.getExe (checkoutHook "pre-commit")} "$@"
+    '';
+  };
+
+  hooksDir = pkgs.linkFarm "lune-git-hooks" (
+    lib.genAttrs clientHooks (name: lib.getExe (checkoutHook name))
+    // {
+      pre-commit = lib.getExe preCommitThenCheckoutHook;
     }
-  ];
+  );
 in
 {
   inherit preCommit hooksDir;

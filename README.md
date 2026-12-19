@@ -376,7 +376,8 @@ Entering `nix develop` (or `direnv` via `.envrc`) runs `dev hooks install`, sett
 local Git `core.hooksPath` to a Nix-built `pre-commit` hook that runs `dev fmt --check`
 and `dev lint` on every commit (including in `wt` worktrees and plain shells outside
 `nix develop`). Existing custom `core.hooksPath` settings are preserved with a warning
-until you run `dev hooks install --force`. Use `dev hooks status`, `dev hooks run`, or
+until you run `dev hooks install --force`, and client-side hooks already in `.git/hooks`
+still run. Use `dev hooks status`, `dev hooks run`, or
 `dev hooks uninstall` to inspect, trigger, or remove the hook.
 
 Dev builds keep line tables, so panics and backtraces name the file and line,
