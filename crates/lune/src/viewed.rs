@@ -112,6 +112,10 @@ const CLOSE: char = 'd';
 
 const ZOOM_BADGE: &str = " ZOOM ";
 
+const ZOOM_BADGE_COLUMNS: u16 = 6;
+
+const _: () = assert!(ZOOM_BADGE.len() == ZOOM_BADGE_COLUMNS as usize);
+
 const UNSENT_MAX: usize = 256;
 
 const UNSENT_FOR: Duration = Duration::from_secs(10);
@@ -1451,6 +1455,23 @@ impl Layout {
         }
     }
 
+    fn zoomed(&self) -> bool {
+        self.laid()
+            .is_some_and(|laid| laid.shows() == Some(Shows::Full))
+    }
+
+    fn stretched_side(&self, along: Towards) -> Option<Direction> {
+        let laid = self.laid()?;
+        let rect = laid.focused()?.rect;
+        let (columns, rows) = laid.size().get();
+        Some(match along {
+            Towards::Right if rect.column + rect.columns < columns => Direction::Right,
+            Towards::Right => Direction::Left,
+            Towards::Down if rect.row + rect.rows < rows => Direction::Down,
+            Towards::Down => Direction::Up,
+        })
+    }
+
     fn view_tabs(&self, view: ViewId, outer: Rect) -> Vec<TabSpan<ViewId>> {
         let Some((holder, _)) = self.bar_holder() else {
             return Vec::new();
@@ -1461,7 +1482,10 @@ impl Layout {
         let Some(laid) = self.laid() else {
             return Vec::new();
         };
-        let width = outer.width.saturating_sub(2);
+        let mut width = outer.width.saturating_sub(2);
+        if self.zoomed() && badges_zoom(outer) {
+            width -= ZOOM_BADGE_COLUMNS + 1;
+        }
         if width == 0 {
             return Vec::new();
         }
@@ -1755,9 +1779,7 @@ impl Layout {
             Some((id, harness))
         });
         let focused = self.focused();
-        let zoomed = self
-            .laid()
-            .is_some_and(|laid| laid.shows() == Some(Shows::Full));
+        let zoomed = self.zoomed();
         let selection = self.pointer.selection();
         let pointed = hover.and_then(|at| self.pointed(at));
         let drawn_views: Vec<(ViewId, Found, Placed)> = self
@@ -2042,28 +2064,27 @@ fn draw_pending_go_border(buffer: &mut Buffer, views: Rect, outer: Rect) {
     );
 }
 
+fn badges_zoom(outer: Rect) -> bool {
+    outer.width.saturating_sub(2) > ZOOM_BADGE_COLUMNS + 1
+}
+
 fn draw_zoom_badge(buffer: &mut Buffer, views: Rect, outer: Rect) {
-    if outer.height == 0 || outer.width < 4 {
+    assert!(
+        buffer.area.union(views) == buffer.area,
+        "a zoom badge is drawn inside the buffer"
+    );
+    let shown = outer.intersection(views);
+    if shown.is_empty() || !badges_zoom(shown) || shown.y != outer.y {
         return;
     }
-    let top = outer.top();
-    let inner_left = outer.left().saturating_add(1);
-    let inner_right = outer
-        .right()
-        .saturating_sub(1)
-        .min(views.right())
-        .min(buffer.area.right());
-    if inner_left >= inner_right || !views.contains(Position::new(inner_left, top)) {
-        return;
-    }
-    let badge_width = u16::try_from(ZOOM_BADGE.width()).expect("zoom badge fits in u16");
-    let start = inner_right.saturating_sub(badge_width).max(inner_left);
-    let room = usize::from(inner_right - start);
+    let end = views.right().min(outer.right() - 1);
+    let start = end - ZOOM_BADGE_COLUMNS;
+    assert!(start > shown.x, "a zoom badge leaves its border's corner");
     let style = Style::new()
         .fg(moonlight::INK)
         .bg(moonlight::YELLOW)
         .add_modifier(Modifier::BOLD);
-    buffer.set_stringn(start, top, ZOOM_BADGE, room, style);
+    buffer.set_string(start, outer.y, ZOOM_BADGE, style);
 }
 
 fn draw_view_tabs(
@@ -3201,29 +3222,36 @@ impl Viewed {
     }
 
     pub fn grow(&mut self, growth: Growth) {
-        self.resize_pane(Sides::Every, growth);
+        self.ask(LayoutAsked::Resize {
+            sides: Sides::Every,
+            growth,
+        });
     }
 
-    pub fn resize_pane(&mut self, sides: Sides, growth: Growth) {
-        self.ask(LayoutAsked::Resize { sides, growth });
+    pub fn resize_pane(&mut self, side: Direction, growth: Growth) {
+        self.ask(LayoutAsked::Resize {
+            sides: Sides::One(side),
+            growth,
+        });
     }
 
-    pub fn move_pane(&mut self, step: Step) {
-        self.ask(LayoutAsked::Move(step));
+    pub fn stretch_pane(&mut self, along: Towards, growth: Growth) {
+        if let Some(side) = self.layout.stretched_side(along) {
+            self.resize_pane(side, growth);
+        }
     }
 
-    #[must_use]
-    pub fn can_zoom(&self) -> bool {
-        self.layout.laid().is_some_and(|laid| {
-            laid.shows() == Some(Shows::Full)
-                || laid
-                    .tab()
-                    .and_then(|at| laid.tabs().get(at))
-                    .is_some_and(|tab| tab.views.len() > 1)
-        })
+    pub fn swap_pane(&mut self, direction: Direction) {
+        self.ask(LayoutAsked::Move(Step::Direction(direction)));
     }
 
-    pub fn fullscreen(&mut self) {
+    fn can_zoom(&self) -> bool {
+        self.layout
+            .laid()
+            .is_some_and(|laid| laid.in_tab().nth(1).is_some())
+    }
+
+    pub fn zoom_pane(&mut self) {
         if self.can_zoom() {
             self.ask(LayoutAsked::Fullscreen);
         }
@@ -7375,7 +7403,6 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         assert!(matches!(viewed.heard(single), Heeded::Changed));
         assert!(!viewed.can_zoom(), "single-pane tab cannot be zoomed");
-        viewed.fullscreen();
 
         let split = Heard::Laid {
             laid: Laid::heard(show_response::Laid {
@@ -7401,10 +7428,103 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         assert!(matches!(viewed.heard(split), Heeded::Changed));
         assert!(viewed.can_zoom(), "multi-pane tab can be zoomed");
-        viewed.fullscreen();
-        viewed.resize_pane(Sides::One(Direction::Right), Growth::Grow);
-        viewed.move_pane(Step::Direction(Direction::Right));
-        viewed.open(Opens::Shell, Placing::SplitTowards(Towards::Right));
-        viewed.open(Opens::Shell, Placing::SplitTowards(Towards::Down));
+    }
+
+    #[test]
+    fn a_stretch_moves_the_far_border_and_the_near_one_on_the_last_pane() {
+        let mut layout = Layout::new(worktree(1), None);
+        assert_eq!(layout.stretched_side(Towards::Right), None);
+        let three = |focused| {
+            Laid::heard(show_response::Laid {
+                worktree: 1,
+                size: Some(show_request::Size {
+                    columns: 20,
+                    rows: 8,
+                }),
+                views: vec![
+                    view(11, (0, 0, 10, 8), Some(1)),
+                    view(12, (10, 0, 10, 4), Some(2)),
+                    view(13, (10, 4, 10, 4), Some(3)),
+                ],
+                shown: Some(show_response::laid::Shown::Tiled(focused)),
+                version: None,
+                tabs: Vec::new(),
+            })
+            .unwrap()
+        };
+        for (focused, across, down) in [
+            (11, Direction::Right, Direction::Up),
+            (12, Direction::Left, Direction::Down),
+            (13, Direction::Left, Direction::Up),
+        ] {
+            layout.laid_out(three(focused));
+            assert_eq!(
+                (
+                    layout.stretched_side(Towards::Right),
+                    layout.stretched_side(Towards::Down)
+                ),
+                (Some(across), Some(down)),
+                "view {focused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zoomed_pane_s_tabs_leave_its_badge_room() {
+        use show_response::laid::Shown as Said;
+        let mut layout = split_layout();
+        let long = ["a very long title", "another long one"];
+        layout.titles = [
+            (terminal(11), long[0].to_owned()),
+            (terminal(13), long[1].to_owned()),
+        ]
+        .into();
+        let mut views = halves();
+        views.push(view(13, (0, 0, 20, 4), Some(3)));
+        let full = Laid::heard(show_response::Laid {
+            worktree: 1,
+            size: Some(show_request::Size {
+                columns: 20,
+                rows: 4,
+            }),
+            views,
+            shown: Some(Said::Full(11)),
+            version: None,
+            tabs: vec![
+                luned::api::LaidTab {
+                    views: vec![11, 12],
+                    focus: 11,
+                    full: true,
+                },
+                luned::api::LaidTab {
+                    views: vec![13],
+                    focus: 13,
+                    full: false,
+                },
+            ],
+        });
+        layout.laid_out(full.unwrap());
+        let area = Rect::new(0, 0, 20, 5);
+        let mut buffer = Buffer::empty(area);
+        layout.draw(Clean::of_empty(&mut buffer, area), None, None);
+        let border = row(&buffer, 1, 0, 20);
+        assert!(border.ends_with("─ ZOOM ╮"), "{border:?}");
+        for (columns, rows) in [(20, 1), (20, 2), (9, 5), (1, 5)] {
+            let area = Rect::new(0, 0, columns, rows);
+            let mut small = Buffer::empty(area);
+            layout.draw(Clean::of_empty(&mut small, area), None, None);
+        }
+        let spans = layout.view_tabs(terminal(11), Rect::new(0, 0, 20, 4));
+        assert_eq!(spans.len(), 2, "both tabs stay on the border");
+        let last = &spans[1];
+        assert!(
+            last.column + last.columns < 20 - 2 - ZOOM_BADGE_COLUMNS,
+            "no tab lies under the badge: {spans:?}"
+        );
+        let narrow = layout.view_tabs(terminal(11), Rect::new(0, 0, 9, 4));
+        assert!(
+            !narrow.is_empty(),
+            "a border too narrow for both keeps its tabs"
+        );
     }
 }

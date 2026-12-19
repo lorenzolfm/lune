@@ -57,7 +57,7 @@ use luned::review_post::{
 use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
 use luned::work;
-use luned::{Destination, Direction, Growth, Sides, Step, Towards};
+use luned::{Destination, Direction, Growth, Towards};
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -790,97 +790,45 @@ enum WindowCommand {
     Zoom,
     Split(Towards),
     Swap(Direction),
-    Resize(Sides, Growth),
+    Resize { side: Direction, growth: Growth },
+    Stretch { along: Towards, growth: Growth },
 }
 
 fn window_command(code: KeyCode, modifiers: KeyModifiers) -> Option<WindowCommand> {
-    let bare_or_ctrl = modifiers.is_empty() || modifiers == KeyModifiers::CONTROL;
-    let bare_or_shift = modifiers.is_empty() || modifiers == KeyModifiers::SHIFT;
-    if bare_or_ctrl {
-        match code {
-            KeyCode::Char('h') | KeyCode::Left => {
-                return Some(WindowCommand::Step(Direction::Left));
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                return Some(WindowCommand::Step(Direction::Down));
-            }
-            KeyCode::Char('k') | KeyCode::Up => return Some(WindowCommand::Step(Direction::Up)),
-            KeyCode::Char('l') | KeyCode::Right => {
-                return Some(WindowCommand::Step(Direction::Right));
-            }
-            KeyCode::Char('z') => return Some(WindowCommand::Zoom),
-            KeyCode::Char('v') => return Some(WindowCommand::Split(Towards::Right)),
-            KeyCode::Char('s') => return Some(WindowCommand::Split(Towards::Down)),
-            KeyCode::Char('-') => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Down),
-                    Growth::Shrink,
-                ));
-            }
-            _ => {}
-        }
-    }
-    if bare_or_shift {
-        match code {
-            KeyCode::Char('H') => return Some(WindowCommand::Swap(Direction::Left)),
-            KeyCode::Char('J') => return Some(WindowCommand::Swap(Direction::Down)),
-            KeyCode::Char('K') => return Some(WindowCommand::Swap(Direction::Up)),
-            KeyCode::Char('L') => return Some(WindowCommand::Swap(Direction::Right)),
-            KeyCode::Char('>') => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Right),
-                    Growth::Grow,
-                ));
-            }
-            KeyCode::Char('<') => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Right),
-                    Growth::Shrink,
-                ));
-            }
-            KeyCode::Char('+') => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Down),
-                    Growth::Grow,
-                ));
-            }
-            _ => {}
-        }
-    }
-    if modifiers == KeyModifiers::SHIFT {
-        match code {
-            KeyCode::Char('h') => return Some(WindowCommand::Swap(Direction::Left)),
-            KeyCode::Char('j') => return Some(WindowCommand::Swap(Direction::Down)),
-            KeyCode::Char('k') => return Some(WindowCommand::Swap(Direction::Up)),
-            KeyCode::Char('l') => return Some(WindowCommand::Swap(Direction::Right)),
-            KeyCode::Left => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Left),
-                    Growth::Grow,
-                ));
-            }
-            KeyCode::Down => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Down),
-                    Growth::Grow,
-                ));
-            }
-            KeyCode::Up => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Up),
-                    Growth::Grow,
-                ));
-            }
-            KeyCode::Right => {
-                return Some(WindowCommand::Resize(
-                    Sides::One(Direction::Right),
-                    Growth::Grow,
-                ));
-            }
-            _ => {}
-        }
-    }
-    None
+    let shift = modifiers == KeyModifiers::SHIFT;
+    let typed = modifiers.is_empty() || shift;
+    let plain = modifiers.is_empty() || modifiers == KeyModifiers::CONTROL;
+    let grow = |side| WindowCommand::Resize {
+        side,
+        growth: Growth::Grow,
+    };
+    let stretch = |along, growth| WindowCommand::Stretch { along, growth };
+    Some(match code {
+        KeyCode::Left if shift => grow(Direction::Left),
+        KeyCode::Down if shift => grow(Direction::Down),
+        KeyCode::Up if shift => grow(Direction::Up),
+        KeyCode::Right if shift => grow(Direction::Right),
+        KeyCode::Char('h') if shift => WindowCommand::Swap(Direction::Left),
+        KeyCode::Char('j') if shift => WindowCommand::Swap(Direction::Down),
+        KeyCode::Char('k') if shift => WindowCommand::Swap(Direction::Up),
+        KeyCode::Char('l') if shift => WindowCommand::Swap(Direction::Right),
+        KeyCode::Char('H') if typed => WindowCommand::Swap(Direction::Left),
+        KeyCode::Char('J') if typed => WindowCommand::Swap(Direction::Down),
+        KeyCode::Char('K') if typed => WindowCommand::Swap(Direction::Up),
+        KeyCode::Char('L') if typed => WindowCommand::Swap(Direction::Right),
+        KeyCode::Char('>') if typed => stretch(Towards::Right, Growth::Grow),
+        KeyCode::Char('<') if typed => stretch(Towards::Right, Growth::Shrink),
+        KeyCode::Char('+') if typed => stretch(Towards::Down, Growth::Grow),
+        KeyCode::Char('-') if plain => stretch(Towards::Down, Growth::Shrink),
+        KeyCode::Char('h') | KeyCode::Left if plain => WindowCommand::Step(Direction::Left),
+        KeyCode::Char('j') | KeyCode::Down if plain => WindowCommand::Step(Direction::Down),
+        KeyCode::Char('k') | KeyCode::Up if plain => WindowCommand::Step(Direction::Up),
+        KeyCode::Char('l') | KeyCode::Right if plain => WindowCommand::Step(Direction::Right),
+        KeyCode::Char('z') if plain => WindowCommand::Zoom,
+        KeyCode::Char('v') if plain => WindowCommand::Split(Towards::Right),
+        KeyCode::Char('s') if plain => WindowCommand::Split(Towards::Down),
+        _ => return None,
+    })
 }
 
 fn resized(chord: Chord) -> Option<Growth> {
@@ -8874,11 +8822,18 @@ impl App {
             *window_move = WindowMove::Idle;
             match window_command(key.code, key.modifiers) {
                 Some(WindowCommand::Step(direction)) => self.step(direction, no_box, now.system),
-                Some(WindowCommand::Zoom) => self.zoom_pane(now.system),
-                Some(WindowCommand::Split(towards)) => self.split_towards(towards, now.system),
-                Some(WindowCommand::Swap(direction)) => self.swap_pane(direction, now.system),
-                Some(WindowCommand::Resize(sides, growth)) => {
-                    self.resize_pane(sides, growth, now.system);
+                Some(WindowCommand::Zoom) => self.on_pane(now.system, Viewed::zoom_pane),
+                Some(WindowCommand::Split(towards)) => self.on_pane(now.system, |right| {
+                    right.open(Opens::Shell, Placing::SplitTowards(towards));
+                }),
+                Some(WindowCommand::Swap(direction)) => {
+                    self.on_pane(now.system, |right| right.swap_pane(direction));
+                }
+                Some(WindowCommand::Resize { side, growth }) => {
+                    self.on_pane(now.system, |right| right.resize_pane(side, growth));
+                }
+                Some(WindowCommand::Stretch { along, growth }) => {
+                    self.on_pane(now.system, |right| right.stretch_pane(along, growth));
                 }
                 None => {}
             }
@@ -9334,38 +9289,11 @@ impl App {
         let _ = self.pane.with_viewed_mut(|right| right.grow(change));
     }
 
-    fn resize_pane(&mut self, sides: Sides, change: Growth, now: SystemTime) {
+    fn on_pane(&mut self, now: SystemTime, change: impl FnOnce(&mut Viewed)) {
         if self.pane.is_sidebar() {
             self.enter_normal(now);
         }
-        let _ = self
-            .pane
-            .with_viewed_mut(|right| right.resize_pane(sides, change));
-    }
-
-    fn zoom_pane(&mut self, now: SystemTime) {
-        if self.pane.is_sidebar() {
-            self.enter_normal(now);
-        }
-        let _ = self.pane.with_viewed_mut(Viewed::fullscreen);
-    }
-
-    fn swap_pane(&mut self, direction: Direction, now: SystemTime) {
-        if self.pane.is_sidebar() {
-            self.enter_normal(now);
-        }
-        let _ = self
-            .pane
-            .with_viewed_mut(|right| right.move_pane(Step::Direction(direction)));
-    }
-
-    fn split_towards(&mut self, towards: Towards, now: SystemTime) {
-        if self.pane.is_sidebar() {
-            self.enter_normal(now);
-        }
-        let _ = self
-            .pane
-            .with_viewed_mut(|right| right.open(Opens::Shell, Placing::SplitTowards(towards)));
+        let _ = self.pane.with_viewed_mut(change);
     }
 
     fn run_shortcut(&mut self, shortcut: Shortcut, wall: SystemTime) {
@@ -9384,28 +9312,12 @@ impl App {
             Shortcut::Swap => self.swap_focus(wall),
             Shortcut::Grow => self.resize_view(Growth::Grow, wall),
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
-            Shortcut::ZoomPane => self.zoom_pane(wall),
-            Shortcut::SwapLeft => self.swap_pane(Direction::Left, wall),
-            Shortcut::SwapDown => self.swap_pane(Direction::Down, wall),
-            Shortcut::SwapUp => self.swap_pane(Direction::Up, wall),
-            Shortcut::SwapRight => self.swap_pane(Direction::Right, wall),
-            Shortcut::GrowLeft => self.resize_pane(Sides::One(Direction::Left), Growth::Grow, wall),
-            Shortcut::GrowDown => self.resize_pane(Sides::One(Direction::Down), Growth::Grow, wall),
-            Shortcut::GrowUp => self.resize_pane(Sides::One(Direction::Up), Growth::Grow, wall),
-            Shortcut::GrowRight => {
-                self.resize_pane(Sides::One(Direction::Right), Growth::Grow, wall);
+            Shortcut::ZoomPane => self.on_pane(wall, Viewed::zoom_pane),
+            Shortcut::SwapPane(direction) => {
+                self.on_pane(wall, |right| right.swap_pane(direction));
             }
-            Shortcut::ShrinkLeft => {
-                self.resize_pane(Sides::One(Direction::Left), Growth::Shrink, wall);
-            }
-            Shortcut::ShrinkDown => {
-                self.resize_pane(Sides::One(Direction::Down), Growth::Shrink, wall);
-            }
-            Shortcut::ShrinkUp => {
-                self.resize_pane(Sides::One(Direction::Up), Growth::Shrink, wall);
-            }
-            Shortcut::ShrinkRight => {
-                self.resize_pane(Sides::One(Direction::Right), Growth::Shrink, wall);
+            Shortcut::ResizePane { side, growth } => {
+                self.on_pane(wall, |right| right.resize_pane(side, growth));
             }
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
@@ -31668,38 +31580,38 @@ diff --git a/src/lib.rs b/src/lib.rs
         }
         assert_eq!(
             window_command(KeyCode::Char('>'), KeyModifiers::SHIFT),
-            Some(WindowCommand::Resize(
-                Sides::One(Direction::Right),
-                Growth::Grow
-            ))
+            Some(WindowCommand::Stretch {
+                along: Towards::Right,
+                growth: Growth::Grow
+            })
         );
         assert_eq!(
             window_command(KeyCode::Char('<'), KeyModifiers::SHIFT),
-            Some(WindowCommand::Resize(
-                Sides::One(Direction::Right),
-                Growth::Shrink
-            ))
+            Some(WindowCommand::Stretch {
+                along: Towards::Right,
+                growth: Growth::Shrink
+            })
         );
         assert_eq!(
             window_command(KeyCode::Char('+'), KeyModifiers::SHIFT),
-            Some(WindowCommand::Resize(
-                Sides::One(Direction::Down),
-                Growth::Grow
-            ))
+            Some(WindowCommand::Stretch {
+                along: Towards::Down,
+                growth: Growth::Grow
+            })
         );
         assert_eq!(
             window_command(KeyCode::Char('-'), KeyModifiers::NONE),
-            Some(WindowCommand::Resize(
-                Sides::One(Direction::Down),
-                Growth::Shrink
-            ))
+            Some(WindowCommand::Stretch {
+                along: Towards::Down,
+                growth: Growth::Shrink
+            })
         );
         assert_eq!(
             window_command(KeyCode::Left, KeyModifiers::SHIFT),
-            Some(WindowCommand::Resize(
-                Sides::One(Direction::Left),
-                Growth::Grow
-            ))
+            Some(WindowCommand::Resize {
+                side: Direction::Left,
+                growth: Growth::Grow
+            })
         );
         assert_eq!(window_command(KeyCode::Char('q'), KeyModifiers::NONE), None);
     }
