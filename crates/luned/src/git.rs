@@ -206,13 +206,15 @@ impl Git {
         self
     }
 
-    pub fn create_branch(&mut self, branch: &str) -> &mut Git {
-        assert!(
-            !branch.is_empty() && !branch.starts_with('-') && !branch.contains('\0'),
-            "a created branch name is non-empty, has no NUL, and never starts with a dash"
-        );
+    pub fn create_branch(&mut self, branch: &NamedBranch) -> &mut Git {
         self.words.push("-b".into());
-        self.words.push(branch.into());
+        self.words.push(branch.as_str().into());
+        self
+    }
+
+    pub fn upstream(&mut self, tracked: &str) -> &mut Git {
+        self.words
+            .push(format!("--set-upstream-to={tracked}").into());
         self
     }
 

@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lune_domain::projects::{
-    Ask, BARE, Change, Dir, GIT, Id, Listed, Opens, PROJECTS_MAX, Spot, WorktreeId,
+    Ask, BARE, Change, Dir, Id, Listed, Opens, PROJECTS_MAX, Spot, WorktreeId,
 };
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
@@ -87,7 +87,8 @@ pub fn asked(change: api::change_projects_request::Change) -> Result<Ask, String
 
 pub fn start_ask(folder: &Dir, opens: Opens) -> Result<Ask, String> {
     let spot = spot(folder.as_str())?;
-    if spot.subfolder().is_none() || spot.place() != *folder {
+    let in_worktree = spot.subfolder().is_some() || spot.worktree_dir().is_some();
+    if !in_worktree || spot.place() != *folder {
         return Err(format!("{folder} is no longer the worktree that was made"));
     }
     Ok(Ask::Change(Change::Join { spot, opens }))
@@ -130,7 +131,7 @@ pub fn follow(
                     return;
                 };
                 for root in plain.into_iter().filter(|it| {
-                    !missing.contains(it) && (spot::holds_bare(it) || spot::holds_git(it))
+                    !missing.contains(it) && spot::clone_metadata(it.as_path()).is_some()
                 }) {
                     let spot = match spot::of(&root, SPOT_LOOK) {
                         Ok(spot) => spot,
@@ -383,13 +384,7 @@ impl WorktreeWatches {
                 "clones watched never exceed kept projects"
             );
             let root_path = Path::new(root.as_str());
-            let bare_at = root_path.join(BARE);
-            let git_dir_at = if bare_at.is_dir() {
-                bare_at
-            } else {
-                let git_at = root_path.join(GIT);
-                if git_at.is_dir() { git_at } else { bare_at }
-            };
+            let git_dir_at = root_path.join(spot::clone_metadata(root_path).unwrap_or(BARE));
             let bare = match fs::canonicalize(&git_dir_at) {
                 Ok(bare) => bare,
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,

@@ -29,7 +29,7 @@ use lune_domain::flows::{
     StepLimits, StepLimitsUpdate, StepPromptText, StepSaid, StepStamp, TakeOverConfirmed,
     TakeOverOpens, TerminalExit, UnattendedStage, review_stages_for, step_and_skill,
 };
-use lune_domain::projects::{Argv, Dir, ViewId, WorktreeId};
+use lune_domain::projects::{Argv, Dir, ProjectId, ViewId, WorktreeId};
 use lune_domain::reviews::ReviewArtifact;
 use lune_protocol::env::{MuxEnv, MuxEnvVar};
 use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, PullPage};
@@ -187,7 +187,7 @@ pub enum OvernightStart {
 
 pub enum Command {
     OvernightLoad {
-        root: Dir,
+        project: Option<ProjectId>,
         answer: oneshot::Sender<Result<Vec<FlowHarness>, String>>,
     },
     StartOvernight {
@@ -1906,7 +1906,7 @@ impl Actor {
         self.finish_started(worktree, &started, effects, worker_tx)
     }
 
-    fn overnight_load(&self, root: &Dir) -> Result<Vec<FlowHarness>, String> {
+    fn overnight_load(&self, project: Option<ProjectId>) -> Result<Vec<FlowHarness>, String> {
         if self.persist_blocked || self.persist_failure.is_some() {
             return Err("luned cannot save flows".to_owned());
         }
@@ -1914,11 +1914,7 @@ impl Actor {
             return Err("waiting for valid flow limits".to_owned());
         }
         self.config.for_start(FLOW_NAME_DEFAULT)?;
-        let projects = self.worktrees.projects().ok_or("waiting for worktrees")?;
-        let project = projects.into_iter().find_map(|(worktree, project)| {
-            root.subfolder(self.worktrees.folder(worktree)?)
-                .map(|_| project)
-        });
+        self.worktrees.projects().ok_or("waiting for worktrees")?;
         self.registry.check_overnight_capacity(project)?;
         Ok(self.registry.overnight_load().collect())
     }
@@ -2508,9 +2504,9 @@ impl Actor {
 
     fn handle_command(&mut self, command: Command, worker_tx: &SyncSender<WorkerDone>) {
         match command {
-            Command::OvernightLoad { root, answer } => {
+            Command::OvernightLoad { project, answer } => {
                 self.load_config();
-                let _ = answer.send(self.overnight_load(&root));
+                let _ = answer.send(self.overnight_load(project));
             }
             Command::StartOvernight {
                 worktree,
@@ -5803,7 +5799,6 @@ mod tests {
         FlowSlots, FlowSpec, GitOid, LandState, PausedView, ReviewSkills, SkillName, StageGatePass,
         StageKind, StageSpec,
     };
-    use lune_domain::projects::ProjectId;
 
     use super::*;
 

@@ -13,8 +13,6 @@ const LISTED_MAX: usize = 2 * CLONE_WORKTREES_MAX;
 
 const _: () = assert!(CLONE_WORKTREES_MAX <= WORKTREES_MAX);
 
-static EMPTY_SUBFOLDERS: BTreeSet<Subfolder> = BTreeSet::new();
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bareness {
     Bare,
@@ -57,10 +55,10 @@ impl Listed {
     }
 
     #[must_use]
-    pub fn subfolders(&self) -> &BTreeSet<Subfolder> {
+    pub fn subfolders(&self) -> Option<&BTreeSet<Subfolder>> {
         match &self.0 {
-            ListedKind::Subfolders(subfolders) => subfolders,
-            ListedKind::Dirs(_) => &EMPTY_SUBFOLDERS,
+            ListedKind::Subfolders(subfolders) => Some(subfolders),
+            ListedKind::Dirs(_) => None,
         }
     }
 
@@ -93,7 +91,7 @@ enum Place {
     },
     Git {
         root: Dir,
-        worktree: Option<Dir>,
+        worktree: Dir,
         listed: Listed,
     },
     Folder {
@@ -105,7 +103,8 @@ enum Place {
 impl Spot {
     #[must_use]
     pub fn in_clone(root: Dir, listed: Listed, at: Option<Subfolder>) -> Spot {
-        let subfolder = at.filter(|it| listed.subfolders().contains(it) && root.try_at(it).is_ok());
+        let held = |it: &Subfolder| listed.subfolders().is_some_and(|all| all.contains(it));
+        let subfolder = at.filter(|it| held(it) && root.try_at(it).is_ok());
         Spot(Place::Clone {
             root,
             subfolder,
@@ -114,13 +113,16 @@ impl Spot {
     }
 
     #[must_use]
-    pub fn in_git(root: Dir, listed: Listed, at: Option<Dir>) -> Spot {
-        let worktree = at.filter(|it| listed.dirs().is_some_and(|dirs| dirs.contains(it)));
-        Spot(Place::Git {
+    pub fn in_git(root: Dir, listed: Listed, worktree: Dir) -> Option<Spot> {
+        let dirs = listed.dirs()?;
+        if !dirs.contains(&root) || !dirs.contains(&worktree) {
+            return None;
+        }
+        Some(Spot(Place::Git {
             root,
             worktree,
             listed,
-        })
+        }))
     }
 
     #[must_use]
@@ -141,16 +143,8 @@ impl Spot {
                 root,
                 subfolder: None,
                 ..
-            }
-            | Place::Git {
-                root,
-                worktree: None,
-                ..
             } => root.clone(),
-            Place::Git {
-                worktree: Some(worktree),
-                ..
-            } => worktree.clone(),
+            Place::Git { worktree, .. } => worktree.clone(),
             Place::Folder { asked, .. } => asked.clone(),
         }
     }
@@ -182,7 +176,7 @@ impl Spot {
     #[must_use]
     pub fn worktree_dir(&self) -> Option<&Dir> {
         match &self.0 {
-            Place::Git { worktree, .. } => worktree.as_ref(),
+            Place::Git { worktree, .. } => Some(worktree),
             Place::Clone { .. } | Place::Folder { .. } => None,
         }
     }
@@ -330,20 +324,21 @@ mod tests {
         ]);
         let listed = porcelain_git(&dir("/w/app"), said).unwrap();
         assert_eq!(listed.dirs(), Some(&want));
-        let main_spot = Spot::in_git(dir("/w/app"), listed.clone(), Some(dir("/w/app")));
+        let main_spot = Spot::in_git(dir("/w/app"), listed.clone(), dir("/w/app")).unwrap();
         assert!(main_spot.is_clone());
         assert!(main_spot.is_git());
         assert_eq!(main_spot.dir(), &dir("/w/app"));
         assert_eq!(main_spot.place(), dir("/w/app"));
         assert_eq!(main_spot.worktree_dir(), Some(&dir("/w/app")));
         let linked = dir("/data/lune/worktrees/app-1234/feat");
-        let linked_spot = Spot::in_git(dir("/w/app"), listed.clone(), Some(linked.clone()));
+        let linked_spot = Spot::in_git(dir("/w/app"), listed.clone(), linked.clone()).unwrap();
         assert_eq!(linked_spot.dir(), &dir("/w/app"));
         assert_eq!(linked_spot.place(), linked);
         assert_eq!(linked_spot.worktree_dir(), Some(&linked));
-        let unlisted = Spot::in_git(dir("/w/app"), listed, Some(dir("/w/other")));
-        assert_eq!(unlisted.worktree_dir(), None);
-        assert_eq!(unlisted.place(), dir("/w/app"));
+        let unlisted = Spot::in_git(dir("/w/app"), listed.clone(), dir("/w/other"));
+        assert_eq!(unlisted, None);
+        let rootless = Spot::in_git(dir("/w/store"), listed, dir("/w/app"));
+        assert_eq!(rootless, None);
     }
 
     #[test]
@@ -355,7 +350,7 @@ mod tests {
             worktree /w/lune/issue-7\0HEAD 4\0branch refs/heads/issue-7\0locked\0\0";
         let want = BTreeSet::from([subfolder("issue-7"), subfolder("main")]);
         assert_eq!(
-            porcelain(&dir("/w/lune"), said).map(|it| it.subfolders().clone()),
+            porcelain(&dir("/w/lune"), said).map(|it| it.subfolders().unwrap().clone()),
             Ok(want)
         );
     }

@@ -801,10 +801,7 @@ impl Project {
                 Some(row.map_or_else(|| Within::Unmade(subfolder.clone()), Within::Worktree))
             }
             Holds::Git(rows) => {
-                if spot.is_git() && *spot.dir() == self.dir {
-                    let Some(worktree) = spot.worktree_dir() else {
-                        return Some(Within::Project);
-                    };
+                if let Some(worktree) = spot.worktree_dir().filter(|_| *spot.dir() == self.dir) {
                     let row = rows
                         .iter()
                         .find(|(it, _)| it == worktree)
@@ -1899,9 +1896,23 @@ impl Projects {
     }
 
     fn inside(&self, spot: &Spot) -> Option<(ProjectId, Within)> {
-        self.projects
-            .iter()
-            .find_map(|project| Some((project.id, project.within(spot)?)))
+        let mut nearest: Option<((usize, bool), ProjectId, Within)> = None;
+        for project in &self.projects {
+            let Some(within) = project.within(spot) else {
+                continue;
+            };
+            let folder = match &within {
+                Within::UnmadeGit(folder) => Some(folder.clone()),
+                Within::Worktree(id) => project.folder(*id),
+                Within::Unmade(_) | Within::Project => None,
+            };
+            let depth = folder.as_ref().unwrap_or(&project.dir).as_str().len();
+            let near = (depth, matches!(within, Within::Worktree(_)));
+            if nearest.as_ref().is_none_or(|(held, _, _)| near > *held) {
+                nearest = Some((near, project.id, within));
+            }
+        }
+        nearest.map(|(_, project, within)| (project, within))
     }
 
     fn swallower(&self, spot: &Spot) -> Option<(Dir, Plain)> {
@@ -2235,7 +2246,10 @@ impl Projects {
                 subfolder.as_str()
             ));
         }
-        if !listed.subfolders().contains(&subfolder) {
+        if !listed
+            .subfolders()
+            .is_some_and(|all| all.contains(&subfolder))
+        {
             return Err(format!(
                 "project {project}'s clone holds no worktree at {}",
                 subfolder.as_str()
@@ -2992,7 +3006,9 @@ impl Projects {
         };
         match &mut project.holds {
             Holds::Clone(rows) => {
-                let subfolders = listed.subfolders();
+                let Some(subfolders) = listed.subfolders() else {
+                    return;
+                };
                 let terminals: usize = rows.iter().map(|(_, it)| held(it)).sum();
                 rows.retain(|(subfolder, it)| {
                     !seen.contains(&it.id) || subfolders.contains(subfolder) || held(it) > 0
@@ -3023,23 +3039,15 @@ impl Projects {
             return Ok(());
         };
         if let Some(dirs) = listed.dirs() {
-            if dirs.is_empty() {
+            if !dirs.contains(root) {
                 return Ok(());
             }
-            let home = if dirs.contains(root) {
-                root.clone()
-            } else {
-                dirs.iter()
-                    .next()
-                    .expect("non-empty dirs has a first")
-                    .clone()
-            };
             let views = project.view_count();
             let rows: Vec<(Dir, Worktree<Laid>)> = own
                 .clone()
                 .into_laid()
                 .into_iter()
-                .map(|laid| (home.clone(), laid))
+                .map(|laid| (root.clone(), laid))
                 .collect();
             project.holds = Holds::Git(rows);
             assert_eq!(
@@ -3054,10 +3062,9 @@ impl Projects {
             );
             return Ok(());
         }
-        let subfolders = listed.subfolders();
-        if subfolders.is_empty() {
+        let Some(subfolders) = listed.subfolders().filter(|all| !all.is_empty()) else {
             return Ok(());
-        }
+        };
         let mut best: Option<(usize, Reverse<usize>, &Subfolder)> = None;
         let mut first_error: Option<String> = None;
         for (at, subfolder) in subfolders.iter().enumerate() {
@@ -3162,6 +3169,10 @@ impl Projects {
     pub fn home(&self, terminal: TerminalViewId, spot: &Spot) -> Option<MoveTo> {
         let (from, held) = self.holding_terminal(terminal.view())?;
         if held.role().is_some() {
+            return None;
+        }
+        let (project, _) = self.find(from.id)?;
+        if project.folder(from.id).as_ref() == Some(&spot.place()) {
             return None;
         }
         match self.inside(spot) {
@@ -5443,6 +5454,77 @@ mod tests {
             gone.unwrap_err().contains("has the id"),
             "a view gone takes no focus"
         );
+    }
+
+    fn git_at(root: &str, dirs: &[&str], at: &str) -> Spot {
+        let dirs = dirs.iter().map(|it| dir(it)).collect();
+        Spot::in_git(dir(root), Listed::of_dirs(dirs).unwrap(), dir(at)).unwrap()
+    }
+
+    #[test]
+    fn a_git_clone_s_linked_worktree_is_its_own_whatever_project_is_around_it() {
+        let linked = "/home/me/.local/lune/app-1/feat";
+        let dirs = ["/w/app", linked];
+        let mut projects = Projects::default();
+        let around = project(&mut projects, "/home/me/.local");
+        let add = |spot: Spot| Change::AddProject { spot, name: None };
+        let change = add(git_at("/w/app", &dirs, "/w/app"));
+        (projects, _) = refused(&projects, change).unwrap();
+        let app = projects.all()[1].id();
+        assert_ne!(app, around);
+
+        let (joined, made) = refused(&projects, joining(git_at("/w/app", &dirs, linked))).unwrap();
+        let Some(Made::Worktree(feat)) = made else {
+            panic!("a worktree is made: {made:?}");
+        };
+        let (held_by, _) = joined.find(feat).unwrap();
+        assert_eq!(held_by.id(), app);
+        assert_eq!(held_by.folder(feat), Some(dir(linked)));
+    }
+
+    #[test]
+    fn a_linked_worktree_kept_as_its_own_project_keeps_its_terminals() {
+        let linked = "/w/app-feat";
+        let dirs = ["/w/app", linked];
+        for legacy_first in [true, false] {
+            let mut projects = Projects::default();
+            let add = |spot: Spot| Change::AddProject { spot, name: None };
+            let app = add(git_at("/w/app", &dirs, "/w/app"));
+            let app = if legacy_first {
+                Some(app)
+            } else {
+                (projects, _) = refused(&projects, app).unwrap();
+                None
+            };
+            let legacy = project(&mut projects, linked);
+            if let Some(app) = app {
+                (projects, _) = refused(&projects, app).unwrap();
+            }
+            let own = own(&projects, legacy);
+            let terminal = opened(&mut projects, own, 90, Placed::Alone);
+            let terminal = TerminalViewId::new(terminal);
+            let there = || git_at("/w/app", &dirs, linked);
+            assert_eq!(projects.home(terminal, &there()), None, "{legacy_first}");
+            let (_, joined) = refused(&projects, joining(there())).unwrap();
+            assert_eq!(joined, Some(Made::Found(own)), "{legacy_first}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_rooted_as_a_git_clone_only_at_its_main_worktree() {
+        let mut projects = Projects::default();
+        project(&mut projects, "/w/app");
+        let rooted = |dirs: &[&str]| {
+            let dirs = dirs.iter().map(|it| dir(it)).collect();
+            let change = Change::Rooted {
+                root: dir("/w/app"),
+                listed: Listed::of_dirs(dirs).unwrap(),
+            };
+            let (changed, _) = refused(&projects, change).unwrap();
+            matches!(changed.all()[0].holds(), Holds::Git(_))
+        };
+        assert!(!rooted(&["/w/app-feat"]));
+        assert!(rooted(&["/w/app", "/w/app-feat"]));
     }
 
     #[test]

@@ -39,11 +39,12 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
             return Ok(Spot::in_clone(root, listed, at));
         }
         CloneRoot::Git(root) => {
-            if top.is_none() {
+            let Some(top) = top else {
                 return Ok(Spot::in_folder(folder.clone(), None));
-            }
+            };
             let listed = listed(&root, until, look)?;
-            return Ok(Spot::in_git(root, listed, top));
+            let spot = Spot::in_git(root, listed, top.clone());
+            return Ok(spot.unwrap_or_else(|| Spot::in_folder(folder.clone(), Some(top))));
         }
         CloneRoot::Unparsed(why) => {
             return Err(format!(
@@ -57,23 +58,15 @@ pub fn of(folder: &Dir, look: Duration) -> Result<Spot, String> {
 }
 
 #[must_use]
-pub fn holds_bare(folder: &Dir) -> bool {
-    bare_in(folder.as_path())
+pub fn clone_metadata(root: &Path) -> Option<&'static str> {
+    [GIT, BARE]
+        .into_iter()
+        .find(|name| root.join(name).is_dir())
 }
 
 #[must_use]
 pub fn bare_in(folder: &Path) -> bool {
     folder.join(BARE).is_dir()
-}
-
-#[must_use]
-pub fn holds_git(folder: &Dir) -> bool {
-    git_in(folder.as_path())
-}
-
-#[must_use]
-pub fn git_in(folder: &Path) -> bool {
-    folder.join(GIT).is_dir()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,9 +97,9 @@ fn listed(root: &Dir, until: Instant, look: Duration) -> Result<Listed, String> 
 }
 
 fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, Unlisted> {
-    let is_git = !bare_in(root.as_path()) && git_in(root.as_path());
-    let git_dir = if is_git { GIT } else { BARE };
-    let git_sub = Subfolder::parse(git_dir).expect("git metadata folder is a valid subfolder");
+    let metadata = clone_metadata(root.as_path())
+        .ok_or_else(|| Unlisted::Invalid(format!("{root} holds no {BARE} or {GIT} folder")))?;
+    let git_sub = Subfolder::parse(metadata).expect("git metadata folder is a valid subfolder");
     let git_dir = OsDir::from(root.try_at(&git_sub).map_err(Unlisted::Invalid)?);
     let mut git = Git::of(&git_dir, "worktree");
     git.args(["list", "--porcelain", "-z"]);
@@ -116,7 +109,7 @@ fn listed_checked(root: &Dir, until: Instant, look: Duration) -> Result<Listed, 
         .map_err(|error| Unlisted::Transient(format!("git worktree list did not run: {error}")))?;
     match outcome {
         Ran::Ended { status, stdout, .. } if status.success() => {
-            if is_git {
+            if metadata == GIT {
                 porcelain_git(root, &stdout).map_err(Unlisted::Invalid)
             } else {
                 porcelain(root, &stdout).map_err(Unlisted::Invalid)
@@ -273,11 +266,8 @@ mod tests {
         let src = real(&plain.join("src"));
         let plain_real = real(&plain);
         let plain_listed = Listed::of_dirs(BTreeSet::from([plain_real.clone()])).unwrap();
-        let plain_spot = Spot::in_git(
-            plain_real.clone(),
-            plain_listed.clone(),
-            Some(plain_real.clone()),
-        );
+        let plain_spot =
+            Spot::in_git(plain_real.clone(), plain_listed.clone(), plain_real.clone()).unwrap();
         assert_eq!(of(&src), Ok(plain_spot.clone()));
         assert_eq!(of(&plain_real), Ok(plain_spot.clone()));
         let linked = scratch.join("linked");
@@ -306,6 +296,23 @@ mod tests {
         assert_eq!(
             of(&worked, LOOK),
             Ok(Spot::in_folder(worked.clone(), Some(worked.clone())))
+        );
+
+        let apart = scratch.join("apart/main");
+        let store = format!(
+            "--separate-git-dir={}",
+            scratch.join("store/.git").display()
+        );
+        fs::create_dir_all(scratch.join("store")).unwrap();
+        git(
+            &scratch,
+            &["init", "-q", "-b", "main", &store, apart.to_str().unwrap()],
+        );
+        let apart = real(&apart);
+        assert_eq!(
+            of(&apart, LOOK),
+            Ok(Spot::in_folder(apart.clone(), Some(apart.clone()))),
+            "git lists no worktree there"
         );
 
         let unkept = scratch.join("lun\teta");
@@ -368,19 +375,11 @@ mod tests {
 
         assert_eq!(
             of(&main_dir, LOOK),
-            Ok(Spot::in_git(
-                main_dir.clone(),
-                listed.clone(),
-                Some(main_dir.clone())
-            ))
+            Ok(Spot::in_git(main_dir.clone(), listed.clone(), main_dir.clone()).unwrap())
         );
         assert_eq!(
             of(&linked_dir, LOOK),
-            Ok(Spot::in_git(
-                main_dir.clone(),
-                listed.clone(),
-                Some(linked_dir.clone())
-            ))
+            Ok(Spot::in_git(main_dir.clone(), listed.clone(), linked_dir.clone()).unwrap())
         );
         assert_eq!(subfolders(&main_dir, LOOK), Ok(listed));
         let dot_git = real(&repo.join(".git"));

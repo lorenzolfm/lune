@@ -299,6 +299,7 @@ fn projects_and_worktrees_are_watched_and_come_back_when_luned_starts_again() {
                     }],
                     listing: Some(Listing::Unopened(project::Unopened {
                         subfolders: Vec::new(),
+                        folders: Vec::new(),
                     })),
                 })),
             },

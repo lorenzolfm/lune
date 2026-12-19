@@ -839,11 +839,15 @@ fn arranged_of(worktree: &api::Worktree) -> Result<Option<Grouped>, String> {
 fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result<Unopened, String> {
     use api::project::clone::Listing;
     let listed = match &clone.listing {
-        Some(Listing::Unopened(listed)) => &listed.subfolders,
+        Some(Listing::Unopened(listed)) => listed,
         Some(Listing::Unlisted(why)) => return Ok(Unopened::Unlisted(why.clone())),
         None => return Ok(Unopened::Unlisted("luned says nothing of them".to_owned())),
     };
-    let (count, max) = (listed.len(), CLONE_WORKTREES_MAX);
+    let api::project::Unopened {
+        subfolders,
+        folders,
+    } = listed;
+    let (count, max) = (subfolders.len() + folders.len(), CLONE_WORKTREES_MAX);
     if count > max {
         return Err(format!(
             "it lists {count} worktrees not open, over the {max} a clone holds"
@@ -851,14 +855,12 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
     }
     let open: BTreeSet<&Dir> = open.iter().map(|it| &it.folder).collect();
     let mut unopened = Vec::new();
-    for said in listed {
-        let folder = if said.starts_with('/') {
-            Dir::parse(said).map_err(|why| format!("{said}: {why}"))?
-        } else {
-            let subfolder = Subfolder::parse(said).map_err(|why| format!("{said}: {why}"))?;
-            dir.try_at(&subfolder)
-                .map_err(|why| format!("{said}: {why}"))?
-        };
+    let below = subfolders
+        .iter()
+        .map(|said| (said, Subfolder::parse(said).and_then(|it| dir.try_at(&it))));
+    let anywhere = folders.iter().map(|said| (said, Dir::parse(said)));
+    for (said, folder) in below.chain(anywhere) {
+        let folder = folder.map_err(|why| format!("{said}: {why}"))?;
         if open.contains(&folder) {
             return Err(format!(
                 "{said} is said not open, and a worktree is open there"
@@ -866,11 +868,7 @@ fn unopened(clone: &api::project::Clone, dir: &Dir, open: &[Worktree]) -> Result
         }
         unopened.push(folder);
     }
-    assert_eq!(
-        unopened.len(),
-        count,
-        "each subfolder said is a folder not open"
-    );
+    assert_eq!(unopened.len(), count, "each folder said is one not open");
     Ok(Unopened::Listed(unopened))
 }
 
@@ -1333,13 +1331,25 @@ mod tests {
     #[test]
     fn a_clone_lists_the_worktrees_not_open_under_its_folder_or_is_refused() {
         use api::project::clone::Listing;
-        let listing = |subfolders: Vec<String>| {
+        let told = |unopened: api::project::Unopened| {
             let mut kept = kept();
             let Some(api::project::Holds::Clone(clone)) = &mut kept.holds else {
                 panic!("the project is a clone");
             };
-            clone.listing = Some(Listing::Unopened(api::project::Unopened { subfolders }));
+            clone.listing = Some(Listing::Unopened(unopened));
             read(&kept).map(|it| it.holds)
+        };
+        let listing = |subfolders: Vec<String>| {
+            told(api::project::Unopened {
+                subfolders,
+                folders: Vec::new(),
+            })
+        };
+        let elsewhere = |folders: Vec<String>| {
+            told(api::project::Unopened {
+                subfolders: Vec::new(),
+                folders,
+            })
         };
         let unopened = |holds: Holds| {
             let Holds::Clone { unopened, .. } = holds else {
@@ -1357,7 +1367,16 @@ mod tests {
             unsaid,
             Unopened::Unlisted("luned says nothing of them".to_owned())
         );
+        let xdg = "/data/lune/worktrees/app-1/feat".to_owned();
+        assert_eq!(
+            elsewhere(vec![xdg.clone()]).map(unopened),
+            Ok(Unopened::Listed(vec![Dir::parse(&xdg).unwrap()]))
+        );
         let clone = "project bitwarden backup's clone";
+        let open = format!("{clone}: /w/docs is said not open, and a worktree is open there");
+        assert_eq!(elsewhere(vec!["/w/docs".to_owned()]), Err(open));
+        assert!(elsewhere(vec!["docs".to_owned()]).is_err());
+        assert!(listing(vec![xdg]).is_err());
         let open = format!("{clone}: docs is said not open, and a worktree is open there");
         assert_eq!(listing(vec!["docs".to_owned()]), Err(open));
         let root = format!("{clone}: : a worktree is below its clone's root, and never the root");
@@ -1673,6 +1692,7 @@ mod tests {
         clone.listing = Some(api::project::clone::Listing::Unopened(
             api::project::Unopened {
                 subfolders: vec![long_sub],
+                folders: Vec::new(),
             },
         ));
         let refused = read(&overlong_unopened).unwrap_err();

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::layout::{self, Direction, Order, Sides, Towards};
-use lune_domain::projects::{Argv, Arranged, BARE, Listed, Opens, WORKTREES_MAX, quoted};
+use lune_domain::projects::{Argv, Arranged, BARE, GIT, Listed, Opens, WORKTREES_MAX, quoted};
 use lune_domain::projects::{
     Ask, Change, CloneTarget, CloseTarget, Closing, Cwd, Dir, Id, Line, NAME_CHARS_MAX, Name,
     Placed, ReviveWorktree, Role, Spot, Subfolder,
@@ -84,7 +84,7 @@ const COMMANDS_MAX: usize = 64;
 
 const CLOSED_VIEWS_MAX: usize = 64;
 
-const REVIVE_FOLDER_CACHE_MAX: usize = 3 * CLOSED_VIEWS_MAX;
+const REVIVE_FOLDER_CACHE_MAX: usize = 4 * CLOSED_VIEWS_MAX;
 
 const TAG: &str = "lune terminal ";
 
@@ -6227,7 +6227,10 @@ impl Layouts {
                             else {
                                 return Ok(TargetResolution::Gone);
                             };
-                            if !listed.subfolders().contains(subfolder) {
+                            if !listed
+                                .subfolders()
+                                .is_some_and(|all| all.contains(subfolder))
+                            {
                                 return Ok(TargetResolution::Gone);
                             }
                             (
@@ -8651,25 +8654,12 @@ fn clone_listed_cached(
     if let Some(cached) = clone_cache.get(&project) {
         return Ok(cached.clone());
     }
-    let bare_subfolder = Subfolder::parse(BARE).expect(".bare is a valid subfolder");
-    let git_subfolder =
-        Subfolder::parse(lune_domain::projects::GIT).expect(".git is a valid subfolder");
-    let has_bare = root
-        .try_at(&bare_subfolder)
-        .ok()
-        .map(|dir| is_folder_cached(&dir, folder_cache))
-        .transpose()?
-        .unwrap_or(false);
-    let has_git = if has_bare {
-        false
-    } else {
-        root.try_at(&git_subfolder)
-            .ok()
-            .map(|dir| is_folder_cached(&dir, folder_cache))
-            .transpose()?
-            .unwrap_or(false)
+    let held = |name: &str, folders: &mut BTreeMap<Dir, bool>| {
+        let name = Subfolder::parse(name).expect("git metadata folder is a valid subfolder");
+        root.try_at(&name)
+            .map_or(Ok(false), |dir| is_folder_cached(&dir, folders))
     };
-    if !has_bare && !has_git {
+    if !held(GIT, folder_cache)? && !held(BARE, folder_cache)? {
         clone_cache.insert(project, None);
         return Ok(None);
     }

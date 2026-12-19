@@ -2577,7 +2577,7 @@ impl Daemon for Host {
                 MakeTarget::Folder(asked) => {
                     let raw = asked.to_string();
                     let spot = projects::spot(&raw).map_err(PreconditionFailed::new)?;
-                    if !spot.is_clone() && !spot.is_git() {
+                    if !spot.is_clone() {
                         let name = ProjectName::of_folder(spot.dir())
                             .map_or_else(|_| raw, |name| name.to_string());
                         return Err(PreconditionFailed::new(folder_has_one_worktree(&name)).into());
