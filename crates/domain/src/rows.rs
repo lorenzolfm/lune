@@ -1286,6 +1286,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 2,
             step_total: 4,
             stage_label: "tigerstyle".to_owned(),

@@ -18,6 +18,7 @@ mod core;
 pub mod custom_agents;
 mod daemon;
 mod devices;
+mod discovery;
 pub mod eza;
 mod fetches;
 pub mod flows;

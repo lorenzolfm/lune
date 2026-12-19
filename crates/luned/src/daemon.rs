@@ -80,7 +80,7 @@ use crate::api::{
     UnwatchReviewRequest, UnwatchReviewResponse, UpdateMuxRequest, UpdateMuxResponse,
     WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
-use crate::asks::{AskMode, Asked, ReviewAsk, SessionModes, Step};
+use crate::asks::{AskMode, AskScope, Asked, ReviewAsk, SessionModes, Step};
 use crate::checks::{Failing, Log};
 use crate::core::{self, AllSnapshot, Command, LocalSnapshot, Wakes, WatchDecision};
 use crate::folder::{self, Folder, LOCK, Refusal};
@@ -103,10 +103,10 @@ use crate::statuses::ReportedAgent;
 use crate::tasks::AbortOnDrop;
 use crate::transcripts::{self, Reading, SessionId};
 use crate::{
-    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices, eza,
-    fetches, flows, git, github, journal, keeps, log, machine, needs, orchestrators, owns, pi,
-    ports, printed, program, projects, release, remote, repositories, review_watch, skills, state,
-    tailnet, talk, terminate, topics, watch, work,
+    agent, agy, builds, checks, claude, claude_status, client, codex, custom_agents, devices,
+    discovery, eza, fetches, flows, git, github, journal, keeps, log, machine, needs,
+    orchestrators, owns, pi, ports, printed, program, projects, release, remote, repositories,
+    review_watch, skills, state, tailnet, talk, terminate, topics, watch, work,
 };
 
 mod over_tailnet;
@@ -173,7 +173,24 @@ const STEPS_WAITING: usize = 64;
 pub(super) const UNTALKED: &str =
     "the turn ended with no answer, as the daemon's runner of it failed";
 
-const IN_FLIGHT: u32 = 128 * 1024;
+pub(crate) const BRIDGED_STREAM_WINDOW_BYTES: u32 = 1024 * 1024;
+
+pub(crate) const fn connection_window_bytes(stream_window_bytes: u32) -> u32 {
+    QUESTIONS_MAX * stream_window_bytes
+}
+
+const _: () = assert!(
+    connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES) <= i32::MAX as u32,
+    "a window of every unread stream fits in what HTTP/2 lets a connection hold"
+);
+
+pub(crate) fn configure_server(server: Server) -> Server {
+    server
+        .max_concurrent_streams(QUESTIONS_MAX)
+        .http2_adaptive_window(Some(false))
+        .initial_stream_window_size(BRIDGED_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(connection_window_bytes(BRIDGED_STREAM_WINDOW_BYTES))
+}
 
 pub const ALONE: Duration = Duration::from_secs(30);
 
@@ -326,11 +343,29 @@ pub async fn serve(
     let owns = Arc::new(AtomicBool::new(false));
     let has_forwards = Arc::new(AtomicBool::new(false));
     follow(&core, claim.folder(), folders.clone())?;
-    custom_agents::follow(core.clone(), Arc::clone(&custom_registry), SWEEP)?;
+    let codex_folder = folders
+        .codex
+        .clone()
+        .map(transcripts::Folder::into_path_buf);
+    if codex_folder.is_none() {
+        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
+    }
+    discovery::follow(
+        core.clone(),
+        codex_folder,
+        Arc::clone(&custom_registry),
+        watchers.standing.subscribe(),
+        watchers.shown.subscribe(),
+        SWEEP,
+    )?;
+    let queued = Arc::new(AtomicBool::new(false));
+    let overnight = Arc::new(AtomicBool::new(false));
     let _standing = AbortOnDrop::new(tokio::spawn(stand(
         watchers.clone(),
         owns.clone(),
         has_forwards.clone(),
+        queued.clone(),
+        overnight.clone(),
         bound.clone(),
         end,
     )));
@@ -353,6 +388,7 @@ pub async fn serve(
         core.clone(),
         layouts.clone(),
         wake_github_flows,
+        overnight,
     )?;
     let (review_watch, watch_wake) =
         review_watch::start(core.clone(), flows.clone(), wake_github_watch)?;
@@ -373,6 +409,14 @@ pub async fn serve(
     layouts
         .send(layouts::Command::AttachFlows(flows.clone()))
         .map_err(|_| io::Error::other("layouts stopped before attaching flows"))?;
+    let _queue = projects_kept.then(|| {
+        AbortOnDrop::new(tokio::spawn(talk::queue::follow(
+            core.clone(),
+            layouts.clone(),
+            flows.clone(),
+            queued,
+        )))
+    });
     let bridges = Arc::new(Bridges::default());
     let forwards = Arc::new(Forwards::new(
         Arc::clone(&bridges),
@@ -440,12 +484,9 @@ pub async fn serve(
         }
     };
     let router = |server: Server| {
-        server
-            .max_concurrent_streams(QUESTIONS_MAX)
-            .initial_stream_window_size(IN_FLIGHT)
-            .layer(layer_fn(|routes| {
-                client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
-            }))
+        configure_server(server).layer(layer_fn(|routes| {
+            client::Within::new(routes, ANSWERING_MAX, status::answer_timed_out)
+        }))
     };
     let mut tailnet_served = if let Some(devices_file) = devices_file {
         let mut closed = closed;
@@ -576,7 +617,7 @@ fn follow(
         claude: claude_folder,
         agy: agy_folder,
         pi: pi_folder,
-        codex: codex_folder,
+        codex: _,
     } = folders;
     match &claude_folder {
         Some(claude_dir) => {
@@ -671,12 +712,7 @@ fn follow(
         read,
         pids,
         tell,
-    )?;
-    let Some(codex_folder) = codex_folder else {
-        log::say("neither CODEX_HOME nor HOME names a folder, to find Codex's threads in");
-        return Ok(());
-    };
-    codex::follow(core.clone(), codex_folder.into_path_buf(), SWEEP)
+    )
 }
 
 fn signal_end(end: oneshot::Sender<()>) {
@@ -689,6 +725,8 @@ async fn stand(
     watchers: Arc<Watchers>,
     owns: Arc<AtomicBool>,
     has_forwards: Arc<AtomicBool>,
+    queued: Arc<AtomicBool>,
+    overnight: Arc<AtomicBool>,
     bound: Bound,
     end: oneshot::Sender<()>,
 ) {
@@ -727,7 +765,11 @@ async fn stand(
         watchers
             .shown
             .send_if_modified(|was| mem::replace(was, shown) != shown);
-        let kept = standing != Standing::Idle || daemons || streams;
+        let kept = standing != Standing::Idle
+            || daemons
+            || streams
+            || queued.load(Ordering::Acquire)
+            || overnight.load(Ordering::Acquire);
         if alone
             .saw(!kept, Instant::now())
             .is_some_and(|for_| for_ >= ALONE)
@@ -1337,27 +1379,7 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
-        if let Some(mut daemon) = self.bridged(on).await? {
-            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
-            return Ok(Response::new(self.counted(steps)));
-        }
-        let mode = asked.mode();
-        if let Some(session) = asked.resumed() {
-            self.ask_sessions
-                .check_resume(session, mode)
-                .map_err(PreconditionFailed::new)?;
-        }
-        self.trust_ask(asked.trust_target()).await;
-        let sessions = Arc::clone(&self.ask_sessions);
-        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
-        let steps = talked(
-            sessions,
-            mode,
-            asked.resumed().cloned(),
-            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
-        );
-        Ok(Response::new(self.counted(steps)))
+        self.ask_served(request, AskScope::Local).await
     }
 
     type AskReviewStream = Counted<Result<AskResponse, Status>>;
@@ -3034,18 +3056,28 @@ impl Daemon for Host {
             on,
             worktree,
             control,
+            harness,
         } = request.into_inner();
         let worktree_id = layouts::id("worktree", worktree)
             .map(WorktreeId::new)
             .map_err(InvalidRequest::new)?;
         let parsed_control =
             lune_domain::flows::FlowControl::of_api(control).map_err(InvalidRequest::new)?;
+        let switch_to = match harness {
+            Some(said) => Some(
+                Harness::said(Some(said))
+                    .and_then(FlowHarness::of)
+                    .map_err(InvalidRequest::new)?,
+            ),
+            None => None,
+        };
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .control_flow(ControlFlowRequest {
                     on: None,
                     worktree,
                     control,
+                    harness,
                 })
                 .await;
         }
@@ -3053,7 +3085,12 @@ impl Daemon for Host {
         let flows = self.flows.clone();
         let updated = blocking(move || -> Result<_, DaemonError> {
             let folder = worktree_folder(&layouts, worktree_id).ok();
-            let result = flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?;
+            let result = match switch_to {
+                Some(to) => {
+                    flows::switch(&flows, worktree_id, folder.as_ref(), to, parsed_control)?
+                }
+                None => flows::control(&flows, worktree_id, folder.as_ref(), parsed_control)?,
+            };
             result.map_err(|why| PreconditionFailed::new(why).into())
         })
         .await??;
@@ -3954,6 +3991,35 @@ impl Host {
         S: Stream + Send + 'static,
     {
         Counted::on(Arc::clone(&self.watchers), stream)
+    }
+
+    async fn ask_served(
+        &self,
+        request: Request<AskRequest>,
+        scope: AskScope,
+    ) -> Result<Response<<Host as Daemon>::AskStream>, Status> {
+        let (on, asked) =
+            Asked::of_scoped(request.into_inner(), scope).map_err(InvalidRequest::new)?;
+        if let Some(mut daemon) = self.bridged(on).await? {
+            let steps = daemon.ask(asked.asked(None)).await?.into_inner();
+            return Ok(Response::new(self.counted(steps)));
+        }
+        let mode = asked.mode();
+        if let Some(session) = asked.resumed() {
+            self.ask_sessions
+                .check_resume(session, mode)
+                .map_err(PreconditionFailed::new)?;
+        }
+        self.trust_ask(asked.trust_target()).await;
+        let sessions = Arc::clone(&self.ask_sessions);
+        let turn_gate = asked.is_talk().then(|| self.talk.turn_gate());
+        let steps = talked(
+            sessions,
+            mode,
+            asked.resumed().cloned(),
+            move |wanted, hear| asked.talk_with_gate(wanted, turn_gate.as_ref(), hear),
+        );
+        Ok(Response::new(self.counted(steps)))
     }
 
     async fn frames_served(
@@ -5013,6 +5079,7 @@ mod tests {
                     on: far(),
                     worktree: 1,
                     control: api::FlowControl::Pause.into(),
+                    harness: None,
                 }))
                 .await
                 .unwrap_err();

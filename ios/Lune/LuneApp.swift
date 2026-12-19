@@ -17,8 +17,8 @@ struct LuneApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                if let model = luned.model {
-                    MainTabs(model: model)
+                if luned.hasModel {
+                    MainTabs()
                 } else {
                     NavigationStack {
                         MachineView()
@@ -43,36 +43,29 @@ struct LuneApp: App {
 }
 
 private struct MainTabs: View {
-    let model: Model
+    @Environment(Luned.self) private var luned
     @State private var asking = false
     @State private var chats = ChatHistory()
 
     var body: some View {
         TabView {
             Tab("Inbox", systemImage: "tray") {
-                root("Inbox") { InboxView(model: model) }
+                root("Inbox") { InboxTab() }
             }
-            .badge(model.needs.count + model.inbox.count { $0.waits })
+            .badge(luned.waitingBadgeCount)
             Tab("Work", systemImage: "folder") {
-                root("Work") { TreeView(model: model) }
+                root("Work") { TreeTab() }
             }
             Tab("Flows", systemImage: "arrow.triangle.branch") {
-                root("Flows") { FlowsView(entries: model.flows) }
+                root("Flows") { FlowsTab() }
             }
-            .badge(model.flows.count { $0.flow.state.waits() })
+            .badge(luned.flowsBadgeCount)
             Tab("Usage", systemImage: "chart.bar") {
-                root("Usage") { UsageView(model: model) }
+                root("Usage") { UsageTab() }
             }
         }
         .sheet(isPresented: $asking) {
-            NavigationStack {
-                ChatView(machines: model.machines.map(\.name), chats: $chats)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { asking = false }
-                        }
-                    }
-            }
+            AskSheet(asking: $asking, chats: $chats)
         }
     }
 
@@ -88,6 +81,63 @@ private struct MainTabs: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Ask", systemImage: "square.and.pencil") { asking = true }
+                    }
+                }
+        }
+    }
+}
+
+private struct InboxTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            InboxView(model: model)
+        }
+    }
+}
+
+private struct TreeTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            TreeView(model: model)
+        }
+    }
+}
+
+private struct FlowsTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            FlowsView(entries: model.flows)
+        }
+    }
+}
+
+private struct UsageTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            UsageView(model: model)
+        }
+    }
+}
+
+private struct AskSheet: View {
+    @Environment(Luned.self) private var luned
+    @Binding var asking: Bool
+    @Binding var chats: ChatHistory
+
+    var body: some View {
+        NavigationStack {
+            ChatView(machines: luned.machineNames, chats: $chats)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { asking = false }
                     }
                 }
         }

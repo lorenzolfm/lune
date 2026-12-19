@@ -24,7 +24,7 @@ use lune_protocol::shell::Doing;
 use lune_protocol::telemetry::AgentTelemetry;
 use lune_protocol::watch::{HostVersion, LocalVersion};
 use prost::Message as _;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::agent::{Agent, Scan, SeenAgent};
 use crate::api;
@@ -335,6 +335,7 @@ pub enum Command {
     Branches(oneshot::Sender<BTreeMap<Dir, Said>>),
     Tracking(oneshot::Sender<BTreeMap<Dir, Branch>>),
     AllAgents(oneshot::Sender<Vec<Agent>>),
+    AgentPresence(oneshot::Sender<watch::Receiver<bool>>),
     SleepFacts(oneshot::Sender<SleepFacts>),
     List(oneshot::Sender<api::ListAgentsResponse>),
     HostAll(oneshot::Sender<AllSnapshot>),
@@ -576,6 +577,28 @@ impl LocalSnapshot {
             machine,
             Vec::new(),
         )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn for_test_projects(projects: api::projects::Held) -> LocalSnapshot {
+        LocalSnapshot {
+            version: LocalVersion::new(std::num::NonZeroU32::MIN, 0),
+            local: Arc::new(Local {
+                git_statuses: Arc::new(Vec::new()),
+                agents: Arc::new(Vec::new()),
+                unread: 0,
+                pull_requests: Arc::new(Vec::new()),
+                issues: Arc::new(Vec::new()),
+                unread_files: Arc::new(Vec::new()),
+                sayings: Arc::new(Vec::new()),
+                projects: Arc::new(projects),
+                held_views: Arc::new(Ok(Vec::new())),
+                watched_reviews: Arc::new(Vec::new()),
+                needs: Arc::new(Vec::new()),
+                restart_notice: None,
+            }),
+        }
     }
 }
 
@@ -938,6 +961,7 @@ struct Known {
     osc_processes: HashMap<(TerminalKey, AgentPid), CachedProcess>,
     osc_troubles: Troubles,
     agent_statuses: Statuses,
+    agent_presence: watch::Sender<bool>,
     terminals: BTreeMap<ViewId, Located>,
     statuses: BTreeMap<Dir, GitStatus>,
     on_github: BTreeMap<Dir, Found>,
@@ -1000,6 +1024,7 @@ impl Known {
             osc_processes: HashMap::new(),
             osc_troubles: Troubles::default(),
             agent_statuses: Statuses::default(),
+            agent_presence: watch::Sender::default(),
             terminals: BTreeMap::new(),
             statuses: BTreeMap::new(),
             on_github: BTreeMap::new(),
@@ -1289,6 +1314,9 @@ fn run(commands: &Receiver<Command>, wakes: &Wakes) {
             }
             Command::AllAgents(answer) => {
                 let _ = answer.send(known.all_agents());
+            }
+            Command::AgentPresence(answer) => {
+                let _ = answer.send(known.agent_presence.subscribe());
             }
             Command::SleepFacts(answer) => {
                 let _ = answer.send(known.sleep_facts());
@@ -2698,6 +2726,10 @@ impl Known {
         };
         assert!(self.sayings.matches(&local.sayings));
         assert_eq!(local.unread as usize, local.unread_files.len());
+        if self.local.agents.is_empty() != local.agents.is_empty() {
+            let previous = self.agent_presence.send_replace(!local.agents.is_empty());
+            assert_eq!(previous, !self.local.agents.is_empty());
+        }
         if !Arc::ptr_eq(&self.local.agents, &local.agents) {
             for (said, noted) in agent_changes(&self.local.agents, &local.agents, still_runs) {
                 journal::say(&said, noted);
@@ -3700,6 +3732,8 @@ osc_7501_app = "opencode"
             )
         };
         let listed = || ask(&core, Command::List).unwrap().agents;
+        let mut presence = ask(&core, Command::AgentPresence).unwrap();
+        assert!(!*presence.borrow());
 
         core.send(Command::MuxTerminals(mux_terminals([make_terminal(
             &["vim", "notes.txt"],
@@ -3737,6 +3771,10 @@ osc_7501_app = "opencode"
         let active = listed();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].status_rung, Some(api::StatusRung::Osc7501.into()));
+        assert!(*presence.borrow_and_update());
+        core.send(Command::MuxTerminals(BTreeMap::new())).unwrap();
+        assert_eq!(listed(), []);
+        assert!(!*presence.borrow());
     }
 
     #[test]

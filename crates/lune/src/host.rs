@@ -19373,6 +19373,7 @@ mod tests {
                 flow_name: "default".to_owned(),
                 mode: luned::api::FlowMode::Unattended.into(),
                 harness: luned::api::Harness::ClaudeCode.into(),
+                harness_next: None,
                 step_number,
                 step_total: 5,
                 stage_label: stage_label.to_owned(),

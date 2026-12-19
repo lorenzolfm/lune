@@ -7,10 +7,7 @@
   cachedArtifactPaths,
   groupsBySystem,
   allSystemsCiCache,
-  atticExemptGroups ? [ ],
-  atticScopes ? [ ],
-  atticPush,
-  flakeInputPaths ? [ ],
+  extraGroups ? [ ],
 }:
 let
   inherit (pkgs) lib;
@@ -29,8 +26,8 @@ let
     groupName: drvs:
     let
       paths = map (drv: drv.outPath) drvs;
-      atticRequired = !(builtins.elem groupName atticExemptGroups);
-      missingFromAttic = builtins.filter (path: !(builtins.elem path cachedArtifactPaths)) paths;
+      requiresArtifact = !(builtins.elem groupName extraGroups);
+      missingArtifacts = builtins.filter (path: !(builtins.elem path cachedArtifactPaths)) paths;
       checks = [
         {
           ok = builtins.match groupNamePattern groupName != null;
@@ -57,8 +54,8 @@ let
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
-          ok = !atticRequired || missingFromAttic == [ ];
-          message = "ciCache.${system}.${groupName}: paths missing from cachedArtifacts (not pushed to Attic): ${lib.concatStringsSep ", " missingFromAttic}";
+          ok = !requiresArtifact || missingArtifacts == [ ];
+          message = "ciCache.${system}.${groupName}: paths missing from cachedArtifacts: ${lib.concatStringsSep ", " missingArtifacts}";
         }
       ];
     in
@@ -67,7 +64,7 @@ let
   validateSharedGroup =
     groupName: paths:
     let
-      inAttic = builtins.filter (path: builtins.elem path cachedArtifactPaths) paths;
+      sharedArtifacts = builtins.filter (path: builtins.elem path cachedArtifactPaths) paths;
       checks = [
         {
           ok = builtins.match groupNamePattern groupName != null;
@@ -94,8 +91,8 @@ let
           message = "ciCache.${system}.${groupName}: contains a non-output store path";
         }
         {
-          ok = inAttic == [ ];
-          message = "ciCache.${system}.${groupName}: shared paths must not be in cachedArtifacts (pushed to Attic): ${lib.concatStringsSep ", " inAttic}";
+          ok = sharedArtifacts == [ ];
+          message = "ciCache.${system}.${groupName}: shared paths must not be in cachedArtifacts: ${lib.concatStringsSep ", " sharedArtifacts}";
         }
       ];
     in
@@ -314,7 +311,6 @@ let
 
   groupsBySystemJson = builtins.toJSON groupsBySystem;
   sharedGroupsJson = builtins.toJSON sharedGroupNames;
-  atticScopesJson = builtins.toJSON atticScopes;
 
   sharedParityFailures = lib.concatMap (
     groupName:
@@ -613,62 +609,6 @@ let
         | .key as $job_name
         | .value as $job
         | (($job.steps // [])[])
-        | select((.run // "") | contains("attic-push"))
-        | {
-            job: $job_name,
-            scope: ((.env.ATTIC_SCOPE? // $job.env.ATTIC_SCOPE? // "") | tostring),
-            system: ((.env.ATTIC_SYSTEM? // $job.env.ATTIC_SYSTEM? // "") | tostring),
-            has_matrix: (($job.strategy.matrix? // null) != null),
-            matrix_systems: job_systems($job)
-          }
-      ] as $attic_steps
-    | (
-        (if ($atticScopes | length) == 0 then ["${ciPath}: atticScopes must be non-empty"] else [] end)
-        + (
-          [
-            $attic_steps[]
-            | . as $a
-            | (
-                if ($atticScopes | index($a.scope)) == null then
-                  ["${ciPath}: job \($a.job): attic-push ATTIC_SCOPE \($a.scope | tojson) is not in atticTargets scopes"]
-                else
-                  []
-                end
-              )
-              + (
-                if $a.system == "''${{ matrix.system }}" then
-                  if $a.has_matrix then
-                    if $a.matrix_systems != null then
-                      ($a.matrix_systems | map(. as $ms | select(($groupsBySystem | has($ms)) | not) | "${ciPath}: job \($a.job): attic-push matrix system \($ms) is not a known system"))
-                    else
-                      []
-                    end
-                  else
-                    ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM uses matrix.system without a strategy.matrix"]
-                  end
-                elif ($groupsBySystem | has($a.system)) then
-                  []
-                else
-                  ["${ciPath}: job \($a.job): attic-push ATTIC_SYSTEM \($a.system | tojson) is not a known system"]
-                end
-              )
-          ] | flatten
-        )
-        + (
-          ([$attic_steps[].scope] | unique) as $used_scopes
-          | [
-              $atticScopes[]
-              | . as $scope
-              | select(($used_scopes | index($scope)) == null)
-              | "${ciPath}: atticTargets scope \($scope) is not pushed by any job"
-            ]
-        )
-      ) as $attic_errors
-    | [
-        $root.jobs | to_entries[]
-        | .key as $job_name
-        | .value as $job
-        | (($job.steps // [])[])
         | select((.run // "") | contains("nix flake prefetch-inputs"))
         | {
             job: $job_name,
@@ -680,7 +620,7 @@ let
         + [
           $prefetch_steps[]
           | select(((.run | contains("--option substituters")) and (.run | test("--option extra-substituters (\"\"|\\x27\\x27)"))) | not)
-          | "${ciPath}: job \(.job): nix flake prefetch-inputs must override --option substituters and clear --option extra-substituters so Attic is never queried"
+          | "${ciPath}: job \(.job): nix flake prefetch-inputs must override --option substituters and clear --option extra-substituters so the private cache is never queried"
         ]
         + (
           ([$valid_steps[] | select(.action == "restore" and is_shared(.group)) | .job] | unique) as $shared_restore_jobs
@@ -694,9 +634,67 @@ let
         )
       ) as $prefetch_errors
     | {
-        errors: ([$root | cache_write_errors] + $step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $attic_errors + $prefetch_errors),
+        errors: ([$root | cache_write_errors] + $step_errors + $coverage_errors + $job_parity_errors + $export_errors + $hash_token_errors + $prefetch_errors),
         hash_patterns: [$hash_file_tokens[] | select(test("^'[^']+'$")) | .[1:-1]]
       }
+  '';
+
+  workflowCacheWritesAuditJq = pkgs.writeText "ci-cache-workflows-audit.jq" ''
+    def strip_expr:
+      (. // "")
+      | tostring
+      | gsub("^[[:space:]]+|[[:space:]]+$"; "")
+      | if startswith("''${{") and endswith("}}") then
+          .[3:-2] | gsub("^[[:space:]]+|[[:space:]]+$"; "")
+        else
+          .
+        end;
+
+    def has_main_guard:
+      strip_expr
+      | if contains("||") or contains("''${{") or contains("}}") then
+          false
+        else
+          split("&&") as $terms
+          | any(
+              range($terms | length) as $i
+              | ($terms[$i] | test("^[[:space:]]*github\\.ref[[:space:]]*==[[:space:]]*'refs/heads/main'[[:space:]]*$"))
+                and ($terms[:$i] | join("") | (split("(") | length) == (split(")") | length));
+              .
+            )
+        end;
+
+    def cache_to_uses_gha:
+      (.with."cache-to" // "")
+      | (if type == "array" then join("\n") else tostring end)
+      | test("(^|[^[:alnum:]_-])type=gha([^[:alnum:]_-]|$)");
+
+    [
+      (.jobs // {}) | to_entries[]
+      | .key as $job
+      | .value as $config
+      | ($config.if | has_main_guard) as $job_guarded
+      | (($config.steps // []) | to_entries[])
+      | .key as $step_idx
+      | .value as $step
+      | ($step.name // "step-\($step_idx)") as $step_name
+      | ($step.uses // "") as $uses
+      | ($job_guarded or ($step.if | has_main_guard)) as $guarded
+      | (
+          if ($uses | startswith("docker/build-push-action@")) and ($step | cache_to_uses_gha) and ($guarded | not) then
+            ["\($path): \($job) / \($step_name): docker/build-push-action cache-to type=gha must require github.ref == 'refs/heads/main'"]
+          else
+            []
+          end
+        )
+        + (
+          if $path != $ciPath and ($uses | test("^actions/cache(@|/save@)")) and ($guarded | not) then
+            ["\($path): \($job) / \($step_name): GitHub Actions cache write must require github.ref == 'refs/heads/main'"]
+          else
+            []
+          end
+        )
+    ] | flatten
   '';
 
   check =
@@ -717,7 +715,10 @@ let
             ${lib.getExe pkgs.bash} -euo pipefail <<'EOF'
             ci_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/${ciPath}"})"
             audit_workflow() {
-              jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} --argjson atticScopes ${lib.escapeShellArg atticScopesJson} -f ${workflowAuditJq}
+              jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} -f ${workflowAuditJq}
+            }
+            audit_workflow_cache_writes() {
+              jq -c --arg path "$1" --arg ciPath ${lib.escapeShellArg ciPath} -f ${workflowCacheWritesAuditJq}
             }
             audit="$(audit_workflow <<<"$ci_json")"
             error_count="$(jq -r '.errors | length' <<<"$audit")"
@@ -725,6 +726,23 @@ let
               jq -r '.errors[]' <<<"$audit" >&2
               exit 1
             fi
+
+            shopt -s nullglob
+            workflow_files=(${lib.escapeShellArg "${root}/.github/workflows"}/*.yml ${lib.escapeShellArg "${root}/.github/workflows"}/*.yaml)
+            if (( ''${#workflow_files[@]} == 0 )); then
+              echo ".github/workflows: no workflow files found" >&2
+              exit 1
+            fi
+            for workflow_file in "''${workflow_files[@]}"; do
+              rel_path=".github/workflows/$(basename "$workflow_file")"
+              wf_json="$(remarshal -if yaml -of json "$workflow_file")"
+              wf_errors="$(audit_workflow_cache_writes "$rel_path" <<<"$wf_json")"
+              wf_error_count="$(jq -r 'length' <<<"$wf_errors")"
+              if (( wf_error_count > 0 )); then
+                jq -r '.[]' <<<"$wf_errors" >&2
+                exit 1
+              fi
+            done
 
             invalid_writes="$(jq '
               (.jobs.ios.steps[] | select(.id == "export-caches").if) += " || true"
@@ -738,6 +756,70 @@ let
               any(.errors[]; contains("save step if must guard on steps.export-caches.outputs.save_inputs")) and
               any(.errors[]; endswith("restore prefix must match the cache group, version and system"))
             ' <<<"$invalid_writes" >/dev/null
+
+            site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
+            invalid_site_writes="$(jq '
+              (.jobs.validate.steps[] | select((.uses // "") | startswith("docker/build-push-action@")).with."cache-to") = "type=gha,mode=max"
+            ' <<<"$site_json" | audit_workflow_cache_writes ".github/workflows/site.yml")"
+            jq -e '
+              any(.[]; endswith("docker/build-push-action cache-to type=gha must require github.ref == \u0027refs/heads/main\u0027"))
+            ' <<<"$invalid_site_writes" >/dev/null
+
+            invalid_other_writes="$(audit_workflow_cache_writes ".github/workflows/other.yml" <<'JSON'
+            {"jobs":{"check":{"steps":[{"name":"Save cache","uses":"actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v1","path":"tmp"}},{"name":"Combined cache","uses":"actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v2","path":"tmp2"}}]}}}
+            JSON
+            )"
+            jq -e '
+              length == 2 and
+              any(.[]; contains("check / Save cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027")) and
+              any(.[]; contains("check / Combined cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027"))
+            ' <<<"$invalid_other_writes" >/dev/null
+
+            docker_cache_errors() {
+              jq -cn --arg if "$1" --arg cacheTo "$2" '
+                {jobs: {build: {steps: [{name: "Build", if: $if, uses: "docker/build-push-action@v7", with: {"cache-to": $cacheTo}}]}}}
+              ' | audit_workflow_cache_writes ".github/workflows/other.yml" | jq -r 'length'
+            }
+            main_ref="github.ref == 'refs/heads/main'"
+            gha_cache="type=gha,mode=max"
+            for guard in \
+              "$main_ref" \
+              "\''${{ $main_ref }}" \
+              "always() && $main_ref" \
+              "$main_ref && (github.actor == 'a')"
+            do
+              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 0 ]]; then
+                echo "cache write audit rejected a main guard: $guard" >&2
+                exit 1
+              fi
+            done
+            for guard in \
+              "" \
+              "github.ref != 'refs/heads/main'" \
+              "$main_ref || always()" \
+              "!(always() && $main_ref && success())" \
+              "\''${{ always() }} && $main_ref" \
+              "\''${{ always() }} && $main_ref && \''${{ success() }}"
+            do
+              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 1 ]]; then
+                echo "cache write audit accepted a condition that admits other refs: $guard" >&2
+                exit 1
+              fi
+            done
+            for cache_to in \
+              "mode=max,type=gha" \
+              '"type=gha",mode=max' \
+              "\''${{ github.event_name == 'pull_request' && 'type=gha,mode=max' || ''' }}"
+            do
+              if [[ "$(docker_cache_errors "" "$cache_to")" != 1 ]]; then
+                echo "cache write audit missed an unguarded cache-to: $cache_to" >&2
+                exit 1
+              fi
+            done
+            if [[ "$(docker_cache_errors "" "type=registry,ref=ghcr.io/a/b:cache")" != 0 ]]; then
+              echo "cache write audit rejected a registry cache-to" >&2
+              exit 1
+            fi
 
             mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
             if (( ''${#hash_patterns[@]} == 0 )); then
@@ -789,7 +871,7 @@ let
             if ${lib.getExe export} --group checks --group checks 2>/dev/null; then
               exit 1
             fi
-            if ${lib.getExe export} --group checks --from-substituter https://attic.example/main 2>/dev/null; then
+            if ${lib.getExe export} --group checks --from-substituter https://cache.example/cache/main 2>/dev/null; then
               exit 1
             fi
             if ${lib.getExe export} --group checks --substitute --substitute 2>/dev/null; then
@@ -910,31 +992,6 @@ let
             [[ ! -e $RUNNER_TEMP/nix-cache-sample ]]
             leftovers=("$RUNNER_TEMP"/.nix-cache-stage.*)
             (( ''${#leftovers[@]} == 0 ))
-
-            if ATTIC_TOKEN="" ${lib.getExe atticPush} 2>/dev/null; then
-              exit 1
-            fi
-            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} /nix/store/../../etc/passwd 2>/dev/null; then
-              exit 1
-            fi
-            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}/bin" 2>/dev/null; then
-              exit 1
-            fi
-            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune.drv" 2>/dev/null; then
-              exit 1
-            fi
-            if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}" "${pkgs.coreutils.outPath}" 2>/dev/null; then
-              exit 1
-            fi
-            for forbidden_input in ${lib.escapeShellArgs (map builtins.unsafeDiscardStringContext flakeInputPaths)}; do
-              if ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "$forbidden_input" 2>/dev/null; then
-                exit 1
-              fi
-            done
-            no_token_out="$(ATTIC_TOKEN="" ${lib.getExe atticPush} "${pkgs.coreutils.outPath}")"
-            [[ $no_token_out == *"No ATTIC_TOKEN"* ]]
-            nothing_out="$(ATTIC_TOKEN="dummy" ${lib.getExe atticPush} "/nix/store/00000000000000000000000000000000-lune-ci-cache-missing")"
-            [[ $nothing_out == *"built nothing"* ]]
             EOF
             touch "$out"
           ''
