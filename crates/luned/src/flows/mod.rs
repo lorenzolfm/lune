@@ -1252,6 +1252,7 @@ fn run(mut actor: Actor, commands: &Receiver<Command>, overnight: &AtomicBool) {
         assert!(actor.network_retry_in_flight.len() <= FLOWS_MAX);
         assert!(actor.step_openings.len() <= WORKERS_MAX);
         drain_workers(&mut actor, &worker_rx, &worker_tx);
+        actor.flush_dirty();
         let mut wait = FLOW_SWEEP.saturating_sub(last_sweep.elapsed());
         if let Some(recovery_wait) = actor.restart_recovery_wait(Instant::now()) {
             wait = wait.min(recovery_wait);
@@ -7038,6 +7039,43 @@ mod tests {
         h.actor.flush_dirty();
         assert!(!h.actor.dirty);
         assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+    }
+
+    #[test]
+    fn the_loop_saves_what_a_worker_reported_before_it_answers_a_request() {
+        let spec = land_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        assert!(!h.actor.dirty);
+        let done = worker_done(
+            &h,
+            FlowEvent::WorkerFailed {
+                why: "disk full".to_owned(),
+            },
+        );
+        h.actor.handle_worker_done(done, &h.worker_tx);
+        assert!(h.actor.dirty);
+        let file = h.folder.path().join(store::FILE);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir_all(file.join("in-the-way")).unwrap();
+        assert!(h.actor.warnings().iter().all(|w| !w.contains("not saved")));
+
+        let (send, commands) = mpsc::sync_channel(1);
+        let (answer, mut answered) = oneshot::channel();
+        send.send(Command::List { answer }).unwrap();
+        drop(send);
+        run(h.actor, &commands, &AtomicBool::new(false));
+
+        let listed = answered.try_recv().expect("the loop answers the list");
+        assert_eq!(listed.flows.len(), 1);
+        assert!(
+            listed
+                .config_warnings
+                .iter()
+                .any(|w| w.contains("not saved")),
+            "the save is tried before the answer, so the answer tells that it failed: {:?}",
+            listed.config_warnings
+        );
     }
 
     #[test]

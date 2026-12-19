@@ -4,7 +4,6 @@ import SwiftUI
 struct InboxView: View {
     let model: Model
     @State private var terminal: TerminalPlace?
-    @State private var naming = false
     @State private var only: String?
     @State private var asking: AskPlace?
     @State private var failed: ActionFailure?
@@ -39,17 +38,6 @@ struct InboxView: View {
                 }
                 .accessibilityValue(
                     machine.map { Text(verbatim: $0) } ?? Text("Every machine"))
-            }
-            Button("Machines", systemImage: "desktopcomputer") { naming = true }
-        }
-        .sheet(isPresented: $naming) {
-            NavigationStack {
-                MachineView()
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { naming = false }
-                        }
-                    }
             }
         }
         .sheet(item: $asking) { place in
@@ -100,18 +88,7 @@ private struct InboxList: View {
         let waiting = model.inbox.filter { $0.waits && shows($0.machine) }
         let others = model.inbox.filter { !$0.waits && shows($0.machine) }
         MoonList {
-            if !away.isEmpty {
-                Section {
-                    ForEach(away, id: \.name) { machine in
-                        VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
-                            Label(machine.name, systemImage: "wifi.exclamationmark")
-                                .font(Palette.Typography.rowTitle)
-                            ReachWords(reached: machine.reached, via: machine.at.via)
-                                .font(Palette.Typography.rowSubtitle)
-                        }
-                    }
-                }
-            }
+            OfflineMachinesSection(machines: away)
             if !needs.isEmpty {
                 Section {
                     ForEach(needs, id: \.identity) { need in

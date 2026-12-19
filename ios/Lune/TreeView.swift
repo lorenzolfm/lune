@@ -13,13 +13,6 @@ struct TreeView: View {
             }
         }
         .refreshable { await luned.refresh() }
-        .toolbar {
-            NavigationLink {
-                MachineView()
-            } label: {
-                Label("Machines", systemImage: "desktopcomputer")
-            }
-        }
         .actionFailureAlert($failed)
     }
 }

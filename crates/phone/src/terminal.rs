@@ -21,6 +21,8 @@ pub const SAID_HELD: usize = 256;
 
 pub const SIZE_SAID_HELD: usize = 64;
 
+pub const PASTED_BYTES_MAX: usize = 512 * 1024;
+
 const FIRST_WORDS: usize = 2;
 
 const HOLD_EVENTS_MAX: usize = 2;
@@ -31,6 +33,7 @@ const NEXT_ATTEMPTS_MAX: usize = 2;
 
 const _: () = assert!(FIRST_WORDS <= SAID_HELD);
 const _: () = assert!(SIZE_SAID_HELD > 1);
+const _: () = assert!(PASTED_BYTES_MAX < lune_protocol::CLIPBOARD_BYTES_MAX);
 const _: () = assert!(SIDE_MAX < u16::MAX);
 const _: () = assert!(HOLD_EVENTS_MAX == 2);
 const _: () = assert!(HOLD_TRANSITIONS_MAX == HOLD_EVENTS_MAX + 1);
@@ -708,6 +711,21 @@ fn key(named: mux::Named, ctrl: bool) -> mux::typed::Event {
     })
 }
 
+fn paste(text: &str) -> Result<mux::typed::Event, String> {
+    if text.is_empty() {
+        return Err("there is no text to paste".to_owned());
+    }
+    if text.len() > PASTED_BYTES_MAX {
+        return Err(format!(
+            "the phone pastes {PASTED_BYTES_MAX} bytes at most, not {}",
+            text.len()
+        ));
+    }
+    Ok(mux::typed::Event::Paste(mux::Paste {
+        text: text.to_owned(),
+    }))
+}
+
 fn keystroke(text: &str, ctrl: bool) -> Result<Option<mux::typed::Event>, String> {
     let mut characters = text.chars();
     let (Some(character), None) = (characters.next(), characters.next()) else {
@@ -720,9 +738,7 @@ fn keystroke(text: &str, ctrl: bool) -> Result<Option<mux::typed::Event>, String
                 text.chars().count()
             ));
         }
-        return Ok(Some(mux::typed::Event::Paste(mux::Paste {
-            text: text.to_owned(),
-        })));
+        return paste(text).map(Some);
     };
     match character {
         '\n' | '\r' => return Ok(Some(key(mux::Named::Enter, ctrl))),
@@ -961,6 +977,10 @@ impl TerminalView {
             Some(event) => self.say(event),
             None => Ok(()),
         }
+    }
+
+    pub fn pasted(&self, text: &str) -> Result<(), Unanswered> {
+        self.say(paste(text).map_err(Unanswered::refused)?)
     }
 
     pub fn pressed(&self, key: KeyName, ctrl: bool) -> Result<(), Unanswered> {
@@ -1706,6 +1726,22 @@ mod tests {
             pressed(Ok(Some(key(KeyName::Escape.named(), false)))),
             (named(mux::Named::Escape), false, false, String::new())
         );
+    }
+
+    #[test]
+    fn a_paste_is_never_a_key_and_is_refused_when_empty_or_over_the_most() {
+        let most = "x".repeat(PASTED_BYTES_MAX);
+        for text in ["\n", "y", "git status\n", most.as_str()] {
+            let pasted = mux::typed::Event::Paste(mux::Paste {
+                text: text.to_owned(),
+            });
+            assert!(paste(text) == Ok(pasted), "{} bytes", text.len());
+        }
+        assert_eq!(paste(""), Err("there is no text to paste".to_owned()));
+        let over = format!("{most}x");
+        let refused = "the phone pastes 524288 bytes at most, not 524289";
+        assert_eq!(paste(&over), Err(refused.to_owned()));
+        assert_eq!(keystroke(&over, false), Err(refused.to_owned()));
     }
 
     #[test]

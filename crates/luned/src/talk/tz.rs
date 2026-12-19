@@ -1,11 +1,14 @@
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
+
+use super::stamp::FileStamp;
 
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
@@ -291,21 +294,93 @@ fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
     None
 }
 
+struct CachedTzif {
+    path: PathBuf,
+    meta: FileStamp,
+    bytes: Vec<u8>,
+}
+
+struct TzifCache {
+    entry: Option<CachedTzif>,
+}
+
+enum CacheLookup {
+    Hit(Option<i64>),
+    Miss,
+}
+
+impl TzifCache {
+    const fn new() -> Self {
+        Self { entry: None }
+    }
+
+    fn lookup(&self, path: &Path, meta: &FileStamp, unix_secs: i64) -> CacheLookup {
+        let Some(cached) = self.entry.as_ref() else {
+            return CacheLookup::Miss;
+        };
+        if cached.path == path && cached.meta == *meta {
+            CacheLookup::Hit(parse_tzif_offset(&cached.bytes, unix_secs))
+        } else {
+            CacheLookup::Miss
+        }
+    }
+
+    fn store(&mut self, path: PathBuf, meta: FileStamp, bytes: Vec<u8>) {
+        self.entry = Some(CachedTzif { path, meta, bytes });
+    }
+}
+
+static TZIF_CACHE: Mutex<TzifCache> = Mutex::new(TzifCache::new());
+
 fn offset_from_tzif_file(path: &Path, unix_secs: i64) -> Option<i64> {
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::empty()).ok()?;
-    let file = File::from(fd);
-    let meta = file.metadata().ok()?;
+    offset_from_tzif_file_with_cache(&TZIF_CACHE, path, unix_secs).0
+}
+
+fn offset_from_tzif_file_with_cache(
+    cache: &Mutex<TzifCache>,
+    path: &Path,
+    unix_secs: i64,
+) -> (Option<i64>, bool) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (None, false);
+    };
     if !meta.is_file() {
-        return None;
+        return (None, false);
     }
     let limit = u64::try_from(TZIF_BYTES_MAX).expect("TZIF_BYTES_MAX fits u64");
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > TZIF_BYTES_MAX {
-        return None;
+    if meta.len() > limit {
+        return (None, false);
     }
-    parse_tzif_offset(&bytes, unix_secs)
+    let stamp = FileStamp::of(&meta);
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let CacheLookup::Hit(offset) = guard.lookup(path, &stamp, unix_secs) {
+            return (offset, false);
+        }
+    }
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
+        return (None, false);
+    };
+    let file = File::from(fd);
+    let Ok(file_meta) = file.metadata() else {
+        return (None, true);
+    };
+    if !file_meta.is_file() {
+        return (None, true);
+    }
+    let mut bytes = Vec::new();
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() {
+        return (None, true);
+    }
+    if bytes.len() > TZIF_BYTES_MAX {
+        return (None, true);
+    }
+    let offset = parse_tzif_offset(&bytes, unix_secs);
+    let file_stamp = FileStamp::of(&file_meta);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.store(path.to_path_buf(), file_stamp, bytes);
+    (offset, true)
 }
 
 pub(crate) fn parse_tzif_offset(bytes: &[u8], unix_secs: i64) -> Option<i64> {
@@ -780,6 +855,7 @@ fn parse_digits(
 
 #[cfg(test)]
 mod tests {
+    use super::super::stamp;
     use super::*;
 
     fn date(year: i32, month: u8, day: u8) -> LocalDate {
@@ -960,8 +1036,103 @@ mod tests {
     fn real_etc_localtime_parses_when_present() {
         let path = Path::new("/etc/localtime");
         if path.exists() {
-            let offset = offset_from_tzif_file(path, 1_765_000_000);
-            assert!(offset.is_some(), "/etc/localtime should parse");
+            let cache = Mutex::new(TzifCache::new());
+            let (first, loaded_first) =
+                offset_from_tzif_file_with_cache(&cache, path, 1_765_000_000);
+            assert!(first.is_some(), "/etc/localtime should parse");
+            assert!(loaded_first);
+            let (second, loaded_second) =
+                offset_from_tzif_file_with_cache(&cache, path, 1_765_000_000);
+            assert_eq!(second, first);
+            assert!(!loaded_second);
         }
+    }
+
+    #[test]
+    fn tzif_cache_reuses_unchanged_file_and_invalidates_on_metadata_change() {
+        let build_fixed_tzif = |offset_secs: i32, footer: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32| {
+                out.extend_from_slice(b"TZif2");
+                out.extend_from_slice(&[0u8; 15]);
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&timecnt.to_be_bytes());
+                out.extend_from_slice(&typecnt.to_be_bytes());
+                out.extend_from_slice(&0u32.to_be_bytes());
+            };
+            push_header(&mut buf, 0, 1);
+            buf.extend_from_slice(&offset_secs.to_be_bytes());
+            buf.extend_from_slice(&[0, 0]);
+            push_header(&mut buf, 0, 1);
+            buf.extend_from_slice(&offset_secs.to_be_bytes());
+            buf.extend_from_slice(&[0, 0]);
+            buf.extend_from_slice(footer);
+            buf
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("localtime");
+        let ts = utc(2026, 7, 15, 12, 0, 0);
+        fs::write(&path, build_fixed_tzif(-18_000, b"\nEST5\n")).unwrap();
+
+        let cache = Mutex::new(TzifCache::new());
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-5 * 3600), true)
+        );
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-5 * 3600), false)
+        );
+
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, build_fixed_tzif(32_400, b"\nJST-9\n")).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(9 * 3600), true)
+        );
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(9 * 3600), false)
+        );
+
+        fs::write(&path, build_fixed_tzif(-10_800, b"\n<-03>3\n")).unwrap();
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-3 * 3600), true)
+        );
+
+        let file = File::options().write(true).open(&path).unwrap();
+        let shifted = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        file.set_modified(shifted).unwrap();
+        drop(file);
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-3 * 3600), true)
+        );
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-3 * 3600), false)
+        );
+
+        stamp::rewritten_with_its_old_times(&path, &build_fixed_tzif(-14_400, b"\n<-04>4\n"));
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-4 * 3600), true)
+        );
+
+        let other = dir.path().join("other");
+        fs::write(&other, build_fixed_tzif(3600, b"\nCET-1\n")).unwrap();
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &other, ts),
+            (Some(3600), true)
+        );
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-4 * 3600), true)
+        );
     }
 }

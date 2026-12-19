@@ -42,18 +42,38 @@ pub struct PreparedBrief {
     pub text: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DiskProactive {
     version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     last_scheduled_day: Option<LocalDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     last_input_millis: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     last_briefed_millis: Option<u64>,
     #[serde(default)]
     notified_causes: BTreeSet<CauseKey>,
+}
+
+#[derive(Serialize)]
+struct DiskProactiveRef<'a> {
+    version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_scheduled_day: Option<LocalDate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_input_millis: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_briefed_millis: Option<u64>,
+    notified_causes: &'a BTreeSet<CauseKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    InMemory,
+    Unchanged,
+    SameBytes,
+    Written,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,24 +149,39 @@ impl ProactiveStore {
         }
     }
 
-    pub fn save(&mut self, next: StoredProactive) -> Result<(), String> {
-        assert!(next.notified_causes.len() <= CAUSES_MAX);
+    pub fn save(
+        &mut self,
+        scheduler: &SchedulerState,
+        notified_causes: &BTreeSet<CauseKey>,
+    ) -> Result<Saved, String> {
+        assert!(notified_causes.len() <= CAUSES_MAX);
         match &mut self.backing {
             Backing::Unopened(state) => {
-                *state = next;
-                Ok(())
+                if state.scheduler != *scheduler {
+                    state.scheduler = scheduler.clone();
+                }
+                if state.notified_causes != *notified_causes {
+                    state.notified_causes.clone_from(notified_causes);
+                }
+                Ok(Saved::InMemory)
             }
             Backing::Disk {
                 path,
                 state,
                 written,
             } => {
-                let disk = DiskProactive {
+                if written.is_some()
+                    && state.scheduler == *scheduler
+                    && state.notified_causes == *notified_causes
+                {
+                    return Ok(Saved::Unchanged);
+                }
+                let disk = DiskProactiveRef {
                     version: STORE_VERSION,
-                    last_scheduled_day: next.scheduler.last_scheduled_day,
-                    last_input_millis: next.scheduler.last_input_at.map(system_time_to_millis),
-                    last_briefed_millis: next.scheduler.last_briefed_at.map(system_time_to_millis),
-                    notified_causes: next.notified_causes.clone(),
+                    last_scheduled_day: scheduler.last_scheduled_day,
+                    last_input_millis: scheduler.last_input_at.map(system_time_to_millis),
+                    last_briefed_millis: scheduler.last_briefed_at.map(system_time_to_millis),
+                    notified_causes,
                 };
                 let bytes = serde_json::to_vec_pretty(&disk)
                     .map_err(|error| format!("talk proactive state did not serialize: {error}"))?;
@@ -156,13 +191,23 @@ impl ProactiveStore {
                     ));
                 }
                 if written.as_deref() == Some(bytes.as_slice()) {
-                    *state = next;
-                    return Ok(());
+                    if state.scheduler != *scheduler {
+                        state.scheduler = scheduler.clone();
+                    }
+                    if state.notified_causes != *notified_causes {
+                        state.notified_causes.clone_from(notified_causes);
+                    }
+                    return Ok(Saved::SameBytes);
                 }
                 write_private_atomic(path, &bytes)?;
                 *written = Some(bytes);
-                *state = next;
-                Ok(())
+                if state.scheduler != *scheduler {
+                    state.scheduler = scheduler.clone();
+                }
+                if state.notified_causes != *notified_causes {
+                    state.notified_causes.clone_from(notified_causes);
+                }
+                Ok(Saved::Written)
             }
         }
     }
@@ -370,7 +415,9 @@ mod tests {
             },
             notified_causes: causes,
         };
-        store.save(saved.clone()).unwrap();
+        store
+            .save(&saved.scheduler, &saved.notified_causes)
+            .unwrap();
 
         let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
         assert_eq!(warning, None);
@@ -407,7 +454,52 @@ mod tests {
 
         let (mut store, warning) = ProactiveStore::open_at(path.clone());
         assert!(warning.is_some());
-        store.save(StoredProactive::default()).unwrap();
+        store
+            .save(&SchedulerState::default(), &BTreeSet::new())
+            .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"version":99}"#);
+    }
+
+    #[test]
+    fn save_skips_serialization_and_disk_write_when_state_is_unchanged_with_512_causes() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, warning) = ProactiveStore::open(Some(dir.path()), true);
+        assert_eq!(warning, None);
+
+        let mut causes = BTreeSet::new();
+        for i in 0..CAUSES_MAX {
+            causes.insert(CauseKey::Worktree {
+                worktree: format!("/w/lune/feat-{i:03}"),
+                reason: "uncommitted changes".to_owned(),
+            });
+        }
+        let mut scheduler = SchedulerState {
+            last_scheduled_day: Some(LocalDate::new(2026, 12, 15).unwrap()),
+            last_input_at: Some(UNIX_EPOCH + Duration::from_secs(1_765_000_000)),
+            last_briefed_at: Some(UNIX_EPOCH + Duration::from_secs(1_765_000_000)),
+        };
+
+        let first = store.save(&scheduler, &causes).unwrap();
+        assert_eq!(first, Saved::Written);
+
+        let path = dir.path().join(PROACTIVE_FILE);
+        let initial_meta = fs::metadata(&path).unwrap();
+        for _ in 0..64 {
+            let outcome = store.save(&scheduler, &causes).unwrap();
+            assert_eq!(outcome, Saved::Unchanged);
+        }
+        let after_meta = fs::metadata(&path).unwrap();
+        assert_eq!(after_meta.ino(), initial_meta.ino());
+
+        scheduler.last_input_at = Some(UNIX_EPOCH + Duration::from_secs(1_765_000_123));
+        let updated = store.save(&scheduler, &causes).unwrap();
+        assert_eq!(updated, Saved::Written);
+
+        let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded.state().scheduler, scheduler);
+        assert_eq!(reloaded.state().notified_causes, causes);
     }
 }

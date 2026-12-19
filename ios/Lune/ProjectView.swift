@@ -59,6 +59,7 @@ struct ProjectView: View {
                         }
                     }
                 }
+                .refreshable { await luned.refresh() }
             } else {
                 ContentUnavailableView(
                     "Project unavailable",
