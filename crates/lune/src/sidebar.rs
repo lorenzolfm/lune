@@ -26,7 +26,8 @@ use lune_domain::rows::{self, FlowRow, NonTerminalKind, OrchestratorTerminal, To
 use lune_protocol::agent_status::AgentStatus;
 use lune_protocol::git::{Changed, Changes, GitStatus, Head, ParsedGitStatuses, Upstream};
 use lune_protocol::github::{
-    self, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests, PullRequest,
+    self, GitHubIssuePage, GitHubPullPage, Issue, IssueKind, ParsedIssues, ParsedPullRequests,
+    PullRequest,
 };
 #[cfg(test)]
 use lune_protocol::github::{IssueState, Mergeability, State, Verdict};
@@ -3123,7 +3124,7 @@ pub enum Asked {
     },
     RemoveOvernightOrder {
         on: Machine,
-        issue_url: String,
+        issue: GitHubIssuePage,
     },
     PruneOvernightQueue {
         on: Machine,
@@ -4285,7 +4286,7 @@ pub struct SidebarState {
     showing: Showing,
     project_filter: Option<(Machine, ProjectId)>,
     all_reviews: Vec<Arc<SavedReview>>,
-    overnight_queue: OvernightQueueView,
+    overnight_queue: Option<OvernightQueueView>,
     flows: Sheet<FlowItem>,
     orchestrators: Sheet<OrchestratorEntry>,
     reviews: Sheet<ReviewEntry>,
@@ -5637,7 +5638,7 @@ impl SidebarState {
             showing: Showing::Work,
             project_filter: None,
             all_reviews: Vec::new(),
-            overnight_queue: OvernightQueueView::default(),
+            overnight_queue: None,
             flows: Sheet::default(),
             orchestrators: Sheet::default(),
             reviews: Sheet::default(),
@@ -7206,13 +7207,16 @@ impl SidebarState {
     }
 
     fn reflow(&mut self, wall: SystemTime) {
-        self.flows.set_header(self.overnight_queue.header_lines());
+        let overnight = self.overnight_shown();
+        self.flows.set_header(
+            overnight
+                .as_ref()
+                .map_or_else(Vec::new, OvernightQueueView::header),
+        );
+        let overnight = overnight.map_or_else(Vec::new, |queue| queue.orders);
         let Some(host) = self.host.as_ref() else {
-            self.flows.set(sections::sorted_flow_items(
-                Vec::new(),
-                self.overnight_queue.orders.clone(),
-                wall,
-            ));
+            self.flows
+                .set(sections::sorted_flow_items(Vec::new(), overnight, wall));
             self.orchestrators.set(Vec::new());
             return;
         };
@@ -7260,11 +7264,8 @@ impl SidebarState {
                 }
             }
         }
-        self.flows.set(sections::sorted_flow_items(
-            flows,
-            self.overnight_queue.orders.clone(),
-            wall,
-        ));
+        self.flows
+            .set(sections::sorted_flow_items(flows, overnight, wall));
         orchestrators.sort_by_key(|entry| entry.orchestrator.role != Role::MainOrchestrator);
         self.orchestrators.set(orchestrators);
     }
@@ -7355,8 +7356,55 @@ impl SidebarState {
     }
 
     fn listed_overnight_queue(&mut self, queue: OvernightQueueView, wall: SystemTime) {
-        self.overnight_queue = queue;
+        self.overnight_queue = Some(queue);
         self.reflow(wall);
+    }
+
+    fn overnight_shown(&self) -> Option<OvernightQueueView> {
+        let mut queue = self.overnight_queue.clone()?;
+        if let Some((on, project)) = &self.project_filter {
+            let seen = self.seen(on);
+            let known = seen
+                .as_ref()
+                .and_then(|seen| seen.projects.iter().find(|it| it.project.id() == *project));
+            queue.orders.retain(|order| {
+                order.on == *on
+                    && known.is_some_and(|known| {
+                        std::path::Path::new(&order.repo).starts_with(known.dir.as_path())
+                    })
+            });
+        }
+        Some(queue)
+    }
+
+    fn remove_overnight_order(&mut self) -> Asked {
+        let Some(order) = self.flows.lit().and_then(FlowItem::overnight) else {
+            return Asked::Nothing;
+        };
+        if order.is_starting() {
+            let starting = format!("{} is already starting", order.issue.url());
+            self.notify(Level::Warn, starting);
+            return Asked::Nothing;
+        }
+        Asked::RemoveOvernightOrder {
+            on: order.on.clone(),
+            issue: order.issue.clone(),
+        }
+    }
+
+    fn clear_left_orders(&mut self) -> Asked {
+        let left = self
+            .overnight_queue
+            .iter()
+            .flat_map(|queue| &queue.orders)
+            .find(|order| order.waits());
+        if let Some(order) = left {
+            return Asked::PruneOvernightQueue {
+                on: order.on.clone(),
+            };
+        }
+        self.notify(Level::Info, "No overnight order needs you".to_owned());
+        Asked::Nothing
     }
 
     fn refresh_reviews(&mut self) {
@@ -9330,41 +9378,15 @@ impl SidebarState {
             }
             KeyCode::Enter if key.is_repeat() => Asked::Nothing,
             KeyCode::Enter => self.enter_section(),
-            KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('x')
+            KeyCode::Delete | KeyCode::Backspace
                 if self.showing == Showing::Flows && !key.is_repeat() =>
             {
-                if let Some(order) = self.flows.lit().and_then(FlowItem::overnight) {
-                    if order.is_starting() {
-                        self.notify(
-                            Level::Warn,
-                            format!("{} is already starting", order.issue_url),
-                        );
-                        Asked::Nothing
-                    } else {
-                        Asked::RemoveOvernightOrder {
-                            on: order.on.clone(),
-                            issue_url: order.issue_url.clone(),
-                        }
-                    }
-                } else {
-                    Asked::Nothing
-                }
+                self.remove_overnight_order()
             }
-            KeyCode::Char('P') if self.showing == Showing::Flows && !key.is_repeat() => {
-                if self
-                    .overnight_queue
-                    .orders
-                    .iter()
-                    .any(super::sections::OvernightOrderEntry::waits)
-                {
-                    Asked::PruneOvernightQueue { on: Machine::Local }
-                } else {
-                    self.notify(
-                        Level::Info,
-                        "No expired overnight orders to prune".to_owned(),
-                    );
-                    Asked::Nothing
-                }
+            KeyCode::Char(sections::CLEAR_LEFT_ORDERS)
+                if self.showing == Showing::Flows && !key.is_repeat() =>
+            {
+                self.clear_left_orders()
             }
             KeyCode::Char(c) => match Top::of(c) {
                 Some(Top::FilterProject) => return None,
@@ -21764,6 +21786,7 @@ mod tests {
                 " Modes",
                 " Move",
                 " Sections",
+                " Overnight queue",
                 " Sidebar",
                 " Visual",
                 " Review",
@@ -30563,6 +30586,85 @@ mod tests {
         assert!(banner_offline.contains("offline"), "{banner_offline}");
         assert!(banner_offline.contains("p clears"), "{banner_offline}");
         assert!(banner_offline.contains('…'), "{banner_offline}");
+    }
+
+    fn overnight_queue(
+        orders: &[(&str, u32, sections::OvernightOrderState)],
+    ) -> OvernightQueueView {
+        OvernightQueueView {
+            orders: orders
+                .iter()
+                .map(|(repo, number, state)| sections::OvernightOrderEntry {
+                    on: Machine::Local,
+                    repo: (*repo).to_owned(),
+                    issue: GitHubIssuePage::parse(&format!(
+                        "https://github.com/o/r/issues/{number}"
+                    ))
+                    .unwrap(),
+                    night: "2026-06-01".to_owned(),
+                    state: state.clone(),
+                })
+                .collect(),
+            limits: Ok(api::OvernightQueueLimits {
+                from: "20:00".to_owned(),
+                until: "08:00".to_owned(),
+                free_gib: 20,
+                per_build_gib: 20,
+                min_percent: 10,
+            }),
+            notices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn overnight_orders_are_drawn_filtered_by_project_and_removed_by_delete_alone() {
+        use sections::OvernightOrderState::{Left, Queued, Starting};
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        type_in(&mut sidebar, "2");
+        sidebar.overnight_queue_listed(
+            overnight_queue(&[
+                ("/w/lune/main", 1, Starting),
+                ("/w/lune/main", 2, Queued),
+                ("/w/garimpo/main", 3, Left("night ended".to_owned())),
+            ]),
+            test_wall(),
+        );
+        let drawn = drawn_whole(&mut sidebar, 60, 30);
+        for said in ["20:00–08:00", "Overnight queue 3", "o/r #2", "Del remove"] {
+            assert!(drawn.contains(said), "{said} in {drawn}");
+        }
+
+        assert_eq!(pressed(&mut sidebar, KeyCode::Delete), Asked::Nothing);
+        let _ = pressed(&mut sidebar, KeyCode::Char('j'));
+        assert_eq!(pressed(&mut sidebar, KeyCode::Char('x')), Asked::Nothing);
+        for key in [KeyCode::Delete, KeyCode::Backspace] {
+            assert_eq!(
+                pressed(&mut sidebar, key),
+                Asked::RemoveOvernightOrder {
+                    on: Machine::Local,
+                    issue: GitHubIssuePage::parse("https://github.com/o/r/issues/2").unwrap(),
+                }
+            );
+        }
+        assert_eq!(
+            pressed(&mut sidebar, KeyCode::Char('P')),
+            Asked::PruneOvernightQueue { on: Machine::Local }
+        );
+
+        sidebar.filter_project(Machine::Local, ProjectId::of(20).unwrap(), test_wall());
+        let numbers = |sidebar: &Sidebar| -> Vec<u32> {
+            sidebar
+                .flows
+                .entries()
+                .iter()
+                .filter_map(FlowItem::overnight)
+                .map(|order| order.issue.number().get().get())
+                .collect()
+        };
+        assert_eq!(numbers(&sidebar), [1, 2]);
+        assert_eq!(sidebar.section_counts().flows, 0);
     }
 
     #[test]

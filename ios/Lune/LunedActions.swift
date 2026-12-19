@@ -36,21 +36,21 @@ extension Luned {
         }
     }
 
-    func overnightQueue(on machine: String?) async throws -> OvernightQueue {
-        let (core, far) = try route(toOptional: machine)
+    func overnightQueue(on machine: String) async throws -> OvernightQueue? {
+        let (core, far) = try route(to: machine)
         return try await core.listOvernightQueue(on: far)
     }
 
-    func removeOvernightOrder(
-        on machine: String?, issueUrl: String
+    func changeOvernightQueue(
+        on machine: String, _ change: OvernightChange
     ) async throws -> OvernightQueue {
-        let (core, far) = try route(toOptional: machine)
-        return try await core.removeOvernightQueue(on: far, issueUrls: [issueUrl])
-    }
-
-    func pruneOvernightQueue(on machine: String?) async throws -> OvernightQueuePruneResult {
-        let (core, far) = try route(toOptional: machine)
-        return try await core.pruneOvernightQueue(on: far)
+        let (core, far) = try route(to: machine)
+        switch change {
+        case .remove(let issueUrl):
+            return try await core.removeOvernightQueue(on: far, issueUrls: [issueUrl])
+        case .clearNeedingYou:
+            return try await core.pruneOvernightQueue(on: far)
+        }
     }
 
     func work(on machine: String, project: UInt64) async throws -> Listed {

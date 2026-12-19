@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use lune_domain::flows::GitOid;
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{self, Dir, OwnedFolder, WorktreeId};
-use lune_protocol::github::{GitHubPullPage, NameWithOwner};
+use lune_protocol::github::{GitHubIssuePage, GitHubPullPage, NameWithOwner};
 use lune_protocol::said::Said;
 use luned::ack::{
     self, InspectedAck, Inspection as AckInspection, ReviewLink, Submission as AckSubmission,
@@ -597,11 +597,11 @@ impl Luned {
 
     pub fn remove_overnight_queue(
         &mut self,
-        issue_urls: Vec<String>,
+        issue: &GitHubIssuePage,
     ) -> Result<luned::api::RemoveOvernightQueueResponse, String> {
         let request = luned::api::RemoveOvernightQueueRequest {
             on: self.asked_on(),
-            issue_urls,
+            issue_urls: vec![issue.url().to_owned()],
         };
         self.ask(|daemon, patience| async move {
             daemon.remove_overnight_queue(patience, request).await

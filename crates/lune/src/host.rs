@@ -37,7 +37,9 @@ use lune_protocol::copy::{
     ActionKind, CatalogEntry, ReviewPostState, ServiceState, format as copy_format,
 };
 use lune_protocol::git::GitStatus;
-use lune_protocol::github::{GitHubPullPage, IssueNumber, NameWithOwner, PullPage};
+use lune_protocol::github::{
+    GitHubIssuePage, GitHubPullPage, IssueNumber, NameWithOwner, PullPage,
+};
 use lune_protocol::said::Said;
 use luned::ack::{AckKind, CheckedWorktree, ReviewLink, Unposted};
 use luned::api::{Host, Version};
@@ -211,6 +213,7 @@ const WORK_PANICKED: ActionKind = ActionKind::ListWork;
 const REVIEWS_PANICKED: ActionKind = ActionKind::ListReviews;
 
 const REVIEWS_EVERY: Duration = Duration::from_secs(10);
+const OVERNIGHT_EVERY: Duration = Duration::from_secs(10);
 
 const DIFF_PANICKED: ActionKind = ActionKind::LoadChanges;
 
@@ -355,10 +358,7 @@ pub enum Event {
     },
     Reviews(Result<Vec<SavedReview>, String>),
     OvernightQueue(Result<sections::OvernightQueueView, String>),
-    OvernightQueueChanged {
-        notice: Option<String>,
-        queue: Result<sections::OvernightQueueView, String>,
-    },
+    OvernightQueueChanged(Result<String, String>),
     ListeningPorts {
         on: Destination,
         token: FetchToken,
@@ -2876,7 +2876,7 @@ enum Effect {
     ListOvernightQueue,
     RemoveOvernightOrder {
         on: Machine,
-        issue_url: String,
+        issue: GitHubIssuePage,
     },
     PruneOvernightQueue {
         on: Machine,
@@ -3276,7 +3276,7 @@ pub struct App {
     state_folder: Option<state::Folder>,
     section: sections::Kept,
     reviews_listing: ReviewsListing,
-    overnight_listing: ReviewsListing,
+    overnight_listing: OvernightListing,
     dir: PathBuf,
     gave_up: Option<String>,
     naming: Naming,
@@ -3629,6 +3629,21 @@ struct ReviewsListing {
     failed: Option<String>,
 }
 
+#[derive(Debug, Default)]
+struct OvernightListing {
+    asked: Option<Instant>,
+    answer: OvernightAnswer,
+    failed: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OvernightAnswer {
+    #[default]
+    Heard,
+    Awaited,
+    Outdated,
+}
+
 struct Parts {
     width: Width,
     folds: Folds,
@@ -3707,6 +3722,30 @@ impl Runner {
             _watching: watching,
             diff_panel_watch: None,
             last_input_noted: None,
+        }
+    }
+
+    fn ask_overnight<T: 'static>(
+        &self,
+        app: &mut App,
+        now: Moment,
+        action: ActionKind,
+        event: fn(Result<T, String>) -> Event,
+        ask: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+    ) {
+        let ready = self.luned().and_then(|luned| {
+            let slot = jobs::try_slot().map_err(|busy| busy.to_string())?;
+            Ok((luned.to_owned(), slot))
+        });
+        match ready {
+            Ok((luned, slot)) => {
+                let events = self.events.to_loop();
+                slot.run(move || {
+                    let asked = caught(action, || ask(&luned));
+                    events.deliver(event(asked));
+                });
+            }
+            Err(why) => app.apply_at(event(Err(why)), now),
         }
     }
 
@@ -4670,116 +4709,50 @@ impl Runner {
                 }
                 Err(busy) => app.apply_at(Event::Reviews(Err(busy.to_string())), now),
             },
-            Effect::ListOvernightQueue => match self.luned().map(ToOwned::to_owned) {
-                Ok(luned) => match jobs::try_slot() {
-                    Ok(slot) => {
-                        let events = self.events.to_loop();
-                        slot.run(move || {
-                            let listed = caught(ActionKind::ListOvernightQueue, || {
-                                let response = Luned::at(&luned, &Machine::Local, reach::ANSWER)?
-                                    .list_overnight_queue()?;
-                                Ok(sections::OvernightQueueView::of_api(
-                                    &Machine::Local,
-                                    &response,
-                                ))
-                            });
-                            events.deliver(Event::OvernightQueue(listed));
-                        });
-                    }
-                    Err(busy) => app.apply_at(Event::OvernightQueue(Err(busy.to_string())), now),
-                },
-                Err(why) => app.apply_at(Event::OvernightQueue(Err(why)), now),
-            },
-            Effect::RemoveOvernightOrder { on, issue_url } => {
-                match self.luned().map(ToOwned::to_owned) {
-                    Ok(luned) => match jobs::try_slot() {
-                        Ok(slot) => {
-                            let events = self.events.to_loop();
-                            slot.run(move || {
-                                let result = caught(ActionKind::RemoveOvernightOrder, || {
-                                    let response = Luned::at(&luned, &on, reach::ANSWER)?
-                                        .remove_overnight_queue(vec![issue_url.clone()])?;
-                                    let queue = response
-                                        .queue
-                                        .as_ref()
-                                        .map(|q| sections::OvernightQueueView::of_api(&on, q))
-                                        .unwrap_or_default();
-                                    Ok(queue)
-                                });
-                                events.deliver(Event::OvernightQueueChanged {
-                                    notice: Some(format!(
-                                        "Removed {issue_url} from overnight queue"
-                                    )),
-                                    queue: result,
-                                });
-                            });
-                        }
-                        Err(busy) => app.apply_at(
-                            Event::OvernightQueueChanged {
-                                notice: None,
-                                queue: Err(busy.to_string()),
-                            },
-                            now,
-                        ),
-                    },
-                    Err(why) => app.apply_at(
-                        Event::OvernightQueueChanged {
-                            notice: None,
-                            queue: Err(why),
-                        },
-                        now,
-                    ),
-                }
-            }
-            Effect::PruneOvernightQueue { on } => match self.luned().map(ToOwned::to_owned) {
-                Ok(luned) => match jobs::try_slot() {
-                    Ok(slot) => {
-                        let events = self.events.to_loop();
-                        slot.run(move || {
-                            let result = caught(ActionKind::ClearOvernightOrders, || {
-                                let response = Luned::at(&luned, &on, reach::ANSWER)?
-                                    .prune_overnight_queue()?;
-                                let queue = response
-                                    .queue
-                                    .as_ref()
-                                    .map(|q| sections::OvernightQueueView::of_api(&on, q))
-                                    .unwrap_or_default();
-                                Ok((response.pruned, queue))
-                            });
-                            let (notice, queue) = match result {
-                                Ok((0, queue)) => (
-                                    Some("No expired overnight orders to prune".to_owned()),
-                                    Ok(queue),
-                                ),
-                                Ok((1, queue)) => (
-                                    Some("Pruned 1 expired overnight order".to_owned()),
-                                    Ok(queue),
-                                ),
-                                Ok((n, queue)) => (
-                                    Some(format!("Pruned {n} expired overnight orders")),
-                                    Ok(queue),
-                                ),
-                                Err(why) => (None, Err(why)),
-                            };
-                            events.deliver(Event::OvernightQueueChanged { notice, queue });
-                        });
-                    }
-                    Err(busy) => app.apply_at(
-                        Event::OvernightQueueChanged {
-                            notice: None,
-                            queue: Err(busy.to_string()),
-                        },
-                        now,
-                    ),
-                },
-                Err(why) => app.apply_at(
-                    Event::OvernightQueueChanged {
-                        notice: None,
-                        queue: Err(why),
-                    },
+            Effect::ListOvernightQueue => {
+                self.ask_overnight(
+                    app,
                     now,
-                ),
-            },
+                    ActionKind::ListOvernightQueue,
+                    Event::OvernightQueue,
+                    |luned| {
+                        let on = Machine::Local;
+                        let response =
+                            Luned::at(luned, &on, reach::ANSWER)?.list_overnight_queue()?;
+                        sections::OvernightQueueView::of_api(&on, response)
+                    },
+                );
+            }
+            Effect::RemoveOvernightOrder { on, issue } => {
+                self.ask_overnight(
+                    app,
+                    now,
+                    ActionKind::RemoveOvernightOrder,
+                    Event::OvernightQueueChanged,
+                    move |luned| {
+                        let _ =
+                            Luned::at(luned, &on, reach::ANSWER)?.remove_overnight_queue(&issue)?;
+                        Ok(format!("Removed {} from the overnight queue", issue.url()))
+                    },
+                );
+            }
+            Effect::PruneOvernightQueue { on } => {
+                self.ask_overnight(
+                    app,
+                    now,
+                    ActionKind::ClearOvernightOrders,
+                    Event::OvernightQueueChanged,
+                    move |luned| {
+                        let response =
+                            Luned::at(luned, &on, reach::ANSWER)?.prune_overnight_queue()?;
+                        Ok(match response.pruned {
+                            0 => "No overnight order needs you".to_owned(),
+                            1 => "Cleared 1 overnight order".to_owned(),
+                            n => format!("Cleared {n} overnight orders"),
+                        })
+                    },
+                );
+            }
             Effect::RaiseWindow(title) => {
                 desktop::raise(title.as_deref());
             }
@@ -5781,7 +5754,7 @@ impl App {
             state_folder,
             section,
             reviews_listing: ReviewsListing::default(),
-            overnight_listing: ReviewsListing::default(),
+            overnight_listing: OvernightListing::default(),
             dir,
             gave_up: None,
             naming: Naming::Idle,
@@ -6274,7 +6247,7 @@ impl App {
             Effect::ListReviews(_) => self.apply_at(Event::Reviews(Err(why)), now),
             Effect::ListOvernightQueue => self.apply_at(Event::OvernightQueue(Err(why)), now),
             Effect::RemoveOvernightOrder { .. } | Effect::PruneOvernightQueue { .. } => {
-                self.sidebar.notify(Level::Error, why);
+                self.apply_at(Event::OvernightQueueChanged(Err(why)), now);
             }
         }
     }
@@ -7303,17 +7276,15 @@ impl App {
                 true
             }
             Event::Reviews(listed) => self.heard_reviews(listed),
-            Event::OvernightQueue(listed) => self.heard_overnight_queue(listed, now.system),
-            Event::OvernightQueueChanged { notice, queue } => {
-                match queue {
-                    Ok(queue) => {
-                        self.sidebar.overnight_queue_listed(queue, now.system);
-                        if let Some(notice) = notice {
-                            self.sidebar.notify(Level::Info, notice);
-                        }
-                    }
-                    Err(why) => self.sidebar.notify(Level::Error, why),
+            Event::OvernightQueue(listed) => self.heard_overnight_queue(listed, now),
+            Event::OvernightQueueChanged(changed) => {
+                match changed {
+                    Ok(notice) => self.sidebar.notify(Level::Info, notice),
+                    Err(why) => self
+                        .sidebar
+                        .notify(Level::Error, format!("overnight queue: {why}")),
                 }
+                self.overnight_queue_changed(now.steady);
                 true
             }
             Event::ListeningPorts { on, token, ports } => {
@@ -8462,39 +8433,60 @@ impl App {
 
     fn ask_overnight_queue(&mut self, now: Instant, at_once: bool) {
         let listing = &mut self.overnight_listing;
-        if listing.in_flight {
+        if listing.answer != OvernightAnswer::Heard {
             return;
         }
         let recent = listing
             .asked
-            .is_some_and(|asked| now.saturating_duration_since(asked) < REVIEWS_EVERY);
+            .is_some_and(|asked| now.saturating_duration_since(asked) < OVERNIGHT_EVERY);
         if recent && !at_once {
             return;
         }
         listing.asked = Some(now);
-        listing.in_flight = true;
+        listing.answer = OvernightAnswer::Awaited;
         self.queue_effect(Effect::ListOvernightQueue);
+    }
+
+    fn overnight_queue_changed(&mut self, now: Instant) {
+        match self.overnight_listing.answer {
+            OvernightAnswer::Heard => self.ask_overnight_queue(now, true),
+            OvernightAnswer::Awaited | OvernightAnswer::Outdated => {
+                self.overnight_listing.answer = OvernightAnswer::Outdated;
+            }
+        }
     }
 
     fn heard_overnight_queue(
         &mut self,
         listed: Result<sections::OvernightQueueView, String>,
-        wall: SystemTime,
+        now: Moment,
     ) -> bool {
         let listing = &mut self.overnight_listing;
-        assert!(listing.in_flight, "only an asked listing is heard");
         assert!(listing.asked.is_some(), "a listing in flight was asked");
-        listing.in_flight = false;
+        let answer = mem::take(&mut listing.answer);
+        assert_ne!(
+            answer,
+            OvernightAnswer::Heard,
+            "only an asked listing is heard"
+        );
+        if answer == OvernightAnswer::Outdated {
+            self.ask_overnight_queue(now.steady, true);
+            return false;
+        }
         match listed {
             Ok(queue) => {
                 listing.failed = None;
-                self.sidebar.overnight_queue_listed(queue, wall);
+                self.sidebar.overnight_queue_listed(queue, now.system);
                 true
             }
             Err(why) if listing.failed.as_ref() == Some(&why) => false,
             Err(why) => {
-                listing.failed = Some(why);
-                false
+                listing.failed = Some(why.clone());
+                self.sidebar.notify(
+                    Level::Warn,
+                    format!("the overnight queue is not listed: {why}"),
+                );
+                true
             }
         }
     }
@@ -11198,8 +11190,8 @@ impl App {
             } => {
                 self.control_flow(on, worktree, control);
             }
-            Asked::RemoveOvernightOrder { on, issue_url } => {
-                self.queue_effect(Effect::RemoveOvernightOrder { on, issue_url });
+            Asked::RemoveOvernightOrder { on, issue } => {
+                self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
             }
             Asked::PruneOvernightQueue { on } => {
                 self.queue_effect(Effect::PruneOvernightQueue { on });
@@ -20722,6 +20714,53 @@ mod tests {
                 .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
             "NO_COLOR keeps the lit rows in reverse"
         );
+    }
+
+    fn overnight_listed(number: u32) -> sections::OvernightQueueView {
+        use luned::api::list_overnight_queue_response::Admission;
+        use luned::api::overnight_order::State;
+        let response = luned::api::ListOvernightQueueResponse {
+            orders: vec![luned::api::OvernightOrder {
+                repo: "/w/lune/main".to_owned(),
+                issue_url: format!("https://github.com/o/r/issues/{number}"),
+                night: "2026-06-01".to_owned(),
+                state: Some(State::Queued(())),
+            }],
+            admission: Some(Admission::Stopped("settings".to_owned())),
+            notices: Vec::new(),
+        };
+        sections::OvernightQueueView::of_api(&Machine::Local, response).unwrap()
+    }
+
+    #[test]
+    fn a_listing_asked_before_an_overnight_order_changed_is_dropped_and_asked_again() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        let _ = app.take_effects();
+        let asks = |app: &mut App| {
+            app.take_effects()
+                .iter()
+                .filter(|effect| matches!(effect, Effect::ListOvernightQueue))
+                .count()
+        };
+        app.follow(Asked::Section(Showing::Flows), now);
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('2')), now));
+        assert_eq!(asks(&mut app), 1);
+
+        let removed = || Event::OvernightQueueChanged(Ok("Removed 7".to_owned()));
+        app.handle_at(removed(), now);
+        assert_eq!(asks(&mut app), 0, "one listing is in flight at a time");
+        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(7))), now);
+        assert!(!sidebar_text(&mut app, now).contains("o/r #7"));
+        assert_eq!(asks(&mut app), 1, "the outdated listing is asked again");
+
+        app.handle_at(Event::OvernightQueue(Ok(overnight_listed(8))), now);
+        assert!(sidebar_text(&mut app, now).contains("o/r #8"));
+        app.handle_at(removed(), now);
+        assert_eq!(asks(&mut app), 1, "a change lists the queue at once");
+        app.handle_at(Event::OvernightQueue(Err("busy".to_owned())), now);
+        assert!(sidebar_text(&mut app, now).contains("o/r #8"));
     }
 
     #[test]

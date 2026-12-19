@@ -149,9 +149,10 @@ pub const TALK_BRIEF_ALLOWED_COMMANDS: [&str; 14] = [
     "df",
 ];
 
-pub const TALK_ALLOWED_COMMANDS: [&str; 24] = [
+pub const TALK_ALLOWED_COMMANDS: [&str; 25] = [
     "lune talk queue add",
     "lune talk queue remove",
+    "lune talk queue prune",
     "lune journal",
     "lune flow list",
     "lune flow status",
@@ -5063,6 +5064,7 @@ console.log(JSON.stringify(results));
         for arg in [
             "Bash(lune talk queue add:*)",
             "Bash(lune talk queue remove:*)",
+            "Bash(lune talk queue prune:*)",
         ] {
             assert!(fresh_args.iter().any(|tool| tool == arg));
             assert!(!brief_args.iter().any(|tool| tool == arg));

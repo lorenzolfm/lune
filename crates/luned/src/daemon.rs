@@ -616,7 +616,15 @@ fn follow(
         dir,
         names: claude_status::WATCHED_FILES,
     });
-    let mut claude_status_files = claude_status::StatusFiles::new(folder, claude_path);
+    let claude_usage = match talk::queue::ClaudeUsageCache::open() {
+        Ok(cache) => Some(cache),
+        Err(why) => {
+            log::say(&format!("claude's usage is not kept: {why}"));
+            None
+        }
+    };
+    let mut claude_status_files =
+        claude_status::StatusFiles::new(folder, claude_path, claude_usage);
     let dir = claude_status_files.dir().to_owned();
     let read = move || claude_status_files.scan();
     let tell = {
@@ -4489,51 +4497,43 @@ enum WatchAnswer<S> {
 fn overnight_queue_to_api(
     snapshot: talk::queue::OvernightQueueSnapshot,
 ) -> api::ListOvernightQueueResponse {
+    use api::list_overnight_queue_response::Admission;
+    use api::overnight_order::State;
+    use talk::queue::OvernightOrderState;
+
     let orders = snapshot
         .orders
         .into_iter()
-        .map(|order| {
-            let (state, detail) = match order.state {
-                talk::queue::OvernightOrderState::Queued => {
-                    (api::OvernightOrderState::Queued, None)
-                }
-                talk::queue::OvernightOrderState::Held(why) => {
-                    (api::OvernightOrderState::Held, Some(why))
-                }
-                talk::queue::OvernightOrderState::Starting => {
-                    (api::OvernightOrderState::Starting, None)
-                }
-                talk::queue::OvernightOrderState::Left(why) => {
-                    (api::OvernightOrderState::Left, Some(why))
-                }
-            };
-            api::OvernightOrder {
-                repo: order.repo.as_str().to_owned(),
-                issue_url: order.issue.url().to_owned(),
-                repository: order.issue.repository().to_string(),
-                issue_number: order.issue.number().get().get(),
-                night: format!(
-                    "{:04}-{:02}-{:02}",
-                    order.night.year(),
-                    order.night.month(),
-                    order.night.day()
-                ),
-                state: state.into(),
-                detail,
-            }
+        .map(|order| api::OvernightOrder {
+            repo: order.repo.as_str().to_owned(),
+            issue_url: order.issue.url().to_owned(),
+            night: format!(
+                "{:04}-{:02}-{:02}",
+                order.night.year(),
+                order.night.month(),
+                order.night.day()
+            ),
+            state: Some(match order.state {
+                OvernightOrderState::Queued => State::Queued(()),
+                OvernightOrderState::Held(why) => State::Held(why),
+                OvernightOrderState::Starting => State::Starting(()),
+                OvernightOrderState::Left(why) => State::Left(why),
+            }),
         })
         .collect();
-    let limits = snapshot.limits.map(|limits| api::OvernightQueueLimits {
-        from: limits.from.to_string(),
-        until: limits.until.to_string(),
-        free_gib: limits.free_gib,
-        per_build_gib: snapshot.per_build_gib,
-        min_percent: u32::from(limits.min_percent),
-    });
+    let admission = match snapshot.limits {
+        Ok(limits) => Admission::Limits(api::OvernightQueueLimits {
+            from: limits.from.to_string(),
+            until: limits.until.to_string(),
+            free_gib: limits.free_gib,
+            per_build_gib: talk::queue::PER_BUILD_RESERVATION_GIB,
+            min_percent: u32::from(limits.min_percent),
+        }),
+        Err(why) => Admission::Stopped(why),
+    };
     api::ListOvernightQueueResponse {
         orders,
-        limits,
-        stopped: snapshot.stopped,
+        admission: Some(admission),
         notices: snapshot.notices,
     }
 }

@@ -394,9 +394,9 @@ impl Daemon for OverTailnet {
 
     async fn add_overnight_queue(
         &self,
-        request: Request<api::AddOvernightQueueRequest>,
+        _: Request<api::AddOvernightQueueRequest>,
     ) -> Result<Response<api::AddOvernightQueueResponse>, Status> {
-        Daemon::add_overnight_queue(&*self.0, request).await
+        Err(unserved("AddOvernightQueue").into())
     }
 
     async fn remove_overnight_queue(

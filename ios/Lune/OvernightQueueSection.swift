@@ -2,201 +2,168 @@ import LunePhone
 import SwiftUI
 
 struct OvernightQueueEntry: Hashable {
-    let machine: String?
+    let machine: String
     let queue: OvernightQueue
 
-    var key: String { machine ?? "" }
-
     var hasContent: Bool {
-        !queue.orders.isEmpty || queue.limits != nil || queue.stopped != nil
-            || !queue.notices.isEmpty
+        !queue.orders.isEmpty || !queue.notices.isEmpty || stopped != nil
     }
 
-    var hasExpired: Bool {
-        queue.orders.contains { $0.state == .left }
+    var stopped: String? {
+        guard case .stopped(let why) = queue.admission else { return nil }
+        return why
     }
+
+    var limits: OvernightQueueLimits? {
+        guard case .open(let limits) = queue.admission, !queue.orders.isEmpty else { return nil }
+        return limits
+    }
+
+    var needsYou: Bool { queue.orders.contains(where: \.needsYou) }
+}
+
+enum OvernightChange {
+    case remove(issueUrl: String)
+    case clearNeedingYou
 }
 
 struct OvernightOrderKey: Hashable {
-    let machine: String?
+    let machine: String
     let issueUrl: String
+}
+
+private struct OvernightOrderStatus {
+    let label: String
+    let tint: Color
+    var detail: String?
+}
+
+extension OvernightOrder {
+    var needsYou: Bool {
+        if case .left = state { true } else { false }
+    }
+
+    fileprivate var status: OvernightOrderStatus {
+        switch state {
+        case .queued: OvernightOrderStatus(label: "Queued", tint: Palette.blue)
+        case .held(let why):
+            OvernightOrderStatus(label: "Held", tint: Palette.yellow, detail: why)
+        case .starting: OvernightOrderStatus(label: "Starting", tint: Palette.green)
+        case .left(let why):
+            OvernightOrderStatus(label: "Needs you", tint: Palette.accent, detail: why)
+        }
+    }
 }
 
 struct OvernightQueueSection: View {
     let entries: [OvernightQueueEntry]
     let busyOrders: Set<OvernightOrderKey>
     let pruningMachines: Set<String>
-    let onRemove: (String?, OvernightOrder) -> Void
-    let onPrune: (String?) -> Void
+    let onRemove: (String, OvernightOrder) -> Void
+    let onPrune: (String) -> Void
 
     var body: some View {
-        let visible = entries.filter(\.hasContent)
-        ForEach(visible, id: \.key) { entry in
+        ForEach(entries, id: \.machine) { entry in
             Section {
-                if hasSummary(entry.queue) {
-                    OvernightSummaryRow(queue: entry.queue)
-                }
+                OvernightSummaryRow(entry: entry)
                 ForEach(entry.queue.orders, id: \.issueUrl) { order in
-                    let orderKey = OvernightOrderKey(
-                        machine: entry.machine, issueUrl: order.issueUrl)
                     OvernightOrderRow(
-                        machine: entry.machine,
                         order: order,
-                        busy: busyOrders.contains(orderKey)
+                        busy: busyOrders.contains(
+                            OvernightOrderKey(machine: entry.machine, issueUrl: order.issueUrl))
                     ) {
                         onRemove(entry.machine, order)
                     }
                 }
-                if entry.hasExpired {
+                if entry.needsYou {
+                    let pruning = pruningMachines.contains(entry.machine)
                     Button(role: .destructive) {
                         onPrune(entry.machine)
                     } label: {
                         Label(
-                            pruningMachines.contains(entry.key)
-                                ? "Clearing expired…" : "Clear expired",
+                            pruning ? "Clearing orders…" : "Clear orders that need you",
                             systemImage: "trash"
                         )
-                        .font(.subheadline)
+                        .font(Palette.Typography.rowSubtitle)
                     }
-                    .disabled(pruningMachines.contains(entry.key))
+                    .disabled(pruning)
                 }
             } header: {
                 InboxSectionHeader(
-                    title: sectionTitle(for: entry, multiMachine: visible.count > 1),
+                    title: "Overnight queue · \(entry.machine)",
                     count: entry.queue.orders.count,
-                    hue: headerHue(for: entry.queue))
+                    hue: entry.needsYou ? .accent : .mute)
             }
         }
-    }
-
-    private func hasSummary(_ queue: OvernightQueue) -> Bool {
-        queue.limits != nil || queue.stopped != nil || !queue.notices.isEmpty
-    }
-
-    private func sectionTitle(for entry: OvernightQueueEntry, multiMachine: Bool) -> String {
-        if multiMachine, let machine = entry.machine, !machine.isEmpty {
-            return "Overnight queue · \(machine)"
-        }
-        return "Overnight queue"
-    }
-
-    private func headerHue(for queue: OvernightQueue) -> MoonlightHue {
-        if queue.stopped != nil { return .red }
-        if queue.orders.contains(where: { $0.state == .held || $0.state == .left }) {
-            return .accent
-        }
-        return .mute
     }
 }
 
 private struct OvernightSummaryRow: View {
-    let queue: OvernightQueue
+    let entry: OvernightQueueEntry
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let limits = queue.limits {
-                Text(limitsText(limits))
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
+        VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
+            if let limits = entry.limits {
+                Text(
+                    "\(limits.from)–\(limits.until) · \(limits.freeGib) GiB floor (+\(limits.perBuildGib) GiB/build) · \(limits.minPercent)% min"
+                )
+                .foregroundStyle(Palette.mute)
             }
-            if let stopped = queue.stopped {
+            if let stopped = entry.stopped {
                 Label("Stopped: \(stopped)", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
                     .foregroundStyle(Palette.red)
             }
-            ForEach(queue.notices, id: \.self) { notice in
+            ForEach(Array(entry.queue.notices.enumerated()), id: \.offset) { _, notice in
                 Text("Notice: \(notice)")
-                    .font(.caption)
                     .foregroundStyle(Palette.yellow)
             }
         }
-    }
-
-    private func limitsText(_ limits: OvernightQueueLimits) -> String {
-        "\(limits.from)–\(limits.until) · \(limits.freeGib) GiB floor "
-            + "(+\(limits.perBuildGib) GiB/build) · \(limits.minPercent)% min"
+        .font(Palette.Typography.metadata)
     }
 }
 
 private struct OvernightOrderRow: View {
-    let machine: String?
     let order: OvernightOrder
     let busy: Bool
     let onRemove: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         row
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                if canRemove {
-                    Button("Remove", systemImage: "trash", role: .destructive) {
-                        onRemove()
-                    }
-                    .disabled(busy)
-                }
-            }
-            .contextMenu {
-                if canRemove {
-                    Button("Remove", systemImage: "trash", role: .destructive) {
-                        onRemove()
-                    }
-                    .disabled(busy)
-                }
-            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) { remove }
+            .contextMenu { remove }
     }
 
-    private var canRemove: Bool {
-        order.state != .starting
-    }
-
-    private var titleText: String {
-        if order.repository.isEmpty {
-            return order.issueUrl
-        }
-        return "#\(order.issueNumber) · \(order.repository)"
-    }
-
-    private var stateLabel: String {
-        switch order.state {
-        case .queued: "Queued"
-        case .held: "Held"
-        case .starting: "Starting"
-        case .left: "Expired"
-        }
-    }
-
-    private var stateTint: Color {
-        switch order.state {
-        case .queued: Palette.blue
-        case .held: Palette.yellow
-        case .starting: Palette.green
-        case .left: Palette.red
+    @ViewBuilder private var remove: some View {
+        if order.state != .starting {
+            Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
+                .disabled(busy)
         }
     }
 
     private var row: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        let status = order.status
+        return VStack(alignment: .leading, spacing: 7) {
             AdaptiveRowHeader {
-                Label(titleText, systemImage: "moon.stars")
-                    .font(.headline)
+                Label(
+                    "#\(String(order.issueNumber)) · \(order.repository)",
+                    systemImage: "moon.stars"
+                )
+                .font(Palette.Typography.rowTitle)
             } trailing: {
-                if busy {
-                    Text("Updating…").font(.caption).foregroundStyle(Palette.mute)
-                } else if !order.night.isEmpty {
-                    Text(order.night).font(.caption).foregroundStyle(Palette.mute)
-                }
+                Text(busy ? "Updating…" : order.night)
+                    .font(Palette.Typography.metadata)
+                    .foregroundStyle(Palette.mute)
             }
             HStack(spacing: 7) {
-                StatusDot(tint: stateTint, status: stateLabel)
-                Text(stateLabel).font(.subheadline)
+                StatusDot(tint: status.tint, status: status.label)
+                Text(status.label).font(Palette.Typography.rowSubtitle)
             }
-            if let detail = order.detail, !detail.isEmpty {
+            if let detail = status.detail, !detail.isEmpty {
                 Text(detail)
-                    .font(.subheadline)
+                    .font(Palette.Typography.rowSubtitle)
                     .foregroundStyle(Palette.mute)
-                    .lineLimit(3)
-            }
-            if let machine, !machine.isEmpty {
-                Text(machine).font(.caption).foregroundStyle(Palette.mute)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 3)
             }
         }
     }
