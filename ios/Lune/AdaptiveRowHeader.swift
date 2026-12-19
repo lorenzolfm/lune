@@ -4,6 +4,7 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
     let alignment: VerticalAlignment
     let title: Title
     let trailing: Trailing
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         alignment: VerticalAlignment = .firstTextBaseline,
@@ -16,17 +17,44 @@ struct AdaptiveRowHeader<Title: View, Trailing: View>: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: alignment) {
-                title
-                Spacer()
-                trailing
+        if dynamicTypeSize.isAccessibilitySize {
+            stacked
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: alignment) {
+                    title
+                    Spacer()
+                    trailing
+                }
+                stacked
             }
-            VStack(alignment: .leading, spacing: 2) {
-                title
-                trailing
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+            title
+            trailing
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct AdaptiveStack<Content: View>: View {
+    let spacing: CGFloat?
+    let content: Content
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    init(spacing: CGFloat? = nil, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    var body: some View {
+        let layout =
+            dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Palette.Spacing.rowStack))
+            : AnyLayout(HStackLayout(spacing: spacing))
+        layout { content }
     }
 }
