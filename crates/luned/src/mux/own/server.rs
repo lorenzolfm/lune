@@ -408,6 +408,30 @@ pub(super) async fn reached_at(socket: &Path) -> io::Result<Reached> {
     Ok(reached)
 }
 
+pub enum Probed {
+    NoneRuns,
+    Answers(Ran),
+    Incompatible { said: String, side: release::Side },
+}
+
+pub async fn probed(socket: &Path) -> io::Result<Probed> {
+    Ok(match connect(socket).await? {
+        Reached::Unreached => Probed::NoneRuns,
+        Reached::Matched(matched) => Probed::Answers(Ran {
+            pid: matched.pid,
+            build: running_build(matched.pid),
+        }),
+        Reached::Incompatible(incompatible) => Probed::Incompatible {
+            said: incompatible.to_string(),
+            side: if incompatible.is_ahead() {
+                release::Side::Ahead
+            } else {
+                release::Side::Behind
+            },
+        },
+    })
+}
+
 struct Tracked {
     stream: UnixStream,
     gone: Gone,
