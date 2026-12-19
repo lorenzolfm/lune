@@ -3,9 +3,11 @@ import SwiftUI
 
 struct UsageView: View {
     let model: Model
+    @Environment(Luned.self) private var luned
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
+            let away = model.machines.filter { !$0.reached.isReached }
             let subscriptions = model.subscriptions.compactMap { subscription in
                 let windows = subscription.windows.filter { window in
                     guard let reset = window.resetsAt else { return true }
@@ -14,10 +16,24 @@ struct UsageView: View {
                 return windows.isEmpty
                     ? nil : Subscription(harness: subscription.harness, windows: windows)
             }
+            let hasStaleCosts = model.inbox.contains { agent in
+                away.contains { $0.name == agent.machine }
+            }
             MoonList {
+                OfflineMachinesSection(
+                    machines: away,
+                    staleFooter: !subscriptions.isEmpty || hasStaleCosts
+                        ? "Usage from offline machines may be out of date until they reconnect."
+                        : nil
+                )
                 if subscriptions.isEmpty {
                     Section("Subscriptions") {
-                        Text("No active usage windows reported").foregroundStyle(Palette.mute)
+                        Text(
+                            away.isEmpty
+                                ? "No active usage windows reported"
+                                : "Usage windows unavailable while machines are offline"
+                        )
+                        .foregroundStyle(Palette.mute)
                     }
                 }
                 ForEach(subscriptions, id: \.harness) { subscription in
@@ -35,7 +51,12 @@ struct UsageView: View {
                 }
                 Section("Session cost · USD") {
                     if model.inbox.isEmpty {
-                        Text("No agents reported").foregroundStyle(Palette.mute)
+                        Text(
+                            away.isEmpty
+                                ? "No agents reported"
+                                : "Session costs unavailable while machines are offline"
+                        )
+                        .foregroundStyle(Palette.mute)
                     } else {
                         ForEach(model.inbox, id: \.identity) { agent in
                             CostRow(agent: agent)
@@ -43,6 +64,7 @@ struct UsageView: View {
                     }
                 }
             }
+            .refreshable { await luned.refresh() }
         }
     }
 }

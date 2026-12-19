@@ -158,6 +158,16 @@ impl OrchestratorStore {
         }
     }
 
+    #[must_use]
+    pub fn has_persisted(&self) -> bool {
+        match &self.backing {
+            #[cfg(test)]
+            StoreBacking::Memory(_) => true,
+            StoreBacking::Unopened(_) => true,
+            StoreBacking::Disk { written, .. } => written.is_some(),
+        }
+    }
+
     pub fn save(&mut self, next: BTreeMap<ViewId, StoredOrchestrator>) -> Result<(), String> {
         assert!(next.len() <= VIEWS_MAX);
         match &mut self.backing {
@@ -175,6 +185,9 @@ impl OrchestratorStore {
                 entries,
                 written,
             } => {
+                if written.is_some() && *entries == next {
+                    return Ok(());
+                }
                 let bytes = encode(&next)?;
                 if written.as_deref() == Some(bytes.as_slice()) {
                     *entries = next;
@@ -455,5 +468,80 @@ mod tests {
             let (_, warning) = OrchestratorStore::open_at(path.clone());
             assert!(warning.is_some(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn unchanged_and_sub_millisecond_saves_skip_encode_and_disk_rewrite() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestrators.json");
+        let (mut store, warning) = OrchestratorStore::open_at(path.clone());
+        assert!(warning.is_none());
+        assert!(!store.has_persisted());
+        assert!(!path.exists());
+
+        store.save(BTreeMap::new()).unwrap();
+        assert!(store.has_persisted());
+        assert!(path.exists());
+        let empty_ino = fs::metadata(&path).unwrap().ino();
+
+        store.save(BTreeMap::new()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), empty_ino);
+
+        let view = ViewId::of(7).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(1_765_000_123);
+        let entries = BTreeMap::from([(
+            view,
+            StoredOrchestrator {
+                pacing: true,
+                brief: BriefState::Sent { last_pass: at },
+                harness: Some(Harness::ClaudeCode),
+                end_noted_at: None,
+            },
+        )]);
+        store.save(entries.clone()).unwrap();
+        let written_ino = fs::metadata(&path).unwrap().ino();
+        assert_ne!(written_ino, empty_ino);
+
+        store.save(entries).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), written_ino);
+
+        let sub_ms = BTreeMap::from([(
+            view,
+            StoredOrchestrator {
+                pacing: true,
+                brief: BriefState::Sent {
+                    last_pass: at + Duration::from_nanos(500),
+                },
+                harness: Some(Harness::ClaudeCode),
+                end_noted_at: None,
+            },
+        )]);
+        store.save(sub_ms.clone()).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), written_ino);
+        store.save(sub_ms).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), written_ino);
+
+        let pre_epoch = BTreeMap::from([(
+            view,
+            StoredOrchestrator {
+                pacing: true,
+                brief: BriefState::Sent {
+                    last_pass: UNIX_EPOCH - Duration::from_secs(1),
+                },
+                harness: None,
+                end_noted_at: None,
+            },
+        )]);
+        assert!(encode(&pre_epoch).is_err());
+        let mut guarded = OrchestratorStore {
+            backing: StoreBacking::Disk {
+                path,
+                entries: pre_epoch.clone(),
+                written: Some(Vec::new()),
+            },
+        };
+        assert_eq!(guarded.save(pre_epoch), Ok(()));
     }
 }

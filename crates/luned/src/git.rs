@@ -206,6 +206,18 @@ impl Git {
         self
     }
 
+    pub fn create_branch(&mut self, branch: &NamedBranch) -> &mut Git {
+        self.words.push("-b".into());
+        self.words.push(branch.as_str().into());
+        self
+    }
+
+    pub fn upstream(&mut self, tracked: &str) -> &mut Git {
+        self.words
+            .push(format!("--set-upstream-to={tracked}").into());
+        self
+    }
+
     pub fn leased(&mut self, branch: &ShortBranch, lease: Lease<'_>) -> &mut Git {
         let expect = match lease {
             Lease::At(oid) => oid.as_str(),
@@ -12292,6 +12304,7 @@ mod tests {
         land_all(&mut follow, &core);
         assert_eq!(branch_in(&core, &linked).as_deref(), Some("feature"));
         let linked_own = follow.trees[&linked].place.own.clone();
+        lune_waits::goes_quiet("what made the worktrees is heard", || woken.try_recv().ok());
         clear_heard(&follow.watches, &woken);
 
         let heard_linked = |follow: &super::Follow, what: &str| {

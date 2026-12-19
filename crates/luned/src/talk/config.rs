@@ -1,14 +1,14 @@
 use std::env;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
+use std::fs::File;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use rustix::fs::{Mode, OFlags};
 use toml::Value;
 
+use super::stamp::Stamp;
 use super::tz::TimeOfDay;
 
 const CONFIG_BYTES_MAX: usize = 1024 * 1024;
@@ -85,34 +85,16 @@ pub struct TalkConfig {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    dev: u64,
-    ino: u64,
-    uid: u32,
-    mode: u32,
-    modified: Option<SystemTime>,
-    len: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum StampState {
-    #[default]
-    Unchecked,
-    Missing,
-    Present(FileStamp),
-}
-
 #[derive(Default)]
 pub struct CachedConfig {
-    stamp: StampState,
+    stamp: Stamp,
     config: TalkConfig,
 }
 
 impl CachedConfig {
     pub fn current(&mut self) -> &TalkConfig {
         let Some(path) = config_path() else {
-            self.stamp = StampState::Missing;
+            self.stamp = Stamp::Missing;
             self.config = TalkConfig::default();
             return &self.config;
         };
@@ -120,24 +102,7 @@ impl CachedConfig {
     }
 
     pub fn current_at(&mut self, path: &Path) -> &TalkConfig {
-        let next = match fs::metadata(path) {
-            Ok(meta) => StampState::Present(FileStamp {
-                dev: meta.dev(),
-                ino: meta.ino(),
-                uid: meta.uid(),
-                mode: meta.mode(),
-                modified: meta.modified().ok(),
-                len: meta.len(),
-            }),
-            Err(error) if error.kind() == ErrorKind::NotFound => StampState::Missing,
-            Err(_) => {
-                self.stamp = StampState::Unchecked;
-                self.config = load_from(path);
-                return &self.config;
-            }
-        };
-        if next != self.stamp {
-            self.stamp = next;
+        if self.stamp.renew(path) {
             self.config = load_from(path);
         }
         &self.config
@@ -300,6 +265,7 @@ fn read_owned_file(path: &Path, bytes_max: usize) -> Result<Option<String>, Stri
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;

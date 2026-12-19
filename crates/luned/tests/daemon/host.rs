@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{BufRead, BufReader, Write as _};
+use std::mem;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
@@ -11,7 +12,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use lune_waits::{PATIENCE, Patience, Span, eventually, eventually_async};
+use lune_waits::{PATIENCE, Patience, Span, eventually, eventually_async, goes_quiet};
 use luned::api;
 use luned::folder::{self, Folder};
 use luned::{Answer, RoundTrip};
@@ -858,6 +859,15 @@ exec "{git}" "$@"
 
     pub fn statuses(&self) -> usize {
         self.asked("status")
+    }
+
+    pub fn statuses_once_quiet(&self) -> usize {
+        let mut asked = self.statuses();
+        goes_quiet("git is asked how the tree stands no more", || {
+            let now = self.statuses();
+            (mem::replace(&mut asked, now) != now).then_some(())
+        });
+        asked
     }
 
     pub fn ls_remotes(&self) -> usize {

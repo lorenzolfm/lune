@@ -47,28 +47,58 @@ private struct AgentSection: Hashable {
     }
 }
 
+private enum Resolution {
+    case open
+    case marking
+    case done
+}
+
 struct NeedRow: View {
     let need: Need
     @Binding var failed: String?
     @Environment(Luned.self) private var luned
-    @State private var resolving = false
+    @State private var resolution: Resolution = .open
 
     var body: some View {
-        Group {
-            if let terminal = need.terminal {
-                NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
+        HStack {
+            Group {
+                if let terminal = need.terminal {
+                    NavigationLink(value: TerminalPlace(terminal: terminal, title: title)) {
+                        row
+                    }
+                } else {
                     row
                 }
-            } else {
-                row
             }
+            Button(action: resolve) {
+                switch resolution {
+                case .open:
+                    Image(systemName: "checkmark.circle")
+                        .accessibilityLabel("Mark \(need.project) need \(need.id) done")
+                        .touchTarget()
+                case .marking:
+                    ProgressView().accessibilityLabel("Marking done").touchTarget()
+                case .done:
+                    Image(systemName: "checkmark.circle.fill")
+                        .accessibilityLabel("Marked done")
+                        .touchTarget()
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(resolution != .open)
         }
         .swipeActions {
             Button("Mark done") {
                 resolve()
             }
             .tint(Palette.accent)
-            .disabled(resolving)
+            .disabled(resolution != .open)
+        }
+        .contextMenu {
+            Button("Mark done", systemImage: "checkmark.circle") {
+                resolve()
+            }
+            .disabled(resolution != .open)
         }
     }
 
@@ -106,15 +136,16 @@ struct NeedRow: View {
     }
 
     private func resolve() {
-        guard !resolving else { return }
-        resolving = true
+        guard resolution == .open else { return }
+        resolution = .marking
         Task {
             do {
                 try await luned.needDone(need)
+                resolution = .done
             } catch {
                 failed = reason(error)
+                resolution = .open
             }
-            resolving = false
         }
     }
 }

@@ -1164,7 +1164,8 @@ fn a_review_view_opens_in_its_own_tab_persists_and_reads_the_worktree_diff() {
     let project_id = project(&owned.host, &repo, None);
     let worktree = worktree(&owned.host, project_id, &repo);
     let mut shown = Shown::new(&owned, worktree, 120, 30);
-    let terminal = shown.open();
+    let initial = shown.until("first terminal", |laid| laid.views.len() == 1);
+    let terminal = initial.views[0].id;
     shown.ask(Event::Review(()));
     let reviews = |view: &View| matches!(view.found, Some(Found::Review(())));
     let laid = shown.until("a review view", |laid| laid.views.len() == 2);
@@ -1440,7 +1441,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 18,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 19,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();

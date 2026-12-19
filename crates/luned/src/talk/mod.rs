@@ -2,6 +2,7 @@ pub mod config;
 pub mod push;
 pub mod queue;
 pub mod schedule;
+mod stamp;
 pub mod store;
 pub mod tz;
 
@@ -37,7 +38,8 @@ use crate::watch::Troubles;
 use config::CachedConfig;
 use push::{NoopTransport, PushDeduper, PushTransport};
 use schedule::{BriefFinish, BriefTrigger, Now, Scheduler};
-use store::{PreparedBrief, ProactiveStore, StoredProactive, load_brief, save_brief};
+use stamp::Stamp;
+use store::{PreparedBrief, ProactiveStore, load_brief, save_brief};
 
 pub use schedule::AWAY;
 
@@ -711,10 +713,10 @@ impl TalkHandle {
                 }
                 let stored = store.state().clone();
                 let mut scheduler = Scheduler::new(stored.scheduler, SystemTime::now());
-                if let Some(root) = talk_root.as_deref()
-                    && let Ok(last) = Folder::at(root.to_owned()).last_talk()
-                {
-                    scheduler.sync_last_brief(last);
+                let mut last_talk = CachedLastTalk::default();
+                if let Some(root) = talk_root.as_deref() {
+                    last_talk.renew(root);
+                    scheduler.sync_last_brief(last_talk.at);
                 }
                 let deduper = PushDeduper::from_notified(stored.notified_causes);
                 let mut actor = Actor {
@@ -726,6 +728,7 @@ impl TalkHandle {
                     ask_sessions,
                     projects_kept,
                     talk_root,
+                    last_talk,
                     store,
                     scheduler,
                     deduper,
@@ -828,6 +831,25 @@ const fn is_push_journal_kind(kind: Kind) -> bool {
     )
 }
 
+#[derive(Default)]
+struct CachedLastTalk {
+    stamp: Stamp,
+    at: Option<SystemTime>,
+}
+
+impl CachedLastTalk {
+    fn renew(&mut self, root: &Path) -> bool {
+        if !self.stamp.renew(&root.join(LAST_TALK)) {
+            return false;
+        }
+        match Folder::at(root.to_owned()).last_talk() {
+            Ok(at) => self.at = at,
+            Err(_) => *self = CachedLastTalk::default(),
+        }
+        true
+    }
+}
+
 struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
@@ -837,6 +859,7 @@ struct Actor {
     ask_sessions: Arc<SessionModes>,
     projects_kept: bool,
     talk_root: Option<PathBuf>,
+    last_talk: CachedLastTalk,
     store: ProactiveStore,
     scheduler: Scheduler,
     deduper: PushDeduper,
@@ -965,26 +988,32 @@ impl Actor {
         if !self.projects_kept {
             return;
         }
-        let cfg = self.config.current().clone();
-        for warning in &cfg.warnings {
-            self.troubles.say(format!("talk config: {warning}"));
-        }
+        let brief_at = {
+            let cfg = self.config.current();
+            for warning in &cfg.warnings {
+                self.troubles.say(format!("talk config: {warning}"));
+            }
+            cfg.brief_at
+        };
         self.sync_external_last_talk();
         let now = wall_now(SystemTime::now());
-        if let Some(trigger) = self.scheduler.tick(now, cfg.brief_at) {
+        if let Some(trigger) = self.scheduler.tick(now, brief_at) {
             self.start_brief(trigger);
         }
         self.persist();
         self.troubles.done();
     }
 
-    fn sync_external_last_talk(&mut self) {
-        let root = self.talk_root.clone().or_else(|| folder().ok());
-        if let Some(root) = root
-            && let Ok(last) = Folder::at(root).last_talk()
-        {
-            self.scheduler.sync_last_brief(last);
+    fn sync_external_last_talk(&mut self) -> bool {
+        if self.talk_root.is_none() {
+            self.talk_root = folder().ok();
         }
+        let Some(root) = self.talk_root.as_deref() else {
+            return false;
+        };
+        let reread = self.last_talk.renew(root);
+        self.scheduler.sync_last_brief(self.last_talk.at);
+        reread
     }
 
     fn start_brief(&mut self, trigger: BriefTrigger) {
@@ -1005,11 +1034,10 @@ impl Actor {
     }
 
     fn persist(&mut self) {
-        let next = StoredProactive {
-            scheduler: self.scheduler.state().clone(),
-            notified_causes: self.deduper.notified().clone(),
-        };
-        if let Err(why) = self.store.save(next) {
+        if let Err(why) = self
+            .store
+            .save(self.scheduler.state(), self.deduper.notified())
+        {
             self.troubles
                 .say(format!("talk proactive state not saved: {why}"));
         }
@@ -1380,5 +1408,133 @@ mod tests {
         let snapshot = read_brief_snapshot_in(dir.path(), false);
         assert_eq!(snapshot.brief, Some(saved.text));
         assert_eq!(snapshot.briefed_at, Some(saved.at));
+    }
+
+    type ActorChannels = (Receiver<core::Command>, Receiver<Command>);
+
+    fn actor_in(
+        root: &Path,
+        started_at: SystemTime,
+        deduper: PushDeduper,
+    ) -> (Actor, ActorChannels) {
+        let (core_tx, core_rx) = mpsc::sync_channel(4);
+        let (self_tx, self_rx) = mpsc::sync_channel(4);
+        let (store, warning) = ProactiveStore::open(Some(root), true);
+        assert_eq!(warning, None);
+        let actor = Actor {
+            core: core_tx,
+            self_tx,
+            turn_gate: Arc::new(TurnGate::default()),
+            preparing: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            projects_kept: true,
+            talk_root: Some(root.to_owned()),
+            last_talk: CachedLastTalk::default(),
+            store,
+            scheduler: Scheduler::new(schedule::SchedulerState::default(), started_at),
+            deduper,
+            transport: Arc::new(NoopTransport),
+            config: CachedConfig::default(),
+            troubles: Troubles::default(),
+        };
+        (actor, (core_rx, self_rx))
+    }
+
+    #[test]
+    fn sync_external_last_talk_stats_unchanged_file_and_reloads_on_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let first_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        folder.briefed(first_at).unwrap();
+
+        let (mut actor, _channels) = actor_in(dir.path(), first_at, PushDeduper::default());
+
+        assert!(actor.sync_external_last_talk());
+        assert_eq!(actor.scheduler.state().last_briefed_at, Some(first_at));
+
+        for _ in 0..32 {
+            assert!(!actor.sync_external_last_talk());
+        }
+
+        let second_at = first_at + Duration::from_secs(90);
+        folder.briefed(second_at).unwrap();
+        let file = File::options()
+            .write(true)
+            .open(dir.path().join(LAST_TALK))
+            .unwrap();
+        file.set_modified(second_at).unwrap();
+        drop(file);
+
+        assert!(actor.sync_external_last_talk());
+        assert_eq!(actor.scheduler.state().last_briefed_at, Some(second_at));
+        assert!(!actor.sync_external_last_talk());
+    }
+
+    #[test]
+    fn a_failure_handled_after_a_newer_last_talk_was_read_still_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let failed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        let talked_at = failed_at + Duration::from_secs(1);
+        folder.briefed(talked_at).unwrap();
+
+        let (mut actor, _channels) = actor_in(dir.path(), failed_at, PushDeduper::default());
+        let trigger = actor
+            .scheduler
+            .on_phone_opened(wall_now(failed_at))
+            .unwrap();
+        assert!(actor.sync_external_last_talk());
+
+        assert!(actor.handle(Command::BriefFinished {
+            trigger,
+            at: failed_at,
+            result: Err("no answer".to_owned()),
+        }));
+        assert!(actor.scheduler.brief_error().is_some());
+
+        assert!(!actor.sync_external_last_talk(), "the file did not change");
+        assert_eq!(actor.scheduler.brief_error(), None);
+    }
+
+    #[test]
+    fn actor_idle_tick_with_512_causes_skips_reloads_and_re_serialization() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let started_at = SystemTime::now();
+        let after_any_slot_today = started_at + Duration::from_hours(48);
+        folder.briefed(after_any_slot_today).unwrap();
+
+        let mut causes = BTreeSet::new();
+        for i in 0..push::CAUSES_MAX {
+            causes.insert(push::CauseKey::Worktree {
+                worktree: format!("/w/lune/feat-{i:03}"),
+                reason: "uncommitted changes".to_owned(),
+            });
+        }
+
+        let (mut actor, _channels) =
+            actor_in(dir.path(), started_at, PushDeduper::from_notified(causes));
+
+        actor.tick();
+        let proactive_path = dir.path().join("proactive.json");
+        let initial_meta = fs::metadata(&proactive_path).unwrap();
+
+        for _ in 0..64 {
+            assert!(!actor.sync_external_last_talk());
+            let saved = actor
+                .store
+                .save(actor.scheduler.state(), actor.deduper.notified())
+                .unwrap();
+            assert_eq!(saved, store::Saved::Unchanged);
+            actor.tick();
+        }
+
+        let final_meta = fs::metadata(&proactive_path).unwrap();
+        assert_eq!(final_meta.ino(), initial_meta.ino());
+        assert_eq!(actor.deduper.notified().len(), push::CAUSES_MAX);
     }
 }

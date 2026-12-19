@@ -2,6 +2,32 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
+struct AskPlace: Identifiable, Hashable {
+    let machine: String?
+    let target: AskTarget
+    let title: String
+
+    var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
+}
+
+enum Opening {
+    case tackle(marked: Marked, asked: String)
+}
+
 struct LoadedBrief: Equatable {
     let session: String?
     let text: String
@@ -99,47 +125,6 @@ struct TalkBriefContent: View {
     }
 }
 
-struct AskTurn: Identifiable {
-    let id = UUID()
-    let words: String
-    var steps: [Step] = []
-    var failed: String?
-}
-
-struct TurnSection: View {
-    let turn: AskTurn
-
-    var body: some View {
-        Section {
-            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                StepRow(step: step)
-            }
-            if let failed = turn.failed {
-                ErrorNotice(failed)
-            }
-        } header: {
-            Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-        }
-    }
-}
-
-struct StepRow: View {
-    let step: Step
-
-    var body: some View {
-        switch step {
-        case .said(let text):
-            Text(LocalizedStringKey(text)).textSelection(.enabled)
-        case .ran(_, let command):
-            Text("$ \(command)")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(Palette.mute)
-        case .denied:
-            ErrorNotice("A command was denied").font(.caption)
-        }
-    }
-}
-
 struct TalkHostMenu: View {
     let machines: [String]
     let current: String
@@ -196,13 +181,12 @@ struct AskComposer: View {
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
+    var stop: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             OutboxNote(outbox: outbox, enabled: enabled, retry: send)
-            if let notice = dictation.notice {
-                dictationNotice(notice)
-            }
+            DictationStatus(dictation: dictation)
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
                     Button {
@@ -226,24 +210,24 @@ struct AskComposer: View {
                 .padding(.leading, 12)
                 .padding(.vertical, 10)
                 .typed(into: outbox)
-                Button(action: toggleDictation) {
-                    Label(
-                        dictation.isActive ? "Stop dictation" : "Dictate",
-                        systemImage: dictation.isActive ? "stop.circle.fill" : "mic.fill"
+                DictationButton(
+                    dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
+                if let stop {
+                    Button(action: stop) {
+                        Label("Stop", systemImage: "stop.circle.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.title)
+                            .foregroundStyle(Palette.red)
+                            .touchTarget()
+                    }
+                } else {
+                    SendButton(
+                        title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                        enabled: enabled, touchTarget: true, action: send
                     )
                     .labelStyle(.iconOnly)
-                    .font(.title3)
-                    .foregroundStyle(dictation.isActive ? Palette.red : Palette.accent)
-                    .touchTarget()
+                    .font(.title)
                 }
-                .disabled(!dictation.isActive && (outbox.locked || !enabled))
-                .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
-                SendButton(
-                    title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                    enabled: enabled, touchTarget: true, action: send
-                )
-                .labelStyle(.iconOnly)
-                .font(.title)
             }
             .padding(.horizontal, 5)
             .padding(.vertical, 4)
@@ -258,23 +242,5 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
-    }
-
-    private func dictationNotice(_ notice: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Label(notice, systemImage: "mic.slash")
-                .font(.caption)
-                .foregroundStyle(Palette.mute)
-            Spacer()
-            Button {
-                dictation.clearNotice()
-            } label: {
-                Label("Dismiss notice", systemImage: "xmark")
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .touchTarget()
-            }
-        }
     }
 }

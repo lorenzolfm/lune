@@ -8,8 +8,8 @@ and on the others you watch, and what the agent in each terminal is doing.
 ![lune: a sidebar of three projects, with the lune project's main worktree open in a fish shell](docs/media/lune.png)
 
 - A **project** is a folder: the root of a clone that
-  [`wt clone`](https://github.com/lorenzolfm/wt) made, which holds each of its
-  worktrees, or a plain folder, whose one worktree is the folder itself.
+  [`wt clone`](https://github.com/lorenzolfm/wt) or `git clone` made, which holds
+  each of its worktrees, or a plain folder, whose one worktree is the folder itself.
 - A **worktree** has a row in the sidebar once you open it. Its **terminals** are
   terminals of `lune-mux`, lune's own multiplexer, each running a shell or an
   agent (Claude Code, pi, Antigravity or Codex); a worktree can also hold diff
@@ -150,8 +150,9 @@ lune calls these programs when it finds them on the `PATH`:
 
 lune makes worktrees with [wt](https://github.com/lorenzolfm/wt)'s code, built
 in, and never runs `wt`. You need it yourself for `wt clone`, which lays out a
-clone with a folder per worktree, as lune expects of a project with several
-worktrees.
+clone with a folder per worktree. In a clone `git clone` made, lune uses git
+itself, and keeps the worktrees it makes in
+`$XDG_DATA_HOME/lune/worktrees` (`~/.local/share/lune/worktrees` by default).
 
 When Lune opens or resumes interactive Codex in a managed worktree, it can
 supply folder trust for that launch. Lune defers to folder trust decisions in
@@ -301,7 +302,7 @@ on the list it showed last.
 
 Press `p` on a project, worktree, view, flow or orchestrator to filter the
 sidebar to that project. Press `p` again in any sidebar section to show all
-projects. To switch the filter directly, open Projects (`Super o`), highlight
+projects. `Space p f` does the same when single-key shortcuts are off. To switch the filter directly, open Projects (`Super o`), highlight
 an open project and press `Ctrl f`. While filtered, Reviews shows saved reviews
 whose pull requests are linked to the project's worktrees. Opening a review
 from this list takes you to its matching worktree on the selected machine.
@@ -361,14 +362,21 @@ commands, and is the best tour of what they do.
 
 ## Develop
 
-Garimpo runs the pull request checks. For a contribution from a fork, a
-maintainer needs to review the changes, push them to a branch in this
-repository, and open a pull request from that branch so Garimpo can run.
-Garimpo skips drafts. If you mark a draft ready for review and the check
-is missing, push another commit or close and reopen the pull request.
-The merge requires a passing `garimpo / all`. GitHub Actions builds for ARM
-and macOS, checks the iOS app when its inputs change, and builds the release
-on pushes to `main`.
+Garimpo runs the `x86_64-linux` pull request checks (`garimpo / all`), and
+GitHub Actions (`.github/workflows/ci.yml`) runs the `daemon` checks on
+`ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-darwin`),
+plus the `ios` simulator build on `xcode-27` when iOS inputs change on
+in-repository pull requests, summarized by `platforms`. For a contribution
+from a fork, a maintainer needs to review the changes, push them to a branch
+in this repository, and open a pull request from that branch so Garimpo and
+the `ios` job can run. Draft pull requests skip the platform jobs and report
+`platforms (draft)` instead of `platforms` until marked ready for review;
+marking a draft ready triggers the GitHub Actions run automatically, while for
+Garimpo, if `garimpo / all` is missing after marking ready, push another commit
+or close and reopen the pull request. Docs-only pull requests skip `daemon` and
+`ios` and pass `platforms` immediately. Merging to `main` requires passing
+`garimpo / all` and `platforms`. Pushes to `main` also run the full lint suite
+and build the release packages.
 
 ```sh
 nix develop          # the pinned toolchain, `dev`, and automatic pre-commit hooks
@@ -377,6 +385,9 @@ dev fmt --check      # check Rust, Nix, and Proto formatting (`dev fmt` fixes it
 dev install          # build this checkout into ~/.cargo/bin, and end luned for lune to start yours
 dev test             # the tests, on nextest
 dev clippy && dev lint
+nix build .#checks.<system>.luned  # build and test the daemon for your platform
+dev ios              # build the iOS simulator app on macOS
+dev ci               # check both `garimpo / all` and the GitHub Actions PR run
 ```
 
 Entering `nix develop` (or `direnv` via `.envrc`) runs `dev hooks install`, setting
