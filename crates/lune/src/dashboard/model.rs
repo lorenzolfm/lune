@@ -112,6 +112,7 @@ pub struct Spot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
     pub harness: Option<Harness>,
+    pub harness_next: Option<Harness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
@@ -610,6 +611,7 @@ fn flow_line(
     };
     FlowLine {
         harness: flow.harness,
+        harness_next: flow.harness_next,
         name: sanitize_inline(flow.flow_name.as_ref()),
         place: place(project, worktree),
         step: flow.step,

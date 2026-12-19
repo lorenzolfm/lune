@@ -2872,6 +2872,7 @@ enum Effect {
         on: Machine,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<FlowHarness>,
     },
     ListOvernightQueue,
     RemoveOvernightOrder {
@@ -4535,7 +4536,8 @@ impl Runner {
                 on,
                 worktree,
                 control,
-            } => self.perform_control_flow(app, on, worktree, control, now),
+                harness,
+            } => self.perform_control_flow(app, on, worktree, control, harness, now),
             Effect::Move { on, ticket, order } => {
                 let luned = match self.luned() {
                     Ok(luned) => luned.to_owned(),
@@ -5375,6 +5377,7 @@ impl Runner {
         on: Machine,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<FlowHarness>,
         now: Moment,
     ) {
         let luned = match self.luned() {
@@ -5393,9 +5396,14 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
+        let target_harness = harness.map(FlowHarness::harness);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control)
+                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(
+                    worktree,
+                    api_control,
+                    target_harness,
+                )
             });
             match result {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {
@@ -11187,8 +11195,9 @@ impl App {
                 on,
                 worktree,
                 control,
+                harness,
             } => {
-                self.control_flow(on, worktree, control);
+                self.control_flow(on, worktree, control, harness);
             }
             Asked::RemoveOvernightOrder { on, issue } => {
                 self.queue_effect(Effect::RemoveOvernightOrder { on, issue });
@@ -11447,11 +11456,18 @@ impl App {
         });
     }
 
-    fn control_flow(&mut self, on: Machine, worktree: WorktreeId, control: FlowControl) {
+    fn control_flow(
+        &mut self,
+        on: Machine,
+        worktree: WorktreeId,
+        control: FlowControl,
+        harness: Option<FlowHarness>,
+    ) {
         self.queue_effect(Effect::ControlFlow {
             on,
             worktree,
             control,
+            harness,
         });
     }
 
@@ -20344,6 +20360,7 @@ mod tests {
     fn flow_transition_suppresses_dismissed_pauses_and_alerts_on_re_pause() {
         let row = |status: flows::FlowStatus, detail: Option<&str>| rows::FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: flows::FlowLabel::parse("flow name", "default").unwrap(),
             mode: FlowMode::Unattended,
             step: flows::StepAt::of(1, 5).unwrap(),
@@ -21849,7 +21866,7 @@ mod tests {
                     skills: lune_domain::flows::ShipReviewSkills::Default,
                 },
             );
-            app.control_flow(Machine::Local, worktree, FlowControl::Pause);
+            app.control_flow(Machine::Local, worktree, FlowControl::Pause, None);
             runtime.perform(&mut app, &mut out, now).unwrap();
             assert!(app.effects.is_empty());
         });

@@ -550,13 +550,9 @@ impl Luned {
         &mut self,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<Harness>,
     ) -> Result<Option<FlowSummary>, String> {
-        let request = ControlFlowRequest {
-            on: self.asked_on(),
-            worktree: worktree.get(),
-            control: control.into(),
-            harness: None,
-        };
+        let request = control_flow_request(self.asked_on(), worktree, control, harness);
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
         Ok(reply.flow)
@@ -1159,6 +1155,20 @@ fn github_repositories_of(answer: ListGithubRepositoriesResponse) -> FoundGitHub
         "another machine's GitHub notes stop at the most"
     );
     found.with_unread(unread)
+}
+
+fn control_flow_request(
+    on: Option<On>,
+    worktree: WorktreeId,
+    control: FlowControl,
+    harness: Option<Harness>,
+) -> ControlFlowRequest {
+    ControlFlowRequest {
+        on,
+        worktree: worktree.get(),
+        control: control.into(),
+        harness: harness.map(|harness| harness.to_api().into()),
+    }
 }
 
 #[cfg(test)]
@@ -1848,5 +1858,22 @@ mod tests {
                 GITHUB_REPOSITORIES_MAX + 1
             )
         );
+    }
+
+    #[test]
+    fn control_flow_request_forwards_optional_harness() {
+        let worktree = WorktreeId::of(7).unwrap();
+        let switched =
+            control_flow_request(None, worktree, FlowControl::RetryStep, Some(Harness::Codex));
+        assert_eq!(switched.worktree, 7);
+        assert_eq!(switched.control, i32::from(FlowControl::RetryStep));
+        assert_eq!(
+            switched.harness,
+            Some(i32::from(luned::api::Harness::Codex))
+        );
+
+        let plain = control_flow_request(None, worktree, FlowControl::Resume, None);
+        assert_eq!(plain.control, i32::from(FlowControl::Resume));
+        assert_eq!(plain.harness, None);
     }
 }

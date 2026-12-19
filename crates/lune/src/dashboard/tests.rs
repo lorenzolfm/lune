@@ -240,6 +240,7 @@ fn mock_fixture() -> Board {
         flows: vec![
             FlowLine {
                 harness: Some(Harness::Pi),
+                harness_next: None,
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1203"),
                 step: step(2, 3),
@@ -252,6 +253,7 @@ fn mock_fixture() -> Board {
             },
             FlowLine {
                 harness: Some(Harness::ClaudeCode),
+                harness_next: None,
                 name: "ship".to_owned(),
                 place: place("docs", "typo"),
                 step: step(1, 3),
@@ -356,6 +358,7 @@ fn mock_fixture() -> Board {
         flows: vec![
             FlowLine {
                 harness: Some(Harness::Codex),
+                harness_next: None,
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1201"),
                 step: step(2, 3),
@@ -372,6 +375,7 @@ fn mock_fixture() -> Board {
             },
             FlowLine {
                 harness: Some(Harness::Antigravity),
+                harness_next: None,
                 name: "ship".to_owned(),
                 place: place("lune", "issue-1195"),
                 step: step(3, 3),
@@ -1078,6 +1082,7 @@ fn sparkline_draws_two_samples_per_cell_and_3m_downsamples_to_15_cells() {
 fn paused_flow_waits_on_user_until_notice_is_dismissed() {
     let flow = |notice_dismissed| FlowLine {
         harness: Some(Harness::Codex),
+        harness_next: None,
         name: "ship".to_owned(),
         place: place("lune", "issue-1"),
         step: step(2, 3),
@@ -1849,6 +1854,7 @@ fn step_tracker_distinguishes_queued_from_paused() {
 fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     let flow = FlowLine {
         harness: None,
+        harness_next: None,
         name: "ship".to_owned(),
         place: place("lune", "fix-auth"),
         step: StepAt::of(1, 3).unwrap(),
@@ -1883,6 +1889,28 @@ fn dashboard_queued_flow_row_shows_indicator_and_detail_without_ellipsis() {
     assert!(!flow_line.ends_with("  que"), "{flow_line}");
     assert!(!flow_line.ends_with("  queu"), "{flow_line}");
     assert!(!flow_line.ends_with("  queue"), "{flow_line}");
+}
+
+#[test]
+fn dashboard_flow_row_shows_pending_harness_switch() {
+    let flow = FlowLine {
+        harness: Some(Harness::ClaudeCode),
+        harness_next: Some(Harness::Codex),
+        name: "ship".to_owned(),
+        place: place("lune", "switch-harness"),
+        step: StepAt::of(2, 3).unwrap(),
+        stage: "implement".to_owned(),
+        badge: "2/3 implement".to_owned(),
+        status: FlowStatus::Running,
+        detail: None,
+        since: Some(wall() - Duration::from_secs(30)),
+        jump: wt_jump(Machine::Local, 1),
+    };
+    let board = board_single(Vec::new(), vec![flow], Vec::new());
+    let mut pane = DashboardPane::default();
+    pane.show(Arc::new(board));
+    let wide = screen(&mut pane, 160, 32).join("\n");
+    assert!(wide.contains("→ codex"), "{wide}");
 }
 
 #[test]

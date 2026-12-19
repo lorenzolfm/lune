@@ -98,6 +98,7 @@ nonisolated func sampleFlowEntry(
         worktreeName: "feature",
         flow: Flow(
             harness: .claudeCode,
+            harnessNext: nil,
             flowName: "pr",
             progress: "1/3",
             activeView: nil,

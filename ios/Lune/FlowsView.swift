@@ -81,9 +81,10 @@ struct FlowsView: View {
                                 FlowRow(
                                     entry: entry, now: clock.date,
                                     busy: flowCoordinator.isBusy(entry.seat)
-                                ) { control in
+                                ) { control, harness in
                                     flowCoordinator.request(
                                         control,
+                                        harness: harness,
                                         on: FlowControlTarget(entry: entry),
                                         in: luned,
                                         onSensory: { sensory.fire($0) },
@@ -182,7 +183,7 @@ private struct FlowRow: View {
     let entry: FlowEntry
     let now: Date
     let busy: Bool
-    let perform: (FlowControl) -> Void
+    let perform: (FlowControl, Harness?) -> Void
 
     var body: some View {
         HStack {
@@ -209,7 +210,7 @@ private struct FlowRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             ForEach(swipeControls, id: \.self) { control in
-                Button(control.title, systemImage: control.systemImage) { perform(control) }
+                Button(control.title, systemImage: control.systemImage) { perform(control, nil) }
                     .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
                     .disabled(busy)
             }
@@ -256,7 +257,17 @@ private struct FlowRow: View {
                 AdaptiveStack(spacing: 7) {
                     Text(flow.progress).font(Palette.Typography.rowSubtitle)
                     if let harness = flow.harness {
-                        Text(harness.title)
+                        if let next = flow.harnessNext {
+                            Text("\(harness.title) → \(next.title)")
+                                .font(Palette.Typography.metadata)
+                                .foregroundStyle(Palette.mute)
+                        } else {
+                            Text(harness.title)
+                                .font(Palette.Typography.metadata)
+                                .foregroundStyle(Palette.mute)
+                        }
+                    } else if let next = flow.harnessNext {
+                        Text("→ \(next.title)")
                             .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
                     }
