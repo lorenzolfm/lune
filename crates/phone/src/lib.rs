@@ -12,23 +12,24 @@ mod unanswered;
 mod verbs;
 pub mod waits;
 
-pub use crate::core::{Asking, Backoff, Conversation, Core, Observer, TACKLE, tailnet_name};
+pub use crate::core::{Asking, Backoff, Chat, Conversation, Core, Observer, TACKLE, tailnet_name};
 pub use crate::gather::{MACHINES_MAX, Watched, admitted, gathered, watchable};
 pub use crate::marks::{
     Badge, Mark, Stamp, Tally, VISITS_MAX, Visit, Visits, badge_of, mark_is_news,
 };
 pub use crate::model::{
-    Agent, At, Flow, FlowAlert, FlowControl, FlowState, Found, Held, Holds, Machine, Model, Placed,
-    Project, ProjectTag, Reached, Seen, Status, Telling, TerminalKey, Unopened, View, Why,
-    Worktree, WorktreeFlow,
+    Agent, At, Flow, FlowControl, FlowEntry, FlowState, Found, Harness, Held, Holds, Machine,
+    Model, Need, Placed, Project, ProjectTag, Reached, Seen, Status, Subscription, Telling,
+    TerminalKey, Unopened, UsageWindow, View, Why, Worktree, WorktreeFlow,
 };
 pub use crate::moonlight::{
     Moonlight, MoonlightContrast, MoonlightHue, MoonlightScheme, flow_hue, moonlight,
 };
 pub use crate::outgoing::Outgoing;
 pub use crate::terminal::{
-    Cursor, CursorShape, Framed, Grid, HoldEnd, HoldResize, HoldStart, KeyName, Rgb, Row, Run,
-    SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize, TerminalView, terminal_side_max,
+    ChangedRow, Cursor, CursorShape, Framed, Grid, GridDelta, HoldEnd, HoldResize, HoldStart,
+    KeyName, Rgb, Row, Run, SAID_HELD, SIDE_MAX, SIZE_SAID_HELD, SizeHold, TerminalSize,
+    TerminalView, terminal_side_max,
 };
 pub use crate::unanswered::{Explained, Refusals, Unanswered};
 pub use crate::verbs::{

@@ -5,8 +5,7 @@ WORKDIR /tmp/site
 COPY --chown=101:101 index.html styles.css app.js ./
 COPY --chown=101:101 assets/ assets/
 RUN set -eu; \
-    for asset in styles.css app.js assets/icon.svg assets/lune.png \
-        assets/lune-700.webp assets/lune-980.webp assets/lune.webp; do \
+    for asset in styles.css app.js assets/*; do \
         checksum=$(sha256sum "$asset"); \
         versioned="$asset?v=${checksum%% *}"; \
         sed -i -E "s|([\" ])${asset%.*}[.]${asset##*.}([\" ])|\\1$versioned\\2|g" index.html; \

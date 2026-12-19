@@ -163,6 +163,13 @@ pub enum Command {
         harness: Option<start::StartHarness>,
         #[arg(
             long,
+            value_name = "LEVEL",
+            requires = "ship",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
+        #[arg(
+            long,
             value_name = "SKILLS",
             requires = "ship",
             help = "Comma-separated review skills for `--ship` (replaces the review stage's \
@@ -313,8 +320,20 @@ pub enum Command {
             help = "Run `lune flow start` in interactive mode instead of unattended"
         )]
         interactive: bool,
-        #[arg(long, value_enum, help = "Choose the harness for `lune flow start`")]
+        #[arg(
+            long,
+            value_enum,
+            help = "Choose the harness for `lune flow start`. With `resume` or `retry`, switch \
+                    a paused or failed flow to it and rerun its step there, keeping its stage, \
+                    pull request and counters; a running flow switches at its next step"
+        )]
         harness: Option<crate::step::StepHarness>,
+        #[arg(
+            long,
+            value_name = "LEVEL",
+            help = "Override reasoning effort for every stage of this ship run"
+        )]
+        effort: Option<lune_domain::flows::Effort>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -334,6 +353,23 @@ pub enum Command {
             help = "Step idle limit in seconds for `lune flow limit`"
         )]
         idle_secs: Option<u64>,
+        #[arg(
+            long,
+            value_name = "NAME",
+            requires = "harness",
+            help = "With `resume --harness` or `retry --harness`, switch every active flow of \
+                    this project instead of the one on --dir"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            value_enum,
+            value_name = "HARNESS",
+            requires = "harness",
+            help = "With `resume --harness` or `retry --harness`, switch every active flow on \
+                    this harness instead of the one on --dir"
+        )]
+        from: Option<crate::step::StepHarness>,
     },
     #[command(
         about = "Delete the worktrees of a repository whose pull requests are merged, with their \
@@ -428,11 +464,14 @@ pub enum Command {
         stop: bool,
     },
     #[command(
+        args_conflicts_with_subcommands = true,
         about = "Say when the user last had a brief in lune's Talk view, its Claude Code \
                  session, whether it speaks its answers, and its folder, which lune keeps \
                  under its state directory"
     )]
     Talk {
+        #[command(subcommand)]
+        action: Option<crate::talk::Action>,
         #[arg(
             long,
             conflicts_with_all = ["open", "new"],
@@ -653,6 +692,11 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
         Command::Rebase { dir } => rebase::run(dir.as_deref(), folder),
         Command::Say { text, now, stop } => say(text.as_deref(), *now, *stop, folder),
         Command::Talk {
+            action: Some(action),
+            ..
+        } => action.run(folder),
+        Command::Talk {
+            action: None,
             briefed,
             open,
             new,
@@ -695,6 +739,7 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             ship,
             flow,
             interactive,
+            effort,
             harness,
             skills,
         } => {
@@ -704,9 +749,15 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 } else {
                     lune_domain::flows::FlowMode::Unattended
                 };
-                start::Mode::ship(flow.clone(), flow_mode, *harness, skills.as_deref())
-            } else if flow.is_some() || *interactive || skills.is_some() {
-                Err("--flow, --interactive and --skills require --ship".to_owned())
+                start::Mode::ship(
+                    flow.clone(),
+                    flow_mode,
+                    *harness,
+                    skills.as_deref(),
+                    *effort,
+                )
+            } else if flow.is_some() || *interactive || skills.is_some() || effort.is_some() {
+                Err("--flow, --interactive, --skills and --effort require --ship".to_owned())
             } else {
                 Ok(start::Mode::open(*harness))
             };
@@ -756,10 +807,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             prompt,
             flow,
             interactive,
+            effort,
             harness,
             skills,
             timeout_secs,
             idle_secs,
+            project,
+            from,
         } => flow::run(
             &flow::Args {
                 action: *action,
@@ -768,10 +822,13 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
                 prompt: prompt.clone(),
                 flow: flow.clone(),
                 interactive: *interactive,
+                effort: *effort,
                 harness: *harness,
                 skills: skills.clone(),
                 timeout_secs: *timeout_secs,
                 idle_secs: *idle_secs,
+                project: project.clone(),
+                from: *from,
             },
             folder,
         ),

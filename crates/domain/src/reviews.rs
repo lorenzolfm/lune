@@ -210,14 +210,6 @@ impl ReviewMode {
     }
 
     #[must_use]
-    pub const fn primary_tag(self) -> FindingTag {
-        match self {
-            ReviewMode::OthersPr => FindingTag::Comment,
-            ReviewMode::OwnPr => FindingTag::Fix,
-        }
-    }
-
-    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             ReviewMode::OthersPr => "others-pr",
@@ -342,12 +334,6 @@ impl FindingSkill {
             .join(", ");
         assert!(canonical.len() <= FINDING_SKILL_BYTES_MAX);
         Ok(FindingSkill(canonical))
-    }
-
-    #[must_use]
-    pub fn from_skill(skill: &SkillName) -> FindingSkill {
-        assert!(!skill.as_str().contains(','));
-        FindingSkill(skill.as_str().to_owned())
     }
 
     #[must_use]
@@ -1475,11 +1461,6 @@ impl ReviewFinding {
     }
 
     #[must_use]
-    pub const fn is_fixable(&self) -> bool {
-        self.state.is_picked()
-    }
-
-    #[must_use]
     pub fn needs_draft_to_pick(&self, mode: ReviewMode) -> bool {
         if mode != ReviewMode::OthersPr || self.is_picked() || self.is_terminal() {
             return false;
@@ -2557,26 +2538,6 @@ impl ReviewReport {
         )
     }
 
-    pub fn new_with_mode(
-        head_sha: GitOid,
-        mode: ReviewMode,
-        summary: Option<ReportSummary>,
-        findings: Vec<ReviewFinding>,
-    ) -> Result<ReviewReport, String> {
-        ReviewReport::build(
-            head_sha,
-            None,
-            mode,
-            0,
-            summary,
-            None,
-            findings,
-            Vec::new(),
-            None,
-            None,
-        )
-    }
-
     #[expect(clippy::too_many_arguments, reason = "internal validated constructor")]
     fn build(
         head_sha: GitOid,
@@ -2693,11 +2654,6 @@ impl ReviewReport {
     #[must_use]
     pub fn thread_replies(&self) -> &[ThreadReply] {
         &self.thread_replies
-    }
-
-    #[must_use]
-    pub fn thread_reply(&self, id: &FindingId) -> Option<&ThreadReply> {
-        self.thread_replies.iter().find(|reply| reply.id == *id)
     }
 
     #[must_use]
@@ -3427,14 +3383,6 @@ impl ReviewReport {
             already_posted,
             skipped,
         }
-    }
-
-    pub fn set_comment_skipped(&mut self, id: &FindingId, skipped: bool) -> Result<(), String> {
-        self.set_finding_picked(id, !skipped)
-    }
-
-    pub fn begin_post(&mut self, finding_ids: Vec<FindingId>) -> Result<(), String> {
-        self.begin_post_items(finding_ids, Vec::new())
     }
 
     pub fn begin_post_items(
@@ -4497,11 +4445,8 @@ mod tests {
             }))
             .is_err()
         );
-        let from_skill = FindingSkill::from_skill(artifact.skill());
-        assert_eq!(
-            FindingSkill::parse(from_skill.as_str()).unwrap(),
-            from_skill
-        );
+        let parsed_skill = FindingSkill::parse(artifact.skill().as_str()).unwrap();
+        assert_eq!(parsed_skill.as_str(), artifact.skill().as_str());
 
         let expected = GitOid::parse(SHA_A).unwrap();
         assert_eq!(report.validate_for_head(&expected), Ok(()));
@@ -5110,9 +5055,9 @@ mod tests {
         ))
         .unwrap();
         let f1 = FindingId::parse("f1").unwrap();
-        next.begin_post(vec![f1.clone()]).unwrap();
+        next.begin_post_items(vec![f1.clone()], Vec::new()).unwrap();
         assert!(
-            next.set_comment_skipped(&f1, true).is_err(),
+            next.set_finding_picked(&f1, false).is_err(),
             "cannot skip finding while in pending_post"
         );
         assert!(next.mark_posted(&BTreeMap::new()).is_err());
@@ -5456,7 +5401,9 @@ mod tests {
         ))
         .unwrap();
         let f3 = FindingId::parse("f3").unwrap();
-        others_report.begin_post(vec![f2.clone()]).unwrap();
+        others_report
+            .begin_post_items(vec![f2.clone()], Vec::new())
+            .unwrap();
         assert_eq!(
             others_report.check_finding_fileable(&f2),
             Err(FollowUpBlocked::PendingPost)

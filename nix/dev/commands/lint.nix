@@ -9,7 +9,7 @@ in
 {
   name = "lint";
   usage = "[--breaking [BASE]]";
-  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
+  help = "statix, deadnix, no comments, matching dev and release crate profiles, iOS CI input filter parity, embedded Markdown CI parity, swift-format and swiftlint over the app, typescript over extensions, site checks, actionlint and shellcheck over workflows, no clock waits in tests, no call past its wrapper, no shell script files and buf breaking, which a rise of PROTOCOL_MIN lets pass; --breaking runs that one alone";
   tools = [
     pkgs.buf
     pkgs.coreutils
@@ -66,6 +66,18 @@ in
       }
     }
 
+    code_markdown() {
+      local failures
+      failures="$(
+        nix eval --impure --raw --expr \
+          'builtins.concatStringsSep "\n" (import ${../../code-markdown.nix} { root = /. + builtins.getEnv "PWD"; })'
+      )" || return 1
+      [ -z "$failures" ] || {
+        printf '%s\n' "$failures" >&2
+        return 1
+      }
+    }
+
     protocol_min() {
       local said
       said="$(cat)" || return 1
@@ -112,6 +124,7 @@ in
         comments || status=1
         profiles || status=1
         ios_inputs || status=1
+        code_markdown || status=1
         git ls-files -z --cached --others --exclude-standard '*.swift' |
           xargs -0 -r swift-check || status=1
         git ls-files -z --cached --others --exclude-standard 'crates/*.ts' |

@@ -9,13 +9,14 @@ use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Access, Argv, Arranged, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+    self, Access, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
 use lune_protocol::said::Said;
 use lune_protocol::shell::Ending;
 use luned::Destination;
+use luned::keys::SingleKeyShortcuts;
 use luned::links::Branch;
 use luned::prunes;
 use luned::rebases::{self, Came, Rebased, Unrebased};
@@ -48,7 +49,8 @@ use crate::sections::{Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
-    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame, TAG, ViewKey, WorktreePlace,
+    self, ACCENT, Listed, Mark, NAME, Place, ProjectRow, Rest, SpinnerFrame, TAG, ViewKey,
+    WorktreePlace,
 };
 use crate::skills::{self, Listing, Name, NameRef, Search};
 use crate::spots::{Drawn, Spots};
@@ -296,7 +298,7 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('?'), "Ask about selected lines"),
 ];
 
-pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
     (Label::two('j', 'k'), "Next row, row before"),
@@ -304,6 +306,7 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
     (Label::code(KeyCode::PageUp), "Scroll section up"),
     (Label::code(KeyCode::PageDown), "Scroll section down"),
     (Label::code(KeyCode::Enter), "Open item or unfold"),
+    (Label::char('r'), "Resolve open need"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -744,7 +747,53 @@ pub(crate) struct BareKey {
     kind: KeyEventKind,
 }
 
+pub(crate) fn shortcut_modifiers(mode: SingleKeyShortcuts) -> Option<KeyModifiers> {
+    match mode {
+        SingleKeyShortcuts::Enabled => Some(KeyModifiers::NONE),
+        SingleKeyShortcuts::Disabled => None,
+        SingleKeyShortcuts::Alt => Some(KeyModifiers::ALT),
+    }
+}
+
+const ALT_REMAPS: [(char, char); 2] = [(FILTER_PROJECT, 'f'), (Command::Unread.key(), 'm')];
+
 impl BareKey {
+    pub(crate) fn shortcut(key: &KeyEvent, mode: SingleKeyShortcuts) -> Option<Self> {
+        if matches!(key.code, KeyCode::Modifier(_)) || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let KeyCode::Char(mut character) = key.code else {
+            return Self::parse(key);
+        };
+        if character == SIDEBAR_MENU {
+            return Self::parse(key);
+        }
+        let modifiers = key.modifiers.difference(KeyModifiers::SHIFT);
+        if modifiers != shortcut_modifiers(mode)? {
+            return None;
+        }
+        if mode == SingleKeyShortcuts::Alt {
+            for (plain, alternate) in ALT_REMAPS {
+                if character == plain {
+                    return None;
+                }
+                if character == alternate {
+                    character = plain;
+                    break;
+                }
+            }
+            Top::of(character)?;
+        }
+        Some(Self {
+            code: KeyCode::Char(character),
+            kind: key.kind,
+        })
+    }
+
+    pub(crate) fn is_repeat(self) -> bool {
+        self.kind == KeyEventKind::Repeat
+    }
+
     #[must_use]
     pub(crate) const fn parse(key: &KeyEvent) -> Option<Self> {
         if bare(key) {
@@ -760,11 +809,6 @@ impl BareKey {
     #[must_use]
     pub(crate) const fn code(self) -> KeyCode {
         self.code
-    }
-
-    #[must_use]
-    pub(crate) fn is_repeat(self) -> bool {
-        self.kind == KeyEventKind::Repeat
     }
 }
 
@@ -1815,14 +1859,11 @@ impl Chain {
                 on: on.clone(),
                 aimed: ChainTarget::Palette,
             })),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                ChainOffer::Close {
-                    on: on.clone(),
-                    session: listed.clone(),
-                    scope,
-                }
-            }
+            Offer::CloseView(listed, target) => ChainOffer::Close {
+                on: on.clone(),
+                session: (*listed).clone(),
+                scope: Scope::from(*target),
+            },
             Offer::CloseWorktree(row) => ChainOffer::Close {
                 on: on.clone(),
                 session: row.place.project.listed().clone(),
@@ -2103,6 +2144,7 @@ pub enum Focus {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
     },
     NonTerminal {
         project_dir: Dir,
@@ -2110,6 +2152,26 @@ pub enum Focus {
         view: ViewId,
         kind: NonTerminalKind,
     },
+}
+
+impl Focus {
+    pub(crate) fn close_target(&self) -> Option<CloseTarget> {
+        match self {
+            Focus::View { view, .. } => Some(CloseTarget::Terminal(view.key)),
+            Focus::Sleeping {
+                view,
+                rest: Rest::Asleep,
+                ..
+            }
+            | Focus::NonTerminal { view, .. } => Some(CloseTarget::ViewById(*view)),
+            Focus::Machine
+            | Focus::Project(_)
+            | Focus::Worktree { .. }
+            | Focus::Sleeping {
+                rest: Rest::Waking, ..
+            } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2219,21 +2281,6 @@ fn resolve_checks(where_in: ChecksIn<'_>) -> Result<(Resolves, PullPage), String
     }
 }
 
-#[derive(Clone, Copy)]
-enum CloseViewOffer<'t> {
-    Terminal(ViewAt<'t>),
-    NonTerminal(&'t Listed, ViewId),
-}
-
-impl<'t> CloseViewOffer<'t> {
-    fn into_scope(self) -> (&'t Listed, Scope) {
-        match self {
-            CloseViewOffer::Terminal(at) => (at.listed(), Scope::View(at.view_key())),
-            CloseViewOffer::NonTerminal(listed, view) => (listed, Scope::NonTerminal(view)),
-        }
-    }
-}
-
 enum Offer<'t> {
     SearchSkills(SkillsIn<'t>),
     Skill(OpenPlace<'t>, NameRef<'static>),
@@ -2262,7 +2309,7 @@ enum Offer<'t> {
     RenameWorktree(&'t WorktreeRow),
     OpenWorktree(ProjectRow),
     Typed(Typing),
-    CloseView(CloseViewOffer<'t>),
+    CloseView(&'t Listed, CloseTarget),
     CloseWorktree(&'t WorktreeRow),
     CloseProject(&'t Listed),
     ForgetMachine(&'t Destination),
@@ -2422,6 +2469,7 @@ impl Context {
         project_dir: Dir,
         worktree: WorktreeRow,
         view: ViewId,
+        rest: Rest,
         origin: Origin,
     ) -> Context {
         Context {
@@ -2430,6 +2478,7 @@ impl Context {
                 project_dir,
                 worktree,
                 view,
+                rest,
             },
             origin,
             review_findings: ReviewFindingsContext::None,
@@ -2652,18 +2701,9 @@ impl Context {
         let offer = match action {
             Action::SplitTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Split),
             Action::TabTerminal => Offer::OpenTerminal(self.open_place()?, Placing::Tab),
-            Action::CloseTerminal => match &self.focus {
-                Focus::View { worktree, view, .. } => {
-                    Offer::CloseView(CloseViewOffer::Terminal(ViewAt { worktree, view }))
-                }
-                Focus::NonTerminal { worktree, view, .. } => Offer::CloseView(
-                    CloseViewOffer::NonTerminal(worktree.place.project.listed(), *view),
-                ),
-                Focus::Machine
-                | Focus::Project(_)
-                | Focus::Worktree { .. }
-                | Focus::Sleeping { .. } => return None,
-            },
+            Action::CloseTerminal => {
+                Offer::CloseView(self.project_row()?.listed(), self.focus.close_target()?)
+            }
             Action::RenameTerminal => match &self.focus {
                 Focus::View { view, .. }
                     if let ViewRow {
@@ -3435,6 +3475,7 @@ pub enum InteractiveDid {
     Plan(PlanningMenu),
     Pulls(Pulling),
     Unread(Machine, ProjectId, ViewId),
+    Section(Showing),
     Closed(Done),
 }
 
@@ -3627,7 +3668,6 @@ pub enum Done {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
-    Section(Showing),
     Talk(talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -4164,7 +4204,7 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
             }),
-            Offer::Section(showing) => InteractiveDid::Closed(Done::Section(showing)),
+            Offer::Section(showing) => InteractiveDid::Section(showing),
             Offer::Talk(asked) => InteractiveDid::Closed(Done::Talk(asked)),
             Offer::TalkSpeaks => InteractiveDid::Closed(Done::TalkSpeaks),
             Offer::TalkHandsFree => InteractiveDid::Closed(Done::TalkHandsFree),
@@ -4273,10 +4313,7 @@ impl InteractiveMenu {
                 InteractiveWants::Nothing,
                 skills_asked,
             ),
-            Offer::CloseView(target) => {
-                let (listed, scope) = target.into_scope();
-                closing(keys, listed, scope)
-            }
+            Offer::CloseView(listed, target) => closing(keys, listed, Scope::from(target)),
             Offer::CloseWorktree(row) => {
                 let scope = Scope::Worktree(row.place.worktree);
                 closing(keys, row.place.project.listed(), scope)
@@ -5989,13 +6026,22 @@ fn title(keys: &Keys) -> String {
         .map_or_else(|| TITLE.to_owned(), |(_, name, _)| name.to_owned())
 }
 
-pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<KeyEvent>) {
+pub fn sidebar_hint(
+    width: usize,
+    showing: Showing,
+    mode: SingleKeyShortcuts,
+) -> (Line<'static>, Spots<KeyEvent>) {
+    let (search, help) = match mode {
+        SingleKeyShortcuts::Enabled => (("/", " search", " find"), ("?", " keys", " keys")),
+        SingleKeyShortcuts::Alt => (("Alt /", " search", " find"), ("Alt ?", " keys", " keys")),
+        SingleKeyShortcuts::Disabled => (("Find", "", ""), ("Keys", "", "")),
+    };
     let navigate = match showing {
         Showing::Work => (
             KeyCode::Char(Command::Search.key()),
-            "/",
-            " search",
-            " find",
+            search.0,
+            search.1,
+            search.2,
         ),
         Showing::Flows | Showing::Reviews | Showing::Orchestrators => {
             (KeyCode::Tab, "Tab", " next", " next")
@@ -6004,7 +6050,7 @@ pub fn sidebar_hint(width: usize, showing: Showing) -> (Line<'static>, Spots<Key
     let items = [
         (KeyCode::Char(SIDEBAR_MENU), "Space", " commands", " cmd"),
         navigate,
-        (KeyCode::Char(ALL_KEYS), "?", " keys", " keys"),
+        (KeyCode::Char(ALL_KEYS), help.0, help.1, help.2),
     ];
     const {
         assert!(SIDEBAR_MENU == ' ');
@@ -6075,9 +6121,20 @@ pub fn shortcuts(
     keys: &[(Label, &str)],
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
+    chord_pending: bool,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let inner = width.saturating_sub(1);
-    let spelled: Vec<String> = keys.iter().map(|(label, _)| label.to_string()).collect();
+    let spelled: Vec<String> = keys
+        .iter()
+        .map(|(label, _)| {
+            if chord_pending {
+                label.to_string()
+            } else {
+                single_key_label(*label, mode)
+            }
+        })
+        .collect();
     let column = spelled
         .iter()
         .map(|spelled| spelled.width())
@@ -6086,7 +6143,7 @@ pub fn shortcuts(
     let rows = keys.iter().zip(&spelled).map(|((label, does), spelled)| {
         (keys_line_of(spelled, column, does, inner), label.pressed())
     });
-    fitted(title, rows.collect(), width, room)
+    fitted(title, rows.collect(), width, room, mode)
 }
 
 fn fitted(
@@ -6094,6 +6151,7 @@ fn fitted(
     rows: Vec<(Line<'static>, Option<KeyEvent>)>,
     width: usize,
     room: usize,
+    mode: SingleKeyShortcuts,
 ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
     let mut lines = Vec::with_capacity(room);
     let mut spots = Spots::default();
@@ -6121,7 +6179,13 @@ fn fitted(
             0..width,
             KeyEvent::from(KeyCode::Char(ALL_KEYS)),
         );
-        lines.push(all_keys_line(width.saturating_sub(1)));
+        let help = single_key_label(Label::char(ALL_KEYS), mode);
+        lines.push(keys_line_of(
+            &help,
+            help.width(),
+            ALL_KEYS_DOES,
+            width.saturating_sub(1),
+        ));
     }
     (lines, spots)
 }
@@ -6208,18 +6272,56 @@ const _: () = {
     }
 };
 
+fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
+    match (label, keys) {
+        (Label::Key(KeyCode::Char(' '), KeyModifiers::NONE), _) => label.to_string(),
+        (
+            Label::Key(KeyCode::Char(_), KeyModifiers::NONE)
+            | Label::Two(_, _)
+            | Label::Chord(_, _),
+            SingleKeyShortcuts::Disabled,
+        ) => "off".to_owned(),
+        (Label::Key(KeyCode::Char(c), KeyModifiers::NONE), SingleKeyShortcuts::Alt) => {
+            let key = ALT_REMAPS
+                .into_iter()
+                .find_map(|(plain, alternate)| (c == plain).then_some(alternate))
+                .unwrap_or(c);
+            format!("Alt {key}")
+        }
+        (Label::Two(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} / Alt {second}")
+        }
+        (Label::Chord(first, second), SingleKeyShortcuts::Alt) => {
+            format!("Alt {first} {second}")
+        }
+        _ => label.to_string(),
+    }
+}
+
 impl AllKeys {
-    fn groups() -> [(&'static str, Vec<KeysRow>); 10] {
-        let named = |keys: &[(Label, &str)]| -> Vec<KeysRow> {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 10] {
+        let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
                 does: (*does).to_owned(),
             };
-            keys.iter().map(row).collect()
+            entries.iter().map(row).collect()
+        };
+        let named_normal = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
+            let row = |(label, does): &(Label, &str)| KeysRow {
+                keys: single_key_label(*label, keys),
+                does: (*does).to_owned(),
+            };
+            entries.iter().map(row).collect()
         };
         let chord_row = |(code, modifiers): actions::Chord, does: &str| KeysRow {
             keys: Label::Key(code, modifiers).to_string(),
             does: does.to_owned(),
+        };
+        let insert_keys = match keys {
+            SingleKeyShortcuts::Enabled => "i / a / Enter",
+            SingleKeyShortcuts::Disabled => "Enter",
+            SingleKeyShortcuts::Alt => "Alt i / Alt a / Enter",
         };
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
         let modes = vec![
@@ -6230,11 +6332,11 @@ impl AllKeys {
             },
             chord_row(actions::LOCK, "Insert / Locked (per view)"),
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Normal on view to Insert (snaps to bottom)".to_owned(),
             },
             KeysRow {
-                keys: "i / a / Enter".to_owned(),
+                keys: insert_keys.to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
             KeysRow {
@@ -6258,7 +6360,7 @@ impl AllKeys {
         let review = named(&REVIEW_KEYS);
         let dashboard = named(&DASHBOARD_KEYS);
         let sidebar = Command::ALL.into_iter().map(|command| KeysRow {
-            keys: command.key().to_string(),
+            keys: single_key_label(Label::char(command.key()), keys),
             does: command.name().to_owned(),
         });
         let mut commands = Vec::new();
@@ -6289,8 +6391,8 @@ impl AllKeys {
         });
         [
             ("Modes", modes),
-            ("Move", named(&MOVES)),
-            ("Sections", named(&SECTION_KEYS)),
+            ("Move", named_normal(&MOVES)),
+            ("Sections", named_normal(&SECTION_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),
@@ -6301,11 +6403,11 @@ impl AllKeys {
         ]
     }
 
-    fn rows(width: usize) -> Vec<Line<'static>> {
+    fn rows(width: usize, keys: SingleKeyShortcuts) -> Vec<Line<'static>> {
         let inner = width.saturating_sub(1);
         let bold = Style::new().add_modifier(Modifier::BOLD);
         let mut rows = Vec::new();
-        for (name, keys) in AllKeys::groups() {
+        for (name, keys) in AllKeys::groups(keys) {
             rows.push(Line::from(vec![Span::raw(" "), Span::styled(name, bold)]));
             let column = keys.iter().map(|row| row.keys.width()).max().unwrap_or(0);
             rows.extend(
@@ -6316,14 +6418,19 @@ impl AllKeys {
         rows
     }
 
-    pub fn scroll(&mut self, by: isize, room: usize) {
+    pub fn scroll(&mut self, by: isize, room: usize, keys: SingleKeyShortcuts) {
         let body = room.saturating_sub(2);
-        let last = AllKeys::rows(0).len().saturating_sub(body);
+        let last = AllKeys::rows(0, keys).len().saturating_sub(body);
         self.first = self.first.min(last).saturating_add_signed(by).min(last);
     }
 
-    pub fn lines(&self, width: usize, room: usize) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
-        let rows = AllKeys::rows(width);
+    pub fn lines(
+        &self,
+        width: usize,
+        room: usize,
+        keys: SingleKeyShortcuts,
+    ) -> (Vec<Line<'static>>, Spots<KeyEvent>) {
+        let rows = AllKeys::rows(width, keys);
         let body = room.saturating_sub(2);
         let first = self.first.min(rows.len().saturating_sub(body));
         let shown = rows.len().min(first + body);
@@ -6964,6 +7071,9 @@ mod tests {
             InteractiveDid::Unread(on, project, view) => {
                 panic!("the menu toggled unread on ({on:?}, {project}, {view})")
             }
+            InteractiveDid::Section(showing) => {
+                panic!("the menu switched to section {showing:?}")
+            }
             InteractiveDid::Closed(done) => panic!("the menu closed, leaving {done:?}"),
         }
     }
@@ -7011,6 +7121,7 @@ mod tests {
             InteractiveDid::Plan(_) => "Plan",
             InteractiveDid::Pulls(_) => "Pulls",
             InteractiveDid::Unread(..) => "Unread",
+            InteractiveDid::Section(_) => "Section",
             InteractiveDid::Closed(_) => "Closed",
         }
     }
@@ -7310,6 +7421,8 @@ mod tests {
 
     #[test]
     fn sidebar_hint_and_top_keys_stay_compact_and_focused_on_navigation() {
+        let sidebar_hint =
+            |width, showing| sidebar_hint(width, showing, SingleKeyShortcuts::Enabled);
         let (hint, spots) = sidebar_hint(40, Showing::Orchestrators);
         let hint = hint.to_string();
         let tab = hint.find("Tab next").unwrap();
@@ -7449,6 +7562,7 @@ mod tests {
             directory("/w/lune"),
             worktree_row_data(),
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         let mut with_open_pr = worktree_row_data();
@@ -10717,6 +10831,7 @@ mod tests {
             project_dir,
             worktree,
             terminal(),
+            Rest::Asleep,
             Origin::Sidebar,
         );
         assert!(!sleeping_ctx.fits(Action::SleepAgent));
@@ -10785,6 +10900,7 @@ mod tests {
                 project_dir,
                 worktree,
                 terminal(),
+                Rest::Asleep,
                 Origin::Sidebar,
             ),
         ];
@@ -10809,7 +10925,12 @@ mod tests {
                     Begun::Menu,
                 );
                 assert!(
-                    matches!(did, InteractiveDid::Closed(_) | InteractiveDid::Unread(..)),
+                    matches!(
+                        did,
+                        InteractiveDid::Closed(_)
+                            | InteractiveDid::Unread(..)
+                            | InteractiveDid::Section(_)
+                    ),
                     "palette action {action:?} in {:?} escaped into a menu box",
                     context.focus()
                 );
@@ -10928,7 +11049,7 @@ mod tests {
 
     #[test]
     fn review_findings_keys_appear_in_space_r_and_all_keys() {
-        let rows = AllKeys::rows(80);
+        let rows = AllKeys::rows(80, SingleKeyShortcuts::Enabled);
         let text: String = rows
             .iter()
             .map(std::string::ToString::to_string)
@@ -11003,7 +11124,7 @@ mod tests {
 
     #[test]
     fn dashboard_keys_appear_in_all_keys() {
-        let text: String = AllKeys::rows(80)
+        let text: String = AllKeys::rows(80, SingleKeyShortcuts::Enabled)
             .iter()
             .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
@@ -11021,6 +11142,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+        assert!(text.contains("Resolve open need"), "{text}");
     }
 
     #[test]
@@ -11091,5 +11213,38 @@ mod tests {
                 .expect("TalkHandsFree entry present");
             assert_eq!(entry.label, expected);
         }
+    }
+
+    #[test]
+    fn all_keys_reflects_single_key_shortcuts_mode() {
+        let rendered = |mode: SingleKeyShortcuts| -> String {
+            AllKeys::rows(80, mode)
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let enabled = rendered(SingleKeyShortcuts::Enabled);
+        assert!(enabled.contains("i / a / Enter"), "{enabled}");
+        assert!(enabled.contains("Flash jump"), "{enabled}");
+
+        let disabled = rendered(SingleKeyShortcuts::Disabled);
+        assert!(!disabled.contains("i / a / Enter"), "{disabled}");
+        assert!(disabled.contains("Enter"), "{disabled}");
+        assert!(disabled.contains("Space"), "{disabled}");
+        assert!(disabled.contains("Tab"), "{disabled}");
+        assert!(disabled.contains("off"), "{disabled}");
+
+        let alt = rendered(SingleKeyShortcuts::Alt);
+        assert!(alt.contains("Alt i / Alt a / Enter"), "{alt}");
+        assert!(alt.contains("Alt q"), "{alt}");
+        assert!(alt.contains("Alt x"), "{alt}");
+        assert!(alt.contains("Alt D"), "{alt}");
+        assert!(alt.contains("Alt s"), "{alt}");
+        assert!(alt.contains("Alt f"), "{alt}");
+        assert!(alt.contains("Alt m"), "{alt}");
+        assert!(alt.contains("Alt 1"), "{alt}");
+        assert!(alt.contains("Alt ?"), "{alt}");
     }
 }

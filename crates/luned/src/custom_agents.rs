@@ -3,10 +3,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
@@ -15,7 +12,6 @@ use serde::Deserialize;
 use toml::Value;
 
 use crate::agent::terminal_or_trouble;
-use crate::core::Command;
 use crate::flows::config::config_path;
 use crate::mux;
 use crate::process::{self, AgentId, AgentPid};
@@ -127,16 +123,15 @@ impl CustomAgentRegistry {
     }
 
     #[must_use]
-    pub fn scan(&self, troubles: &mut Troubles) -> Vec<CustomSeenAgent> {
+    pub(crate) fn scan(
+        &self,
+        scanned: process::Mine<&str>,
+        troubles: &mut Troubles,
+    ) -> Vec<CustomSeenAgent> {
         if self.agents.is_empty() {
             return Vec::new();
         }
-        let targets: Vec<(&str, &str)> = self
-            .agents
-            .values()
-            .map(|spec| (spec.id.as_str(), spec.program.as_str()))
-            .collect();
-        let process::Mine { found, unreadable } = process::mine(&targets);
+        let process::Mine { found, unreadable } = scanned;
         for process::Unreadable {
             id,
             program: custom_id,
@@ -450,38 +445,6 @@ fn read_config_file(path: &Path) -> Result<Option<String>, String> {
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|error| format!("is not valid UTF-8: {error}"))
-}
-
-pub fn follow(
-    core: SyncSender<Command>,
-    registry: Arc<CustomAgentRegistry>,
-    sweep: Duration,
-) -> std::io::Result<()> {
-    assert!(
-        !sweep.is_zero(),
-        "a sweep that takes no time asks the core without a rest"
-    );
-    if registry.is_empty() {
-        return Ok(());
-    }
-    thread::Builder::new()
-        .name("custom-agents".to_owned())
-        .spawn(move || {
-            let mut troubles = Troubles::default();
-            let mut told: Vec<CustomSeenAgent> = Vec::new();
-            loop {
-                let now = registry.scan(&mut troubles);
-                troubles.done();
-                if now != told {
-                    if core.send(Command::CustomAgents(now.clone())).is_err() {
-                        return;
-                    }
-                    told = now;
-                }
-                thread::sleep(sweep);
-            }
-        })?;
-    Ok(())
 }
 
 #[cfg(test)]

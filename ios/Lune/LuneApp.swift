@@ -5,6 +5,7 @@ import UIKit
 @main
 struct LuneApp: App {
     @State private var luned = Luned()
+    @State private var sensory = SensoryBus()
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -15,26 +16,9 @@ struct LuneApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let model = luned.model {
-                    TabView {
-                        Tab("Inbox", systemImage: "tray") {
-                            InboxView(model: model)
-                        }
-                        .badge(model.inbox.filter(\.waits).count)
-                        Tab("Tree", systemImage: "list.bullet.indent") {
-                            TreeView(model: model)
-                        }
-                        Tab("Ask", systemImage: "bubble.left.and.text.bubble.right") {
-                            NavigationStack {
-                                AskView(
-                                    place: AskPlace(machine: nil, target: .talk, title: "Ask"),
-                                    opening: nil
-                                )
-                                .id(luned.reaches.first?.host)
-                            }
-                        }
-                    }
+            ZStack {
+                if luned.hasModel {
+                    MainTabs()
                 } else {
                     NavigationStack {
                         MachineView()
@@ -42,8 +26,11 @@ struct LuneApp: App {
                 }
             }
             .environment(luned)
+            .environment(sensory)
+            .background(SensoryBusHost(bus: sensory))
             .tint(Palette.accent)
             .foregroundStyle(Palette.text, Palette.mute)
+            .symbolRenderingMode(.monochrome)
         }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active {
@@ -51,6 +38,108 @@ struct LuneApp: App {
             } else {
                 luned.unwatch()
             }
+        }
+    }
+}
+
+private struct MainTabs: View {
+    @Environment(Luned.self) private var luned
+    @State private var asking = false
+    @State private var chats = ChatHistory()
+
+    var body: some View {
+        TabView {
+            Tab("Inbox", systemImage: "tray") {
+                root("Inbox") { InboxTab() }
+            }
+            .badge(luned.waitingBadgeCount)
+            Tab("Work", systemImage: "folder") {
+                root("Work") { TreeTab() }
+            }
+            Tab("Flows", systemImage: "arrow.triangle.branch") {
+                root("Flows") { FlowsTab() }
+            }
+            .badge(luned.flowsBadgeCount)
+            Tab("Usage", systemImage: "chart.bar") {
+                root("Usage") { UsageTab() }
+            }
+        }
+        .sheet(isPresented: $asking) {
+            AskSheet(asking: $asking, chats: $chats)
+        }
+    }
+
+    private func root<Content: View>(_ title: String, @ViewBuilder content: () -> Content)
+        -> some View
+    {
+        NavigationStack {
+            content()
+                .navigationTitle(title)
+                .navigationDestination(for: ProjectSeat.self) { ProjectView(seat: $0) }
+                .navigationDestination(for: TerminalKey.self) { AgentView(terminal: $0) }
+                .navigationDestination(for: TerminalPlace.self) { TerminalPage(place: $0) }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Ask", systemImage: "square.and.pencil") { asking = true }
+                    }
+                }
+        }
+    }
+}
+
+private struct InboxTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            InboxView(model: model)
+        }
+    }
+}
+
+private struct TreeTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            TreeView(model: model)
+        }
+    }
+}
+
+private struct FlowsTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            FlowsView(entries: model.flows)
+        }
+    }
+}
+
+private struct UsageTab: View {
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        if let model = luned.model {
+            UsageView(model: model)
+        }
+    }
+}
+
+private struct AskSheet: View {
+    @Environment(Luned.self) private var luned
+    @Binding var asking: Bool
+    @Binding var chats: ChatHistory
+
+    var body: some View {
+        NavigationStack {
+            ChatView(machines: luned.machineNames, chats: $chats)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { asking = false }
+                    }
+                }
         }
     }
 }

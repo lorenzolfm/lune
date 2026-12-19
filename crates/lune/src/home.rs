@@ -8,6 +8,7 @@ use lune_protocol::github::Mergeability;
 use lune_protocol::said::Said;
 use luned::asks::Marked;
 use luned::headless::Harness;
+use luned::keys::SingleKeyShortcuts;
 use luned::work::{self, Issues, Item, Listed, Work};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -121,7 +122,7 @@ pub struct Key {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Insert,
-    Normal,
+    Normal(SingleKeyShortcuts),
     Unfocused,
 }
 
@@ -498,7 +499,14 @@ impl Home {
     fn hints(&self, focus: Focus) -> Vec<(Hint, &'static str)> {
         let mut hints = match focus {
             Focus::Unfocused => Vec::new(),
-            Focus::Normal => vec![(Hint::Char('i'), "Insert"), (Hint::Space, "Menu")],
+            Focus::Normal(shortcuts) => {
+                let insert = match shortcuts {
+                    SingleKeyShortcuts::Enabled => Hint::Char('i'),
+                    SingleKeyShortcuts::Alt => Hint::Alt('i'),
+                    SingleKeyShortcuts::Disabled => Hint::Enter,
+                };
+                vec![(insert, "Insert"), (Hint::Space, "Menu")]
+            }
             Focus::Insert if self.turning() => vec![
                 (Hint::Moves, "Move"),
                 (Hint::Tab, "Mark"),
@@ -1336,7 +1344,12 @@ mod tests {
         home.listed(Ok(listed()), now);
         press(&mut home, KeyCode::Char('x'));
         assert_eq!(
-            shown_with(&mut home, 60, 14, Focus::Normal)[10..],
+            shown_with(
+                &mut home,
+                60,
+                14,
+                Focus::Normal(SingleKeyShortcuts::Enabled)
+            )[10..],
             [
                 "╭─ Ask ─────────────────────────────────────────── w/lune ─╮",
                 "│ › x                                                      │",

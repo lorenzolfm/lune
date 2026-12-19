@@ -71,6 +71,7 @@ pub enum Kind {
     FlowPaused,
     FlowResumed,
     FlowRetried,
+    FlowSwitched,
     FlowTakenOver,
     FlowAborted,
     FlowLanded,
@@ -91,16 +92,18 @@ pub enum Kind {
     NeedsYou,
     NeedsYouDone,
     RestartResumed,
+    TalkQueue,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 26] = [
+    pub const ALL: [Kind; 28] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
         Kind::FlowPaused,
         Kind::FlowResumed,
         Kind::FlowRetried,
+        Kind::FlowSwitched,
         Kind::FlowTakenOver,
         Kind::FlowAborted,
         Kind::FlowLanded,
@@ -121,6 +124,7 @@ impl Kind {
         Kind::NeedsYou,
         Kind::NeedsYouDone,
         Kind::RestartResumed,
+        Kind::TalkQueue,
     ];
 
     #[must_use]
@@ -132,6 +136,7 @@ impl Kind {
             Kind::FlowPaused => "flow_paused",
             Kind::FlowResumed => "flow_resumed",
             Kind::FlowRetried => "flow_retried",
+            Kind::FlowSwitched => "flow_switched",
             Kind::FlowTakenOver => "flow_taken_over",
             Kind::FlowAborted => "flow_aborted",
             Kind::FlowLanded => "flow_landed",
@@ -152,6 +157,7 @@ impl Kind {
             Kind::NeedsYou => "needs_you",
             Kind::NeedsYouDone => "needs_you_done",
             Kind::RestartResumed => "restart_resumed",
+            Kind::TalkQueue => "talk_queue",
         }
     }
 }
