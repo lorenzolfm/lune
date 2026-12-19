@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 use std::time::SystemTime;
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{FlowHarness, Harness};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
 use crate::statusbar;
-use crate::{icons, moonlight};
+use crate::{icons, moonlight, sidebar};
 
 use super::Section;
 use super::model::{
@@ -569,6 +569,7 @@ fn collapsed_summary(view: &BoardView<'_>, section: Section) -> Line<'static> {
                     None => Span::styled(if at == 0 { " " } else { "·" }, mute()),
                 };
                 line.push_span(separator);
+                line.extend(sidebar::harness_next_spans(item.flow.harness_next));
                 line.push_span(Span::styled(
                     format!(" {} {}", item.flow.place.named(), item.flow.step),
                     mute(),
@@ -1210,6 +1211,15 @@ fn build_needs_rows(
         .max()
         .unwrap_or(0);
 
+    let switch_w = slice
+        .iter()
+        .map(|item| match item.kind {
+            NeedsKind::Flow(flow) => switch_cell(flow.harness_next).width(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+
     let full_need = |show_machine: bool, show_kind: bool, why_w: usize| {
         let mut total = if show_kind {
             1 + 2 + kind_w + 2 + name_w
@@ -1226,7 +1236,7 @@ fn build_needs_rows(
         if show_machine && machine_w > 0 {
             total += 2 + machine_w;
         }
-        total
+        total + switch_w
     };
 
     let (show_machine, show_kind, use_wide_why) = if wide {
@@ -1351,11 +1361,17 @@ fn format_needs_row(
             },
         };
     }
+    let NeedsKind::Flow(flow) = item.kind else {
+        return RenderedRow::jumpable(segs, item.kind.jump().cloned());
+    };
+    segs.push(Seg::new(switch_cell(flow.harness_next), mute()));
     let mut row = RenderedRow::jumpable(segs, item.kind.jump().cloned());
-    if let NeedsKind::Flow(flow) = item.kind {
-        row.harness = flow.harness;
-    }
+    row.harness = flow.harness;
     row
+}
+
+fn switch_cell(next: Option<FlowHarness>) -> String {
+    next.map_or_else(String::new, |next| format!("  → {}", next.program()))
 }
 
 fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Vec<RenderedRow> {
@@ -1407,6 +1423,12 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         0
     };
 
+    let switch_w = slice
+        .iter()
+        .map(|item| switch_cell(item.flow.harness_next).width())
+        .max()
+        .unwrap_or(0);
+
     let need_with_machine = name_w
         + 2
         + place_w
@@ -1415,7 +1437,8 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         + 2
         + stage_w
         + if age_w > 0 { 2 + age_w } else { 0 }
-        + if machine_w > 0 { 2 + machine_w } else { 0 };
+        + if machine_w > 0 { 2 + machine_w } else { 0 }
+        + switch_w;
     let show_machine = view.many_machines && need_with_machine <= inner;
 
     let mut out = Vec::with_capacity(shown + usize::from(hidden > 0));
@@ -1448,6 +1471,7 @@ fn build_flow_rows(view: &BoardView<'_>, width: usize, cap: Option<usize>) -> Ve
         if show_machine {
             segs.push(Seg::new(format!("  {}", item.machine), mute()));
         }
+        segs.push(Seg::new(switch_cell(item.flow.harness_next), mute()));
         if item.status == QuietFlowStatus::Queued {
             const QUEUED_LABEL: &str = "queued";
             const DETAIL_SEP_CELLS: usize = 3;

@@ -1952,6 +1952,7 @@ impl Chain {
                 mode: *mode,
             },
             Offer::FlowControl(..)
+            | Offer::FlowControlHarness(..)
             | Offer::Skill(..)
             | Offer::OpenTerminal(..)
             | Offer::NewAgent(_)
@@ -2366,6 +2367,7 @@ enum Offer<'t> {
         mode: FlowMode,
     },
     FlowControl(WorktreeId, FlowControl),
+    FlowControlHarness(WorktreeId, FlowControl),
     Brief(Briefed),
     Shortcut(Shortcut),
     Ask,
@@ -2858,6 +2860,16 @@ impl Context {
                     return None;
                 }
                 Offer::FlowControl(worktree, control)
+            }
+            Action::FlowResumeWithHarness | Action::FlowRetryStepWithHarness => {
+                let (worktree, flow) = self.worktree_flow()?;
+                let control = action
+                    .flow_control_with_harness()
+                    .expect("matched flow control harness actions above");
+                if !flow.is_some_and(|flow| flow.has_control(control)) {
+                    return None;
+                }
+                Offer::FlowControlHarness(worktree, control)
             }
             Action::NewReview => match &self.focus {
                 Focus::View { worktree, view, .. } => {
@@ -3740,6 +3752,7 @@ pub enum Done {
         on: Machine,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<FlowHarness>,
     },
     Said(String),
     Warned(String),
@@ -3965,6 +3978,11 @@ enum InteractiveStage {
         keys: Keys,
         skills: SkillsChain,
     },
+    FlowHarness {
+        keys: Keys,
+        worktree: WorktreeId,
+        control: FlowControl,
+    },
 }
 
 enum MakingStage {
@@ -4086,7 +4104,8 @@ impl InteractiveMenu {
             | InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Typing { .. }
-            | InteractiveStage::Skills { .. } => None,
+            | InteractiveStage::Skills { .. }
+            | InteractiveStage::FlowHarness { .. } => None,
         }
     }
 
@@ -4098,7 +4117,8 @@ impl InteractiveMenu {
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Typing { .. }
-            | InteractiveStage::Skills { .. } => None,
+            | InteractiveStage::Skills { .. }
+            | InteractiveStage::FlowHarness { .. } => None,
         }
     }
 
@@ -4115,7 +4135,8 @@ impl InteractiveMenu {
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
-            | InteractiveStage::PullChoosing { .. } => false,
+            | InteractiveStage::PullChoosing { .. }
+            | InteractiveStage::FlowHarness { .. } => false,
         }
     }
 
@@ -4349,7 +4370,17 @@ impl InteractiveMenu {
                 on: context.machine().clone(),
                 worktree,
                 control,
+                harness: None,
             }),
+            Offer::FlowControlHarness(worktree, control) => stays(
+                InteractiveStage::FlowHarness {
+                    keys,
+                    worktree,
+                    control,
+                },
+                InteractiveWants::Nothing,
+                skills_asked,
+            ),
             Offer::Typed(typing) => stays(
                 InteractiveStage::Typing {
                     keys,
@@ -4609,6 +4640,43 @@ impl InteractiveMenu {
                     skills_asked,
                 ),
             },
+            InteractiveStage::FlowHarness {
+                keys,
+                worktree,
+                control,
+            } => {
+                if closes(key) {
+                    InteractiveDid::Closed(Done::Nothing)
+                } else if bare(key) && key.code == KeyCode::Backspace {
+                    stays(
+                        InteractiveStage::Choosing(keys),
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                } else if bare(key)
+                    && let KeyCode::Char(c) = key.code
+                    && let Some(harness) = FlowHarness::ALL
+                        .into_iter()
+                        .find(|harness| flow_harness_key(*harness) == c)
+                {
+                    InteractiveDid::Closed(Done::ControlFlow {
+                        on: context.machine().clone(),
+                        worktree,
+                        control,
+                        harness: Some(harness),
+                    })
+                } else {
+                    stays(
+                        InteractiveStage::FlowHarness {
+                            keys,
+                            worktree,
+                            control,
+                        },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    )
+                }
+            }
         }
     }
 
@@ -4801,6 +4869,26 @@ impl InteractiveMenu {
                     right,
                     body,
                     keyed(width, &moves),
+                )
+            }
+            InteractiveStage::FlowHarness { control, .. } => {
+                let mut body = Vec::with_capacity(FlowHarness::ALL.len());
+                for (row, harness) in FlowHarness::ALL.into_iter().enumerate() {
+                    let key = flow_harness_key(harness);
+                    let target = harness.harness();
+                    let label = format!("{} {}", icons::harness(target), agents::name(target));
+                    spots.add(
+                        row,
+                        0..width,
+                        Choice::Key(KeyEvent::from(KeyCode::Char(key))),
+                    );
+                    body.push(keys_line_of(&key.to_string(), 1, &label, inner));
+                }
+                (
+                    format!("{} with harness", control.label()),
+                    right,
+                    body,
+                    keyed(width, &[(Hint::Backspace, "Back"), (Hint::Esc, "Close")]),
                 )
             }
         };
@@ -6582,6 +6670,15 @@ fn sub_line(entry: &SubEntry, inner: usize) -> Line<'static> {
     keys_line_of(&key, key.width(), entry.label, inner)
 }
 
+const fn flow_harness_key(harness: FlowHarness) -> char {
+    match harness {
+        FlowHarness::ClaudeCode => 'c',
+        FlowHarness::Pi => 'p',
+        FlowHarness::Antigravity => 'a',
+        FlowHarness::Codex => 'x',
+    }
+}
+
 fn keys_line_of(keys: &str, column: usize, does: &str, inner: usize) -> Line<'static> {
     let room = inner.saturating_sub(column + GAP);
     let pad = column.saturating_sub(keys.width()) + GAP;
@@ -7562,6 +7659,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         flowing.flow = Some(Box::new(FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: label("default"),
             mode: FlowMode::Interactive,
             step: StepAt::of(1, 4).unwrap(),
@@ -10349,6 +10447,7 @@ mod tests {
         let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
         let paused_flow = FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),
@@ -10392,6 +10491,7 @@ mod tests {
                 " l  From link…",
                 " o  Take over",
                 " r  Resume",
+                " R  Resume with harness…",
                 " d  Dismiss notice",
                 " x  Abort",
                 " \u{ec82} claude  <TAB> another agent",
@@ -10404,6 +10504,7 @@ mod tests {
                 on: Machine::Local,
                 worktree: worktree(),
                 control: FlowControl::TakeOver,
+                harness: None,
             }
         );
         let (menu, _) = stays(opened(paused_target, Some('s')));
@@ -10413,8 +10514,80 @@ mod tests {
                 on: Machine::Local,
                 worktree: worktree(),
                 control: FlowControl::DismissNotice,
+                harness: None,
             }
         );
+    }
+
+    #[test]
+    fn flow_control_harness_picker_selects_any_flow_harness_for_resume_and_retry() {
+        let label = |text: &str| lune_domain::flows::FlowLabel::parse("label", text).unwrap();
+        let paused_flow = FlowRow {
+            harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
+            flow_name: label("default"),
+            mode: FlowMode::Unattended,
+            step: StepAt::of(2, 4).unwrap(),
+            stage_label: label("implement"),
+            stage_skills: None,
+            badge: "paused".to_owned(),
+            status: lune_domain::flows::FlowStatus::Paused {
+                reason: lune_domain::flows::PauseReason::StepFailed,
+                taken_over: false,
+                notice_dismissed: false,
+            },
+            detail: Some("out of quota. Retry or resume with another harness".to_owned()),
+            active_view: None,
+            resume_session: None,
+            controls: vec![
+                FlowControl::RetryStep,
+                FlowControl::Resume,
+                FlowControl::Abort,
+            ],
+            step_limits: None,
+            landing: false,
+            since: None,
+        };
+        let mut wt_row = worktree_row_data();
+        wt_row.flow = Some(Box::new(paused_flow));
+        let target = Context::of_worktree(
+            Machine::Local,
+            directory("/w/lune"),
+            wt_row,
+            Origin::Sidebar,
+        );
+
+        let (menu, _) = stays(opened(target.clone(), Some('s')));
+        assert_eq!(
+            closed(menu.key(&char('t'))),
+            Done::ControlFlow {
+                on: Machine::Local,
+                worktree: worktree(),
+                control: FlowControl::RetryStep,
+                harness: None,
+            }
+        );
+
+        for (action_key, control) in [('T', FlowControl::RetryStep), ('R', FlowControl::Resume)] {
+            for (harness_key, expected) in [
+                ('c', FlowHarness::ClaudeCode),
+                ('p', FlowHarness::Pi),
+                ('a', FlowHarness::Antigravity),
+                ('x', FlowHarness::Codex),
+            ] {
+                let (menu, _) = stays(opened(target.clone(), Some('s')));
+                let (picker, _) = stays(menu.key(&char(action_key)));
+                assert_eq!(
+                    closed(picker.key(&char(harness_key))),
+                    Done::ControlFlow {
+                        on: Machine::Local,
+                        worktree: worktree(),
+                        control,
+                        harness: Some(expected),
+                    }
+                );
+            }
+        }
     }
 
     #[test]

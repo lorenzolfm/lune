@@ -378,7 +378,9 @@ actions! {
     FlowAutoRest,
     FlowTakeOver,
     FlowResume,
+    FlowResumeWithHarness,
     FlowRetryStep,
+    FlowRetryStepWithHarness,
     FlowSkipStep,
     FlowPause,
     FlowDismissNotice,
@@ -808,9 +810,21 @@ impl Action {
                 "Resume",
                 &["continue", "unpause", "flow"],
             ),
+            Action::FlowResumeWithHarness => sub(
+                Domain::Ship,
+                'R',
+                "Resume with harness…",
+                &["continue", "unpause", "switch", "agent", "flow"],
+            ),
             Action::FlowRetryStep => {
                 sub(Domain::Ship, 't', "Retry step", &["rerun", "again", "flow"])
             }
+            Action::FlowRetryStepWithHarness => sub(
+                Domain::Ship,
+                'T',
+                "Retry step with harness…",
+                &["rerun", "again", "switch", "agent", "flow"],
+            ),
             Action::FlowSkipStep => {
                 sub(Domain::Ship, 's', "Skip step", &["bypass", "next", "flow"])
             }
@@ -1336,6 +1350,15 @@ impl Action {
             Action::FlowTakeOver => Some(FlowControl::TakeOver),
             Action::FlowDismissNotice => Some(FlowControl::DismissNotice),
             Action::FlowAbort => Some(FlowControl::Abort),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn flow_control_with_harness(self) -> Option<FlowControl> {
+        match self {
+            Action::FlowResumeWithHarness => Some(FlowControl::Resume),
+            Action::FlowRetryStepWithHarness => Some(FlowControl::RetryStep),
             _ => None,
         }
     }

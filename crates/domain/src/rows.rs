@@ -6,7 +6,7 @@ use lune_protocol::said::Said;
 use lune_protocol::shell::Doing;
 use lune_protocol::v1::{self as api, terminal};
 
-use crate::agent::Harness;
+use crate::agent::{FlowHarness, Harness};
 
 use crate::flows::{
     BADGE_BYTES_MAX, FlowControl, FlowLabel, FlowMode, FlowStatus, REASON_BYTES_MAX, ReviewSkills,
@@ -21,6 +21,7 @@ use crate::projects::{Dir, Grouped, ProjectId, ProjectName, Role, Seen, Subfolde
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowRow {
     pub harness: Option<Harness>,
+    pub harness_next: Option<FlowHarness>,
     pub flow_name: FlowLabel,
     pub mode: FlowMode,
     pub step: StepAt,
@@ -111,6 +112,10 @@ impl FlowRow {
         };
         let row = FlowRow {
             harness: Harness::said(Some(said.harness)).ok(),
+            harness_next: said
+                .harness_next
+                .and_then(|next| Harness::said(Some(next)).ok())
+                .and_then(|next| FlowHarness::of(next).ok()),
             flow_name,
             mode,
             step,
@@ -133,6 +138,26 @@ impl FlowRow {
     #[must_use]
     pub fn active_agent(&self) -> Option<(ViewId, Harness)> {
         Some((self.active_view?, self.harness?))
+    }
+
+    #[must_use]
+    pub fn harness_said(&self) -> String {
+        let now = self.harness.map_or("unknown", Harness::program);
+        match self.harness_next {
+            Some(next) => format!("{now} → {} at its next step", next.program()),
+            None => now.to_owned(),
+        }
+    }
+
+    pub fn took_switch(&self, to: FlowHarness) -> Result<(), String> {
+        if self.harness == Some(to.harness()) || self.harness_next == Some(to) {
+            return Ok(());
+        }
+        Err(format!(
+            "luned left the flow on {}; a luned older than harness switching ignores the \
+             switch, so update it",
+            self.harness_said()
+        ))
     }
 
     #[must_use]
@@ -1937,5 +1962,43 @@ mod tests {
             ),
         ];
         assert_eq!(listed(&valid).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn flow_row_maps_harness_next() {
+        let mut summary = api::FlowSummary {
+            worktree: 10,
+            harness: api::Harness::ClaudeCode.into(),
+            harness_next: Some(api::Harness::Codex.into()),
+            flow_name: "pr".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+        let mapped = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(mapped.harness, Some(Harness::ClaudeCode));
+        assert_eq!(mapped.harness_next, Some(FlowHarness::Codex));
+        assert_eq!(mapped.harness_said(), "claude → codex at its next step");
+        assert_eq!(mapped.took_switch(FlowHarness::Codex), Ok(()));
+        assert!(mapped.took_switch(FlowHarness::Pi).is_err());
+
+        summary.harness_next = None;
+        let cleared = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(cleared.harness_next, None);
+        assert_eq!(cleared.harness_said(), "claude");
+        assert_eq!(cleared.took_switch(FlowHarness::ClaudeCode), Ok(()));
+        let ignored = cleared.took_switch(FlowHarness::Codex).unwrap_err();
+        assert!(
+            ignored.starts_with("luned left the flow on claude"),
+            "{ignored}"
+        );
+
+        summary.harness_next = Some(api::Harness::Unspecified.into());
+        let unspecified = FlowRow::of_api(&summary).unwrap();
+        assert_eq!(unspecified.harness_next, None);
     }
 }

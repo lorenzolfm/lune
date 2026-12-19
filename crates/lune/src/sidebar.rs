@@ -3091,6 +3091,7 @@ pub enum Asked {
         on: Machine,
         worktree: WorktreeId,
         control: FlowControl,
+        harness: Option<FlowHarness>,
     },
     Pull {
         menu: MenuId,
@@ -7178,6 +7179,7 @@ impl SidebarState {
                         .unwrap_or_else(|| Place::Worktree(worktree.place.clone()));
                     flows.push(FlowEntry {
                         harness: flow.harness,
+                        harness_next: flow.harness_next,
                         on: machine.clone(),
                         machine: named.clone(),
                         at: worktree.place.clone(),
@@ -10926,10 +10928,12 @@ impl SidebarState {
                 on,
                 worktree,
                 control,
+                harness,
             } => Asked::ControlFlow {
                 on,
                 worktree,
                 control,
+                harness,
             },
             Done::Said(said) => {
                 self.notify(Level::Info, said);
@@ -14966,6 +14970,18 @@ fn watch_line(here: bool, badge: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+pub(crate) fn harness_next_spans(next: Option<FlowHarness>) -> Vec<Span<'static>> {
+    next.map_or_else(Vec::new, |next| {
+        vec![
+            Span::styled("→", Style::new().fg(moonlight::MUTE)),
+            Span::styled(
+                icons::harness(next.harness()),
+                Style::new().fg(moonlight::TEXT),
+            ),
+        ]
+    })
+}
+
 fn flow_line(
     here: bool,
     flow: &FlowRow,
@@ -14981,12 +14997,19 @@ fn flow_line(
     let style = Style::new()
         .fg(moonlight::hue(flow.status.hue()))
         .add_modifier(weight);
-    let room = width.saturating_sub(LABEL + 1);
+    let next = harness_next_spans(flow.harness_next);
+    let next_width: usize = next.iter().map(Span::width).sum();
+    let room = width.saturating_sub(LABEL + 1 + next_width);
     let badge = cut(&flow_line_text(flow), room);
     let (icon, tint) = flow.harness.map_or((icons::FLOW, style), |harness| {
         (icons::harness(harness), Style::new().fg(moonlight::TEXT))
     });
     let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icon, tint);
+    let gap = spans
+        .pop()
+        .expect("a line under a worktree ends its icon with a gap");
+    spans.extend(next);
+    spans.push(gap);
     spans.push(Span::styled(badge, style));
     Line::from(spans)
 }
@@ -22593,6 +22616,7 @@ mod tests {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         let paused = |reason: PauseReason, detail: &str, controls: Vec<FlowControl>| FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: label("default"),
             mode: lune_domain::flows::FlowMode::Unattended,
             step: StepAt::of(1, 4).unwrap(),
@@ -22727,6 +22751,29 @@ mod tests {
         let text = line.spans.last().unwrap();
         assert_eq!(text.style.fg, Some(moonlight::MUTE));
         assert!(!text.style.add_modifier.contains(Modifier::BOLD));
+
+        let switching = FlowRow {
+            harness_next: Some(FlowHarness::Codex),
+            ..quiet
+        };
+        let switching_line = flow_line(false, &switching, 40, SpinnerFrame::REST);
+        let rendered: String = switching_line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(
+            rendered.contains(&format!(
+                "{}→{} ",
+                icons::harness(lune_domain::agent::Harness::ClaudeCode),
+                icons::harness(lune_domain::agent::Harness::Codex)
+            )),
+            "{rendered}"
+        );
+        for width in 0..40 {
+            let drawn = flow_line(false, &switching, width, SpinnerFrame::REST).width();
+            assert!(drawn <= width.max(LABEL + 2), "{drawn} cells in {width}");
+        }
     }
 
     #[test]
@@ -22738,6 +22785,7 @@ mod tests {
             ReviewSkills::single(SkillName::parse("make-illegal-states-unrepresentable").unwrap());
         let taken = FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(3, 5).unwrap(),
@@ -31109,6 +31157,7 @@ mod tests {
         let label = |text: &str| FlowLabel::parse("label", text).unwrap();
         FlowRow {
             harness: Some(lune_domain::agent::Harness::ClaudeCode),
+            harness_next: None,
             flow_name: label("default"),
             mode: FlowMode::Unattended,
             step: StepAt::of(2, 4).unwrap(),

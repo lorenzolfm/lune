@@ -81,9 +81,12 @@ extension Luned {
             on: far, worktree: worktree, interactive: interactive, prompt: prompt)
     }
 
-    func controlFlow(on machine: String, worktree: UInt64, control: FlowControl) async throws {
+    func controlFlow(
+        on machine: String, worktree: UInt64, control: FlowControl, harness: Harness? = nil
+    ) async throws {
         let (core, far) = try route(to: machine)
-        try await core.controlFlow(on: far, worktree: worktree, control: control)
+        try await core.controlFlow(
+            on: far, worktree: worktree, control: control, harness: harness)
     }
 
     func needDone(_ need: Need) async throws {
