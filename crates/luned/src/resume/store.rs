@@ -258,6 +258,17 @@ impl ResumeStore {
     }
 
     #[must_use]
+    pub fn matches_pending(
+        &self,
+        terminal: ViewId,
+        source: RecordSource,
+        record: &ResumeRecord,
+        was_working: bool,
+    ) -> bool {
+        is_same_pending_record(self.get(terminal), source, record, was_working)
+    }
+
+    #[must_use]
     pub fn has_working_pending(&self) -> bool {
         self.records().is_some_and(|records| {
             records
@@ -468,12 +479,21 @@ fn is_same_pending(
     record: &OwnedResumeRecord,
     was_working: bool,
 ) -> bool {
-    let candidate = record.as_record();
+    is_same_pending_record(existing, source, record.as_record(), was_working)
+}
+
+fn is_same_pending_record(
+    existing: Option<&StoredResume>,
+    source: RecordSource,
+    candidate: &ResumeRecord,
+    was_working: bool,
+) -> bool {
     existing.is_some_and(|existing| {
         let kept = existing.record.as_record();
         existing.attempt == ResumeAttempt::Pending
             && existing.source == source
             && existing.was_working == was_working
+            && kept.uid() == candidate.uid()
             && kept.pid() == candidate.pid()
             && kept.proc_start() == candidate.proc_start()
             && kept.argv() == candidate.argv()

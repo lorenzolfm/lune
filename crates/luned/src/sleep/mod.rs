@@ -2,7 +2,7 @@ pub mod config;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
@@ -114,6 +114,16 @@ pub fn can_sleep_manually(observation: &Observation, saw_working: bool) -> Resul
     }
 }
 
+pub const NEGATIVE_SESSION_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct NegativeSessionLookup {
+    key: TerminalKey,
+    agent_pid: AgentPid,
+    session_id: String,
+    projects_mtime: Option<SystemTime>,
+    checked_at: Instant,
+}
+
 struct Tracked {
     key: TerminalKey,
     agent_pid: AgentPid,
@@ -126,11 +136,58 @@ struct Tracked {
 #[derive(Default)]
 pub struct IdleTracker {
     tracked: BTreeMap<TerminalViewId, Tracked>,
+    negative_lookups: BTreeMap<TerminalViewId, NegativeSessionLookup>,
 }
 
 impl IdleTracker {
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.tracked.remove(&terminal);
+        self.negative_lookups.remove(&terminal);
+    }
+
+    #[must_use]
+    pub fn should_scan_saved_session(
+        &self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        pid: AgentPid,
+        session_id: &str,
+        projects_mtime: Option<SystemTime>,
+        now: Instant,
+    ) -> bool {
+        let Some(entry) = self.negative_lookups.get(&terminal) else {
+            return true;
+        };
+        if entry.key != key
+            || entry.agent_pid != pid
+            || entry.session_id != session_id
+            || entry.projects_mtime != projects_mtime
+        {
+            return true;
+        }
+        now.saturating_duration_since(entry.checked_at) >= NEGATIVE_SESSION_COOLDOWN
+    }
+
+    pub fn record_negative_session_lookup(
+        &mut self,
+        terminal: TerminalViewId,
+        key: TerminalKey,
+        pid: AgentPid,
+        session_id: String,
+        projects_mtime: Option<SystemTime>,
+        now: Instant,
+    ) {
+        self.negative_lookups.insert(
+            terminal,
+            NegativeSessionLookup {
+                key,
+                agent_pid: pid,
+                session_id,
+                projects_mtime,
+                checked_at: now,
+            },
+        );
+        assert!(self.negative_lookups.len() <= VIEWS_MAX);
     }
 
     #[must_use]
@@ -165,6 +222,8 @@ impl IdleTracker {
             .collect();
         assert_eq!(seen.len(), observations.len());
         self.tracked.retain(|terminal, _| seen.contains(terminal));
+        self.negative_lookups
+            .retain(|terminal, _| seen.contains(terminal));
 
         let enabled_after = config.enabled_after();
         let mut due = Vec::new();
@@ -181,6 +240,7 @@ impl IdleTracker {
                     eligible_since: None,
                 });
             if entry.key != observation.key || entry.agent_pid != observation.agent_pid {
+                self.negative_lookups.remove(&observation.terminal);
                 *entry = Tracked {
                     key: observation.key,
                     agent_pid: observation.agent_pid,
@@ -195,6 +255,7 @@ impl IdleTracker {
             }
             if observation.has_saved_session {
                 entry.saved_session = true;
+                self.negative_lookups.remove(&observation.terminal);
             }
             if observation.last_input_at != entry.last_input_at {
                 entry.last_input_at = observation.last_input_at;
@@ -218,6 +279,7 @@ impl IdleTracker {
             }
         }
         assert!(self.tracked.len() <= VIEWS_MAX);
+        assert!(self.negative_lookups.len() <= VIEWS_MAX);
         due
     }
 }
@@ -519,5 +581,100 @@ mod tests {
                 .is_empty()
         );
         assert!(!tracker.has_saved_session(tid, next_pid.key, next_pid.agent_pid));
+    }
+
+    #[test]
+    fn negative_session_lookup_throttles_until_cooldown_mtime_or_identity_changes() {
+        let cfg = SleepConfig::Enabled {
+            after: SleepAfter::from_secs(60).unwrap(),
+        };
+        let tid = terminal_id(1);
+        let k1 = key(1);
+        let k2 = key(2);
+        let pid1 = AgentPid::new(42).unwrap();
+        let pid2 = AgentPid::new(43).unwrap();
+        let mtime1 = Some(UNIX_EPOCH + Duration::from_secs(100));
+        let mtime2 = Some(UNIX_EPOCH + Duration::from_secs(101));
+        let t0 = Instant::now();
+        let mut tracker = IdleTracker::default();
+
+        assert!(tracker.should_scan_saved_session(tid, k1, pid1, "sess-1", mtime1, t0));
+        tracker.record_negative_session_lookup(tid, k1, pid1, "sess-1".to_owned(), mtime1, t0);
+
+        assert!(!tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-1",
+            mtime1,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-1",
+            mtime1,
+            t0 + NEGATIVE_SESSION_COOLDOWN.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-1",
+            mtime1,
+            t0 + NEGATIVE_SESSION_COOLDOWN
+        ));
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-1",
+            mtime2,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-2",
+            mtime1,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k2,
+            pid1,
+            "sess-1",
+            mtime1,
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid2,
+            "sess-1",
+            mtime1,
+            t0 + Duration::from_secs(2)
+        ));
+
+        let found = Observation {
+            status: Some(ActiveStatus::Idle),
+            has_saved_session: true,
+            ..obs(tid, Harness::ClaudeCode)
+        };
+        let _ = tracker.check(
+            &cfg,
+            std::slice::from_ref(&found),
+            t0 + Duration::from_secs(4),
+        );
+        assert!(tracker.should_scan_saved_session(
+            tid,
+            k1,
+            pid1,
+            "sess-1",
+            mtime1,
+            t0 + Duration::from_secs(4)
+        ));
     }
 }

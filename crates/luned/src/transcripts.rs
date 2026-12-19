@@ -895,6 +895,31 @@ pub const PROJECT_DIRS_MAX: usize = 4096;
 const _: () = assert!(PROJECT_DIRS_MAX > 0);
 
 #[must_use]
+pub fn claude_project_dir_name(cwd: &str) -> String {
+    cwd.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn find_in_expected_dir(projects: &Path, cwd: &str, id: &SessionId) -> Option<PathBuf> {
+    if cwd.is_empty() {
+        return None;
+    }
+    let dir_name = claude_project_dir_name(cwd);
+    let path = projects
+        .join(dir_name)
+        .join(format!("{}.jsonl", id.as_str()));
+    path.is_file().then_some(path)
+}
+
+#[must_use]
 pub fn claude_project_dirs(projects: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(projects)
         .into_iter()
