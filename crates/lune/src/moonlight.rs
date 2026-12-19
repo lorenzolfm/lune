@@ -178,7 +178,7 @@ const fn tokens(theme: Theme, tints: Tints) -> [Rgb; TOKENS_LEN] {
 
 const TOKENS: [Rgb; TOKENS_LEN] = tokens(moonlight::DARK, DARK_TINTS);
 
-const REVERSED_GROUNDS: [Rgb; 13] = [
+const REVERSED_GROUNDS: [Rgb; 12] = [
     moonlight::LIFTED,
     moonlight::TEXT,
     moonlight::RED,
@@ -189,7 +189,6 @@ const REVERSED_GROUNDS: [Rgb; 13] = [
     moonlight::CYAN,
     moonlight::PEACH,
     moonlight::MUTE,
-    DARK_TINTS.cursor,
     DARK_TINTS.selected,
     DARK_TINTS.found,
 ];
@@ -295,10 +294,13 @@ impl Look {
                     None => colour,
                 };
                 for cell in &mut buffer.content {
-                    let reversed =
-                        token_of(cell.bg).is_some_and(|at| REVERSED_GROUNDS.contains(&TOKENS[at]));
-                    if reversed {
-                        cell.modifier.insert(Modifier::REVERSED);
+                    if let Some(at) = token_of(cell.bg) {
+                        let ground = TOKENS[at];
+                        if ground.same(DARK_TINTS.cursor) {
+                            cell.modifier.insert(Modifier::BOLD | Modifier::UNDERLINED);
+                        } else if REVERSED_GROUNDS.contains(&ground) {
+                            cell.modifier.insert(Modifier::REVERSED);
+                        }
                     }
                     cell.fg = reset(cell.fg);
                     cell.bg = reset(cell.bg);
@@ -543,6 +545,34 @@ mod tests {
         let boxed = &buffer[(0, 0)];
         assert_eq!((boxed.fg, boxed.bg), (Color::Reset, Color::Reset));
         assert!(!boxed.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn colourless_distinguishes_cursor_from_selected_modifiers() {
+        let mut cursor_buf = painted(Style::new().fg(TEXT).bg(CURSOR));
+        Look::Colourless.recolour(&mut cursor_buf);
+        let cursor_cell = &cursor_buf[(0, 0)];
+        assert_eq!(
+            (cursor_cell.fg, cursor_cell.bg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(
+            cursor_cell
+                .modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        assert!(!cursor_cell.modifier.contains(Modifier::REVERSED));
+
+        let mut selected_buf = painted(Style::new().fg(TEXT).bg(SELECTED));
+        Look::Colourless.recolour(&mut selected_buf);
+        let selected_cell = &selected_buf[(0, 0)];
+        assert_eq!(
+            (selected_cell.fg, selected_cell.bg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(selected_cell.modifier.contains(Modifier::REVERSED));
+        assert!(!selected_cell.modifier.contains(Modifier::UNDERLINED));
+        assert_ne!(cursor_cell.modifier, selected_cell.modifier);
     }
 
     #[test]

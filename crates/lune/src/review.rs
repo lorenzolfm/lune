@@ -3213,7 +3213,9 @@ fn draw_unified_single_row(
     let Some(row) = viewer.unified().rows.get(row_index) else {
         return;
     };
-    let prefix_width = LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
+    let row_mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
+    let show_mark = area.width >= 10;
+    let prefix_width = u16::from(show_mark) + LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
     let (old_text, new_text, marker, marker_fg, base_bg, emphasis_bg, text, syntax, emphasis) =
         match row {
             UnifiedRow::FileHeader { file } => {
@@ -3312,7 +3314,19 @@ fn draw_unified_single_row(
             Style::new().bg(base_bg),
         );
     }
-    let gutter = Line::from(vec![
+    let mut gutter_spans = Vec::with_capacity(7);
+    if show_mark {
+        let mark_style = if row_mark.is_active() {
+            Style::new()
+                .fg(ACCENT)
+                .bg(base_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(moonlight::MUTE).bg(base_bg)
+        };
+        gutter_spans.push(Span::styled(row_mark.glyph(), mark_style));
+    }
+    gutter_spans.extend([
         Span::styled(old_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
         Span::styled(" ", Style::new().bg(base_bg)),
         Span::styled(new_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
@@ -3326,6 +3340,7 @@ fn draw_unified_single_row(
         ),
         Span::styled(" ", Style::new().bg(base_bg)),
     ]);
+    let gutter = Line::from(gutter_spans);
     buffer.set_line(area.x, y, &gutter, area.width.min(prefix_width));
     if area.width <= prefix_width {
         return;
@@ -3720,6 +3735,7 @@ fn draw_line_number_and_bg(
     number_fg: Color,
     line_number: Option<u32>,
     is_cursor: bool,
+    is_selected: bool,
 ) {
     if base_bg != Color::Reset {
         fill_row(buffer, code_rect, Style::new().bg(base_bg));
@@ -3729,19 +3745,60 @@ fn draw_line_number_and_bg(
             Style::new().bg(base_bg),
         );
     }
+    let mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
+    let show_mark = code_rect.width >= 10 && mark.is_active();
     if let Some(number) = line_number {
-        let number_text = format_line_number(number);
         let mut style = Style::new().fg(number_fg).bg(base_bg);
         if is_cursor {
             style = style.add_modifier(Modifier::BOLD);
         }
+        if show_mark {
+            let number_cols = usize::from(LINE_NUMBER_COLS.saturating_sub(1));
+            let number_text = format_line_number_cols(number, number_cols);
+            buffer.set_stringn(
+                number_x,
+                code_rect.y,
+                mark.glyph(),
+                1,
+                Style::new()
+                    .fg(ACCENT)
+                    .bg(base_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+            buffer.set_stringn(number_x + 1, code_rect.y, &number_text, number_cols, style);
+        } else {
+            let number_text = format_line_number(number);
+            buffer.set_stringn(
+                number_x,
+                code_rect.y,
+                &number_text,
+                usize::from(LINE_NUMBER_COLS),
+                style,
+            );
+        }
+    } else if show_mark {
         buffer.set_stringn(
             number_x,
             code_rect.y,
-            &number_text,
-            usize::from(LINE_NUMBER_COLS),
-            style,
+            mark.glyph(),
+            1,
+            Style::new()
+                .fg(ACCENT)
+                .bg(base_bg)
+                .add_modifier(Modifier::BOLD),
         );
+    }
+}
+
+fn format_line_number_cols(number: u32, cols: usize) -> String {
+    let limit = 10u32.saturating_pow(u32::try_from(cols).unwrap_or(u32::MAX));
+    if number < limit {
+        format!("{number:>cols$}")
+    } else {
+        let tail_cols = cols.saturating_sub(1);
+        let modulus = 10u32.saturating_pow(u32::try_from(tail_cols).unwrap_or(u32::MAX));
+        let tail = number % modulus.max(1);
+        format!("…{tail:0tail_cols$}")
     }
 }
 
@@ -3780,6 +3837,7 @@ fn draw_left_row(
                 moonlight::RED,
                 Some(*line),
                 is_cursor,
+                is_selected,
             );
             let entry = at.get(viewer.patch());
             draw_styled_code(
@@ -3803,6 +3861,7 @@ fn draw_left_row(
                 moonlight::MUTE,
                 Some(*line),
                 is_cursor,
+                is_selected,
             );
             let entry = at.get(viewer.patch());
             draw_styled_code(
@@ -3826,6 +3885,7 @@ fn draw_left_row(
                 moonlight::CYAN,
                 None,
                 is_cursor,
+                is_selected,
             );
             let shown = sidebar::cut(text, usize::from(code_rect.width));
             buffer.set_stringn(
@@ -3860,6 +3920,7 @@ fn draw_right_row(
                 moonlight::GREEN,
                 Some(*line),
                 is_cursor,
+                is_selected,
             );
             let entry = at.get(viewer.patch());
             draw_styled_code(
@@ -3883,6 +3944,7 @@ fn draw_right_row(
                 moonlight::MUTE,
                 Some(*line),
                 is_cursor,
+                is_selected,
             );
             let entry = at.get(viewer.patch());
             draw_styled_code(
@@ -3906,6 +3968,7 @@ fn draw_right_row(
                 moonlight::CYAN,
                 None,
                 is_cursor,
+                is_selected,
             );
             let shown = sidebar::cut(text, usize::from(code_rect.width));
             buffer.set_stringn(
@@ -5906,5 +5969,199 @@ diff --git a/src/lib.rs b/src/lib.rs
         let plain_columns = SplitColumns::of(plain_diff_area);
         let plain_y = plain_diff_area.y + u16::try_from(plain_pair_offset).unwrap();
         assert_eq!(plain_buf2[(plain_columns.gutter_x, plain_y)].symbol(), "Y");
+    }
+
+    #[test]
+    fn diff_rows_render_gutter_markers_in_unified_and_split_modes_under_colourless() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " fn demo() {\n",
+            "-    old();\n",
+            "+    new();\n",
+            " }\n",
+        );
+        let viewer = Viewer::new(
+            loaded_diff(patch).patch.clone(),
+            "base".to_owned(),
+            "head".to_owned(),
+        );
+
+        let deleted_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Deleted { .. }))
+            .expect("deleted unified row");
+        let added_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Added { .. }))
+            .expect("added unified row");
+        let context_idx = viewer
+            .unified()
+            .rows
+            .iter()
+            .position(|row| matches!(row, UnifiedRow::Context { .. }))
+            .expect("context unified row");
+
+        let wide = Rect::new(0, 0, 60, 4);
+        let mut unified_buf = Buffer::empty(wide);
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            0,
+            &viewer,
+            deleted_idx,
+            true,
+            false,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            1,
+            &viewer,
+            added_idx,
+            true,
+            false,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            2,
+            &viewer,
+            context_idx,
+            false,
+            true,
+            None,
+        );
+        draw_unified_single_row(
+            &mut unified_buf,
+            wide,
+            3,
+            &viewer,
+            context_idx,
+            true,
+            true,
+            None,
+        );
+
+        assert_eq!(unified_buf[(0, 0)].symbol(), "▸");
+        assert_eq!(unified_buf[(0, 0)].bg, DEL_BG);
+        assert_eq!(unified_buf[(0, 1)].symbol(), "▸");
+        assert_eq!(unified_buf[(0, 1)].bg, ADD_BG);
+        assert_eq!(unified_buf[(0, 2)].symbol(), "│");
+        assert_eq!(unified_buf[(0, 2)].bg, SELECT_BG);
+        assert_eq!(unified_buf[(0, 3)].symbol(), "◆");
+        assert_eq!(unified_buf[(0, 3)].bg, SELECT_BG);
+
+        moonlight::Look::Colourless.recolour(&mut unified_buf);
+        assert_eq!(unified_buf[(0, 0)].symbol(), "▸");
+        assert_eq!(unified_buf[(0, 1)].symbol(), "▸");
+        assert_eq!(unified_buf[(0, 2)].symbol(), "│");
+        assert_eq!(unified_buf[(0, 3)].symbol(), "◆");
+        assert!(unified_buf[(0, 2)].modifier.contains(Modifier::REVERSED));
+
+        let narrow = Rect::new(0, 0, 9, 1);
+        let mut narrow_buf = Buffer::empty(narrow);
+        draw_unified_single_row(
+            &mut narrow_buf,
+            narrow,
+            0,
+            &viewer,
+            deleted_idx,
+            true,
+            false,
+            None,
+        );
+        assert_ne!(narrow_buf[(0, 0)].symbol(), "▸");
+
+        let split_area = Rect::new(0, 0, 80, 3);
+        let columns = SplitColumns::of(split_area);
+        let pair_idx = viewer
+            .split()
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    SplitLine::Pair(pair)
+                        if matches!(pair.left(), Some(LeftRow::Deleted { .. }))
+                            && matches!(pair.right(), Some(RightRow::Added { .. }))
+                )
+            })
+            .expect("split deleted/added pair row");
+        let mut split_buf = Buffer::empty(split_area);
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            0,
+            &viewer,
+            pair_idx,
+            true,
+            false,
+            None,
+            None,
+        );
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            1,
+            &viewer,
+            pair_idx,
+            false,
+            true,
+            None,
+            None,
+        );
+        draw_split_single_row(
+            &mut split_buf,
+            split_area,
+            columns,
+            2,
+            &viewer,
+            pair_idx,
+            true,
+            true,
+            None,
+            None,
+        );
+        assert_eq!(split_buf[(columns.old_number_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.new_number_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.old_number_x, 0)].bg, DEL_BG);
+        assert_eq!(split_buf[(columns.new_number_x, 0)].bg, ADD_BG);
+        assert_eq!(split_buf[(columns.old_number_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.new_number_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.old_number_x, 2)].symbol(), "◆");
+        assert_eq!(split_buf[(columns.new_number_x, 2)].symbol(), "◆");
+
+        moonlight::Look::Colourless.recolour(&mut split_buf);
+        assert_eq!(split_buf[(columns.old_number_x, 0)].symbol(), "▸");
+        assert_eq!(split_buf[(columns.old_number_x, 1)].symbol(), "│");
+        assert_eq!(split_buf[(columns.old_number_x, 2)].symbol(), "◆");
+
+        let tight_split = Rect::new(0, 0, SPLIT_HARD_MIN_WIDTH, 1);
+        let tight_cols = SplitColumns::of(tight_split);
+        let mut tight_buf = Buffer::empty(tight_split);
+        draw_split_single_row(
+            &mut tight_buf,
+            tight_split,
+            tight_cols,
+            0,
+            &viewer,
+            pair_idx,
+            true,
+            false,
+            None,
+            None,
+        );
+        assert_ne!(tight_buf[(tight_cols.old_number_x, 0)].symbol(), "▸");
     }
 }
