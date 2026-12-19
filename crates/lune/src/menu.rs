@@ -45,7 +45,7 @@ use crate::prune;
 use crate::pull::{At, Found, Kind, Linear, Link, PageLink, Readied, Ready, Wanted, Work};
 use crate::rebase;
 use crate::review::{ReviewCommand, ReviewFindingsContext};
-use crate::sections::{Section, Showing};
+use crate::sections::{CLEAR_LEFT_ORDERS, Section, Showing};
 #[cfg(test)]
 use crate::sidebar::ViewPlace;
 use crate::sidebar::{
@@ -245,6 +245,15 @@ pub(crate) const SECTION_KEYS: [(Label, &str); 8] = [
     (Label::char(Section::Orchestrators.key()), "Orchestrators"),
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
+];
+
+pub(crate) const OVERNIGHT_KEYS: [(Label, &str); 3] = [
+    (Label::code(KeyCode::Delete), "Remove order (Flows)"),
+    (Label::code(KeyCode::Backspace), "Remove order (Flows)"),
+    (
+        Label::char(CLEAR_LEFT_ORDERS),
+        "Clear orders that need you (Flows)",
+    ),
 ];
 
 pub(crate) const MENU_MOVES: [(Label, &str); 3] = [
@@ -6350,7 +6359,7 @@ fn single_key_label(label: Label, keys: SingleKeyShortcuts) -> String {
 }
 
 impl AllKeys {
-    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 10] {
+    fn groups(keys: SingleKeyShortcuts) -> [(&'static str, Vec<KeysRow>); 11] {
         let named = |entries: &[(Label, &str)]| -> Vec<KeysRow> {
             let row = |(label, does): &(Label, &str)| KeysRow {
                 keys: label.to_string(),
@@ -6444,6 +6453,7 @@ impl AllKeys {
             ("Modes", modes),
             ("Move", named_normal(&MOVES)),
             ("Sections", named_normal(&SECTION_KEYS)),
+            ("Overnight queue", named_normal(&OVERNIGHT_KEYS)),
             ("Sidebar", sidebar.collect()),
             ("Visual", visual),
             ("Review", review),

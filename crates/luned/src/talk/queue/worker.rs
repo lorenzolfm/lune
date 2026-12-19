@@ -258,20 +258,7 @@ impl Worker {
         };
         let agents =
             core::ask(&self.core, core::Command::List).ok_or("luned cannot read agents")?;
-        let live_claude: Vec<_> = agents
-            .agents
-            .iter()
-            .filter(|agent| agent.runs_in() == crate::api::Harness::ClaudeCode)
-            .filter_map(|agent| {
-                lune_protocol::telemetry::AgentUsage::of_api(
-                    agent.telemetry.as_ref()?.usage.as_ref()?,
-                )
-            })
-            .collect();
-        if !live_claude.is_empty() {
-            budget::save_claude_usage(&live_claude);
-        }
-        let cached_claude = budget::load_claude_usage();
+        let cached_claude = budget::ClaudeUsageCache::read();
         let checked = Instant::now();
         let choice = budget::pick(
             limits,
@@ -450,7 +437,7 @@ mod tests {
         let config = parse_toml(
             "[talk]\nqueue_from='21:00'\nqueue_until='06:30'\nqueue_free_gib=45\nqueue_min_percent=30\n",
         );
-        assert_eq!(config.warnings, Vec::<String>::new());
+        assert_eq!(config.warnings().count(), 0);
         let limits = config.queue;
         assert_eq!(limits.free_gib, 45);
         assert_eq!(limits.min_percent, 30);
@@ -467,10 +454,8 @@ mod tests {
             "queue_min_percent=101",
             "queue_free_gib=-1",
         ] {
-            assert!(
-                !parse_toml(&format!("[talk]\n{bad}")).warnings.is_empty(),
-                "{bad}"
-            );
+            let config = parse_toml(&format!("[talk]\n{bad}"));
+            assert_eq!(config.queue_warnings.len(), 1, "{bad}");
         }
     }
 

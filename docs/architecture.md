@@ -190,7 +190,11 @@ Ask Talk to “ship #1154 and #1155 tonight” and name the repository. Talk
 runs `lune talk queue add --repo /absolute/path/to/main 1154 1155` against a
 GitHub clone managed by wt. The queue belongs to the local machine. Inspect
 it with `lune talk queue` or cancel a pending order with
-`lune talk queue remove https://github.com/owner/repo/issues/1154`.
+`lune talk queue remove https://github.com/owner/repo/issues/1154`. Clear every
+order that needs you with `lune talk queue prune`. Flows in lune and on the
+phone list the queue too, and there `Delete` removes the order the cursor is on
+and `P` clears the ones that need you. The phone lists, removes and clears
+orders over the tailnet, but can't add one.
 
 To change when Talk starts work or how much capacity it reserves, override
 these defaults in `config.toml`.

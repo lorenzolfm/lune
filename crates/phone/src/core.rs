@@ -26,8 +26,7 @@ use crate::model::{Flow, FlowControl, Harness, Telling, TerminalKey, flow_of};
 use crate::terminal::{SizeHold, TerminalSize, TerminalView};
 use crate::unanswered::{Explained, Refusals, Unanswered};
 use crate::verbs::{
-    Answer, Heard, Landed, Listed, Marked, OvernightQueue, OvernightQueuePruneResult, Screen, Step,
-    TalkBrief, Waiting,
+    Answer, Heard, Landed, Listed, Marked, OvernightQueue, Screen, Step, TalkBrief, Waiting,
 };
 use crate::waits::{self, NonZeroDuration, positive};
 
@@ -607,7 +606,7 @@ impl Core {
     pub async fn list_overnight_queue(
         &self,
         on: Option<String>,
-    ) -> Result<OvernightQueue, Unanswered> {
+    ) -> Result<Option<OvernightQueue>, Unanswered> {
         let rpc = self.rpc.clone();
         let request = api::ListOvernightQueueRequest { on: self::on(on) };
         self.on_runtime(async move {
@@ -616,7 +615,7 @@ impl Core {
                     daemon.list_overnight_queue(request).await
                 })
                 .await?;
-            Ok(said.map_or_else(OvernightQueue::default, OvernightQueue::of))
+            said.map(|said| OvernightQueue::of(Some(said))).transpose()
         })
         .await
     }
@@ -637,9 +636,7 @@ impl Core {
                     daemon.remove_overnight_queue(request).await
                 })
                 .await?;
-            Ok(said
-                .queue
-                .map_or_else(OvernightQueue::default, OvernightQueue::of))
+            OvernightQueue::of(said.queue)
         })
         .await
     }
@@ -647,7 +644,7 @@ impl Core {
     pub async fn prune_overnight_queue(
         &self,
         on: Option<String>,
-    ) -> Result<OvernightQueuePruneResult, Unanswered> {
+    ) -> Result<OvernightQueue, Unanswered> {
         let rpc = self.rpc.clone();
         let request = api::PruneOvernightQueueRequest { on: self::on(on) };
         self.on_runtime(async move {
@@ -656,12 +653,7 @@ impl Core {
                     daemon.prune_overnight_queue(request).await
                 })
                 .await?;
-            Ok(OvernightQueuePruneResult {
-                pruned: said.pruned,
-                queue: said
-                    .queue
-                    .map_or_else(OvernightQueue::default, OvernightQueue::of),
-            })
+            OvernightQueue::of(said.queue)
         })
         .await
     }

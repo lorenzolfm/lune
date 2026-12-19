@@ -2526,22 +2526,16 @@ message DumpTerminalResponse {
   lune.mux.v1.Size size = 2;
 }
 
-enum OvernightOrderState {
-  OVERNIGHT_ORDER_STATE_UNSPECIFIED = 0;
-  OVERNIGHT_ORDER_STATE_QUEUED = 1;
-  OVERNIGHT_ORDER_STATE_HELD = 2;
-  OVERNIGHT_ORDER_STATE_STARTING = 3;
-  OVERNIGHT_ORDER_STATE_LEFT = 4;
-}
-
 message OvernightOrder {
   string repo = 1;
   string issue_url = 2;
-  string repository = 3;
-  uint32 issue_number = 4;
-  string night = 5;
-  OvernightOrderState state = 6;
-  optional string detail = 7;
+  string night = 3;
+  oneof state {
+    google.protobuf.Empty queued = 4;
+    string held = 5;
+    google.protobuf.Empty starting = 6;
+    string left = 7;
+  }
 }
 
 message OvernightQueueLimits {
@@ -2558,8 +2552,10 @@ message ListOvernightQueueRequest {
 
 message ListOvernightQueueResponse {
   repeated OvernightOrder orders = 1;
-  optional OvernightQueueLimits limits = 2;
-  optional string stopped = 3;
+  oneof admission {
+    OvernightQueueLimits limits = 2;
+    string stopped = 3;
+  }
   repeated string notices = 4;
 }
 

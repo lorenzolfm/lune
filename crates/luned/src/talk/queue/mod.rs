@@ -20,7 +20,7 @@ use super::tz::{self, LocalDate, LocalDateTime};
 use crate::journal::{self, Kind, Noted};
 use crate::{git, links, projects};
 
-pub(crate) use budget::save_claude_usage;
+pub(crate) use budget::ClaudeUsageCache;
 pub use worker::Admission;
 pub(crate) use worker::follow;
 
@@ -49,9 +49,7 @@ pub struct OvernightOrderInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OvernightQueueSnapshot {
     pub orders: Vec<OvernightOrderInfo>,
-    pub limits: Option<QueueLimits>,
-    pub per_build_gib: u32,
-    pub stopped: Option<String>,
+    pub limits: Result<QueueLimits, String>,
     pub notices: Vec<String>,
 }
 
@@ -136,14 +134,7 @@ fn limits_from(config: &config::TalkConfig) -> Result<QueueLimits, String> {
 }
 
 fn limits() -> Result<QueueLimits, String> {
-    let config = config::load();
-    limits_from(&config)
-}
-
-fn limits_and_notices() -> (Result<QueueLimits, String>, Vec<String>) {
-    let config = config::load();
-    let limits = limits_from(&config);
-    (limits, config.general_warnings)
+    limits_from(&config::load())
 }
 
 fn night(now: LocalDateTime, limits: QueueLimits) -> LocalDate {
@@ -175,49 +166,41 @@ fn origin(repo: &Dir) -> Result<NameWithOwner, String> {
         .ok_or_else(|| format!("{repo} needs a github.com origin"))
 }
 
-fn parse_main_worktree(porcelain: &str) -> Option<String> {
-    let mut first = None;
-    let mut preferred = None;
-    let mut current_path: Option<&str> = None;
-    let mut current_bare = false;
-    let mut current_branch: Option<&str> = None;
-    let mut finish = |path: &mut Option<&str>, bare: &mut bool, branch: &mut Option<&str>| {
-        if let Some(found) = path.take()
-            && !*bare
-        {
-            if first.is_none() {
-                first = Some(found.to_owned());
-            }
-            if preferred.is_none()
-                && matches!(
-                    branch.as_deref(),
-                    Some("refs/heads/main" | "refs/heads/master")
-                )
-            {
-                preferred = Some(found.to_owned());
-            }
-        }
-        *bare = false;
-        *branch = None;
-    };
-    for field in porcelain.split('\0') {
-        if field.is_empty() {
-            finish(&mut current_path, &mut current_bare, &mut current_branch);
-        } else if let Some(path) = field.strip_prefix("worktree ") {
-            current_path = Some(path);
-        } else if field == "bare" {
-            current_bare = true;
-        } else if let Some(branch) = field.strip_prefix("branch ") {
-            current_branch = Some(branch);
-        }
+fn parse_main_worktree(porcelain: &str) -> Option<&str> {
+    let mut worktrees = porcelain
+        .split("\0\0")
+        .map(|entry| entry.split('\0'))
+        .filter_map(|fields| {
+            let path = fields
+                .clone()
+                .find_map(|field| field.strip_prefix("worktree "))?;
+            Some((path, fields))
+        });
+    let (main, mut fields) = worktrees.next()?;
+    if !fields.any(|field| field == "bare") {
+        return Some(main);
     }
-    finish(&mut current_path, &mut current_bare, &mut current_branch);
-    preferred.or(first)
+    let mut first = None;
+    for (path, mut fields) in worktrees {
+        if fields
+            .clone()
+            .any(|field| field.split(' ').next() == Some("prunable"))
+        {
+            continue;
+        }
+        if fields
+            .any(|field| matches!(field, "branch refs/heads/main" | "branch refs/heads/master"))
+        {
+            return Some(path);
+        }
+        first = first.or(Some(path));
+    }
+    first
 }
 
 fn main_worktree_in(dir: &Dir) -> Result<Dir, String> {
     let top = git::says(dir, "rev-parse", &["--show-toplevel"], &[] as &[&str])
-        .map_err(|_| "not inside a Git repository; pass --repo <WORKTREE>".to_owned())?;
+        .map_err(|_| format!("{dir} is not inside a Git repository"))?;
     let top = top.trim_end_matches(['\r', '\n']);
     let top = projects::found(top)?;
     if let Ok(listed) = git::says(
@@ -226,25 +209,20 @@ fn main_worktree_in(dir: &Dir) -> Result<Dir, String> {
         &["list", "--porcelain", "-z"],
         &[] as &[&str],
     ) && let Some(main) = parse_main_worktree(&listed)
-        && let Ok(found) = projects::found(&main)
+        && let Ok(found) = projects::found(main)
     {
         return Ok(found);
     }
     Ok(top)
 }
 
-pub fn resolve_repo(repo: Option<&str>) -> Result<Dir, String> {
-    if let Some(path) = repo {
-        projects::found(path)
-    } else {
-        let cwd = std::env::current_dir()
-            .map_err(|error| format!("cannot read current directory: {error}"))?;
-        let cwd = cwd
-            .to_str()
-            .ok_or_else(|| format!("{} is not UTF-8", cwd.display()))?;
-        let dir = projects::found(cwd)?;
-        main_worktree_in(&dir)
-    }
+fn current_repo() -> Result<Dir, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot read current directory: {error}"))?;
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| format!("{} is not UTF-8", cwd.display()))?;
+    main_worktree_in(&projects::found(cwd)?)
 }
 
 fn read(root: &Path) -> Result<Vec<Order>, String> {
@@ -314,7 +292,7 @@ fn add_in(
             let issue = GitHubIssuePage::on_github(remote.clone(), IssueNumber::new(number));
             if let Some(index) = orders.iter().position(|o| o.issue == issue) {
                 if !matches!(orders[index].state, State::Left(_)) {
-                    if !skipped.contains(&issue) {
+                    if !added.contains(&issue) && !skipped.contains(&issue) {
                         skipped.push(issue);
                     }
                     continue;
@@ -353,25 +331,34 @@ pub fn add_orders(repo: &str, numbers: &[NonZeroU32]) -> Result<AddOutcome, Stri
     Ok(outcome)
 }
 
+fn numbered(issues: &[GitHubIssuePage]) -> String {
+    let numbers: Vec<String> = issues
+        .iter()
+        .map(|issue| format!("#{}", issue.number().get()))
+        .collect();
+    numbers.join(", ")
+}
+
 pub fn add(repo: Option<&str>, numbers: &[NonZeroU32]) -> Result<String, String> {
-    let repo = resolve_repo(repo)?;
-    let outcome = add_orders(repo.as_str(), numbers)?;
+    let current;
+    let repo = if let Some(repo) = repo {
+        repo
+    } else {
+        current = current_repo().map_err(|why| format!("{why}; pass --repo <WORKTREE>"))?;
+        current.as_str()
+    };
+    let outcome = add_orders(repo, numbers)?;
     let mut prefix = String::new();
     if !outcome.added.is_empty() {
-        let issues: Vec<String> = outcome
-            .added
-            .iter()
-            .map(|issue| format!("#{}", issue.number().get()))
-            .collect();
-        let _ = writeln!(prefix, "Queued: {}", issues.join(", "));
+        writeln!(prefix, "Queued: {}", numbered(&outcome.added)).expect("writing a String");
     }
     if !outcome.skipped.is_empty() {
-        let issues: Vec<String> = outcome
-            .skipped
-            .iter()
-            .map(|issue| format!("#{}", issue.number().get()))
-            .collect();
-        let _ = writeln!(prefix, "Already queued (skipped): {}", issues.join(", "));
+        writeln!(
+            prefix,
+            "Already queued (skipped): {}",
+            numbered(&outcome.skipped)
+        )
+        .expect("writing a String");
     }
     let listed = list()?;
     Ok(format!("{prefix}{listed}"))
@@ -385,8 +372,9 @@ fn parse_target(
     let number_part = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if let Ok(number) = number_part.parse::<NonZeroU32>() {
         let remote = default_origin
-            .get_or_insert_with(|| resolve_repo(None).and_then(|dir| origin(&dir)))
-            .clone()?;
+            .get_or_insert_with(|| current_repo().and_then(|dir| origin(&dir)))
+            .clone()
+            .map_err(|why| format!("{why}; pass the URL of issue {number}"))?;
         return Ok(GitHubIssuePage::on_github(remote, IssueNumber::new(number)));
     }
     GitHubIssuePage::parse(trimmed)
@@ -461,7 +449,7 @@ fn prune_in(root: &Path) -> Result<(u32, Vec<Noted>), String> {
         let mut notes = Vec::new();
         orders.retain(|order| {
             if matches!(order.state, State::Left(_)) {
-                notes.push(order.note("pruned", "cleared expired order from Talk's queue"));
+                notes.push(order.note("pruned", "cleared from Talk's queue"));
                 false
             } else {
                 true
@@ -481,9 +469,9 @@ pub fn prune_left() -> Result<u32, String> {
 pub fn prune() -> Result<String, String> {
     let count = prune_left()?;
     let summary = match count {
-        0 => "No expired orders to prune\n".to_owned(),
-        1 => "Pruned 1 expired order\n".to_owned(),
-        n => format!("Pruned {n} expired orders\n"),
+        0 => "No order needs you\n".to_owned(),
+        1 => "Cleared 1 order that needed you\n".to_owned(),
+        n => format!("Cleared {n} orders that needed you\n"),
     };
     let listed = list()?;
     Ok(format!("{summary}{listed}"))
@@ -499,28 +487,25 @@ fn record(events: Vec<Noted>) {
 
 pub fn snapshot() -> Result<OvernightQueueSnapshot, String> {
     let orders = read(&super::folder()?)?;
-    let (limits, notices) = limits_and_notices();
-    let (limits, stopped) = match limits {
-        Ok(limits) => (Some(limits), None),
-        Err(why) => (None, Some(why)),
-    };
+    let config = config::load();
     Ok(OvernightQueueSnapshot {
         orders: orders.iter().map(Order::info).collect(),
-        limits,
-        per_build_gib: PER_BUILD_RESERVATION_GIB,
-        stopped,
-        notices,
+        limits: limits_from(&config),
+        notices: config.general_warnings,
     })
 }
 
 fn format_snapshot(snapshot: &OvernightQueueSnapshot) -> String {
-    let mut text = match (&snapshot.limits, &snapshot.stopped) {
-        (Some(limits), _) => format!(
+    let mut text = match &snapshot.limits {
+        Ok(limits) => format!(
             "Overnight queue, {}–{} local, {} GiB floor (+{} GiB/build), {}% minimum per window",
-            limits.from, limits.until, limits.free_gib, snapshot.per_build_gib, limits.min_percent
+            limits.from,
+            limits.until,
+            limits.free_gib,
+            PER_BUILD_RESERVATION_GIB,
+            limits.min_percent
         ),
-        (None, Some(why)) => format!("Overnight queue stopped: {why}"),
-        (None, None) => "Overnight queue stopped".to_owned(),
+        Err(why) => format!("Overnight queue stopped: {why}"),
     };
     for notice in &snapshot.notices {
         write!(text, "\nnotice: {notice}").expect("writing a String");
@@ -582,13 +567,19 @@ mod tests {
     }
 
     #[test]
-    fn parse_main_worktree_picks_first_worktree_entry() {
-        let porcelain = "worktree /tmp/main-repo\0HEAD abc\0branch refs/heads/main\0\0worktree /tmp/linked-wt\0HEAD def\0branch refs/heads/feat\0\0";
-        assert_eq!(
-            parse_main_worktree(porcelain),
-            Some("/tmp/main-repo".to_owned())
-        );
-        assert_eq!(parse_main_worktree("HEAD abc\0"), None);
+    fn the_main_worktree_is_git_s_own_and_in_a_bare_clone_the_one_on_main() {
+        let git_clone = "worktree /c/repo\0HEAD abc\0branch refs/heads/feat\0\0worktree /c/linked\0HEAD def\0branch refs/heads/main\0\0";
+        assert_eq!(parse_main_worktree(git_clone), Some("/c/repo"));
+
+        let bare = "worktree /c/.bare\0bare\0\0";
+        let gone = "worktree /c/gone\0HEAD abc\0branch refs/heads/main\0prunable gone\0\0";
+        let feat = "worktree /c/feat\0HEAD abc\0branch refs/heads/feat\0\0";
+        let main = "worktree /c/main\0HEAD abc\0branch refs/heads/main\0\0";
+        let found = |entries: &[&str]| parse_main_worktree(&entries.concat()).map(str::to_owned);
+        assert_eq!(found(&[bare, gone, feat, main]), Some("/c/main".to_owned()));
+        assert_eq!(found(&[bare, gone, feat]), Some("/c/feat".to_owned()));
+        assert_eq!(found(&[bare]), None);
+        assert_eq!(found(&["HEAD abc\0"]), None);
     }
 
     #[test]
@@ -597,7 +588,8 @@ mod tests {
         let repo = Dir::parse("/tmp/repo").unwrap();
         let day = LocalDate::new(2026, 6, 1).unwrap();
 
-        let (first, _) = add_in(dir.path(), &repo, &remote(), day, &[num(1), num(2)]).unwrap();
+        let (first, _) =
+            add_in(dir.path(), &repo, &remote(), day, &[num(1), num(2), num(2)]).unwrap();
         assert_eq!(first.added.len(), 2);
         assert_eq!(first.skipped, Vec::new());
 
@@ -636,9 +628,7 @@ mod tests {
     fn format_snapshot_shows_disk_floor_per_build_and_notices() {
         let snapshot = OvernightQueueSnapshot {
             orders: Vec::new(),
-            limits: Some(QueueLimits::default()),
-            per_build_gib: PER_BUILD_RESERVATION_GIB,
-            stopped: None,
+            limits: Ok(QueueLimits::default()),
             notices: vec!["brief_at invalid".to_owned()],
         };
         let rendered = format_snapshot(&snapshot);

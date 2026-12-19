@@ -117,8 +117,9 @@ On the user's word:
   if unclear. Confirm the issue URLs and local window it prints. The queue
   chooses the harness when it starts each flow. Never also start it by hand.
   Orders expire in the morning. Requeue only on a new request.
-- To cancel a queued order, use `lune talk queue remove <issue-url>`.
-  This leaves running work alone.
+- To cancel a queued order, use `lune talk queue remove <issue-url>`. To clear
+  every order left for review, use `lune talk queue prune`. Both leave running
+  work alone.
 - "Ship #N in <repository>": from that repository's folder, `lune start '#N'
   --ship --harness <claude|agy|pi>`. Pick by the quota left, and say which you
   picked and why.

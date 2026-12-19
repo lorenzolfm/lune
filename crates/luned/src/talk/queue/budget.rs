@@ -1,26 +1,25 @@
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lune_domain::agent::FlowHarness;
 use lune_domain::projects::Dir;
 use lune_protocol::telemetry::{
-    AgentUsage, TelemetryText, UsageWindow, UsedPermille, freshest_windows, parse_rfc3339_utc,
+    AgentUsage, TelemetryText, USAGE_WINDOWS_MAX, UsageWindow, UsedPermille, freshest_windows,
+    parse_rfc3339_utc,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::QueueLimits;
 use crate::talk::store::{read_private_file, write_private_atomic};
-use crate::{api, program};
+use crate::{api, log, program};
 
 const GIB: u64 = 1 << 30;
 pub(super) const PER_BUILD_GIB: u32 = 20;
 const PER_BUILD: u64 = (PER_BUILD_GIB as u64) * GIB;
 const CLAUDE_USAGE_FILE: &str = "claude-usage.json";
 const CLAUDE_USAGE_BYTES_MAX: usize = 64 * 1024;
-const CACHED_WINDOWS_MAX: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,62 +35,100 @@ struct CachedUsageWindow {
     resets_at_unix_secs: u64,
 }
 
-pub(crate) fn save_claude_usage(usages: &[AgentUsage]) {
-    if let Ok(root) = crate::talk::folder() {
-        let _ = save_claude_usage_at(&root.join(CLAUDE_USAGE_FILE), usages);
+#[derive(Debug)]
+pub(crate) struct ClaudeUsageCache {
+    path: PathBuf,
+    kept: Vec<UsageWindow>,
+}
+
+impl ClaudeUsageCache {
+    pub(crate) fn open() -> Result<Self, String> {
+        Ok(Self::open_at(
+            crate::talk::folder()?.join(CLAUDE_USAGE_FILE),
+        ))
+    }
+
+    fn open_at(path: PathBuf) -> Self {
+        let kept = read_windows(&path).unwrap_or_else(|why| {
+            log::say(&format!("Claude Code usage starts empty: {why}"));
+            Vec::new()
+        });
+        Self { path, kept }
+    }
+
+    pub(super) fn read() -> Option<AgentUsage> {
+        let path = crate::talk::folder().ok()?.join(CLAUDE_USAGE_FILE);
+        AgentUsage::new(read_windows(&path).ok()?, None)
+    }
+
+    pub(crate) fn keep<'a>(
+        &mut self,
+        live: impl IntoIterator<Item = &'a AgentUsage>,
+    ) -> Result<(), String> {
+        let kept = AgentUsage::new(self.kept.clone(), None);
+        let mut usages: Vec<&AgentUsage> = live.into_iter().collect();
+        usages.extend(&kept);
+        let mut freshest = freshest_windows(usages);
+        freshest.retain(|window| window.resets_at.is_some());
+        if freshest == self.kept {
+            return Ok(());
+        }
+        write_windows(&self.path, &freshest)?;
+        self.kept = freshest;
+        Ok(())
     }
 }
 
-pub(super) fn save_claude_usage_at(path: &Path, usages: &[AgentUsage]) -> Result<(), String> {
-    let windows: Vec<CachedUsageWindow> = freshest_windows(usages)
-        .into_iter()
-        .filter_map(|window| {
-            let resets_at = window.resets_at?;
-            let secs = resets_at.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            Some(CachedUsageWindow {
+fn write_windows(path: &Path, windows: &[UsageWindow]) -> Result<(), String> {
+    assert!(windows.len() <= USAGE_WINDOWS_MAX);
+    let windows = windows
+        .iter()
+        .map(|window| {
+            let resets_at = window.resets_at.expect("only a resetting window is kept");
+            let since = resets_at
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| format!("the {} window resets before 1970", window.label.as_str()))?;
+            Ok(CachedUsageWindow {
                 label: window.label.as_str().to_owned(),
                 used_permille: window.used_permille.get(),
-                resets_at_unix_secs: secs,
+                resets_at_unix_secs: since.as_secs(),
             })
         })
-        .take(CACHED_WINDOWS_MAX)
-        .collect();
-    if windows.is_empty() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
+        .collect::<Result<Vec<_>, String>>()?;
     let bytes =
         serde_json::to_vec(&CachedClaudeUsage { windows }).map_err(|error| error.to_string())?;
+    assert!(bytes.len() <= CLAUDE_USAGE_BYTES_MAX);
     write_private_atomic(path, &bytes)
 }
 
-pub(super) fn load_claude_usage() -> Option<AgentUsage> {
-    let root = crate::talk::folder().ok()?;
-    load_claude_usage_at(&root.join(CLAUDE_USAGE_FILE))
-}
-
-pub(super) fn load_claude_usage_at(path: &Path) -> Option<AgentUsage> {
-    let bytes = read_private_file(path, CLAUDE_USAGE_BYTES_MAX).ok()??;
-    let cached: CachedClaudeUsage = serde_json::from_slice(&bytes).ok()?;
-    let windows: Vec<UsageWindow> = cached
+fn read_windows(path: &Path) -> Result<Vec<UsageWindow>, String> {
+    let Some(bytes) = read_private_file(path, CLAUDE_USAGE_BYTES_MAX)? else {
+        return Ok(Vec::new());
+    };
+    let invalid = |why: &str| format!("{}: {why}", path.display());
+    let cached: CachedClaudeUsage =
+        serde_json::from_slice(&bytes).map_err(|error| invalid(&error.to_string()))?;
+    if cached.windows.len() > USAGE_WINDOWS_MAX {
+        return Err(invalid("too many usage windows"));
+    }
+    cached
         .windows
         .into_iter()
-        .take(CACHED_WINDOWS_MAX)
-        .filter_map(|window| {
-            let label = TelemetryText::parse(&window.label)?;
-            let used_permille = UsedPermille::try_new(window.used_permille)?;
-            let resets_at =
-                UNIX_EPOCH.checked_add(Duration::from_secs(window.resets_at_unix_secs))?;
-            Some(UsageWindow {
-                label,
-                used_permille,
-                resets_at: Some(resets_at),
+        .map(|window| {
+            let resets_at = Duration::from_secs(window.resets_at_unix_secs);
+            Ok(UsageWindow {
+                label: TelemetryText::parse(&window.label)
+                    .ok_or_else(|| invalid("invalid window label"))?,
+                used_permille: UsedPermille::try_new(window.used_permille)
+                    .ok_or_else(|| invalid("invalid window usage"))?,
+                resets_at: Some(
+                    UNIX_EPOCH
+                        .checked_add(resets_at)
+                        .ok_or_else(|| invalid("invalid window reset"))?,
+                ),
             })
         })
-        .collect();
-    AgentUsage::new(windows, None)
+        .collect()
 }
 
 pub(super) fn disk(dir: &Dir) -> Option<u64> {
@@ -385,29 +422,28 @@ mod tests {
         assert!(gemini(&serde_json::to_vec(&raw).unwrap(), NOW).is_none());
     }
 
+    fn window(label: &str, used: u16, resets_at: SystemTime) -> UsageWindow {
+        UsageWindow {
+            label: TelemetryText::parse(label).unwrap(),
+            used_permille: UsedPermille::try_new(used).unwrap(),
+            resets_at: Some(resets_at),
+        }
+    }
+
     #[test]
     fn cached_claude_usage_enables_overnight_pick_without_live_agents() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CLAUDE_USAGE_FILE);
         let reset = NOW + Duration::from_hours(2);
-        let stored = AgentUsage::new(
-            vec![
-                UsageWindow {
-                    label: TelemetryText::parse("5h").unwrap(),
-                    used_permille: UsedPermille::try_new(200).unwrap(),
-                    resets_at: Some(reset),
-                },
-                UsageWindow {
-                    label: TelemetryText::parse("7d").unwrap(),
-                    used_permille: UsedPermille::try_new(300).unwrap(),
-                    resets_at: Some(reset),
-                },
-            ],
+        let live = AgentUsage::new(
+            vec![window("5h", 200, reset), window("7d", 300, reset)],
             None,
         )
         .unwrap();
-        save_claude_usage_at(&path, &[stored]).unwrap();
-        let loaded = load_claude_usage_at(&path).unwrap();
+        ClaudeUsageCache::open_at(path.clone())
+            .keep([&live])
+            .unwrap();
+        let loaded = AgentUsage::new(read_windows(&path).unwrap(), None).unwrap();
         let limits = QueueLimits::default();
         let choice = pick(limits, &[], None, &[], Some(&loaded), NOW).unwrap();
         assert_eq!(choice.harness, CLAUDE);
@@ -415,5 +451,46 @@ mod tests {
         let held = pick(limits, &[], None, &[], Some(&loaded), reset).unwrap_err();
         assert!(held.contains("Claude Code unknown"));
         assert!(held.contains("overnight harnesses: Gemini, Claude Code"));
+    }
+
+    #[test]
+    fn an_idle_agent_s_older_reading_never_replaces_the_fresher_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLAUDE_USAGE_FILE);
+        let reset = NOW + Duration::from_hours(2);
+        let usage =
+            |used, resets_at| AgentUsage::new(vec![window("5h", used, resets_at)], None).unwrap();
+        let mut cache = ClaudeUsageCache::open_at(path.clone());
+        cache.keep([&usage(950, reset)]).unwrap();
+        cache.keep([&usage(200, reset)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 950, reset)]);
+
+        let mut reopened = ClaudeUsageCache::open_at(path.clone());
+        reopened.keep([&usage(200, reset)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 950, reset)]);
+
+        let later = reset + Duration::from_hours(5);
+        reopened.keep([&usage(10, later)]).unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 10, later)]);
+    }
+
+    #[test]
+    fn an_unreadable_usage_cache_is_refused_and_then_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLAUDE_USAGE_FILE);
+        for invalid in [
+            "no JSON",
+            r#"{"windows":[{"label":"5h","used_permille":1001,"resets_at_unix_secs":1}]}"#,
+            r#"{"windows":[{"label":"","used_permille":1,"resets_at_unix_secs":1}]}"#,
+        ] {
+            write_private_atomic(&path, invalid.as_bytes()).unwrap();
+            assert!(read_windows(&path).is_err(), "{invalid}");
+        }
+        let reset = NOW + Duration::from_hours(2);
+        let live = AgentUsage::new(vec![window("5h", 200, reset)], None).unwrap();
+        ClaudeUsageCache::open_at(path.clone())
+            .keep([&live])
+            .unwrap();
+        assert_eq!(read_windows(&path).unwrap(), [window("5h", 200, reset)]);
     }
 }

@@ -159,7 +159,7 @@ pub enum QueueChange {
         #[arg(
             long,
             value_name = "WORKTREE",
-            help = "Absolute path of the repository's main worktree (defaults to current repository)"
+            help = "Absolute path of the repository's main worktree (defaults to the current repository's)"
         )]
         repo: Option<String>,
         #[arg(required = true, value_name = "NUMBER")]
@@ -170,7 +170,7 @@ pub enum QueueChange {
         #[arg(required = true, value_name = "ISSUE")]
         issues: Vec<String>,
     },
-    #[command(about = "Remove all expired needs-you orders from the overnight queue")]
+    #[command(about = "Clear every order that needs you from the overnight queue")]
     Prune,
 }
 

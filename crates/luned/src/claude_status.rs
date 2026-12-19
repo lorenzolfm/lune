@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lune_protocol::said::Said;
 use lune_protocol::telemetry::{
     AgentTelemetry, AgentUsage, ContextWindow, TelemetryText, UsageWindow, UsedPermille,
-    cost_usd_to_micro_usd, freshest_windows, share_windows, strip_effort_suffix,
+    cost_usd_to_micro_usd, share_windows, strip_effort_suffix,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -20,6 +20,7 @@ use crate::hook::{
     read_bounded_file, read_settings, render_script, shell_quote, write_script,
 };
 use crate::process::AgentId;
+use crate::talk::queue::ClaudeUsageCache;
 use crate::watch::{self, Troubles};
 
 const DEPTH_VAR: &str = "LUNE_CLAUDE_STATUS_DEPTH";
@@ -139,13 +140,17 @@ pub struct StatusFiles {
     install_note: Option<String>,
     efforts: EffortSettings,
     scanner: HookScanner<ClaudeTelemetry>,
-    last_saved_usage: Vec<UsageWindow>,
+    usage: Option<ClaudeUsageCache>,
     troubles: Troubles,
 }
 
 impl StatusFiles {
     #[must_use]
-    pub fn new(lune: &Path, claude: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        lune: &Path,
+        claude: Option<PathBuf>,
+        usage: Option<ClaudeUsageCache>,
+    ) -> Self {
         Self {
             lune: lune.to_owned(),
             claude,
@@ -154,7 +159,7 @@ impl StatusFiles {
             install_note: None,
             efforts: EffortSettings::default(),
             scanner: HookScanner::new(lune.join(FOLDER)),
-            last_saved_usage: Vec::new(),
+            usage,
             troubles: Troubles::default(),
         }
     }
@@ -239,17 +244,13 @@ impl StatusFiles {
                         ReadOutcome::Stale => Ok(ScanRead::Stale),
                     }
                 });
-        self.troubles.done();
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
-        let usages: Vec<AgentUsage> = entries
-            .iter()
-            .filter_map(|entry| entry.telemetry.usage().cloned())
-            .collect();
-        let freshest = freshest_windows(&usages);
-        if !freshest.is_empty() && freshest != self.last_saved_usage {
-            crate::talk::queue::save_claude_usage(&usages);
-            self.last_saved_usage = freshest;
+        let live = entries.iter().filter_map(|entry| entry.telemetry.usage());
+        if let Some(Err(why)) = self.usage.as_mut().map(|usage| usage.keep(live)) {
+            self.troubles
+                .say(format!("claude's usage is not kept: {why}"));
         }
+        self.troubles.done();
         (entries, install_retry || scan_retry)
     }
 }
@@ -931,7 +932,7 @@ mod tests {
             "without a chained command, stdout stays empty"
         );
 
-        let mut files = StatusFiles::new(&lune, Some(claude.clone()));
+        let mut files = StatusFiles::new(&lune, Some(claude.clone()), None);
         let entries = files.scan().0;
         assert_eq!(entries.len(), 1);
         let telemetry = &entries[0].telemetry;
@@ -1137,7 +1138,7 @@ mod tests {
         let leftovers: Vec<PathBuf> = watch::listed(&dotfiles).unwrap();
         assert_eq!(leftovers, std::slice::from_ref(&kept));
 
-        let mut files = StatusFiles::new(&lune, Some(claude.clone()));
+        let mut files = StatusFiles::new(&lune, Some(claude.clone()), None);
         assert_eq!(files.scan().0, Vec::new());
         assert!(files.installed.is_some());
         assert_eq!(fs::read_to_string(&kept).unwrap(), wired);
@@ -1381,7 +1382,7 @@ mod tests {
             fs::write(file, envelope.to_string()).unwrap();
             children.push(child);
         }
-        let mut files = StatusFiles::new(&lune, None);
+        let mut files = StatusFiles::new(&lune, None, None);
         let entries = files.scan().0;
         for child in &mut children {
             child.kill().unwrap();

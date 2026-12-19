@@ -27,7 +27,8 @@ struct FlowsView: View {
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: String?
     @State private var sensory = SensoryCue()
-    @State private var overnightQueues: [OvernightQueueEntry] = []
+    @State private var overnightQueues: [String: OvernightQueue] = [:]
+    @State private var overnightChanges: [String: Int] = [:]
     @State private var busyOvernight: Set<OvernightOrderKey> = []
     @State private var pruningOvernight: Set<String> = []
 
@@ -42,7 +43,11 @@ struct FlowsView: View {
                 away.contains { $0.name == entry.machine }
             }
             let groups = Dictionary(grouping: visible, by: \.group)
-            let hasOvernight = overnightQueues.contains(where: \.hasContent)
+            let overnight = model.machines.compactMap { machine in
+                overnightQueues[machine.name].map {
+                    OvernightQueueEntry(machine: machine.name, queue: $0)
+                }
+            }.filter(\.hasContent)
             MoonList {
                 OfflineMachinesSection(
                     machines: away,
@@ -50,7 +55,7 @@ struct FlowsView: View {
                         ? "Flows from offline machines may be out of date until they reconnect."
                         : nil
                 )
-                if visible.isEmpty && !hasOvernight {
+                if visible.isEmpty && overnight.isEmpty {
                     Section {
                         ContentUnavailableView {
                             if away.isEmpty {
@@ -94,7 +99,7 @@ struct FlowsView: View {
                     }
                 }
                 OvernightQueueSection(
-                    entries: overnightQueues,
+                    entries: overnight,
                     busyOrders: busyOvernight,
                     pruningMachines: pruningOvernight,
                     onRemove: { machine, order in removeOvernight(order, on: machine) },
@@ -106,7 +111,7 @@ struct FlowsView: View {
                 await loadOvernightQueues()
             }
         }
-        .task(id: luned.machineNames) {
+        .task(id: reachedMachines) {
             await loadOvernightQueues()
         }
         .flowAbortConfirmation(
@@ -126,64 +131,54 @@ struct FlowsView: View {
         .sensoryCue(sensory)
     }
 
+    private var reachedMachines: [String] {
+        model.machines.filter(\.reached.isReached).map(\.name)
+    }
+
     private func loadOvernightQueues() async {
-        let targets: [String?] = luned.machineNames.isEmpty ? [nil] : luned.machineNames
-        var loaded: [OvernightQueueEntry] = []
-        for target in targets {
-            do {
-                let queue = try await luned.overnightQueue(on: target)
-                guard !Task.isCancelled else { return }
-                loaded.append(OvernightQueueEntry(machine: target, queue: queue))
-            } catch {
-                if Task.isCancelled || error is CancellationError { return }
+        await withTaskGroup(of: Void.self) { group in
+            for machine in reachedMachines {
+                group.addTask { await loadOvernightQueue(on: machine) }
             }
         }
-        guard !Task.isCancelled else { return }
-        overnightQueues = loaded
     }
 
-    private func updateOvernightQueue(_ queue: OvernightQueue, for machine: String?) {
-        let entry = OvernightQueueEntry(machine: machine, queue: queue)
-        if let index = overnightQueues.firstIndex(where: { $0.machine == machine }) {
-            overnightQueues[index] = entry
-        } else {
-            overnightQueues.append(entry)
+    private func loadOvernightQueue(on machine: String) async {
+        let changes = overnightChanges[machine]
+        guard let queue = try? await luned.overnightQueue(on: machine) else { return }
+        guard !Task.isCancelled, overnightChanges[machine] == changes else { return }
+        overnightQueues[machine] = queue
+    }
+
+    private func changeOvernightQueue(on machine: String, _ change: OvernightChange) async {
+        sensory.fire(.impact(weight: .light))
+        do {
+            let queue = try await luned.changeOvernightQueue(on: machine, change)
+            overnightChanges[machine, default: 0] += 1
+            overnightQueues[machine] = queue
+            sensory.fire(.success)
+        } catch {
+            failed = reason(error)
+            sensory.fire(.error)
+            await loadOvernightQueue(on: machine)
         }
     }
 
-    private func removeOvernight(_ order: OvernightOrder, on machine: String?) {
+    private func removeOvernight(_ order: OvernightOrder, on machine: String) {
         guard order.state != .starting else { return }
         let key = OvernightOrderKey(machine: machine, issueUrl: order.issueUrl)
         guard busyOvernight.insert(key).inserted else { return }
-        sensory.fire(.impact(weight: .light))
         Task {
-            defer { _ = busyOvernight.remove(key) }
-            do {
-                let updated = try await luned.removeOvernightOrder(
-                    on: machine, issueUrl: order.issueUrl)
-                updateOvernightQueue(updated, for: machine)
-                sensory.fire(.success)
-            } catch {
-                failed = reason(error)
-                sensory.fire(.error)
-            }
+            await changeOvernightQueue(on: machine, .remove(issueUrl: order.issueUrl))
+            busyOvernight.remove(key)
         }
     }
 
-    private func pruneOvernight(on machine: String?) {
-        let key = machine ?? ""
-        guard pruningOvernight.insert(key).inserted else { return }
-        sensory.fire(.impact(weight: .light))
+    private func pruneOvernight(on machine: String) {
+        guard pruningOvernight.insert(machine).inserted else { return }
         Task {
-            defer { _ = pruningOvernight.remove(key) }
-            do {
-                let result = try await luned.pruneOvernightQueue(on: machine)
-                updateOvernightQueue(result.queue, for: machine)
-                sensory.fire(.success)
-            } catch {
-                failed = reason(error)
-                sensory.fire(.error)
-            }
+            await changeOvernightQueue(on: machine, .clearNeedingYou)
+            pruningOvernight.remove(machine)
         }
     }
 }
