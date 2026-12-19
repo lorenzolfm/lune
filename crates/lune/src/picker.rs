@@ -38,7 +38,7 @@ use crate::checks;
 use crate::close::{self, Act, Plan};
 use crate::flow::FlowStart;
 use crate::fuzzy::{Fuzzy, Score, SingleLine, Typos};
-use crate::host::{Event, Events, NO_LUNED};
+use crate::host::{Event, Events, no_service};
 use crate::issue;
 use crate::machines::Machine;
 use crate::menu::{
@@ -563,7 +563,7 @@ pub fn ask(
             | Ask::FlowSkills { .. }
     ) && luned.is_none()
     {
-        return Some(refused_heard(ask, NO_LUNED.to_owned()));
+        return Some(refused_heard(ask, no_service()));
     }
     let slot = match crate::jobs::try_slot() {
         Ok(slot) => slot,

@@ -442,6 +442,7 @@ actions! {
     FlowsSection,
     ReviewsSection,
     OrchestratorsSection,
+    ToggleMotion,
     TalkOpen,
     TalkNew,
     TalkSpeaks,
@@ -455,6 +456,7 @@ actions! {
     LogClose,
     LogYank,
     Dismiss,
+    PauseToasts,
     PastedWorktree,
     PastedReview,
     PastedTackle,
@@ -1138,6 +1140,12 @@ impl Action {
                 "Orchestrators section",
                 &["sidebar", "tab", "main", "projects", "agents"],
             ),
+            Action::ToggleMotion => sub(
+                Domain::Layout,
+                'm',
+                "Reduced motion",
+                &["animation", "spinner", "still", "accessibility", "toggle"],
+            ),
             Action::TalkOpen => sub(
                 Domain::Talk,
                 'o',
@@ -1219,6 +1227,19 @@ impl Action {
                 DISMISS,
                 "Dismiss notice",
                 &["warning", "error", "clear", "next", "toast"],
+            ),
+            Action::PauseToasts => sub(
+                Domain::Log,
+                'p',
+                "Pause toasts",
+                &[
+                    "resume",
+                    "notices",
+                    "fade",
+                    "timer",
+                    "accessibility",
+                    "toggle",
+                ],
             ),
             Action::LogOpen => sub(
                 Domain::Log,

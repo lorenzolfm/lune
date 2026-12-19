@@ -98,12 +98,14 @@ mod watch;
 mod width;
 mod worktrees;
 
+use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use luned::release;
+use clap::error::ErrorKind;
+use clap::{CommandFactory as _, Parser, Subcommand};
+use luned::{log, release};
 
 pub use host::{App, Inbox, Launch};
 
@@ -114,10 +116,16 @@ pub use host::{App, Inbox, Launch};
     about = "The views of a worktree, terminals of lune's own multiplexer, beside a sidebar \
              of the projects on this machine and the others it watches, and what the agent in \
              each view is doing. With a command, ask luned, the daemon of this machine, \
-             instead, or have it start or delete something"
+             instead, or have it start or delete something",
+    override_usage = "lune [OPTIONS] [NAME]\n       lune [OPTIONS] <COMMAND>"
 )]
-#[command(args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[arg(
+        short = 'v',
+        long,
+        help = "Show full diagnostic paths, process IDs, and error details in CLI output"
+    )]
+    verbose: bool,
     #[arg(
         help = "A project's name, to show it wherever lune starts. In a project of a clone wt \
                 made, a name no project has is a branch: lune shows its worktree, made as \
@@ -174,9 +182,21 @@ enum Command {
     },
 }
 
+impl Cli {
+    fn parsed(args: impl IntoIterator<Item = OsString>) -> Result<Cli, clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        if cli.name.is_some() && cli.command.is_some() {
+            let why = "a project's name opens lune, so it cannot be used with a command";
+            return Err(Cli::command().error(ErrorKind::ArgumentConflict, why));
+        }
+        Ok(cli)
+    }
+}
+
 #[must_use]
 pub fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parsed(env::args_os()).unwrap_or_else(|error| error.exit());
+    daemon::set_verbose(cli.verbose);
     let folder = daemon::folder();
     let Some(command) = cli.command else {
         return host::run(cli.name.as_deref(), folder);
@@ -200,6 +220,11 @@ pub fn main() -> ExitCode {
         } => return review_guard::run_shim(tool, &args, &shim_dir),
         Command::Asked(command) => command,
     };
+    if let Err(why) = log::start(log::Process::Lune)
+        && cli.verbose
+    {
+        eprintln!("lune: diagnostics are not logged: {why}");
+    }
     match folder {
         Ok(folder) => commands::run(&command, &folder),
         Err(why) => {
@@ -213,7 +238,7 @@ pub fn main() -> ExitCode {
 mod tests {
     use std::collections::BTreeSet;
 
-    use clap::{ArgAction, CommandFactory as _};
+    use clap::ArgAction;
     use luned::asks::SKILL;
 
     use super::*;
@@ -541,6 +566,45 @@ mod tests {
         };
         let codes = after.map(digits);
         codes.filter_map(|code| code.parse().ok()).collect()
+    }
+
+    #[test]
+    fn verbose_flag_parses_with_subcommands_and_project_name() {
+        lune_protocol::stamp!();
+        let info = Cli::try_parse_from(["lune", "--verbose", "info"]).unwrap();
+        assert!(info.verbose);
+        assert!(info.name.is_none());
+        assert!(matches!(
+            info.command,
+            Some(Command::Asked(commands::Command::Info))
+        ));
+
+        let short = Cli::try_parse_from(["lune", "-v", "agents"]).unwrap();
+        assert!(short.verbose);
+        assert!(matches!(
+            short.command,
+            Some(Command::Asked(commands::Command::Agents))
+        ));
+
+        let project = Cli::try_parse_from(["lune", "my-project"]).unwrap();
+        assert!(!project.verbose);
+        assert_eq!(project.name.as_deref(), Some("my-project"));
+        assert!(project.command.is_none());
+    }
+
+    #[test]
+    fn a_project_s_name_is_refused_beside_a_command_rather_than_dropped() {
+        lune_protocol::stamp!();
+        let parsed = |args: &[&str]| Cli::parsed(args.iter().map(OsString::from));
+        for args in [
+            &["lune", "my-project", "info"][..],
+            &["lune", "-v", "my-project", "info"],
+        ] {
+            let refused = parsed(args).err().expect("a name goes with no command");
+            assert_eq!(refused.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+        assert!(parsed(&["lune", "-v", "info"]).is_ok());
+        assert!(parsed(&["lune", "-v", "my-project"]).is_ok());
     }
 
     #[test]

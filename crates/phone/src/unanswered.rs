@@ -1,6 +1,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::status::RefusalScope;
 use tonic::{Code, Status};
 
@@ -70,10 +71,19 @@ impl Explained {
         }
     }
 
+    pub(crate) fn service(state: ServiceState) -> Self {
+        Self::plain(copy_format(CatalogEntry::Service(state)).summary())
+    }
+
+    pub(crate) fn unread(why: impl fmt::Display) -> Self {
+        let copy = copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse));
+        Self::guided(copy.summary(), format!("unreadable answer: {why}"))
+    }
+
     pub(crate) fn of(status: &Status) -> Self {
         let said = status.message();
         let mut raw = if said.is_empty() {
-            format!("luned said {}", status.code())
+            format!("no message came with {}", status.code())
         } else {
             said.to_owned()
         };
@@ -97,6 +107,9 @@ impl Explained {
             && let Some(summary) = transport_summary(&raw)
         {
             return Self::guided(summary, raw);
+        }
+        if said.is_empty() {
+            return Self::unread(raw);
         }
         Self::plain(raw)
     }
@@ -198,13 +211,15 @@ impl Unanswered {
     #[must_use]
     pub fn late(within: Duration) -> Unanswered {
         Unanswered::InDoubt {
-            why: Explained::plain(timeout_reason(within)),
+            why: Explained::service(ServiceState::TimedOut {
+                secs: within.as_secs(),
+            }),
         }
     }
 
     pub(crate) fn unread(why: impl fmt::Display) -> Unanswered {
         Unanswered::InDoubt {
-            why: Explained::plain(format!("the core can't read luned's answer: {why}")),
+            why: Explained::unread(why),
         }
     }
 
@@ -259,7 +274,34 @@ mod tests {
             }
         );
         let unsaid = Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others);
-        assert_eq!(unsaid.why(), "luned said Internal error");
+        let unexpected = copy_format(CatalogEntry::Service(ServiceState::UnexpectedResponse));
+        assert_eq!(unsaid.explanation().summary, unexpected.summary());
+        assert_eq!(
+            unsaid.why(),
+            "unreadable answer: no message came with Internal error"
+        );
+    }
+
+    #[test]
+    fn phone_unanswered_errors_exclude_internal_jargon_and_debug_braces() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
+        let samples = [
+            Unanswered::of(&Status::new(Code::Internal, ""), Refusals::Others),
+            Unanswered::late(Duration::from_secs(6)),
+            Unanswered::unread("unexpected field"),
+        ];
+        for sample in samples {
+            let summary = &sample.explanation().summary;
+            assert_eq!(has_banned_term(summary), None, "{sample:?}");
+            assert!(!has_debug_braces(summary), "{sample:?}");
+            assert!(!sample.to_string().contains("., "), "{sample}");
+        }
+        assert_eq!(
+            Unanswered::unread("unexpected field").why(),
+            "unreadable answer: unexpected field",
+            "the phone keeps no log, so the cause stays in the detail"
+        );
     }
 
     #[derive(Debug)]

@@ -10,6 +10,7 @@ use lune_domain::projects::ViewId;
 use lune_domain::projects::WorktreeId;
 use lune_domain::projects::{self, Argv, Dir, Holders, Name, Opens, OwnedFolder, ProjectId, Size};
 use lune_domain::rows::{self, Holds, Project};
+use lune_protocol::copy::{CatalogEntry, ServiceState, WorktreeOp, format as copy_format};
 use lune_protocol::github::NameWithOwner;
 use lune_protocol::status::RefusalScope;
 use luned::api::ChangeProjectsResponse;
@@ -177,8 +178,14 @@ fn kept_as_said(path: &Path) -> Result<Vec<api::Project>, String> {
             .into_host();
         match host.projects.and_then(|projects| projects.held) {
             Some(Held::Kept(kept)) => Ok(kept.projects),
-            Some(Held::Unkept(why)) => Err(format!("luned keeps no projects: {why}")),
-            None => Err("luned is older than its projects".to_owned()),
+            Some(Held::Unkept(why)) => {
+                luned::log::say(&format!("luned keeps no projects: {why}"));
+                Err(copy_format(CatalogEntry::Worktree(WorktreeOp::ProjectsUnavailable)).render())
+            }
+            None => {
+                luned::log::say("luned is older than its projects");
+                Err(copy_format(CatalogEntry::Worktree(WorktreeOp::ProjectsUnavailable)).render())
+            }
         }
     })
     .unwrap_or_else(Err)
@@ -206,9 +213,10 @@ fn change_answered<E: From<Unchanged>>(
 fn changed_on(path: &Path, on: Option<On>, change: Change) -> Result<Option<Made>, Unchanged> {
     let answered = change_answered(path, on, change, Unchanged::of_asked)?;
     if let Some(opened) = answered.opened {
-        return Err(Unchanged::InDoubt(format!(
-            "lune can't read luned's answer {opened:?} when nothing should be opened"
-        )));
+        luned::log::say(&format!(
+            "worktree RPC unexpected opened payload when nothing should be opened: {opened:?}"
+        ));
+        return Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)));
     }
     Ok(answered.made)
 }
@@ -229,14 +237,20 @@ fn project_of(made: Option<Made>) -> Result<ProjectId, Unchanged> {
     }
 }
 
+fn plain(op: WorktreeOp) -> String {
+    copy_format(CatalogEntry::Worktree(op)).summary().to_owned()
+}
+
 fn zero(made: &str) -> String {
-    format!("luned said it made {made} 0, and no id is 0")
+    luned::log::say(&format!("worktree RPC returned invalid {made} id 0"));
+    plain(WorktreeOp::InvalidId)
 }
 
 fn unread(answer: Option<Made>, wanted: &str) -> Unchanged {
-    Unchanged::InDoubt(format!(
-        "lune can't read luned's answer {answer:?} as a {wanted}"
-    ))
+    luned::log::say(&format!(
+        "worktree RPC unexpected answer {answer:?} while expecting {wanted}"
+    ));
+    Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse))
 }
 
 fn landed(made: Option<Made>) -> Result<Landed, Unchanged> {
@@ -292,8 +306,11 @@ fn branched_target(
             late,
         )
         .await?;
-        let unsaid = || Unready::InDoubt("luned ended its answer with no worktree".to_owned());
-        let id = |id| WorktreeId::of(id).ok_or_else(|| Unready::InDoubt(zero("worktree")));
+        let unsaid = || {
+            luned::log::say("make_worktree RPC ended with no worktree");
+            late(plain(WorktreeOp::MissingResult))
+        };
+        let id = |id| WorktreeId::of(id).ok_or_else(|| late(zero("worktree")));
         match answered
             .and_then(|answered| answered.landed)
             .ok_or_else(unsaid)?
@@ -348,7 +365,10 @@ pub fn work(path: &Path, machine: &Machine, project: ProjectId) -> Result<Listed
             |late| late,
         )
         .await?;
-        let listed = listed.ok_or("luned ended its answer with no list")?;
+        let listed = listed.ok_or_else(|| {
+            luned::log::say("list_work RPC ended with no list");
+            copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render()
+        })?;
         Listed::of(listed)
     };
     on_current(path, asking).unwrap_or_else(Err)
@@ -386,7 +406,10 @@ pub fn read_diff(
             |late| late,
         )
         .await?;
-        let read = read.ok_or_else(|| "luned ended its answer with no patch".to_owned())?;
+        let read = read.ok_or_else(|| {
+            luned::log::say("read_diff RPC ended with no patch");
+            copy_format(CatalogEntry::Worktree(WorktreeOp::MissingResult)).render()
+        })?;
         LoadedDiff::of_wire(read).map(Arc::new)
     };
     on_current(path, asking).unwrap_or_else(Err)
@@ -469,9 +492,12 @@ fn revived_of(answered: ChangeProjectsResponse) -> Result<Revived, Unchanged> {
     let opened = Opened::of_api(opened).map_err(Unchanged::InDoubt)?;
     match opened {
         Some(Opened::View(view)) => Ok(Revived { worktree, view }),
-        other => Err(Unchanged::InDoubt(format!(
-            "lune can't read luned's answer: worktree {worktree} revived {other:?}, not a view"
-        ))),
+        other => {
+            luned::log::say(&format!(
+                "revive_view RPC for worktree {worktree} returned unexpected payload: {other:?}"
+            ));
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse)))
+        }
     }
 }
 
@@ -759,18 +785,20 @@ pub fn cloned(
             late,
         )
         .await?;
-        let unsaid =
-            || Unready::InDoubt("luned ended its answer with no cloned project".to_owned());
+        let unsaid = || {
+            luned::log::say("clone_repository RPC ended with no cloned project");
+            late(plain(WorktreeOp::MissingResult))
+        };
         match answered
             .and_then(|answered| answered.landed)
             .ok_or_else(unsaid)?
         {
             ClonedAnswered::Worktree(id) => WorktreeId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+                .ok_or_else(|| late(zero("worktree")))
                 .map(Landed::Made)
                 .map(Landing::Worktree),
             ClonedAnswered::Project(id) => ProjectId::of(id)
-                .ok_or_else(|| Unready::InDoubt(zero("project")))
+                .ok_or_else(|| late(zero("project")))
                 .map(Landing::Unopened),
         }
     };
@@ -807,10 +835,13 @@ pub fn made_new(
             late,
         )
         .await?;
-        let unsaid = || Unready::InDoubt("luned ended its answer with no new project".to_owned());
+        let unsaid = || {
+            luned::log::say("new_project RPC ended with no new project");
+            late(plain(WorktreeOp::MissingResult))
+        };
         let worktree = answered.ok_or_else(unsaid)?.worktree;
         WorktreeId::of(worktree)
-            .ok_or_else(|| Unready::InDoubt(zero("worktree")))
+            .ok_or_else(|| late(zero("worktree")))
             .map(Landed::Made)
             .map(Landing::Worktree)
     };
@@ -866,9 +897,12 @@ fn pulled_of(answered: ChangeProjectsResponse) -> Result<Pulled, Unchanged> {
         (Landed::Found(worktree), Some(Opened::Unopened(why))) => {
             Ok(Pulled::Unopened { worktree, why })
         }
-        (Landed::Made(worktree), Some(opened)) => Err(Unchanged::InDoubt(format!(
-            "lune can't read luned's answer: worktree {worktree} is made, and {opened:?} too"
-        ))),
+        (Landed::Made(worktree), Some(opened)) => {
+            luned::log::say(&format!(
+                "pull RPC created worktree {worktree} and also returned unexpected opened payload: {opened:?}"
+            ));
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse)))
+        }
     }
 }
 
@@ -883,12 +917,18 @@ pub fn real(cwd: &Path) -> Result<PathBuf, String> {
 fn unmade(answered: ChangeProjectsResponse) -> Result<(), Unchanged> {
     match (answered.made, answered.opened) {
         (None, None) => Ok(()),
-        (Some(made), _) => Err(Unchanged::InDoubt(format!(
-            "lune can't read luned's answer {made:?} when nothing should be made"
-        ))),
-        (None, Some(opened)) => Err(Unchanged::InDoubt(format!(
-            "lune can't read luned's answer {opened:?} when nothing should be opened"
-        ))),
+        (Some(made), _) => {
+            luned::log::say(&format!(
+                "worktree RPC returned unexpected made payload when nothing should be made: {made:?}"
+            ));
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedCreate)))
+        }
+        (None, Some(opened)) => {
+            luned::log::say(&format!(
+                "worktree RPC returned unexpected opened payload when nothing should be opened: {opened:?}"
+            ));
+            Err(Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)))
+        }
     }
 }
 
@@ -1058,7 +1098,8 @@ fn open_in(
     opening: Opening,
 ) -> Result<Option<ViewId>, String> {
     let folder = luned::folder::open(path).map_err(|refusal| refusal.to_string())?;
-    let folder = folder.ok_or("luned has made no folder yet")?;
+    let folder = folder
+        .ok_or_else(|| copy_format(CatalogEntry::Service(ServiceState::NotRunning)).render())?;
     let size = Size::of(80, 24).expect("80 by 24 cells is a size");
     let (heard, hearing) = mpsc::channel();
     let at = luned::Where::Here { runs_in: None };
@@ -1175,29 +1216,32 @@ mod tests {
 
     #[test]
     fn an_answer_that_names_no_such_thing_says_it_cannot_be_read() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
+        let unexpected = plain(WorktreeOp::UnexpectedResponse);
+        let invalid_id = plain(WorktreeOp::InvalidId);
         let said = |unchanged| said_unmade(unchanged, "worktree");
+        let missing = landed(None).map_err(said).unwrap_err();
         assert_eq!(
-            landed(None).map_err(said),
-            Err(
-                "lune can't read luned's answer None as a worktree, so the worktree may be \
-                 made"
-                    .to_owned()
-            )
+            missing,
+            format!("{unexpected}, so the worktree may be made")
         );
+        assert_eq!(has_banned_term(&missing), None, "{missing}");
+        assert!(!has_debug_braces(&missing), "{missing}");
+
+        let zero_wt = landed(Some(Made::Worktree(0))).map_err(said).unwrap_err();
         assert_eq!(
-            landed(Some(Made::Worktree(0))).map_err(said),
-            Err(
-                "luned said it made worktree 0, and no id is 0, so the worktree may be made"
-                    .to_owned()
-            )
+            zero_wt,
+            format!("{invalid_id}, so the worktree may be made")
         );
+        assert_eq!(has_banned_term(&zero_wt), None, "{zero_wt}");
+        assert!(!has_debug_braces(&zero_wt), "{zero_wt}");
+
         let said = |unchanged| said_unmade(unchanged, "project");
-        let project = project_of(Some(Made::Taken(4))).map_err(said);
-        let unread = "lune can't read luned's answer Some(Taken(4)) as a project";
-        assert_eq!(
-            project,
-            Err(format!("{unread}, so the project may be made"))
-        );
+        let project = project_of(Some(Made::Taken(4))).map_err(said).unwrap_err();
+        assert_eq!(project, format!("{unexpected}, so the project may be made"));
+        assert_eq!(has_banned_term(&project), None, "{project}");
+        assert!(!has_debug_braces(&project), "{project}");
         assert!(matches!(project_of(Some(Made::Project(4))), Ok(id) if id.get() == 4));
         assert!(matches!(landed(Some(Made::Found(5))), Ok(Landed::Found(id)) if id.get() == 5));
         let revived = |made, opened| {
@@ -1222,10 +1266,12 @@ mod tests {
                 view: ViewId::of(9).unwrap(),
             })
         );
-        assert!(matches!(
-            revived(Some(Made::Found(5)), None),
-            Err(Unchanged::InDoubt(_))
-        ));
+        let revived_none = revived(Some(Made::Found(5)), None).unwrap_err();
+        assert!(matches!(revived_none, Unchanged::InDoubt(_)));
+        if let Unchanged::InDoubt(why) = revived_none {
+            assert_eq!(has_banned_term(&why), None, "{why}");
+            assert!(!has_debug_braces(&why), "{why}");
+        }
         let zero_view = Some(luned::api::change_projects_response::Opened::View(0));
         assert!(matches!(
             revived(Some(Made::Found(5)), zero_view),
@@ -1261,9 +1307,9 @@ mod tests {
         );
         let both = answer(Some(Made::Worktree(5)), Some(Said::View(9)));
         let both = pulled_of(both).unwrap_err();
-        assert!(
-            matches!(&both, Unchanged::InDoubt(why) if why.contains("is made")),
-            "{both:?}"
+        assert_eq!(
+            both,
+            Unchanged::InDoubt(plain(WorktreeOp::UnexpectedResponse))
         );
     }
 
@@ -1279,17 +1325,14 @@ mod tests {
         assert_eq!(unmade(answer(None, None)), Ok(()));
         for reply in [Made::Project(1), Made::Worktree(2), Made::Found(3)] {
             let error = unmade(answer(Some(reply), None)).unwrap_err();
-            assert!(
-                matches!(error, Unchanged::InDoubt(ref why) if why.contains("nothing should be made")),
-                "{error:?}"
+            assert_eq!(
+                error,
+                Unchanged::InDoubt(plain(WorktreeOp::UnexpectedCreate))
             );
         }
         for opened in [Said::View(9), Said::Unopened("no terminal".to_owned())] {
             let error = unmade(answer(None, Some(opened))).unwrap_err();
-            assert!(
-                matches!(error, Unchanged::InDoubt(ref why) if why.contains("nothing should be opened")),
-                "{error:?}"
-            );
+            assert_eq!(error, Unchanged::InDoubt(plain(WorktreeOp::UnexpectedOpen)));
         }
     }
 }

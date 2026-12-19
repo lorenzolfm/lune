@@ -222,7 +222,8 @@ the row of the view you left), and `Alt l` switches between Insert and Locked.
 Locked) and snaps the scrollback to the bottom. To send the program one `Esc`
 (to interrupt Claude or leave vim's insert mode), press `Esc Esc` quickly: the
 second `Esc` within 300 ms goes to the view you just left and puts you back in
-Insert on it. Lock the view with `Alt l` when the program needs every `Esc`.
+Insert on it. [Timing and motion](#timing-and-motion) can allow more time. Lock
+the view with `Alt l` when the program needs every `Esc`.
 
 ### Single-key shortcuts
 
@@ -247,6 +248,35 @@ single_key_shortcuts = "alt"
 Text entry, menu choices and keys specific to the focused component, such as
 scrollback navigation and review commands, keep their usual bindings. An
 invalid setting shows a warning and leaves single-key shortcuts enabled.
+
+### Timing and motion
+
+To get more time for `Esc Esc` and notices, or to stop the spinners, add an
+`[accessibility]` table to the same `config.toml` and restart lune.
+
+```toml
+[accessibility]
+esc_again_ms = 3000
+toast_timeout_scale = 10
+toast_auto_fade = true
+reduced_motion = true
+```
+
+- `esc_again_ms` is how long the second `Esc` of `Esc Esc` can take, from 1 to
+  60000 milliseconds. The default is 300. `"off"` removes the limit: the next
+  `Esc` counts until you press another key, click, paste or change focus.
+- `toast_timeout_scale` keeps each notice longer, from 1 to 100 times its usual
+  time. The default is 1.
+- `toast_auto_fade = false` keeps the newest 16 notices until you dismiss them.
+  The default is `true`.
+- `reduced_motion = true` holds every lune spinner still. The default is
+  `false`.
+
+While lune runs, `Layout` › `Reduced motion` (`Space l m`) turns reduced motion
+on or off, and `Log` › `Pause toasts` (`Space n p`) pauses or resumes fading.
+Both last until lune restarts. Notices already past their time fade as soon as
+you resume. An invalid setting shows a warning, and lune then uses the defaults
+for the whole table.
 
 ### Reading aloud
 
@@ -344,7 +374,8 @@ each view in a tab of its own, and `Show as panes` gathers them all into one
 tab.
 
 The status bar shows the newest notice and counts other active notices.
-Info fades after 3 seconds, warnings after 10 and errors after 15. Press `x`
+Info fades after 3 seconds, warnings after 10 and errors after 15, unless
+[Timing and motion](#timing-and-motion) says otherwise. Press `x`
 in the sidebar or choose `Log` › `Dismiss notice` to dismiss the newest sooner.
 `Log` › `Open` shows the full text of recent notices, including faded ones,
 newest first. `Log` › `Yank` copies the one under the cursor, or the whole log

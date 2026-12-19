@@ -105,6 +105,9 @@ pub struct Theme {
     pub mute: Rgb,
     pub rule: Rgb,
     pub edge: Rgb,
+    pub fill_accent: Rgb,
+    pub fill_blue: Rgb,
+    pub border: Rgb,
 }
 
 impl Theme {
@@ -188,6 +191,9 @@ pub const DARK: Theme = Theme {
     mute: rgb(0x96, 0x92, 0xb0),
     rule: rgb(0x7b, 0x77, 0x96),
     edge: rgb(0xa2, 0x9e, 0xbd),
+    fill_accent: rgb(0x6d, 0x42, 0xb8),
+    fill_blue: rgb(0x28, 0x5c, 0xb8),
+    border: rgb(0x8c, 0x87, 0xa8),
 };
 
 pub const LIGHT: Theme = Theme {
@@ -206,6 +212,9 @@ pub const LIGHT: Theme = Theme {
     mute: rgb(0x5f, 0x5b, 0x7a),
     rule: rgb(0x7f, 0x7b, 0x9a),
     edge: rgb(0x69, 0x65, 0x84),
+    fill_accent: rgb(0x62, 0x33, 0xa8),
+    fill_blue: rgb(0x1b, 0x4f, 0xa8),
+    border: rgb(0x6d, 0x69, 0x88),
 };
 
 pub const HIGH_CONTRAST_DARK: Theme = Theme {
@@ -224,6 +233,9 @@ pub const HIGH_CONTRAST_DARK: Theme = Theme {
     mute: rgb(0xae, 0xaa, 0xcb),
     rule: rgb(0x88, 0x84, 0xa6),
     edge: rgb(0xa4, 0xa0, 0xc2),
+    fill_accent: rgb(0x5a, 0x2d, 0xa3),
+    fill_blue: rgb(0x18, 0x4b, 0xa3),
+    border: rgb(0x92, 0x8e, 0xb0),
 };
 
 pub const HIGH_CONTRAST_LIGHT: Theme = Theme {
@@ -242,6 +254,9 @@ pub const HIGH_CONTRAST_LIGHT: Theme = Theme {
     mute: rgb(0x4b, 0x47, 0x64),
     rule: rgb(0x6b, 0x67, 0x86),
     edge: rgb(0x56, 0x52, 0x71),
+    fill_accent: rgb(0x48, 0x1c, 0x8a),
+    fill_blue: rgb(0x0f, 0x39, 0x82),
+    border: rgb(0x57, 0x53, 0x70),
 };
 
 pub const THEMES: [Theme; 4] = [DARK, LIGHT, HIGH_CONTRAST_DARK, HIGH_CONTRAST_LIGHT];
@@ -524,6 +539,109 @@ mod tests {
                     ratio < text_ratio,
                     "EDGE on {ground_name} in {:?} ({ratio:.2}:1) must stay quieter than TEXT ({text_ratio:.2}:1)",
                     theme.ink
+                );
+            }
+        }
+    }
+
+    fn blend_over(foreground: Rgb, ground: Rgb, alpha: f64) -> Rgb {
+        fn channel(fg: u8, bg: u8, alpha: f64) -> u8 {
+            let blended = f64::from(fg) * alpha + f64::from(bg) * (1.0 - alpha);
+            assert!((0.0..=255.0).contains(&blended));
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "blended channel is asserted within 0..=255"
+            )]
+            let rounded = blended.round() as u8;
+            rounded
+        }
+        assert!((0.0..=1.0).contains(&alpha));
+        rgb(
+            channel(foreground.red, ground.red, alpha),
+            channel(foreground.green, ground.green, alpha),
+            channel(foreground.blue, ground.blue, alpha),
+        )
+    }
+
+    #[test]
+    fn solid_fills_keep_readable_contrast_against_white_in_every_theme() {
+        let white = rgb(0xff, 0xff, 0xff);
+        let floors = [
+            ("DARK", DARK, 4.5),
+            ("LIGHT", LIGHT, 4.5),
+            ("HIGH_CONTRAST_DARK", HIGH_CONTRAST_DARK, 7.0),
+            ("HIGH_CONTRAST_LIGHT", HIGH_CONTRAST_LIGHT, 7.0),
+        ];
+        assert_eq!(floors.len(), THEMES.len());
+        for (theme_name, theme, floor) in floors {
+            let fills = [
+                ("FILL_ACCENT", theme.fill_accent),
+                ("FILL_BLUE", theme.fill_blue),
+            ];
+            for (fill_name, fill) in fills {
+                let ratio = white.contrast(fill);
+                assert!(
+                    ratio >= floor,
+                    "WHITE on {fill_name} in {theme_name} has contrast {ratio:.2}:1, \
+                     below {floor}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_composited_status_pills_keep_readable_contrast_on_ink_and_surface() {
+        const PILL_ALPHA: f64 = 0.16;
+        let hues = [
+            Hue::Red,
+            Hue::Green,
+            Hue::Yellow,
+            Hue::Blue,
+            Hue::Mauve,
+            Hue::Cyan,
+            Hue::Peach,
+            Hue::Mute,
+            Hue::Accent,
+        ];
+        for theme in THEMES {
+            for (ground_name, ground) in [("INK", theme.ink), ("SURFACE", theme.surface)] {
+                for hue in hues {
+                    let tint = theme.hue(hue);
+                    let composite = blend_over(tint, ground, PILL_ALPHA);
+                    let foreground = if hue == Hue::Mute { theme.text } else { tint };
+                    let ratio = foreground.contrast(composite);
+                    assert!(
+                        ratio >= READABLE_CONTRAST_MIN,
+                        "{hue:?} pill on {ground_name} in {:?} has contrast {ratio:.2}:1, \
+                         below {READABLE_CONTRAST_MIN}:1",
+                        theme.ink
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn control_borders_keep_distinct_contrast_against_adjacent_grounds() {
+        let floors = [
+            ("DARK", DARK, 3.0),
+            ("LIGHT", LIGHT, 3.0),
+            ("HIGH_CONTRAST_DARK", HIGH_CONTRAST_DARK, 4.5),
+            ("HIGH_CONTRAST_LIGHT", HIGH_CONTRAST_LIGHT, 4.5),
+        ];
+        assert_eq!(floors.len(), THEMES.len());
+        for (theme_name, theme, floor) in floors {
+            for (ground_name, ground) in [
+                ("INK", theme.ink),
+                ("SURFACE", theme.surface),
+                ("LIFTED", theme.lifted),
+            ] {
+                let ratio = theme.border.contrast(ground);
+                assert!(
+                    ratio >= floor,
+                    "BORDER on {ground_name} in {theme_name} has contrast {ratio:.2}:1, \
+                     below {floor}:1"
                 );
             }
         }

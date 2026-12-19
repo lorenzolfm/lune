@@ -4,28 +4,21 @@ import SwiftUI
 struct InboxSectionHeader: View {
     let title: String
     let count: Int
-    let tint: Color
+    let hue: MoonlightHue
 
-    init(title: String, count: Int, tint: Color) {
+    init(title: String, count: Int, hue: MoonlightHue) {
         precondition(!title.isEmpty, "inbox section header title must not be empty")
         precondition(count >= 0, "inbox section header count must be non-negative")
         self.title = title
         self.count = count
-        self.tint = tint
+        self.hue = hue
     }
 
     var body: some View {
         AdaptiveRowHeader(alignment: .firstTextBaseline) {
             Text(title)
         } trailing: {
-            Text("\(count)")
-                .font(Palette.Typography.badge)
-                .monospacedDigit()
-                .foregroundStyle(tint)
-                .padding(.horizontal, Palette.Spacing.chipHorizontal)
-                .padding(.vertical, Palette.Spacing.chipVertical)
-                .background(tint.opacity(0.16), in: Capsule())
-                .textCase(nil)
+            StatusPill("\(count)", hue: hue)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title), \(count)")
@@ -76,7 +69,7 @@ struct NeedRow: View {
             Button("Mark done", systemImage: "checkmark.circle") {
                 resolve()
             }
-            .tint(Palette.accent)
+            .tint(Palette.fillAccent)
             .disabled(resolution != .open)
         }
         .contextMenu {
@@ -202,13 +195,13 @@ struct AgentRow: View {
                 Button("Open terminal", systemImage: "terminal") {
                     onOpenTerminal(TerminalPlace(terminal: terminal, title: agent.name))
                 }
-                .tint(Palette.accent)
+                .tint(Palette.fillAccent)
             }
             if let askPlace {
                 Button("Ask here", systemImage: "bubble.left") {
                     onAsk(askPlace)
                 }
-                .tint(Palette.blue)
+                .tint(Palette.fillBlue)
             }
         }
         .contextMenu {

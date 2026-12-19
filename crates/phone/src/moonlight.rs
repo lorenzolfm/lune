@@ -77,6 +77,9 @@ pub struct Moonlight {
     pub rule: Rgb,
     pub edge: Rgb,
     pub accent: Rgb,
+    pub fill_accent: Rgb,
+    pub fill_blue: Rgb,
+    pub border: Rgb,
 }
 
 impl From<Theme> for Moonlight {
@@ -98,6 +101,9 @@ impl From<Theme> for Moonlight {
             rule: theme.rule.into(),
             edge: theme.edge.into(),
             accent: theme.accent().into(),
+            fill_accent: theme.fill_accent.into(),
+            fill_blue: theme.fill_blue.into(),
+            border: theme.border.into(),
         }
     }
 }
@@ -154,6 +160,9 @@ mod tests {
             rule,
             edge,
             accent,
+            fill_accent,
+            fill_blue,
+            border,
         } = moonlight(MoonlightScheme::Dark, MoonlightContrast::Standard);
         let named = [
             ink, text, surface, lifted, raised, red, green, yellow, blue, mauve, cyan, peach, mute,
@@ -161,6 +170,9 @@ mod tests {
         ];
         assert_eq!(named, moonlight::ALL.map(Rgb::from));
         assert_eq!(accent, Rgb::from(moonlight::ACCENT));
+        assert_eq!(fill_accent, Rgb::from(moonlight::DARK.fill_accent));
+        assert_eq!(fill_blue, Rgb::from(moonlight::DARK.fill_blue));
+        assert_eq!(border, Rgb::from(moonlight::DARK.border));
     }
 
     #[test]

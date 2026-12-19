@@ -11,7 +11,7 @@ use luned::log;
 use luned::transcripts::{Reading, SessionId, TAILS_BYTES, TranscriptEnd, Turn, one_line};
 
 use crate::brief;
-use crate::host::{Event, Events, NO_LUNED};
+use crate::host::{Event, Events, no_service};
 use crate::jobs;
 use crate::machines::Machine;
 use crate::picker::{Here, Seated};
@@ -731,7 +731,7 @@ pub fn unread(due: &Due, why: &str) -> Read {
 
 pub fn read(due: Due, luned: Option<&Path>, events: &Events) -> Option<Read> {
     if due.transcript.is_some() && luned.is_none() {
-        return Some(unread(&due, NO_LUNED));
+        return Some(unread(&due, &no_service()));
     }
     let slot = match jobs::try_slot() {
         Ok(slot) => slot,
