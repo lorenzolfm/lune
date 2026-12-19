@@ -2,8 +2,8 @@ import LunePhone
 
 extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
-        let target = terminal.terminalID
-        return model?.inbox.first { $0.seatedTerminal?.terminalID == target }
+        guard model != nil else { return nil }
+        return agentsByTerminalID[terminal.terminalID]
     }
 
     func project(at seat: ProjectSeat) -> Project? {
@@ -11,7 +11,8 @@ extension Luned {
     }
 
     func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        projects(on: machine).lazy.flatMap(\.holds.worktrees).first { $0.id == id }
+        guard model != nil else { return nil }
+        return worktreesByKey[WorktreeKey(machine: machine, id: id)]
     }
 
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {

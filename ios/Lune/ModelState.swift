@@ -1,9 +1,46 @@
 import Foundation
 import LunePhone
+import os
 
 struct ProjectSeat: Hashable {
     let machine: String
     let project: UInt64
+}
+
+struct WorktreeKey: Hashable {
+    let machine: String
+    let id: UInt64
+}
+
+func indexAgents(in inbox: [Agent]) -> [TerminalID: Agent] {
+    var agents: [TerminalID: Agent] = [:]
+    agents.reserveCapacity(inbox.count)
+    for agent in inbox {
+        guard let terminalID = agent.seatedTerminal?.terminalID else { continue }
+        if agents[terminalID] == nil {
+            agents[terminalID] = agent
+        }
+    }
+    return agents
+}
+
+func indexWorktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
+    var seenMachines: Set<String> = []
+    var worktrees: [WorktreeKey: Worktree] = [:]
+    for machine in machines {
+        guard seenMachines.insert(machine.name).inserted,
+            case .kept(let projects) = machine.held
+        else { continue }
+        for project in projects {
+            for worktree in project.holds.worktrees {
+                let key = WorktreeKey(machine: machine.name, id: worktree.id)
+                if worktrees[key] == nil {
+                    worktrees[key] = worktree
+                }
+            }
+        }
+    }
+    return worktrees
 }
 
 enum Heard {
@@ -68,8 +105,50 @@ nonisolated struct TerminalID: Hashable, Sendable {
     }
 }
 
+nonisolated private final class TerminalIDBox: Sendable {
+    let value: TerminalID
+
+    init(_ value: TerminalID) {
+        self.value = value
+    }
+}
+
+nonisolated private final class TerminalIDCache: @unchecked Sendable {
+    static let shared = TerminalIDCache()
+
+    private let lock = OSAllocatedUnfairLock()
+    private let entries = NSMapTable<TerminalKey, TerminalIDBox>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: [.strongMemory])
+
+    func id(for terminal: TerminalKey) -> TerminalID {
+        if let cached = lock.withLock({ entries.object(forKey: terminal) }) {
+            return cached.value
+        }
+        let computed = TerminalID(terminal)
+        let box = TerminalIDBox(computed)
+        return lock.withLock {
+            if let cached = entries.object(forKey: terminal) {
+                return cached.value
+            }
+            entries.setObject(box, forKey: terminal)
+            return computed
+        }
+    }
+}
+
 extension TerminalKey {
-    var terminalID: TerminalID { TerminalID(self) }
+    nonisolated var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
+}
+
+private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {
+    if lhs === rhs {
+        return true
+    }
+    guard let lhs, let rhs else {
+        return false
+    }
+    return lhs.terminalID == rhs.terminalID
 }
 
 func sameModel(_ lhs: Model?, _ rhs: Model?) -> Bool {
@@ -99,7 +178,7 @@ private func sameNeed(_ lhs: Need, _ rhs: Need) -> Bool {
         && lhs.what == rhs.what
         && lhs.action == rhs.action
         && lhs.since == rhs.since
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
 private func sameFlows(_ lhs: [FlowEntry], _ rhs: [FlowEntry]) -> Bool {
@@ -113,7 +192,7 @@ private func sameFlow(_ lhs: FlowEntry, _ rhs: FlowEntry) -> Bool {
         && lhs.worktree == rhs.worktree
         && lhs.worktreeName == rhs.worktreeName
         && lhs.flow == rhs.flow
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
 }
 
 private func sameAgents(_ lhs: [Agent], _ rhs: [Agent]) -> Bool {
@@ -127,7 +206,7 @@ private func sameAgent(_ lhs: Agent, _ rhs: Agent) -> Bool {
         && lhs.startedAt == rhs.startedAt
         && lhs.harness == rhs.harness
         && lhs.sessionCostMicroUsd == rhs.sessionCostMicroUsd
-        && lhs.terminal?.terminalID == rhs.terminal?.terminalID
+        && sameTerminal(lhs.terminal, rhs.terminal)
         && lhs.name == rhs.name
         && lhs.placed == rhs.placed
         && lhs.status == rhs.status
