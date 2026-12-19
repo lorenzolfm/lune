@@ -88,6 +88,17 @@ struct MoonList<Content: View>: View {
     }
 }
 
+private struct ProminentAction: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content
+            .buttonStyle(.borderedProminent)
+            .tint(isEnabled ? Palette.fillAccent : Palette.accent)
+            .foregroundStyle(isEnabled ? Color.white : Palette.text)
+    }
+}
+
 extension View {
     func moonlit() -> some View {
         frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -101,8 +112,7 @@ extension View {
     }
 
     func prominentAction() -> some View {
-        buttonStyle(.borderedProminent)
-            .tint(Palette.fillAccent)
+        modifier(ProminentAction())
     }
 
     func controlBorder(cornerRadius: CGFloat, selected: Bool) -> some View {
