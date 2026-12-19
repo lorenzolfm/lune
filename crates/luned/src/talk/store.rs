@@ -69,9 +69,11 @@ struct DiskProactiveRef<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct SaveOutcome {
-    pub(super) serialized: bool,
-    pub(super) wrote_disk: bool,
+pub enum Saved {
+    InMemory,
+    Unchanged,
+    SameBytes,
+    Written,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,16 +153,7 @@ impl ProactiveStore {
         &mut self,
         scheduler: &SchedulerState,
         notified_causes: &BTreeSet<CauseKey>,
-    ) -> Result<(), String> {
-        self.save_with_outcome(scheduler, notified_causes)
-            .map(|_| ())
-    }
-
-    pub(super) fn save_with_outcome(
-        &mut self,
-        scheduler: &SchedulerState,
-        notified_causes: &BTreeSet<CauseKey>,
-    ) -> Result<SaveOutcome, String> {
+    ) -> Result<Saved, String> {
         assert!(notified_causes.len() <= CAUSES_MAX);
         match &mut self.backing {
             Backing::Unopened(state) => {
@@ -170,10 +163,7 @@ impl ProactiveStore {
                 if state.notified_causes != *notified_causes {
                     state.notified_causes.clone_from(notified_causes);
                 }
-                Ok(SaveOutcome {
-                    serialized: false,
-                    wrote_disk: false,
-                })
+                Ok(Saved::InMemory)
             }
             Backing::Disk {
                 path,
@@ -184,10 +174,7 @@ impl ProactiveStore {
                     && state.scheduler == *scheduler
                     && state.notified_causes == *notified_causes
                 {
-                    return Ok(SaveOutcome {
-                        serialized: false,
-                        wrote_disk: false,
-                    });
+                    return Ok(Saved::Unchanged);
                 }
                 let disk = DiskProactiveRef {
                     version: STORE_VERSION,
@@ -210,10 +197,7 @@ impl ProactiveStore {
                     if state.notified_causes != *notified_causes {
                         state.notified_causes.clone_from(notified_causes);
                     }
-                    return Ok(SaveOutcome {
-                        serialized: true,
-                        wrote_disk: false,
-                    });
+                    return Ok(Saved::SameBytes);
                 }
                 write_private_atomic(path, &bytes)?;
                 *written = Some(bytes);
@@ -223,10 +207,7 @@ impl ProactiveStore {
                 if state.notified_causes != *notified_causes {
                     state.notified_causes.clone_from(notified_causes);
                 }
-                Ok(SaveOutcome {
-                    serialized: true,
-                    wrote_disk: true,
-                })
+                Ok(Saved::Written)
             }
         }
     }
@@ -500,39 +481,21 @@ mod tests {
             last_briefed_at: Some(UNIX_EPOCH + Duration::from_secs(1_765_000_000)),
         };
 
-        let first = store.save_with_outcome(&scheduler, &causes).unwrap();
-        assert_eq!(
-            first,
-            SaveOutcome {
-                serialized: true,
-                wrote_disk: true,
-            }
-        );
+        let first = store.save(&scheduler, &causes).unwrap();
+        assert_eq!(first, Saved::Written);
 
         let path = dir.path().join(PROACTIVE_FILE);
         let initial_meta = fs::metadata(&path).unwrap();
         for _ in 0..64 {
-            let outcome = store.save_with_outcome(&scheduler, &causes).unwrap();
-            assert_eq!(
-                outcome,
-                SaveOutcome {
-                    serialized: false,
-                    wrote_disk: false,
-                }
-            );
+            let outcome = store.save(&scheduler, &causes).unwrap();
+            assert_eq!(outcome, Saved::Unchanged);
         }
         let after_meta = fs::metadata(&path).unwrap();
         assert_eq!(after_meta.ino(), initial_meta.ino());
 
         scheduler.last_input_at = Some(UNIX_EPOCH + Duration::from_secs(1_765_000_123));
-        let updated = store.save_with_outcome(&scheduler, &causes).unwrap();
-        assert_eq!(
-            updated,
-            SaveOutcome {
-                serialized: true,
-                wrote_disk: true,
-            }
-        );
+        let updated = store.save(&scheduler, &causes).unwrap();
+        assert_eq!(updated, Saved::Written);
 
         let (reloaded, warning) = ProactiveStore::open(Some(dir.path()), true);
         assert_eq!(warning, None);

@@ -1,13 +1,14 @@
 use std::env;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
+
+use super::stamp::FileStamp;
 
 const SECONDS_PER_MINUTE: i64 = 60;
 const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
@@ -293,28 +294,9 @@ fn offset_from_tz_env(tz: &str, unix_secs: i64) -> Option<i64> {
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TzifMeta {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-impl TzifMeta {
-    fn from_metadata(meta: &Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }
-    }
-}
-
 struct CachedTzif {
     path: PathBuf,
-    meta: TzifMeta,
+    meta: FileStamp,
     bytes: Vec<u8>,
 }
 
@@ -332,7 +314,7 @@ impl TzifCache {
         Self { entry: None }
     }
 
-    fn lookup(&self, path: &Path, meta: &TzifMeta, unix_secs: i64) -> CacheLookup {
+    fn lookup(&self, path: &Path, meta: &FileStamp, unix_secs: i64) -> CacheLookup {
         let Some(cached) = self.entry.as_ref() else {
             return CacheLookup::Miss;
         };
@@ -343,7 +325,7 @@ impl TzifCache {
         }
     }
 
-    fn store(&mut self, path: PathBuf, meta: TzifMeta, bytes: Vec<u8>) {
+    fn store(&mut self, path: PathBuf, meta: FileStamp, bytes: Vec<u8>) {
         self.entry = Some(CachedTzif { path, meta, bytes });
     }
 }
@@ -369,7 +351,7 @@ fn offset_from_tzif_file_with_cache(
     if meta.len() > limit {
         return (None, false);
     }
-    let stamp = TzifMeta::from_metadata(&meta);
+    let stamp = FileStamp::of(&meta);
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let CacheLookup::Hit(offset) = guard.lookup(path, &stamp, unix_secs) {
@@ -395,7 +377,7 @@ fn offset_from_tzif_file_with_cache(
         return (None, true);
     }
     let offset = parse_tzif_offset(&bytes, unix_secs);
-    let file_stamp = TzifMeta::from_metadata(&file_meta);
+    let file_stamp = FileStamp::of(&file_meta);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     guard.store(path.to_path_buf(), file_stamp, bytes);
     (offset, true)
@@ -873,6 +855,7 @@ fn parse_digits(
 
 #[cfg(test)]
 mod tests {
+    use super::super::stamp;
     use super::*;
 
     fn date(year: i32, month: u8, day: u8) -> LocalDate {
@@ -1135,6 +1118,12 @@ mod tests {
             (Some(-3 * 3600), false)
         );
 
+        stamp::rewritten_with_its_old_times(&path, &build_fixed_tzif(-14_400, b"\n<-04>4\n"));
+        assert_eq!(
+            offset_from_tzif_file_with_cache(&cache, &path, ts),
+            (Some(-4 * 3600), true)
+        );
+
         let other = dir.path().join("other");
         fs::write(&other, build_fixed_tzif(3600, b"\nCET-1\n")).unwrap();
         assert_eq!(
@@ -1143,7 +1132,7 @@ mod tests {
         );
         assert_eq!(
             offset_from_tzif_file_with_cache(&cache, &path, ts),
-            (Some(-3 * 3600), true)
+            (Some(-4 * 3600), true)
         );
     }
 }
