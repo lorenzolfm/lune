@@ -691,11 +691,12 @@ impl CommentBuffer {
             .pop()
             .expect("non-empty undo stack has a top entry");
         let id = restored.comment.id;
+        assert!(self.get(id).is_none());
         let comments = Arc::make_mut(&mut self.comments);
         let insert_at = restored.index.min(comments.len());
         comments.insert(insert_at, restored.comment);
-        self.next_id = self.next_id.max(id.get());
         self.revision = self.revision.wrapping_add(1);
+        assert!(id.get() <= self.next_id);
         assert!(self.comments.len() <= LOCAL_COMMENTS_MAX);
         Ok(Some(id))
     }
@@ -712,6 +713,8 @@ impl CommentBuffer {
         }
         let before = self.len();
         Arc::make_mut(&mut self.comments).retain(|comment| sent.get(comment.id) != Some(comment));
+        Arc::make_mut(&mut self.undo)
+            .retain(|deleted| sent.get(deleted.comment.id) != Some(&deleted.comment));
         if self.len() != before {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -3255,6 +3258,19 @@ diff --git a/src/search.rs b/src/search.rs
         assert_eq!(buf.comments()[1].id(), second);
         assert_eq!(buf.comments()[1].anchor().lines(), LineRange::single(2));
         assert_eq!(buf.comments()[2].id(), third);
+
+        let sent = buf.clone();
+        let unsent = buf.add(anchor_at(4), "unsent").unwrap();
+        assert!(buf.delete(unsent));
+        assert!(buf.delete(first));
+        buf.remove_sent(&sent);
+        assert!(buf.is_empty());
+        assert_eq!(buf.undo_delete(), Ok(Some(unsent)));
+        assert_eq!(
+            buf.undo_delete(),
+            Ok(None),
+            "a comment that was sent does not come back"
+        );
 
         let mut capped = CommentBuffer::new();
         for index in 0..LOCAL_COMMENTS_MAX {

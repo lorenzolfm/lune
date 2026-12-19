@@ -402,15 +402,14 @@ impl CommentDialog {
                         return CommentOutcome::Deleted;
                     }
                     KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
-                        if comments.is_empty() && !has_capacity {
-                            return CommentOutcome::Notice(
-                                WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned(),
-                            );
-                        }
                         match comments.undo_delete() {
-                            Ok(Some(_)) => {
+                            Ok(Some(id)) => {
                                 *snapshot = comments.clone();
-                                *cursor = (*cursor).min(snapshot.len().saturating_sub(1));
+                                *cursor = snapshot
+                                    .comments()
+                                    .iter()
+                                    .position(|comment| comment.id() == id)
+                                    .expect("a restored comment is in the buffer");
                                 return CommentOutcome::Restored;
                             }
                             Ok(None) => {}
@@ -3855,6 +3854,10 @@ mod tests {
             CommentOutcome::Restored
         ));
         assert_eq!(comments.len(), 2);
+        assert!(
+            matches!(dialog, CommentDialog::Browse { cursor: 0, .. }),
+            "the cursor lands on the restored comment"
+        );
         assert!(matches!(
             dialog.key(&KeyEvent::from(KeyCode::Delete), &mut comments, true),
             CommentOutcome::Deleted

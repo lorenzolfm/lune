@@ -104,6 +104,7 @@ pub enum DiffPanelAction {
     Close,
     Reload,
     SendComments(CommentBatch),
+    Info(&'static str),
     Notice(String),
 }
 
@@ -1262,11 +1263,11 @@ impl DiffPanel {
             CommentOutcome::Deleted => {
                 self.editor = None;
                 self.keep_visible();
-                DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+                DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
             }
             CommentOutcome::Restored => {
                 self.keep_visible();
-                DiffPanelAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
             }
             CommentOutcome::Notice(message) => DiffPanelAction::Notice(message),
         }
@@ -1325,7 +1326,7 @@ impl DiffPanel {
         };
         if self.comments.delete(id) {
             self.keep_visible();
-            return DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned());
+            return DiffPanelAction::Info(COMMENT_DELETED_NOTICE);
         }
         DiffPanelAction::None
     }
@@ -1340,7 +1341,7 @@ impl DiffPanel {
         match self.comments.undo_delete() {
             Ok(Some(_)) => {
                 self.keep_visible();
-                DiffPanelAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
             }
             Ok(None) => DiffPanelAction::None,
             Err(err) => DiffPanelAction::Notice(err.to_string()),
@@ -4644,20 +4645,20 @@ new mode 100755\n";
         press(&mut panel, KeyCode::Down);
         assert_eq!(
             panel.key(&key(KeyCode::Delete)),
-            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert_eq!(panel.comments().len(), 1);
         assert_eq!(panel.comments().comments()[0].body(), "first");
         assert_eq!(
             panel.key(&key(KeyCode::Char('u'))),
-            DiffPanelAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
         );
         assert_eq!(panel.comments().len(), 2);
         press(&mut panel, KeyCode::Char('C'));
         press(&mut panel, KeyCode::Down);
         assert_eq!(
             panel.key(&key(KeyCode::Backspace)),
-            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert_eq!(panel.comments().len(), 1);
         press(&mut panel, KeyCode::Char('C'));
@@ -4743,17 +4744,17 @@ new mode 100755\n";
 
         assert_eq!(
             panel.key(&key(KeyCode::Char('d'))),
-            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(panel.comments().is_empty());
         assert_eq!(
             panel.key(&key(KeyCode::Char('u'))),
-            DiffPanelAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
         );
         assert_eq!(panel.comments().len(), 1);
         assert_eq!(
             panel.key(&key(KeyCode::Backspace)),
-            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(panel.comments().is_empty());
     }
@@ -5073,7 +5074,7 @@ new mode 100755\n";
         let rebuilds_before_delete = panel.comment_cache_rebuilds;
         assert_eq!(
             panel.key(&key(KeyCode::Char('d'))),
-            DiffPanelAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
         );
         let (_, deleted_lines) = render_lines(&mut panel, 60, 24);
         assert!(panel.comment_cache_rebuilds > rebuilds_before_delete);

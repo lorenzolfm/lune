@@ -153,6 +153,7 @@ pub enum ReviewAction {
     Reload,
     Explain(SelectionExcerpt),
     Ask(SelectionExcerpt),
+    Info(&'static str),
     Notice(String),
     MutateFindings(Box<ReviewMutation>),
     OpenFindings {
@@ -1107,14 +1108,14 @@ impl ReviewPane {
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
-                    ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+                    ReviewAction::Info(COMMENT_DELETED_NOTICE)
                 }
                 CommentOutcome::Restored => {
                     self.invalidate_local_comments();
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
-                    ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+                    ReviewAction::Info(COMMENT_RESTORED_NOTICE)
                 }
                 CommentOutcome::Notice(message) => ReviewAction::Notice(message),
             };
@@ -1377,7 +1378,7 @@ impl ReviewPane {
         if !body.is_empty() {
             self.keep_display_visible(body, None);
         }
-        ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+        ReviewAction::Info(COMMENT_DELETED_NOTICE)
     }
 
     fn undo_delete_local_comment(&mut self, body: Rect, has_capacity: bool) -> ReviewAction {
@@ -1393,7 +1394,7 @@ impl ReviewPane {
                 if !body.is_empty() {
                     self.keep_display_visible(body, None);
                 }
-                ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+                ReviewAction::Info(COMMENT_RESTORED_NOTICE)
             }
             Ok(None) => ReviewAction::None,
             Err(err) => ReviewAction::Notice(err.to_string()),
@@ -5325,26 +5326,26 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         assert_eq!(
             pane.key(&press(KeyCode::Char('d'))),
-            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(pane.local_comments().is_empty());
         assert_eq!(
             pane.key(&press(KeyCode::Char('u'))),
-            ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
         );
         assert_eq!(pane.local_comments().len(), 1);
         assert_eq!(
             pane.key(&press(KeyCode::Backspace)),
-            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(pane.local_comments().is_empty());
         assert_eq!(
             pane.key(&press(KeyCode::Char('u'))),
-            ReviewAction::Notice(COMMENT_RESTORED_NOTICE.to_owned())
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
         );
         assert_eq!(
             pane.key(&press(KeyCode::Delete)),
-            ReviewAction::Notice(COMMENT_DELETED_NOTICE.to_owned())
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
         );
         assert!(pane.local_comments().is_empty());
     }
