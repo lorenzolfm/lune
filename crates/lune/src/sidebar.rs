@@ -14080,37 +14080,27 @@ fn row_lines(
             let age = since.map_or_default(|since| age(since, now));
             let reserve = if age.is_empty() { 0 } else { age.width() + 1 };
             let room = width.saturating_sub(MACHINE_LEAD + reserve + 1);
-            let base = format!(" · {word}");
-            let hint = (matches!(machine, Machine::Local) && away.is_none()).then(|| {
-                format!(
-                    " · {} to open",
-                    menu::spelled(Action::Projects, Origin::Sidebar)
-                )
-            });
             let (text, word) = match machine {
-                Machine::Local => (name.clone(), base),
-                Machine::Remote(_) => (format!("{name}{base}"), String::new()),
+                Machine::Local => {
+                    let word = format!(" · {word}");
+                    let hinted = format!(
+                        "{word} · {} to open",
+                        menu::spelled(Action::Projects, Origin::Sidebar)
+                    );
+                    let hint_fits = cells(name) + cells(&hinted) <= room;
+                    let word = if away.is_none() && hint_fits {
+                        hinted
+                    } else {
+                        word
+                    };
+                    (name.clone(), word)
+                }
+                Machine::Remote(_) => (format!("{name} · {word}"), String::new()),
             };
             let named = room.saturating_sub(cells(&word)).max(room.min(1));
             let shown = cut(&text, named);
             let worded = room - cells(&shown);
-            let word_len = cells(&word);
-            let (shown_word, word_cut) = if let Some(hint) = hint.as_deref()
-                && worded > word_len
-            {
-                let rest = worded - word_len;
-                let shown_hint = cut(hint, rest);
-                (
-                    format!("{word}{shown_hint}"),
-                    cut_at(0, MACHINE_LEAD + cells(&shown) + word_len, hint, rest),
-                )
-            } else {
-                (
-                    cut(&word, worded),
-                    cut_at(0, MACHINE_LEAD + cells(&shown), &word, worded),
-                )
-            };
-            let said = format!("{}{}", machine_label(name, &shown), shown_word);
+            let said = format!("{}{}", machine_label(name, &shown), cut(&word, worded));
             assert!(
                 cells(&said) <= room,
                 "a machine's name and word fit their room"
@@ -14126,7 +14116,10 @@ fn row_lines(
                 Span::raw(" ".repeat(gap)),
                 Span::styled(age, dim),
             ]);
-            let cuts = [cut_at(0, MACHINE_LEAD, &text, named), word_cut];
+            let cuts = [
+                cut_at(0, MACHINE_LEAD, &text, named),
+                cut_at(0, MACHINE_LEAD + cells(&shown), &word, worded),
+            ];
             let cuts = cuts.into_iter().flatten().collect();
             RowLines {
                 lines: vec![line],
@@ -27237,7 +27230,7 @@ mod tests {
         assert_eq!(row(&mut sidebar), new);
         let empty = screen(&mut sidebar, false, 32, 10)[2].clone();
         assert_eq!(
-            empty, " ▸ \u{f108} MAC · no projects · Supe…",
+            empty, " ▸ \u{f108} MAC · no projects",
             "a machine with none is one row"
         );
         sidebar.focus(Keys::Sidebar, test_wall());
@@ -32542,23 +32535,23 @@ mod tests {
     }
 
     #[test]
-    fn empty_local_machine_row_shows_open_project_hint_and_fits_narrow_widths() {
+    fn an_empty_local_machine_row_hints_how_to_open_a_project_only_where_the_hint_fits_whole() {
         let mut sidebar = fresh();
         sidebar.hear(host(Vec::new(), Vec::new()));
         assert!(sidebar.knows_of_no_projects());
 
+        let bare = format!(" ▸ \u{f108} MAC · {NO_PROJECTS}");
         let shortcut = menu::spelled(Action::Projects, Origin::Sidebar);
-        let wide = screen(&mut sidebar, false, 80, 8)[HEADER].clone();
-        assert!(wide.contains(NO_PROJECTS), "{wide:?}");
-        assert!(wide.contains(&shortcut), "{wide:?}");
-
-        for width in [NARROWEST, 20, 24, 32, 48] {
-            let line = screen(&mut sidebar, false, width, 8)[HEADER].clone();
-            assert!(
-                cells(&line) <= usize::from(width),
-                "width {width} overflowed: {line:?}"
-            );
-        }
+        let hinted = format!("{bare} · {shortcut} to open");
+        let (margin, border) = (1, 1);
+        let fits = u16::try_from(cells(&hinted) + margin + border).expect("a row fits a u16");
+        let mut row = |width: u16| screen(&mut sidebar, false, width, 8)[HEADER].clone();
+        assert_eq!(row(fits), hinted);
+        assert_eq!(row(fits - 1), bare, "no hint is cut");
+        assert_eq!(row(80), hinted);
+        let narrowest = row(NARROWEST);
+        assert!(cells(&narrowest) <= usize::from(NARROWEST), "{narrowest:?}");
+        assert!(!narrowest.contains(&shortcut), "{narrowest:?}");
     }
 
     #[test]

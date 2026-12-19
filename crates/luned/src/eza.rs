@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -8,7 +7,6 @@ use std::time::Duration;
 use lune_domain::projects::Dir;
 
 use crate::program;
-use crate::tools::{self, Tool};
 
 const ANSWER: Duration = Duration::from_secs(2);
 const FALLBACK_ENTRIES_MAX: usize = 2048;
@@ -38,7 +36,7 @@ fn listed_with(binary: &str, path: &Dir) -> Result<String, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return fallback_listed(path.as_path(), FALLBACK_ENTRIES_MAX);
         }
-        Err(error) => return Err(tools::unrun(Tool::Eza, "eza", &error)),
+        Err(error) => return Err(format!("eza could not be run: {error}")),
     };
     let program::Ran::Ended {
         status,
@@ -56,38 +54,46 @@ fn listed_with(binary: &str, path: &Dir) -> Result<String, String> {
     Ok(listed)
 }
 
-fn fallback_listed(path: &Path, max_entries: usize) -> Result<String, String> {
-    let read = fs::read_dir(path).map_err(|error| error.to_string())?;
+fn fallback_listed(path: &Path, entries_max: usize) -> Result<String, String> {
+    let why = |error: io::Error| before(&error.to_string(), " (os error ").to_owned();
     let mut entries: Vec<(bool, String)> = Vec::new();
-    let mut truncated = false;
-    for entry in read {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entries.len() >= max_entries {
-            truncated = true;
+    let mut left_out = false;
+    for entry in fs::read_dir(path).map_err(why)? {
+        let entry = entry.map_err(why)?;
+        if entries.len() == entries_max {
+            left_out = true;
             break;
         }
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        let name = entry.file_name().to_string_lossy().into_owned();
-        entries.push((is_dir, name));
+        entries.push((is_dir, printable(&entry.file_name().to_string_lossy())));
     }
-    entries.sort_by(|(a_dir, a_name), (b_dir, b_name)| {
-        b_dir
-            .cmp(a_dir)
-            .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
-            .then_with(|| a_name.cmp(b_name))
-    });
-    let mut out = String::new();
+    assert!(
+        entries.len() <= entries_max,
+        "the fallback lists no more than its bound"
+    );
+    entries.sort_by_cached_key(|(is_dir, name)| (!is_dir, name.to_lowercase(), name.clone()));
+    let mut listed = if left_out {
+        format!("… more than {entries_max} entries, not all listed\n")
+    } else {
+        String::new()
+    };
     for (is_dir, name) in entries {
-        out.push_str(&name);
-        if is_dir {
-            out.push('/');
+        listed.push_str(&name);
+        listed.push_str(if is_dir { "/\n" } else { "\n" });
+    }
+    Ok(listed)
+}
+
+fn printable(name: &str) -> String {
+    let mut shown = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
         }
-        out.push('\n');
     }
-    if truncated {
-        let _ = writeln!(out, "… (showing first {max_entries} entries)");
-    }
-    Ok(out)
+    shown
 }
 
 fn refusal(path: &str, stderr: &str) -> Option<String> {
@@ -143,13 +149,24 @@ mod tests {
         let missing = temp.path().join("does-not-exist");
         let err = fallback_listed(&missing, FALLBACK_ENTRIES_MAX)
             .expect_err("missing directory should return an error");
-        assert_ne!(err, "");
+        assert_eq!(err, "No such file or directory");
 
         fs::write(temp.path().join("a.txt"), "").expect("write a");
         fs::write(temp.path().join("b.txt"), "").expect("write b");
         fs::write(temp.path().join("c.txt"), "").expect("write c");
         let capped = fallback_listed(temp.path(), 2).expect("capped listing");
-        assert!(capped.contains("showing first 2 entries"), "{capped:?}");
-        assert_eq!(capped.lines().count(), 3);
+        let lines: Vec<&str> = capped.lines().collect();
+        assert_eq!(lines[0], "… more than 2 entries, not all listed");
+        assert_eq!(lines.len(), 3);
+        let whole = fallback_listed(temp.path(), 3).expect("a listing at its bound");
+        assert_eq!(whole, "a.txt\nb.txt\nc.txt\n");
+    }
+
+    #[test]
+    fn the_fallback_escapes_a_name_that_would_drive_the_terminal_or_break_its_line() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("a\u{1b}[2J\nb"), "").expect("write a");
+        let listed = fallback_listed(temp.path(), FALLBACK_ENTRIES_MAX).expect("listing");
+        assert_eq!(listed, "a\\u{1b}[2J\\nb\n");
     }
 }

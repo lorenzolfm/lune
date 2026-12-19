@@ -1852,10 +1852,10 @@ fn no_clone(link: &Link, seen: &HashMap<Dir, Looked>) -> Unready {
         | Layout::Unsaid => None,
     };
     if let Some(dir) = laid_out(Layout::Worked) {
-        return Unready::Failed(tools::git_clone_layout(dir, Some(&repository)));
+        return Unready::Failed(tools::git_folder_apart(dir, Some(&repository)));
     }
     if let Some(dir) = laid_out(Layout::BareElsewhere) {
-        return Unready::Failed(tools::bare_elsewhere_layout(dir, Some(&repository)));
+        return Unready::Failed(tools::bare_elsewhere(dir, Some(&repository)));
     }
     if let Some((dir, why)) = seen.iter().filter_map(refused).min() {
         return Unready::Failed(format!(
@@ -3073,7 +3073,7 @@ fn made_of(found: &Repo, plan: &Plan) -> Result<Dir, String> {
 }
 
 fn wt_add(error: impl fmt::Display) -> String {
-    tools::wt_add_failed(&format!("{error:#}"))
+    format!("wt add: {error:#}")
 }
 
 pub fn followed(dir: &Dir) -> Result<(), String> {
@@ -3181,11 +3181,11 @@ fn repo_layout(dir: &Dir) -> Result<RepoLayout, String> {
         Layout::WtRefused(why) => Err(format!(
             "{dir} is in a clone wt made in a folder lune cannot keep: {why}"
         )),
-        Layout::BareElsewhere => Err(tools::bare_elsewhere_layout(dir, None)),
+        Layout::BareElsewhere => Err(tools::bare_elsewhere(dir, None)),
         Layout::InBare => Err(format!(
             "{dir} is in a bare repository, not in a worktree of it; {READ_BY_WORKTREES}"
         )),
-        Layout::Worked => Err(tools::git_clone_layout(dir, None)),
+        Layout::Worked => Err(tools::git_folder_apart(dir, None)),
         Layout::Unsaid => {
             git_reads(dir)?;
             let _ = Repo::discover(Some(dir.as_path())).map_err(wt_add)?;
@@ -3692,7 +3692,7 @@ mod tests {
             Unready::Nowhere(tools::no_clone_found("cashubtc/cdk"))
         );
         let by_git = || {
-            Unready::Failed(tools::git_clone_layout(
+            Unready::Failed(tools::git_folder_apart(
                 &directory("/w/cdk/src"),
                 Some("cashubtc/cdk"),
             ))
@@ -3715,7 +3715,7 @@ mod tests {
             ),
             by_git()
         );
-        let bare = Unready::Failed(tools::bare_elsewhere_layout(
+        let bare = Unready::Failed(tools::bare_elsewhere(
             &directory("/w/cdk.git"),
             Some("cashubtc/cdk"),
         ));
@@ -5053,7 +5053,7 @@ mod tests {
     }
 
     #[test]
-    fn page_and_wt_add_surface_plain_language_recovery_commands() {
+    fn a_page_gh_cannot_read_says_how_to_recover() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let missing = page_with("lune-missing-gh-binary", &link())
@@ -5076,9 +5076,6 @@ mod tests {
             .expect_err("unauthenticated gh should return an error");
         assert!(unauth.contains("not authenticated"), "{unauth}");
         assert!(unauth.contains("gh auth login"), "{unauth}");
-
-        let layout = wt_add("not a bare repository");
-        assert!(layout.contains("wt clone"), "{layout}");
     }
 
     #[test]

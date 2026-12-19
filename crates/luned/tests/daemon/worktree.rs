@@ -201,8 +201,8 @@ fn in_a_bare_repository_that_is_not_a_dot_bare_none_is_made_and_why_comes_last_o
     assert!(!refused.status.success());
     assert_eq!(refused.stdout, b"");
     let why = format!(
-        "luned: {} is a bare repository outside a .bare layout, so wt cannot place worktrees \
-         beside it; re-clone it with `wt clone <repo-url>` first",
+        "luned: {} is in a bare clone that is not a .bare, and wt would make the worktree inside \
+         it; clone it first with `wt clone <url>`",
         infra.display()
     );
     assert_eq!(
