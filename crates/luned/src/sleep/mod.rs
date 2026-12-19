@@ -2,7 +2,7 @@ pub mod config;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lune_domain::agent::Harness;
 use lune_domain::mux::TerminalKey;
@@ -10,6 +10,7 @@ use lune_domain::projects::{TerminalViewId, VIEWS_MAX};
 
 use crate::process::AgentPid;
 use crate::statuses::{ActiveStatus, Subagent, SubagentPhase};
+use crate::transcripts::SessionId;
 
 pub use config::{SleepAfter, SleepConfig};
 pub use store::{Asleep, SleepStore};
@@ -114,6 +115,21 @@ pub fn can_sleep_manually(observation: &Observation, saw_working: bool) -> Resul
     }
 }
 
+pub const NEGATIVE_SESSION_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionLookup {
+    pub key: TerminalKey,
+    pub agent_pid: AgentPid,
+    pub session_id: SessionId,
+    pub projects_modified_at: Option<SystemTime>,
+}
+
+struct MissedLookup {
+    lookup: SessionLookup,
+    missed_at: Instant,
+}
+
 struct Tracked {
     key: TerminalKey,
     agent_pid: AgentPid,
@@ -126,11 +142,43 @@ struct Tracked {
 #[derive(Default)]
 pub struct IdleTracker {
     tracked: BTreeMap<TerminalViewId, Tracked>,
+    missed_lookups: BTreeMap<TerminalViewId, MissedLookup>,
 }
 
 impl IdleTracker {
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.tracked.remove(&terminal);
+        self.missed_lookups.remove(&terminal);
+    }
+
+    pub fn retain(&mut self, mut is_known: impl FnMut(TerminalViewId) -> bool) {
+        self.tracked.retain(|&terminal, _| is_known(terminal));
+        self.missed_lookups
+            .retain(|&terminal, _| is_known(terminal));
+    }
+
+    #[must_use]
+    pub fn missed_lately(
+        &self,
+        terminal: TerminalViewId,
+        lookup: &SessionLookup,
+        now: Instant,
+    ) -> bool {
+        self.missed_lookups.get(&terminal).is_some_and(|missed| {
+            missed.lookup == *lookup
+                && now.saturating_duration_since(missed.missed_at) < NEGATIVE_SESSION_COOLDOWN
+        })
+    }
+
+    pub fn missed(&mut self, terminal: TerminalViewId, lookup: SessionLookup, now: Instant) {
+        self.missed_lookups.insert(
+            terminal,
+            MissedLookup {
+                lookup,
+                missed_at: now,
+            },
+        );
+        assert!(self.missed_lookups.len() <= VIEWS_MAX);
     }
 
     #[must_use]
@@ -164,7 +212,7 @@ impl IdleTracker {
             .map(|observation| observation.terminal)
             .collect();
         assert_eq!(seen.len(), observations.len());
-        self.tracked.retain(|terminal, _| seen.contains(terminal));
+        self.retain(|terminal| seen.contains(&terminal));
 
         let enabled_after = config.enabled_after();
         let mut due = Vec::new();
@@ -195,6 +243,7 @@ impl IdleTracker {
             }
             if observation.has_saved_session {
                 entry.saved_session = true;
+                self.missed_lookups.remove(&observation.terminal);
             }
             if observation.last_input_at != entry.last_input_at {
                 entry.last_input_at = observation.last_input_at;
@@ -218,6 +267,7 @@ impl IdleTracker {
             }
         }
         assert!(self.tracked.len() <= VIEWS_MAX);
+        assert!(self.missed_lookups.len() <= VIEWS_MAX);
         due
     }
 }
@@ -519,5 +569,84 @@ mod tests {
                 .is_empty()
         );
         assert!(!tracker.has_saved_session(tid, next_pid.key, next_pid.agent_pid));
+    }
+
+    #[test]
+    fn a_missed_lookup_is_not_repeated_until_it_cools_down_or_changes() {
+        let tid = terminal_id(1);
+        let lookup = SessionLookup {
+            key: key(1),
+            agent_pid: AgentPid::new(42).unwrap(),
+            session_id: SessionId::parse("11111111-1111-1111-1111-111111111111").unwrap(),
+            projects_modified_at: Some(UNIX_EPOCH + Duration::from_secs(100)),
+        };
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_secs(2);
+        let mut tracker = IdleTracker::default();
+        assert!(!tracker.missed_lately(tid, &lookup, t0));
+        tracker.missed(tid, lookup.clone(), t0);
+
+        assert!(tracker.missed_lately(tid, &lookup, soon));
+        let cooled = t0 + NEGATIVE_SESSION_COOLDOWN;
+        assert!(tracker.missed_lately(
+            tid,
+            &lookup,
+            cooled.checked_sub(Duration::from_millis(1)).unwrap()
+        ));
+        assert!(!tracker.missed_lately(tid, &lookup, cooled));
+
+        let changed = [
+            SessionLookup {
+                key: key(2),
+                ..lookup.clone()
+            },
+            SessionLookup {
+                agent_pid: AgentPid::new(43).unwrap(),
+                ..lookup.clone()
+            },
+            SessionLookup {
+                session_id: SessionId::parse("22222222-2222-2222-2222-222222222222").unwrap(),
+                ..lookup.clone()
+            },
+            SessionLookup {
+                projects_modified_at: Some(UNIX_EPOCH + Duration::from_secs(101)),
+                ..lookup.clone()
+            },
+        ];
+        for other in &changed {
+            assert!(!tracker.missed_lately(tid, other, soon), "{other:?}");
+        }
+        assert!(!tracker.missed_lately(terminal_id(2), &lookup, soon));
+    }
+
+    #[test]
+    fn a_missed_lookup_outlives_the_check_that_first_sees_its_agent() {
+        let cfg = SleepConfig::default();
+        let tid = terminal_id(1);
+        let t0 = Instant::now();
+        let mut tracker = IdleTracker::default();
+        let before = Observation {
+            status: Some(ActiveStatus::Idle),
+            has_saved_session: false,
+            ..obs(tid, Harness::ClaudeCode)
+        };
+        let _ = tracker.check(&cfg, std::slice::from_ref(&before), t0);
+
+        let replaced = Observation {
+            agent_pid: AgentPid::new(before.agent_pid.get() + 1).unwrap(),
+            ..before
+        };
+        let lookup = SessionLookup {
+            key: replaced.key,
+            agent_pid: replaced.agent_pid,
+            session_id: SessionId::parse("11111111-1111-1111-1111-111111111111").unwrap(),
+            projects_modified_at: None,
+        };
+        tracker.missed(tid, lookup.clone(), t0);
+        let _ = tracker.check(&cfg, std::slice::from_ref(&replaced), t0);
+        assert!(tracker.missed_lately(tid, &lookup, t0));
+
+        let _ = tracker.check(&cfg, &[], t0);
+        assert!(!tracker.missed_lately(tid, &lookup, t0));
     }
 }

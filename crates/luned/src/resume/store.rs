@@ -258,6 +258,17 @@ impl ResumeStore {
     }
 
     #[must_use]
+    pub fn matches_pending(
+        &self,
+        terminal: ViewId,
+        source: RecordSource,
+        record: &ResumeRecord,
+        was_working: bool,
+    ) -> bool {
+        is_same_pending(self.get(terminal), source, record, was_working)
+    }
+
+    #[must_use]
     pub fn has_working_pending(&self) -> bool {
         self.records().is_some_and(|records| {
             records
@@ -344,14 +355,24 @@ impl ResumeStore {
             StoreState::Unkept(why) => return Err(why.clone()),
             #[cfg(test)]
             StoreState::Memory(records) => {
-                if is_same_pending(records.get(&terminal), source, &record, was_working) {
+                if is_same_pending(
+                    records.get(&terminal),
+                    source,
+                    record.as_record(),
+                    was_working,
+                ) {
                     return Ok(());
                 }
                 insert_bounded(records, terminal, source, record, was_working);
                 return Ok(());
             }
             StoreState::Kept { records, .. } => {
-                if is_same_pending(records.get(&terminal), source, &record, was_working) {
+                if is_same_pending(
+                    records.get(&terminal),
+                    source,
+                    record.as_record(),
+                    was_working,
+                ) {
                     return Ok(());
                 }
                 let mut next = records.clone();
@@ -465,15 +486,15 @@ impl ResumeStore {
 fn is_same_pending(
     existing: Option<&StoredResume>,
     source: RecordSource,
-    record: &OwnedResumeRecord,
+    candidate: &ResumeRecord,
     was_working: bool,
 ) -> bool {
-    let candidate = record.as_record();
     existing.is_some_and(|existing| {
         let kept = existing.record.as_record();
         existing.attempt == ResumeAttempt::Pending
             && existing.source == source
             && existing.was_working == was_working
+            && kept.uid() == candidate.uid()
             && kept.pid() == candidate.pid()
             && kept.proc_start() == candidate.proc_start()
             && kept.argv() == candidate.argv()
