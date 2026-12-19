@@ -256,8 +256,10 @@ private struct WorktreeHeader: View {
             Menu {
                 if let flow = worktree.flow.active, !flow.controls.isEmpty {
                     Section("Flow") {
-                        FlowControlButtons(controls: flow.controls, disabled: flowBusy) {
-                            control, harness in
+                        FlowControlButtons(
+                            controls: flow.controls,
+                            disabled: flowBusy
+                        ) { control, harness in
                             performFlow(.control(control, harness: harness, flow: flow))
                         }
                     }
