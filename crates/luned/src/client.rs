@@ -2434,20 +2434,9 @@ mod tests {
 
         async fn watch(
             &self,
-            request: GrpcRequest<WatchRequest>,
+            _: GrpcRequest<WatchRequest>,
         ) -> Result<GrpcResponse<api::Host>, Status> {
-            self.watch_afters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(request.into_inner().after);
-            let version = self.watch_versioned.load(Ordering::Relaxed).then(|| {
-                let seq = self.watch_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                api::Version { pid: self.pid, seq }
-            });
-            Ok(GrpcResponse::new(api::Host {
-                version,
-                ..api::Host::default()
-            }))
+            Err(unserved())
         }
 
         async fn watch_changes(

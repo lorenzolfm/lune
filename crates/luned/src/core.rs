@@ -498,7 +498,7 @@ impl Local {
         &self,
         version: api::Version,
         remotes: Vec<api::Remote>,
-        unread_hosts: Option<u32>,
+        unread_hosts: u32,
         machine: Option<MachineId>,
         forwards: Vec<api::ActiveForward>,
     ) -> api::Host {
@@ -512,7 +512,7 @@ impl Local {
             issues: (*self.issues).clone(),
             unread_files: (*self.unread_files).clone(),
             remotes,
-            unread_hosts,
+            unread_hosts: Some(unread_hosts),
             sayings: (*self.sayings).clone(),
             projects: Some(api::Projects {
                 held: Some((*self.projects).clone()),
@@ -587,7 +587,7 @@ impl AllSnapshot {
         self.local.to_api(
             self.version.to_api(),
             remotes,
-            Some(unread_hosts),
+            unread_hosts,
             machine,
             forwards,
         )

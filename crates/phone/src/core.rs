@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use lune_protocol::turn::{SessionId, Turn};
-use lune_protocol::watch::{HostVersion, VersionedHost, WatchedAfter};
+use lune_protocol::watch::{HostVersion, WatchedAfter};
 use tokio::net::UnixStream;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{mpsc, watch};
@@ -833,11 +833,6 @@ enum Poll {
     Long { after: HostVersion },
 }
 
-enum PollOutcome {
-    Host(VersionedHost),
-    Unchanged,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct BackedOff {
     why: Explained,
@@ -901,15 +896,6 @@ impl Watch {
         (Watch::Heard { after, shown }, told)
     }
 
-    fn unchanged(self) -> Watch {
-        match self {
-            heard @ Watch::Heard { .. } => heard,
-            Watch::Fresh | Watch::Lost { .. } | Watch::Woken { .. } => {
-                unreachable!("an unchanged watch follows a long poll")
-            }
-        }
-    }
-
     fn lost(self, why: Explained) -> BackedOff {
         assert!(!why.summary.is_empty(), "a watch reports why it was lost");
         let (tell, failed) = match self {
@@ -929,29 +915,21 @@ async fn poll_watch(
     deadline: Instant,
     patience: NonZeroDuration,
     poll: Poll,
-) -> Result<PollOutcome, Explained> {
-    match poll {
-        Poll::Immediate => {
-            let asked = api::WatchChangesRequest {
-                after: None,
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            let response = watch_at(deadline, patience, daemon.watch_changes(asked)).await?;
-            let host = response.read_host().map_err(unreadable)?;
-            Ok(PollOutcome::Host(host))
-        }
-        Poll::Long { after } => {
-            let asked = api::WatchChangesRequest {
-                after: Some(after.to_api()),
-                waiter: api::ClientWaiter::Window.into(),
-            };
-            let response = watch_at(deadline, patience, daemon.watch_changes(asked)).await?;
-            match response.read_after(after).map_err(unreadable)? {
-                WatchedAfter::Host(host) => Ok(PollOutcome::Host(host)),
-                WatchedAfter::Unchanged => Ok(PollOutcome::Unchanged),
-            }
-        }
+) -> Result<WatchedAfter, Explained> {
+    let after = match poll {
+        Poll::Immediate => None,
+        Poll::Long { after } => Some(after),
+    };
+    let asked = api::WatchChangesRequest {
+        after: after.map(HostVersion::to_api),
+        waiter: api::ClientWaiter::Window.into(),
+    };
+    let response = watch_at(deadline, patience, daemon.watch_changes(asked)).await?;
+    match after {
+        None => response.read_host().map(WatchedAfter::Host),
+        Some(after) => response.read_after(after),
     }
+    .map_err(unreadable)
 }
 
 async fn watched(
@@ -971,7 +949,7 @@ async fn watched(
             woken.mark_unchanged();
         }
         let why = match poll_watch(&mut daemon, deadline, patience, poll).await {
-            Ok(PollOutcome::Host(host)) => {
+            Ok(WatchedAfter::Host(host)) => {
                 let (next, telling) = watch.heard(host.version(), Telling::of(&luned, host.host()));
                 watch = next;
                 if let Some(telling) = telling {
@@ -980,8 +958,7 @@ async fn watched(
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
-            Ok(PollOutcome::Unchanged) => {
-                watch = watch.unchanged();
+            Ok(WatchedAfter::Unchanged) => {
                 sleep_until(asked_at + waits::PACE).await;
                 continue;
             }
@@ -1607,8 +1584,6 @@ mod tests {
         assert_eq!(watch.poll(), Poll::Immediate);
         let (watch, shown) = watch.heard(version(1), telling());
         assert_eq!(shown, Some(Arc::new(telling())));
-        assert_eq!(watch.poll(), Poll::Long { after: version(1) });
-        let watch = watch.unchanged();
         assert_eq!(watch.poll(), Poll::Long { after: version(1) });
         let (watch, shown) = watch.heard(version(2), telling());
         assert_eq!(shown, None, "an unchanged model is not told twice");

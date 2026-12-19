@@ -477,10 +477,11 @@ impl Daemon for OverTailnet {
         Daemon::waiting(&*self.0, request).await
     }
 
-    async fn watch(&self, _: Request<api::WatchRequest>) -> Result<Response<api::Host>, Status> {
-        Err(Status::unimplemented(
-            "Watch is retired; use WatchChanges instead",
-        ))
+    async fn watch(
+        &self,
+        request: Request<api::WatchRequest>,
+    ) -> Result<Response<api::Host>, Status> {
+        Daemon::watch(&*self.0, request).await
     }
 
     async fn watch_changes(
