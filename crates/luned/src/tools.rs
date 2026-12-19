@@ -5,35 +5,16 @@ use lune_domain::projects::Dir;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Zoxide,
-    Eza,
     Gh,
-    Wt,
 }
 
 impl Tool {
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Tool::Zoxide => "zoxide",
-            Tool::Eza => "eza",
-            Tool::Gh => "gh",
-            Tool::Wt => "wt",
-        }
-    }
-
-    #[must_use]
-    pub const fn install_hint(self) -> &'static str {
+    const fn missing(self) -> &'static str {
         match self {
             Tool::Zoxide => {
-                "zoxide is not installed (not on PATH); install zoxide (e.g. `brew install zoxide` or `cargo install zoxide`)"
+                "zoxide is not on the PATH (install zoxide, e.g. with `brew install zoxide`)"
             }
-            Tool::Eza => {
-                "eza is not installed (not on PATH); install eza (e.g. `brew install eza` or `cargo install eza`)"
-            }
-            Tool::Gh => {
-                "gh is not installed (not on PATH); install GitHub CLI (`gh`) and run `gh auth login`"
-            }
-            Tool::Wt => "wt is not installed (not on PATH); install `wt` to manage worktree clones",
+            Tool::Gh => "gh is not on the PATH (install GitHub CLI, then run `gh auth login`)",
         }
     }
 }
@@ -41,7 +22,7 @@ impl Tool {
 #[must_use]
 pub fn unrun(tool: Tool, context: &str, error: &io::Error) -> String {
     if error.kind() == io::ErrorKind::NotFound {
-        return tool.install_hint().to_owned();
+        return tool.missing().to_owned();
     }
     format!("{context} could not be run: {error}")
 }
@@ -69,56 +50,43 @@ fn is_gh_auth_error(why: &str) -> bool {
 }
 
 #[must_use]
-pub fn git_clone_layout(dir: &Dir, repository: Option<&str>) -> String {
-    match repository {
-        Some(repository) => format!(
-            "{dir} is a standard git clone of {repository} (using .git rather than a wt .bare \
-             layout), so wt cannot create worktrees here; run `wt clone \
-             https://github.com/{repository}` first"
-        ),
-        None => format!(
-            "{dir} is a standard git clone (using .git rather than a wt .bare layout), so wt \
-             cannot create worktrees here; re-clone it with `wt clone <repo-url>` first"
-        ),
-    }
-}
-
-#[must_use]
-pub fn bare_elsewhere_layout(dir: &Dir, repository: Option<&str>) -> String {
-    match repository {
-        Some(repository) => format!(
-            "{dir} is a bare clone of {repository} outside a .bare layout, so wt cannot place \
-             worktrees beside it; run `wt clone https://github.com/{repository}` first"
-        ),
-        None => format!(
-            "{dir} is a bare repository outside a .bare layout, so wt cannot place worktrees \
-             beside it; re-clone it with `wt clone <repo-url>` first"
-        ),
-    }
-}
-
-#[must_use]
-pub fn no_clone_found(repository: &str) -> String {
+pub(crate) fn git_folder_apart(dir: &Dir, repository: Option<&str>) -> String {
     format!(
-        "no session works in {repository}, and zoxide knows no wt clone of it; run `wt clone \
-         https://github.com/{repository}` first"
+        "{dir} is in a clone{} whose git folder lies outside it, like a submodule's, so lune \
+         makes no worktree of it; {}",
+        of(repository),
+        clone_first(repository)
     )
 }
 
 #[must_use]
-pub fn wt_add_failed(error: &str) -> String {
-    let lower = error.to_ascii_lowercase();
-    let non_wt_layout = lower.contains("not a bare")
-        || lower.contains("not a wt")
-        || lower.contains("not a git repository")
-        || lower.contains(".bare");
-    if non_wt_layout {
-        return format!(
-            "wt add: this directory is not a wt bare clone ({error}); re-clone the repository \
-             with `wt clone <repo-url>` first"
-        );
-    }
-    format!("wt add: {error}")
+pub(crate) fn bare_elsewhere(dir: &Dir, repository: Option<&str>) -> String {
+    format!(
+        "{dir} is in a bare clone{} that is not a .bare, and wt would make the worktree inside \
+         it; {}",
+        of(repository),
+        clone_first(repository)
+    )
+}
+
+#[must_use]
+pub(crate) fn no_clone_found(repository: &str) -> String {
+    format!(
+        "no session works in {repository}, nor does zoxide know a clone of it; {}",
+        clone_first(Some(repository))
+    )
+}
+
+fn of(repository: Option<&str>) -> String {
+    repository.map_or_default(|repository| format!(" of {repository}"))
+}
+
+fn clone_first(repository: Option<&str>) -> String {
+    let url = repository.map_or_else(
+        || "<url>".to_owned(),
+        |repository| format!("https://github.com/{repository}"),
+    );
+    format!("clone it first with `wt clone {url}`")
 }
 
 #[cfg(test)]
@@ -130,32 +98,21 @@ mod tests {
     }
 
     #[test]
-    fn not_found_errors_give_install_guidance_for_each_tool() {
-        let missing = io::Error::new(io::ErrorKind::NotFound, "No such file or directory");
-
-        let zoxide = unrun(Tool::Zoxide, "zoxide", &missing);
-        assert!(zoxide.contains("zoxide"));
-        assert!(zoxide.contains("install zoxide"));
-
-        let eza = unrun(Tool::Eza, "eza", &missing);
-        assert!(eza.contains("eza"));
-        assert!(eza.contains("install eza"));
-
-        let gh = unrun(Tool::Gh, "gh issue view", &missing);
-        assert!(gh.contains("gh"));
-        assert!(gh.contains("gh auth login"));
-
-        let wt = unrun(Tool::Wt, "wt", &missing);
-        assert!(wt.contains("wt"));
-        assert!(wt.contains("install"));
-    }
-
-    #[test]
-    fn other_io_errors_keep_context_and_reason() {
+    fn a_missing_tool_is_told_from_one_that_did_not_run() {
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            unrun(Tool::Zoxide, "zoxide", &missing),
+            "zoxide is not on the PATH (install zoxide, e.g. with `brew install zoxide`)"
+        );
+        assert_eq!(
+            unrun(Tool::Gh, "gh issue view", &missing),
+            "gh is not on the PATH (install GitHub CLI, then run `gh auth login`)"
+        );
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
-        let message = unrun(Tool::Gh, "gh issue view", &denied);
-        assert!(message.starts_with("gh issue view could not be run:"));
-        assert!(message.contains("permission denied"));
+        assert_eq!(
+            unrun(Tool::Gh, "gh issue view", &denied),
+            "gh issue view could not be run: permission denied"
+        );
     }
 
     #[test]
@@ -169,10 +126,9 @@ mod tests {
         for why in cases {
             let message = gh_failed("gh issue view", why);
             assert!(
-                message.contains("gh auth login"),
+                message.contains("not authenticated; run `gh auth login`"),
                 "expected auth hint for {why:?}, got {message:?}"
             );
-            assert!(message.contains("not authenticated"));
         }
 
         let other = gh_failed("gh issue view", "Could not resolve to an issue");
@@ -180,30 +136,22 @@ mod tests {
     }
 
     #[test]
-    fn clone_layout_errors_explain_and_show_wt_clone() {
-        let at = dir("/w/cdk/src");
-        let with_repo = git_clone_layout(&at, Some("cashubtc/cdk"));
-        assert!(with_repo.contains("standard git clone"));
-        assert!(with_repo.contains("wt clone https://github.com/cashubtc/cdk"));
-
-        let without_repo = git_clone_layout(&at, None);
-        assert!(without_repo.contains("standard git clone"));
-        assert!(without_repo.contains("wt clone <repo-url>"));
-
-        let bare = bare_elsewhere_layout(&dir("/w/cdk.git"), Some("cashubtc/cdk"));
-        assert!(bare.contains("bare clone"));
-        assert!(bare.contains("wt clone https://github.com/cashubtc/cdk"));
-
-        let missing = no_clone_found("cashubtc/cdk");
-        assert!(missing.contains("wt clone https://github.com/cashubtc/cdk"));
-    }
-
-    #[test]
-    fn wt_add_classifies_non_wt_layout_and_preserves_other_errors() {
-        let layout = wt_add_failed("repository is not a bare clone");
-        assert!(layout.contains("wt clone <repo-url>"));
-
-        let fetch = wt_add_failed("wt cannot fetch origin/feat");
-        assert_eq!(fetch, "wt add: wt cannot fetch origin/feat");
+    fn a_clone_lune_makes_no_worktree_of_says_why_and_how_to_clone_it() {
+        assert_eq!(
+            git_folder_apart(&dir("/w/cdk/src"), Some("cashubtc/cdk")),
+            "/w/cdk/src is in a clone of cashubtc/cdk whose git folder lies outside it, \
+             like a submodule's, so lune makes no worktree of it; clone it first with \
+             `wt clone https://github.com/cashubtc/cdk`"
+        );
+        assert_eq!(
+            bare_elsewhere(&dir("/w/infra"), None),
+            "/w/infra is in a bare clone that is not a .bare, and wt would make the worktree \
+             inside it; clone it first with `wt clone <url>`"
+        );
+        assert_eq!(
+            no_clone_found("cashubtc/cdk"),
+            "no session works in cashubtc/cdk, nor does zoxide know a clone of it; clone it \
+             first with `wt clone https://github.com/cashubtc/cdk`"
+        );
     }
 }

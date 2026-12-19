@@ -129,8 +129,8 @@ struct Cli {
     #[arg(
         help = "A project's name, to show it wherever lune starts. In a project of a clone wt \
                 made, a name no project has is a branch: lune shows its worktree, made as \
-                `w n` makes one if there is none. Outside every project, a project of that name \
-                is made of this directory. Without a name, lune shows the worktree of this \
+                `Space w n` makes one if there is none. Outside every project, a project of that \
+                name is made of this directory. Without a name, lune shows the worktree of this \
                 directory, or else the one you used last"
     )]
     name: Option<String>,
@@ -734,22 +734,15 @@ mod tests {
     #[test]
     fn cli_help_shortcuts_match_live_actions() {
         lune_protocol::stamp!();
-        let sub_path = |action: Action| match action.placement() {
-            actions::Placement::Sub { domain, key, .. } => format!("{} {key}", domain.key()),
-            other => panic!("expected sub-path placement for {action:?}, got {other:?}"),
-        };
-        let new_worktree = sub_path(Action::NewWorktree);
-        let new_machine = sub_path(Action::NewMachine);
+        let spelled = |action| menu::spelled(action, menu::Origin::Sidebar);
+        let new_worktree = spelled(Action::NewWorktree);
+        let new_machine = spelled(Action::NewMachine);
 
         let mut root = cli();
         let root_help = root.render_long_help().to_string();
         assert!(
             root_help.contains(&format!("`{new_worktree}`")),
             "expected root help to contain `{new_worktree}`, got:\n{root_help}"
-        );
-        assert!(
-            !root_help.contains("`n w`"),
-            "root help should not advertise obsolete `n w`:\n{root_help}"
         );
 
         let ssh_help = root
@@ -760,10 +753,6 @@ mod tests {
         assert!(
             ssh_help.contains(&format!("`{new_machine}`")),
             "expected ssh help to contain `{new_machine}`, got:\n{ssh_help}"
-        );
-        assert!(
-            !ssh_help.contains("`n m`"),
-            "ssh help should not advertise obsolete `n m`:\n{ssh_help}"
         );
     }
 }
