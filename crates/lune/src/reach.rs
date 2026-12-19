@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::task::Poll;
@@ -20,7 +21,8 @@ use luned::api::{
     FlowSummary, HardwareRequest, IssueRepositoriesRequest, KeepChecksRequest, ListContentsRequest,
     ListFlowsRequest, ListFlowsResponse, ListGithubRepositoriesRequest,
     ListGithubRepositoriesResponse, ListListeningPortsRequest, ListRepositoriesRequest,
-    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, On, StartFlowRequest,
+    ListRepositoriesResponse, ListSkillsRequest, ListSkillsResponse, NeedDoneRequest, On,
+    StartFlowRequest, StartOrchestratorRequest, StartOrchestratorResponse,
     StartReviewFixFlowRequest, StartReviewFlowRequest, TranscriptEndsResponse,
     UnwatchReviewRequest, UpdateMuxRequest, UpdateMuxResponse, WaitingRequest, WatchReviewRequest,
     answer_request, waiting_response,
@@ -32,6 +34,7 @@ use luned::hardware::Use;
 use luned::images::{self, Png};
 use luned::issues::{self, Creation, DraftIssue, Filed, Filing, ListedRemotes, Unfiled};
 use luned::links::{Pasted, Progress, Ready, Unready};
+use luned::orchestrators::Target;
 use luned::ports::ListeningPort;
 use luned::printed::{self, Kept, Printed};
 use luned::program::Wanted;
@@ -587,6 +590,16 @@ impl Luned {
         Ok(reply.removed)
     }
 
+    pub fn need_done(&mut self, id: NonZeroU32) -> Result<(), String> {
+        let request = NeedDoneRequest {
+            id: id.get(),
+            on: self.asked_on(),
+        };
+        let reply =
+            self.ask(|daemon, patience| async move { daemon.need_done(patience, request).await })?;
+        lune_protocol::needs::confirmed(&reply, id)
+    }
+
     pub fn prunes(&mut self, dir: &Dir) -> Result<Plan, String> {
         let request = prunes::asked(self.asked_on(), dir);
         let answer = self.answer_of(prunes::PLANNING, |daemon, patience| async move {
@@ -664,10 +677,25 @@ impl Luned {
             on: self.asked_on(),
             worktree: worktree.get(),
             control: control.into(),
+            harness: None,
         };
         let reply = self
             .ask(|daemon, patience| async move { daemon.control_flow(patience, request).await })?;
         Ok(reply.flow)
+    }
+
+    pub fn start_orchestrator(
+        &mut self,
+        target: &Target,
+    ) -> Result<StartOrchestratorResponse, String> {
+        let request = StartOrchestratorRequest {
+            on: self.asked_on(),
+            target: Some(target.to_api()),
+            harness: None,
+        };
+        self.ask(
+            |daemon, patience| async move { daemon.start_orchestrator(patience, request).await },
+        )
     }
 
     pub fn list_flows(&mut self) -> Result<ListFlowsResponse, String> {

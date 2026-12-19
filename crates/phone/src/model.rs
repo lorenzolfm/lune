@@ -112,11 +112,34 @@ impl TerminalKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+#[uniffi::export(Eq, Hash)]
+pub struct Need {
+    pub id: u32,
+    pub machine: String,
+    pub project: String,
+    pub what: String,
+    pub action: String,
+    pub since: Option<SystemTime>,
+    pub terminal: Option<Arc<TerminalKey>>,
+}
+
+impl Need {
+    pub(crate) fn on_machine(&self, machine: &str) -> Need {
+        Need {
+            machine: machine.to_owned(),
+            terminal: self.terminal.as_ref().map(|key| key.on_machine(machine)),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Model {
     pub machines: Vec<Machine>,
     pub inbox: Vec<Agent>,
     pub flows: Vec<FlowEntry>,
+    pub needs: Vec<Need>,
     pub subscriptions: Vec<Subscription>,
 }
 
@@ -139,6 +162,7 @@ pub(crate) struct Seated {
     pub(crate) id: Option<MachineId>,
     pub(crate) machine: Machine,
     pub(crate) agents: Vec<Agent>,
+    pub(crate) needs: Vec<Need>,
     pub(crate) usage: Vec<(Harness, AgentUsage)>,
 }
 
@@ -535,6 +559,7 @@ struct Seat<'a> {
     git_statuses: &'a [api::GitStatus],
     pull_requests: &'a [api::PullRequest],
     projects: Option<&'a api::Projects>,
+    needs: &'a [api::Need],
 }
 
 impl Telling {
@@ -548,6 +573,7 @@ impl Telling {
             git_statuses: &host.git_statuses,
             pull_requests: &host.pull_requests,
             projects: host.projects.as_ref(),
+            needs: &host.needs,
         };
         let own = seated(&here, Reached::Reached);
         let mut bridged: Vec<Seated> = Vec::with_capacity(host.remotes.len());
@@ -557,7 +583,7 @@ impl Telling {
             if on.is_empty() || on.contains(char::is_whitespace) || !named.insert(on) {
                 continue;
             }
-            let seat = |id, agents, git_statuses, pull_requests, projects| Seat {
+            let seat = |id, agents, git_statuses, pull_requests, projects, needs| Seat {
                 name: on,
                 id,
                 at: At::bridged(luned, on),
@@ -565,6 +591,7 @@ impl Telling {
                 git_statuses,
                 pull_requests,
                 projects,
+                needs,
             };
             match &remote.reached {
                 Some(remote::Reached::Here(())) => {}
@@ -575,6 +602,7 @@ impl Telling {
                         &far.git_statuses,
                         &far.pull_requests,
                         far.projects.as_ref(),
+                        &far.needs,
                     );
                     bridged.push(seated(&seat, Reached::Reached));
                 }
@@ -583,11 +611,11 @@ impl Telling {
                         .since
                         .and_then(|since| SystemTime::try_from(since).ok());
                     let why = Explained::plain(unreached.why.clone());
-                    let seat = seat(None, &[], &[], &[], unreached.projects.as_ref());
+                    let seat = seat(None, &[], &[], &[], unreached.projects.as_ref(), &[]);
                     bridged.push(seated(&seat, Reached::Unreached { why, since }));
                 }
                 Some(remote::Reached::Reaching(())) | None => {
-                    let seat = seat(None, &[], &[], &[], None);
+                    let seat = seat(None, &[], &[], &[], None, &[]);
                     bridged.push(seated(&seat, Reached::Reaching));
                 }
             }
@@ -682,11 +710,13 @@ fn seated(seat: &Seat<'_>, reached: Reached) -> Seated {
         tally: Tally::default(),
     };
     marks::tallied(&mut machine);
+    let needs = needs_of(&machine, seat.needs);
     assert_eq!(agents.len(), seat.agents.len());
     Seated {
         id: seat.id,
         machine,
         agents,
+        needs,
         usage,
     }
 }
@@ -734,18 +764,55 @@ impl Model {
     pub(crate) fn assemble(
         machines: Vec<Machine>,
         mut inbox: Vec<Agent>,
+        mut needs: Vec<Need>,
         usage: &[(Harness, &AgentUsage)],
     ) -> Model {
         inbox.sort_by_key(|agent| Reverse(agent.since));
+        needs.sort_by_key(|need| Reverse(need.since));
         let mut flows: Vec<FlowEntry> = machines.iter().flat_map(flows_of).collect();
         flows.sort_by_key(|entry| (entry.flow.since.is_none(), entry.flow.since));
         Model {
             machines,
             inbox,
             flows,
+            needs,
             subscriptions: subscriptions(usage),
         }
     }
+}
+
+fn needs_of(machine: &Machine, needs: &[api::Need]) -> Vec<Need> {
+    let projects = match &machine.held {
+        Held::Kept { projects } => projects.as_slice(),
+        Held::Unkept { .. } | Held::Untold => &[],
+    };
+    lune_protocol::needs::open(needs)
+        .map(|(id, need)| {
+            let terminal = if need.project == lune_protocol::needs::MAIN {
+                machine
+                    .main_orchestrator
+                    .as_ref()
+                    .and_then(|pinned| pinned.view.key().cloned())
+            } else {
+                projects
+                    .iter()
+                    .find(|project| project.tag.name == need.project)
+                    .and_then(|project| project.orchestrator.as_ref())
+                    .and_then(|pinned| pinned.view.key().cloned())
+            };
+            Need {
+                id: id.get(),
+                machine: machine.name.clone(),
+                project: need.project.clone(),
+                what: need.what.clone(),
+                action: need.action.clone(),
+                since: need
+                    .since
+                    .and_then(|since| SystemTime::try_from(since).ok()),
+                terminal,
+            }
+        })
+        .collect()
 }
 
 fn flows_of(machine: &Machine) -> Vec<FlowEntry> {
@@ -1482,6 +1549,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Unattended.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 2,
             step_total: 4,
             stage_label: "illegal-states".to_owned(),
@@ -2548,6 +2616,7 @@ mod tests {
             flow_name: "default".to_owned(),
             mode: api::FlowMode::Interactive.into(),
             harness: api::Harness::ClaudeCode.into(),
+            harness_next: None,
             step_number: 4,
             step_total: 4,
             stage_label: "land".to_owned(),
@@ -3104,6 +3173,7 @@ mod tests {
                     seconds: last_pass_main,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };
@@ -3118,6 +3188,7 @@ mod tests {
                     seconds: last_pass_lune,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };
@@ -3339,6 +3410,152 @@ mod tests {
         assert_eq!(projects[0].holds.worktrees()[0].views[0].id, 51);
         assert_eq!(projects[1].orchestrator.as_ref().unwrap().view.id, 21);
         assert_eq!(projects[1].holds.worktrees()[0].views[0].id, 22);
+    }
+
+    fn projects_with_orchestrators() -> api::Projects {
+        let orch = |id: u32, role: api::TerminalRole| api::Terminal {
+            id: u64::from(id),
+            folder: "/w".to_owned(),
+            role: Some(role.into()),
+            found: Some(terminal::Found::Key(key(id))),
+            ..api::Terminal::default()
+        };
+        let main_project = api::Project {
+            id: 40,
+            name: "Main".to_owned(),
+            dir: "/state/main".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 400,
+                name: "Main".to_owned(),
+                folder: "/state/main".to_owned(),
+                terminals: vec![orch(41, api::TerminalRole::MainOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        let lune_project = api::Project {
+            id: 20,
+            name: "lune".to_owned(),
+            dir: "/w/lune".to_owned(),
+            holds: Some(project::Holds::Folder(api::Worktree {
+                id: 200,
+                name: "main".to_owned(),
+                folder: "/w/lune/main".to_owned(),
+                terminals: vec![orch(21, api::TerminalRole::ProjectOrchestrator)],
+                ..api::Worktree::default()
+            })),
+            ..api::Project::default()
+        };
+        kept(vec![main_project, lune_project])
+    }
+
+    #[test]
+    fn needs_project_from_local_and_remote_hosts_with_orchestrator_terminals() {
+        let ts = |seconds: i64| Timestamp { seconds, nanos: 0 };
+        let far = remote::Host {
+            id: 2,
+            needs: vec![api::Need {
+                id: 7,
+                project: "other".to_owned(),
+                what: "disk full".to_owned(),
+                action: "clean /tmp".to_owned(),
+                since: Some(ts(300)),
+            }],
+            ..remote::Host::default()
+        };
+        let host = api::Host {
+            id: 1,
+            projects: Some(projects_with_orchestrators()),
+            needs: vec![
+                api::Need {
+                    id: 1,
+                    project: "main".to_owned(),
+                    what: "check alerts".to_owned(),
+                    action: "review status".to_owned(),
+                    since: Some(ts(100)),
+                },
+                api::Need {
+                    id: 2,
+                    project: "lune".to_owned(),
+                    what: "token expired".to_owned(),
+                    action: "gh auth login".to_owned(),
+                    since: Some(ts(200)),
+                },
+            ],
+            remotes: vec![api::Remote {
+                destination: "devbox".to_owned(),
+                reached: Some(remote::Reached::Host(far)),
+            }],
+            ..api::Host::default()
+        };
+
+        let model = told("nixos", &host);
+        assert_eq!(model.needs.len(), 3);
+        assert_eq!(model.needs[0].id, 7);
+        assert_eq!(model.needs[0].machine, "devbox");
+        assert_eq!(model.needs[0].terminal, None);
+
+        assert_eq!(model.needs[1].id, 2);
+        assert_eq!(model.needs[1].machine, "nixos");
+        assert_eq!(model.needs[1].project, "lune");
+        assert_eq!(
+            model.needs[1].terminal.as_deref(),
+            Some(TerminalKey::of("nixos", &key(21)).unwrap().as_ref())
+        );
+
+        assert_eq!(model.needs[2].id, 1);
+        assert_eq!(model.needs[2].machine, "nixos");
+        assert_eq!(model.needs[2].project, "main");
+        assert_eq!(
+            model.needs[2].terminal.as_deref(),
+            Some(TerminalKey::of("nixos", &key(41)).unwrap().as_ref())
+        );
+    }
+
+    #[test]
+    fn a_bridged_need_and_its_terminal_follow_the_watched_machine_name() {
+        let far = remote::Host {
+            projects: Some(projects_with_orchestrators()),
+            id: 2,
+            needs: vec![api::Need {
+                id: 7,
+                project: "main".to_owned(),
+                what: "disk full".to_owned(),
+                action: "free space".to_owned(),
+                since: None,
+            }],
+            ..remote::Host::default()
+        };
+        let host = api::Host {
+            id: 1,
+            remotes: vec![api::Remote {
+                destination: "user@devbox".to_owned(),
+                reached: Some(remote::Reached::Host(far)),
+            }],
+            ..api::Host::default()
+        };
+        let watched = [
+            Watched {
+                luned: "devbox".to_owned(),
+                reached: Reached::Reaching,
+                known: Some(2),
+                telling: None,
+            },
+            Watched {
+                luned: "nixos".to_owned(),
+                reached: Reached::Reached,
+                known: None,
+                telling: Some(Arc::new(Telling::of("nixos", &host))),
+            },
+        ];
+        let model = gathered(&watched, &Visits::kept(Vec::new()));
+        assert_eq!(model.needs.len(), 1);
+        assert_eq!(model.needs[0].machine, "devbox");
+        assert_eq!(
+            model.needs[0].terminal,
+            Some(TerminalKey::of("devbox", &key(41)).unwrap())
+        );
+        assert_eq!(model.machines[0].at, At::bridged("nixos", "user@devbox"));
     }
 
     #[test]

@@ -15,43 +15,54 @@ struct ProjectView: View {
 
     var body: some View {
         let project = luned.project(at: seat)
-        MoonList {
+        Group {
             if let project {
-                if let why = project.holds.unlisted {
-                    Section {
-                        Label(why, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(Palette.mute)
-                    }
-                }
-                if let orchestrator = project.orchestrator {
-                    Section {
-                        ViewRow(view: orchestrator.view, failed: failedBinding)
-                    }
-                }
-                ForEach(project.holds.worktrees, id: \.id) { worktree in
-                    Section {
-                        ForEach(worktree.views, id: \.id) { view in
-                            ViewRow(view: view, failed: failedBinding)
+                MoonList {
+                    if let why = project.holds.unlisted {
+                        Section {
+                            Label(why, systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(Palette.mute)
                         }
-                        if worktree.views.isEmpty {
-                            Text("No views").foregroundStyle(Palette.mute)
+                    }
+                    if let orchestrator = project.orchestrator {
+                        Section {
+                            ViewRow(view: orchestrator.view, failed: failedBinding)
                         }
-                    } header: {
-                        WorktreeHeader(
-                            worktree: worktree,
-                            ask: {
-                                asking = AskPlace(
-                                    machine: seat.machine, target: .folder(worktree.folder),
-                                    title: worktree.name)
-                            },
-                            flowEnabled: !flowBusy.contains(worktree.id),
-                            performFlow: { performFlow($0, in: worktree) },
-                            closes: !closings.contains(worktree.id),
-                            close: { closing = worktree })
+                    }
+                    ForEach(project.holds.worktrees, id: \.id) { worktree in
+                        Section {
+                            ForEach(worktree.views, id: \.id) { view in
+                                ViewRow(view: view, failed: failedBinding)
+                            }
+                            if worktree.views.isEmpty {
+                                ContentUnavailableView(
+                                    "No views listed",
+                                    systemImage: "rectangle.on.rectangle.slash",
+                                    description: Text(
+                                        "Start an agent or open a terminal in this worktree."))
+                            }
+                        } header: {
+                            WorktreeHeader(
+                                worktree: worktree,
+                                ask: {
+                                    asking = AskPlace(
+                                        machine: seat.machine, target: .folder(worktree.folder),
+                                        title: worktree.name)
+                                },
+                                flowEnabled: !flowBusy.contains(worktree.id),
+                                performFlow: { performFlow($0, in: worktree) },
+                                closes: !closings.contains(worktree.id),
+                                close: { closing = worktree })
+                        }
                     }
                 }
             } else {
-                Text("luned no longer shows this project").foregroundStyle(Palette.mute)
+                ContentUnavailableView(
+                    "Project unavailable",
+                    systemImage: "folder.badge.questionmark",
+                    description: Text("Lune can’t find this project on \(seat.machine).")
+                )
+                .moonlit()
             }
         }
         .navigationTitle(project?.tag.name ?? "Project")

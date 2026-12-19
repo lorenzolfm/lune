@@ -30,7 +30,15 @@ struct LabeledProgressView: View {
     }
 
     var body: some View {
-        ProgressView(label)
+        ProgressView {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
     }
 }
 

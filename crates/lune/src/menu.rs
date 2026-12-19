@@ -298,7 +298,7 @@ pub(crate) const REVIEW_KEYS: [(Label, &str); 13] = [
     (Label::char('?'), "Ask about selected lines"),
 ];
 
-pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
+pub(crate) const DASHBOARD_KEYS: [(Label, &str); 8] = [
     (Label::code(KeyCode::Tab), "Next section"),
     (Label::code(KeyCode::BackTab), "Section before"),
     (Label::two('j', 'k'), "Next row, row before"),
@@ -306,6 +306,7 @@ pub(crate) const DASHBOARD_KEYS: [(Label, &str); 7] = [
     (Label::code(KeyCode::PageUp), "Scroll section up"),
     (Label::code(KeyCode::PageDown), "Scroll section down"),
     (Label::code(KeyCode::Enter), "Open item or unfold"),
+    (Label::char('r'), "Resolve open need"),
 ];
 
 pub const TITLE: &str = "lune";
@@ -11141,6 +11142,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Open item or unfold"), "{text}");
+        assert!(text.contains("Resolve open need"), "{text}");
     }
 
     #[test]

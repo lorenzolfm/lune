@@ -8,6 +8,7 @@ publish = false
 description = "lune's voice: what the microphone hears made into words by a speech model, and words read aloud through the speakers by a voice model, from model files lune keeps"
 
 [dependencies]
+arc-swap = "1.9.5"
 cpal = "0.18.2"
 libsonic = "0.1.1"
 ptts = { version = "=0.6.0", features = ["hf"] }

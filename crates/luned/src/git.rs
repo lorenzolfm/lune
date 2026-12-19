@@ -2167,7 +2167,7 @@ pub(crate) fn upstream_oid(dir: &Dir, branch: &str) -> Result<Option<GitOid>, St
     commit_oid(dir, upstream)
 }
 
-fn push_remote(dir: &Dir, branch: &ShortBranch) -> Result<RemoteName, String> {
+pub(crate) fn push_remote(dir: &Dir, branch: &ShortBranch) -> Result<RemoteName, String> {
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_owned(),

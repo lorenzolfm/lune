@@ -74,8 +74,48 @@ private struct SizeHolding: Equatable {
     let ready: Bool
 }
 
+private struct SizeNotice: View {
+    let notice: String
+    let fitPhone: () -> Void
+
+    init(_ notice: String, fitPhone: @escaping () -> Void) {
+        self.notice = notice
+        self.fitPhone = fitPhone
+    }
+
+    var body: some View {
+        HStack {
+            Text(notice)
+                .font(.caption)
+                .foregroundStyle(Palette.mute)
+            Spacer()
+            Button(action: fitPhone) {
+                Text("Fit phone")
+                    .font(.caption.bold())
+                    .touchTarget()
+            }
+        }
+        .padding(.horizontal)
+        .background(Palette.surface)
+    }
+}
+
 struct TerminalPage: View {
     let place: TerminalPlace
+    @Environment(Luned.self) private var luned
+
+    var body: some View {
+        TerminalContent(terminal: place.terminal, isActive: true)
+            .navigationTitle(place.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { luned.saw(place.terminal) }
+            .onDisappear { luned.saw(place.terminal) }
+    }
+}
+
+struct TerminalContent: View {
+    let terminal: TerminalKey
+    let isActive: Bool
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -98,10 +138,8 @@ struct TerminalPage: View {
     var body: some View {
         content
             .moonlit()
-            .navigationTitle(place.title)
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if isShown, let next = sizeMode.toggled {
+                if isActive, isShown, let next = sizeMode.toggled {
                     Button {
                         sizeMode = next
                     } label: {
@@ -114,28 +152,12 @@ struct TerminalPage: View {
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 0) {
                     if let failed {
-                        ErrorNotice(failed)
-                            .font(.caption)
-                            .padding(.horizontal)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Palette.surface)
+                        ErrorBanner(failed) {
+                            self.failed = nil
+                        }
                     }
                     if let notice = sizeMode.notice {
-                        HStack {
-                            Text(notice)
-                                .font(.caption)
-                                .foregroundStyle(Palette.mute)
-                            Spacer()
-                            Button {
-                                sizeMode = .wantPhone
-                            } label: {
-                                Text("Fit phone")
-                                    .font(.caption.bold())
-                                    .touchTarget()
-                            }
-                        }
-                        .padding(.horizontal)
-                        .background(Palette.surface)
+                        SizeNotice(notice) { sizeMode = .wantPhone }
                     }
                 }
             }
@@ -147,8 +169,16 @@ struct TerminalPage: View {
                         type: { type($0, into: view) })
                 }
             }
-            .onAppear { luned.saw(place.terminal) }
-            .onDisappear { luned.saw(place.terminal) }
+            .onChange(of: isActive) { _, active in
+                if !active {
+                    typing = false
+                    ctrl = false
+                }
+            }
+            .onChange(of: phase) { _, now in
+                if now != .active { forgetHiddenViewport() }
+            }
+            .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
@@ -165,17 +195,17 @@ struct TerminalPage: View {
     private var content: some View {
         switch seeing {
         case .opening:
-            ProgressView("Opening the terminal")
+            LabeledProgressView("Opening the terminal")
         case .shown(let grid, let view):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: sizeMode.isHolding, input: input(into: view))
+                holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
         case .paused(let grid):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: false, input: nil)
+                holdingSize: false, isActive: isActive, input: nil)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
@@ -192,6 +222,10 @@ struct TerminalPage: View {
                 }
             }
         }
+    }
+
+    private func forgetHiddenViewport() {
+        if !isActive { viewport = nil }
     }
 
     private func holdSize() async {
@@ -232,7 +266,7 @@ struct TerminalPage: View {
 
     private func openSizeHold(_ cells: TerminalSize) -> SizeHold? {
         do {
-            return try luned.holdSize(place.terminal, size: cells)
+            return try luned.holdSize(terminal, size: cells)
         } catch {
             sizeMode = .dropped
             failed = reason(error)
@@ -266,7 +300,7 @@ struct TerminalPage: View {
         if case .closed = seeing { return }
         let view: TerminalView
         do {
-            view = try luned.terminal(place.terminal)
+            view = try luned.terminal(terminal)
         } catch {
             seeing = .ended(reason(error))
             return

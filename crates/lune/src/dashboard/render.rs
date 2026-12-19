@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::SystemTime;
 
 use lune_domain::agent::Harness;
@@ -13,8 +14,8 @@ use crate::{icons, moonlight};
 
 use super::Section;
 use super::model::{
-    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedsItem, NeedsKind,
-    PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
+    ActiveAgentState, AgentItem, BoardView, FlowItem, Jump, MachineItem, NeedTarget, NeedsItem,
+    NeedsKind, PullItem, QuietFlowStatus, Reach, SummaryCounts, UsageView,
 };
 use super::plots::{
     Seg, format_age, lifted, meter, mute, pace_of, quota_meter, spark_3m, spend_bar, step_tracker,
@@ -63,6 +64,7 @@ pub(super) enum RowKind {
     Decorative,
     Passive,
     Jump(Jump),
+    Need { id: NonZeroU32, jump: Jump },
     Unfold(Section),
 }
 
@@ -73,11 +75,17 @@ impl RowKind {
     }
 
     #[must_use]
-    pub(super) fn jump(&self) -> Option<&Jump> {
-        match self {
-            RowKind::Jump(jump) => Some(jump),
-            RowKind::Decorative | RowKind::Passive | RowKind::Unfold(_) => None,
-        }
+    pub(super) fn need(&self) -> Option<NeedTarget> {
+        let RowKind::Need { id, jump } = self else {
+            return None;
+        };
+        let on = match jump {
+            Jump::View { on, .. } | Jump::Worktree { on, .. } | Jump::Machine(on) => on,
+        };
+        Some(NeedTarget {
+            on: on.clone(),
+            id: *id,
+        })
     }
 }
 
@@ -650,9 +658,9 @@ pub(super) fn draw_frame(
     buffer: &mut Buffer,
     area: Rect,
     pane_focused: bool,
-) {
+) -> Option<NeedTarget> {
     if area.is_empty() {
-        return;
+        return None;
     }
     assert_eq!(plan.mode, layout_mode(area));
     assert_eq!(plan.body_height, usize::from(area.height.saturating_sub(2)));
@@ -666,14 +674,14 @@ pub(super) fn draw_frame(
     }
     draw_header(&plan.summary, buffer, area);
     if area.height == 1 {
-        return;
+        return None;
     }
-    draw_footer(buffer, area);
     if area.height == 2 {
-        return;
+        draw_footer(buffer, area, false);
+        return None;
     }
 
-    match plan.mode {
+    let visible = match plan.mode {
         LayoutMode::Wide => draw_wide(plan, focused, rows, box_scroll, buffer, pane_focused),
         LayoutMode::Narrow => draw_narrow(
             plan,
@@ -684,7 +692,9 @@ pub(super) fn draw_frame(
             area,
             pane_focused,
         ),
-    }
+    };
+    draw_footer(buffer, area, visible.is_some());
+    visible
 }
 
 fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
@@ -754,33 +764,29 @@ fn draw_header(summary: &SummaryCounts, buffer: &mut Buffer, area: Rect) {
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
-fn draw_footer(buffer: &mut Buffer, area: Rect) {
+fn draw_footer(buffer: &mut Buffer, area: Rect, can_resolve: bool) {
     let width = usize::from(area.width);
     let y = area.y + area.height - 1;
-    let items: &[(&str, &str)] = if width >= 90 {
-        &[
-            ("Tab", " next section"),
-            ("Shift-Tab", " back"),
-            ("j/k", " move"),
-            ("Enter", " open"),
-            ("g/G", " first/last"),
-            ("?", " keys"),
-        ]
-    } else {
-        &[
-            ("Tab", " section"),
-            ("j/k", " move"),
-            ("Enter", " open"),
-            ("?", " keys"),
-        ]
-    };
+    let wide = width >= 90;
+    let items = [
+        ("Tab", if wide { " next section" } else { " section" }, true),
+        ("Shift-Tab", " back", wide),
+        ("j/k", " move", true),
+        ("Enter", " open", true),
+        ("r", " resolve", can_resolve),
+        ("g/G", " first/last", wide),
+        ("?", " keys", true),
+    ];
     let mut spans = vec![Span::raw(" ")];
-    for (idx, (key, desc)) in items.iter().enumerate() {
-        if idx > 0 {
+    for (key, desc, show) in items {
+        if !show {
+            continue;
+        }
+        if spans.len() > 1 {
             spans.push(Span::styled(" · ", mute()));
         }
-        spans.push(Span::styled(*key, text()));
-        spans.push(Span::styled(*desc, mute()));
+        spans.push(Span::styled(key, text()));
+        spans.push(Span::styled(desc, mute()));
     }
     let line = Line::from(spans);
     buffer.set_line(area.x, y, &line, area.width);
@@ -793,7 +799,8 @@ fn draw_wide(
     box_scroll: &mut [Scroll; 6],
     buffer: &mut Buffer,
     pane_focused: bool,
-) {
+) -> Option<NeedTarget> {
+    let mut visible = None;
     for section in Section::ALL {
         let idx = section.index();
         let rect = plan.boxes[idx];
@@ -826,9 +833,13 @@ fn draw_wide(
             let y =
                 rect.y + 1 + u16::try_from(offset - top).expect("visible row offset fits in u16");
             let active = section == focused && offset == selected && row.kind.is_selectable();
+            if active && pane_focused {
+                visible = row.kind.need();
+            }
             draw_content_row(buffer, rect.x + 1, y, inner_w, row, active, pane_focused);
         }
     }
+    visible
 }
 
 fn draw_box_border(buffer: &mut Buffer, rect: Rect, title: &str, count: &str, border: Style) {
@@ -898,7 +909,8 @@ fn draw_narrow(
     buffer: &mut Buffer,
     area: Rect,
     pane_focused: bool,
-) {
+) -> Option<NeedTarget> {
+    let mut visible = None;
     let body_y = area.y + 1;
     let body_h = plan.body_height;
     assert!(body_h > 0, "draw_narrow requires a non-empty body");
@@ -962,10 +974,14 @@ fn draw_narrow(
                 );
             }
             NarrowLine::Row { row, active } => {
+                if *active && pane_focused {
+                    visible = row.kind.need();
+                }
                 draw_content_row(buffer, area.x, y, area.width, row, *active, pane_focused);
             }
         }
     }
+    visible
 }
 
 fn draw_heading_rule(
@@ -1272,6 +1288,12 @@ fn format_needs_row(
         ("!", moonlight::YELLOW)
     };
     let mut segs = vec![Seg::new(glyph, Style::new().fg(glyph_colour))];
+    if let NeedsKind::Asked(_) = item.kind
+        && !show_machine
+        && !item.machine.is_empty()
+    {
+        segs.push(Seg::new(format!(" {}", item.machine), mute()));
+    }
     if show_kind {
         segs.push(Seg::new(
             format!("  {}", pad_right(item.kind.label(), kind_w)),
@@ -1319,9 +1341,19 @@ fn format_needs_row(
     if show_machine {
         segs.push(Seg::new(format!("  {}", item.machine), mute()));
     }
-    let mut row = RenderedRow::jumpable(segs, item.jump.clone());
-    if let NeedsKind::Flow(harness) = item.kind {
-        row.harness = harness;
+    if let NeedsKind::Asked(ask) = item.kind {
+        return RenderedRow {
+            segs,
+            harness: None,
+            kind: RowKind::Need {
+                id: ask.id,
+                jump: ask.jump.clone(),
+            },
+        };
+    }
+    let mut row = RenderedRow::jumpable(segs, item.kind.jump().cloned());
+    if let NeedsKind::Flow(flow) = item.kind {
+        row.harness = flow.harness;
     }
     row
 }

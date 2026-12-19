@@ -1,7 +1,9 @@
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
+use crate::highlight::TokenSpan;
 use crate::patch::{Block, ChangedBlock, ChangedLine, ContextLine, FileBody, Patch};
+use crate::words::ByteSpan;
 
 const DRIFT_ROWS_MAX: usize = 10;
 
@@ -34,6 +36,16 @@ impl ContextRef {
             Block::Changed(_) => unreachable!("ContextRef is only constructed for Context blocks"),
         }
     }
+
+    #[must_use]
+    pub fn syntax(self, patch: &Patch) -> &[TokenSpan] {
+        let file = &patch.files[self.file];
+        let block = &file.hunks()[self.hunk].blocks[self.block];
+        match block {
+            Block::Context(lines) => lines[self.line].syntax(file.language()),
+            Block::Changed(_) => unreachable!("ContextRef is only constructed for Context blocks"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +75,25 @@ impl DeletedRef {
             Block::Context(_) => unreachable!("DeletedRef is only constructed for Changed blocks"),
         }
     }
+
+    #[must_use]
+    pub fn syntax(self, patch: &Patch) -> &[TokenSpan] {
+        let file = &patch.files[self.file];
+        let block = &file.hunks()[self.hunk].blocks[self.block];
+        match block {
+            Block::Changed(changed) => changed.deleted()[self.line].syntax(file.language()),
+            Block::Context(_) => unreachable!("DeletedRef is only constructed for Changed blocks"),
+        }
+    }
+
+    #[must_use]
+    pub fn emphasis(self, patch: &Patch) -> &[ByteSpan] {
+        let block = &patch.files[self.file].hunks()[self.hunk].blocks[self.block];
+        match block {
+            Block::Changed(changed) => changed.deleted_emphasis(self.line),
+            Block::Context(_) => unreachable!("DeletedRef is only constructed for Changed blocks"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +120,25 @@ impl AddedRef {
         let block = &patch.files[self.file].hunks()[self.hunk].blocks[self.block];
         match block {
             Block::Changed(changed) => &changed.added()[self.line],
+            Block::Context(_) => unreachable!("AddedRef is only constructed for Changed blocks"),
+        }
+    }
+
+    #[must_use]
+    pub fn syntax(self, patch: &Patch) -> &[TokenSpan] {
+        let file = &patch.files[self.file];
+        let block = &file.hunks()[self.hunk].blocks[self.block];
+        match block {
+            Block::Changed(changed) => changed.added()[self.line].syntax(file.language()),
+            Block::Context(_) => unreachable!("AddedRef is only constructed for Changed blocks"),
+        }
+    }
+
+    #[must_use]
+    pub fn emphasis(self, patch: &Patch) -> &[ByteSpan] {
+        let block = &patch.files[self.file].hunks()[self.hunk].blocks[self.block];
+        match block {
+            Block::Changed(changed) => changed.added_emphasis(self.line),
             Block::Context(_) => unreachable!("AddedRef is only constructed for Changed blocks"),
         }
     }
@@ -479,7 +529,7 @@ impl SplitLayout {
                                         pending_right.push(RightRow::Added { line: add.line, at });
                                     }
                                     let shape = match changed {
-                                        ChangedBlock::Modified { deleted, added } => {
+                                        ChangedBlock::Modified { deleted, added, .. } => {
                                             RibbonShape::Modified {
                                                 left: RowSpan::new(left_start, deleted.count()),
                                                 right: RowSpan::new(right_start, added.count()),
