@@ -4,18 +4,53 @@ use std::mem;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(target_os = "macos")]
-use std::sync::mpsc::Sender;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", test))]
+use arc_swap::{ArcSwapOption, Guard};
+
 #[cfg(target_os = "macos")]
-use crate::mic::Samples;
+use crate::mic::CaptureRing;
 #[cfg(target_os = "macos")]
 use crate::speaker::{Feed, Quiet};
 #[cfg(target_os = "macos")]
-use crate::vpio::{self, PlaybackSlot};
+use crate::vpio::{self, CaptureSlot, PlaybackSlot};
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct SlotCell<T> {
+    active: ArcSwapOption<T>,
+    retired: Mutex<Vec<Arc<T>>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> Default for SlotCell<T> {
+    fn default() -> Self {
+        Self {
+            active: ArcSwapOption::empty(),
+            retired: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<T> SlotCell<T> {
+    pub(crate) fn load(&self) -> Guard<Option<Arc<T>>> {
+        self.active.load()
+    }
+
+    pub(crate) fn store(&self, slot: Option<T>) {
+        let prev = self.active.swap(slot.map(Arc::new));
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|old| Arc::strong_count(old) > 1);
+        if let Some(old) = prev
+            && Arc::strong_count(&old) > 1
+        {
+            retired.push(old);
+        }
+    }
+}
 
 pub const AVAILABLE: bool = cfg!(target_os = "macos");
 
@@ -183,27 +218,27 @@ impl<U> VpioPool<U> {
         }
     }
 
-    fn attach_input(
+    fn attach_input<R>(
         &mut self,
         start: impl FnOnce() -> Result<U, String>,
-        attach: impl FnOnce(&U),
-    ) -> Result<LeaseId, String> {
+        attach: impl FnOnce(&U) -> R,
+    ) -> Result<(LeaseId, R), String> {
         let id = self.alloc_id();
         match &mut self.state {
             VpioState::Stopped => {
                 let unit = start()?;
-                attach(&unit);
+                let result = attach(&unit);
                 self.state = VpioState::Running {
                     unit,
                     leases: VpioLeases::InputOnly(id),
                 };
-                Ok(id)
+                Ok((id, result))
             }
             VpioState::Running { unit, leases } => match *leases {
                 VpioLeases::OutputOnly(output) => {
-                    attach(unit);
+                    let result = attach(unit);
                     *leases = VpioLeases::Both { output, input: id };
-                    Ok(id)
+                    Ok((id, result))
                 }
                 VpioLeases::InputOnly(_) | VpioLeases::Both { .. } => {
                     Err("voice processing input is already in use".to_owned())
@@ -372,21 +407,32 @@ impl Echo {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn attach_vpio_input(&self, heard: Sender<Samples>) -> Result<InputLease, String> {
+    pub(crate) fn attach_vpio_input(&self) -> Result<(InputLease, Arc<CaptureRing>, u32), String> {
         let mut pool = self
             .inner
             .vpio
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let id = pool.attach_input(
+        let (id, (ring, rate)) = pool.attach_input(
             || vpio::Unit::start(Arc::clone(&self.inner.meter)),
-            |unit| unit.set_input(Some(heard)),
+            |unit| {
+                let rate = unit.in_rate();
+                let ring = Arc::new(CaptureRing::new(1, rate));
+                unit.set_input(Some(CaptureSlot {
+                    ring: Arc::clone(&ring),
+                }));
+                (ring, rate)
+            },
         )?;
         drop(pool);
-        Ok(InputLease {
-            inner: Arc::clone(&self.inner),
-            id,
-        })
+        Ok((
+            InputLease {
+                inner: Arc::clone(&self.inner),
+                id,
+            },
+            ring,
+            rate,
+        ))
     }
 }
 
@@ -507,7 +553,7 @@ mod tests {
             "a second output lease cannot clobber the active output"
         );
 
-        let in_id = pool
+        let (in_id, ()) = pool
             .attach_input(
                 || {
                     starts += 1;
@@ -553,5 +599,35 @@ mod tests {
                 .is_err()
         );
         assert!(matches!(pool.state, VpioState::Stopped));
+    }
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn slot_cell_loads_lock_free_and_reclaims_retired_slots_off_thread() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let cell = SlotCell::default();
+        cell.store(Some(DropCounter(Arc::clone(&drops))));
+
+        let retired_guard = cell.retired.lock().unwrap();
+        let (rt_guard, allocations) = crate::count_allocations(|| cell.load());
+        drop(retired_guard);
+        assert_eq!(allocations, 0);
+        assert!(rt_guard.is_some());
+
+        cell.store(None);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(rt_guard);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        cell.store(None);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

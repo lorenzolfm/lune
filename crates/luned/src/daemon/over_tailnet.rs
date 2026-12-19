@@ -29,6 +29,7 @@ use crate::api::{
     TranscriptEndsRequest, TranscriptEndsResponse, TunnelFromClient, UnwatchReviewRequest,
     UnwatchReviewResponse, WaitingRequest, WaitingResponse, WatchReviewRequest,
 };
+use crate::asks::AskScope;
 use crate::mux::own::api::FromViewer;
 use crate::remote::Destination;
 
@@ -219,11 +220,21 @@ impl Daemon for OverTailnet {
         Daemon::answer(&*self.0, request).await
     }
 
-    async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        if request.get_ref().review_only {
+    async fn ask(
+        &self,
+        mut request: Request<AskRequest>,
+    ) -> Result<Response<Self::AskStream>, Status> {
+        let req = request.get_mut();
+        if req.review_only {
             return Err(unserved("Ask review_only").into());
         }
-        Daemon::ask(&*self.0, request).await
+        if req.on.is_some() && req.chat_words.is_none() {
+            return Err(unserved("Ask on another machine").into());
+        }
+        if let Some(cwd) = &mut req.cwd {
+            *cwd = self.served_dir("Ask", None, cwd).await?.into();
+        }
+        self.0.ask_served(request, AskScope::Tailnet).await
     }
 
     async fn ask_review(
@@ -1188,6 +1199,31 @@ mod tests {
                         .map(drop),
                 ),
                 (
+                    "Ask on another machine",
+                    device
+                        .ask(api::AskRequest {
+                            on: Some(api::On {
+                                destination: "far".to_owned(),
+                            }),
+                            talk: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "Ask on another machine",
+                    device
+                        .ask(api::AskRequest {
+                            on: Some(api::On {
+                                destination: "far".to_owned(),
+                            }),
+                            ..Default::default()
+                        })
+                        .await
+                        .map(drop),
+                ),
+                (
                     "Show",
                     device
                         .show(tokio_stream::iter(Vec::<ShowRequest>::new()))
@@ -1429,7 +1465,7 @@ mod tests {
         #[tonic::async_trait]
         impl Daemon for Upstream {
             type AskReviewStream = <Host as Daemon>::AskReviewStream;
-            type AskStream = <Host as Daemon>::AskStream;
+            type AskStream = BoxStream<api::AskResponse>;
             type CloneRepositoryStream = <Host as Daemon>::CloneRepositoryStream;
             type NewProjectStream = <Host as Daemon>::NewProjectStream;
             type CreateIssueStream = <Host as Daemon>::CreateIssueStream;
@@ -1486,9 +1522,13 @@ mod tests {
             }
             async fn ask(
                 &self,
-                _: Request<AskRequest>,
+                request: Request<AskRequest>,
             ) -> Result<Response<Self::AskStream>, Status> {
-                Err(Status::unimplemented("unused"))
+                let request = request.into_inner();
+                assert_eq!(request.on, None);
+                assert_eq!(request.chat_words.as_deref(), Some("hello"));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Response::new(Box::pin(tokio_stream::empty())))
             }
             async fn ask_review(
                 &self,
@@ -2068,6 +2108,188 @@ mod tests {
                 Some(to_viewer::Event::Closed(_))
             ));
             drop(bridge);
+        });
+    }
+
+    #[test]
+    fn over_tailnet_ask_rejects_untracked_cwd_and_cross_scope_resume() {
+        use std::os::unix::fs::symlink;
+
+        use crate::asks::{AskMode, SessionModes};
+        use crate::core::{Command, LocalSnapshot};
+        use crate::transcripts::SessionId;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().canonicalize().unwrap();
+        for dir in ["lune/feat", "lune-other", "etc"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        symlink(base.join("etc"), base.join("lune/escape")).unwrap();
+        symlink(base.join("etc"), base.join("replaced")).unwrap();
+        let at = |dir: &str| base.join(dir).to_str().unwrap().to_owned();
+        let kept = api::projects::Held::Kept(api::projects::Kept {
+            projects: vec![
+                api::Project {
+                    id: 1,
+                    name: "replaced".to_owned(),
+                    dir: at("replaced"),
+                    missing: false,
+                    holds: Some(api::project::Holds::Folder(api::Worktree {
+                        id: 10,
+                        name: "replaced".to_owned(),
+                        folder: at("replaced"),
+                        ..Default::default()
+                    })),
+                },
+                api::Project {
+                    id: 2,
+                    name: "lune".to_owned(),
+                    dir: at("lune"),
+                    missing: false,
+                    holds: Some(api::project::Holds::Clone(api::project::Clone {
+                        worktrees: vec![api::Worktree {
+                            id: 20,
+                            name: "feat".to_owned(),
+                            folder: at("lune/feat"),
+                            ..Default::default()
+                        }],
+                        listing: None,
+                    })),
+                },
+            ],
+            version: None,
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let folder = tempfile::tempdir().unwrap();
+            let socket = folder.path().join("tailnet.sock");
+            let (core, questions) = mpsc::sync_channel(8);
+            let (layouts, _laid) = mpsc::sync_channel(1);
+            let (flows, _flows) = mpsc::sync_channel(1);
+            let (review_watch, _review_watch) = mpsc::sync_channel(1);
+            let (orchestrators, _orchestrators) = mpsc::sync_channel(1);
+            let bridges = Arc::default();
+            let forwards = Arc::new(crate::forwards::Forwards::new(
+                Arc::clone(&bridges),
+                core.clone(),
+                Arc::default(),
+            ));
+            let ask_sessions = Arc::new(SessionModes::in_memory());
+            let local_session = SessionId::parse("1111aaaa").unwrap();
+            ask_sessions.record(local_session.clone(), AskMode::General);
+
+            let local_projects = kept.clone();
+            std::thread::spawn(move || {
+                while let Ok(command) = questions.recv() {
+                    if let Command::HostLocal(answer) = command {
+                        let _ =
+                            answer.send(LocalSnapshot::for_test_projects(local_projects.clone()));
+                    }
+                }
+            });
+
+            let host = Host {
+                started: SystemTime::now(),
+                machine: None,
+                folders: crate::transcripts::Folders::default(),
+                core,
+                watchers: Arc::default(),
+                bridges,
+                layouts,
+                flows,
+                review_watch,
+                orchestrators,
+                talk: crate::talk::TalkHandle::disconnected(),
+                listings: Arc::default(),
+                git_refresher: crate::git::Refresher::disconnected(),
+                ask_sessions,
+                hardware: Arc::default(),
+                cloning: Arc::default(),
+                ack_posts: Arc::default(),
+                forwards,
+            };
+            let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+            tokio::spawn(
+                Server::builder()
+                    .add_service(DaemonServer::new(OverTailnet(Arc::new(host))))
+                    .serve_with_incoming(incoming),
+            );
+            let channel = Endpoint::from_static("http://luned")
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let socket = socket.clone();
+                    async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+                }))
+                .await
+                .unwrap();
+            let mut device = DaemonClient::new(channel);
+
+            for bad_cwd in [
+                "etc",
+                "lune-other",
+                "lune/escape",
+                "lune/absent",
+                "replaced",
+            ]
+            .map(at)
+            {
+                let err = device
+                    .ask(api::AskRequest {
+                        cwd: Some(bad_cwd.clone()),
+                        words: "which agents run".to_owned(),
+                        turn: 10,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), Code::PermissionDenied, "{bad_cwd}: {err:?}");
+                assert!(
+                    err.message().contains("Ask outside a registered project"),
+                    "{bad_cwd}: {}",
+                    err.message()
+                );
+            }
+
+            let cross_scope = device
+                .ask(api::AskRequest {
+                    cwd: Some(at("lune")),
+                    words: "continue".to_owned(),
+                    resumed: Some(local_session.as_str().to_owned()),
+                    turn: 11,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(cross_scope.code(), Code::FailedPrecondition);
+            assert!(
+                cross_scope
+                    .message()
+                    .contains("cannot be resumed in tailnet mode"),
+                "{}",
+                cross_scope.message()
+            );
+
+            let unrecorded = device
+                .ask(api::AskRequest {
+                    cwd: Some(at("lune/feat")),
+                    words: "continue".to_owned(),
+                    resumed: Some("9999ffff".to_owned()),
+                    turn: 12,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(unrecorded.code(), Code::FailedPrecondition);
+            assert!(
+                unrecorded
+                    .message()
+                    .contains("not a recorded tailnet session"),
+                "{}",
+                unrecorded.message()
+            );
         });
     }
 
@@ -2812,6 +3034,17 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(calls.load(Ordering::SeqCst), 10);
+
+            device
+                .ask(api::AskRequest {
+                    on: on_far(),
+                    chat_words: Some("hello".to_owned()),
+                    harness: Some(api::Harness::ClaudeCode.into()),
+                    ..Default::default()
+                })
+                .await
+                .expect("a chat runs no tools, so it crosses the bridge");
+            assert_eq!(calls.load(Ordering::SeqCst), 11);
 
             let (answer, answered) = tokio::sync::oneshot::channel();
             core.send(Command::Remote {

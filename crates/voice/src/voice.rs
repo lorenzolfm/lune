@@ -119,11 +119,12 @@ fn read(
             if !speaker.wait(AHEAD)? {
                 return Ok(());
             }
-            tempo.push(block, speed(), |pcm| speaker.play(pcm));
+            if !tempo.push(block, speed(), |pcm| speaker.play(pcm))? {
+                return Ok(());
+            }
         }
     }
-    speaker.play(&tempo.finish());
-    if speaker.wait(Duration::ZERO)? {
+    if speaker.play(&tempo.finish())? && speaker.wait(Duration::ZERO)? {
         thread::sleep(TAIL);
     }
     Ok(())
@@ -144,17 +145,16 @@ impl Tempo {
         })
     }
 
-    fn push(&mut self, samples: &[f32], speed: f32, play: impl FnOnce(&[f32])) {
+    fn push<R>(&mut self, samples: &[f32], speed: f32, play: impl FnOnce(&[f32]) -> R) -> R {
         assert!(speed.is_finite());
         assert!(speed > 0.0);
         if !self.started && (speed - 1.0).abs() < f32::EPSILON {
-            play(samples);
-            return;
+            return play(samples);
         }
         self.started = true;
         self.stream.set_speed(speed);
         self.stream.write_f32(samples);
-        play(&self.stream.read_f32(self.stream.available_frames()));
+        play(&self.stream.read_f32(self.stream.available_frames()))
     }
 
     fn finish(mut self) -> Vec<f32> {

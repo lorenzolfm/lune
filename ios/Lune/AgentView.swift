@@ -26,8 +26,14 @@ extension Answer {
     }
 }
 
+private struct ScreenReading: Equatable {
+    let request: AgentScreenRequest?
+    let active: Bool
+}
+
 struct AgentView: View {
     let terminal: TerminalKey
+    let isActive: Bool
     @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var scenePhase
     @State private var waiting: Waiting?
@@ -37,7 +43,6 @@ struct AgentView: View {
     @State private var outbox = Outbox()
     @State private var sentOn: UInt64?
     @State private var answering = false
-    @State private var asking: AskPlace?
     @State private var screenDisclosure = ScreenDisclosure.automatic
     @State private var wrapScreen = true
     @State private var isVisible = false
@@ -70,11 +75,8 @@ struct AgentView: View {
             TapGesture().onEnded { _ in typing = false },
             including: typing ? .all : .subviews
         )
-        .navigationTitle(agent?.name ?? "Agent")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar { toolbarItems(for: agent) }
         .safeAreaInset(edge: .bottom) {
-            if let waiting, acceptsWords(waiting) {
+            if isActive, let waiting, acceptsWords(waiting) {
                 AskComposer(
                     outbox: outbox, dictation: dictation, prompt: "Reply",
                     enabled: !answering, typing: $typing,
@@ -86,18 +88,20 @@ struct AgentView: View {
                 )
             }
         }
-        .sheet(item: $asking) { place in
-            NavigationStack { AskView(place: place, opening: nil) }
-        }
         .onAppear {
-            isVisible = true
-            luned.saw(terminal)
+            isVisible = isActive
         }
         .onDisappear {
             isVisible = false
             typing = false
             dictation.stop()
-            luned.saw(terminal)
+        }
+        .onChange(of: isActive) { _, active in
+            isVisible = active
+            if !active {
+                typing = false
+                dictation.stop()
+            }
         }
         .onChange(of: typing) { _, focused in
             if focused { dictation.stop() }
@@ -112,7 +116,14 @@ struct AgentView: View {
             }
         }
         .refreshable { await load(hapticOnError: true) }
-        .task(id: agent.map(AgentScreenRequest.init)) { await load() }
+        .task(
+            id: ScreenReading(
+                request: agent.map(AgentScreenRequest.init),
+                active: isActive && scenePhase == .active)
+        ) {
+            guard isActive, scenePhase == .active else { return }
+            await load()
+        }
         .destructiveConfirmation($confirmation)
         .sensoryCue(sensory)
     }
@@ -151,26 +162,6 @@ struct AgentView: View {
             .disabled(answering || outbox.locked)
         } else if unread == nil {
             LabeledProgressView("Loading agent screen")
-        }
-    }
-
-    @ToolbarContentBuilder
-    private func toolbarItems(for agent: Agent?) -> some ToolbarContent {
-        ToolbarItemGroup {
-            NavigationLink(
-                value: TerminalPlace(terminal: terminal, title: agent?.name ?? "Agent")
-            ) {
-                Label("Terminal", systemImage: "terminal")
-            }
-            if let agent, let placed = agent.placed,
-                let worktree = luned.worktree(placed.worktree, on: agent.machine)
-            {
-                Button("Ask here", systemImage: "bubble.left") {
-                    asking = AskPlace(
-                        machine: agent.machine, target: .folder(worktree.folder),
-                        title: worktree.name)
-                }
-            }
         }
     }
 
