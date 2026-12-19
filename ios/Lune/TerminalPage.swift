@@ -89,6 +89,20 @@ private struct SizeHolding: Equatable {
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
+
+    var body: some View {
+        TerminalContent(terminal: place.terminal, isActive: true)
+            .navigationTitle(place.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { luned.saw(place.terminal) }
+            .onDisappear { luned.saw(place.terminal) }
+    }
+}
+
+struct TerminalContent: View {
+    let terminal: TerminalKey
+    let isActive: Bool
+    @Environment(Luned.self) private var luned
     @Environment(\.scenePhase) private var phase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var seeing = Seeing.opening
@@ -104,7 +118,7 @@ struct TerminalPage: View {
     private var isShown: Bool { if case .shown = seeing { true } else { false } }
 
     private var hostReached: Bool {
-        luned.isReached(for: place.terminal)
+        luned.isReached(for: terminal)
     }
 
     private var font: TerminalFont {
@@ -114,10 +128,8 @@ struct TerminalPage: View {
     var body: some View {
         content
             .moonlit()
-            .navigationTitle(place.title)
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if isShown, let next = sizeMode.toggled {
+                if isActive, isShown, let next = sizeMode.toggled {
                     Button {
                         sizeMode = next
                     } label: {
@@ -136,8 +148,16 @@ struct TerminalPage: View {
                         type: { type($0, into: view) })
                 }
             }
-            .onAppear { luned.saw(place.terminal) }
-            .onDisappear { luned.saw(place.terminal) }
+            .onChange(of: isActive) { _, active in
+                if !active {
+                    typing = false
+                    ctrl = false
+                }
+            }
+            .onChange(of: phase) { _, now in
+                if now != .active { forgetHiddenViewport() }
+            }
+            .onDisappear { forgetHiddenViewport() }
             .onChange(of: viewport) { _, updated in
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
@@ -164,12 +184,12 @@ struct TerminalPage: View {
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: sizeMode.isHolding, input: input(into: view))
+                holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
         case .paused(let grid), .ended(_, let grid?):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
-                holdingSize: false, input: nil)
+                holdingSize: false, isActive: isActive, input: nil)
         case .closed:
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
@@ -192,47 +212,26 @@ struct TerminalPage: View {
                 ErrorBanner(failed) { self.failed = nil }
             }
             if case .ended(let why, .some) = seeing {
-                HStack(spacing: 8) {
-                    Label(why, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(Palette.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel("Disconnected: \(why)")
-                    Button(action: retry) {
-                        Text("Retry").font(.caption.bold()).touchTarget()
-                    }
-                    .buttonStyle(.borderless)
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 4)
-                .background(Palette.surface)
+                ReconnectNotice(why, retry: retry)
             }
             if let notice = sizeMode.notice {
-                HStack {
-                    Text(notice).font(.caption).foregroundStyle(Palette.mute)
-                    Spacer()
-                    Button {
-                        sizeMode = .wantPhone
-                    } label: {
-                        Text("Fit phone").font(.caption.bold()).touchTarget()
-                    }
-                }
-                .padding(.horizontal)
-                .background(Palette.surface)
+                SizeNotice(notice) { sizeMode = .wantPhone }
             }
         }
     }
 }
 
-extension TerminalPage {
+extension TerminalContent {
     private func retry() {
         if seeing.grid == nil {
             seeing = .opening
         }
         sizeMode = sizeMode.retried
         opens += 1
+    }
+
+    private func forgetHiddenViewport() {
+        if !isActive { viewport = nil }
     }
 
     private func holdSize() async {
@@ -273,7 +272,7 @@ extension TerminalPage {
 
     private func openSizeHold(_ cells: TerminalSize) -> SizeHold? {
         do {
-            return try luned.holdSize(place.terminal, size: cells)
+            return try luned.holdSize(terminal, size: cells)
         } catch {
             sizeMode = .dropped
             failed = reason(error)
@@ -307,7 +306,7 @@ extension TerminalPage {
         if case .closed = seeing { return }
         let view: TerminalView
         do {
-            view = try luned.terminal(place.terminal)
+            view = try luned.terminal(terminal)
         } catch {
             seeing = .ended(reason(error), last: seeing.grid)
             return

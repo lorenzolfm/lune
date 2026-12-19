@@ -2,7 +2,8 @@ import LunePhone
 
 extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
-        model?.inbox.first { $0.seatedTerminal == terminal }
+        let target = terminal.terminalID
+        return model?.inbox.first { $0.seatedTerminal?.terminalID == target }
     }
 
     func project(at seat: ProjectSeat) -> Project? {

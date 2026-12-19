@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use lune_protocol::said::Said;
 
-use crate::sleep::config::{config_path, read_config_file};
+use crate::config_file::{OwnerPolicy, config_path, read_config_file};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SingleKeyShortcuts {
@@ -57,10 +57,13 @@ pub fn load_from(path: Option<PathBuf>) -> Setting {
     let Some(path) = path else {
         return Setting::Read(SingleKeyShortcuts::Enabled);
     };
-    match read_config_file(&path) {
+    match read_config_file(&path, OwnerPolicy::CurrentUserOrRoot) {
         Ok(Some(text)) => parse_config_toml(&text),
         Ok(None) => Setting::Read(SingleKeyShortcuts::Enabled),
-        Err(why) => Setting::invalid(format!("lune keeps single-key shortcuts enabled: {why}")),
+        Err(error) => Setting::invalid(format!(
+            "lune keeps single-key shortcuts enabled: {}",
+            error.format_with_path(&path)
+        )),
     }
 }
 

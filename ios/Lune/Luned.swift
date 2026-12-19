@@ -2,67 +2,30 @@ import Foundation
 import LunePhone
 import Observation
 
-struct ProjectSeat: Hashable {
-    let machine: String
-    let project: UInt64
-}
-
-enum Heard {
-    case reaching(Telling?)
-    case told(Telling)
-    case stale(Telling)
-    case lost(Telling?, why: Explained, since: Date?)
-}
-
-enum Wire {
-    case refused(why: Explained, last: Telling?, since: Date?)
-    case watching(core: Core, heard: Heard)
-}
-
-struct Reach: Identifiable {
-    let id: UInt64
-    let host: String
-    var wire: Wire
-
-    var reached: Reached {
-        switch wire {
-        case .refused(let why, _, let since): .unreached(why: why, since: since)
-        case .watching(_, .lost(_, let why, let since)): .unreached(why: why, since: since)
-        case .watching(_, .reaching): .reaching
-        case .watching(_, .told), .watching(_, .stale): .reached
-        }
-    }
-
-    fileprivate var telling: Telling? {
-        switch wire {
-        case .refused(_, let last, _), .watching(_, .reaching(let last)): last
-        case .watching(_, .told(let telling)), .watching(_, .stale(let telling)): telling
-        case .watching(_, .lost(let telling, _, _)): telling
-        }
-    }
-
-    fileprivate func watched(known: UInt64?) -> Watched {
-        Watched(luned: host, reached: reached, known: known, telling: telling)
-    }
-}
-
 @Observable
+@MainActor
 final class Luned {
     private static let hostsKey = "hosts"
     private static let hostKey = "host"
     private static let reachedKey = "reached"
     private static let idsKey = "ids"
-    private static let visitsKey = "visits"
 
     private(set) var reaches: [Reach] = []
     private(set) var model: Model?
+    private(set) var hasModel = false
+    private(set) var waitingBadgeCount = 0
+    private(set) var flowsBadgeCount = 0
+    private(set) var machineNames: [String] = []
+    private let defaults: UserDefaults
+    private let visitsPersistence: VisitsPersistence
+    private let gatherCompute: @Sendable (GatherInput) -> Model?
+    private var gatherer: ModelGatherer<GatherInput, Model?>?
     private var lastReached: [String: Date]
     private var ids: [String: UInt64]
     private var visits: Visits
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
-    private var regathers = false
     @ObservationIgnored private var refreshPending: Refresh?
 
     private struct Refresh {
@@ -70,21 +33,46 @@ final class Luned {
         let completion: CheckedContinuation<Void, Never>
     }
 
-    init() {
-        let kept = UserDefaults.standard
+    convenience init() {
+        self.init(
+            defaults: .standard,
+            visitsPersistence: VisitsPersistence(),
+            gatherWindow: .milliseconds(75),
+            gatherCompute: Luned.defaultGather)
+    }
+
+    init(
+        defaults: UserDefaults,
+        visitsPersistence: VisitsPersistence,
+        gatherWindow: Duration = .milliseconds(75),
+        initialVisits: Visits? = nil,
+        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather
+    ) {
+        self.defaults = defaults
+        self.visitsPersistence = visitsPersistence
+        self.gatherCompute = gatherCompute
         let hosts = watchable(
-            kept: kept.stringArray(forKey: Luned.hostsKey)
-                ?? kept.string(forKey: Luned.hostKey).map { [$0] } ?? [])
-        lastReached = (kept.dictionary(forKey: Luned.reachedKey) ?? [:]).compactMapValues {
+            kept: defaults.stringArray(forKey: Luned.hostsKey)
+                ?? defaults.string(forKey: Luned.hostKey).map { [$0] } ?? [])
+        lastReached = (defaults.dictionary(forKey: Luned.reachedKey) ?? [:]).compactMapValues {
             $0 as? Date
         }
-        ids = (kept.dictionary(forKey: Luned.idsKey) ?? [:]).compactMapValues {
+        ids = (defaults.dictionary(forKey: Luned.idsKey) ?? [:]).compactMapValues {
             ($0 as? NSNumber)?.uint64Value
         }
-        visits = Visits.kept(
-            visits: (kept.array(forKey: Luned.visitsKey) ?? []).compactMap(visit(kept:)))
+        visits = initialVisits ?? VisitsPersistence.load(from: defaults)
         reaches = hosts.map { reaching($0) }
-        gather()
+        gatherer = ModelGatherer(
+            window: gatherWindow,
+            compute: gatherCompute,
+            isEqual: sameModel,
+            current: { [weak self] in self?.model },
+            apply: { [weak self] next in self?.applyModel(next) })
+        applyModel(reaches.isEmpty ? nil : gatherCompute(makeGatherInput()))
+    }
+
+    nonisolated static func defaultGather(_ input: GatherInput) -> Model? {
+        input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
     }
 
     var hosts: [String] { reaches.map(\.host) }
@@ -95,7 +83,7 @@ final class Luned {
         reaches.append(reaching(host))
         keep()
         if watching, let added = reaches.last { start(added) }
-        gather()
+        gatherNow()
     }
 
     func remove(_ host: String) {
@@ -106,14 +94,19 @@ final class Luned {
         lastReached[host] = nil
         ids[host] = nil
         keep()
-        gather()
+        if reaches.isEmpty {
+            gatherer?.cancel()
+            applyModel(nil)
+        } else {
+            gatherNow()
+        }
     }
 
     func order(_ hosts: [String]) {
         precondition(Set(hosts) == Set(self.hosts) && hosts.count == reaches.count)
         reaches = hosts.compactMap { host in reaches.first { $0.host == host } }
         keep()
-        gather()
+        gatherNow()
     }
 
     func watch() {
@@ -127,7 +120,7 @@ final class Luned {
                 start(reaches[index])
             }
         }
-        gather()
+        gatherNow()
     }
 
     func reconnect(_ host: String) {
@@ -135,7 +128,7 @@ final class Luned {
             case .unreached = reaches[index].reached
         else { return }
         restart(at: index)
-        gather()
+        gatherNow()
     }
 
     private func restart(at index: Int) {
@@ -169,7 +162,7 @@ final class Luned {
                 remaining.insert(reaches[index].id)
             }
         }
-        if !allReached { gather() }
+        if !allReached { gatherNow() }
         guard !remaining.isEmpty else { return }
         assert(remaining.count <= reaches.count)
         await withCheckedContinuation { completion in
@@ -203,13 +196,18 @@ final class Luned {
             reaches[index].wire = .watching(core: core, heard: heard.unwatched)
         }
         keep()
-        gather()
+        visitsPersistence.flush()
+        gatherNow()
     }
 
     func saw(_ terminal: TerminalKey) {
         visits = visits.noted(terminal: terminal, at: .now)
-        keep()
-        gather()
+        visitsPersistence.schedule(visits)
+        regather()
+    }
+
+    func waitForGather() async {
+        await gatherer?.waitForIdle()
     }
 
     func projects(on machine: String) -> [Project] {
@@ -237,7 +235,9 @@ final class Luned {
         case .watching(let core, _): return (core, route.on)
         }
     }
+}
 
+extension Luned {
     private func reaching(_ host: String, last: Telling? = nil) -> Reach {
         precondition(!host.isEmpty)
         made += 1
@@ -258,27 +258,46 @@ final class Luned {
     }
 
     private func keep() {
-        UserDefaults.standard.set(hosts, forKey: Luned.hostsKey)
-        UserDefaults.standard.set(lastReached, forKey: Luned.reachedKey)
-        UserDefaults.standard.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
-        UserDefaults.standard.set(visits.listed().map(kept(visit:)), forKey: Luned.visitsKey)
+        defaults.set(hosts, forKey: Luned.hostsKey)
+        defaults.set(lastReached, forKey: Luned.reachedKey)
+        defaults.set(ids.mapValues { NSNumber(value: $0) }, forKey: Luned.idsKey)
     }
 
-    private func gather() {
-        model =
-            reaches.isEmpty
-            ? nil
-            : gathered(
-                watched: reaches.map { $0.watched(known: ids[$0.host]) }, visits: visits)
+    private func makeGatherInput() -> GatherInput {
+        GatherInput(
+            watched: reaches.map { $0.watched(known: ids[$0.host]) },
+            visits: visits)
+    }
+
+    private func assignIfChanged<Value: Equatable>(_ target: inout Value, _ next: Value) {
+        if target != next {
+            target = next
+        }
+    }
+
+    private func applyModel(_ next: Model?) {
+        if !sameModel(model, next) {
+            model = next
+        }
+        assignIfChanged(&hasModel, next != nil)
+        assignIfChanged(
+            &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
+        assignIfChanged(&flowsBadgeCount, next?.flows.count { $0.flow.state.waits() } ?? 0)
+        assignIfChanged(&machineNames, next?.machines.map(\.name) ?? [])
+    }
+
+    private func gatherNow() {
+        if reaches.isEmpty {
+            gatherer?.cancel()
+            applyModel(nil)
+            return
+        }
+        gatherer?.runNow(makeGatherInput())
     }
 
     private func regather() {
-        guard !regathers else { return }
-        regathers = true
-        Task { @MainActor in
-            precondition(regathers)
-            regathers = false
-            gather()
+        gatherer?.schedule { [weak self] in
+            self?.makeGatherInput() ?? GatherInput(watched: [], visits: Visits.kept(visits: []))
         }
     }
 
@@ -319,27 +338,6 @@ final class Luned {
         regather()
         refreshed(reach)
     }
-}
-
-extension Heard {
-    fileprivate var unwatched: Heard {
-        switch self {
-        case .reaching: self
-        case .told(let telling), .stale(let telling): .stale(telling)
-        case .lost: self
-        }
-    }
-}
-
-private func kept(visit: Visit) -> [String: Any] {
-    ["machine": visit.machine, "terminal": visit.terminal, "at": visit.at]
-}
-
-private func visit(kept: Any) -> Visit? {
-    guard let kept = kept as? [String: Any], let machine = kept["machine"] as? String,
-        let terminal = kept["terminal"] as? String, let seen = kept["at"] as? Date
-    else { return nil }
-    return Visit(machine: machine, terminal: terminal, at: seen)
 }
 
 nonisolated private final class Watcher: Observer {

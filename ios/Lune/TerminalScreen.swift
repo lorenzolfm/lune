@@ -22,6 +22,7 @@ struct TerminalScreen: View {
     @Binding var typing: Bool
     @Binding var viewport: TerminalSize?
     let holdingSize: Bool
+    let isActive: Bool
     let input: TerminalInput?
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.accessibilitySwitchControlEnabled) private var switchControlEnabled
@@ -44,6 +45,7 @@ struct TerminalScreen: View {
             let shown = font.shownPoints(for: textSize, magnification: pinched)
             let cell = TerminalFont.cell(shown)
             let cells = TerminalFont.cells(in: outer.size, fontSize: size)
+            let measured = isActive ? cells : viewport
             ScrollViewReader { reader in
                 ScrollView([.horizontal, .vertical]) {
                     ZStack(alignment: .topLeading) {
@@ -72,7 +74,7 @@ struct TerminalScreen: View {
                             from: textSize, columns: grid.width, in: outer.size.width,
                             holdingSize: holdingSize)
                     }
-                    .onTapGesture { typing = input != nil }
+                    .onTapGesture { typing = isActive && input != nil }
                     .accessibilityRepresentation {
                         accessibilityContent(
                             cell,
@@ -132,19 +134,21 @@ struct TerminalScreen: View {
                         reader.scrollTo(TerminalScreen.cursorAt)
                     }
                 }
-                .onChange(of: cells) { _, updated in
+                .onChange(of: measured) { _, updated in
                     viewport = updated
                 }
                 .onAppear {
-                    viewport = cells
+                    viewport = measured
                     reader.scrollTo(TerminalScreen.cursorAt, anchor: .center)
                 }
             }
             .overlay(alignment: .top) { scrolledBack }
             .toolbar {
-                TerminalControls(
-                    grid: grid, font: font, textSize: $textSize,
-                    scroll: input?.scroll, paste: input?.pasted)
+                if isActive {
+                    TerminalControls(
+                        grid: grid, font: font, textSize: $textSize,
+                        scroll: input?.scroll, paste: input?.pasted)
+                }
             }
             .background {
                 if let input {
