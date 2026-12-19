@@ -145,20 +145,16 @@ struct TalkHostMenu: View {
 
     var body: some View {
         Menu {
-            Section {
-                Picker(
-                    "Machine",
-                    selection: Binding(
-                        get: { current },
-                        set: { select($0) }
-                    )
-                ) {
-                    ForEach(machines, id: \.self) { machine in
-                        Text(machine).tag(machine)
-                    }
+            Picker(
+                "Machine",
+                selection: Binding(
+                    get: { current },
+                    set: { select($0) }
+                )
+            ) {
+                ForEach(machines, id: \.self) { machine in
+                    Text(machine).tag(machine)
                 }
-            } header: {
-                Text(verbatim: current)
             }
         } label: {
             HStack(spacing: 4) {

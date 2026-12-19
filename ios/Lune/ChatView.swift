@@ -82,25 +82,19 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .principal) {
             Menu {
-                Section {
-                    HarnessPicker(
-                        selection: Binding(
-                            get: { current.harness },
-                            set: { pick(current.machine, $0) }
-                        ))
-                } header: {
-                    Text(verbatim: current.machine)
-                }
-                if machines.count > 1 {
-                    Picker(
-                        "Machine",
-                        selection: Binding(
-                            get: { current.machine },
-                            set: { pick($0, current.harness) }
-                        )
-                    ) {
-                        ForEach(machines, id: \.self) { name in Text(name).tag(name) }
-                    }
+                HarnessPicker(
+                    selection: Binding(
+                        get: { current.harness },
+                        set: { pick(current.machine, $0) }
+                    ))
+                Picker(
+                    "Machine",
+                    selection: Binding(
+                        get: { current.machine },
+                        set: { pick($0, current.harness) }
+                    )
+                ) {
+                    ForEach(machines, id: \.self) { name in Text(name).tag(name) }
                 }
             } label: {
                 VStack(spacing: 1) {
