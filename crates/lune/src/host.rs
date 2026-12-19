@@ -122,9 +122,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
-    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
-    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
+    MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar,
+    SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -221,6 +221,8 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
+
+const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -9163,6 +9165,11 @@ impl App {
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
+            Shortcut::FilterProject => {
+                if self.sidebar.toggle_project_filter(wall) == FilterToggled::NeedsProject {
+                    self.open_picker(List::Projects, wall);
+                }
+            }
         }
     }
 
@@ -14877,7 +14884,9 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views),
+                            None => {
+                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                            }
                         }
                         (None, Vec::new())
                     }
@@ -14888,7 +14897,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views);
+                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -15075,7 +15084,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -15084,12 +15093,31 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let hint = format!(
-        "{} or {} on a project's row opens one.",
-        menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
-        menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-    );
-    let lines = [UNSHOWN_HEADING, hint.as_str()];
+    let (heading, hint) = if no_projects {
+        let (code, modifiers) = crate::actions::LEADER;
+        let leader = menu::Label::Key(code, modifiers);
+        let path = match crate::actions::Action::Projects.placement() {
+            crate::actions::Placement::Sub { domain, key, .. } => {
+                format!("{leader} {} {key}", domain.key())
+            }
+            _ => unreachable!("Action::Projects is placed under Domain::Project"),
+        };
+        let chord = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
+        (
+            NO_PROJECTS_HEADING,
+            format!("Press {path} or {chord} to open a project."),
+        )
+    } else {
+        (
+            UNSHOWN_HEADING,
+            format!(
+                "{} or {} on a project's row opens one.",
+                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+            ),
+        )
+    };
+    let lines = [heading, hint.as_str()];
     let rows = u16::try_from(lines.len()).expect("a few rows");
     let top = area.y + area.height.saturating_sub(rows) / 2;
     for (line, y) in lines.iter().zip(top..area.bottom()) {
@@ -30871,6 +30899,52 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
     }
 
+    #[test]
+    fn draw_unshown_shows_project_keys_when_no_projects_exist() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, true);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains("No projects yet."), "{screen}");
+        assert!(
+            screen.contains("Press Space p o or Super o to open a project."),
+            "{screen}"
+        );
+        assert!(!screen.contains(UNSHOWN_HEADING), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_keeps_worktree_hint_unless_no_projects_are_known() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, false);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains(UNSHOWN_HEADING), "{screen}");
+        assert!(screen.contains("on a project's row opens one."), "{screen}");
+        assert!(!screen.contains("No projects yet."), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_clamps_to_narrow_area_without_overflow() {
+        let full = Rect::new(0, 0, 30, 6);
+        let area = Rect::new(5, 1, 20, 4);
+        let mut buffer = Buffer::empty(full);
+        draw_unshown(&mut buffer, area, true);
+        for y in full.top()..full.bottom() {
+            for x in full.left()..full.right() {
+                let inside =
+                    x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom();
+                if !inside {
+                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                }
+            }
+        }
+        let lines = painted_text(&buffer);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("No projects yet."), "{rendered}");
+        assert!(rendered.contains("Press Space p o"), "{rendered}");
+    }
+
     fn host_with_worktree_agents(agent_count: u32) -> Host {
         use luned::api::{self, Harness, Status, agent::Status as Reported, projects};
         let made_at = Some(prost_types::Timestamp::default());
@@ -31523,6 +31597,28 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
         assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
         assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn the_space_menu_clears_the_project_filter_as_its_banner_says() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let filtered = sidebar_text(&mut app, now);
+        assert!(filtered.contains("Filter ·"), "{filtered}");
+        assert!(filtered.contains("Space p f clears"), "{filtered}");
+
+        for key in [' ', 'p', 'f'] {
+            let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
+        }
+
+        let cleared = sidebar_text(&mut app, now);
+        assert!(!cleared.contains("Filter ·"), "{cleared}");
+        assert!(app.over.is_none(), "clearing opens nothing");
     }
 
     #[test]

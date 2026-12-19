@@ -22,7 +22,7 @@ extension FlowEntry {
 }
 
 struct FlowsView: View {
-    let entries: [FlowEntry]
+    let model: Model
     @Environment(Luned.self) private var luned
     @State private var flowCoordinator = FlowControlCoordinator()
     @State private var failed: String?
@@ -33,13 +33,42 @@ struct FlowsView: View {
 
     var body: some View {
         TimelineView(.everyMinute) { clock in
-            let visible = entries.filter { entry in
+            let away = model.machines.filter { !$0.reached.isReached }
+            let visible = model.flows.filter { entry in
                 guard entry.group == .done, let since = entry.flow.since else { return true }
                 return clock.date.timeIntervalSince(since) <= 86_400
+            }
+            let hasStaleFlows = visible.contains { entry in
+                away.contains { $0.name == entry.machine }
             }
             let groups = Dictionary(grouping: visible, by: \.group)
             let hasOvernight = overnightQueues.contains(where: \.hasContent)
             MoonList {
+                OfflineMachinesSection(
+                    machines: away,
+                    staleFooter: hasStaleFlows
+                        ? "Flows from offline machines may be out of date until they reconnect."
+                        : nil
+                )
+                if visible.isEmpty && !hasOvernight {
+                    Section {
+                        ContentUnavailableView {
+                            if away.isEmpty {
+                                Label("No recent flows", systemImage: "arrow.triangle.branch")
+                            } else {
+                                Label(
+                                    "Flow status incomplete",
+                                    systemImage: "wifi.exclamationmark")
+                            }
+                        } description: {
+                            if away.isEmpty {
+                                Text("Start a flow from a worktree in Work.")
+                            } else {
+                                Text("Active flows will appear here when machines reconnect.")
+                            }
+                        }
+                    }
+                }
                 ForEach(FlowGroup.allCases, id: \.self) { group in
                     if let rows = groups[group] {
                         Section {
@@ -72,18 +101,12 @@ struct FlowsView: View {
                     onPrune: { machine in pruneOvernight(on: machine) }
                 )
             }
-            .overlay {
-                if visible.isEmpty && !hasOvernight {
-                    ContentUnavailableView(
-                        "No recent flows", systemImage: "arrow.triangle.branch",
-                        description: Text("Start a flow from a worktree in Work."))
-                }
+            .refreshable {
+                await luned.refresh()
+                await loadOvernightQueues()
             }
         }
         .task(id: luned.machineNames) {
-            await loadOvernightQueues()
-        }
-        .refreshable {
             await loadOvernightQueues()
         }
         .flowAbortConfirmation(

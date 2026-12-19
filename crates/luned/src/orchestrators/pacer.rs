@@ -552,6 +552,16 @@ impl Pacer {
     }
 
     #[must_use]
+    pub fn matches_stored(&self, stored: &BTreeMap<ViewId, StoredOrchestrator>) -> bool {
+        self.entries.len() == stored.len()
+            && self.entries.iter().zip(stored.iter()).all(
+                |((view, entry), (stored_view, stored_entry))| {
+                    view == stored_view && entry.as_stored() == *stored_entry
+                },
+            )
+    }
+
+    #[must_use]
     pub fn stored(&self) -> BTreeMap<ViewId, StoredOrchestrator> {
         assert!(self.entries.len() <= VIEWS_MAX);
         self.entries
@@ -1223,5 +1233,37 @@ mod tests {
             assert_eq!(acts, []);
         }
         assert_eq!(state(&pacer, &agent), OrchestratorState::Asleep);
+    }
+
+    #[test]
+    fn matches_stored_detects_unchanged_and_diverging_entries() {
+        let empty = Pacer::new(BTreeMap::new());
+        assert!(empty.matches_stored(&BTreeMap::new()));
+
+        let view = ViewId::of(1).unwrap();
+        let other = ViewId::of(2).unwrap();
+        let at = UNIX_EPOCH + Duration::from_secs(5_000);
+        let entry = StoredOrchestrator {
+            pacing: true,
+            brief: BriefState::Sent { last_pass: at },
+            harness: Some(Harness::ClaudeCode),
+            end_noted_at: None,
+        };
+        let stored = BTreeMap::from([(view, entry)]);
+        let mut pacer = Pacer::new(stored.clone());
+        assert!(pacer.matches_stored(&stored));
+        assert!(!pacer.matches_stored(&BTreeMap::new()));
+
+        let mut different_view = BTreeMap::new();
+        different_view.insert(other, entry);
+        assert!(!pacer.matches_stored(&different_view));
+
+        let mut different_pacing = stored.clone();
+        different_pacing.get_mut(&view).unwrap().pacing = false;
+        assert!(!pacer.matches_stored(&different_pacing));
+
+        pacer.stop(view, Role::ProjectOrchestrator, "lune".to_owned());
+        assert!(!pacer.matches_stored(&stored));
+        assert!(pacer.matches_stored(&different_pacing));
     }
 }
