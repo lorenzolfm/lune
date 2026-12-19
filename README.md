@@ -113,7 +113,9 @@ and on the others you watch, and what the agent in each terminal is doing.
   count what waits on you. `Usage` shows subscription windows by harness,
   reset times and session costs. Tap the compose button (`Ask`) on any tab
   to open Chat. Choose Claude, agy, Codex or Pi for a chat or a new worktree
-  agent. Chat uses the selected CLI’s default model and has no project tools.
+  agent, and optionally set model, reasoning effort, and permission mode when
+  launching a worktree agent. Chat uses the selected CLI’s default model and
+  has no project tools.
   Switch agents or machines from the title. Use the history menu to return
   to a recent conversation or open the shared Claude Talk brief. The phone
   keeps up to 24 recent chats in memory alongside the current one. Each

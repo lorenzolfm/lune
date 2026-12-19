@@ -689,11 +689,13 @@ impl Core {
         branch: String,
         harness: Harness,
         words: String,
+        launch_options: Option<crate::model::LaunchOptions>,
     ) -> Result<Landed, Unanswered> {
         let rpc = self.rpc.clone();
         let prompted = api::Prompted {
             harness: api::Harness::from(harness).into(),
             words,
+            launch_options: launch_options.and_then(|options| options.to_api()),
         };
         let opens = Some(api::Opens {
             runs: Some(api::opens::Runs::Agent(prompted)),

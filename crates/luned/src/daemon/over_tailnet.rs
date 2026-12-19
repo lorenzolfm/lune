@@ -841,9 +841,46 @@ mod tests {
         let prompted = api::Prompted {
             harness: api::Harness::ClaudeCode.into(),
             words: "Tackle #741".to_owned(),
+            launch_options: None,
         };
         let agent = opens(Some(Runs::Agent(prompted)));
         assert!(served_opens(Some(&agent)).is_ok());
+        let with_options = opens(Some(Runs::Agent(api::Prompted {
+            harness: api::Harness::Codex.into(),
+            words: "Tackle #742".to_owned(),
+            launch_options: Some(api::LaunchOptions {
+                model: Some("gpt-5.4".to_owned()),
+                effort: Some("high".to_owned()),
+                permission_mode: Some(api::PermissionMode::AutoAcceptEdits.into()),
+            }),
+        })));
+        assert!(served_opens(Some(&with_options)).is_ok());
+        let bad_model = opens(Some(Runs::Agent(api::Prompted {
+            harness: api::Harness::ClaudeCode.into(),
+            words: "Tackle #743".to_owned(),
+            launch_options: Some(api::LaunchOptions {
+                model: Some("--dangerously-skip-permissions".to_owned()),
+                effort: None,
+                permission_mode: None,
+            }),
+        })));
+        assert_eq!(
+            Status::from(served_opens(Some(&bad_model)).unwrap_err()).code(),
+            Code::InvalidArgument
+        );
+        let bad_effort = opens(Some(Runs::Agent(api::Prompted {
+            harness: api::Harness::ClaudeCode.into(),
+            words: "Tackle #744".to_owned(),
+            launch_options: Some(api::LaunchOptions {
+                model: None,
+                effort: Some("ultra".to_owned()),
+                permission_mode: None,
+            }),
+        })));
+        assert_eq!(
+            Status::from(served_opens(Some(&bad_effort)).unwrap_err()).code(),
+            Code::InvalidArgument
+        );
         let argv = api::Argv {
             words: vec!["id".to_owned()],
         };
@@ -1318,6 +1355,7 @@ mod tests {
                                 runs: Some(Runs::Agent(api::Prompted {
                                     harness: api::Harness::ClaudeCode.into(),
                                     words: "hi".to_owned(),
+                                    launch_options: None,
                                 })),
                             }),
                             ..Default::default()

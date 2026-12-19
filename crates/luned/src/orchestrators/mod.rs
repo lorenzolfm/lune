@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread;
 use std::time::Duration;
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{Harness, LaunchOptions};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{Dir, ProjectId, Role, VIEWS_MAX, ViewId, WorktreeId};
 use lune_protocol::agent_status::AgentStatus;
@@ -114,6 +114,7 @@ pub enum Command {
     Start {
         target: Target,
         harness: Harness,
+        launch_options: LaunchOptions,
         answer: oneshot::Sender<Result<api::StartOrchestratorResponse, String>>,
     },
     Stop {
@@ -223,9 +224,10 @@ impl Actor {
             Command::Start {
                 target,
                 harness,
+                launch_options,
                 answer,
             } => {
-                let result = self.start_orchestrator(target, harness);
+                let result = self.start_orchestrator(target, harness, launch_options);
                 let _ = answer.send(result);
             }
             Command::Stop { target, answer } => {
@@ -264,10 +266,12 @@ impl Actor {
         &mut self,
         target: Target,
         harness: Harness,
+        launch_options: LaunchOptions,
     ) -> Result<api::StartOrchestratorResponse, String> {
         let opened = layouts::ask(&self.layouts, |answer| layouts::Command::OpenOrchestrator {
             target,
             harness,
+            launch_options,
             answer,
         })
         .ok_or_else(|| "luned's layouts actor stopped".to_owned())??;

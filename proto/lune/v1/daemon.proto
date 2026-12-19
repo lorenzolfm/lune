@@ -243,6 +243,7 @@ message AskRequest {
   optional Harness harness = 11;
   bool talk = 12;
   optional string chat_words = 13;
+  optional LaunchOptions launch_options = 14;
 }
 
 message AskReviewRequest {
@@ -1136,9 +1137,24 @@ message Opens {
   }
 }
 
+enum PermissionMode {
+  PERMISSION_MODE_UNSPECIFIED = 0;
+  PERMISSION_MODE_SUPERVISED = 1;
+  PERMISSION_MODE_AUTO_ACCEPT_EDITS = 2;
+  PERMISSION_MODE_AUTO = 3;
+  PERMISSION_MODE_FULL_ACCESS = 4;
+}
+
+message LaunchOptions {
+  optional string model = 1;
+  optional string effort = 2;
+  optional PermissionMode permission_mode = 3;
+}
+
 message Prompted {
   Harness harness = 1;
   string words = 2;
+  optional LaunchOptions launch_options = 3;
 }
 
 message Argv {
@@ -2362,6 +2378,7 @@ message StartOrchestratorRequest {
   On on = 1;
   OrchestratorTarget target = 2;
   optional Harness harness = 3;
+  optional LaunchOptions launch_options = 4;
 }
 
 message StartOrchestratorResponse {

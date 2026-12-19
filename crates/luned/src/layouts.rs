@@ -259,6 +259,7 @@ pub enum Command {
     OpenOrchestrator {
         target: crate::orchestrators::Target,
         harness: Harness,
+        launch_options: lune_domain::agent::LaunchOptions,
         answer: oneshot::Sender<Result<crate::orchestrators::OpenedOrchestrator, String>>,
     },
     OpenTerminal {
@@ -1892,8 +1893,9 @@ impl Layouts {
             Command::OpenOrchestrator {
                 target,
                 harness,
+                launch_options,
                 answer,
-            } => match self.open_orchestrator(target, harness) {
+            } => match self.open_orchestrator(target, harness, &launch_options) {
                 Ok(OrchestratorOutcome::Ready(opened)) => {
                     let _ = answer.send(Ok(opened));
                 }
@@ -3745,8 +3747,9 @@ impl Layouts {
         &mut self,
         target: crate::orchestrators::Target,
         harness: Harness,
+        launch_options: &lune_domain::agent::LaunchOptions,
     ) -> Result<OrchestratorOutcome, String> {
-        let argv = Argv::bare(harness);
+        let argv = Argv::launch(harness, launch_options, None)?;
         match target {
             crate::orchestrators::Target::Main => self.open_main_orchestrator(&argv),
             crate::orchestrators::Target::Project(name) => {
@@ -10044,7 +10047,12 @@ mod tests {
         layouts.heard(Command::OpenNamedTerminal {
             worktree,
             name: "implement".to_owned(),
-            argv: Argv::bare(Harness::ClaudeCode),
+            argv: Argv::launch(
+                Harness::ClaudeCode,
+                &lune_domain::agent::LaunchOptions::default(),
+                None,
+            )
+            .unwrap(),
             env: MuxEnv::new(),
             open,
             answer,

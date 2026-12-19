@@ -2869,7 +2869,7 @@ impl MakingDisplay {
     const fn of(pulls: &Pulls) -> MakingDisplay {
         match pulls {
             Pulls::Ship { .. } => MakingDisplay::Background,
-            Pulls::Worktree | Pulls::Agent(_) | Pulls::Review { .. } => MakingDisplay::Show,
+            Pulls::Worktree | Pulls::Agent(_, _) | Pulls::Review { .. } => MakingDisplay::Show,
         }
     }
 }
@@ -5253,6 +5253,14 @@ impl Sidebar {
 
     pub fn keep_agent(&mut self, harness: agents::Harness) {
         self.edit(|state| state.keep_agent(harness));
+    }
+
+    #[must_use]
+    pub fn kept_launch_options(
+        &self,
+        harness: agents::Harness,
+    ) -> lune_domain::agent::LaunchOptions {
+        self.state().agent.launch_options(harness)
     }
 
     pub fn act_in_menu(
@@ -9669,8 +9677,9 @@ impl SidebarState {
 
     fn open_menu_for(&mut self, context: Context) {
         let agent = self.agent_for(&context);
+        let presets = self.agent.launch_presets();
         let _ = self.modes.open_fresh(Placed::Sidebar, |number| {
-            InteractiveMenu::new(number, context, agent)
+            InteractiveMenu::new_with_presets(number, context, agent, presets)
         });
     }
 
@@ -9678,6 +9687,20 @@ impl SidebarState {
         if let Err(why) = self.agent.keep(harness) {
             let name = agents::name(harness);
             self.notify(Level::Error, format!("agent: {name} was not kept: {why}"));
+        }
+    }
+
+    fn keep_launch_options(
+        &mut self,
+        harness: agents::Harness,
+        options: lune_domain::agent::LaunchOptions,
+    ) {
+        if let Err(why) = self.agent.keep_launch_options(harness, options) {
+            let name = agents::name(harness);
+            self.notify(
+                Level::Error,
+                format!("agent: {name} launch options were not kept: {why}"),
+            );
         }
     }
 
@@ -9982,9 +10005,10 @@ impl SidebarState {
     fn float_menu(&mut self, context: Context) {
         self.clear_pending_worktree_focus();
         let agent = self.agent_for(&context);
+        let presets = self.agent.launch_presets();
         let _ = self.let_go();
         let _ = self.modes.open_fresh(Placed::Afloat, |number| {
-            InteractiveMenu::new(number, context, agent)
+            InteractiveMenu::new_with_presets(number, context, agent, presets)
         });
     }
 
@@ -10005,7 +10029,8 @@ impl SidebarState {
             self.close_search(wall);
             let slot = self.modes.clear_for_menu(Placed::of(origin));
             let number = self.modes.next_menu();
-            let did = Menu::acting(number, context, action, agent, begun);
+            let presets = self.agent.launch_presets();
+            let did = Menu::acting_with_presets(number, context, action, agent, begun, presets);
             if origin == Origin::Views {
                 let _ = self.let_go();
             }
@@ -10064,8 +10089,9 @@ impl SidebarState {
             Placed::Sidebar
         };
         let harness = self.agent.harness();
+        let presets = self.agent.launch_presets();
         let _ = self.modes.open_fresh(placed, |number| {
-            InteractiveMenu::pull(number, context, work, harness)
+            InteractiveMenu::pull_with_presets(number, context, work, harness, presets)
         });
         if was_flash {
             Asked::Take
@@ -10807,6 +10833,10 @@ impl SidebarState {
             InteractiveWants::Nothing => Asked::Nothing,
             InteractiveWants::Keep(harness) => {
                 self.keep_agent(harness);
+                Asked::Nothing
+            }
+            InteractiveWants::KeepLaunch(harness, options) => {
+                self.keep_launch_options(harness, options);
                 Asked::Nothing
             }
             InteractiveWants::Skills { dir, agent, ask } => Asked::Find {
@@ -21855,7 +21885,7 @@ mod tests {
             sidebar.paste("https://github.com/lorenzolfm/lune/pull/5\n", test_wall()),
             Asked::Nothing
         );
-        let lines = screen(&mut sidebar, true, 32, 17);
+        let lines = screen(&mut sidebar, true, 32, 20);
         assert_eq!(
             lines[11..],
             [
@@ -21864,6 +21894,9 @@ mod tests {
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -22166,9 +22199,11 @@ mod tests {
         let context = Context::of_machine(on.clone(), Origin::Views);
         let work = Work::parse(page, None).expect("issue link");
         let harness = sidebar.kept_harness();
-        let Asked::Making { menu: number, .. } =
-            sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
-        else {
+        let Asked::Making { menu: number, .. } = sidebar.pull_in_menu(
+            context,
+            work,
+            Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
+        ) else {
             panic!("an issue pull makes a worktree");
         };
         assert!(sidebar.shown_making(Some(number)), "lune shows the making");
@@ -22214,7 +22249,11 @@ mod tests {
         sidebar.focus(Keys::Sidebar, test_wall());
         let context = sidebar.row_context();
         let harness = sidebar.kept_harness();
-        let first = sidebar.pull_in_menu(context.clone(), work, Pulls::Agent(harness));
+        let first = sidebar.pull_in_menu(
+            context.clone(),
+            work,
+            Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
+        );
         let Asked::Making { menu: first, .. } = first else {
             panic!("expected Making, got {first:?}");
         };
@@ -22229,7 +22268,7 @@ mod tests {
             Done::Pull {
                 on: Machine::Local,
                 target: PullTarget::Issue { dir, number },
-                pulls: Pulls::Agent(harness),
+                pulls: Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
             },
             Origin::Sidebar,
         );
@@ -22265,7 +22304,7 @@ mod tests {
             Done::Pull {
                 on: vps,
                 target: PullTarget::Issue { dir, number },
-                pulls: Pulls::Agent(harness),
+                pulls: Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
             },
             Origin::Sidebar,
         );
@@ -22864,7 +22903,7 @@ mod tests {
             sidebar.paste("  docs/plans/sync-rework.md\n", test_wall()),
             Asked::Nothing
         );
-        let lines = screen(&mut sidebar, true, 39, 17);
+        let lines = screen(&mut sidebar, true, 39, 20);
         assert_eq!(
             lines[11..],
             [
@@ -22873,6 +22912,9 @@ mod tests {
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -27832,8 +27874,11 @@ mod tests {
             .context_at(&Machine::Local, own_view_of("older", 1, 1), Origin::Views)
             .unwrap();
         let harness = sidebar.kept_harness();
-        let Asked::Making { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
-        else {
+        let Asked::Making { menu, .. } = sidebar.pull_in_menu(
+            context,
+            work,
+            Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
+        ) else {
             panic!("the tackle did not start");
         };
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");
@@ -27893,8 +27938,11 @@ mod tests {
         let work = Work::parse("https://github.com/lorenzolfm/lune/issues/9", None).unwrap();
         let context = Context::of_machine(far.clone(), Origin::Sidebar);
         let harness = sidebar.kept_harness();
-        let Asked::Making { menu, .. } = sidebar.pull_in_menu(context, work, Pulls::Agent(harness))
-        else {
+        let Asked::Making { menu, .. } = sidebar.pull_in_menu(
+            context,
+            work,
+            Pulls::Agent(harness, lune_domain::agent::LaunchOptions::default()),
+        ) else {
             panic!("the tackle did not start");
         };
         assert!(sidebar.shown_making(Some(menu)), "lune shows the making");

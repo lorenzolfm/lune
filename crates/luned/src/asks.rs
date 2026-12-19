@@ -770,6 +770,7 @@ pub enum AskWire {
 pub struct Asked {
     cwd: Option<PathBuf>,
     kind: AskKind,
+    launch_options: lune_domain::agent::LaunchOptions,
 }
 
 struct Run {
@@ -1020,6 +1021,7 @@ impl From<ReviewAsk> for Asked {
                 turn: review.turn,
                 harness: review.harness,
             },
+            launch_options: lune_domain::agent::LaunchOptions::default(),
         }
     }
 }
@@ -1065,6 +1067,7 @@ impl Asked {
                 harness,
                 marked,
             },
+            launch_options: lune_domain::agent::LaunchOptions::default(),
         })
     }
 
@@ -1091,6 +1094,7 @@ impl Asked {
         Ok(Asked {
             cwd: None,
             kind: AskKind::Talk { words, turn },
+            launch_options: lune_domain::agent::LaunchOptions::default(),
         })
     }
 
@@ -1138,6 +1142,27 @@ impl Asked {
         }
     }
 
+    #[must_use]
+    pub const fn harness(&self) -> Harness {
+        match &self.kind {
+            AskKind::General { harness, .. } => harness.harness(),
+            AskKind::Chat { harness, .. }
+            | AskKind::Review { harness, .. }
+            | AskKind::LegacyReview { harness, .. } => *harness,
+            AskKind::Talk { .. } => Harness::ClaudeCode,
+        }
+    }
+
+    pub fn with_defaults(
+        &mut self,
+        defaults: &lune_domain::agent::LaunchOptions,
+    ) -> Result<(), String> {
+        let merged = self.launch_options.with_defaults(defaults);
+        merged.validate(self.harness())?;
+        self.launch_options = merged;
+        Ok(())
+    }
+
     pub fn of(request: AskRequest) -> Result<(Option<On>, Asked), String> {
         let AskRequest {
             on,
@@ -1153,7 +1178,10 @@ impl Asked {
             harness,
             talk,
             chat_words,
+            launch_options,
         } = request;
+        let launch_options = lune_domain::agent::LaunchOptions::of_api(launch_options)
+            .map_err(|why| format!("launch_options: {why}"))?;
         if chat_words.is_some()
             && (talk
                 || review_only
@@ -1197,10 +1225,17 @@ impl Asked {
                 ));
             }
             let turn = Turn::new(turn, before)?;
-            let asked = Asked::talk_turn(&words, turn)?;
+            launch_options
+                .validate(Harness::ClaudeCode)
+                .map_err(|why| format!("launch_options: {why}"))?;
+            let mut asked = Asked::talk_turn(&words, turn)?;
+            asked.launch_options = launch_options;
             return Ok((on, asked));
         }
         let harness = Harness::said(harness).map_err(|why| format!("harness: {why}"))?;
+        launch_options
+            .validate(harness)
+            .map_err(|why| format!("launch_options: {why}"))?;
         let resumed = match resumed {
             None => None,
             Some(resumed) => Some(
@@ -1219,6 +1254,7 @@ impl Asked {
                         resumed,
                         harness,
                     },
+                    launch_options,
                 },
             ));
         }
@@ -1241,12 +1277,13 @@ impl Asked {
                         resumed,
                         harness,
                     },
+                    launch_options,
                 },
             ));
         }
         let turn = Turn::new(turn, before)?;
         let marked = Marked::read(marked_issues, marked_pulls)?;
-        let asked = Asked::general(
+        let mut asked = Asked::general(
             cwd,
             &words,
             resumed,
@@ -1255,6 +1292,7 @@ impl Asked {
             CommandHarness::from_picked(harness),
             marked,
         )?;
+        asked.launch_options = launch_options;
         Ok((on, asked))
     }
 
@@ -1288,6 +1326,7 @@ impl Asked {
                 harness: Some(harness.harness().to_api().into()),
                 talk: false,
                 chat_words: None,
+                launch_options: self.launch_options.to_api(),
             }),
             AskKind::Chat {
                 words,
@@ -1298,6 +1337,7 @@ impl Asked {
                 chat_words: Some(words.as_str().to_owned()),
                 resumed: resumed.as_ref().map(|session| session.as_str().to_owned()),
                 harness: Some(harness.to_api().into()),
+                launch_options: self.launch_options.to_api(),
                 ..AskRequest::default()
             }),
             AskKind::Talk { words, turn } => AskWire::General(AskRequest {
@@ -1314,6 +1354,7 @@ impl Asked {
                 harness: Some(Harness::ClaudeCode.to_api().into()),
                 talk: true,
                 chat_words: None,
+                launch_options: self.launch_options.to_api(),
             }),
             AskKind::Review { turn, harness } => AskWire::Review(
                 ReviewAsk {
@@ -1341,6 +1382,7 @@ impl Asked {
                 harness: Some(harness.to_api().into()),
                 talk: false,
                 chat_words: None,
+                launch_options: self.launch_options.to_api(),
             }),
         }
     }
@@ -1373,6 +1415,7 @@ impl Asked {
                     harness: request.harness,
                     talk: false,
                     chat_words: None,
+                    launch_options: self.launch_options.to_api(),
                 }
             }
         }
@@ -1603,11 +1646,14 @@ impl Asked {
         }
     }
 
-    fn claude_base(model: Option<NonEmpty<'static>>) -> Command {
+    fn claude_base(model: Option<&str>, effort: Option<lune_domain::agent::Effort>) -> Command {
         let mut claude = Command::new(Harness::ClaudeCode.program());
         claude.arg("-p");
         if let Some(model) = model {
-            claude.args(["--model", model.as_str()]);
+            claude.args(["--model", model]);
+        }
+        if let Some(effort) = effort {
+            claude.args(effort.args_for_harness(Harness::ClaudeCode));
         }
         claude.args([
             "--safe-mode",
@@ -1625,7 +1671,12 @@ impl Asked {
         highlighted: Option<&PromptText>,
         turn: Turn,
     ) -> Command {
-        let mut claude = Self::claude_base(Some(MODEL));
+        let model = self
+            .launch_options
+            .model
+            .as_deref()
+            .unwrap_or(MODEL.as_str());
+        let mut claude = Self::claude_base(Some(model), self.launch_options.effort);
         claude.args([
             "--tools",
             "Bash",
@@ -1652,7 +1703,12 @@ impl Asked {
         instruction: &str,
     ) -> Result<Command, String> {
         let chat = matches!(self.kind, AskKind::Chat { .. });
-        let mut claude = Self::claude_base((!chat).then_some(MODEL));
+        let model = self
+            .launch_options
+            .model
+            .as_deref()
+            .or_else(|| (!chat).then_some(MODEL.as_str()));
+        let mut claude = Self::claude_base(model, self.launch_options.effort);
         claude.args([
             "--strict-mcp-config",
             "--tools",
@@ -1674,12 +1730,18 @@ impl Asked {
         Ok(claude)
     }
 
-    fn pi_base(session_dir: &Path) -> Command {
+    fn pi_base(&self, session_dir: &Path) -> Command {
         let mut pi = Command::new(Harness::Pi.program());
         pi.args(["-p", "--mode", "json"])
             .args(headless::PI_BARE)
             .arg("--session-dir")
             .arg(session_dir);
+        if let Some(model) = &self.launch_options.model {
+            pi.args(["--model", model.as_str()]);
+        }
+        if let Some(effort) = self.launch_options.effort {
+            pi.args(effort.args_for_harness(Harness::Pi));
+        }
         pi
     }
 
@@ -1691,7 +1753,7 @@ impl Asked {
         highlighted: Option<&PromptText>,
         turn: Turn,
     ) -> Command {
-        let mut pi = Self::pi_base(session_dir);
+        let mut pi = self.pi_base(session_dir);
         pi.args(["--tools", "bash", "--extension"]).arg(gate);
         let highlighted = highlighted.map_or("", PromptText::as_str);
         pi.arg("--append-system-prompt").arg(system(highlighted));
@@ -1710,7 +1772,7 @@ impl Asked {
         bare: &Path,
         instruction: &str,
     ) -> Command {
-        let mut pi = Self::pi_base(session_dir);
+        let mut pi = self.pi_base(session_dir);
         pi.arg("--no-tools");
         pi.arg("--system-prompt").arg(instruction);
         if let Some(session) = resumed {
@@ -1726,6 +1788,12 @@ impl Asked {
 
     fn agy_review(&self, resumed: Option<&SessionId>, bare: &Path) -> Command {
         let mut agy = headless::agy_strict();
+        if let Some(model) = &self.launch_options.model {
+            agy.args(["--model", model.as_str()]);
+        }
+        if let Some(effort) = self.launch_options.effort {
+            agy.args(effort.args_for_harness(Harness::Antigravity));
+        }
         if let Some(session) = resumed {
             agy.args(["--conversation", session.as_str()]);
         }
@@ -1736,6 +1804,12 @@ impl Asked {
     fn codex_review(&self, resumed: Option<&SessionId>, bare: &Path) -> Command {
         let mut codex = Command::new(Harness::Codex.program());
         codex.args(["exec", "--json"]).args(headless::CODEX_BARE);
+        if let Some(model) = &self.launch_options.model {
+            codex.args(["--model", model.as_str()]);
+        }
+        if let Some(effort) = self.launch_options.effort {
+            codex.args(effort.args_for_harness(Harness::Codex));
+        }
         if let Some(session) = resumed {
             codex.args([Harness::Codex.resumes(), session.as_str()]);
         }
@@ -1816,7 +1890,7 @@ fn claude_talk(
     turn: Option<Turn>,
     tools_mode: TalkTools,
 ) -> Command {
-    let mut claude = Asked::claude_base(Some(MODEL));
+    let mut claude = Asked::claude_base(Some(MODEL.as_str()), None);
     claude.args([
         "--tools",
         "Bash",
@@ -4307,6 +4381,7 @@ console.log(JSON.stringify({ entries, results }));
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
             chat_words: None,
+            launch_options: None,
         })
         .unwrap();
         assert_eq!(claude_review.trust_target(), None);
@@ -4325,6 +4400,7 @@ console.log(JSON.stringify({ entries, results }));
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
             chat_words: None,
+            launch_options: None,
         })
         .unwrap();
         assert_eq!(
@@ -4348,6 +4424,7 @@ console.log(JSON.stringify({ entries, results }));
             harness: Some(crate::api::Harness::ClaudeCode.into()),
             talk: false,
             chat_words: None,
+            launch_options: None,
         })
         .unwrap();
         assert_eq!(claude_review_no_cwd.trust_target(), None);
@@ -4366,6 +4443,7 @@ console.log(JSON.stringify({ entries, results }));
             harness: Some(crate::api::Harness::Antigravity.into()),
             talk: false,
             chat_words: None,
+            launch_options: None,
         })
         .unwrap();
         assert_eq!(

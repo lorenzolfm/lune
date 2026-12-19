@@ -130,7 +130,7 @@ pub enum Focus {
 pub enum Keyed {
     Ignored,
     Changed,
-    Send(ask::Pending),
+    Send(Box<ask::Pending>),
     Copy(Excerpt),
     Cancel(ask::TurnId),
 }
@@ -375,7 +375,7 @@ impl Home {
             ask::DockedKeyed::Changed => Keyed::Changed,
             ask::DockedKeyed::Send => ask
                 .prepare_turn(turns, self.marked.clone(), picked)
-                .map_or(Keyed::Changed, Keyed::Send),
+                .map_or(Keyed::Changed, |pending| Keyed::Send(Box::new(pending))),
             ask::DockedKeyed::Copy(excerpt) => Keyed::Copy(excerpt),
             ask::DockedKeyed::Interrupt => {
                 self.stop_turn(asks).map_or(Keyed::Ignored, Keyed::Cancel)

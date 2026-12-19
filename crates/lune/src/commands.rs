@@ -164,10 +164,22 @@ pub enum Command {
         #[arg(
             long,
             value_name = "LEVEL",
-            requires = "ship",
-            help = "Override reasoning effort for every stage of this ship run"
+            help = "Override reasoning effort for this ship run or interactive agent"
         )]
-        effort: Option<lune_domain::flows::Effort>,
+        effort: Option<lune_domain::agent::Effort>,
+        #[arg(
+            long,
+            value_name = "MODEL",
+            help = "Override model for this interactive agent"
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            value_enum,
+            value_name = "MODE",
+            help = "Override permission mode for this interactive agent"
+        )]
+        permission_mode: Option<start::StartPermissionMode>,
         #[arg(
             long,
             value_name = "SKILLS",
@@ -740,26 +752,43 @@ pub fn run(command: &Command, folder: &Path) -> ExitCode {
             flow,
             interactive,
             effort,
+            model,
+            permission_mode,
             harness,
             skills,
         } => {
             let mode = if *ship {
-                let flow_mode = if *interactive {
-                    lune_domain::flows::FlowMode::Interactive
+                if model.is_some() || permission_mode.is_some() {
+                    Err("--model and --permission-mode cannot be used with --ship".to_owned())
                 } else {
-                    lune_domain::flows::FlowMode::Unattended
-                };
-                start::Mode::ship(
-                    flow.clone(),
-                    flow_mode,
-                    *harness,
-                    skills.as_deref(),
-                    *effort,
-                )
-            } else if flow.is_some() || *interactive || skills.is_some() || effort.is_some() {
-                Err("--flow, --interactive, --skills and --effort require --ship".to_owned())
+                    let flow_mode = if *interactive {
+                        lune_domain::flows::FlowMode::Interactive
+                    } else {
+                        lune_domain::flows::FlowMode::Unattended
+                    };
+                    start::Mode::ship(
+                        flow.clone(),
+                        flow_mode,
+                        *harness,
+                        skills.as_deref(),
+                        *effort,
+                    )
+                }
+            } else if flow.is_some() || *interactive || skills.is_some() {
+                Err("--flow, --interactive and --skills require --ship".to_owned())
             } else {
-                Ok(start::Mode::open(*harness))
+                let model = model
+                    .as_deref()
+                    .map(lune_domain::agent::validate_model)
+                    .transpose();
+                model.map(|model| {
+                    let launch = lune_domain::agent::LaunchOptions {
+                        model,
+                        effort: *effort,
+                        permission_mode: permission_mode.map(start::StartPermissionMode::into_mode),
+                    };
+                    start::Mode::open_with(*harness, launch)
+                })
             };
             match mode {
                 Ok(mode) => start::run(what, &mode, folder),

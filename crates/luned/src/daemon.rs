@@ -1379,11 +1379,15 @@ impl Daemon for Host {
     type AskStream = Counted<Result<AskResponse, Status>>;
 
     async fn ask(&self, request: Request<AskRequest>) -> Result<Response<Self::AskStream>, Status> {
-        let (on, asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
+        let (on, mut asked) = Asked::of(request.into_inner()).map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged(on).await? {
             let steps = daemon.ask(asked.asked(None)).await?.into_inner();
             return Ok(Response::new(self.counted(steps)));
         }
+        let defaults = crate::agent_defaults::load().for_harness(asked.harness());
+        asked
+            .with_defaults(&defaults)
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         let mode = asked.mode();
         if let Some(session) = asked.resumed() {
             self.ask_sessions
@@ -1894,25 +1898,38 @@ impl Daemon for Host {
             on,
             target,
             harness,
+            launch_options,
         } = request.into_inner();
         let parsed_target =
             orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
         let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        let parsed_launch = lune_domain::agent::LaunchOptions::of_api(launch_options.clone())
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
+        parsed_launch
+            .validate(parsed_harness)
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_orchestrator(StartOrchestratorRequest {
                     on: None,
                     target,
                     harness,
+                    launch_options,
                 })
                 .await;
         }
+        let defaults = crate::agent_defaults::load().for_harness(parsed_harness);
+        let merged_launch = parsed_launch.with_defaults(&defaults);
+        merged_launch
+            .validate(parsed_harness)
+            .map_err(|why| InvalidRequest::new(format!("launch_options: {why}")))?;
         let orchestrators = self.orchestrators.clone();
         let response = blocking(move || -> Result<StartOrchestratorResponse, DaemonError> {
             let reply =
                 orchestrators::ask(&orchestrators, |answer| orchestrators::Command::Start {
                     target: parsed_target,
                     harness: parsed_harness,
+                    launch_options: merged_launch,
                     answer,
                 })
                 .ok_or_else(|| PreconditionFailed::new("orchestrators actor stopped"))?;
@@ -3945,8 +3962,20 @@ fn worktree_folder(
 fn opens_first(opens: Option<api::Opens>) -> Result<Opens, InvalidRequest> {
     match opens {
         None => Ok(Opens::Shell),
-        Some(opens) => Opens::of_api(Some(opens))
-            .map_err(|why| InvalidRequest::field(RequestField::Opens, why)),
+        Some(opens) => {
+            let parsed = Opens::of_api(Some(opens))
+                .map_err(|why| InvalidRequest::field(RequestField::Opens, why))?;
+            match parsed {
+                Opens::Agent(prompted) => {
+                    let defaults = crate::agent_defaults::load().for_harness(prompted.harness());
+                    let resolved = prompted
+                        .with_defaults(&defaults)
+                        .map_err(|why| InvalidRequest::field(RequestField::Opens, why))?;
+                    Ok(Opens::Agent(resolved))
+                }
+                other => Ok(other),
+            }
+        }
     }
 }
 

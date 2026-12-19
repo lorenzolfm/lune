@@ -9005,7 +9005,7 @@ impl App {
             home::Keyed::Ignored => false,
             home::Keyed::Changed => true,
             home::Keyed::Send(pending) => {
-                self.queue_effect(Effect::Ask(pending));
+                self.queue_effect(Effect::Ask(*pending));
                 true
             }
             home::Keyed::Copy(excerpt) => {
@@ -12504,7 +12504,13 @@ impl App {
     }
 
     fn first_agent(&self) -> Opens {
-        Opens::Command(Argv::bare(self.sidebar.kept_harness()))
+        let harness = self.sidebar.kept_harness();
+        let options = self.sidebar.kept_launch_options(harness);
+        let argv = Argv::launch(harness, &options, None).unwrap_or_else(|_| {
+            Argv::launch(harness, &lune_domain::agent::LaunchOptions::default(), None)
+                .expect("default launch options are always valid")
+        });
+        Opens::Command(argv)
     }
 
     fn converse(&mut self) {

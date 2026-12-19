@@ -20,7 +20,7 @@ use lune_domain::flows::{
     StepPromptText, StepStamp, StepTimeout, UnattendedStage, builtin_review_prompt,
 };
 pub use lune_domain::flows::{STEP_FILES_TRANSIENT_MAX, StepAccess, StepFiles};
-use lune_domain::projects::{Access, Argv, Dir, WorktreeId};
+use lune_domain::projects::{Argv, Dir, WorktreeId};
 use lune_domain::reviews::{
     CONTEXT_FILE, FINDING_ID_BYTES_MAX, FINDING_PATH_BYTES_MAX, FINDINGS_INCOMING_FILE,
     FINDINGS_MAX, FIX_OUTCOMES_INCOMING_FILE, MARKDOWN_BYTES_MAX, REVIEW_INCOMING_JSON_FILE,
@@ -3460,17 +3460,16 @@ pub fn interactive_stage_argv(
 ) -> Result<Argv, String> {
     match stage {
         AgentStage::Implement { prompt, .. } => {
-            let argv = Argv::on_words(
-                harness.harness(),
-                prompt.as_str().to_owned(),
-                Access::Unprompted,
-            )?;
-            let Some(level) = effort else {
-                return Ok(argv);
+            let options = lune_domain::agent::LaunchOptions {
+                model: None,
+                effort,
+                permission_mode: Some(lune_domain::agent::PermissionMode::FullAccess),
             };
-            let mut words = argv.words().to_vec();
-            words.splice(1..1, level.args(harness));
-            Argv::parse(words)
+            Argv::launch(
+                harness.harness(),
+                &options,
+                Some(prompt.as_str().to_owned()),
+            )
         }
         AgentStage::ReviewSkill(skills) => {
             let build = |scope: &str, style| {

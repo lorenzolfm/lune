@@ -494,6 +494,7 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         "feat".to_owned(),
         Harness::ClaudeCode,
         words.clone(),
+        None,
     );
     let Landed::Started { worktree } = phone.block_on(landed).unwrap() else {
         panic!("a branch with no worktree gets one made");
@@ -501,10 +502,7 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
     let told = eventually("claude starts in the worktree", || {
         fs::read_to_string(&asked).ok()
     });
-    assert_eq!(
-        told,
-        format!("--dangerously-skip-permissions\n--\n{words}\n")
-    );
+    assert_eq!(told, format!("--\n{words}\n"));
     let model = phone.sees("the agent's view runs", |model| {
         started_view(model, worktree).is_some()
     });
@@ -521,6 +519,7 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         "feat".to_owned(),
         Harness::ClaudeCode,
         "Again".to_owned(),
+        None,
     );
     assert_eq!(phone.block_on(again).unwrap(), Landed::Found { worktree });
     let blank = phone.core.new_agent(
@@ -529,6 +528,7 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
         "other".to_owned(),
         Harness::ClaudeCode,
         "  ".to_owned(),
+        None,
     );
     let blank = refused(phone.block_on(blank));
     assert!(blank.contains("no words"), "{blank}");
@@ -548,9 +548,10 @@ fn a_new_agent_starts_alone_in_its_branch_s_worktree_on_the_words_the_phone_gave
             log.display()
         );
         script(&host.bin().join(program), &launch);
-        let request = phone
-            .core
-            .new_agent(None, lune, program.to_owned(), harness, words.clone());
+        let request =
+            phone
+                .core
+                .new_agent(None, lune, program.to_owned(), harness, words.clone(), None);
         assert!(matches!(
             phone.block_on(request).unwrap(),
             Landed::Started { .. }

@@ -1,6 +1,17 @@
 pub mod codex;
 
+use std::fmt;
+use std::str::FromStr;
+
 use lune_protocol::v1 as api;
+use serde::{Deserialize, Serialize};
+
+pub const MODEL_BYTES_MAX: usize = 128;
+
+const EFFORT_BYTES_MAX: usize = 64;
+
+const _: () = assert!(MODEL_BYTES_MAX > 0);
+const _: () = assert!(EFFORT_BYTES_MAX > 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rung {
@@ -108,6 +119,17 @@ impl Harness {
     }
 
     #[must_use]
+    pub fn from_config_key(key: &str) -> Option<Harness> {
+        match key {
+            "claude" | "claude-code" => Some(Harness::ClaudeCode),
+            "pi" => Some(Harness::Pi),
+            "agy" | "antigravity" => Some(Harness::Antigravity),
+            "codex" => Some(Harness::Codex),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub const fn resumes(self) -> &'static str {
         match self {
             Harness::ClaudeCode | Harness::Antigravity => "--resume",
@@ -180,6 +202,324 @@ impl Harness {
     #[must_use]
     pub const fn is(self, other: Harness) -> bool {
         self as u8 == other as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct Effort(&'static str);
+
+impl Effort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn levels_for_harness(harness: Harness) -> &'static [&'static str] {
+        match harness {
+            Harness::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
+            Harness::Antigravity => &["none", "low", "medium", "high", "xhigh", "max"],
+            Harness::Pi => &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Harness::Codex => &[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ],
+        }
+    }
+
+    pub fn validate_for_harness(self, harness: Harness) -> Result<(), String> {
+        let levels = Self::levels_for_harness(harness);
+        if !levels.contains(&self.0) {
+            return Err(format!(
+                "{} does not support effort {:?}. Choose from {}",
+                harness.program(),
+                self.0,
+                levels.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate(self, harness: FlowHarness) -> Result<(), String> {
+        self.validate_for_harness(harness.harness())
+    }
+
+    #[must_use]
+    pub fn args_for_harness(self, harness: Harness) -> [String; 2] {
+        assert!(Self::levels_for_harness(harness).contains(&self.0));
+        match harness {
+            Harness::Codex => [
+                "-c".to_owned(),
+                format!("model_reasoning_effort={}", self.0),
+            ],
+            Harness::ClaudeCode | Harness::Antigravity => {
+                ["--effort".to_owned(), self.0.to_owned()]
+            }
+            Harness::Pi => ["--thinking".to_owned(), self.0.to_owned()],
+        }
+    }
+
+    #[must_use]
+    pub fn args(self, harness: FlowHarness) -> [String; 2] {
+        self.args_for_harness(harness.harness())
+    }
+
+    #[must_use]
+    pub fn next_for_harness(current: Option<Effort>, harness: Harness) -> Option<Effort> {
+        let levels = Self::levels_for_harness(harness);
+        match current {
+            None => levels.first().map(|&level| Effort(level)),
+            Some(effort) => {
+                let Some(pos) = levels.iter().position(|&level| level == effort.0) else {
+                    return levels.first().map(|&level| Effort(level));
+                };
+                levels.get(pos + 1).map(|&level| Effort(level))
+            }
+        }
+    }
+}
+
+impl FromStr for Effort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        if raw.len() > EFFORT_BYTES_MAX {
+            return Err(format!("reasoning effort exceeds {EFFORT_BYTES_MAX} bytes"));
+        }
+        Harness::ALL
+            .into_iter()
+            .flat_map(Self::levels_for_harness)
+            .find(|&&level| level == raw)
+            .map(|level| Effort(level))
+            .ok_or_else(|| format!("unknown reasoning effort {raw:?}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Effort {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for Effort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    #[default]
+    Supervised,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub const ALL: [PermissionMode; 4] = [
+        PermissionMode::Supervised,
+        PermissionMode::AutoAcceptEdits,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::Supervised => "supervised",
+            PermissionMode::AutoAcceptEdits => "auto-accept-edits",
+            PermissionMode::Auto => "auto",
+            PermissionMode::FullAccess => "full-access",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Supervised => "Supervised",
+            PermissionMode::AutoAcceptEdits => "Auto-accept edits",
+            PermissionMode::Auto => "Auto",
+            PermissionMode::FullAccess => "Full access",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> PermissionMode {
+        match self {
+            PermissionMode::Supervised => PermissionMode::AutoAcceptEdits,
+            PermissionMode::AutoAcceptEdits => PermissionMode::Auto,
+            PermissionMode::Auto => PermissionMode::FullAccess,
+            PermissionMode::FullAccess => PermissionMode::Supervised,
+        }
+    }
+
+    pub fn of_api(mode: i32) -> Result<Option<PermissionMode>, String> {
+        match api::PermissionMode::try_from(mode) {
+            Ok(api::PermissionMode::Unspecified) => Ok(None),
+            Ok(api::PermissionMode::Supervised) => Ok(Some(PermissionMode::Supervised)),
+            Ok(api::PermissionMode::AutoAcceptEdits) => Ok(Some(PermissionMode::AutoAcceptEdits)),
+            Ok(api::PermissionMode::Auto) => Ok(Some(PermissionMode::Auto)),
+            Ok(api::PermissionMode::FullAccess) => Ok(Some(PermissionMode::FullAccess)),
+            Err(_) => Err(format!("a permission mode {mode} this lune does not know")),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_api(self) -> api::PermissionMode {
+        match self {
+            PermissionMode::Supervised => api::PermissionMode::Supervised,
+            PermissionMode::AutoAcceptEdits => api::PermissionMode::AutoAcceptEdits,
+            PermissionMode::Auto => api::PermissionMode::Auto,
+            PermissionMode::FullAccess => api::PermissionMode::FullAccess,
+        }
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw {
+            "supervised" => Ok(PermissionMode::Supervised),
+            "auto-accept-edits" => Ok(PermissionMode::AutoAcceptEdits),
+            "auto" => Ok(PermissionMode::Auto),
+            "full-access" => Ok(PermissionMode::FullAccess),
+            _ => Err(format!(
+                "unknown permission mode {raw:?}. Choose from supervised, auto-accept-edits, auto, full-access"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn validate_model(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err("model must not be empty".to_owned());
+    }
+    if raw.trim() != raw {
+        return Err("model must not start or end with whitespace".to_owned());
+    }
+    if raw.len() > MODEL_BYTES_MAX {
+        return Err(format!("model exceeds {MODEL_BYTES_MAX} bytes"));
+    }
+    if raw.starts_with('-') {
+        return Err("model must not start with '-'".to_owned());
+    }
+    let allowed = |byte: u8| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'@' | b'+')
+    };
+    if !raw.bytes().all(allowed) {
+        return Err(format!(
+            "model {raw:?} contains disallowed characters; use ASCII letters, digits, or -_.:/@+"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+}
+
+impl LaunchOptions {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.effort.is_none() && self.permission_mode.is_none()
+    }
+
+    #[must_use]
+    pub const fn effective_permission_mode(&self) -> PermissionMode {
+        match self.permission_mode {
+            Some(mode) => mode,
+            None => PermissionMode::Supervised,
+        }
+    }
+
+    #[must_use]
+    pub fn with_defaults(&self, defaults: &LaunchOptions) -> LaunchOptions {
+        LaunchOptions {
+            model: self.model.clone().or_else(|| defaults.model.clone()),
+            effort: self.effort.or(defaults.effort),
+            permission_mode: self.permission_mode.or(defaults.permission_mode),
+        }
+    }
+
+    pub fn validate(&self, harness: Harness) -> Result<(), String> {
+        if let Some(model) = &self.model {
+            validate_model(model)?;
+        }
+        if let Some(effort) = self.effort {
+            effort.validate_for_harness(harness)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn permission_notice(&self, harness: Harness) -> Option<String> {
+        let mode = self.effective_permission_mode();
+        if harness == Harness::Pi && mode != PermissionMode::Supervised {
+            return Some(format!(
+                "pi does not support permission mode {}; using default supervised permissions",
+                mode.as_str()
+            ));
+        }
+        None
+    }
+
+    pub fn of_api(raw: Option<api::LaunchOptions>) -> Result<LaunchOptions, String> {
+        let Some(raw) = raw else {
+            return Ok(LaunchOptions::default());
+        };
+        let model = raw.model.as_deref().map(validate_model).transpose()?;
+        let effort = raw
+            .effort
+            .as_deref()
+            .map(str::parse::<Effort>)
+            .transpose()?;
+        let permission_mode = raw
+            .permission_mode
+            .map(PermissionMode::of_api)
+            .transpose()?
+            .flatten();
+        Ok(LaunchOptions {
+            model,
+            effort,
+            permission_mode,
+        })
+    }
+
+    #[must_use]
+    pub fn to_api(&self) -> Option<api::LaunchOptions> {
+        if self.is_empty() {
+            return None;
+        }
+        Some(api::LaunchOptions {
+            model: self.model.clone(),
+            effort: self.effort.map(|effort| effort.as_str().to_owned()),
+            permission_mode: self.permission_mode.map(|mode| mode.to_api().into()),
+        })
     }
 }
 

@@ -4,12 +4,12 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::time::SystemTime;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use lune_domain::agent::FlowHarness;
+use lune_domain::agent::{Effort, FlowHarness, LaunchOptions, PermissionMode, validate_model};
 use lune_domain::flows::{FlowControl, FlowMode, ReviewSkills, ShipReviewSkills};
 use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{
-    self, Access, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
+    self, Argv, Arranged, CloseTarget, Dir, Grouped, Opens, ProjectId, ViewId, WorktreeId,
 };
 use lune_domain::rows::{FlowRow, NonTerminalKind};
 use lune_protocol::github::{self, GitHubPullPage, Issue, PullRequest, State};
@@ -460,7 +460,7 @@ pub enum Pull {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pulls {
     Worktree,
-    Agent(Harness),
+    Agent(Harness, LaunchOptions),
     Review {
         harness: FlowHarness,
         skills: Option<ReviewSkills>,
@@ -473,9 +473,17 @@ pub enum Pulls {
 
 impl Pulls {
     pub fn of(pull: Pull, agent: Harness) -> Result<Pulls, String> {
+        Self::of_with_options(pull, agent, LaunchOptions::default())
+    }
+
+    pub fn of_with_options(
+        pull: Pull,
+        agent: Harness,
+        options: LaunchOptions,
+    ) -> Result<Pulls, String> {
         match pull {
             Pull::Worktree => Ok(Pulls::Worktree),
-            Pull::Agent => Ok(Pulls::Agent(agent)),
+            Pull::Agent => Ok(Pulls::Agent(agent, options)),
             Pull::Review => FlowHarness::of(agent).map(|harness| Pulls::Review {
                 harness,
                 skills: None,
@@ -500,7 +508,7 @@ impl Pulls {
     const fn pull(&self) -> Pull {
         match self {
             Pulls::Worktree => Pull::Worktree,
-            Pulls::Agent(_) => Pull::Agent,
+            Pulls::Agent(_, _) => Pull::Agent,
             Pulls::Review { .. } => Pull::Review,
             Pulls::Ship { .. } => Pull::Ship,
         }
@@ -509,8 +517,15 @@ impl Pulls {
     const fn agent(&self) -> Option<Harness> {
         match self {
             Pulls::Worktree => None,
-            Pulls::Agent(agent) => Some(*agent),
+            Pulls::Agent(agent, _) => Some(*agent),
             Pulls::Review { harness, .. } | Pulls::Ship { harness, .. } => Some(harness.harness()),
+        }
+    }
+
+    fn launch_options(&self) -> Option<LaunchOptions> {
+        match self {
+            Pulls::Agent(_, options) => Some(options.clone()),
+            Pulls::Worktree | Pulls::Review { .. } | Pulls::Ship { .. } => None,
         }
     }
 }
@@ -659,14 +674,20 @@ struct Keys {
     root: Vec<RootEntry>,
     at: KeysAt,
     agent: Picked,
+    presets: agents::LaunchPresets,
 }
 
 impl Keys {
     fn new(context: &Context, agent: Picked) -> Self {
+        Self::with_presets(context, agent, agents::LaunchPresets::default())
+    }
+
+    fn with_presets(context: &Context, agent: Picked, presets: agents::LaunchPresets) -> Self {
         Keys {
             root: domain_tree(context),
             at: KeysAt::Root,
             agent,
+            presets,
         }
     }
 
@@ -3550,6 +3571,7 @@ impl Pulling {
 pub enum InteractiveWants {
     Nothing,
     Keep(Harness),
+    KeepLaunch(Harness, LaunchOptions),
     Skills {
         dir: Dir,
         agent: Harness,
@@ -3894,8 +3916,189 @@ pub struct PullingMenu {
     pulls: Pulls,
 }
 
+enum ModelKeyed {
+    Handled,
+    Updated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchDraft {
+    presets: agents::LaunchPresets,
+    options: LaunchOptions,
+    editing_model: bool,
+    model_input: String,
+    model_error: Option<String>,
+}
+
+impl LaunchDraft {
+    fn new(harness: Harness, presets: agents::LaunchPresets) -> Self {
+        let options = presets.get(harness);
+        LaunchDraft {
+            presets,
+            options,
+            editing_model: false,
+            model_input: String::new(),
+            model_error: None,
+        }
+    }
+
+    fn switch_harness(&mut self, from: Harness, to: Harness) {
+        self.presets.set(from, self.options.clone());
+        self.options = self.presets.get(to);
+        self.editing_model = false;
+        self.model_input.clear();
+        self.model_error = None;
+    }
+
+    fn cycle_effort(&mut self, harness: Harness) {
+        self.options.effort = Effort::next_for_harness(self.options.effort, harness);
+        self.model_error = None;
+    }
+
+    fn cycle_permission_mode(&mut self) {
+        let next = self.options.effective_permission_mode().next();
+        self.options.permission_mode = if next == PermissionMode::Supervised {
+            None
+        } else {
+            Some(next)
+        };
+        self.model_error = None;
+    }
+
+    fn start_model_edit(&mut self) {
+        self.editing_model = true;
+        self.model_input = self.options.model.clone().unwrap_or_default();
+        self.model_error = None;
+    }
+
+    fn handle_model_key(&mut self, key: &KeyEvent) -> ModelKeyed {
+        if closes(key) {
+            self.editing_model = false;
+            self.model_error = None;
+            return ModelKeyed::Handled;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                let trimmed = self.model_input.trim();
+                if trimmed.is_empty() {
+                    self.options.model = None;
+                    self.editing_model = false;
+                    self.model_error = None;
+                    ModelKeyed::Updated
+                } else {
+                    match validate_model(trimmed) {
+                        Ok(model) => {
+                            self.options.model = Some(model);
+                            self.editing_model = false;
+                            self.model_error = None;
+                            ModelKeyed::Updated
+                        }
+                        Err(why) => {
+                            self.model_error = Some(why);
+                            ModelKeyed::Handled
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                self.model_input.pop();
+                self.model_error = None;
+                ModelKeyed::Handled
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.model_input.push(c);
+                self.model_error = None;
+                ModelKeyed::Handled
+            }
+            _ => ModelKeyed::Handled,
+        }
+    }
+
+    fn paste(&mut self, text: &str) -> bool {
+        if !self.editing_model {
+            return false;
+        }
+        for c in text.chars() {
+            if !c.is_control() {
+                self.model_input.push(c);
+            }
+        }
+        self.model_error = None;
+        true
+    }
+
+    fn render_lines(
+        &self,
+        harness: Harness,
+        inner: usize,
+        width: usize,
+        body: &mut Vec<Line<'static>>,
+        spots: &mut Spots<Choice>,
+    ) {
+        let model_value = if self.editing_model {
+            format!("{}▏", self.model_input)
+        } else {
+            self.options
+                .model
+                .clone()
+                .unwrap_or_else(|| "default".to_owned())
+        };
+        spots.add(
+            body.len(),
+            0..width,
+            Choice::Key(KeyEvent::from(KeyCode::Char('m'))),
+        );
+        body.push(launch_option_line('m', "Model", &model_value, inner));
+
+        let effort_value = self.options.effort.map_or("default", Effort::as_str);
+        spots.add(
+            body.len(),
+            0..width,
+            Choice::Key(KeyEvent::from(KeyCode::Char('e'))),
+        );
+        body.push(launch_option_line('e', "Effort", effort_value, inner));
+
+        let permission_value = self.options.effective_permission_mode().label();
+        spots.add(
+            body.len(),
+            0..width,
+            Choice::Key(KeyEvent::from(KeyCode::Char('p'))),
+        );
+        body.push(launch_option_line('p', "Mode", permission_value, inner));
+
+        if let Some(notice) = self.options.permission_notice(harness) {
+            body.extend(wrap(&notice, width, Style::new().fg(TAG)));
+        }
+        if let Some(err) = &self.model_error {
+            body.extend(wrap(err, width, Style::new().fg(moonlight::RED)));
+        }
+    }
+}
+
+fn launch_option_line(key: char, label: &str, value: &str, inner: usize) -> Line<'static> {
+    let prefix = format!(" {key}  {label}: ");
+    let avail = inner.saturating_sub(prefix.width());
+    let shown = sidebar::cut(value, avail);
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(key.to_string(), Style::new().fg(ACCENT)),
+        Span::raw("  "),
+        Span::styled(format!("{label}: "), Style::new().fg(NAME)),
+        Span::raw(shown),
+    ])
+}
+
 enum InteractiveStage {
     Choosing(Keys),
+    NewAgent {
+        keys: Keys,
+        resolves: Resolves,
+        draft: LaunchDraft,
+    },
     Asking {
         keys: Keys,
         close: Close,
@@ -3910,6 +4113,7 @@ enum InteractiveStage {
     PullChoosing {
         work: Work,
         agent: Harness,
+        draft: LaunchDraft,
         wrong: Option<String>,
     },
     Typing {
@@ -3939,6 +4143,7 @@ enum MakingStage {
 }
 
 impl Menu {
+    #[cfg(test)]
     pub fn acting(
         number: MenuId,
         context: &Context,
@@ -3946,13 +4151,31 @@ impl Menu {
         agent: Picked,
         begun: Begun,
     ) -> InteractiveDid {
+        Self::acting_with_presets(
+            number,
+            context,
+            action,
+            agent,
+            begun,
+            agents::LaunchPresets::default(),
+        )
+    }
+
+    pub fn acting_with_presets(
+        number: MenuId,
+        context: &Context,
+        action: Action,
+        agent: Picked,
+        begun: Begun,
+        presets: agents::LaunchPresets,
+    ) -> InteractiveDid {
         let offer = context
             .offer(action)
             .expect("the palette lists only actions its context fits");
         InteractiveMenu::act(
             number,
             context,
-            Keys::new(context, agent),
+            Keys::with_presets(context, agent, presets),
             offer,
             begun,
             None,
@@ -3990,9 +4213,20 @@ impl Menu {
 }
 
 impl InteractiveMenu {
+    #[cfg(test)]
     #[must_use]
     pub fn new(number: MenuId, context: Context, agent: Picked) -> InteractiveMenu {
-        let keys = Keys::new(&context, agent);
+        Self::new_with_presets(number, context, agent, agents::LaunchPresets::default())
+    }
+
+    #[must_use]
+    pub fn new_with_presets(
+        number: MenuId,
+        context: Context,
+        agent: Picked,
+        presets: agents::LaunchPresets,
+    ) -> InteractiveMenu {
+        let keys = Keys::with_presets(&context, agent, presets);
         InteractiveMenu {
             number,
             context,
@@ -4001,14 +4235,33 @@ impl InteractiveMenu {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn pull(number: MenuId, context: Context, work: Work, agent: Harness) -> InteractiveMenu {
+        Self::pull_with_presets(
+            number,
+            context,
+            work,
+            agent,
+            agents::LaunchPresets::default(),
+        )
+    }
+
+    #[must_use]
+    pub fn pull_with_presets(
+        number: MenuId,
+        context: Context,
+        work: Work,
+        agent: Harness,
+        presets: agents::LaunchPresets,
+    ) -> InteractiveMenu {
         InteractiveMenu {
             number,
             context,
             stage: InteractiveStage::PullChoosing {
                 work,
                 agent,
+                draft: LaunchDraft::new(agent, presets),
                 wrong: None,
             },
             skills_asked: None,
@@ -4039,6 +4292,7 @@ impl InteractiveMenu {
             ),
             InteractiveStage::PullChoosing { wrong: None, .. }
             | InteractiveStage::Choosing(_)
+            | InteractiveStage::NewAgent { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Typing { .. }
             | InteractiveStage::Skills { .. } => None,
@@ -4050,6 +4304,7 @@ impl InteractiveMenu {
         match &self.stage {
             InteractiveStage::PullChoosing { wrong, .. } => wrong.as_deref(),
             InteractiveStage::Choosing(_)
+            | InteractiveStage::NewAgent { .. }
             | InteractiveStage::Asking { .. }
             | InteractiveStage::Swept { .. }
             | InteractiveStage::Typing { .. }
@@ -4067,10 +4322,11 @@ impl InteractiveMenu {
                 skills.paste(text);
                 true
             }
+            InteractiveStage::NewAgent { draft, .. }
+            | InteractiveStage::PullChoosing { draft, .. } => draft.paste(text),
             InteractiveStage::Choosing(_)
             | InteractiveStage::Asking { .. }
-            | InteractiveStage::Swept { .. }
-            | InteractiveStage::PullChoosing { .. } => false,
+            | InteractiveStage::Swept { .. } => false,
         }
     }
 
@@ -4172,11 +4428,17 @@ impl InteractiveMenu {
                 placing,
             )),
             Offer::NewAgent(place) => {
-                let opens = Opens::Command(Argv::bare(keys.agent.harness()));
-                let opened = place
-                    .resolves()
-                    .open(context.machine(), opens, Placing::Tab);
-                InteractiveDid::Closed(opened)
+                let harness = keys.agent.harness();
+                let draft = LaunchDraft::new(harness, keys.presets.clone());
+                stays(
+                    InteractiveStage::NewAgent {
+                        keys,
+                        resolves: place.resolves(),
+                        draft,
+                    },
+                    InteractiveWants::Nothing,
+                    skills_asked,
+                )
             }
             Offer::SleepView(view) => {
                 InteractiveDid::Closed(Done::SleepView(context.machine().clone(), view))
@@ -4469,26 +4731,221 @@ impl InteractiveMenu {
                     SkillKeyed::Done(done) => InteractiveDid::Closed(done),
                 }
             }
-            InteractiveStage::PullChoosing { .. } if closes(key) => {
-                InteractiveDid::Closed(Done::Nothing)
-            }
-            InteractiveStage::PullChoosing { .. }
-                if key.code == KeyCode::Backspace && bare(key) =>
-            {
-                InteractiveDid::Closed(Done::Nothing)
-            }
-            InteractiveStage::PullChoosing { work, agent, wrong }
-                if key.code == KeyCode::Tab && bare(key) =>
-            {
-                let agent = agents::next(agent);
+            InteractiveStage::NewAgent {
+                mut keys,
+                resolves,
+                mut draft,
+            } => {
+                if draft.editing_model {
+                    let harness = keys.agent.harness();
+                    let wants = match draft.handle_model_key(key) {
+                        ModelKeyed::Updated => {
+                            draft.presets.set(harness, draft.options.clone());
+                            keys.presets = draft.presets.clone();
+                            InteractiveWants::KeepLaunch(harness, draft.options.clone())
+                        }
+                        ModelKeyed::Handled => InteractiveWants::Nothing,
+                    };
+                    return stays(
+                        InteractiveStage::NewAgent {
+                            keys,
+                            resolves,
+                            draft,
+                        },
+                        wants,
+                        skills_asked,
+                    );
+                }
+                if closes(key) {
+                    return InteractiveDid::Closed(Done::Nothing);
+                }
+                if key.code == KeyCode::Backspace && bare(key) {
+                    return stays(
+                        InteractiveStage::Choosing(keys),
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Tab && bare(key) {
+                    let from = keys.agent.harness();
+                    keys.agent = keys.agent.next();
+                    let to = keys.agent.harness();
+                    draft.switch_harness(from, to);
+                    keys.presets = draft.presets.clone();
+                    return stays(
+                        InteractiveStage::NewAgent {
+                            keys,
+                            resolves,
+                            draft,
+                        },
+                        InteractiveWants::Keep(to),
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('m') && bare(key) {
+                    draft.start_model_edit();
+                    return stays(
+                        InteractiveStage::NewAgent {
+                            keys,
+                            resolves,
+                            draft,
+                        },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('e') && bare(key) {
+                    let harness = keys.agent.harness();
+                    draft.cycle_effort(harness);
+                    draft.presets.set(harness, draft.options.clone());
+                    keys.presets = draft.presets.clone();
+                    let options = draft.options.clone();
+                    return stays(
+                        InteractiveStage::NewAgent {
+                            keys,
+                            resolves,
+                            draft,
+                        },
+                        InteractiveWants::KeepLaunch(harness, options),
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('p') && bare(key) {
+                    let harness = keys.agent.harness();
+                    draft.cycle_permission_mode();
+                    draft.presets.set(harness, draft.options.clone());
+                    keys.presets = draft.presets.clone();
+                    let options = draft.options.clone();
+                    return stays(
+                        InteractiveStage::NewAgent {
+                            keys,
+                            resolves,
+                            draft,
+                        },
+                        InteractiveWants::KeepLaunch(harness, options),
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Enter && bare(key) {
+                    let harness = keys.agent.harness();
+                    return match Argv::launch(harness, &draft.options, None) {
+                        Ok(argv) => InteractiveDid::Closed(resolves.open(
+                            context.machine(),
+                            Opens::Command(argv),
+                            Placing::Tab,
+                        )),
+                        Err(why) => {
+                            draft.model_error = Some(why);
+                            stays(
+                                InteractiveStage::NewAgent {
+                                    keys,
+                                    resolves,
+                                    draft,
+                                },
+                                InteractiveWants::Nothing,
+                                skills_asked,
+                            )
+                        }
+                    };
+                }
                 stays(
-                    InteractiveStage::PullChoosing { work, agent, wrong },
-                    InteractiveWants::Keep(agent),
+                    InteractiveStage::NewAgent {
+                        keys,
+                        resolves,
+                        draft,
+                    },
+                    InteractiveWants::Nothing,
                     skills_asked,
                 )
             }
-            InteractiveStage::PullChoosing { work, agent, wrong } => {
-                match Pull::pressed(key, &work).map(|pull| Pulls::of(pull, agent)) {
+            InteractiveStage::PullChoosing {
+                work,
+                agent,
+                mut draft,
+                wrong,
+            } => {
+                if draft.editing_model {
+                    let wants = match draft.handle_model_key(key) {
+                        ModelKeyed::Updated => {
+                            draft.presets.set(agent, draft.options.clone());
+                            InteractiveWants::KeepLaunch(agent, draft.options.clone())
+                        }
+                        ModelKeyed::Handled => InteractiveWants::Nothing,
+                    };
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            draft,
+                            wrong,
+                        },
+                        wants,
+                        skills_asked,
+                    );
+                }
+                if closes(key) || (key.code == KeyCode::Backspace && bare(key)) {
+                    return InteractiveDid::Closed(Done::Nothing);
+                }
+                if key.code == KeyCode::Tab && bare(key) {
+                    let next_agent = agents::next(agent);
+                    draft.switch_harness(agent, next_agent);
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent: next_agent,
+                            draft,
+                            wrong,
+                        },
+                        InteractiveWants::Keep(next_agent),
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('m') && bare(key) {
+                    draft.start_model_edit();
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            draft,
+                            wrong,
+                        },
+                        InteractiveWants::Nothing,
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('e') && bare(key) {
+                    draft.cycle_effort(agent);
+                    draft.presets.set(agent, draft.options.clone());
+                    let options = draft.options.clone();
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            draft,
+                            wrong,
+                        },
+                        InteractiveWants::KeepLaunch(agent, options),
+                        skills_asked,
+                    );
+                }
+                if key.code == KeyCode::Char('p') && bare(key) {
+                    draft.cycle_permission_mode();
+                    draft.presets.set(agent, draft.options.clone());
+                    let options = draft.options.clone();
+                    return stays(
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            draft,
+                            wrong,
+                        },
+                        InteractiveWants::KeepLaunch(agent, options),
+                        skills_asked,
+                    );
+                }
+                match Pull::pressed(key, &work)
+                    .map(|pull| Pulls::of_with_options(pull, agent, draft.options.clone()))
+                {
                     Some(Ok(pulls)) => InteractiveDid::Pulls(MakingMenu::start_pull(
                         number,
                         context.clone(),
@@ -4497,7 +4954,12 @@ impl InteractiveMenu {
                     )),
                     Some(Err(why)) => InteractiveDid::Closed(unstarted(&work, &why)),
                     None => stays(
-                        InteractiveStage::PullChoosing { work, agent, wrong },
+                        InteractiveStage::PullChoosing {
+                            work,
+                            agent,
+                            draft,
+                            wrong,
+                        },
                         InteractiveWants::Nothing,
                         skills_asked,
                     ),
@@ -4636,7 +5098,22 @@ impl InteractiveMenu {
     fn searching(&self) -> bool {
         matches!(
             &self.stage,
-            InteractiveStage::Typing { .. } | InteractiveStage::Skills { .. }
+            InteractiveStage::Typing { .. }
+                | InteractiveStage::Skills { .. }
+                | InteractiveStage::NewAgent {
+                    draft: LaunchDraft {
+                        editing_model: true,
+                        ..
+                    },
+                    ..
+                }
+                | InteractiveStage::PullChoosing {
+                    draft: LaunchDraft {
+                        editing_model: true,
+                        ..
+                    },
+                    ..
+                }
         )
     }
 
@@ -4648,7 +5125,32 @@ impl InteractiveMenu {
             .map_or_default(|cwd| sidebar::short_cwd(cwd.as_str()));
         let mut spots = Spots::default();
         let (title, right, body, (footer, keys)) = match &self.stage {
-            InteractiveStage::PullChoosing { work, agent, wrong } => {
+            InteractiveStage::NewAgent { keys, draft, .. } => {
+                let mut body = Vec::new();
+                spots.add(
+                    body.len(),
+                    0..width,
+                    Choice::Key(KeyEvent::from(KeyCode::Tab)),
+                );
+                body.push(agent_line(keys.agent, inner));
+                draft.render_lines(keys.agent.harness(), inner, width, &mut body, &mut spots);
+                let hints: &[(Hint, &str)] = if draft.editing_model {
+                    &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else {
+                    &[
+                        (Hint::Enter, "Launch"),
+                        (Hint::Backspace, "Back"),
+                        (Hint::Esc, "Close"),
+                    ]
+                };
+                ("New agent".to_owned(), right, body, keyed(width, hints))
+            }
+            InteractiveStage::PullChoosing {
+                work,
+                agent,
+                draft,
+                wrong,
+            } => {
                 let entry = |(_, pasted): (Pull, Pasted)| SubEntry {
                     key: pasted.key(),
                     label: pasted.action().name(),
@@ -4663,15 +5165,16 @@ impl InteractiveMenu {
                     Choice::Key(KeyEvent::from(KeyCode::Tab)),
                 );
                 body.push(agent_line(Picked::ByYou(*agent), inner));
+                draft.render_lines(*agent, inner, width, &mut body, &mut spots);
                 if let Some(wrong) = wrong {
                     body.extend(wrap(wrong, width, Style::new().fg(moonlight::RED)));
                 }
-                (
-                    work.tab(),
-                    whence(work),
-                    body,
-                    keyed(width, &[(Hint::Esc, "Close")]),
-                )
+                let hints: &[(Hint, &str)] = if draft.editing_model {
+                    &[(Hint::Enter, "Set"), (Hint::Esc, "Cancel")]
+                } else {
+                    &[(Hint::Esc, "Close")]
+                };
+                (work.tab(), whence(work), body, keyed(width, hints))
             }
             InteractiveStage::Choosing(keys) => {
                 return shown_keys(keys, true, right, width);
@@ -5089,10 +5592,11 @@ fn finish_printed(
     }
     let prompt = printed::prompt(&printed, last.asks(), ended);
     let files: Vec<&str> = printed.file().into_iter().collect();
-    let opens = match Argv::on_words(harness, prompt, Access::Prompted(&files)) {
-        Ok(argv) => Opens::Command(argv),
-        Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
-    };
+    let opens =
+        match Argv::launch_with_files(harness, &LaunchOptions::default(), Some(prompt), &files) {
+            Ok(argv) => Opens::Command(argv),
+            Err(why) => return unstarted(format!("what terminal {view} printed"), &why),
+        };
     Done::Open {
         on: on.clone(),
         placing: Placing::Tab,
@@ -5128,10 +5632,11 @@ fn finish_checks(
     }
     let prompt = checks::prompt(page, &failing);
     let files = checks::files(&failing);
-    let opens = match Argv::on_words(harness, prompt, Access::Prompted(&files)) {
-        Ok(argv) => Opens::Command(argv),
-        Err(why) => return unstarted(format!("the checks of {pull}"), &why),
-    };
+    let opens =
+        match Argv::launch_with_files(harness, &LaunchOptions::default(), Some(prompt), &files) {
+            Ok(argv) => Opens::Command(argv),
+            Err(why) => return unstarted(format!("the checks of {pull}"), &why),
+        };
     let on = on.clone();
     match resolves {
         Resolves::Beside(Beside { session, view, .. }) => Done::Open {
@@ -5171,7 +5676,7 @@ fn finish_rebased(
         return Done::Said(format!("menu: {}", rebase::said(&rebased)));
     };
     let prompt = rebases::prompt(&rebased.branch, &rebased.onto, stopped);
-    let command = match Argv::on_words(harness, prompt, Access::Prompted(&[])) {
+    let command = match Argv::launch(harness, &LaunchOptions::default(), Some(prompt)) {
         Ok(argv) => argv,
         Err(why) => return unstarted(branch.as_str(), &why),
     };
@@ -5429,7 +5934,16 @@ impl PullingMenu {
             let wrong = Some(format!(
                 "{folder} is {off}, so no agent starts there; w opens it"
             ));
-            let stage = InteractiveStage::PullChoosing { work, agent, wrong };
+            let mut presets = agents::LaunchPresets::default();
+            if let Some(options) = pulls.launch_options() {
+                presets.set(agent, options);
+            }
+            let stage = InteractiveStage::PullChoosing {
+                work,
+                agent,
+                draft: LaunchDraft::new(agent, presets),
+                wrong,
+            };
             return PulledDid::Ask(Box::new(InteractiveMenu {
                 number,
                 context,
@@ -5441,7 +5955,7 @@ impl PullingMenu {
             (
                 At::There(_),
                 Watched::Behind,
-                Pulls::Agent(_) | Pulls::Review { .. } | Pulls::Ship { .. },
+                Pulls::Agent(_, _) | Pulls::Review { .. } | Pulls::Ship { .. },
             ) => At::Unopened,
             (at, Watched::Shown | Watched::Behind, _) => at,
         };
@@ -5484,7 +5998,7 @@ impl PullingMenu {
                     },
                 ))
             }
-            Pulls::Worktree | Pulls::Agent(_) => None,
+            Pulls::Worktree | Pulls::Agent(_, _) => None,
         };
         if let Some((harness, start)) = flow_start {
             return match at {
@@ -5525,26 +6039,26 @@ impl PullingMenu {
             (Pulls::Review { .. } | Pulls::Ship { .. }, _) => {
                 unreachable!("flow pulls returned early above")
             }
-            (Pulls::Agent(agent), Readied::Link(link)) => {
+            (Pulls::Agent(agent, options), Readied::Link(link)) => {
                 assert_eq!(
                     Asks::of_link(link),
                     Asks::Tackle,
                     "PR links use Pulls::Review rather than Pulls::Agent"
                 );
-                Some(Argv::on_words(
+                Some(Argv::launch(
                     agent,
-                    format!("{TACKLE} {}", link.url()),
-                    Access::Unprompted,
+                    &options,
+                    Some(format!("{TACKLE} {}", link.url())),
                 ))
             }
-            (Pulls::Agent(agent), Readied::Linear(page)) => Some(Argv::on_words(
+            (Pulls::Agent(agent, options), Readied::Linear(page)) => Some(Argv::launch(
                 agent,
-                format!("{TACKLE} {}", page.url()),
-                Access::Unprompted,
+                &options,
+                Some(format!("{TACKLE} {}", page.url())),
             )),
-            (Pulls::Agent(agent), Readied::File { real }) => {
+            (Pulls::Agent(agent, options), Readied::File { real }) => {
                 let words = format!("{TACKLE} {real}");
-                Some(Argv::on_words(agent, words, Access::Unprompted))
+                Some(Argv::launch(agent, &options, Some(words)))
             }
         };
         let argv = match argv.transpose() {
@@ -7657,28 +8171,33 @@ mod tests {
             opens,
         };
 
+        let enter = KeyEvent::from(KeyCode::Enter);
         let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (menu, _) = stays(menu.key(&char('n')));
         assert_eq!(
-            closed(menu.key(&char('n'))),
+            closed(menu.key(&enter)),
             beside_row(vec!["claude".to_owned()])
         );
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
-        assert_eq!(closed(menu.key(&char('n'))), in_worktree(bare("claude")));
+        let (menu, _) = stays(menu.key(&char('n')));
+        assert_eq!(closed(menu.key(&enter)), in_worktree(bare("claude")));
 
         let (menu, _) = stays(opened(worktree_on(Machine::Local), Some('c')));
         let (menu, wants) = stays(menu.key(&KeyEvent::from(KeyCode::Tab)));
         assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
-        assert_eq!(closed(menu.key(&char('n'))), in_worktree(bare("pi")));
+        let (menu, _) = stays(menu.key(&char('n')));
+        assert_eq!(closed(menu.key(&enter)), in_worktree(bare("pi")));
 
         let codex = Picked::ByYou(Harness::Codex);
         let palette = |context: &Context| {
-            closed(Menu::acting(
+            let (menu, _) = stays(Menu::acting(
                 id(),
                 context,
                 Action::NewAgent,
                 codex,
                 Begun::Menu,
-            ))
+            ));
+            closed(menu.key(&enter))
         };
         assert_eq!(palette(&view_row()), beside_row(vec!["codex".to_owned()]));
         assert_eq!(
@@ -7695,7 +8214,13 @@ mod tests {
             let (menu, _) = stays(opened(unsaid, Some(group)));
             closed(menu.key(&char(key)))
         };
-        assert_eq!(opened_by('c', 'n'), beside_row(vec!["claude".to_owned()]));
+        let unsaid = view_context_of(Machine::Local, unshelved_row());
+        let (menu, _) = stays(opened(unsaid, Some('c')));
+        let (menu, _) = stays(menu.key(&char('n')));
+        assert_eq!(
+            closed(menu.key(&KeyEvent::from(KeyCode::Enter))),
+            beside_row(vec!["claude".to_owned()])
+        );
         for (key, placing) in [('s', Placing::Split), ('t', Placing::Tab)] {
             assert_eq!(
                 opened_by('t', key),
@@ -9581,13 +10106,16 @@ mod tests {
     fn the_menu_for_a_pull_request_has_a_key_for_a_worktree_and_one_for_a_review() {
         let menu = InteractiveMenu::pull(id(), view_row(), link(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
                 " r  Review",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -9753,13 +10281,16 @@ mod tests {
         let issue = Work::Link(link.clone());
         let menu = InteractiveMenu::pull(id(), view_row(), issue.clone(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(31, 9, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
             [
                 "─ #2736 ──────── cashubtc/cdk ─",
                 " t  Tackle",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -9784,7 +10315,6 @@ mod tests {
         );
         let tackle = [
             "claude",
-            "--dangerously-skip-permissions",
             "--",
             "Tackle https://github.com/cashubtc/cdk/issues/2736",
         ];
@@ -9797,7 +10327,6 @@ mod tests {
                 Harness::Antigravity,
                 vec![
                     "agy",
-                    "--dangerously-skip-permissions",
                     "-i",
                     "Tackle https://github.com/cashubtc/cdk/issues/2736",
                 ],
@@ -9806,7 +10335,6 @@ mod tests {
                 Harness::Codex,
                 vec![
                     "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
                     "--",
                     "Tackle https://github.com/cashubtc/cdk/issues/2736",
                 ],
@@ -9876,13 +10404,16 @@ mod tests {
             " s  Ship",
             " w  Worktree",
             " \u{ec82} claude  <TAB> another agent",
+            " m  Model: default",
+            " e  Effort: default",
+            " p  Mode: Supervised",
             " /w/cdk/issue-2736 is on",
             " dev-docs, not issue-2736, so",
             " no agent starts there; w",
             " opens it",
             " <ESC> - Close",
         ];
-        let (lines, spots, _) = menu.lines(31, 10, SpinnerFrame::REST);
+        let (lines, spots, _) = menu.lines(31, 14, SpinnerFrame::REST);
         assert_eq!(text(&lines), refused);
         assert_eq!(
             spots.at(Position::new(4, 3)),
@@ -9891,7 +10422,7 @@ mod tests {
 
         let (menu, wants) = stays(menu.key(&char('x')));
         assert_eq!(wants, InteractiveWants::Nothing);
-        assert_eq!(text(&menu.lines(31, 10, SpinnerFrame::REST).0), refused);
+        assert_eq!(text(&menu.lines(31, 14, SpinnerFrame::REST).0), refused);
 
         let (menu, wants) = pulls(menu.key(&char('w')));
         assert_eq!(wants, PullWants::Pull(issue, Wanted::AsItIs));
@@ -9910,13 +10441,16 @@ mod tests {
         };
         let menu = pulled_asks(pulling('r').pulled(Ok(here(ready.clone())), Watched::Shown));
         assert_eq!(
-            text(&menu.lines(31, 12, SpinnerFrame::REST).0),
+            text(&menu.lines(31, 15, SpinnerFrame::REST).0),
             [
                 "─ !2736 ──────── cashubtc/cdk ─",
                 " r  Review",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " /w/cdk/feat is on stacked,",
                 " not the pull request's head",
                 " branch, so no agent starts",
@@ -10018,13 +10552,16 @@ mod tests {
         };
         let menu = InteractiveMenu::pull(id(), view_row(), file(), CLAUDE);
         assert_eq!(
-            text(&menu.lines(38, 9, SpinnerFrame::REST).0),
+            text(&menu.lines(38, 12, SpinnerFrame::REST).0),
             [
                 "─ sync-rework ─ plans/sync-rework.md ─",
                 " t  Tackle",
                 " s  Ship",
                 " w  Worktree",
                 " \u{ec82} claude  <TAB> another agent",
+                " m  Model: default",
+                " e  Effort: default",
+                " p  Mode: Supervised",
                 " <ESC> - Close",
             ]
         );
@@ -10058,7 +10595,6 @@ mod tests {
         );
         let command = [
             "claude",
-            "--dangerously-skip-permissions",
             "--",
             "Tackle /w/cdk/main/docs/plans/sync-rework.md",
         ]
@@ -10073,18 +10609,12 @@ mod tests {
         for (harness, expected) in [
             (
                 Harness::Antigravity,
-                vec![
-                    "agy",
-                    "--dangerously-skip-permissions",
-                    "-i",
-                    "Tackle /w/cdk/main/docs/plans/sync-rework.md",
-                ],
+                vec!["agy", "-i", "Tackle /w/cdk/main/docs/plans/sync-rework.md"],
             ),
             (
                 Harness::Codex,
                 vec![
                     "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
                     "--",
                     "Tackle /w/cdk/main/docs/plans/sync-rework.md",
                 ],
@@ -10435,7 +10965,7 @@ mod tests {
                     dir: main_dir(),
                     number: github::IssueNumber::of(892).unwrap(),
                 },
-                pulls: Pulls::Agent(CLAUDE),
+                pulls: Pulls::Agent(CLAUDE, LaunchOptions::default()),
             }
         );
 
@@ -10720,25 +11250,18 @@ mod tests {
                 Harness::ClaudeCode,
                 vec![
                     "claude",
-                    "--dangerously-skip-permissions",
                     "--",
                     "Tackle https://linear.app/acme/issue/ENG-123",
                 ],
             ),
             (
                 Harness::Antigravity,
-                vec![
-                    "agy",
-                    "--dangerously-skip-permissions",
-                    "-i",
-                    "Tackle https://linear.app/acme/issue/ENG-123",
-                ],
+                vec!["agy", "-i", "Tackle https://linear.app/acme/issue/ENG-123"],
             ),
             (
                 Harness::Codex,
                 vec![
                     "codex",
-                    "--dangerously-bypass-approvals-and-sandbox",
                     "--",
                     "Tackle https://linear.app/acme/issue/ENG-123",
                 ],
@@ -10752,7 +11275,7 @@ mod tests {
                 number: MenuId::of(1),
                 context: Context::of_machine(Machine::Local, Origin::Sidebar),
                 work: work.clone(),
-                pulls: Pulls::Agent(harness),
+                pulls: Pulls::Agent(harness, LaunchOptions::default()),
             };
             let PulledDid::Opening(_, MakingWants::Make { name, agent, .. }) =
                 tackle_menu.pulled(found(), Watched::Shown)
@@ -10907,7 +11430,10 @@ mod tests {
 
         for context in &contexts {
             for action in Action::ALL {
-                if !context.fits(action) || action.shortcut().is_some() {
+                if !context.fits(action)
+                    || action.shortcut().is_some()
+                    || action == Action::NewAgent
+                {
                     continue;
                 }
                 let mut skills_asked = None;
@@ -11246,5 +11772,142 @@ mod tests {
         assert!(alt.contains("Alt m"), "{alt}");
         assert!(alt.contains("Alt 1"), "{alt}");
         assert!(alt.contains("Alt ?"), "{alt}");
+    }
+
+    #[test]
+    fn new_agent_and_pull_choosing_edit_and_remember_launch_options_per_harness() {
+        let enter = KeyEvent::from(KeyCode::Enter);
+        let tab = KeyEvent::from(KeyCode::Tab);
+
+        let (menu, _) = stays(opened(view_row(), Some('c')));
+        let (menu, wants) = stays(menu.key(&char('n')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+
+        let (mut menu, wants) = stays(menu.key(&char('m')));
+        assert_eq!(wants, InteractiveWants::Nothing);
+        assert!(menu.searching());
+        for ch in "opus".chars() {
+            menu = stays(menu.key(&char(ch))).0;
+        }
+        let (menu, wants) = stays(menu.key(&enter));
+        assert_eq!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("opus".to_owned()),
+                    effort: None,
+                    permission_mode: None,
+                }
+            )
+        );
+
+        let (menu, wants) = stays(menu.key(&char('e')));
+        let expected_effort = Effort::next_for_harness(None, Harness::ClaudeCode);
+        assert_eq!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("opus".to_owned()),
+                    effort: expected_effort,
+                    permission_mode: None,
+                }
+            )
+        );
+
+        let (menu, wants) = stays(menu.key(&char('p')));
+        assert_eq!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("opus".to_owned()),
+                    effort: expected_effort,
+                    permission_mode: Some(PermissionMode::AutoAcceptEdits),
+                }
+            )
+        );
+
+        let (menu, wants) = stays(menu.key(&tab));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::Pi));
+        let pi_lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(pi_lines.iter().any(|line| line.contains("Model: default")));
+        assert!(
+            pi_lines
+                .iter()
+                .any(|line| line.contains("Mode: Supervised"))
+        );
+
+        let (menu, _) = stays(menu.key(&tab));
+        let (menu, _) = stays(menu.key(&tab));
+        let (menu, wants) = stays(menu.key(&tab));
+        assert_eq!(wants, InteractiveWants::Keep(Harness::ClaudeCode));
+        let claude_lines = text(&menu.lines(40, 12, SpinnerFrame::REST).0);
+        assert!(claude_lines.iter().any(|line| line.contains("Model: opus")));
+        assert!(
+            claude_lines
+                .iter()
+                .any(|line| line.contains("Mode: Auto-accept edits"))
+        );
+
+        let done = closed(menu.key(&enter));
+        let Done::Open {
+            opens: Opens::Command(argv),
+            ..
+        } = done
+        else {
+            panic!("expected Done::Open with Command, got {done:?}");
+        };
+        assert_eq!(
+            argv.words(),
+            vec![
+                "claude",
+                "--model",
+                "opus",
+                "--effort",
+                expected_effort.unwrap().as_str(),
+                "--permission-mode",
+                "acceptEdits",
+            ]
+        );
+
+        let high: Effort = "high".parse().unwrap();
+        let issue_link = Link::parse("https://github.com/cashubtc/cdk/issues/2736").unwrap();
+        let mut presets = agents::LaunchPresets::default();
+        presets.set(
+            Harness::ClaudeCode,
+            LaunchOptions {
+                model: Some("sonnet".to_owned()),
+                effort: Some(high),
+                permission_mode: Some(PermissionMode::Auto),
+            },
+        );
+        let pull_menu = InteractiveMenu::pull_with_presets(
+            id(),
+            view_row(),
+            Work::Link(issue_link),
+            Harness::ClaudeCode,
+            presets,
+        );
+        let pull_lines = text(&pull_menu.lines(40, 14, SpinnerFrame::REST).0);
+        assert!(pull_lines.iter().any(|line| line.contains("Model: sonnet")));
+        assert!(pull_lines.iter().any(|line| line.contains("Effort: high")));
+        assert!(pull_lines.iter().any(|line| line.contains("Mode: Auto")));
+
+        let (pull_menu, wants) = stays(pull_menu.key(&char('p')));
+        assert_eq!(
+            wants,
+            InteractiveWants::KeepLaunch(
+                Harness::ClaudeCode,
+                LaunchOptions {
+                    model: Some("sonnet".to_owned()),
+                    effort: Some(high),
+                    permission_mode: Some(PermissionMode::FullAccess),
+                }
+            )
+        );
+        let (making, _) = pulls(pull_menu.key(&char('t')));
+        assert!(making.pulling());
     }
 }

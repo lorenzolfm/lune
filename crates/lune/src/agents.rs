@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
 pub use lune_domain::agent::Harness;
+use lune_domain::agent::LaunchOptions;
 use lune_domain::projects::Argv;
 use luned::api;
 use luned::skills::NameRef;
@@ -14,9 +16,14 @@ use crate::state;
 
 const FILE: &str = "agent";
 
+const LAUNCH_FILE: &str = "agent-launch.json";
+
 const FILE_BYTES_MAX: u64 = 64;
 
+const LAUNCH_FILE_BYTES_MAX: u64 = 4096;
+
 const _: () = assert!(FILE_BYTES_MAX >= 16);
+const _: () = assert!(LAUNCH_FILE_BYTES_MAX >= 256);
 
 pub const fn name(harness: Harness) -> &'static str {
     harness.program()
@@ -107,9 +114,39 @@ enum Backing {
     File(StoreFile),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchPresets {
+    claude: LaunchOptions,
+    pi: LaunchOptions,
+    antigravity: LaunchOptions,
+    codex: LaunchOptions,
+}
+
+impl LaunchPresets {
+    #[must_use]
+    pub fn get(&self, harness: Harness) -> LaunchOptions {
+        match harness {
+            Harness::ClaudeCode => self.claude.clone(),
+            Harness::Pi => self.pi.clone(),
+            Harness::Antigravity => self.antigravity.clone(),
+            Harness::Codex => self.codex.clone(),
+        }
+    }
+
+    pub fn set(&mut self, harness: Harness, options: LaunchOptions) {
+        match harness {
+            Harness::ClaudeCode => self.claude = options,
+            Harness::Pi => self.pi = options,
+            Harness::Antigravity => self.antigravity = options,
+            Harness::Codex => self.codex = options,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Kept {
     harness: Harness,
+    launch: BTreeMap<u8, LaunchOptions>,
     backing: Backing,
 }
 
@@ -117,6 +154,7 @@ impl Default for Kept {
     fn default() -> Self {
         Kept {
             harness: Harness::ClaudeCode,
+            launch: BTreeMap::new(),
             backing: Backing::Memory,
         }
     }
@@ -139,12 +177,14 @@ impl Kept {
             let why = format!("{}: {error}", store.path.display());
             let kept = Kept {
                 harness: Harness::ClaudeCode,
+                launch: BTreeMap::new(),
                 backing: Backing::Unready(store),
             };
             return (kept, Some(why));
         }
         let mut kept = Kept {
             harness: Harness::ClaudeCode,
+            launch: BTreeMap::new(),
             backing: Backing::File(store),
         };
         let unread = kept.reload().err();
@@ -153,6 +193,26 @@ impl Kept {
 
     pub fn harness(&self) -> Harness {
         self.harness
+    }
+
+    #[must_use]
+    pub fn launch_options(&self, harness: Harness) -> LaunchOptions {
+        let defaults = luned::agent_defaults::load().for_harness(harness);
+        self.launch
+            .get(&(harness as u8))
+            .cloned()
+            .unwrap_or_default()
+            .with_defaults(&defaults)
+    }
+
+    #[must_use]
+    pub fn launch_presets(&self) -> LaunchPresets {
+        LaunchPresets {
+            claude: self.launch_options(Harness::ClaudeCode),
+            pi: self.launch_options(Harness::Pi),
+            antigravity: self.launch_options(Harness::Antigravity),
+            codex: self.launch_options(Harness::Codex),
+        }
     }
 
     pub fn file(&self) -> Option<&Path> {
@@ -167,6 +227,7 @@ impl Kept {
             return Ok(());
         };
         self.harness = read_file(&store.path)?;
+        self.launch = read_launch_file(&store.dir.join(LAUNCH_FILE)).unwrap_or_default();
         Ok(())
     }
 
@@ -193,11 +254,90 @@ impl Kept {
         self.harness = harness;
         Ok(())
     }
+
+    pub fn keep_launch_options(
+        &mut self,
+        harness: Harness,
+        options: LaunchOptions,
+    ) -> Result<(), String> {
+        options.validate(harness)?;
+        let mut next_map = self.launch.clone();
+        if options.is_empty() {
+            next_map.remove(&(harness as u8));
+        } else {
+            next_map.insert(harness as u8, options);
+        }
+        let store = match &self.backing {
+            Backing::Memory => {
+                self.launch = next_map;
+                return Ok(());
+            }
+            Backing::File(store) | Backing::Unready(store) => store,
+        };
+        let target = store.dir.join(LAUNCH_FILE);
+        let serialized = serialize_launch_map(&next_map)?;
+        let unfinished = store
+            .dir
+            .join(format!("{LAUNCH_FILE}.{}", state::unfinished()));
+        let written = fs::create_dir_all(&store.dir)
+            .and_then(|()| fs::write(&unfinished, serialized))
+            .and_then(|()| fs::rename(&unfinished, &target));
+        if let Err(error) = written {
+            let _ = fs::remove_file(&unfinished);
+            return Err(format!("{}: {error}", target.display()));
+        }
+        self.launch = next_map;
+        Ok(())
+    }
 }
 
 pub fn read_kept(state_folder: &state::Folder) -> Result<Harness, String> {
     let path = state_folder.path(FILE).map_err(|unset| unset.to_string())?;
     read_file(&path)
+}
+
+fn serialize_launch_map(map: &BTreeMap<u8, LaunchOptions>) -> Result<String, String> {
+    let mut named: BTreeMap<&'static str, &LaunchOptions> = BTreeMap::new();
+    for harness in Harness::ALL {
+        if let Some(options) = map.get(&(harness as u8))
+            && !options.is_empty()
+        {
+            named.insert(harness.program(), options);
+        }
+    }
+    serde_json::to_string_pretty(&named)
+        .map_err(|error| format!("launch options did not serialize: {error}"))
+}
+
+fn read_launch_file(path: &Path) -> Result<BTreeMap<u8, LaunchOptions>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(LAUNCH_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let len = u64::try_from(bytes.len()).expect("small bounded file length fits u64");
+    if len > LAUNCH_FILE_BYTES_MAX {
+        return Err(format!(
+            "{}: it holds more than {LAUNCH_FILE_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let parsed: BTreeMap<String, LaunchOptions> =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut result = BTreeMap::new();
+    for (key, options) in parsed {
+        if let Some(harness) = Harness::from_config_key(&key)
+            && options.validate(harness).is_ok()
+        {
+            result.insert(harness as u8, options);
+        }
+    }
+    Ok(result)
 }
 
 fn read_file(path: &Path) -> Result<Harness, String> {
@@ -287,25 +427,21 @@ mod tests {
 
     #[test]
     fn an_agent_is_refused_words_that_no_command_line_holds() {
-        use lune_domain::projects::Access;
+        let defaults = LaunchOptions::default();
         let refused = Err(Line::parse(&"x".repeat(LINE_BYTES_MAX + 1)).unwrap_err());
         let fits = "x".repeat(LINE_BYTES_MAX - "pi -- ".len());
-        let argv = Argv::on_words(Harness::Pi, fits.clone(), Access::Prompted(&[]));
+        let argv = Argv::launch(Harness::Pi, &defaults, Some(fits.clone()));
         let argv = argv.expect("pi and the words fill a command line");
         assert_eq!(
             argv.words(),
             ["pi".to_owned(), "--".to_owned(), fits.clone()]
         );
         assert_eq!(
-            Argv::on_words(Harness::Pi, format!("{fits}x"), Access::Prompted(&[])),
+            Argv::launch(Harness::Pi, &defaults, Some(format!("{fits}x"))),
             refused
         );
         assert_eq!(
-            Argv::on_words(
-                Harness::Pi,
-                "x".repeat(LINE_BYTES_MAX),
-                Access::Prompted(&[])
-            ),
+            Argv::launch(Harness::Pi, &defaults, Some("x".repeat(LINE_BYTES_MAX))),
             refused
         );
         assert_eq!(
@@ -316,6 +452,32 @@ mod tests {
             ),
             refused
         );
+    }
+
+    #[test]
+    fn kept_persists_per_harness_launch_options_across_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(FILE);
+        let (mut kept, unread) = Kept::within(file.clone());
+        assert_eq!(unread, None);
+        let claude_opts = LaunchOptions {
+            model: Some("claude-opus-4-6".to_owned()),
+            effort: Some("high".parse().unwrap()),
+            permission_mode: Some(lune_domain::agent::PermissionMode::AutoAcceptEdits),
+        };
+        let codex_opts = LaunchOptions {
+            model: Some("gpt-5.4".to_owned()),
+            effort: Some("xhigh".parse().unwrap()),
+            permission_mode: Some(lune_domain::agent::PermissionMode::Auto),
+        };
+        kept.keep_launch_options(Harness::ClaudeCode, claude_opts.clone())
+            .unwrap();
+        kept.keep_launch_options(Harness::Codex, codex_opts.clone())
+            .unwrap();
+        let (reloaded, unread) = Kept::within(file);
+        assert_eq!(unread, None);
+        assert_eq!(reloaded.launch_options(Harness::ClaudeCode), claude_opts);
+        assert_eq!(reloaded.launch_options(Harness::Codex), codex_opts);
     }
 
     #[test]
