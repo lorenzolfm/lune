@@ -50,8 +50,6 @@ enum Palette {
     static let accent = adapting(\.accent)
     static let fillAccent = adapting(\.fillAccent)
     static let fillBlue = adapting(\.fillBlue)
-    static let fillRed = adapting(\.fillRed)
-    static let fillMute = adapting(\.fillMute)
     static let border = adapting(\.border)
 
     static func hue(_ hue: MoonlightHue) -> Color {
@@ -102,7 +100,12 @@ extension View {
             .contentShape(Rectangle())
     }
 
-    func controlBorder(cornerRadius: CGFloat, selected: Bool = false) -> some View {
+    func prominentAction() -> some View {
+        buttonStyle(.borderedProminent)
+            .tint(Palette.fillAccent)
+    }
+
+    func controlBorder(cornerRadius: CGFloat, selected: Bool) -> some View {
         overlay {
             RoundedRectangle(cornerRadius: cornerRadius)
                 .strokeBorder(

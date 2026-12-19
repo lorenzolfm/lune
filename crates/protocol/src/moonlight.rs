@@ -104,8 +104,6 @@ pub struct Theme {
     pub mute: Rgb,
     pub fill_accent: Rgb,
     pub fill_blue: Rgb,
-    pub fill_red: Rgb,
-    pub fill_mute: Rgb,
     pub border: Rgb,
 }
 
@@ -188,8 +186,6 @@ pub const DARK: Theme = Theme {
     mute: rgb(0x96, 0x92, 0xb0),
     fill_accent: rgb(0x6d, 0x42, 0xb8),
     fill_blue: rgb(0x28, 0x5c, 0xb8),
-    fill_red: rgb(0xb8, 0x29, 0x4c),
-    fill_mute: rgb(0x5d, 0x59, 0x78),
     border: rgb(0x8c, 0x87, 0xa8),
 };
 
@@ -209,8 +205,6 @@ pub const LIGHT: Theme = Theme {
     mute: rgb(0x5f, 0x5b, 0x7a),
     fill_accent: rgb(0x62, 0x33, 0xa8),
     fill_blue: rgb(0x1b, 0x4f, 0xa8),
-    fill_red: rgb(0xa6, 0x1b, 0x3e),
-    fill_mute: rgb(0x5f, 0x5b, 0x7a),
     border: rgb(0x6d, 0x69, 0x88),
 };
 
@@ -230,8 +224,6 @@ pub const HIGH_CONTRAST_DARK: Theme = Theme {
     mute: rgb(0xae, 0xaa, 0xcb),
     fill_accent: rgb(0x5a, 0x2d, 0xa3),
     fill_blue: rgb(0x18, 0x4b, 0xa3),
-    fill_red: rgb(0x9e, 0x16, 0x38),
-    fill_mute: rgb(0x4d, 0x49, 0x66),
     border: rgb(0x92, 0x8e, 0xb0),
 };
 
@@ -251,8 +243,6 @@ pub const HIGH_CONTRAST_LIGHT: Theme = Theme {
     mute: rgb(0x4b, 0x47, 0x64),
     fill_accent: rgb(0x48, 0x1c, 0x8a),
     fill_blue: rgb(0x0f, 0x39, 0x82),
-    fill_red: rgb(0x85, 0x0d, 0x2b),
-    fill_mute: rgb(0x4b, 0x47, 0x64),
     border: rgb(0x57, 0x53, 0x70),
 };
 
@@ -273,11 +263,6 @@ pub const PEACH: Rgb = DARK.peach;
 pub const MUTE: Rgb = DARK.mute;
 
 pub const ACCENT: Rgb = DARK.accent();
-pub const FILL_ACCENT: Rgb = DARK.fill_accent;
-pub const FILL_BLUE: Rgb = DARK.fill_blue;
-pub const FILL_RED: Rgb = DARK.fill_red;
-pub const FILL_MUTE: Rgb = DARK.fill_mute;
-pub const BORDER: Rgb = DARK.border;
 
 pub const ALL: [Rgb; 13] = DARK.all();
 
@@ -529,8 +514,6 @@ mod tests {
             let fills = [
                 ("FILL_ACCENT", theme.fill_accent),
                 ("FILL_BLUE", theme.fill_blue),
-                ("FILL_RED", theme.fill_red),
-                ("FILL_MUTE", theme.fill_mute),
             ];
             for (fill_name, fill) in fills {
                 let ratio = white.contrast(fill);

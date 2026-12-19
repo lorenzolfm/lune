@@ -201,7 +201,7 @@ extension NewAgentView {
                             .frame(maxWidth: .infinity)
                             .touchTarget()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAction()
                 }
                 Button {
                     dismiss()
@@ -248,7 +248,7 @@ extension NewAgentView {
                         .frame(maxWidth: .infinity)
                         .touchTarget()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .prominentAction()
                     .disabled(!canStart)
                 }
             }

@@ -18,7 +18,7 @@ struct InboxSectionHeader: View {
         AdaptiveRowHeader(alignment: .firstTextBaseline) {
             Text(title)
         } trailing: {
-            StatusPill("\(count)", hue: hue, monospacedDigit: true)
+            StatusPill("\(count)", hue: hue)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title), \(count)")

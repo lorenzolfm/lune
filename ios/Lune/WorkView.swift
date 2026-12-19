@@ -148,8 +148,7 @@ private struct TackleBar: View {
                     .frame(maxWidth: .infinity)
                     .touchTarget()
             }
-            .buttonStyle(.borderedProminent)
-            .tint(Palette.fillAccent)
+            .prominentAction()
             .disabled(selectedCount == 0)
             .padding()
         }
