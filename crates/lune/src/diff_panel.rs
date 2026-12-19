@@ -2791,25 +2791,15 @@ fn draw_compact_comments(
         );
         buffer.set_stringn(body.x, *y, cue.bar, width, bar_style);
         if body.width > 1 {
-            let mut x = body.x + 1;
-            let mut remaining = width.saturating_sub(1);
-            if cue.header_prefix.is_empty() {
-                buffer.set_stringn(x, *y, &comment.header, remaining, header_style);
+            let room = width - 1;
+            let label = comment.header.trim_start();
+            let prefixed = format!(" {}{label}", cue.header_prefix);
+            let header = if prefixed.width() <= room {
+                prefixed.as_str()
             } else {
-                buffer.set_stringn(x, *y, " ", remaining, header_style);
-                x += 1;
-                remaining -= 1;
-                if remaining > 0 {
-                    let prefix_width = cue.header_prefix.width().min(remaining);
-                    buffer.set_stringn(x, *y, cue.header_prefix, remaining, header_style);
-                    x += u16::try_from(prefix_width).unwrap_or(u16::MAX);
-                    remaining -= prefix_width;
-                }
-                if remaining > 0 {
-                    let rest = comment.header.strip_prefix(' ').unwrap_or(&comment.header);
-                    buffer.set_stringn(x, *y, rest, remaining, header_style);
-                }
-            }
+                comment.header.as_str()
+            };
+            buffer.set_stringn(body.x + 1, *y, header, room, header_style);
         }
         *y += 1;
         for line in &comment.wrapped_body {
@@ -4823,6 +4813,43 @@ new mode 100755\n";
             );
             let rendered: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
             assert_eq!(rendered.starts_with('▸'), expect_marker, "{rendered:?}");
+        }
+    }
+
+    #[test]
+    fn focused_comment_drops_its_prefix_before_it_clips_the_location() {
+        let raw = b"diff --git a/src/app.rs b/src/app.rs\n\
+--- a/src/app.rs\n\
++++ b/src/app.rs\n\
+@@ -1,1 +1,2 @@\n\
+ fn run() {}\n\
++fn stop() {}\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 72, 16));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+        for code in [KeyCode::Char('j'), KeyCode::Char('j'), KeyCode::Char('c')] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        assert!(panel.paste("Why"));
+        assert_eq!(
+            panel.key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            DiffPanelAction::None
+        );
+
+        let label = panel.comments().comments()[0].anchor().location_label();
+        let plain = format!("┃ [C1] {label}");
+        let prefixed = format!("┃ ▸ [C1] {label}");
+        let border = 1;
+        let prefixed_width = u16::try_from(prefixed.width()).unwrap() + border;
+        for (width, expected) in [
+            (prefixed_width, &prefixed),
+            (prefixed_width - 1, &plain),
+            (prefixed_width - 2, &plain),
+        ] {
+            panel.resize(Rect::new(0, 0, width, 16));
+            let (_, lines) = render_lines(&mut panel, width, 16);
+            let screen = lines.join("\n");
+            assert!(screen.contains(expected.as_str()), "{width}:\n{screen}");
         }
     }
 
