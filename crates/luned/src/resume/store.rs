@@ -265,7 +265,7 @@ impl ResumeStore {
         record: &ResumeRecord,
         was_working: bool,
     ) -> bool {
-        is_same_pending_record(self.get(terminal), source, record, was_working)
+        is_same_pending(self.get(terminal), source, record, was_working)
     }
 
     #[must_use]
@@ -355,14 +355,24 @@ impl ResumeStore {
             StoreState::Unkept(why) => return Err(why.clone()),
             #[cfg(test)]
             StoreState::Memory(records) => {
-                if is_same_pending(records.get(&terminal), source, &record, was_working) {
+                if is_same_pending(
+                    records.get(&terminal),
+                    source,
+                    record.as_record(),
+                    was_working,
+                ) {
                     return Ok(());
                 }
                 insert_bounded(records, terminal, source, record, was_working);
                 return Ok(());
             }
             StoreState::Kept { records, .. } => {
-                if is_same_pending(records.get(&terminal), source, &record, was_working) {
+                if is_same_pending(
+                    records.get(&terminal),
+                    source,
+                    record.as_record(),
+                    was_working,
+                ) {
                     return Ok(());
                 }
                 let mut next = records.clone();
@@ -474,15 +484,6 @@ impl ResumeStore {
 }
 
 fn is_same_pending(
-    existing: Option<&StoredResume>,
-    source: RecordSource,
-    record: &OwnedResumeRecord,
-    was_working: bool,
-) -> bool {
-    is_same_pending_record(existing, source, record.as_record(), was_working)
-}
-
-fn is_same_pending_record(
     existing: Option<&StoredResume>,
     source: RecordSource,
     candidate: &ResumeRecord,

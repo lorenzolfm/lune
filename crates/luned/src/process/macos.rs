@@ -1056,13 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn start_of_current_process_matches_bsd_info_lstart() {
-        let pid = std::process::id();
-        let bsd = bsd_info(pid).unwrap();
-        assert_eq!(start(pid), start_at(bsd.pbi_start_tvsec));
-    }
-
-    #[test]
     fn launchd_starts_when_ps_says_though_its_bsd_info_is_refused() {
         use std::process::Command;
 

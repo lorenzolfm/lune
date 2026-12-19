@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lune_domain::agent::Harness;
-use lune_domain::projects::PATH_BYTES_MAX;
+use lune_domain::projects::{Cwd, PATH_BYTES_MAX};
 use lune_protocol::said::Said;
 pub use lune_protocol::turn::{SESSION_ID_BYTES_MAX, SessionId};
 use serde_json::Value;
@@ -895,28 +895,14 @@ pub const PROJECT_DIRS_MAX: usize = 4096;
 const _: () = assert!(PROJECT_DIRS_MAX > 0);
 
 #[must_use]
-pub fn claude_project_dir_name(cwd: &str) -> String {
-    cwd.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect()
+pub fn claude_project_dir_name(cwd: &Cwd) -> String {
+    cwd.as_str()
+        .replace(|ch: char| !ch.is_ascii_alphanumeric(), "-")
 }
 
 #[must_use]
-pub fn find_in_expected_dir(projects: &Path, cwd: &str, id: &SessionId) -> Option<PathBuf> {
-    if cwd.is_empty() {
-        return None;
-    }
-    let dir_name = claude_project_dir_name(cwd);
-    let path = projects
-        .join(dir_name)
-        .join(format!("{}.jsonl", id.as_str()));
-    path.is_file().then_some(path)
+pub fn find_in_expected_dir(projects: &Path, cwd: &Cwd, id: &SessionId) -> Option<PathBuf> {
+    find_in(&[projects.join(claude_project_dir_name(cwd))], id)
 }
 
 #[must_use]

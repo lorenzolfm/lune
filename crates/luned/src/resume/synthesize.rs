@@ -10,7 +10,7 @@ use lune_protocol::program_resume::{
 };
 use lune_protocol::said::Said;
 
-use super::config::{BuiltinRule, ConfigState};
+use super::config::{BuiltinRule, ConfigState, TrustRule};
 use super::store::OwnedResumeRecord;
 use super::trust::{extract_kept_args, process_matches_program};
 use crate::agent::Agent;
@@ -35,12 +35,7 @@ pub struct SweepIndex<'a> {
 
 impl<'a> SweepIndex<'a> {
     #[must_use]
-    pub fn build(live_terminals: Vec<LiveTerminal>, agents: &'a [Agent]) -> Self {
-        Self::build_with_parent(live_terminals, agents, process::parent)
-    }
-
-    #[must_use]
-    pub fn build_with_parent(
+    pub fn build(
         live_terminals: Vec<LiveTerminal>,
         agents: &'a [Agent],
         mut parent_lookup: impl FnMut(u32) -> Option<u32>,
@@ -143,43 +138,104 @@ impl<'a> SweepIndex<'a> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct RecordKey {
-    harness: Harness,
-    proc_start: ProcStart,
+struct CachedRecord {
+    meta: ProcessMeta,
     root_pid: u32,
+    placement: ProcessPlacement,
+    harness: Harness,
     session_id: Said,
     cwd: Cwd,
     started_at: Option<SystemTime>,
-    config_generation: u64,
+    rule: Option<TrustRule>,
+    record: OwnedResumeRecord,
 }
 
-impl RecordKey {
-    fn matches(
+impl CachedRecord {
+    fn is_of_process(&self, proc_start: &ProcStart) -> bool {
+        self.record.as_record().proc_start() == proc_start
+    }
+
+    fn is_current(
         &self,
         agent: &Agent,
+        session_id: &Said,
         proc_start: &ProcStart,
         root_pid: u32,
-        session_id: &str,
-        config_generation: u64,
+        rule: Option<&TrustRule>,
     ) -> bool {
-        self.harness == agent.harness
-            && self.proc_start == *proc_start
+        self.is_of_process(proc_start)
             && self.root_pid == root_pid
-            && self.session_id.as_str() == session_id
+            && self.harness == agent.harness
+            && self.session_id == *session_id
             && self.cwd == agent.cwd
             && self.started_at == agent.started_at
-            && self.config_generation == config_generation
+            && self.rule.as_ref() == rule
     }
 }
 
-struct CachedAgent {
-    proc_start: ProcStart,
-    root_pid: u32,
-    meta: ProcessMeta,
-    placement: ProcessPlacement,
-    record_key: RecordKey,
-    record: Option<OwnedResumeRecord>,
+#[derive(Default)]
+struct RecordCache(HashMap<AgentPid, CachedRecord>);
+
+impl RecordCache {
+    fn record_of(
+        &mut self,
+        agent: &Agent,
+        root_pid: u32,
+        config: &ConfigState,
+    ) -> Option<&OwnedResumeRecord> {
+        let builtin = synthesized_builtin(agent.harness)?;
+        let session_id = agent.session_id.as_ref()?;
+        let pid = ProcessPid::new(agent.pid.get())?;
+        let proc_start = ProcStart::parse(process::start(pid.get())?.as_str().to_owned()).ok()?;
+        let rule = config
+            .loaded()
+            .and_then(|loaded| loaded.rules.get(builtin.name()));
+        let is_current = self.0.get(&agent.pid).is_some_and(|cached| {
+            cached.is_current(agent, session_id, &proc_start, root_pid, rule)
+        });
+        if !is_current {
+            let of_process = self
+                .0
+                .remove(&agent.pid)
+                .filter(|cached| cached.is_of_process(&proc_start));
+            let (meta, placement) = match of_process {
+                Some(cached) if cached.root_pid == root_pid => (cached.meta, cached.placement),
+                Some(cached) => (cached.meta, process::placement(pid.get(), root_pid)),
+                None => {
+                    let meta = process::meta(pid.get())?;
+                    if meta.uid != rustix::process::getuid().as_raw() {
+                        return None;
+                    }
+                    (meta, process::placement(pid.get(), root_pid))
+                }
+            };
+            let default_rule = builtin.rule();
+            let record = synthesize_record(
+                agent,
+                session_id,
+                pid,
+                proc_start,
+                &meta,
+                placement,
+                rule.unwrap_or(&default_rule),
+            )?;
+            self.0.insert(
+                agent.pid,
+                CachedRecord {
+                    meta,
+                    root_pid,
+                    placement,
+                    harness: agent.harness,
+                    session_id: session_id.clone(),
+                    cwd: agent.cwd.clone(),
+                    started_at: agent.started_at,
+                    rule: rule.cloned(),
+                    record,
+                },
+            );
+        }
+        self.0.get(&agent.pid).map(|cached| &cached.record)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,10 +257,8 @@ struct ActiveSynthesized {
 
 #[derive(Default)]
 pub struct Synthesizer {
-    cache: HashMap<AgentPid, CachedAgent>,
+    cache: RecordCache,
     active: BTreeMap<TerminalViewId, ActiveSynthesized>,
-    #[cfg(test)]
-    rebuilds: u64,
 }
 
 impl Synthesizer {
@@ -228,24 +282,7 @@ impl Synthesizer {
         })
     }
 
-    pub fn refresh(
-        &mut self,
-        terminals: &[LiveTerminal],
-        agents: &[Agent],
-        config: &ConfigState,
-        now: Instant,
-    ) {
-        let index = SweepIndex::build(terminals.to_vec(), agents);
-        self.refresh_indexed(&index, config, 0, now);
-    }
-
-    pub fn refresh_indexed(
-        &mut self,
-        index: &SweepIndex<'_>,
-        config: &ConfigState,
-        config_generation: u64,
-        now: Instant,
-    ) {
+    pub fn refresh(&mut self, index: &SweepIndex<'_>, config: &ConfigState, now: Instant) {
         let terminals = index.live_terminals();
         assert!(terminals.len() <= VIEWS_MAX);
         let mut live_pids = Vec::new();
@@ -273,27 +310,23 @@ impl Synthesizer {
             else {
                 continue;
             };
-            if self.ensure_record(agent, item.root_pid, config, config_generation) {
-                let record = self
-                    .cache
-                    .get(&agent.pid)
-                    .and_then(|cached| cached.record.as_ref())
-                    .expect("ensure_record returned true only when cached record is Some");
-                live_pids.push(agent.pid);
-                refreshed.insert(item.terminal);
-                match self.active.get_mut(&item.terminal) {
-                    Some(entry) if entry.record == *record => {
-                        entry.phase = ActivePhase::Live;
-                    }
-                    _ => {
-                        self.active.insert(
-                            item.terminal,
-                            ActiveSynthesized {
-                                record: record.clone(),
-                                phase: ActivePhase::Live,
-                            },
-                        );
-                    }
+            let Some(record) = self.cache.record_of(agent, item.root_pid, config) else {
+                continue;
+            };
+            live_pids.push(agent.pid);
+            refreshed.insert(item.terminal);
+            match self.active.get_mut(&item.terminal) {
+                Some(entry) if entry.record == *record => {
+                    entry.phase = ActivePhase::Live;
+                }
+                _ => {
+                    self.active.insert(
+                        item.terminal,
+                        ActiveSynthesized {
+                            record: record.clone(),
+                            phase: ActivePhase::Live,
+                        },
+                    );
                 }
             }
         }
@@ -323,160 +356,42 @@ impl Synthesizer {
             }
         });
 
-        self.cache.retain(|pid, _| live_pids.contains(pid));
+        self.cache.0.retain(|pid, _| live_pids.contains(pid));
         assert!(self.active.len() <= VIEWS_MAX);
     }
 
     pub fn remove(&mut self, terminal: TerminalViewId) {
         self.active.remove(&terminal);
     }
-
-    fn ensure_record(
-        &mut self,
-        agent: &Agent,
-        root_pid: u32,
-        config: &ConfigState,
-        config_generation: u64,
-    ) -> bool {
-        let Some(builtin) = synthesized_builtin(agent.harness) else {
-            return false;
-        };
-        let Some(session_id) = agent.session_id.as_ref() else {
-            return false;
-        };
-        assert_ne!(session_id.as_str(), "");
-        let Some(pid) = ProcessPid::new(agent.pid.get()) else {
-            return false;
-        };
-        let Some(proc_start) = process::start(pid.get())
-            .and_then(|start| ProcStart::parse(start.as_str().to_owned()).ok())
-        else {
-            return false;
-        };
-        if let Some(cached) = self.cache.get_mut(&agent.pid)
-            && cached.proc_start == proc_start
-        {
-            if cached.record_key.matches(
-                agent,
-                &proc_start,
-                root_pid,
-                session_id.as_str(),
-                config_generation,
-            ) {
-                return cached.record.is_some();
-            }
-            if cached.root_pid != root_pid {
-                cached.root_pid = root_pid;
-                cached.placement = process::placement(pid.get(), root_pid);
-            }
-            #[cfg(test)]
-            {
-                self.rebuilds += 1;
-            }
-            cached.record = synthesize_record(
-                agent,
-                builtin,
-                session_id.as_str(),
-                pid,
-                proc_start.clone(),
-                &cached.meta,
-                cached.placement,
-                config,
-            );
-            cached.record_key = RecordKey {
-                harness: agent.harness,
-                proc_start,
-                root_pid,
-                session_id: session_id.clone(),
-                cwd: agent.cwd.clone(),
-                started_at: agent.started_at,
-                config_generation,
-            };
-            return cached.record.is_some();
-        }
-        let Some(meta) = process::meta(pid.get()) else {
-            return false;
-        };
-        if meta.uid != rustix::process::getuid().as_raw() {
-            return false;
-        }
-        let placement = process::placement(pid.get(), root_pid);
-        #[cfg(test)]
-        {
-            self.rebuilds += 1;
-        }
-        let record = synthesize_record(
-            agent,
-            builtin,
-            session_id.as_str(),
-            pid,
-            proc_start.clone(),
-            &meta,
-            placement,
-            config,
-        );
-        let has_record = record.is_some();
-        self.cache.insert(
-            agent.pid,
-            CachedAgent {
-                proc_start: proc_start.clone(),
-                root_pid,
-                meta,
-                placement,
-                record_key: RecordKey {
-                    harness: agent.harness,
-                    proc_start,
-                    root_pid,
-                    session_id: session_id.clone(),
-                    cwd: agent.cwd.clone(),
-                    started_at: agent.started_at,
-                    config_generation,
-                },
-                record,
-            },
-        );
-        has_record
-    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "record synthesis combines process identity, placement, agent metadata, and config"
-)]
 fn synthesize_record(
     agent: &Agent,
-    builtin: BuiltinRule,
-    session_id: &str,
+    session_id: &Said,
     pid: ProcessPid,
     proc_start: ProcStart,
     meta: &ProcessMeta,
     placement: ProcessPlacement,
-    config: &ConfigState,
+    rule: &TrustRule,
 ) -> Option<OwnedResumeRecord> {
-    let default_rule = builtin.rule();
-    let active_rule = config
-        .loaded()
-        .and_then(|loaded| loaded.rules.get(builtin.name()));
-    let rule_program = active_rule.map_or(&default_rule.program, |rule| &rule.program);
     if !process_matches_program(
         &meta.name,
         meta.exe.as_deref(),
         meta.argv.as_ref().map(ProcessArgv::words),
-        rule_program,
+        &rule.program,
         true,
     ) {
         return None;
     }
     let mut words = vec![
-        rule_program.as_str().to_owned(),
+        rule.program.as_str().to_owned(),
         agent.harness.resumes().to_owned(),
-        session_id.to_owned(),
+        session_id.as_str().to_owned(),
     ];
-    let rule_flags = active_rule.map_or(default_rule.flags.as_ref(), |rule| rule.flags.as_ref());
-    if let Some(flags_spec) = rule_flags
+    if let Some(flags_spec) = rule.flags.as_ref()
         && let Some(launch_argv) = meta.argv.as_ref()
     {
-        let kept = extract_kept_args(launch_argv.words(), rule_program, flags_spec).ok()?;
+        let kept = extract_kept_args(launch_argv.words(), &rule.program, flags_spec).ok()?;
         words.extend(kept);
     }
     let argv = ResumeArgv::parse(words).ok()?;
@@ -588,17 +503,6 @@ pub fn primary_agent_among<'a, S: std::hash::BuildHasher>(
     })
 }
 
-pub fn primary_agent_in_terminal<'a, S: std::hash::BuildHasher>(
-    key: TerminalKey,
-    root_pid: u32,
-    front_pid: Option<u32>,
-    agents: &'a [Agent],
-    parent_cache: &mut HashMap<u32, Option<u32>, S>,
-) -> Option<&'a Agent> {
-    let candidates = terminal_agents(key, root_pid, agents, parent_cache);
-    primary_agent_among(root_pid, front_pid, &candidates, parent_cache)
-}
-
 fn is_in_terminal<S: std::hash::BuildHasher>(
     pid: u32,
     root_pid: u32,
@@ -697,8 +601,7 @@ mod tests {
         let config = parse_config_toml("", None, Some(Path::new("/home/u")));
         let exited_at = Instant::now();
         synth.refresh(
-            std::slice::from_ref(&live_terminal),
-            &[],
+            &SweepIndex::build(vec![live_terminal], &[], process::parent),
             &config,
             exited_at,
         );
@@ -711,8 +614,7 @@ mod tests {
 
         let still_in_grace = exited_at + EXIT_GRACE.saturating_sub(Duration::from_millis(1));
         synth.refresh(
-            std::slice::from_ref(&live_terminal),
-            &[],
+            &SweepIndex::build(vec![live_terminal], &[], process::parent),
             &config,
             still_in_grace,
         );
@@ -723,8 +625,7 @@ mod tests {
 
         let after_grace = exited_at + EXIT_GRACE;
         synth.refresh(
-            std::slice::from_ref(&live_terminal),
-            &[],
+            &SweepIndex::build(vec![live_terminal], &[], process::parent),
             &config,
             after_grace,
         );
@@ -777,8 +678,11 @@ mod tests {
         let config = parse_config_toml("", None, Some(Path::new("/home/u")));
         let now = Instant::now();
         synth.refresh(
-            std::slice::from_ref(&live_terminal),
-            std::slice::from_ref(&agent),
+            &SweepIndex::build(
+                vec![live_terminal],
+                std::slice::from_ref(&agent),
+                process::parent,
+            ),
             &config,
             now,
         );
@@ -788,8 +692,11 @@ mod tests {
             "a candidate whose build_record fails must enter grace, not stay live"
         );
         synth.refresh(
-            std::slice::from_ref(&live_terminal),
-            std::slice::from_ref(&agent),
+            &SweepIndex::build(
+                vec![live_terminal],
+                std::slice::from_ref(&agent),
+                process::parent,
+            ),
             &config,
             now + EXIT_GRACE,
         );
@@ -843,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_record_reuses_unchanged_and_invalidates_on_key_changes() {
+    fn a_cached_record_is_reused_until_what_it_is_made_from_changes() {
         let projects = Projects::default();
         let terminal = projects
             .fresh_terminal(&mut || Ok(Id::of(1).unwrap()))
@@ -856,11 +763,12 @@ mod tests {
             .and_then(|exe| Path::new(exe).file_name())
             .and_then(|name| name.to_str())
             .unwrap_or(&meta.name);
-        let toml = format!(
-            "[resume.trust.claude]\ncommand = [\"{}\", \"--resume\", \"*\"]\n",
-            program.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        let config = parse_config_toml(&toml, None, Some(Path::new("/home/u")));
+        let config_of = |program: &str| {
+            let toml =
+                format!("[resume.trust.claude]\ncommand = [\"{program}\", \"--resume\", \"*\"]\n");
+            parse_config_toml(&toml, None, Some(Path::new("/home/u")))
+        };
+        let config = config_of(program);
         let key = TerminalKey {
             id: NonZeroU32::new(1).unwrap(),
             made: OwnMade::from_nanos(0),
@@ -873,80 +781,82 @@ mod tests {
             session_id: Some(Said::new("session-one".to_owned()).unwrap()),
             cwd: Cwd::parse("/tmp").unwrap(),
             status: Statuses::default().decide(&identity),
-            started_at: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            started_at: None,
             name: None,
             entrypoint: None,
             terminal: Some(key),
             transcript: None,
         };
-        let mut live_terminal = LiveTerminal {
-            terminal,
-            key,
-            root_pid: my_pid,
-            front_pid: Some(my_pid),
-            has_osc_7577: false,
-        };
+        let refreshed =
+            |synth: &mut Synthesizer, agent: &Agent, root_pid: u32, config: &ConfigState| {
+                let live_terminal = LiveTerminal {
+                    terminal,
+                    key,
+                    root_pid,
+                    front_pid: Some(my_pid),
+                    has_osc_7577: false,
+                };
+                let index =
+                    SweepIndex::build(vec![live_terminal], std::slice::from_ref(agent), |pid| {
+                        (pid == my_pid).then_some(root_pid)
+                    });
+                synth.refresh(&index, config, Instant::now());
+                match synth.state(terminal).unwrap() {
+                    SynthesizedResume::Live(record) => Some(record.as_record().clone()),
+                    SynthesizedResume::Grace(_) => None,
+                }
+            };
         let mut synth = Synthesizer::default();
-        let now = Instant::now();
 
-        let index = SweepIndex::build_with_parent(
-            vec![live_terminal],
-            std::slice::from_ref(&agent),
-            |_| None,
+        let first = refreshed(&mut synth, &agent, my_pid, &config).unwrap();
+        assert_eq!(first.argv().words()[2], "session-one");
+        assert_eq!(first.placement(), ProcessPlacement::Root);
+        assert_eq!(
+            refreshed(&mut synth, &agent, my_pid, &config),
+            Some(first),
+            "a rebuilt record would be reported anew, as the agent says no start"
         );
-        synth.refresh_indexed(&index, &config, 0, now);
-        assert_eq!(synth.rebuilds, 1);
-        let first = synth.get(terminal).unwrap().clone();
-        assert_eq!(first.as_record().argv().words()[2], "session-one");
-
-        synth.refresh_indexed(&index, &config, 0, now + Duration::from_secs(2));
-        assert_eq!(synth.rebuilds, 1);
-        assert_eq!(synth.get(terminal), Some(&first));
 
         agent.session_id = Some(Said::new("session-two".to_owned()).unwrap());
-        let index = SweepIndex::build_with_parent(
-            vec![live_terminal],
-            std::slice::from_ref(&agent),
-            |_| None,
-        );
-        synth.refresh_indexed(&index, &config, 0, now + Duration::from_secs(4));
-        assert_eq!(synth.rebuilds, 2);
-        assert_eq!(
-            synth.get(terminal).unwrap().as_record().argv().words()[2],
-            "session-two"
-        );
+        let moved_session = refreshed(&mut synth, &agent, my_pid, &config).unwrap();
+        assert_eq!(moved_session.argv().words()[2], "session-two");
 
         agent.cwd = Cwd::parse("/var/tmp").unwrap();
-        let index = SweepIndex::build_with_parent(
-            vec![live_terminal],
-            std::slice::from_ref(&agent),
-            |_| None,
-        );
-        synth.refresh_indexed(&index, &config, 0, now + Duration::from_secs(6));
-        assert_eq!(synth.rebuilds, 3);
+        let moved_folder = refreshed(&mut synth, &agent, my_pid, &config).unwrap();
         assert_eq!(
-            synth.get(terminal).unwrap().as_record().cwd(),
+            moved_folder.cwd(),
             Some(&ResumeCwdSource::Explicit(
                 ResumeCwd::parse("/var/tmp").unwrap()
             ))
         );
 
-        live_terminal.root_pid = my_pid.saturating_add(1);
-        let index = SweepIndex::build_with_parent(
-            vec![live_terminal],
-            std::slice::from_ref(&agent),
-            |pid| (pid == my_pid).then_some(live_terminal.root_pid),
+        agent.started_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let started = refreshed(&mut synth, &agent, my_pid, &config).unwrap();
+        assert_eq!(
+            started.reported_at(),
+            ReportedAt::from_parts(1_700_000_000, 0).unwrap()
         );
-        synth.refresh_indexed(&index, &config, 0, now + Duration::from_secs(8));
-        assert_eq!(synth.rebuilds, 4);
 
-        synth.refresh_indexed(&index, &config, 1, now + Duration::from_secs(10));
-        assert_eq!(synth.rebuilds, 5);
+        let other_root = my_pid.saturating_add(1);
+        let rerooted = refreshed(&mut synth, &agent, other_root, &config).unwrap();
+        assert_eq!(rerooted.placement(), ProcessPlacement::Wrapped);
 
-        synth.cache.get_mut(&agent_pid).unwrap().proc_start =
-            ProcStart::parse("stale-start".to_owned()).unwrap();
-        synth.refresh_indexed(&index, &config, 1, now + Duration::from_secs(12));
-        assert_eq!(synth.rebuilds, 6);
+        let stale = sample_record(my_pid);
+        synth.cache.0.get_mut(&agent_pid).unwrap().record = stale.clone();
+        let restarted = refreshed(&mut synth, &agent, other_root, &config).unwrap();
+        assert_ne!(restarted.proc_start(), stale.as_record().proc_start());
+
+        assert_eq!(
+            refreshed(
+                &mut synth,
+                &agent,
+                other_root,
+                &config_of("not-this-program")
+            ),
+            None,
+            "a reloaded rule that no longer matches leaves no live record"
+        );
+        assert!(synth.cache.0.is_empty());
     }
 
     #[test]
@@ -1020,7 +930,7 @@ mod tests {
             (400, Some(1)),
         ]);
         let mut counts: HashMap<u32, usize> = HashMap::new();
-        let mut index = SweepIndex::build_with_parent(live_terminals.clone(), &agents, |pid| {
+        let mut index = SweepIndex::build(live_terminals.clone(), &agents, |pid| {
             *counts.entry(pid).or_insert(0) += 1;
             parents.get(&pid).copied().flatten()
         });
@@ -1041,19 +951,9 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
 
-            let expected_primary = primary_agent_in_terminal(
-                item.key,
-                item.root_pid,
-                item.front_pid,
-                &agents,
-                &mut legacy_cache,
-            )
-            .map(|agent| agent.pid);
             let (candidates, cache) = index.agents_and_parent_cache(item.terminal);
-            let actual_primary =
-                primary_agent_among(item.root_pid, item.front_pid, candidates, cache)
-                    .map(|agent| agent.pid);
-            assert_eq!(actual_primary, expected_primary);
+            let primary = primary_agent_among(item.root_pid, item.front_pid, candidates, cache);
+            assert_eq!(primary.map(|agent| agent.pid.get()), item.front_pid);
         }
     }
 }
