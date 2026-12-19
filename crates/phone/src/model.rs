@@ -3173,6 +3173,7 @@ mod tests {
                     seconds: last_pass_main,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };
@@ -3187,6 +3188,7 @@ mod tests {
                     seconds: last_pass_lune,
                     nanos: 0,
                 }),
+                ..api::OrchestratorStatus::default()
             }),
             ..api::Terminal::default()
         };

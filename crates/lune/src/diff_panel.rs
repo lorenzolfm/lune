@@ -3282,7 +3282,7 @@ fn draw_code_row(
             Style::new().fg(moonlight::MUTE).bg(style.background),
         ));
     }
-    let line = Line::from(spans);
+    let line = moonlight::line_on(Line::from(spans), style.background);
     buffer.set_line(area.x, area.y, &line, area.width);
 }
 
@@ -4513,7 +4513,7 @@ new mode 100755\n";
         );
         assert_eq!(
             buf[(width - 1, u16::try_from(unicode_row).unwrap())].fg,
-            moonlight::MUTE
+            moonlight::readable_on(moonlight::MUTE, ADDED_BACKGROUND)
         );
     }
 
@@ -4824,6 +4824,50 @@ new mode 100755\n";
             let rendered: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
             assert_eq!(rendered.starts_with('▸'), expect_marker, "{rendered:?}");
         }
+    }
+
+    #[test]
+    fn code_rows_and_overflow_ellipses_maintain_readable_contrast_across_themes() {
+        let raw = b"diff --git a/src/sample.rs b/src/sample.rs\n\
+--- a/src/sample.rs\n\
++++ a/src/sample.rs\n\
+@@ -1,3 +1,3 @@\n\
+ fn context_line_that_is_long_enough_to_overflow_narrow_panel() {\n\
+-    let removed_line_that_is_long_enough_to_overflow_narrow_panel = 1;\n\
++    let added_line_that_is_long_enough_to_overflow_narrow_panel = 2;\n\
+ }\n";
+        let mut panel = DiffPanel::loading(said("feat"));
+        panel.resize(Rect::new(0, 0, 36, 14));
+        assert!(panel.loaded(Ok(loaded_from(raw)), NonZeroU64::new(1).unwrap()));
+
+        let (unselected_buf, _) = render_lines(&mut panel, 36, 14);
+        assert!(
+            unselected_buf
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…" && cell.bg == ADDED_BACKGROUND),
+            "added row should render overflow ellipsis"
+        );
+        moonlight::assert_buffer_contrast(&unselected_buf, "diff panel unselected rows");
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('v'),
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+        ] {
+            assert_eq!(panel.key(&key(code)), DiffPanelAction::None);
+        }
+        let (selected_buf, _) = render_lines(&mut panel, 36, 14);
+        assert!(
+            selected_buf
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…" && cell.bg == SELECT_BACKGROUND),
+            "selected row should render overflow ellipsis"
+        );
+        moonlight::assert_buffer_contrast(&selected_buf, "diff panel selected rows");
     }
 
     fn make_anchor(

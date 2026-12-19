@@ -89,6 +89,7 @@ pub enum Kind {
     AckPosted,
     IssueFiled,
     OrchestratorNote,
+    OrchestratorEnded,
     NeedsYou,
     NeedsYouDone,
     RestartResumed,
@@ -96,7 +97,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 28] = [
+    pub const ALL: [Kind; 29] = [
         Kind::FlowStarted,
         Kind::FlowNotStarted,
         Kind::StepStarted,
@@ -121,6 +122,7 @@ impl Kind {
         Kind::AckPosted,
         Kind::IssueFiled,
         Kind::OrchestratorNote,
+        Kind::OrchestratorEnded,
         Kind::NeedsYou,
         Kind::NeedsYouDone,
         Kind::RestartResumed,
@@ -154,6 +156,7 @@ impl Kind {
             Kind::AckPosted => "ack_posted",
             Kind::IssueFiled => "issue_filed",
             Kind::OrchestratorNote => "orchestrator_note",
+            Kind::OrchestratorEnded => "orchestrator_ended",
             Kind::NeedsYou => "needs_you",
             Kind::NeedsYouDone => "needs_you_done",
             Kind::RestartResumed => "restart_resumed",

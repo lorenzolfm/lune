@@ -2771,19 +2771,22 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
                 let room = width.saturating_sub(lead.width() + stats.width() + 1);
                 let shown = sidebar::cut(name, room);
                 let pad = width.saturating_sub(lead.width() + shown.width() + stats.width());
-                let line = Line::from(vec![
-                    Span::styled(lead, Style::new().fg(moonlight::MUTE).bg(bg)),
-                    Span::styled(shown, Style::new().fg(moonlight::BLUE).bg(bg)),
-                    Span::styled(" ".repeat(pad), Style::new().bg(bg)),
-                    Span::styled(
-                        format!(" +{added}"),
-                        Style::new().fg(moonlight::GREEN).bg(bg),
-                    ),
-                    Span::styled(
-                        format!(" -{deleted}"),
-                        Style::new().fg(moonlight::RED).bg(bg),
-                    ),
-                ]);
+                let line = moonlight::line_on(
+                    Line::from(vec![
+                        Span::styled(lead, Style::new().fg(moonlight::MUTE).bg(bg)),
+                        Span::styled(shown, Style::new().fg(moonlight::BLUE).bg(bg)),
+                        Span::styled(" ".repeat(pad), Style::new().bg(bg)),
+                        Span::styled(
+                            format!(" +{added}"),
+                            Style::new().fg(moonlight::GREEN).bg(bg),
+                        ),
+                        Span::styled(
+                            format!(" -{deleted}"),
+                            Style::new().fg(moonlight::RED).bg(bg),
+                        ),
+                    ]),
+                    bg,
+                );
                 buffer.set_line(area.x, y, &line, area.width);
             }
             TreeNode::File {
@@ -2815,19 +2818,22 @@ fn draw_tree(buffer: &mut Buffer, area: Rect, viewer: &Viewer, scroll: usize, fo
                 } else {
                     moonlight::TEXT
                 };
-                let line = Line::from(vec![
-                    Span::styled(lead, Style::new().fg(badge_color).bg(bg)),
-                    Span::styled(shown, Style::new().fg(name_fg).bg(bg)),
-                    Span::styled(" ".repeat(pad), Style::new().bg(bg)),
-                    Span::styled(
-                        format!(" +{added}"),
-                        Style::new().fg(moonlight::GREEN).bg(bg),
-                    ),
-                    Span::styled(
-                        format!(" -{deleted}"),
-                        Style::new().fg(moonlight::RED).bg(bg),
-                    ),
-                ]);
+                let line = moonlight::line_on(
+                    Line::from(vec![
+                        Span::styled(lead, Style::new().fg(badge_color).bg(bg)),
+                        Span::styled(shown, Style::new().fg(name_fg).bg(bg)),
+                        Span::styled(" ".repeat(pad), Style::new().bg(bg)),
+                        Span::styled(
+                            format!(" +{added}"),
+                            Style::new().fg(moonlight::GREEN).bg(bg),
+                        ),
+                        Span::styled(
+                            format!(" -{deleted}"),
+                            Style::new().fg(moonlight::RED).bg(bg),
+                        ),
+                    ]),
+                    bg,
+                );
                 buffer.set_line(area.x, y, &line, area.width);
             }
         }
@@ -3214,8 +3220,9 @@ fn draw_unified_single_row(
         return;
     };
     let row_mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
-    let show_mark = area.width >= 10;
-    let prefix_width = u16::from(show_mark) + LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
+    let show_mark = area.width >= 10 && row_mark.is_active();
+    let old_cols = usize::from(LINE_NUMBER_COLS.saturating_sub(u16::from(show_mark)));
+    let prefix_width = LINE_NUMBER_COLS + 1 + LINE_NUMBER_COLS + 3;
     let (old_text, new_text, marker, marker_fg, base_bg, emphasis_bg, text, syntax, emphasis) =
         match row {
             UnifiedRow::FileHeader { file } => {
@@ -3267,7 +3274,7 @@ fn draw_unified_single_row(
                 let patch = viewer.patch();
                 let line = at.get(patch);
                 (
-                    format_line_number(*old_line),
+                    format_line_number_cols(*old_line, old_cols),
                     format_line_number(*new_line),
                     " ",
                     moonlight::MUTE,
@@ -3282,7 +3289,7 @@ fn draw_unified_single_row(
                 let patch = viewer.patch();
                 let line = at.get(patch);
                 (
-                    format_line_number(*old_line),
+                    format_line_number_cols(*old_line, old_cols),
                     blank_line_number(),
                     "-",
                     moonlight::RED,
@@ -3297,7 +3304,7 @@ fn draw_unified_single_row(
                 let patch = viewer.patch();
                 let line = at.get(patch);
                 (
-                    blank_line_number(),
+                    " ".repeat(old_cols),
                     format_line_number(*new_line),
                     "+",
                     moonlight::GREEN,
@@ -3319,15 +3326,13 @@ fn draw_unified_single_row(
     }
     let mut gutter_spans = Vec::with_capacity(7);
     if show_mark {
-        let mark_style = if row_mark.is_active() {
+        gutter_spans.push(Span::styled(
+            row_mark.glyph(),
             Style::new()
                 .fg(ACCENT)
                 .bg(base_bg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(moonlight::MUTE).bg(base_bg)
-        };
-        gutter_spans.push(Span::styled(row_mark.glyph(), mark_style));
+                .add_modifier(Modifier::BOLD),
+        ));
     }
     gutter_spans.extend([
         Span::styled(old_text, Style::new().fg(moonlight::MUTE).bg(base_bg)),
@@ -3343,7 +3348,7 @@ fn draw_unified_single_row(
         ),
         Span::styled(" ", Style::new().bg(base_bg)),
     ]);
-    let gutter = Line::from(gutter_spans);
+    let gutter = moonlight::line_on(Line::from(gutter_spans), base_bg);
     buffer.set_line(area.x, y, &gutter, area.width.min(prefix_width));
     if area.width <= prefix_width {
         return;
@@ -3751,7 +3756,7 @@ fn draw_line_number_and_bg(
     let mark = crate::indicators::DiffRowMark::of(is_cursor, is_selected);
     let show_mark = code_rect.width >= 10 && mark.is_active();
     if let Some(number) = line_number {
-        let mut style = Style::new().fg(number_fg).bg(base_bg);
+        let mut style = moonlight::on(number_fg, base_bg);
         if is_cursor {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -3763,10 +3768,7 @@ fn draw_line_number_and_bg(
                 code_rect.y,
                 mark.glyph(),
                 1,
-                Style::new()
-                    .fg(ACCENT)
-                    .bg(base_bg)
-                    .add_modifier(Modifier::BOLD),
+                moonlight::on(ACCENT, base_bg).add_modifier(Modifier::BOLD),
             );
             buffer.set_stringn(number_x + 1, code_rect.y, &number_text, number_cols, style);
         } else {
@@ -3785,10 +3787,7 @@ fn draw_line_number_and_bg(
             code_rect.y,
             mark.glyph(),
             1,
-            Style::new()
-                .fg(ACCENT)
-                .bg(base_bg)
-                .add_modifier(Modifier::BOLD),
+            moonlight::on(ACCENT, base_bg).add_modifier(Modifier::BOLD),
         );
     }
 }
@@ -4089,6 +4088,7 @@ fn draw_styled_code(
     let mut column = 0usize;
     let mut syntax_index = 0usize;
     let mut emphasis_index = 0usize;
+    let mut cached_fg: Option<(Color, Color, Color)> = None;
 
     for (byte_index, ch) in text.char_indices() {
         let (display, char_width) = if ch == '\t' {
@@ -4108,7 +4108,7 @@ fn draw_styled_code(
                     rect.x + tail,
                     rect.y,
                     "…",
-                    Style::new().fg(moonlight::MUTE).bg(base_bg),
+                    moonlight::on(moonlight::MUTE, base_bg),
                 );
             }
             break;
@@ -4137,13 +4137,29 @@ fn draw_styled_code(
         } else {
             base_bg
         };
-        let fg = role_color(role);
+        let raw_fg = if in_search {
+            moonlight::YELLOW
+        } else {
+            role_color(role)
+        };
+        let fg = match cached_fg {
+            Some((cached_raw, cached_ground, resolved))
+                if cached_raw == raw_fg && cached_ground == bg =>
+            {
+                resolved
+            }
+            _ => {
+                let resolved = moonlight::readable_on(raw_fg, bg);
+                cached_fg = Some((raw_fg, bg, resolved));
+                resolved
+            }
+        };
         let mut style = Style::new().fg(fg).bg(bg);
         if in_emphasis {
             style = style.add_modifier(Modifier::UNDERLINED);
         }
         if in_search {
-            style = style.fg(moonlight::YELLOW).add_modifier(Modifier::BOLD);
+            style = style.add_modifier(Modifier::BOLD);
         }
         let x_offset = u16::try_from(column).expect("code column fits u16");
         let x = rect.x + x_offset;
@@ -6215,5 +6231,158 @@ diff --git a/src/lib.rs b/src/lib.rs
             None,
         );
         assert_ne!(tight_buf[(tight_cols.old_number_x, 0)].symbol(), "▸");
+    }
+
+    #[test]
+    fn unified_and_split_diffs_maintain_readable_contrast_across_themes() {
+        let patch = "\
+diff --git a/src/sample.rs b/src/sample.rs
+--- a/src/sample.rs
++++ b/src/sample.rs
+@@ -1,4 +1,4 @@
+ pub fn keep_context(input: String) -> Option<usize> { let s = \"日本語日本語日本語日本語日本語日本語\"; Some(input.len() + s.len()) }
+-    let old_val: u32 = 1; // old comment 日本語日本語日本語日本語日本語日本語
++    pub const NEW_VAL: String = String::new(); // new comment 日本語日本語日本語日本語日本語日本語
+ }
+";
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(patch)), rev(1)));
+
+        let split_area = Rect::new(0, 0, 110, 12);
+        let mut split_buf = Buffer::empty(split_area);
+        pane.draw(&mut split_buf, split_area, true, None);
+        for key in [
+            KeyCode::Char('j'),
+            KeyCode::Char('j'),
+            KeyCode::Char('v'),
+            KeyCode::Char('j'),
+        ] {
+            pane.key(&KeyEvent::from(key));
+        }
+        let mut split_selected = Buffer::empty(split_area);
+        pane.draw(&mut split_selected, split_area, true, None);
+        assert!(
+            split_selected
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…"),
+            "split diff should render overflow ellipsis"
+        );
+        assert!(
+            split_selected
+                .content()
+                .iter()
+                .any(|cell| cell.bg == moonlight::SELECTED),
+            "split diff should render selected rows"
+        );
+        assert!(
+            split_selected
+                .content()
+                .iter()
+                .any(|cell| cell.bg == ADD_EMPH_BG),
+            "split diff should render added emphasis spans"
+        );
+        assert!(
+            split_selected
+                .content()
+                .iter()
+                .any(|cell| cell.bg == DEL_EMPH_BG),
+            "split diff should render deleted emphasis spans"
+        );
+        moonlight::assert_buffer_contrast(&split_buf, "review split diff");
+        moonlight::assert_buffer_contrast(&split_selected, "review split diff selected");
+
+        pane.key(&KeyEvent::from(KeyCode::Esc));
+        for ch in "/comment".chars() {
+            pane.key(&KeyEvent::from(KeyCode::Char(ch)));
+        }
+        let mut split_search = Buffer::empty(split_area);
+        pane.draw(&mut split_search, split_area, true, None);
+        assert!(
+            split_search
+                .content()
+                .iter()
+                .any(|cell| cell.bg == SEARCH_BG),
+            "split diff should render search highlight"
+        );
+        moonlight::assert_buffer_contrast(&split_search, "review split diff search");
+        pane.key(&KeyEvent::from(KeyCode::Esc));
+
+        let unified_area = Rect::new(0, 0, 56, 12);
+        let mut unified_buf = Buffer::empty(unified_area);
+        pane.draw(&mut unified_buf, unified_area, true, None);
+        moonlight::assert_buffer_contrast(&unified_buf, "review unified diff");
+
+        for key in [KeyCode::Char('v'), KeyCode::Char('j'), KeyCode::Char('j')] {
+            pane.key(&KeyEvent::from(key));
+        }
+        let mut unified_selected = Buffer::empty(unified_area);
+        pane.draw(&mut unified_selected, unified_area, true, None);
+        assert!(
+            unified_selected
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "…"),
+            "unified diff should render overflow ellipsis"
+        );
+        assert!(
+            unified_selected
+                .content()
+                .iter()
+                .any(|cell| cell.bg == moonlight::SELECTED),
+            "unified diff should render selected rows"
+        );
+        moonlight::assert_buffer_contrast(&unified_selected, "review unified diff selected");
+    }
+
+    #[test]
+    fn active_file_tree_rows_maintain_readable_contrast_across_themes() {
+        let mut pane = ReviewPane::loading();
+        assert!(pane.loaded(Ok(loaded_diff(SAMPLE)), rev(1)));
+
+        let area = Rect::new(0, 0, 110, 12);
+        pane.draw(&mut Buffer::empty(area), area, true, None);
+        pane.key(&KeyEvent::from(KeyCode::Tab));
+
+        let mut dir_buf = Buffer::empty(area);
+        pane.draw(&mut dir_buf, area, true, None);
+        assert!(
+            dir_buf.content().iter().any(|cell| cell.symbol() == "▾"
+                && cell.bg == moonlight::LIFTED
+                && cell.fg == moonlight::TEXT),
+            "active directory chevron should promote to TEXT on LIFTED"
+        );
+        moonlight::assert_buffer_contrast(&dir_buf, "review active dir tree row");
+
+        pane.key(&KeyEvent::from(KeyCode::Enter));
+        let mut folded_buf = Buffer::empty(area);
+        pane.draw(&mut folded_buf, area, true, None);
+        assert!(
+            folded_buf.content().iter().any(|cell| cell.symbol() == "▸"
+                && cell.bg == moonlight::LIFTED
+                && cell.fg == moonlight::TEXT),
+            "active folded directory chevron should promote to TEXT on LIFTED"
+        );
+        moonlight::assert_buffer_contrast(&folded_buf, "review active folded dir tree row");
+
+        pane.key(&KeyEvent::from(KeyCode::Enter));
+        pane.key(&KeyEvent::from(KeyCode::Char('j')));
+        pane.key(&KeyEvent::from(KeyCode::Char('m')));
+        let mut viewed_buf = Buffer::empty(area);
+        pane.draw(&mut viewed_buf, area, true, None);
+        assert!(
+            viewed_buf
+                .content()
+                .iter()
+                .any(|cell| cell.symbol() == "✓" && cell.bg == moonlight::LIFTED),
+            "active viewed file should show check badge on LIFTED"
+        );
+        assert!(
+            viewed_buf.content().iter().any(|cell| cell.symbol() == "l"
+                && cell.bg == moonlight::LIFTED
+                && cell.fg == moonlight::TEXT),
+            "active viewed filename should promote to TEXT on LIFTED"
+        );
+        moonlight::assert_buffer_contrast(&viewed_buf, "review active viewed file tree row");
     }
 }
