@@ -1122,6 +1122,7 @@ fn build_view(
         Some(
             LiveMark::Idle
             | LiveMark::Sleeping
+            | LiveMark::Ended
             | LiveMark::Busy
             | LiveMark::Error
             | LiveMark::Shell

@@ -17,6 +17,7 @@ use lune_domain::reviews::{
 };
 use lune_protocol::github::{GitHubPullPage, PullPage, WorkNumber};
 use lune_protocol::status::RefusalScope;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::Builder as TempFileBuilder;
@@ -1763,23 +1764,18 @@ fn fetch_live_head_while(
     Some(GitOid::parse(&parsed.head_ref_oid).map_err(|why| format!("gh pr view headRefOid: {why}")))
 }
 
-fn submit_review_file(
-    page: &GitHubPullPage,
+fn submit_post_file<T: DeserializeOwned>(
+    endpoint: &str,
     dir: Option<&Dir>,
     payload_path: &Path,
-) -> Result<RawCreatedReview, Unposted> {
-    let endpoint = format!(
-        "repos/{}/{}/pulls/{}/reviews",
-        page.repository().owner(),
-        page.repository().name(),
-        page.number().get()
-    );
+    response_kind: &str,
+) -> Result<T, Unposted> {
     let mut gh = gh_command(dir);
     gh.args([
         "api",
         "--hostname",
         GH_HOSTNAME,
-        &endpoint,
+        endpoint,
         "--method",
         "POST",
         "--input",
@@ -1819,9 +1815,23 @@ fn submit_review_file(
     };
     serde_json::from_slice(&stdout).map_err(|error| {
         Unposted::InDoubt(format!(
-            "gh api returned unreadable review response: {error}"
+            "gh api returned unreadable {response_kind} response: {error}"
         ))
     })
+}
+
+fn submit_review_file(
+    page: &GitHubPullPage,
+    dir: Option<&Dir>,
+    payload_path: &Path,
+) -> Result<RawCreatedReview, Unposted> {
+    let endpoint = format!(
+        "repos/{}/{}/pulls/{}/reviews",
+        page.repository().owner(),
+        page.repository().name(),
+        page.number().get()
+    );
+    submit_post_file(&endpoint, dir, payload_path, "review")
 }
 
 fn submit_reply_file(
@@ -1836,54 +1846,7 @@ fn submit_reply_file(
         page.repository().name(),
         page.number().get()
     );
-    let mut gh = gh_command(dir);
-    gh.args([
-        "api",
-        "--hostname",
-        GH_HOSTNAME,
-        &endpoint,
-        "--method",
-        "POST",
-        "--input",
-    ])
-    .arg(payload_path);
-    let ran = program::run(&mut gh, GH).map_err(|error| {
-        let why = unrun("gh", &gh, &error);
-        match error.kind() {
-            io::ErrorKind::NotFound => Unposted::Refused(why),
-            _ => Unposted::InDoubt(why),
-        }
-    })?;
-    let stdout = match ran {
-        Ran::Stuck => {
-            return Err(Unposted::InDoubt(
-                "gh api did not answer in time".to_owned(),
-            ));
-        }
-        Ran::Ended { status, stdout, .. } if status.success() => stdout,
-        Ran::Ended {
-            status,
-            stdout,
-            stderr,
-        } => {
-            let why = gh_error_detail(GhOutput {
-                stdout: &stdout,
-                stderr: &stderr,
-                status,
-            });
-            let said = format!("gh api: {why}");
-            return Err(if posted_none(&stderr, status) {
-                Unposted::Refused(said)
-            } else {
-                Unposted::InDoubt(said)
-            });
-        }
-    };
-    serde_json::from_slice(&stdout).map_err(|error| {
-        Unposted::InDoubt(format!(
-            "gh api returned unreadable reply response: {error}"
-        ))
-    })
+    submit_post_file(&endpoint, dir, payload_path, "reply")
 }
 
 fn fetch_review_comments(
@@ -2863,6 +2826,32 @@ mod tests {
         assert!(
             matches!(refused, Err(Unposted::Refused(ref why)) if why.contains("own pull request")),
             "expected own-PR refusal, got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn submit_post_file_refuses_when_dir_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-dir");
+        let missing_dir = Dir::parse(missing.to_str().unwrap()).unwrap();
+        let payload_path = tmp.path().join("payload.json");
+        fs::write(&payload_path, "{}").unwrap();
+        let page = sample_page();
+
+        let Err(review_err) = submit_review_file(&page, Some(&missing_dir), &payload_path) else {
+            panic!("expected missing-dir refusal for review submission");
+        };
+        assert!(
+            matches!(review_err, Unposted::Refused(ref why) if why.contains("is gone")),
+            "expected missing-dir refusal for review submission, got {review_err:?}"
+        );
+
+        let Err(reply_err) = submit_reply_file(&page, Some(&missing_dir), 7, &payload_path) else {
+            panic!("expected missing-dir refusal for reply submission");
+        };
+        assert!(
+            matches!(reply_err, Unposted::Refused(ref why) if why.contains("is gone")),
+            "expected missing-dir refusal for reply submission, got {reply_err:?}"
         );
     }
 }

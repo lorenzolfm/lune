@@ -1850,7 +1850,10 @@ impl Daemon for Host {
         } = request.into_inner();
         let parsed_target =
             orchestrators::Target::of_api(target.clone()).map_err(InvalidRequest::new)?;
-        let parsed_harness = Harness::said(harness).map_err(InvalidRequest::new)?;
+        let parsed_harness = harness
+            .map(|harness| Harness::said(Some(harness)))
+            .transpose()
+            .map_err(InvalidRequest::new)?;
         if let Some(mut daemon) = self.bridged_unsent(on).await? {
             return daemon
                 .start_orchestrator(StartOrchestratorRequest {

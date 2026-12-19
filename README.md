@@ -93,8 +93,11 @@ and on the others you watch, and what the agent in each terminal is doing.
   from this machine and every other one reached.
 - **Orchestrators**: `lune orchestrate <project>` and `lune orchestrate --main`
   start agents that keep projects shipping, paced by luned, and taught by the
-  `lune-orchestrator` skill. They note each pass with `lune journal note`, and
-  ask you for what only you can do with `lune needs "<what>" --do "<action>"`:
+  `lune-orchestrator` skill. A pass that comes due wakes one that sleeps. When
+  one ends, lune says so once and waits for you to start it again: press
+  `Enter` on its row, or run the same command. They note each pass with
+  `lune journal note`, and ask you for what only you can do with
+  `lune needs "<what>" --do "<action>"`:
   said aloud once per cause, and shown in the Dashboard's Needs you, the tray
   and Talk's brief until `lune needs --done <id>`.
 - **Remote SSH port forwarding**: `Forward` (`Space f`) and
@@ -285,14 +288,16 @@ with its worktree, step and how long it has been there), **Reviews** (the pull
 requests `lune review` reviewed, grouped into findings to act on, ready to
 post, posted and ACKed), **Dashboard** (opens the dashboard view) and
 **Orchestrators** (main first, then each project's orchestrator with its agent
-status, last pass and active flow count). A count beside a
-section's name says how many there need you. In Normal in the sidebar, `1`
+status, last pass and active flow count, or `ended` once its agent or program
+has exited). A count beside a section's name says how many there need you. In Normal in the sidebar, `1`
 through `5` pick a section. `Tab` and `Shift Tab` cycle through the lists.
 Click a tab or use `Space l w`, `Space l f`, `Space l r`, `Space l d` or
 `Space l o`. The sections are also in the command palette (`Cmd+K`).
 `Enter` opens the selected orchestrator's view, a flow's worktree or a review's
-findings. `y y` yanks the flow's or the review's pull request link. Each list keeps
-its own cursor and scroll, and the sidebar opens on the list it showed last.
+findings. On an orchestrator that ended, here or on its row in Work, `Enter`
+starts it again in the same place. `y y` yanks the flow's or the review's pull
+request link. Each list keeps its own cursor and scroll, and the sidebar opens
+on the list it showed last.
 
 Press `p` on a project, worktree, view, flow or orchestrator to filter the
 sidebar to that project. Press `p` again in any sidebar section to show all

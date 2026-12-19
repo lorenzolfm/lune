@@ -6708,7 +6708,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             .as_mut()
             .unwrap()
             .cursor
-            .start_selection(SelectionKind::Char);
+            .toggle_selection(SelectionKind::Char);
         assert!(layout.visual_selecting());
         let ask = AskNumber::of(2).unwrap();
         layout.await_focus(WaitingFor::Focus(ask), Instant::now());
@@ -6838,7 +6838,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let row_refs: Vec<&str> = row_labels.iter().map(String::as_str).collect();
         let all_rows: Vec<VisualRow> = lines(&row_refs).iter().map(VisualRow::from_line).collect();
 
-        session.cursor.start_selection(SelectionKind::Line);
+        session.cursor.toggle_selection(SelectionKind::Line);
         let outcome = session
             .cursor
             .motion(Motion::HalfPageUp, &ScreenRows::new(screen))
