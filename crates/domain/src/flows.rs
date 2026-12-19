@@ -17537,6 +17537,34 @@ mod tests {
     }
 
     #[test]
+    fn a_ship_in_line_to_push_with_a_known_pull_request_says_which_one_lands_first() {
+        let mut registry = FlowRegistry::default();
+        for (worktree, head, number) in [(1, 'a', 7), (2, 'b', 8)] {
+            landing_in(&mut registry, worktree, FlowMode::Unattended, head);
+            let url = format!("https://github.com/acme/widget/pull/{number}");
+            let run = registry.flows.get_mut(&wt(worktree)).unwrap();
+            run.last_pr_url = Some(PullPage::parse(&url).unwrap());
+        }
+        let order = registry.next_land_order();
+        let place = PushPlace::Unplaced {
+            since_secs: Some(1000),
+        };
+        registry.flows.get_mut(&wt(2)).unwrap().phase =
+            FlowPhase::Landing(LandState::WaitingPush { order, place });
+        assert!(registry.push_turn_taken_for(wt(2)));
+        assert_eq!(
+            logged(&registry, 2),
+            (
+                LogTone::Waiting,
+                "In line to push · !7 lands first".to_owned()
+            )
+        );
+        let row = registry.summary_for(wt(2), &registry.flows[&wt(2)]);
+        let waits = "waiting its turn to land: 1 flow is ahead";
+        assert_eq!(row.detail.as_deref(), Some(waits));
+    }
+
+    #[test]
     fn a_paused_ship_s_log_says_why_and_what_to_do_next() {
         let mut registry = FlowRegistry::default();
         landing_in(&mut registry, 1, FlowMode::Unattended, 'a');
