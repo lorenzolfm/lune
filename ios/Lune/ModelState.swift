@@ -1,6 +1,5 @@
 import Foundation
 import LunePhone
-import os
 
 struct ProjectSeat: Hashable {
     let machine: String
@@ -12,35 +11,50 @@ struct WorktreeKey: Hashable {
     let id: UInt64
 }
 
-func indexAgents(in inbox: [Agent]) -> [TerminalID: Agent] {
-    var agents: [TerminalID: Agent] = [:]
-    agents.reserveCapacity(inbox.count)
-    for agent in inbox {
-        guard let terminalID = agent.seatedTerminal?.terminalID else { continue }
-        if agents[terminalID] == nil {
-            agents[terminalID] = agent
-        }
-    }
-    return agents
-}
+struct IndexedModel {
+    let model: Model
+    private let agents: [TerminalID: Agent]
+    private let worktrees: [WorktreeKey: Worktree]
 
-func indexWorktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
-    var seenMachines: Set<String> = []
-    var worktrees: [WorktreeKey: Worktree] = [:]
-    for machine in machines {
-        guard seenMachines.insert(machine.name).inserted,
-            case .kept(let projects) = machine.held
-        else { continue }
-        for project in projects {
-            for worktree in project.holds.worktrees {
+    init(_ model: Model) {
+        self.model = model
+        agents = IndexedModel.agents(in: model.inbox)
+        worktrees = IndexedModel.worktrees(in: model.machines)
+    }
+
+    func agent(at terminal: TerminalKey) -> Agent? {
+        agents[terminal.terminalID]
+    }
+
+    func worktree(_ id: UInt64, on machine: String) -> Worktree? {
+        worktrees[WorktreeKey(machine: machine, id: id)]
+    }
+
+    private static func agents(in inbox: [Agent]) -> [TerminalID: Agent] {
+        var agents: [TerminalID: Agent] = [:]
+        agents.reserveCapacity(inbox.count)
+        for agent in inbox {
+            guard let id = agent.seatedTerminal?.terminalID, agents[id] == nil else { continue }
+            agents[id] = agent
+        }
+        return agents
+    }
+
+    private static func worktrees(in machines: [Machine]) -> [WorktreeKey: Worktree] {
+        var machinesSeen: Set<String> = []
+        var worktrees: [WorktreeKey: Worktree] = [:]
+        for machine in machines {
+            guard machinesSeen.insert(machine.name).inserted,
+                case .kept(let projects) = machine.held
+            else { continue }
+            for worktree in projects.lazy.flatMap(\.holds.worktrees) {
                 let key = WorktreeKey(machine: machine.name, id: worktree.id)
-                if worktrees[key] == nil {
-                    worktrees[key] = worktree
-                }
+                guard worktrees[key] == nil else { continue }
+                worktrees[key] = worktree
             }
         }
+        return worktrees
     }
-    return worktrees
 }
 
 enum Heard {
@@ -105,7 +119,7 @@ nonisolated struct TerminalID: Hashable, Sendable {
     }
 }
 
-nonisolated private final class TerminalIDBox: Sendable {
+private final class TerminalIDBox {
     let value: TerminalID
 
     init(_ value: TerminalID) {
@@ -113,32 +127,25 @@ nonisolated private final class TerminalIDBox: Sendable {
     }
 }
 
-nonisolated private final class TerminalIDCache: @unchecked Sendable {
+private final class TerminalIDCache {
     static let shared = TerminalIDCache()
 
-    private let lock = OSAllocatedUnfairLock()
-    private let entries = NSMapTable<TerminalKey, TerminalIDBox>(
+    private let boxes = NSMapTable<TerminalKey, TerminalIDBox>(
         keyOptions: [.weakMemory, .objectPointerPersonality],
         valueOptions: [.strongMemory])
 
     func id(for terminal: TerminalKey) -> TerminalID {
-        if let cached = lock.withLock({ entries.object(forKey: terminal) }) {
-            return cached.value
+        if let box = boxes.object(forKey: terminal) {
+            return box.value
         }
-        let computed = TerminalID(terminal)
-        let box = TerminalIDBox(computed)
-        return lock.withLock {
-            if let cached = entries.object(forKey: terminal) {
-                return cached.value
-            }
-            entries.setObject(box, forKey: terminal)
-            return computed
-        }
+        let box = TerminalIDBox(TerminalID(terminal))
+        boxes.setObject(box, forKey: terminal)
+        return box.value
     }
 }
 
 extension TerminalKey {
-    nonisolated var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
+    @MainActor var terminalID: TerminalID { TerminalIDCache.shared.id(for: self) }
 }
 
 private func sameTerminal(_ lhs: TerminalKey?, _ rhs: TerminalKey?) -> Bool {

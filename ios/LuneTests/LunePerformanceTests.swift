@@ -1,6 +1,7 @@
 import Dispatch
 import Foundation
 import LunePhone
+import Observation
 import Testing
 
 @testable import Lune
@@ -235,76 +236,54 @@ struct LunePerformanceTests {
 }
 
 extension LunePerformanceTests {
-    @Test func terminalIDCacheAndSameTerminalAvoidRedundantFFIAndDuplicateDiffs() async {
-        let identical = FakeTerminalKey(machine: "mac", visitKey: "1-100")
-        let sameModelRef = Model(
-            machines: [],
-            inbox: [sampleAgent(terminal: identical)],
-            flows: [sampleFlowEntry(terminal: identical)],
-            needs: [sampleNeed(terminal: identical)],
-            subscriptions: [])
-        #expect(sameModel(sameModelRef, sameModelRef))
-        #expect(identical.machineCalls == 0)
-        #expect(identical.visitKeyCalls == 0)
-
-        let firstID = identical.terminalID
-        let secondID = identical.terminalID
-        #expect(firstID == secondID)
-        #expect(identical.machineCalls == 1)
-        #expect(identical.visitKeyCalls == 1)
-
-        await withIsolatedDefaults { defaults in
-            let diffCalls = LockedBox<Int>(0)
-            let terminal = FakeTerminalKey(machine: "mac", visitKey: "2-200")
-            let luned = Luned(
-                defaults: defaults,
-                visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-                gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
-                gatherCompute: { input in
-                    let seen = !input.visits.listed().isEmpty
-                    return Model(
-                        machines: [],
-                        inbox: [sampleAgent(terminal: terminal, mark: seen ? .idle : .finished)],
-                        flows: [],
-                        needs: [],
-                        subscriptions: [])
-                },
-                modelEquals: { lhs, rhs in
-                    diffCalls.withLock { $0 += 1 }
-                    return sameModel(lhs, rhs)
-                })
-
-            diffCalls.withLock { $0 = 0 }
-            try? luned.add("mac")
-            await luned.waitForGather()
-            #expect(diffCalls.withLock { $0 } == 1)
-
-            diffCalls.withLock { $0 = 0 }
-            luned.saw(terminal)
-            await luned.waitForGather()
-            #expect(diffCalls.withLock { $0 } == 1)
-            #expect(luned.agent(at: terminal)?.mark == .idle)
-
-            diffCalls.withLock { $0 = 0 }
-            luned.remove("mac")
-            #expect(diffCalls.withLock { $0 } == 1)
-            #expect(luned.model == nil)
-        }
+    private func gatheredLuned(_ model: Model, defaults: UserDefaults) async -> Luned {
+        let luned = Luned(
+            defaults: defaults,
+            visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
+            gatherWindow: .milliseconds(20),
+            initialVisits: FakeVisits(),
+            gatherCompute: { _ in model })
+        try? luned.add("mac")
+        await luned.waitForGather()
+        return luned
     }
 
-    @Test func indexedLookupsMatchLinearSemanticsAndClearOnNilModel() async {
+    @Test func aTerminalIsReadOnceAndNotAtAllAgainstItself() {
+        let terminal = FakeTerminalKey(machine: "mac", visitKey: "1-100")
+        let model = Model(
+            machines: [],
+            inbox: [sampleAgent(terminal: terminal)],
+            flows: [sampleFlowEntry(terminal: terminal)],
+            needs: [sampleNeed(terminal: terminal)],
+            subscriptions: [])
+        #expect(sameModel(model, model))
+        #expect(terminal.machineCalls == 0)
+        #expect(terminal.visitKeyCalls == 0)
+
+        let named = TerminalID(FakeTerminalKey(machine: "mac", visitKey: "1-100"))
+        #expect(terminal.terminalID == named)
+        #expect(terminal.terminalID == named)
+        #expect(terminal.machineCalls == 1)
+        #expect(terminal.visitKeyCalls == 1)
+    }
+
+    @Test func terminalsInDifferentObjectsCompareByWhatTheyName() {
+        func model(_ visitKey: String?) -> Model {
+            let terminal = visitKey.map { FakeTerminalKey(machine: "mac", visitKey: $0) }
+            return Model(
+                machines: [], inbox: [sampleAgent(terminal: terminal)], flows: [], needs: [],
+                subscriptions: [])
+        }
+        #expect(sameModel(model("1-100"), model("1-100")))
+        #expect(!sameModel(model("1-100"), model("1-200")))
+        #expect(!sameModel(model("1-100"), model(nil)))
+        #expect(sameModel(model(nil), model(nil)))
+    }
+
+    @Test func lookupsFindTheFirstMatchAndNothingOnceTheModelIsGone() async {
         await withIsolatedDefaults { defaults in
             let fixture = makeLookupParityFixture()
-            let luned = Luned(
-                defaults: defaults,
-                visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-                gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
-                gatherCompute: { _ in fixture.model })
-
-            try? luned.add("mac")
-            await luned.waitForGather()
+            let luned = await gatheredLuned(fixture.model, defaults: defaults)
 
             #expect(luned.agent(at: fixture.dupKeyA)?.name == "first-agent")
             #expect(luned.agent(at: fixture.dupKeyB)?.name == "first-agent")
@@ -317,63 +296,49 @@ extension LunePerformanceTests {
             #expect(luned.worktree(99, on: "mac") == nil)
             #expect(luned.worktree(10, on: "missing") == nil)
 
-            #expect(fixture.dupKeyA.machineCalls == 1)
-            #expect(fixture.otherKey.machineCalls == 1)
-            for _ in 0..<20 {
-                #expect(luned.agent(at: fixture.dupKeyA)?.name == "first-agent")
-                #expect(luned.agent(at: fixture.otherKey)?.name == "other-agent")
-            }
-            #expect(fixture.dupKeyA.machineCalls == 1)
-            #expect(fixture.otherKey.machineCalls == 1)
-
             luned.remove("mac")
+            #expect(luned.model == nil)
+            #expect(luned.hasModel == false)
+            #expect(luned.machineNames.isEmpty)
             #expect(luned.agent(at: fixture.dupKeyA) == nil)
             #expect(luned.worktree(10, on: "mac") == nil)
         }
     }
 
-    @Test func multiWorktreeLookupBenchmarkPreservesParity() async {
+    @Test func lookupsAcrossManyWorktreesReadEachTerminalOnce() async {
         await withIsolatedDefaults { defaults in
             let fixture = makeMultiWorktreeFixture()
-            let luned = Luned(
-                defaults: defaults,
-                visitsPersistence: VisitsPersistence(delay: .milliseconds(400), write: { _ in }),
-                gatherWindow: .milliseconds(20),
-                initialVisits: FakeVisits(),
-                gatherCompute: { _ in fixture.model })
+            let luned = await gatheredLuned(fixture.model, defaults: defaults)
 
-            try? luned.add("host-0")
+            for _ in 0..<3 {
+                for (terminal, target) in zip(fixture.terminals, fixture.worktreeTargets) {
+                    #expect(luned.agent(at: terminal)?.name == "agent-\(target.id)")
+                    #expect(luned.worktree(target.id, on: target.machine)?.id == target.id)
+                }
+            }
+            #expect(fixture.terminals.count == 200)
+            #expect(fixture.terminals.allSatisfy { $0.machineCalls == 1 })
+            #expect(fixture.terminals.allSatisfy { $0.visitKeyCalls == 1 })
+        }
+    }
+
+    @Test func aNewModelWakesWhoeverLookedUpAnAgent() async {
+        await withIsolatedDefaults { defaults in
+            let terminal = FakeTerminalKey(machine: "mac", visitKey: "4-999")
+            let luned = makeSawTestLuned(defaults: defaults, terminal: terminal)
+            try? luned.add("mac")
             await luned.waitForGather()
 
-            let clock = ContinuousClock()
-            let indexedDuration = clock.measure {
-                for terminal in fixture.terminals {
-                    #expect(luned.agent(at: terminal) != nil)
-                }
-                for target in fixture.worktreeTargets {
-                    #expect(luned.worktree(target.id, on: target.machine) != nil)
-                }
+            let wakes = LockedBox<Int>(0)
+            withObservationTracking {
+                #expect(luned.agent(at: terminal)?.mark == .finished)
+            } onChange: {
+                wakes.withLock { $0 += 1 }
             }
-            let linearDuration = clock.measure {
-                for terminal in fixture.terminals {
-                    let targetID = TerminalID(terminal)
-                    let found = fixture.model.inbox.first {
-                        $0.seatedTerminal.map(TerminalID.init) == targetID
-                    }
-                    #expect(found != nil)
-                }
-                for target in fixture.worktreeTargets {
-                    let found = luned.projects(on: target.machine)
-                        .lazy
-                        .flatMap(\.holds.worktrees)
-                        .first { $0.id == target.id }
-                    #expect(found != nil)
-                }
-            }
-
-            #expect(indexedDuration >= .zero)
-            #expect(linearDuration >= .zero)
-            #expect(fixture.terminals.allSatisfy { $0.machineCalls >= 1 })
+            luned.saw(terminal)
+            await luned.waitForGather()
+            #expect(wakes.withLock { $0 } == 1)
+            #expect(luned.agent(at: terminal)?.mark == .idle)
         }
     }
 }

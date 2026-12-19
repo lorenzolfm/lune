@@ -2,8 +2,7 @@ import LunePhone
 
 extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
-        guard model != nil else { return nil }
-        return agentsByTerminalID[terminal.terminalID]
+        indexed?.agent(at: terminal)
     }
 
     func project(at seat: ProjectSeat) -> Project? {
@@ -11,8 +10,7 @@ extension Luned {
     }
 
     func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        guard model != nil else { return nil }
-        return worktreesByKey[WorktreeKey(machine: machine, id: id)]
+        indexed?.worktree(id, on: machine)
     }
 
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {

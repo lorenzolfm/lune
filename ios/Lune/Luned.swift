@@ -11,7 +11,7 @@ final class Luned {
     private static let idsKey = "ids"
 
     private(set) var reaches: [Reach] = []
-    private(set) var model: Model?
+    private(set) var indexed: IndexedModel?
     private(set) var hasModel = false
     private(set) var waitingBadgeCount = 0
     private(set) var flowsBadgeCount = 0
@@ -19,7 +19,6 @@ final class Luned {
     private let defaults: UserDefaults
     private let visitsPersistence: VisitsPersistence
     private let gatherCompute: @Sendable (GatherInput) -> Model?
-    private let modelEquals: (Model?, Model?) -> Bool
     private var gatherer: ModelGatherer<GatherInput, Model?>?
     private var lastReached: [String: Date]
     private var ids: [String: UInt64]
@@ -27,8 +26,6 @@ final class Luned {
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
-    @ObservationIgnored private(set) var agentsByTerminalID: [TerminalID: Agent] = [:]
-    @ObservationIgnored private(set) var worktreesByKey: [WorktreeKey: Worktree] = [:]
     @ObservationIgnored private var refreshPending: Refresh?
 
     private struct Refresh {
@@ -49,13 +46,11 @@ final class Luned {
         visitsPersistence: VisitsPersistence,
         gatherWindow: Duration = .milliseconds(75),
         initialVisits: Visits? = nil,
-        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather,
-        modelEquals: @escaping (Model?, Model?) -> Bool = sameModel
+        gatherCompute: @escaping @Sendable (GatherInput) -> Model? = Luned.defaultGather
     ) {
         self.defaults = defaults
         self.visitsPersistence = visitsPersistence
         self.gatherCompute = gatherCompute
-        self.modelEquals = modelEquals
         let hosts = watchable(
             kept: defaults.stringArray(forKey: Luned.hostsKey)
                 ?? defaults.string(forKey: Luned.hostKey).map { [$0] } ?? [])
@@ -70,15 +65,17 @@ final class Luned {
         gatherer = ModelGatherer(
             window: gatherWindow,
             compute: gatherCompute,
-            isEqual: modelEquals,
+            isEqual: sameModel,
             current: { [weak self] in self?.model },
-            apply: { [weak self] next in self?.applyModel(next, assumingChanged: true) })
+            apply: { [weak self] next in self?.applyModel(next) })
         applyModel(reaches.isEmpty ? nil : gatherCompute(makeGatherInput()))
     }
 
     nonisolated static func defaultGather(_ input: GatherInput) -> Model? {
         input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
     }
+
+    var model: Model? { indexed?.model }
 
     var hosts: [String] { reaches.map(\.host) }
 
@@ -99,12 +96,7 @@ final class Luned {
         lastReached[host] = nil
         ids[host] = nil
         keep()
-        if reaches.isEmpty {
-            gatherer?.cancel()
-            applyModel(nil)
-        } else {
-            gatherNow()
-        }
+        gatherNow()
     }
 
     func order(_ hosts: [String]) {
@@ -280,11 +272,8 @@ extension Luned {
         }
     }
 
-    private func applyModel(_ next: Model?, assumingChanged: Bool = false) {
-        if assumingChanged || !modelEquals(model, next) {
-            model = next
-            rebuildIndexes(for: next)
-        }
+    private func applyModel(_ next: Model?) {
+        indexed = next.map(IndexedModel.init)
         assignIfChanged(&hasModel, next != nil)
         assignIfChanged(
             &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
@@ -292,20 +281,10 @@ extension Luned {
         assignIfChanged(&machineNames, next?.machines.map(\.name) ?? [])
     }
 
-    private func rebuildIndexes(for next: Model?) {
-        guard let next else {
-            agentsByTerminalID = [:]
-            worktreesByKey = [:]
-            return
-        }
-        agentsByTerminalID = indexAgents(in: next.inbox)
-        worktreesByKey = indexWorktrees(in: next.machines)
-    }
-
     private func gatherNow() {
         if reaches.isEmpty {
             gatherer?.cancel()
-            applyModel(nil)
+            if indexed != nil { applyModel(nil) }
             return
         }
         gatherer?.runNow(makeGatherInput())
