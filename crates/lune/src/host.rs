@@ -221,7 +221,8 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
-const NO_PROJECTS_HEADING: &str = "No projects open yet.";
+
+const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -14670,7 +14671,6 @@ impl App {
         let hover = self.pointer.filter(uncovered).map(spot);
         let kitty_cell_px = self.ribbons.cell_px(frame_area, covered);
         let home_focus = self.home_focus();
-        let has_projects = self.sidebar.has_projects();
         let mut views_clean = Some(views_clean);
         let (cursor, overlays) = self
             .pane
@@ -14691,7 +14691,9 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views, has_projects),
+                            None => {
+                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                            }
                         }
                         (None, Vec::new())
                     }
@@ -14702,7 +14704,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views, has_projects);
+                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -14889,7 +14891,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -14898,21 +14900,27 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let (heading, hint) = if has_projects {
+    let (heading, hint) = if no_projects {
+        let (code, modifiers) = crate::actions::LEADER;
+        let leader = menu::Label::Key(code, modifiers);
+        let path = match crate::actions::Action::Projects.placement() {
+            crate::actions::Placement::Sub { domain, key, .. } => {
+                format!("{leader} {} {key}", domain.key())
+            }
+            _ => unreachable!("Action::Projects is placed under Domain::Project"),
+        };
+        let chord = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
+        (
+            NO_PROJECTS_HEADING,
+            format!("Press {path} or {chord} to open a project."),
+        )
+    } else {
         (
             UNSHOWN_HEADING,
             format!(
                 "{} or {} on a project's row opens one.",
                 menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
                 menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-            ),
-        )
-    } else {
-        (
-            NO_PROJECTS_HEADING,
-            format!(
-                "{} opens a project, or run lune <path>.",
-                menu::spelled(crate::actions::Action::Projects, Origin::Sidebar),
             ),
         )
     };
@@ -30625,40 +30633,6 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
-    fn draw_unshown_guides_zero_project_and_with_project_states() {
-        let rendered = |has_projects: bool| -> String {
-            let area = Rect::new(0, 0, 80, 10);
-            let mut buffer = Buffer::empty(area);
-            draw_unshown(&mut buffer, area, has_projects);
-            (0..area.height)
-                .map(|y| {
-                    (0..area.width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-
-        let open_projects = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
-        let zero = rendered(false);
-        assert!(zero.contains(NO_PROJECTS_HEADING), "{zero}");
-        assert!(zero.contains(&open_projects), "{zero}");
-        assert!(zero.contains("lune <path>"), "{zero}");
-        assert!(
-            !zero.contains("on a project's row"),
-            "zero-project state must not point to a nonexistent project row:\n{zero}"
-        );
-
-        let with_projects = rendered(true);
-        assert!(with_projects.contains(UNSHOWN_HEADING), "{with_projects}");
-        assert!(
-            with_projects.contains("on a project's row opens one."),
-            "{with_projects}"
-        );
-    }
-
-    #[test]
     fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
         let mut app = App::new(120, 30);
         let now = Moment::now();
@@ -30730,6 +30704,52 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         app.handle_at(Event::Daemon(Ok(zero_number)), now);
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    #[test]
+    fn draw_unshown_shows_project_keys_when_no_projects_exist() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, true);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains("No projects yet."), "{screen}");
+        assert!(
+            screen.contains("Press Space p o or Super o to open a project."),
+            "{screen}"
+        );
+        assert!(!screen.contains(UNSHOWN_HEADING), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_keeps_worktree_hint_unless_no_projects_are_known() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, false);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains(UNSHOWN_HEADING), "{screen}");
+        assert!(screen.contains("on a project's row opens one."), "{screen}");
+        assert!(!screen.contains("No projects yet."), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_clamps_to_narrow_area_without_overflow() {
+        let full = Rect::new(0, 0, 30, 6);
+        let area = Rect::new(5, 1, 20, 4);
+        let mut buffer = Buffer::empty(full);
+        draw_unshown(&mut buffer, area, true);
+        for y in full.top()..full.bottom() {
+            for x in full.left()..full.right() {
+                let inside =
+                    x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom();
+                if !inside {
+                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                }
+            }
+        }
+        let lines = painted_text(&buffer);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("No projects yet."), "{rendered}");
+        assert!(rendered.contains("Press Space p o"), "{rendered}");
     }
 
     fn host_with_worktree_agents(agent_count: u32) -> Host {

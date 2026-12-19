@@ -827,8 +827,6 @@ mod tests {
     fn a_clone_s_worktrees_folder_wakes_as_worktrees_come_and_go() {
         use std::sync::mpsc;
 
-        use lune_waits::{QUIET, Span};
-
         let scratch = tempfile::tempdir().unwrap();
         let clone = fs::canonicalize(scratch.path()).unwrap().join("lune");
         let bare = clone.join(BARE);
@@ -837,10 +835,7 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let quiet = || {
-            lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok()).is_none()
-        };
-        let settles = || lune_waits::eventually("the watch goes quiet", || quiet().then_some(()));
+        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
         let first = watches.sync([&root], &wake, &mut troubles);
         assert!(first.watched.contains(&root));
         settled(&mut watches, &[&root], &wake, &woken, &mut troubles);
@@ -880,8 +875,6 @@ mod tests {
     fn a_worktree_event_in_one_clone_marks_only_that_clone_dirty() {
         use std::sync::mpsc;
 
-        use lune_waits::{QUIET, Span};
-
         let scratch = tempfile::tempdir().unwrap();
         let base = fs::canonicalize(scratch.path()).unwrap();
         let first = base.join("alpha");
@@ -895,10 +888,7 @@ mod tests {
         let (wake, woken) = mpsc::sync_channel(1);
         let mut watches = WorktreeWatches::default();
         let mut troubles = Troubles::default();
-        let quiet = || {
-            lune_waits::seen_within(const { Span::of(QUIET) }, || woken.try_recv().ok()).is_none()
-        };
-        let settles = || lune_waits::eventually("the watch goes quiet", || quiet().then_some(()));
+        let settles = || lune_waits::goes_quiet("the watch goes quiet", || woken.try_recv().ok());
 
         let initial = watches.sync([&alpha, &beta], &wake, &mut troubles);
         assert_eq!(

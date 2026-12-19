@@ -9,13 +9,15 @@ use serde_json::json;
 use crate::host::{LUNE, script};
 use crate::own::Owned;
 use crate::projects::{project, worktree};
+use crate::starts::UNSHOWN;
 use crate::starts::{
     MENU, NORMAL, PULL_REQUEST, SPLIT, TAB, Window, cloned, directory, from_normal, grouped,
     in_sidebar, is_worktree_row, mode, mouse, project_row, projects_of, seats_in, shown,
     sidebar_view_rows, work_in, worktree_row,
 };
-use crate::starts::{NO_PROJECTS, UNSHOWN};
 use crate::worktree::{git, worktree_added};
+
+const NO_PROJECTS: &str = "No projects yet.";
 
 const TYPED: &str = "printf 'own-%s\\n' 42\r";
 
