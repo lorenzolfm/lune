@@ -5,3 +5,5 @@ minimum_test_timeout = 200
 additional_cargo_test_args = ["--max-fail=1:immediate"]
 
 exclude_re = ['<impl (std::fmt::|core::fmt::|fmt::)?Display for \w*Error(<.*>)?>::fmt']
+
+exclude_globs = ["crates/mux/src/screen/fuzz.rs"]

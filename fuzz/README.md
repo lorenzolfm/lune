@@ -7,7 +7,7 @@ nix build -L -f nix/garimpo.nix smoke
 ./result/bin/check-garimpo-images
 ```
 
-The check runs both fuzzers briefly, then runs the clean mux tests and one mutation shard. The mutation image includes the Cargo sources, toolchain, Ghostty library, nextest and the repository's `.cargo/mutants.toml`. Both containers run as UID 65532 with a read-only root, writable `/tmp` and `/data`, and no network.
+The check runs both fuzzers briefly, then runs the clean mux tests and one mutation shard. A mutant that survives or times out (cargo-mutants exit codes 2 and 3) does not stop the images from being published; any other failure does. The mutation image includes the Cargo sources, toolchain, Ghostty library, nextest and the repository's `.cargo/mutants.toml`. Both containers run as UID 65532 with a read-only root, writable `/tmp` and `/data`, and no network.
 
 ## Select a slot
 
@@ -18,6 +18,8 @@ The Garimpo images workflow pushes both the commit and `main` tags to GHCR after
 | `screen_write` | Writes, resizes, scrolling, cell widths and cursor bounds | 30 min | 1 | 1 GiB |
 | `frame_delta` | Applying changed rows to a prior frame gives the full frame, including for lagging and scrolled viewers | 30 min | 1 | 1 GiB |
 | `lune-mux-mutants` | The mux tests catch changes to mux code | 60 min | 2 | 4 GiB |
+
+The fuzz harness is excluded in `.cargo/mutants.toml`, so `dev mutants` skips it too. `garimpo.toml` also excludes `process/macos.rs`, because the Linux image never compiles it.
 
 Use Garimpo's rotating shards for the mutation schedule. Start with 16 shards so a slot runs about 100 mutants. Garimpo enforces the slot deadline and stops mutations at the end of the slot. The fuzzers also have a 10-second timeout per input.
 

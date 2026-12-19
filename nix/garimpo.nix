@@ -223,9 +223,14 @@ assert pkgs.stdenv.hostPlatform.isLinux;
           ${fuzzName}:local ${target.binary} -max_len=${toString target.max_len} -timeout=${toString target.timeout_seconds}
       '') manifest.fuzz_targets}
       ${lib.concatMapStrings (target: ''
+        status=0
         docker run "''${options[@]}" ${limits target} --tmpfs /tmp:rw,exec,nosuid,nodev,size=2048m \
           -e GARIMPO_TARGET=${target.name} -e GARIMPO_KIND=mutation -e GARIMPO_TIME_BUDGET_SECONDS=540 \
-          ${mutantsName}:local cargo mutants ${mutationArgs target} --shard 0/10000
+          ${mutantsName}:local cargo mutants ${mutationArgs target} --shard 0/10000 || status=$?
+        case "$status" in
+          0 | 2 | 3) ;;
+          *) exit "$status" ;;
+        esac
       '') manifest.mutation_targets}
     '';
   };

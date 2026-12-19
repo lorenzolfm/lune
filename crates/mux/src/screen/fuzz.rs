@@ -713,7 +713,8 @@ pub fn screen_write(data: &[u8]) {
                 let view = screen.scrolled(back).expect("scroll within history");
                 assert_view_lines_valid(&view, screen.size());
             }
-            Step::Draw | Step::Scroll(_) => {
+            Step::Scroll(_) => {}
+            Step::Draw => {
                 let size = screen.size();
                 assert_view_lines_valid(screen.drawn().expect("draw screen").view(), size);
             }

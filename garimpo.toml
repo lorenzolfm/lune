@@ -39,7 +39,7 @@ name = "lune-mux-mutants"
 image = "ghcr.io/lorenzolfm/lune-mutants:main"
 tool = "cargo_mutants"
 package = "lune-mux"
-scope = ["--test-workspace=false", "--jobs", "1", "--exclude", "crates/mux/src/screen/fuzz.rs"]
+scope = ["--test-workspace=false", "--jobs", "1", "--exclude", "crates/mux/src/process/macos.rs"]
 default_duration_seconds = 3600
 default_overrun_policy = "kill_at_end"
 cpu_millicores = 2000
