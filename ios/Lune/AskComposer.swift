@@ -1,7 +1,6 @@
 import Foundation
 import LunePhone
 import SwiftUI
-import UIKit
 
 struct LoadedBrief: Equatable {
     let session: String?
@@ -185,7 +184,6 @@ struct TalkHostMenu: View {
 }
 
 struct AskComposer: View {
-    @Environment(\.openURL) private var openURL
     @Bindable var outbox: Outbox
     let dictation: VoiceDictation
     let prompt: String
@@ -197,12 +195,7 @@ struct AskComposer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             OutboxNote(outbox: outbox, enabled: enabled, retry: send)
-            if let notice = dictation.notice {
-                dictationNotice(notice)
-            }
-            if dictation.state != .idle {
-                DictationStatusStrip(state: dictation.state)
-            }
+            DictationStatus(dictation: dictation)
             HStack(alignment: .bottom, spacing: 8) {
                 if typing.wrappedValue {
                     Button {
@@ -226,7 +219,8 @@ struct AskComposer: View {
                 .padding(.leading, 12)
                 .padding(.vertical, 10)
                 .typed(into: outbox)
-                dictationButton
+                DictationButton(
+                    dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
                 SendButton(
                     title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
                     enabled: enabled, touchTarget: true, action: send
@@ -247,124 +241,5 @@ struct AskComposer: View {
                 .accessibilityHidden(true)
         }
         .background(Palette.ink)
-    }
-
-    private var dictationButton: some View {
-        Button(action: handleDictationTap) {
-            Label(dictationButtonLabel, systemImage: dictationButtonIcon)
-                .labelStyle(.iconOnly)
-                .font(.title3)
-                .foregroundStyle(dictationButtonColor)
-                .touchTarget()
-        }
-        .accessibilityHint(dictationButtonHint)
-        .disabled(!dictation.isActive && (outbox.locked || !enabled))
-        .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
-    }
-
-    private var dictationButtonLabel: String {
-        switch dictation.state {
-        case .idle: "Dictate"
-        case .starting: "Cancel starting dictation"
-        case .listening: "Stop dictation"
-        case .finishing: "Finishing dictation"
-        }
-    }
-
-    private var dictationButtonIcon: String {
-        dictation.isActive ? "stop.circle.fill" : "mic.fill"
-    }
-
-    private var dictationButtonColor: Color {
-        switch dictation.state {
-        case .idle: Palette.accent
-        case .starting, .finishing: Palette.mute
-        case .listening: Palette.red
-        }
-    }
-
-    private var dictationButtonHint: String {
-        switch dictation.state {
-        case .idle: "Starts voice dictation"
-        case .starting: "Cancels starting dictation"
-        case .listening: "Stops dictation and finishes transcribing"
-        case .finishing: "Stops dictation immediately"
-        }
-    }
-
-    private func handleDictationTap() {
-        switch dictation.state {
-        case .idle:
-            toggleDictation()
-        case .starting, .listening, .finishing:
-            dictation.toggle(into: outbox)
-        }
-    }
-
-    private func dictationNotice(_ notice: DictationNotice) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            Label(notice.message, systemImage: "mic.slash")
-                .font(.caption)
-                .foregroundStyle(Palette.mute)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if notice.opensSettings,
-                let settingsURL = URL(string: UIApplication.openSettingsURLString)
-            {
-                Button("Open Settings") {
-                    openURL(settingsURL)
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Palette.accent)
-                .touchTarget()
-            }
-            Button {
-                dictation.clearNotice()
-            } label: {
-                Label("Dismiss notice", systemImage: "xmark")
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .touchTarget()
-            }
-        }
-    }
-}
-
-private struct DictationStatusStrip: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let state: DictationState
-
-    var body: some View {
-        HStack(spacing: 6) {
-            switch state {
-            case .idle:
-                EmptyView()
-            case .starting:
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Palette.mute)
-                Text("Starting dictation…")
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-            case .listening:
-                Image(systemName: "circle.fill")
-                    .font(.system(size: 8))
-                    .foregroundStyle(Palette.red)
-                    .symbolEffect(.pulse, isActive: !reduceMotion)
-                    .accessibilityHidden(true)
-                Text("Listening…")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Palette.red)
-            case .finishing:
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(Palette.mute)
-                Text("Finishing dictation…")
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 }
