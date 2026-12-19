@@ -1130,6 +1130,7 @@
         {
           inherit
             dev
+            libghosttyVt
             luned
             checks
             cachedPaths
@@ -1173,6 +1174,7 @@
           dev
           luned
           ;
+        libghostty-vt = built.libghosttyVt.dev;
         default = built.luned;
       }) bySystem;
 
