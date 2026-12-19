@@ -89,13 +89,8 @@ struct ProjectView: View {
                 }
             }
         }
-        .navigationDestination(item: $openedDestination) { destination in
-            switch destination {
-            case .agent(let terminal):
-                AgentView(terminal: terminal)
-            case .terminal(let place):
-                TerminalPage(place: place)
-            }
+        .navigationDestination(item: $openedDestination) {
+            NewAgentDestinationView(destination: $0)
         }
         .sheet(isPresented: $tackling) {
             if let project {

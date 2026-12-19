@@ -20,6 +20,19 @@ enum NewAgentDestination: Hashable {
     }
 }
 
+struct NewAgentDestinationView: View {
+    let destination: NewAgentDestination
+
+    var body: some View {
+        switch destination {
+        case .agent(let terminal):
+            AgentSessionView(terminal: terminal)
+        case .terminal(let place):
+            TerminalPage(place: place)
+        }
+    }
+}
+
 struct NewAgentView: View {
     private enum Field: Hashable {
         case branch
@@ -52,7 +65,7 @@ struct NewAgentView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(landed == nil ? "Cancel" : "Done") { dismiss() }
+                Button(dismissTitle) { dismiss() }
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -119,23 +132,11 @@ struct NewAgentView: View {
                         .lineLimit(3...10)
                         .focused($focusedField, equals: .prompt)
                         .opacity(outbox.locked ? 0.5 : 1)
-                    Button(action: toggleDictation) {
-                        Label(
-                            dictation.isActive ? "Stop dictation" : "Dictate",
-                            systemImage: dictation.isActive ? "stop.circle.fill" : "mic.fill"
-                        )
-                        .labelStyle(.iconOnly)
-                        .font(.title3)
-                        .foregroundStyle(dictation.isActive ? Palette.red : Palette.accent)
-                        .touchTarget()
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(!dictation.isActive && !canDictate)
-                    .sensoryFeedback(.impact(weight: .light), trigger: dictation.isActive)
+                    DictationButton(
+                        dictation: dictation, outbox: outbox, enabled: landed == nil,
+                        start: startDictation)
                 }
-                if let notice = dictation.notice {
-                    dictationNotice(notice)
-                }
+                DictationStatus(dictation: dictation)
                 OutboxNote(outbox: outbox, enabled: ready, retry: start)
             }
         }
@@ -156,15 +157,21 @@ struct NewAgentView: View {
                     }
                 }
             } icon: {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(Palette.green)
+                Image(
+                    systemName: landed.startedAgent
+                        ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(landed.startedAgent ? Palette.green : Palette.yellow)
+                .accessibilityHidden(true)
             }
         }
         Section("Details") {
-            LabeledContent("Agent", value: harness.title)
+            if landed.startedAgent {
+                LabeledContent("Agent", value: harness.title)
+            }
             if let prompt = sentPrompt {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Prompt")
+                    Text(landed.startedAgent ? "Prompt" : "Prompt not sent")
                         .font(.caption)
                         .foregroundStyle(Palette.mute)
                     Text(prompt)
@@ -174,7 +181,7 @@ struct NewAgentView: View {
         }
         if handoffDestination(for: landed) == nil {
             Section {
-                LabeledProgressView("Waiting for the worktree to appear…")
+                LabeledProgressView("Waiting for the terminal to appear…")
             }
         }
     }
@@ -250,23 +257,9 @@ extension NewAgentView {
         .background(Palette.surface)
     }
 
-    private func dictationNotice(_ notice: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Label(notice, systemImage: "mic.slash")
-                .font(.caption)
-                .foregroundStyle(Palette.mute)
-            Spacer()
-            Button {
-                dictation.clearNotice()
-            } label: {
-                Label("Dismiss notice", systemImage: "xmark")
-                    .labelStyle(.iconOnly)
-                    .font(.caption)
-                    .foregroundStyle(Palette.mute)
-                    .touchTarget()
-            }
-            .buttonStyle(.borderless)
-        }
+    private var dismissTitle: String {
+        if landed != nil { return "Done" }
+        return outbox.locked ? "Close" : "Cancel"
     }
 
     private var trimmedBranch: String {
@@ -287,10 +280,6 @@ extension NewAgentView {
 
     private var canStart: Bool {
         ready && outbox.ready
-    }
-
-    private var canDictate: Bool {
-        landed == nil && !outbox.locked
     }
 
     private var sentPrompt: String? {
@@ -330,12 +319,8 @@ extension NewAgentView {
         return nil
     }
 
-    private func toggleDictation() {
-        if dictation.isActive {
-            dictation.stop()
-            return
-        }
-        guard canDictate else { return }
+    private func startDictation() {
+        guard landed == nil, !outbox.locked else { return }
         focusedField = nil
         dictation.toggle(into: outbox)
     }
@@ -347,9 +332,13 @@ extension NewAgentView {
         focusedField = nil
         let branch = trimmedBranch
         let going: (String) async throws -> Void = { words in
-            landed = try await luned.newAgent(
+            let made = try await luned.newAgent(
                 on: machine, project: project.tag.id, branch: branch, harness: harness, words: words
             )
+            if case .found = made {
+                throw Unanswered.Refused(why: Explained(made.words))
+            }
+            landed = made
         }
         Task { await outbox.send(going) }
     }

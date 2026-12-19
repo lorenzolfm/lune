@@ -161,10 +161,18 @@ extension Landed {
         }
     }
 
+    var startedAgent: Bool {
+        switch self {
+        case .started: true
+        case .found, .shell: false
+        }
+    }
+
     var words: String {
         switch self {
         case .started: "The agent starts in a new worktree."
-        case .found: "The branch had a worktree already, and the agent opens there."
+        case .found:
+            "The branch already has a worktree, so no agent started. Use another branch name, or open that worktree from the project."
         case .shell: "Created the worktree with a shell instead of an agent."
         }
     }
