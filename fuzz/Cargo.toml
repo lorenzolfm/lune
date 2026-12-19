@@ -1,0 +1,29 @@
+[package]
+name = "lune-mux-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+lune-mux = { path = "../crates/mux", features = ["screen-fuzz"] }
+
+[[bin]]
+name = "screen_write"
+path = "fuzz_targets/screen_write.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_delta"
+path = "fuzz_targets/frame_delta.rs"
+test = false
+doc = false
+bench = false
