@@ -484,82 +484,95 @@ function validateCopy(context, document) {
 }
 
 const MIN_NON_TEXT_CONTRAST = 3;
-const CONTROL_BORDER_THEMES = [
-  { name: "default dark", media: null },
-  { name: "light", media: "@media (prefers-color-scheme: light)" },
-  { name: "dark prefers-contrast: more", media: "@media (prefers-contrast: more)" },
-  { name: "light prefers-contrast: more", media: "@media (prefers-color-scheme: light) and (prefers-contrast: more)" }
+const LIGHT_MEDIA = "@media (prefers-color-scheme: light)";
+const MORE_CONTRAST_MEDIA = "@media (prefers-contrast: more)";
+const LIGHT_MORE_CONTRAST_MEDIA = "@media (prefers-color-scheme: light) and (prefers-contrast: more)";
+const THEME_MEDIA = [LIGHT_MEDIA, MORE_CONTRAST_MEDIA, LIGHT_MORE_CONTRAST_MEDIA];
+const THEMES = [
+  { name: "default dark", media: [] },
+  { name: "light", media: [LIGHT_MEDIA] },
+  { name: "dark prefers-contrast: more", media: [MORE_CONTRAST_MEDIA] },
+  { name: "light prefers-contrast: more", media: THEME_MEDIA }
 ];
+const CONTROL_BORDER_SURFACES = ["--ink", "--ink-elevated"];
+const CONTROL_BORDER_TOKENS = ["--control-border", ...CONTROL_BORDER_SURFACES];
 const CONTROL_BORDER_SELECTORS = [".install-bar", ".chapter-dot", ".mode-tab"];
+const BORDER_COLOR_PROPERTY = /^border(?:-(?:top|right|bottom|left|(?:block|inline)(?:-(?:start|end))?))?(?:-color)?$/;
+const CONTROL_BORDER_VALUE = /^(?:[\w.]+\s+)*var\(\s*--control-border\s*\)$/;
 
-function normalizeCssPrelude(text) {
-  return text.replace(/\s+/g, " ").trim();
+function parseCssDeclaration(statement) {
+  const colon = statement.indexOf(":");
+  if (colon < 0) return null;
+  const property = statement.slice(0, colon).trim();
+  return {
+    property: property.startsWith("--") ? property : property.toLowerCase(),
+    value: statement.slice(colon + 1).trim()
+  };
 }
 
-function parseCssBlocks(css) {
+function parseCss(css) {
+  const tokens = /\/\*|["'{};]|\burl\(/gi;
+  const urlArgument = /\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/y;
   const blocks = [];
-  const stack = [];
-  let cursor = 0;
-  let tokenStart = 0;
+  const open = [];
+  const urls = [];
+  let statement = "";
+  let statementStart = 0;
+  let match;
 
-  while (cursor < css.length) {
-    const ch = css[cursor];
-    if (ch === "/" && css[cursor + 1] === "*") {
-      const end = css.indexOf("*/", cursor + 2);
+  function endStatement(end) {
+    const text = (statement + css.slice(statementStart, end)).replace(/\s+/g, " ").trim();
+    statement = "";
+    statementStart = end + 1;
+    return text;
+  }
+
+  function declare(text) {
+    const declaration = parseCssDeclaration(text);
+    if (declaration && open.length > 0) open[open.length - 1].declarations.push(declaration);
+  }
+
+  while ((match = tokens.exec(css)) !== null) {
+    const token = match[0];
+    if (token === "/*") {
+      const end = css.indexOf("*/", tokens.lastIndex);
       assert(end >= 0, "unclosed comment in styles.css");
-      cursor = end + 2;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      cursor += 1;
-      while (cursor < css.length && css[cursor] !== ch) {
-        if (css[cursor] === "\\") cursor += 1;
-        cursor += 1;
+      tokens.lastIndex = end + 2;
+      statement += css.slice(statementStart, match.index) + " ";
+      statementStart = tokens.lastIndex;
+    } else if (token === "'" || token === '"') {
+      let end = tokens.lastIndex;
+      for (; end < css.length && css[end] !== token; end += 1) {
+        if (css[end] === "\\") end += 1;
       }
-      assert(cursor < css.length, "unclosed string in styles.css");
-      cursor += 1;
-      continue;
-    }
-    if (ch === "{") {
-      const prelude = normalizeCssPrelude(css.slice(tokenStart, cursor));
-      const media = stack.length > 0 && stack[stack.length - 1].prelude.startsWith("@media")
-        ? stack[stack.length - 1].prelude
-        : null;
-      stack.push({ prelude, media, bodyStart: cursor + 1 });
-      cursor += 1;
-      tokenStart = cursor;
-      continue;
-    }
-    if (ch === "}") {
-      assert(stack.length > 0, "unexpected closing brace in styles.css");
-      const frame = stack.pop();
-      blocks.push({
-        prelude: frame.prelude,
-        media: frame.media,
-        body: css.slice(frame.bodyStart, cursor)
-      });
-      cursor += 1;
-      tokenStart = cursor;
-      continue;
-    }
-    cursor += 1;
-  }
-  assert.equal(stack.length, 0, "unclosed brace in styles.css");
-  return blocks;
-}
-
-function parseCssDeclarations(body) {
-  const declarations = [];
-  for (const entry of body.split(";")) {
-    const colon = entry.indexOf(":");
-    if (colon < 0) continue;
-    const property = entry.slice(0, colon).trim().toLowerCase();
-    const value = entry.slice(colon + 1).trim();
-    if (property && value) {
-      declarations.push({ property, value });
+      assert(end < css.length, "unclosed string in styles.css");
+      tokens.lastIndex = end + 1;
+    } else if (token === "{") {
+      const block = {
+        prelude: endStatement(match.index),
+        ancestors: open.map((ancestor) => ancestor.prelude),
+        declarations: []
+      };
+      blocks.push(block);
+      open.push(block);
+    } else if (token === ";") {
+      declare(endStatement(match.index));
+    } else if (token === "}") {
+      assert(open.length > 0, "unexpected closing brace in styles.css");
+      declare(endStatement(match.index));
+      open.pop();
+    } else {
+      urlArgument.lastIndex = tokens.lastIndex;
+      const argument = urlArgument.exec(css);
+      assert(argument, "invalid CSS url()");
+      tokens.lastIndex = urlArgument.lastIndex;
+      const target = (argument[1] ?? argument[2] ?? argument[3]).trim();
+      assert(target, "empty CSS url()");
+      urls.push(target);
     }
   }
-  return declarations;
+  assert.equal(open.length, 0, "unclosed brace in styles.css");
+  return { blocks, urls };
 }
 
 function parseCssColor(rawValue) {
@@ -623,38 +636,33 @@ function contrastRatio(first, second) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-function resolveThemeColor(vars, name, themeName) {
-  let current = name;
-  const seen = new Set();
-  while (true) {
-    assert(!seen.has(current), "cyclic CSS custom property " + current + " in " + themeName);
-    seen.add(current);
-    const raw = vars.get(current);
-    assert(raw, "missing " + current + " in " + themeName + " theme");
-    const ref = /^var\(\s*(--[a-z0-9-]+)\s*\)$/i.exec(raw);
-    if (!ref) return parseCssColor(raw);
-    current = ref[1].toLowerCase();
+function controlBorderTokenRules(blocks) {
+  const rules = [];
+  for (const { prelude, ancestors, declarations } of blocks) {
+    for (const { property, value } of declarations) {
+      if (!CONTROL_BORDER_TOKENS.includes(property)) continue;
+      const isTheme = prelude === ":root" &&
+        (ancestors.length === 0 || (ancestors.length === 1 && THEME_MEDIA.includes(ancestors[0])));
+      assert(isTheme, property + " is set outside the checked themes: " + [...ancestors, prelude].join(" "));
+      rules.push({ media: ancestors[0] ?? null, property, color: parseCssColor(value) });
+    }
   }
+  return rules;
 }
 
-function validateControlBorderContrast(css) {
-  const blocks = parseCssBlocks(css);
-
-  for (const theme of CONTROL_BORDER_THEMES) {
-    const rootBlocks = blocks.filter((block) => block.media === theme.media && block.prelude === ":root");
-    assert(rootBlocks.length > 0, "missing :root block for " + theme.name + " theme");
-    const vars = new Map();
-    for (const block of rootBlocks) {
-      for (const { property, value } of parseCssDeclarations(block.body)) {
-        if (property.startsWith("--")) {
-          vars.set(property, value);
-        }
-      }
+function validateControlBorderContrast(blocks) {
+  const rules = controlBorderTokenRules(blocks);
+  for (const theme of THEMES) {
+    const colors = new Map();
+    for (const { media, property, color } of rules) {
+      if (media === null || theme.media.includes(media)) colors.set(property, color);
     }
-    const controlBorder = resolveThemeColor(vars, "--control-border", theme.name);
-    for (const surfaceName of ["--ink", "--ink-elevated"]) {
-      const surface = resolveThemeColor(vars, surfaceName, theme.name);
-      const rendered = compositeOver(controlBorder, surface);
+    for (const token of CONTROL_BORDER_TOKENS) {
+      assert(colors.has(token), "missing " + token + " in " + theme.name + " theme");
+    }
+    for (const surfaceName of CONTROL_BORDER_SURFACES) {
+      const surface = colors.get(surfaceName);
+      const rendered = compositeOver(colors.get("--control-border"), surface);
       const ratio = contrastRatio(rendered, surface);
       assert(
         ratio >= MIN_NON_TEXT_CONTRAST,
@@ -663,62 +671,40 @@ function validateControlBorderContrast(css) {
       );
     }
   }
+}
 
+function validateControlBorderUse(blocks) {
+  const authorColorBlocks = blocks.filter(({ ancestors }) =>
+    !ancestors.some((ancestor) => ancestor.includes("(forced-colors: active)"))
+  );
   for (const selector of CONTROL_BORDER_SELECTORS) {
-    const matching = blocks.filter((block) =>
-      block.media === null &&
-      block.prelude.split(",").map((part) => part.trim()).includes(selector)
-    );
-    assert(matching.length > 0, "missing CSS rule for " + selector);
-    const usesControlBorder = matching.some((block) =>
-      parseCssDeclarations(block.body).some(({ property, value }) =>
-        (property === "border" || property === "border-color") &&
-        /\bvar\(\s*--control-border\s*\)/.test(value)
-      )
-    );
-    assert(usesControlBorder, selector + " must use var(--control-border)");
+    let hasBorder = false;
+    for (const { prelude, ancestors, declarations } of authorColorBlocks) {
+      if (!prelude.split(",").some((part) => part.trim() === selector)) continue;
+      for (const { property, value } of declarations) {
+        if (!BORDER_COLOR_PROPERTY.test(property)) continue;
+        assert(
+          CONTROL_BORDER_VALUE.test(value),
+          selector + " must use var(--control-border), found " + property + ": " + value
+        );
+        if (property === "border" && ancestors.length === 0) hasBorder = true;
+      }
+    }
+    assert(hasBorder, selector + " must set a border with var(--control-border)");
   }
 }
 
 function validateCss(root) {
   const css = fs.readFileSync(siteFile(root, "/styles.css"), "utf8");
   assert(css.trim(), "empty styles.css");
-  const tokens = /\/\*|["'{}]|\burl\(/gi;
-  const urlArgument = /\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)/y;
-  let depth = 0;
-  let match;
-  while ((match = tokens.exec(css)) !== null) {
-    const token = match[0];
-    if (token === "/*") {
-      const end = css.indexOf("*/", tokens.lastIndex);
-      assert(end >= 0, "unclosed comment in styles.css");
-      tokens.lastIndex = end + 2;
-    } else if (token === "'" || token === '"') {
-      let end = tokens.lastIndex;
-      for (; end < css.length && css[end] !== token; end += 1) {
-        if (css[end] === "\\") end += 1;
-      }
-      assert(end < css.length, "unclosed string in styles.css");
-      tokens.lastIndex = end + 1;
-    } else if (token === "{") {
-      depth += 1;
-    } else if (token === "}") {
-      assert(depth > 0, "unexpected closing brace in styles.css");
-      depth -= 1;
-    } else {
-      urlArgument.lastIndex = tokens.lastIndex;
-      const argument = urlArgument.exec(css);
-      assert(argument, "invalid CSS url()");
-      tokens.lastIndex = urlArgument.lastIndex;
-      const target = (argument[1] ?? argument[2] ?? argument[3]).trim();
-      assert(target, "empty CSS url()");
-      if (target.startsWith("#")) continue;
-      const url = new URL(target, PAGE_URL);
-      if (url.origin === PAGE_URL.origin) siteFile(root, url.pathname);
-    }
+  const { blocks, urls } = parseCss(css);
+  for (const target of urls) {
+    if (target.startsWith("#")) continue;
+    const url = new URL(target, PAGE_URL);
+    if (url.origin === PAGE_URL.origin) siteFile(root, url.pathname);
   }
-  assert.equal(depth, 0, "unclosed brace in styles.css");
-  validateControlBorderContrast(css);
+  validateControlBorderContrast(blocks);
+  validateControlBorderUse(blocks);
 }
 
 function siteFile(root, pathname) {
