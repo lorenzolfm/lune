@@ -6064,6 +6064,10 @@ impl Layouts {
         {
             self.push_closed(*snapshot);
         }
+        if log.is_some() && self.flows.is_some() {
+            self.queue_flow_exit(view, lune_domain::flows::TerminalExit::Unknown);
+            self.flush_flow_exits();
+        }
         if let Some(terminal) = terminal {
             self.remove_known(terminal);
             self.resume_synth.remove(terminal);
@@ -10589,6 +10593,45 @@ mod tests {
         drop(layouts);
         let (restarted, _) = flow_layouts(scratch.path());
         assert_eq!(lone_log(&restarted, worktree), log);
+    }
+
+    #[test]
+    fn a_ship_hears_that_the_user_closed_the_log_its_step_runs_in_and_shows_a_new_one() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut layouts, _) = flow_layouts(scratch.path());
+        let (calls, _mux) = Calls::dry();
+        layouts.calls = calls;
+        layouts.looked = true;
+        let root = Dir::parse(scratch.path().to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(scratch.path().join("topic")).unwrap();
+        let branch = Subfolder::parse("topic").unwrap();
+        let listed = Listed::of(BTreeSet::from([branch.clone()])).unwrap();
+        let spot = Spot::in_clone(root, listed, Some(branch));
+        let worktree = prepare_ship(&mut layouts, spot);
+        let log = lone_log(&layouts, worktree);
+        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        log_made(&mut layouts, log, mux_key(1));
+        log_runs(&mut layouts, mux_key(1), "_step");
+        let (beside, _opened) = open_flow_view(&mut layouts, worktree, FlowOpen::TakeOver);
+        log_made(&mut layouts, beside, mux_key(2));
+
+        let (flows, told) = mpsc::sync_channel(4);
+        layouts.heard(Command::AttachFlows(flows));
+        let Ok(Closes::Later(closing)) = layouts.close(log.view()) else {
+            panic!("a log that runs closes once lune-mux closes it");
+        };
+        layouts.awaits_closed(closing.call, closing.then, Asker::Flow);
+        let (&call, _) = layouts.awaiting.closing.first_key_value().unwrap();
+        layouts.heard_answer(Answer::Closed(call, Ok(true)));
+        assert!(matches!(
+            told.try_recv(),
+            Ok(crate::flows::Command::TerminalExited { view, .. }) if view == log.view()
+        ));
+
+        layouts.heard(Command::ShowShipLogs(vec![worktree]));
+        let layout = layouts.layout(worktree).unwrap();
+        assert_eq!(layout.len(), 2);
+        assert_ne!(layout.ship_log().unwrap().id(), log);
     }
 
     #[test]

@@ -222,6 +222,7 @@ impl<W: Write> Ship<W> {
                     let _terminal_gone = self.print(&Shown::Plain(format!("lune _ship: {why}")));
                 }
                 self.unread = Some(why);
+                self.read = None;
                 None
             }
         }

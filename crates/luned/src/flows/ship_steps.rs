@@ -320,7 +320,8 @@ impl Actor {
         }
         for (worktree, line, done) in ships {
             self.ships_noted.insert(worktree, done);
-            if let Some(line) = line {
+            let gone = self.worktrees.is_known() && !self.worktrees.holds(worktree);
+            if let Some(line) = line.filter(|_| !gone) {
                 self.note_ship(worktree, &line);
             }
         }

@@ -183,6 +183,14 @@ pub(crate) fn log_command(worktree: WorktreeId) -> Result<(String, Vec<String>),
     Ok((ops::lune_binary(), vec!["_ship".to_owned(), dir.to_owned()]))
 }
 
+fn all_done(failed: &[String]) -> Result<(), String> {
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
 pub(crate) struct ShipLogs {
     state: Option<PathBuf>,
     held: BTreeMap<WorktreeId, Orders>,
@@ -233,10 +241,11 @@ impl ShipLogs {
     }
 
     pub(crate) fn void_all(&mut self) -> Result<(), String> {
+        let mut unvoided = Vec::new();
         for worktree in self.kept()? {
-            self.void(worktree)?;
+            unvoided.extend(self.void(worktree).err());
         }
-        Ok(())
+        all_done(&unvoided)
     }
 
     pub(crate) fn retain(&mut self, holds: impl Fn(WorktreeId) -> bool) -> Result<(), String> {
@@ -244,6 +253,7 @@ impl ShipLogs {
         let Some(state) = self.state.clone() else {
             return Ok(());
         };
+        let mut stays = Vec::new();
         for worktree in self.kept()? {
             if holds(worktree) {
                 continue;
@@ -252,10 +262,10 @@ impl ShipLogs {
             match fs::remove_dir_all(&dir) {
                 Ok(()) => {}
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("{}: {error}", dir.display())),
+                Err(error) => stays.push(format!("{}: {error}", dir.display())),
             }
         }
-        Ok(())
+        all_done(&stays)
     }
 
     fn kept(&self) -> Result<Vec<WorktreeId>, String> {
@@ -340,6 +350,23 @@ mod tests {
 
         reopened.void_all().unwrap();
         assert!(!reopened.orders(wt(1)).wants("7-1-1"));
+    }
+
+    #[test]
+    fn one_ship_s_log_that_cannot_be_written_keeps_no_other_ship_s_order() {
+        let state = tempfile::tempdir().unwrap();
+        let mut logs = ShipLogs::in_state(Some(state.path().to_path_buf()));
+        for id in [1, 2, 3] {
+            logs.order(wt(id), step(id)).unwrap();
+        }
+        let (dir, aside) = (dir_in(state.path(), wt(2)), state.path().join("aside"));
+        fs::rename(&dir, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &dir).unwrap();
+        let why = logs.void_all().unwrap_err();
+        assert!(why.contains("must not be a symlink"), "{why}");
+        for id in [1, 3] {
+            assert!(!logs.orders(wt(id)).wants(&format!("7-1-{id}")));
+        }
     }
 
     #[test]

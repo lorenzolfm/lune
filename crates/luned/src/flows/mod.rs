@@ -4576,6 +4576,9 @@ impl Actor {
                 self.cleanup_step_files(worktree);
             }
         }
+        for &view in lost_views {
+            self.ship_log_exited(view, TerminalExit::Unknown);
+        }
         self.begin_restart_recovery(outcome.to_resume, outcome.limit_reached);
     }
 
@@ -7486,6 +7489,28 @@ mod tests {
                 "whoever waits for the step hears it end"
             );
         }
+    }
+
+    #[test]
+    fn a_paused_ship_resumes_though_lune_mux_went_while_its_step_was_stopping() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        h.start(&spec, FlowMode::Unattended);
+        let view = h.open_the_step();
+        let files = h.actor.step_files.get(&wt(1)).unwrap().files.clone();
+        fs::write(&files.output, "it printed").unwrap();
+        h.actor
+            .control_flow(wt(1), FlowControl::Pause, &h.worker_tx)
+            .unwrap();
+        let replaced = Command::MuxReplaced {
+            lost_views: BTreeSet::from([view]),
+        };
+        h.actor.handle_command(replaced, &h.worker_tx);
+        let late = Instant::now() + Duration::from_mins(2);
+        assert!(h.actor.heard_ship_steps(late, &h.worker_tx));
+        h.actor
+            .control_flow(wt(1), FlowControl::Resume, &h.worker_tx)
+            .unwrap();
     }
 
     #[test]
