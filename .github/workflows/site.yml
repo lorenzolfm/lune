@@ -48,7 +48,6 @@ jobs:
           push: false
           outputs: type=local,dest=${{ runner.temp }}/site-image
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Validate the packaged site
         run: node site/validate.js "$RUNNER_TEMP/site-image/usr/share/nginx/html"
