@@ -111,6 +111,7 @@ final class FlowControlCoordinator {
         onFailure: @escaping (String) -> Void
     ) {
         precondition(target.flow.controls.contains(control))
+        precondition(harness == nil || control.supportsHarnessSwitch)
         guard busy.insert(target.seat).inserted else { return }
         if control.isDestructive {
             onSensory(.warning)

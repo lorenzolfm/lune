@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use lune_domain::rows::FlowRow;
 use lune_protocol::copy::ServiceState;
 use lune_protocol::turn::{SessionId, Turn};
 use lune_protocol::watch::{HostVersion, WatchedAfter};
@@ -850,11 +851,12 @@ impl Core {
         let rpc = self.rpc.clone();
         let request = control_flow_request(on, worktree, control, harness);
         self.on_runtime(async move {
-            rpc.unary(Refusals::Changes, |mut daemon| async move {
-                daemon.control_flow(request).await
-            })
-            .await
-            .map(drop)
+            let reply = rpc
+                .unary(Refusals::Changes, |mut daemon| async move {
+                    daemon.control_flow(request).await
+                })
+                .await?;
+            switch_taken(harness, reply.flow.as_ref())
         })
         .await
     }
@@ -1436,6 +1438,16 @@ fn control_flow_request(
     }
 }
 
+fn switch_taken(asked: Option<Harness>, flow: Option<&api::FlowSummary>) -> Result<(), Unanswered> {
+    let (Some(to), Some(flow)) = (asked, flow) else {
+        return Ok(());
+    };
+    FlowRow::of_api(flow)
+        .map_err(Unanswered::unread)?
+        .took_switch(to.into())
+        .map_err(Unanswered::refused)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,6 +1783,34 @@ mod tests {
         let plain = control_flow_request(None, 42, FlowControl::Resume, None);
         assert_eq!(plain.control, i32::from(api::FlowControl::Resume));
         assert_eq!(plain.harness, None);
+    }
+
+    #[test]
+    fn a_harness_switch_that_an_older_luned_ignored_is_refused() {
+        let on = |harness: api::Harness, next: Option<api::Harness>| api::FlowSummary {
+            worktree: 5,
+            harness: harness.into(),
+            harness_next: next.map(Into::into),
+            flow_name: "ship".to_owned(),
+            mode: api::FlowMode::Unattended.into(),
+            step_number: 1,
+            step_total: 3,
+            stage_label: "implement".to_owned(),
+            badge: "1/3 implement".to_owned(),
+            status: Some(api::flow_summary::Status::Running(())),
+            ..api::FlowSummary::default()
+        };
+        let to = Some(Harness::Codex);
+        let settled = on(api::Harness::Codex, None);
+        let pending = on(api::Harness::ClaudeCode, Some(api::Harness::Codex));
+        let ignored = on(api::Harness::ClaudeCode, None);
+        assert!(switch_taken(to, Some(&settled)).is_ok());
+        assert!(switch_taken(to, Some(&pending)).is_ok());
+        assert!(switch_taken(to, None).is_ok(), "the flow ended");
+        assert!(switch_taken(None, Some(&ignored)).is_ok());
+        let refused = switch_taken(to, Some(&ignored)).unwrap_err();
+        assert!(matches!(refused, Unanswered::Refused { .. }), "{refused:?}");
+        assert!(refused.why().contains("claude"), "{}", refused.why());
     }
 
     #[cfg(target_os = "linux")]

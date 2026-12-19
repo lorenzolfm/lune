@@ -162,10 +162,7 @@ struct ProjectView: View {
         case .control(let control, let harness, let flow):
             let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
             flowCoordinator.request(
-                control,
-                harness: harness,
-                on: target,
-                in: luned,
+                control, harness: harness, on: target, in: luned,
                 onSensory: { sensory.fire($0) },
                 onFailure: { failed = ActionFailure("Couldn’t update flow", detail: $0) }
             )
@@ -184,7 +181,7 @@ struct ProjectView: View {
 
 private enum ProjectFlowAction {
     case start(interactive: Bool)
-    case control(FlowControl, harness: Harness? = nil, flow: Flow)
+    case control(FlowControl, harness: Harness?, flow: Flow)
 }
 
 private struct WorktreeHeader: View {

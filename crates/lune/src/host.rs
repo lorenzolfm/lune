@@ -5396,14 +5396,9 @@ impl Runner {
         };
         let events = self.events.to_loop();
         let api_control = control.to_api();
-        let target_harness = harness.map(FlowHarness::harness);
         self.keep_change(slot.run(move || {
             let result = caught(FLOW_PANICKED, || {
-                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(
-                    worktree,
-                    api_control,
-                    target_harness,
-                )
+                Luned::at(&luned, &on, reach::ANSWER)?.control_flow(worktree, api_control, harness)
             });
             match result {
                 Ok(Some(summary)) if control == FlowControl::TakeOver => {

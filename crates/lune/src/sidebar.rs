@@ -15149,6 +15149,18 @@ fn watch_line(here: bool, badge: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+pub(crate) fn harness_next_spans(next: Option<FlowHarness>) -> Vec<Span<'static>> {
+    next.map_or_else(Vec::new, |next| {
+        vec![
+            Span::styled("→", Style::new().fg(moonlight::MUTE)),
+            Span::styled(
+                icons::harness(next.harness()),
+                Style::new().fg(moonlight::TEXT),
+            ),
+        ]
+    })
+}
+
 fn flow_line(
     here: bool,
     flow: &FlowRow,
@@ -15164,21 +15176,19 @@ fn flow_line(
     let style = Style::new()
         .fg(moonlight::hue(flow.status.hue()))
         .add_modifier(weight);
-    let next_width = if flow.harness_next.is_some() { 3 } else { 0 };
+    let next = harness_next_spans(flow.harness_next);
+    let next_width: usize = next.iter().map(Span::width).sum();
     let room = width.saturating_sub(LABEL + 1 + next_width);
     let badge = cut(&flow_line_text(flow), room);
     let (icon, tint) = flow.harness.map_or((icons::FLOW, style), |harness| {
         (icons::harness(harness), Style::new().fg(moonlight::TEXT))
     });
     let mut spans = under_worktree(here, Span::styled(glyph, glyph_style), icon, tint);
-    if let Some(next) = flow.harness_next {
-        spans.push(Span::styled("→", Style::new().fg(moonlight::MUTE)));
-        spans.push(Span::styled(
-            icons::harness(next),
-            Style::new().fg(moonlight::TEXT),
-        ));
-        spans.push(Span::raw(" "));
-    }
+    let gap = spans
+        .pop()
+        .expect("a line under a worktree ends its icon with a gap");
+    spans.extend(next);
+    spans.push(gap);
     spans.push(Span::styled(badge, style));
     Line::from(spans)
 }
@@ -22934,7 +22944,7 @@ mod tests {
         assert!(!text.style.add_modifier.contains(Modifier::BOLD));
 
         let switching = FlowRow {
-            harness_next: Some(lune_domain::agent::Harness::Codex),
+            harness_next: Some(FlowHarness::Codex),
             ..quiet
         };
         let switching_line = flow_line(false, &switching, 40, SpinnerFrame::REST);
@@ -22945,11 +22955,16 @@ mod tests {
             .collect();
         assert!(
             rendered.contains(&format!(
-                "→{}",
+                "{}→{} ",
+                icons::harness(lune_domain::agent::Harness::ClaudeCode),
                 icons::harness(lune_domain::agent::Harness::Codex)
             )),
             "{rendered}"
         );
+        for width in 0..40 {
+            let drawn = flow_line(false, &switching, width, SpinnerFrame::REST).width();
+            assert!(drawn <= width.max(LABEL + 2), "{drawn} cells in {width}");
+        }
     }
 
     #[test]

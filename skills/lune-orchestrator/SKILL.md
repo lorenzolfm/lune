@@ -49,7 +49,7 @@ did not heal.
 - A pause of lune's own (luned restarted, a step timed out, flaky CI): run the
   `next:` control, as `lune flow resume --dir <worktree>` or `lune flow retry
   --dir <worktree>`.
-- A step that ran out of its agent's quota (`detail:` ends `out of quota`):
+- A step that ran out of its agent's quota (`detail:` says `out of quota`):
   switch the flow to an agent with quota left, as `lune flow retry --dir
   <worktree> --harness <claude|codex|pi|agy>`. It reruns the same step there,
   briefed with where the last one stopped, and keeps the stage, pull request

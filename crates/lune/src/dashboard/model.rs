@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lune_domain::agent::Harness;
+use lune_domain::agent::{FlowHarness, Harness};
 use lune_domain::flows::{FlowStatus, StepAt};
 use lune_domain::mux::TerminalKey;
 use lune_domain::projects::{ViewId, WorktreeId};
@@ -112,7 +112,7 @@ pub struct Spot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowLine {
     pub harness: Option<Harness>,
-    pub harness_next: Option<Harness>,
+    pub harness_next: Option<FlowHarness>,
     pub name: String,
     pub place: Place,
     pub step: StepAt,
