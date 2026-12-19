@@ -295,8 +295,9 @@ lune update [--mux]
   shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `doctor` checks external tools (`git`, `gh`, `gh auth status`, `zoxide`, `eza`,
   and agent harnesses) and reports `luned` and `lune-mux` socket readiness
-  read-only without starting either daemon, exiting 1 only when `git` or a
-  required socket fails.
+  read-only without starting either daemon, exiting 1 only when `git` fails or
+  a socket does: one that does not answer, or whose program is too new for this
+  lune. A daemon that does not run, or an older one, is a warning.
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts

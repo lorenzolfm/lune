@@ -2,18 +2,21 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt as _;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
+use luned::mux::own::server::{self, Probed};
 use luned::program::{self, Ran};
-use luned::{PeerPid, release};
+use luned::release::{self, Side};
+use luned::{Incompatible, PeerPid};
 
 use crate::agents::{self, Harness};
 use crate::daemon::{self, Unreached};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+const GH_HOSTNAME: &str = "github.com";
 
 const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -106,7 +109,7 @@ fn collect(folder: &Path) -> Vec<Check> {
         ));
     }
     checks.push(check_luned(folder));
-    checks.push(check_mux_socket(folder));
+    checks.push(check_mux(folder));
     checks
 }
 
@@ -126,8 +129,8 @@ fn probe_binary(
             stdout,
             stderr,
         }) if status.success() => {
-            let detail = first_line(&stdout)
-                .or_else(|| first_line(&stderr))
+            let detail = version_line(&stdout)
+                .or_else(|| version_line(&stderr))
                 .unwrap_or_else(|| "available".to_owned());
             Check::new(program, Status::Pass, detail)
         }
@@ -151,14 +154,14 @@ fn probe_binary(
 
 fn probe_gh_auth(timeout: Duration) -> Check {
     let mut command = Command::new("gh");
-    command.args(["auth", "status"]);
+    command.args(["auth", "status", "--hostname", GH_HOSTNAME]);
     match program::run(&mut command, timeout) {
         Ok(Ran::Ended { status, .. }) if status.success() => {
             Check::new("gh auth", Status::Pass, "logged in")
         }
         Ok(Ran::Ended { stdout, stderr, .. }) => {
-            let detail = first_line(&stderr)
-                .or_else(|| first_line(&stdout))
+            let detail = gh_auth_failure(&stderr)
+                .or_else(|| gh_auth_failure(&stdout))
                 .unwrap_or_else(|| "not logged in (run `gh auth login`)".to_owned());
             Check::new("gh auth", Status::Warn, detail)
         }
@@ -171,9 +174,17 @@ fn check_luned(folder: &Path) -> Check {
     let tasks = luned::tasks::shared();
     match tasks.block_on(daemon::info(folder)) {
         Ok(info) => {
-            let build = release::spelled(&info.version, info.built);
-            let pid = PeerPid::new(info.pid).map_or_default(|pid| format!(" (pid {pid})"));
-            Check::new("luned", Status::Pass, format!("running ({build}{pid})"))
+            let pid = PeerPid::new(info.pid);
+            match release::of(&info.version, info.built, info.protocol, info.protocol_min) {
+                release::Of::Compatible(peer) => {
+                    let pid = pid.map_or_default(|pid| format!(", pid {pid}"));
+                    Check::new("luned", Status::Pass, format!("running ({peer}{pid})"))
+                }
+                release::Of::Incompatible(build) => {
+                    let status = incompatible(build.side());
+                    Check::new("luned", status, Incompatible::of(build, pid).to_string())
+                }
+            }
         }
         Err(Unreached::NoneRuns(path)) => Check::new(
             "luned",
@@ -187,8 +198,8 @@ fn check_luned(folder: &Path) -> Check {
     }
 }
 
-fn check_mux_socket(folder: &Path) -> Check {
-    let socket = folder.join(luned::mux::own::server::SOCKET);
+fn check_mux(folder: &Path) -> Check {
+    let socket = folder.join(server::SOCKET);
     match fs::symlink_metadata(&socket) {
         Ok(meta) if !meta.file_type().is_socket() => {
             return Check::new(
@@ -202,7 +213,7 @@ fn check_mux_socket(folder: &Path) -> Check {
             return Check::new(
                 "lune-mux",
                 Status::Warn,
-                format!("not running at {} (starts with luned)", socket.display()),
+                format!("not running at {} (luned starts it)", socket.display()),
             );
         }
         Err(error) => {
@@ -213,30 +224,52 @@ fn check_mux_socket(folder: &Path) -> Check {
             );
         }
     }
-    match UnixStream::connect(&socket) {
-        Ok(_stream) => Check::new(
-            "lune-mux",
-            Status::Pass,
-            format!("listening at {}", socket.display()),
-        ),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
+    match luned::tasks::shared().block_on(server::probed(&socket)) {
+        Ok(Probed::Answers(ran)) => {
+            let build = ran.build.map_or_default(|build| format!("{build}, "));
+            let pid = ran.pid.map_or_default(|pid| format!("pid {pid}, "));
             Check::new(
                 "lune-mux",
-                Status::Warn,
-                format!("not running at {} (starts with luned)", socket.display()),
+                Status::Pass,
+                format!("running ({build}{pid}at {})", socket.display()),
             )
         }
+        Ok(Probed::Incompatible { said, side }) => Check::new("lune-mux", incompatible(side), said),
+        Ok(Probed::NoneRuns) => Check::new(
+            "lune-mux",
+            Status::Warn,
+            format!("not running at {} (luned starts it)", socket.display()),
+        ),
         Err(error) => Check::new(
             "lune-mux",
             Status::Fail,
             format!("{}: {error}", socket.display()),
         ),
     }
+}
+
+const fn incompatible(side: Side) -> Status {
+    match side {
+        Side::Behind => Status::Warn,
+        Side::Ahead => Status::Fail,
+    }
+}
+
+fn version_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains(|c: char| c.is_ascii_digit()))
+        .map(str::to_owned)
+        .or_else(|| first_line(bytes))
+}
+
+fn gh_auth_failure(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("X "))
+        .map(str::to_owned)
+        .or_else(|| first_line(bytes))
 }
 
 fn first_line(bytes: &[u8]) -> Option<String> {
@@ -349,7 +382,7 @@ mod tests {
             "doctor must not create the daemon folder"
         );
 
-        let mux_check = check_mux_socket(&missing);
+        let mux_check = check_mux(&missing);
         assert_eq!(mux_check.status, Status::Warn, "{mux_check:?}");
         assert!(mux_check.detail.contains("not running"), "{mux_check:?}");
 
@@ -361,20 +394,59 @@ mod tests {
     }
 
     #[test]
-    fn mux_socket_check_reports_listening_and_non_socket_collision() {
+    fn a_mux_socket_that_never_answers_or_is_no_socket_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let socket_path = dir.path().join(luned::mux::own::server::SOCKET);
+        let socket_path = dir.path().join(server::SOCKET);
 
         let listener = UnixListener::bind(&socket_path).expect("bind mux socket");
-        let listening = check_mux_socket(dir.path());
-        assert_eq!(listening.status, Status::Pass, "{listening:?}");
-        assert!(listening.detail.contains("listening"), "{listening:?}");
+        let silent = check_mux(dir.path());
+        assert_eq!(silent.status, Status::Fail, "{silent:?}");
+        assert!(
+            silent.detail.contains("did not say its build"),
+            "{silent:?}"
+        );
         drop(listener);
+
+        let left_behind = check_mux(dir.path());
+        assert_eq!(left_behind.status, Status::Warn, "{left_behind:?}");
+        assert!(
+            left_behind.detail.contains("not running"),
+            "{left_behind:?}"
+        );
 
         fs::remove_file(&socket_path).expect("remove socket");
         fs::write(&socket_path, b"not a socket").expect("write regular file");
-        let broken = check_mux_socket(dir.path());
+        let broken = check_mux(dir.path());
         assert_eq!(broken.status, Status::Fail, "{broken:?}");
         assert!(broken.detail.contains("not a socket"), "{broken:?}");
+    }
+
+    #[test]
+    fn only_a_peer_this_lune_cannot_replace_fails() {
+        assert_eq!(incompatible(Side::Behind), Status::Warn);
+        assert_eq!(incompatible(Side::Ahead), Status::Fail);
+    }
+
+    #[test]
+    fn a_failed_gh_login_says_why_and_not_only_the_host() {
+        let said = b"github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  \
+            - Active account: true\n";
+        assert_eq!(
+            gh_auth_failure(said).as_deref(),
+            Some("Failed to log in to github.com using token (GH_TOKEN)")
+        );
+        let none = b"You are not logged into any GitHub hosts. To log in, run: gh auth login\n";
+        assert_eq!(
+            gh_auth_failure(none).as_deref(),
+            Some("You are not logged into any GitHub hosts. To log in, run: gh auth login")
+        );
+        assert_eq!(gh_auth_failure(b""), None);
+    }
+
+    #[test]
+    fn a_version_is_read_past_a_line_that_names_only_the_program() {
+        let eza = b"eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\n";
+        assert_eq!(version_line(eza).as_deref(), Some("v0.23.5 [+git]"));
+        assert_eq!(version_line(b"nightly\n").as_deref(), Some("nightly"));
     }
 }

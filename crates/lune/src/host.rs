@@ -14691,7 +14691,9 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views, self.sidebar.has_projects()),
+                            None => {
+                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                            }
                         }
                         (None, Vec::new())
                     }
@@ -14702,7 +14704,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views, self.sidebar.has_projects());
+                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -14889,7 +14891,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -14898,16 +14900,7 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let (heading, hint) = if has_projects {
-        (
-            UNSHOWN_HEADING,
-            format!(
-                "{} or {} on a project's row opens one.",
-                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
-                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-            ),
-        )
-    } else {
+    let (heading, hint) = if no_projects {
         let (code, modifiers) = crate::actions::LEADER;
         let leader = menu::Label::Key(code, modifiers);
         let path = match crate::actions::Action::Projects.placement() {
@@ -14920,6 +14913,15 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect, has_projects: bool) {
         (
             NO_PROJECTS_HEADING,
             format!("Press {path} or {chord} to open a project."),
+        )
+    } else {
+        (
+            UNSHOWN_HEADING,
+            format!(
+                "{} or {} on a project's row opens one.",
+                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+            ),
         )
     };
     let lines = [heading, hint.as_str()];
@@ -30708,7 +30710,7 @@ diff --git a/src/lib.rs b/src/lib.rs
     fn draw_unshown_shows_project_keys_when_no_projects_exist() {
         let area = Rect::new(0, 0, 80, 10);
         let mut buffer = Buffer::empty(area);
-        draw_unshown(&mut buffer, area, false);
+        draw_unshown(&mut buffer, area, true);
         let screen = painted_text(&buffer).join("\n");
         assert!(screen.contains("No projects yet."), "{screen}");
         assert!(
@@ -30719,10 +30721,10 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
-    fn draw_unshown_keeps_worktree_hint_when_projects_exist() {
+    fn draw_unshown_keeps_worktree_hint_unless_no_projects_are_known() {
         let area = Rect::new(0, 0, 80, 10);
         let mut buffer = Buffer::empty(area);
-        draw_unshown(&mut buffer, area, true);
+        draw_unshown(&mut buffer, area, false);
         let screen = painted_text(&buffer).join("\n");
         assert!(screen.contains(UNSHOWN_HEADING), "{screen}");
         assert!(screen.contains("on a project's row opens one."), "{screen}");
@@ -30734,7 +30736,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let full = Rect::new(0, 0, 30, 6);
         let area = Rect::new(5, 1, 20, 4);
         let mut buffer = Buffer::empty(full);
-        draw_unshown(&mut buffer, area, false);
+        draw_unshown(&mut buffer, area, true);
         for y in full.top()..full.bottom() {
             for x in full.left()..full.right() {
                 let inside =

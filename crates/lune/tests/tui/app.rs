@@ -10,7 +10,7 @@ const COLUMNS: u16 = 120;
 
 const ROWS: u16 = 40;
 
-const NO_PROJECTS: &str = "No projects yet.";
+const UNSHOWN: &str = "No worktree to show yet.";
 
 const LOST: &str = "luned: none runs";
 
@@ -54,7 +54,7 @@ fn an_app_opened_with_no_luned_shows_why_only_in_the_status_bar() {
     let (bar, content) = shown.split_last().unwrap();
     assert!(bar.contains(LOST), "{bar}");
     assert!(content.iter().all(|row| !row.contains(LOST)));
-    assert!(column_of(content, NO_PROJECTS) > column_of(content, SIDEBAR_EDGE));
+    assert!(column_of(content, UNSHOWN) > column_of(content, SIDEBAR_EDGE));
 }
 
 #[test]

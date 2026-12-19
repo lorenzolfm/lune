@@ -4884,11 +4884,12 @@ impl Sidebar {
     }
 
     #[must_use]
-    pub fn has_projects(&self) -> bool {
-        self.state()
-            .shelves
-            .iter()
-            .any(|shelf| !shelf.projects().is_empty())
+    pub fn knows_of_no_projects(&self) -> bool {
+        let shelves = &self.state().shelves;
+        !shelves.is_empty()
+            && shelves
+                .iter()
+                .all(|shelf| shelf.kept().is_some_and(<[Known]>::is_empty))
     }
 
     pub fn new(
@@ -16871,6 +16872,33 @@ mod tests {
             panic!("a clone");
         };
         &mut clone.worktrees
+    }
+
+    #[test]
+    fn no_projects_are_known_only_once_every_machine_lists_none() {
+        let far = |reached| Host {
+            remotes: vec![remote("nixos", reached)],
+            ..host(Vec::new(), Vec::new())
+        };
+        let one = || vec![session("x", 10, vec![view(1, 0, "/w/a", "fish")])];
+        let unkept = api::projects::Held::Unkept("its file does not read".to_owned());
+        let unread = Host {
+            projects: Some(api::Projects { held: Some(unkept) }),
+            ..host(Vec::new(), Vec::new())
+        };
+        let mut sidebar = fresh();
+        assert!(!sidebar.knows_of_no_projects(), "luned has said nothing");
+        for (heard, none) in [
+            (host(Vec::new(), Vec::new()), true),
+            (host(one(), Vec::new()), false),
+            (unread, false),
+            (far(up(Vec::new(), Vec::new())), true),
+            (far(up(one(), Vec::new())), false),
+            (far(Reached::Reaching(())), false),
+        ] {
+            sidebar.hear(heard);
+            assert_eq!(sidebar.knows_of_no_projects(), none);
+        }
     }
 
     #[test]
