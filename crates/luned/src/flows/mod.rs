@@ -89,6 +89,9 @@ const MUX_PROBE_ATTEMPTS_MAX: u32 = 15;
 
 const MUX_LOOKED_ATTEMPTS_MAX: u32 = 150;
 
+const NETWORK_RETRY_REFUSAL: &str =
+    "a network retry is already in flight; wait for it to finish, or abort the flow";
+
 const STEP_OPENING_REFUSAL: &str =
     "a step is still opening in this worktree; wait for its view to show, or abort the flow";
 
@@ -1443,7 +1446,6 @@ impl Actor {
         self.pr_poll_in_flight.remove(&worktree);
         self.trust_check_in_flight.remove(&worktree);
         self.selector_check_in_flight.remove(&worktree);
-        self.network_retry_in_flight.remove(&worktree);
         self.github_waits.remove(&worktree);
         minted
     }
@@ -2154,6 +2156,9 @@ impl Actor {
         if paused && self.opens_a_step(worktree) {
             return Err(STEP_OPENING_REFUSAL.to_owned());
         }
+        if paused && self.network_retry_in_flight.contains_key(&worktree) {
+            return Err(NETWORK_RETRY_REFUSAL.to_owned());
+        }
         if paused
             && let Some(view) = run.active_view()
             && self.step_running(view)
@@ -2252,6 +2257,10 @@ impl Actor {
         if awaits_idle && self.opens_a_step(worktree) {
             return ControlOutcome::done(Err(STEP_OPENING_REFUSAL.to_owned()));
         }
+        if awaits_idle && self.network_retry_in_flight.contains_key(&worktree) {
+            return ControlOutcome::done(Err(NETWORK_RETRY_REFUSAL.to_owned()));
+        }
+        let network_retry = control == FlowControl::RetryStep && run.is_waiting_for_network();
         if let Some(view) = held_view
             && self.step_running(view)
         {
@@ -2331,7 +2340,21 @@ impl Actor {
         if stops_the_step {
             self.stop_step_opening(worktree);
         }
-        self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
+        if network_retry {
+            assert_eq!(
+                effects.len(),
+                1,
+                "a manual network retry emits a single retry effect"
+            );
+            let effect = effects
+                .into_iter()
+                .next()
+                .expect("a manual network retry emits one effect");
+            self.github_waits.remove(&worktree);
+            self.dispatch_tracked_network_retry(worktree, effect, worker_tx);
+        } else {
+            self.dispatch_with_take_over_auth(effects, agy_auth, worker_tx);
+        }
         if self.control_failure.is_none() {
             let now = match self.registry.summary(worktree) {
                 Some(summary) if control == FlowControl::TakeOver => {
@@ -4235,6 +4258,7 @@ impl Actor {
                 expected_head,
             } => {
                 let generation = self.current_generation(worktree);
+                let generation_cell = self.generation_cell(worktree, generation);
                 let dir = self.worktree_dir(worktree);
                 let wake_github = self.wake_github.clone();
                 let retry = RetryableGitHub::MergePr {
@@ -4256,6 +4280,7 @@ impl Actor {
                                     merge_method,
                                     &expected_head,
                                     check_arrived,
+                                    || generation_cell.load(Ordering::Acquire) == generation.get(),
                                 )
                             },
                             thread::sleep,
@@ -4277,6 +4302,7 @@ impl Actor {
                 riders,
             } => {
                 let generation = self.current_generation(worktree);
+                let generation_cell = self.generation_cell(worktree, generation);
                 let dir = self.worktree_dir(worktree);
                 let wake_github = self.wake_github.clone();
                 let retry = RetryableGitHub::MergeBatch {
@@ -4300,6 +4326,7 @@ impl Actor {
                                     &expected_head,
                                     &riders,
                                     check_arrived,
+                                    || generation_cell.load(Ordering::Acquire) == generation.get(),
                                 )
                             },
                             thread::sleep,
@@ -10065,5 +10092,224 @@ mod tests {
         h.actor.admit_queued(&h.worker_tx);
         assert_eq!(h.actor.registry.slots(), FlowSlots::of(4, 4).unwrap());
         assert_eq!(h.actor.registry.queued(), Vec::new());
+    }
+
+    #[test]
+    fn manual_retry_step_during_network_wait_dispatches_once_and_refuses_concurrent_retry() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let generation = h.actor.current_generation(wt(1));
+        let now_secs = unix_now_secs();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+                            .to_owned(),
+                    ),
+                ))),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        assert!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        let summary = h
+            .control_at(FlowControl::RetryStep, Revision::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            summary.controls,
+            vec![
+                api::FlowControl::RetryStep as i32,
+                api::FlowControl::Pause as i32,
+                api::FlowControl::Abort as i32,
+            ]
+        );
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+
+        let duplicate = h.control_at(FlowControl::RetryStep, Revision::default());
+        let why = duplicate.unwrap_err();
+        assert!(why.contains("already in flight"), "{why}");
+
+        let retried = lune_waits::heard("manual retry worker finishes", &h.worker_rx);
+        assert!(
+            h.worker_rx.try_recv().is_err(),
+            "refused concurrent retry must not spawn a second worker"
+        );
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: retried.generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                    lune_domain::flows::StageGatePass::Clean,
+                ))),
+                slot: retried.slot,
+            },
+            now_secs + 1,
+            &h.worker_tx,
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(
+            !h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert_eq!(
+            h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .current_stage()
+                .label
+                .as_str(),
+            "review"
+        );
+    }
+
+    #[test]
+    fn pause_during_network_retry_ignores_its_worker_and_resumes_only_once_it_ends() {
+        let spec = FlowSpec::default_spec();
+        let mut h = harnessed(spec.clone());
+        let folder = h.folder_at(Revision::default());
+        h.actor
+            .start_flow(
+                wt(1),
+                folder,
+                Some(&spec.name),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "fix it".to_owned(),
+                    pr: lune_domain::flows::PrOpening::Draft,
+                },
+                &ShipReviewSkills::Default,
+                None,
+                &h.worker_tx,
+            )
+            .unwrap();
+        let step_view = h.open_the_step();
+        h.actor.handle_command(
+            Command::TerminalExited {
+                view: step_view,
+                exit: TerminalExit::Code(0),
+            },
+            &h.worker_tx,
+        );
+        let initial = lune_waits::heard("initial check worker finishes", &h.worker_rx);
+        drop(initial);
+        let gen_before_pause = h.actor.current_generation(wt(1));
+        let now_secs = unix_now_secs();
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: gen_before_pause,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Err(
+                    lune_domain::flows::StageGateFailure::Failed(
+                        "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"
+                            .to_owned(),
+                    ),
+                ))),
+                slot: None,
+            },
+            now_secs,
+            &h.worker_tx,
+        );
+        h.control_at(FlowControl::RetryStep, Revision::default())
+            .unwrap();
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        let stale = lune_waits::heard("in-flight retry worker completes", &h.worker_rx);
+
+        h.control_at(FlowControl::Pause, Revision::default())
+            .unwrap();
+        assert!(h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(
+            !h.actor
+                .registry
+                .get(wt(1))
+                .unwrap()
+                .is_waiting_for_network()
+        );
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        assert!(h.actor.current_generation(wt(1)) > gen_before_pause);
+        for control in [
+            FlowControl::Resume,
+            FlowControl::RetryStep,
+            FlowControl::TakeOver,
+        ] {
+            let why = h.control_at(control, Revision::default()).unwrap_err();
+            assert!(why.contains("already in flight"), "{control:?}: {why}");
+        }
+        let why = h
+            .actor
+            .applied_switch(wt(1), FlowHarness::Codex, FlowControl::Resume, &h.worker_tx)
+            .unwrap_err();
+        assert!(why.contains("already in flight"), "{why}");
+
+        h.actor.handle_worker_done_at(
+            WorkerDone {
+                worktree: wt(1),
+                generation: stale.generation,
+                report: WorkerReport::Operation(FlowEvent::StagePostConditionsChecked(Ok(
+                    lune_domain::flows::StageGatePass::Clean,
+                ))),
+                slot: stale.slot,
+            },
+            now_secs + 2,
+            &h.worker_tx,
+        );
+        assert!(!h.actor.network_retry_in_flight.contains_key(&wt(1)));
+        assert!(matches!(
+            h.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+
+        h.control_at(FlowControl::Resume, Revision::default())
+            .unwrap();
+        assert!(matches!(h.phase(), FlowPhase::CheckingStage(_)));
+        let resumed = lune_waits::heard("resumed check worker finishes", &h.worker_rx);
+        drop(resumed);
     }
 }
