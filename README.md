@@ -301,7 +301,7 @@ on the list it showed last.
 
 Press `p` on a project, worktree, view, flow or orchestrator to filter the
 sidebar to that project. Press `p` again in any sidebar section to show all
-projects. To switch the filter directly, open Projects (`Super o`), highlight
+projects. `Space p f` does the same when single-key shortcuts are off. To switch the filter directly, open Projects (`Super o`), highlight
 an open project and press `Ctrl f`. While filtered, Reviews shows saved reviews
 whose pull requests are linked to the project's worktrees. Opening a review
 from this list takes you to its matching worktree on the selected machine.
