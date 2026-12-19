@@ -1,5 +1,7 @@
+import Foundation
 import LunePhone
 import SwiftUI
+import UIKit
 
 enum NewAgentDestination: Hashable {
     case agent(TerminalKey)
@@ -31,6 +33,7 @@ struct NewAgentView: View {
     let onOpen: (NewAgentDestination) -> Void
     @Environment(Luned.self) private var luned
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var harness = Harness.claudeCode
     @State private var branch = ""
@@ -250,12 +253,24 @@ extension NewAgentView {
         .background(Palette.surface)
     }
 
-    private func dictationNotice(_ notice: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Label(notice, systemImage: "mic.slash")
+    private func dictationNotice(_ notice: DictationNotice) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Label(notice.message, systemImage: "mic.slash")
                 .font(.caption)
                 .foregroundStyle(Palette.mute)
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if notice.opensSettings,
+                let settingsURL = URL(string: UIApplication.openSettingsURLString)
+            {
+                Button("Open Settings") {
+                    openURL(settingsURL)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Palette.accent)
+                .touchTarget()
+                .buttonStyle(.borderless)
+            }
             Button {
                 dictation.clearNotice()
             } label: {
@@ -332,7 +347,7 @@ extension NewAgentView {
 
     private func toggleDictation() {
         if dictation.isActive {
-            dictation.stop()
+            dictation.toggle(into: outbox)
             return
         }
         guard canDictate else { return }
