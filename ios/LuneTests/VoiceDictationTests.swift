@@ -12,7 +12,7 @@ struct VoiceDictationTests {
     ) -> VoiceDictation {
         VoiceDictation(
             capture: AudioCapture(queue: queue, startSession: startSession),
-            requestSpeech: { .authorized },
+            requestSpeech: { nil },
             requestMicrophone: { true }
         )
     }
@@ -45,11 +45,11 @@ struct VoiceDictationTests {
             offMain.withLock { $0.append(!Thread.isMainThread) }
             Thread.sleep(forTimeInterval: 0.12)
             startDone.signal()
-            return {
+            return CaptureHandle(cancel: {
                 offMain.withLock { $0.append(!Thread.isMainThread) }
                 Thread.sleep(forTimeInterval: 0.12)
                 stopDone.signal()
-            }
+            })
         }
         let outbox = Outbox()
         let clock = ContinuousClock()
@@ -95,14 +95,14 @@ struct VoiceDictationTests {
             if attempt == 2 {
                 secondStarted.signal()
             }
-            return {
+            return CaptureHandle(cancel: {
                 events.withLock { $0.append("stop-begin-\(attempt)") }
                 if attempt == 1 {
                     stopEntered.signal()
                     releaseStop.wait()
                 }
                 events.withLock { $0.append("stop-end-\(attempt)") }
-            }
+            })
         }
         let outbox = Outbox()
 
@@ -146,10 +146,10 @@ struct VoiceDictationTests {
         let dictation = makeDictation(queue: queue) { _ in
             startEntered.signal()
             releaseStart.wait()
-            return {
+            return CaptureHandle(cancel: {
                 stopCount.withLock { $0 += 1 }
                 stopDone.signal()
-            }
+            })
         }
         let outbox = Outbox()
 
@@ -183,9 +183,9 @@ struct VoiceDictationTests {
         let dictation = makeDictation(queue: queue) { _ in
             startEntered.signal()
             releaseStart.wait()
-            return {
+            return CaptureHandle(cancel: {
                 stopDone.signal()
-            }
+            })
         }
         let outbox = Outbox()
         outbox.typed = "draft"
@@ -231,9 +231,9 @@ struct VoiceDictationTests {
             } else {
                 secondStarted.signal()
             }
-            return {
+            return CaptureHandle(cancel: {
                 stoppedSessions.withLock { $0.append(attempt) }
-            }
+            })
         }
         let outbox = Outbox()
 
@@ -255,6 +255,54 @@ struct VoiceDictationTests {
         await drain(queue)
         #expect(stoppedSessions.withLock { $0 } == [1, 2])
     }
+}
+
+extension VoiceDictationTests {
+    @Test func toggleWhileListeningFinishesOffMainAndAcceptsFinalTranscript() async {
+        let queue = DispatchQueue(
+            label: "com.lorenzolfm.lune.tests.voice.finish", qos: .userInitiated)
+        let emitter = LockedBox<AudioCapture.EventHandler?>(nil)
+        let finishDone = DispatchSemaphore(value: 0)
+        let events = LockedBox<[String]>([])
+
+        let dictation = makeDictation(queue: queue) { onEvent in
+            emitter.withLock { $0 = onEvent }
+            return CaptureHandle(
+                finish: {
+                    events.withLock { $0.append("finish-\(!Thread.isMainThread)") }
+                    Thread.sleep(forTimeInterval: 0.08)
+                    finishDone.signal()
+                },
+                cancel: {
+                    events.withLock { $0.append("cancel-\(!Thread.isMainThread)") }
+                },
+                cancelFinishing: {
+                    events.withLock { $0.append("cancelFinishing-\(!Thread.isMainThread)") }
+                }
+            )
+        }
+        let outbox = Outbox()
+        outbox.typed = "hello"
+
+        dictation.toggle(into: outbox)
+        await waitUntil { dictation.isListening }
+
+        let clock = ContinuousClock()
+        let finishElapsed = clock.measure {
+            dictation.toggle(into: outbox)
+        }
+        #expect(finishElapsed < .milliseconds(50))
+        #expect(dictation.state == .finishing)
+
+        await signalled(finishDone)
+        let sendEvent = emitter.withLock { $0 }
+        sendEvent?(.transcript("world", isFinal: true))
+        #expect(outbox.typed == "hello world")
+        #expect(dictation.state == .idle)
+
+        await drain(queue)
+        #expect(events.withLock { $0 } == ["finish-true", "cancelFinishing-true"])
+    }
 
     @Test func transcriptsAndStartErrorsPreserveExistingBehavior() async {
         let queue = DispatchQueue(
@@ -264,9 +312,9 @@ struct VoiceDictationTests {
 
         let dictation = makeDictation(queue: queue) { onEvent in
             emitter.withLock { $0 = onEvent }
-            return {
+            return CaptureHandle(cancel: {
                 stopCount.withLock { $0 += 1 }
-            }
+            })
         }
         let outbox = Outbox()
         outbox.typed = "hello"
@@ -291,6 +339,6 @@ struct VoiceDictationTests {
         failing.toggle(into: outbox)
         await waitUntil { failing.notice != nil }
         #expect(!failing.isActive)
-        #expect(failing.notice == VoiceStartError.unavailable.message)
+        #expect(failing.notice == DictationNotice(message: VoiceStartError.unavailable.message))
     }
 }

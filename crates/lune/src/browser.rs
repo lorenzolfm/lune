@@ -95,22 +95,22 @@ fn open_by(mut opener: Command, url: &str, events: &Events) -> Result<(), String
 }
 
 #[cfg(target_os = "macos")]
-struct Opening(Child);
+pub(crate) struct Opening(Child);
 
 #[cfg(target_os = "macos")]
 impl Opening {
-    fn child(&mut self) -> &mut Child {
+    pub(crate) fn child(&mut self) -> &mut Child {
         &mut self.0
     }
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_detached(opener: &mut Command) -> io::Result<Opening> {
+pub(crate) fn spawn_detached(opener: &mut Command) -> io::Result<Opening> {
     opener.process_group(0).spawn().map(Opening)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_detached(opener: &mut Command) -> io::Result<luned::program::Alone> {
+pub(crate) fn spawn_detached(opener: &mut Command) -> io::Result<luned::program::Alone> {
     luned::program::Alone::started(opener)
 }
 

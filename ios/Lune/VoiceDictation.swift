@@ -1,237 +1,36 @@
 import AVFAudio
-import Dispatch
 import Foundation
 import Observation
 import Speech
+import SwiftUI
 
-nonisolated enum VoiceEvent: Sendable {
-    case transcript(String, isFinal: Bool)
-    case interrupted(String)
-    case failed(String)
+nonisolated enum DictationState: Equatable, Sendable {
+    case idle, starting, listening, finishing
 }
 
-nonisolated enum SpeechAuthorization: Sendable {
-    case authorized
-    case denied(String)
-}
-
-nonisolated enum VoiceStartError: Error {
-    case unavailable, onDeviceUnavailable, invalidAudioFormat
-
-    var message: String {
-        switch self {
-        case .unavailable:
-            "Speech recognition isn't available right now. You can still type your reply."
-        case .onDeviceUnavailable:
-            "On-device dictation isn't available for this language. You can still type your reply."
-        case .invalidAudioFormat:
-            "Microphone input isn't available right now. You can still type your reply."
-        }
-    }
-}
-
-nonisolated private struct RunningCapture: @unchecked Sendable {
-    let engine: AVAudioEngine
-    let request: SFSpeechAudioBufferRecognitionRequest
-    let task: SFSpeechRecognitionTask
-    let observers: [any NSObjectProtocol]
-
-    func stop() {
-        observers.forEach(NotificationCenter.default.removeObserver)
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
-        request.endAudio()
-        task.cancel()
-        try? AVAudioSession.sharedInstance().setActive(
-            false, options: .notifyOthersOnDeactivation)
-    }
-}
-
-nonisolated final class AudioCapture: @unchecked Sendable {
-    typealias EventHandler = @Sendable @MainActor (VoiceEvent) -> Void
-    typealias StopRunning = @Sendable () -> Void
-    typealias StartSession = @Sendable (@escaping EventHandler) throws -> StopRunning
-
-    private static let sharedQueue = DispatchQueue(
-        label: "com.lorenzolfm.lune.voice-dictation", qos: .userInitiated)
-
-    private let queue: DispatchQueue
-    private let startSession: StartSession
-    private var running: (sessionID: UInt64, stop: StopRunning)?
-
-    init(
-        queue: DispatchQueue = AudioCapture.sharedQueue,
-        startSession: @escaping StartSession = AudioCapture.liveStart
-    ) {
-        self.queue = queue
-        self.startSession = startSession
-    }
-
-    deinit {
-        guard let active = running else { return }
-        running = nil
-        let stopRunning = active.stop
-        queue.async { stopRunning() }
-    }
-
-    func start(sessionID: UInt64, onEvent: @escaping EventHandler) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    try self.startOnQueue(sessionID: sessionID, onEvent: onEvent)
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    func stop(sessionID: UInt64? = nil) {
-        queue.async { self.stopOnQueue(sessionID: sessionID) }
-    }
-
-    private func startOnQueue(sessionID: UInt64, onEvent: @escaping EventHandler) throws {
-        stopOnQueue(sessionID: nil)
-        precondition(running == nil)
-        let stopRunning = try startSession(onEvent)
-        running = (sessionID: sessionID, stop: stopRunning)
-    }
-
-    private func stopOnQueue(sessionID: UInt64?) {
-        guard let active = running else { return }
-        if let sessionID, active.sessionID != sessionID { return }
-        running = nil
-        active.stop()
-    }
-
-    private static func liveStart(onEvent: @escaping EventHandler) throws -> StopRunning {
-        let recognizer = try makeRecognizer()
-        try activateSession()
-        do {
-            let active = try startCapture(recognizer: recognizer, onEvent: onEvent)
-            return { active.stop() }
-        } catch {
-            try? AVAudioSession.sharedInstance().setActive(
-                false, options: .notifyOthersOnDeactivation)
-            throw error
-        }
-    }
-
-    private static func startCapture(
-        recognizer: SFSpeechRecognizer,
-        onEvent: @escaping EventHandler
-    ) throws -> RunningCapture {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw VoiceStartError.invalidAudioFormat
-        }
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = true
-        let task = makeTask(recognizer: recognizer, request: request, onEvent: onEvent)
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            engine.stop()
-            inputNode.removeTap(onBus: 0)
-            request.endAudio()
-            task.cancel()
-            throw error
-        }
-        let observers = makeObservers(engine: engine, onEvent: onEvent)
-        return RunningCapture(engine: engine, request: request, task: task, observers: observers)
-    }
-
-    private static func makeTask(
-        recognizer: SFSpeechRecognizer,
-        request: SFSpeechAudioBufferRecognitionRequest,
-        onEvent: @escaping EventHandler
-    ) -> SFSpeechRecognitionTask {
-        recognizer.recognitionTask(with: request) { result, error in
-            let transcript = result.map {
-                (text: $0.bestTranscription.formattedString, isFinal: $0.isFinal)
-            }
-            let failure = error?.localizedDescription
-            guard transcript != nil || failure != nil else { return }
-            let isFinal = transcript?.isFinal ?? false
-            Task { @MainActor in
-                if let transcript {
-                    onEvent(.transcript(transcript.text, isFinal: transcript.isFinal))
-                }
-                if let failure, !isFinal { onEvent(.failed(failure)) }
-            }
-        }
-    }
-
-    private static func makeRecognizer() throws -> SFSpeechRecognizer {
-        guard let recognizer = SFSpeechRecognizer(locale: .current), recognizer.isAvailable else {
-            throw VoiceStartError.unavailable
-        }
-        guard recognizer.supportsOnDeviceRecognition else {
-            throw VoiceStartError.onDeviceUnavailable
-        }
-        return recognizer
-    }
-
-    private static func activateSession() throws {
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
-        try session.setActive(true, options: .notifyOthersOnDeactivation)
-    }
-
-    private static func makeObservers(
-        engine: AVAudioEngine,
-        onEvent: @escaping EventHandler
-    ) -> [any NSObjectProtocol] {
-        let center = NotificationCenter.default
-        let interruption = center.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(), queue: nil
-        ) { notification in
-            guard
-                let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                AVAudioSession.InterruptionType(rawValue: rawType) == .began
-            else { return }
-            Task { @MainActor in
-                onEvent(.interrupted("Dictation stopped because audio was interrupted."))
-            }
-        }
-        let configuration = center.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { _ in
-            Task { @MainActor in
-                onEvent(.interrupted("Dictation stopped because the audio device changed."))
-            }
-        }
-        return [interruption, configuration]
-    }
+nonisolated struct DictationNotice: Equatable, Sendable {
+    let message: String
+    var opensSettings = false
 }
 
 @Observable
 final class VoiceDictation {
     private enum Phase {
-        case idle(notice: String?)
+        case idle(notice: DictationNotice?)
         case starting(id: UInt64, task: Task<Void, Never>)
         case listening(id: UInt64, baseText: String)
+        case finishing(id: UInt64, baseText: String, timeout: Task<Void, Never>)
     }
 
     private let capture: AudioCapture
-    private let requestSpeech: @Sendable () async -> SpeechAuthorization
+    private let requestSpeech: @Sendable () async -> DictationNotice?
     private let requestMicrophone: @Sendable () async -> Bool
     private var phase: Phase = .idle(notice: nil)
     private var nextSessionID: UInt64 = 0
 
     init(
         capture: AudioCapture = AudioCapture(),
-        requestSpeech: @escaping @Sendable () async -> SpeechAuthorization =
+        requestSpeech: @escaping @Sendable () async -> DictationNotice? =
             VoiceDictation.ensureSpeechAuthorization,
         requestMicrophone: @escaping @Sendable () async -> Bool =
             VoiceDictation.ensureMicrophonePermission
@@ -241,31 +40,32 @@ final class VoiceDictation {
         self.requestMicrophone = requestMicrophone
     }
 
-    var isListening: Bool { if case .listening = phase { true } else { false } }
+    var state: DictationState {
+        switch phase {
+        case .idle: .idle
+        case .starting: .starting
+        case .listening: .listening
+        case .finishing: .finishing
+        }
+    }
 
-    var isActive: Bool { if case .idle = phase { false } else { true } }
+    var isListening: Bool { state == .listening }
+    var isActive: Bool { state != .idle }
 
-    var notice: String? { if case .idle(let notice) = phase { notice } else { nil } }
+    var notice: DictationNotice? {
+        if case .idle(let notice) = phase { notice } else { nil }
+    }
 
     func toggle(into outbox: Outbox) {
         switch phase {
         case .idle: start(into: outbox)
-        case .starting, .listening: stop()
+        case .starting, .finishing: stop()
+        case .listening(let sessionID, let baseText):
+            beginFinish(sessionID: sessionID, baseText: baseText)
         }
     }
 
-    func stop() {
-        switch phase {
-        case .idle: return
-        case .starting(_, let task):
-            task.cancel()
-            capture.stop()
-            phase = .idle(notice: nil)
-        case .listening:
-            capture.stop()
-            phase = .idle(notice: nil)
-        }
-    }
+    func stop() { endCapture(notice: nil) }
 
     func clearNotice() {
         if case .idle = phase { phase = .idle(notice: nil) }
@@ -283,19 +83,18 @@ final class VoiceDictation {
         let speechCheck = requestSpeech
         let micCheck = requestMicrophone
         let task = Task { [weak self] in
-            let speech = await speechCheck()
+            let speechNotice = await speechCheck()
             guard !Task.isCancelled, let self, self.isStarting(sessionID) else { return }
-            if case .denied(let message) = speech {
-                self.phase = .idle(notice: message)
+            if let speechNotice {
+                self.failStart(speechNotice)
                 return
             }
             let micAllowed = await micCheck()
             guard !Task.isCancelled, self.isStarting(sessionID) else { return }
             guard micAllowed else {
-                self.phase = .idle(
-                    notice:
-                        "Microphone access is turned off. Enable it in Settings or type your reply."
-                )
+                let message =
+                    "Microphone access is turned off. Enable it in Settings or type your reply."
+                self.failStart(DictationNotice(message: message, opensSettings: true))
                 return
             }
             await self.beginCapture(sessionID: sessionID, into: outbox)
@@ -303,10 +102,15 @@ final class VoiceDictation {
         phase = .starting(id: sessionID, task: task)
     }
 
+    private func failStart(_ notice: DictationNotice) {
+        phase = .idle(notice: notice)
+        AccessibilityNotification.Announcement(notice.message).post()
+    }
+
     private func beginCapture(sessionID: UInt64, into outbox: Outbox) async {
         guard !Task.isCancelled, isStarting(sessionID) else { return }
         guard !outbox.locked else {
-            phase = .idle(notice: nil)
+            endCapture(notice: nil)
             return
         }
         do {
@@ -314,77 +118,117 @@ final class VoiceDictation {
                 self?.handle(event, sessionID: sessionID, into: outbox)
             }
             guard !Task.isCancelled, isStarting(sessionID) else {
-                capture.stop(sessionID: sessionID)
+                capture.cancel(sessionID: sessionID)
                 return
             }
             guard !outbox.locked else {
-                capture.stop(sessionID: sessionID)
-                phase = .idle(notice: nil)
+                endCapture(notice: nil)
                 return
             }
             phase = .listening(id: sessionID, baseText: outbox.typed)
             precondition(isListening)
+            AccessibilityNotification.Announcement("Dictation listening").post()
         } catch {
-            capture.stop(sessionID: sessionID)
+            capture.cancel(sessionID: sessionID)
             guard !Task.isCancelled, isStarting(sessionID) else { return }
             let message =
                 (error as? VoiceStartError)?.message
                 ?? "Dictation couldn't start (\(error.localizedDescription)). You can still type your reply."
-            phase = .idle(notice: message)
+            failStart(DictationNotice(message: message))
+        }
+    }
+
+    private func beginFinish(sessionID: UInt64, baseText: String) {
+        capture.finish(sessionID: sessionID)
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled, let self else { return }
+            if case .finishing(let activeID, _, _) = self.phase, activeID == sessionID {
+                self.endCapture(notice: nil)
+            }
+        }
+        phase = .finishing(id: sessionID, baseText: baseText, timeout: timeout)
+    }
+
+    private func activeSession(_ sessionID: UInt64) -> (String, Bool)? {
+        switch phase {
+        case .listening(let id, let base) where id == sessionID: (base, false)
+        case .finishing(let id, let base, _) where id == sessionID: (base, true)
+        default: nil
         }
     }
 
     private func handle(_ event: VoiceEvent, sessionID: UInt64, into outbox: Outbox) {
-        guard case .listening(let activeID, let baseText) = phase, activeID == sessionID else {
-            return
-        }
+        guard let (baseText, isFinishing) = activeSession(sessionID) else { return }
         guard !outbox.locked else {
             endCapture(notice: nil)
             return
         }
         switch event {
         case .transcript(let spoken, let isFinal):
-            outbox.typed = Self.merged(base: baseText, spoken: spoken)
+            let lostWords = isFinal && spoken.isEmpty
+            if !lostWords { outbox.typed = Self.merged(base: baseText, spoken: spoken) }
             if isFinal { endCapture(notice: nil) }
-        case .interrupted(let message): endCapture(notice: message)
-        case .failed(let message): endCapture(notice: "Dictation stopped: \(message)")
+        case .interrupted(let message):
+            endCapture(notice: isFinishing ? nil : DictationNotice(message: message))
+        case .failed(let message):
+            let notice =
+                isFinishing ? nil : DictationNotice(message: "Dictation stopped: \(message)")
+            endCapture(notice: notice)
         }
     }
 
-    private func endCapture(notice: String?) {
-        if case .listening = phase { capture.stop() }
+    private func endCapture(notice: DictationNotice?) {
+        switch phase {
+        case .idle: return
+        case .starting(let id, let task):
+            task.cancel()
+            capture.cancel(sessionID: id)
+        case .listening(let id, _):
+            capture.cancel(sessionID: id)
+        case .finishing(let id, _, let timeout):
+            timeout.cancel()
+            capture.cancel(sessionID: id)
+        }
         phase = .idle(notice: notice)
+        AccessibilityNotification.Announcement(notice?.message ?? "Dictation stopped").post()
     }
 
     private static func merged(base: String, spoken: String) -> String {
         if base.isEmpty { return spoken }
         if spoken.isEmpty { return base }
-        if base.last?.isWhitespace == true { return base + spoken }
-        return "\(base) \(spoken)"
+        return base.last?.isWhitespace == true ? base + spoken : "\(base) \(spoken)"
     }
 
-    nonisolated private static func speechAuthorization(
+    nonisolated private static func speechNotice(
         for status: SFSpeechRecognizerAuthorizationStatus
-    ) -> SpeechAuthorization {
+    ) -> DictationNotice? {
         switch status {
-        case .authorized: .authorized
+        case .authorized: nil
         case .restricted:
-            .denied(
-                "Speech recognition is restricted on this device. You can still type your reply.")
+            DictationNotice(
+                message:
+                    "Speech recognition is restricted on this device. You can still type your reply."
+            )
         case .denied, .notDetermined:
-            .denied("Speech recognition is turned off. Enable it in Settings or type your reply.")
+            DictationNotice(
+                message:
+                    "Speech recognition is turned off. Enable it in Settings or type your reply.",
+                opensSettings: true)
         @unknown default:
-            .denied("Speech recognition isn't available right now. You can still type your reply.")
+            DictationNotice(
+                message:
+                    "Speech recognition isn't available right now. You can still type your reply.")
         }
     }
 
-    nonisolated private static func ensureSpeechAuthorization() async -> SpeechAuthorization {
+    nonisolated private static func ensureSpeechAuthorization() async -> DictationNotice? {
         let current = SFSpeechRecognizer.authorizationStatus()
-        guard current == .notDetermined else { return speechAuthorization(for: current) }
+        guard current == .notDetermined else { return speechNotice(for: current) }
         let requested = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
         }
-        return speechAuthorization(for: requested)
+        return speechNotice(for: requested)
     }
 
     nonisolated private static func ensureMicrophonePermission() async -> Bool {

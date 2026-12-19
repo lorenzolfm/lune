@@ -1027,6 +1027,7 @@ message Project {
 
   message Unopened {
     repeated string subfolders = 1;
+    repeated string folders = 2;
   }
 }
 
