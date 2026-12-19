@@ -58,6 +58,8 @@ const READ_BYTES: usize = 64 * 1024;
 
 const READS_PER_TURN: usize = 16;
 
+const FRONT_SETTLE_PASSES_MAX: usize = 4;
+
 const MESSAGES_MAX: usize = 256;
 
 const MESSAGES_PER_TURN: usize = 64;
@@ -81,6 +83,7 @@ pub const CLIENT_COPIES_MAX: usize = 4;
 const FOR_WORDS: usize = 8;
 
 const _: () = assert!(INITIAL_LOOK_RETRIES_MAX > 0);
+const _: () = assert!(FRONT_SETTLE_PASSES_MAX > 0);
 const _: () = assert!(FOR_WORDS > 0);
 const _: () = assert!(FOR_WORDS < CLIENT_MESSAGES);
 const _: () = assert!(CLIENT_COPIES_MAX > 0);
@@ -463,14 +466,16 @@ pub fn start(
     })
 }
 
+#[derive(Clone)]
 struct Shown {
     at: At,
     flags: Flags,
 }
 
+#[derive(Clone)]
 enum At {
     Bottom(Draw),
-    Back(View),
+    Back { view: Arc<View>, fresh: bool },
 }
 
 struct Watcher {
@@ -1415,6 +1420,7 @@ impl Thread {
         let scrollback = self.screen.scrollback();
         for watcher in &mut self.watchers {
             watcher.back = watcher.back.min(scrollback);
+            watcher.stale_back();
         }
         self.dirty = true;
         Ok(())
@@ -1514,6 +1520,7 @@ impl Thread {
         assert!(back <= scrollback);
         if back != watcher.back {
             watcher.back = back;
+            watcher.stale_back();
             self.dirty = true;
         }
     }
@@ -1546,54 +1553,42 @@ impl Thread {
             shell,
             ..
         } = &mut **running;
-        let mut total = 0;
-        let mut marks: Vec<Mark> = Vec::new();
-        let mut resume_reports: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut copied: Option<ClipboardOp> = None;
-        let mut pushed = Pushed::Rows(0);
-        let mut too_long = 0;
-        let mut oldest = Oldest::Kept;
-        while total < most {
-            match pty.near.read(&mut self.buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    total += read;
-                    let written = self
-                        .screen
-                        .write(&self.buffer[..read])
-                        .map_err(io::Error::other)?;
-                    let kept = unread.answer(&written.answers);
-                    too_long += kept.too_long;
-                    if kept.oldest == Oldest::Lost {
-                        oldest = Oldest::Lost;
-                    }
-                    marks.extend(written.marks);
-                    for body in written.resume_reports {
-                        push_bounded_resume_report(&mut resume_reports, body);
-                    }
-                    if let Some(op) = written.copied {
-                        copied = Some(op);
-                    }
-                    pushed = pushed.then(written.pushed);
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error)
-                    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
-                {
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        answers_lost(self.key.id, Kept { too_long, oldest });
-        if total == 0 {
+        let mut drained = Drained::new();
+        let first = drained.read_once(
+            &mut &pty.near,
+            &mut self.buffer,
+            &mut self.screen,
+            unread,
+            most,
+        )?;
+        let in_front = if drained.marks.is_empty() {
+            false
+        } else {
+            let own_group = Some(Group::of_process(*pid));
+            drained.settle_marks(
+                &mut &pty.near,
+                &mut self.buffer,
+                &mut self.screen,
+                unread,
+                most,
+                || pty.front_group() == own_group,
+            )?
+        };
+        answers_lost(
+            self.key.id,
+            Kept {
+                too_long: drained.too_long,
+                oldest: drained.oldest,
+            },
+        );
+        if first == 0 {
+            assert_eq!(drained.total, 0);
+            assert_eq!(drained.marks.len(), 0);
             return Ok(false);
         }
         looks.heard(Instant::now());
-        if !marks.is_empty() {
+        if !drained.marks.is_empty() {
             let now = Now::current();
-            let in_front = pty.front_group() == Some(Group::of_process(*pid));
             let job = |group: Group| {
                 let leader = process::process(group.leader())?;
                 Some(if leader.stopped {
@@ -1602,15 +1597,15 @@ impl Thread {
                     Job::Runs
                 })
             };
-            shell.read(marks, now, in_front, job);
+            shell.read(drained.marks, now, in_front, job);
         }
-        if !resume_reports.is_empty() {
-            assert!(resume_reports.len() <= RESUME_REPORTS_PER_TURN_MAX);
+        if !drained.resume_reports.is_empty() {
+            assert!(drained.resume_reports.len() <= RESUME_REPORTS_PER_TURN_MAX);
             let now_wall = SystemTime::now();
             let real_uid = rustix::process::getuid().as_raw();
             let effective_uid = rustix::process::geteuid().as_raw();
             self.resumes.held.apply_reports(
-                &resume_reports,
+                &drained.resume_reports,
                 now_wall,
                 real_uid,
                 effective_uid,
@@ -1618,7 +1613,7 @@ impl Thread {
             );
             self.resumes.tell(self.key.id, &self.mux);
         }
-        match copied {
+        match drained.copied {
             Some(ClipboardOp::Copy(text)) => {
                 let text = Arc::new(text);
                 for watcher in &mut self.watchers {
@@ -1633,10 +1628,7 @@ impl Thread {
             None => {}
         }
         self.dirty = true;
-        let scrollback = self.screen.scrollback();
-        for watcher in &mut self.watchers {
-            watcher.back = pushed.moved(watcher.back, scrollback);
-        }
+        self.advance_watchers(drained.pushed, drained.any_resized);
         self.synced = match (self.screen.syncs(), self.synced) {
             (true, None) => Some(Instant::now()),
             (true, since) => since,
@@ -1745,68 +1737,358 @@ impl Thread {
                 ready.push(index);
             }
         }
-        let mut views: Vec<(usize, View)> = Vec::new();
+        if ready.iter().any(|&index| self.watchers[index].back == 0) {
+            let flags = Flags {
+                clusters,
+                tracks,
+                scrollback: Scrollback::at_bottom(scrollback)
+                    .expect("a terminal's scrollback is counted in a u32"),
+            };
+            let drawn = self.screen.drawn().map_err(io::Error::other)?;
+            let shown = Shown {
+                at: At::Bottom(drawn.draw()),
+                flags,
+            };
+            let mut groups = Vec::new();
+            for &index in &ready {
+                let watcher = &mut self.watchers[index];
+                if watcher.back != 0 {
+                    continue;
+                }
+                let Some(since) = bottom_since(watcher.shown.as_ref(), flags, &drawn) else {
+                    watcher.owed = false;
+                    continue;
+                };
+                if ready.len() == 1 {
+                    watcher.deliver(
+                        frame::said(self.key, drawn.view(), &since, flags),
+                        shown.clone(),
+                    );
+                } else {
+                    push_since_group(&mut groups, index, since);
+                }
+            }
+            deliver_view_groups(self.key, &mut self.watchers, drawn.view(), &shown, &groups);
+        }
+        let mut views: Vec<(usize, Arc<View>)> = Vec::new();
         for &index in &ready {
-            let back = self.watchers[index].back;
-            if back != 0 && !views.iter().any(|(at, _)| *at == back) {
-                let view = self.screen.scrolled(back).map_err(io::Error::other)?;
+            let watcher = &self.watchers[index];
+            let back = watcher.back;
+            if back == 0 || watcher.fresh_back().is_some() {
+                continue;
+            }
+            if !views.iter().any(|(at, _)| *at == back) {
+                let view = Arc::new(self.screen.scrolled(back).map_err(io::Error::other)?);
                 views.push((back, view));
             }
         }
-        let drawn = if ready.iter().any(|&index| self.watchers[index].back == 0) {
-            Some(self.screen.drawn().map_err(io::Error::other)?)
-        } else {
-            None
-        };
+        let size = self.screen.size();
+        let mut batches: Vec<ScrolledBatch> = Vec::new();
         for &index in &ready {
             let watcher = &mut self.watchers[index];
-            let shown = watcher.shown.as_ref();
-            let (flags, view, change) = if watcher.back == 0 {
-                let flags = Flags {
-                    clusters,
-                    tracks,
-                    scrollback: Scrollback::at_bottom(scrollback)
-                        .expect("a terminal's scrollback is counted in a u32"),
-                };
-                let drawn = drawn
-                    .as_ref()
-                    .expect("a drawn screen for each client at the bottom, drawn above");
-                let change = bottom_since(shown, flags, drawn)
-                    .map(|since| (since, At::Bottom(drawn.draw())));
-                (flags, drawn.view(), change)
+            if watcher.back == 0 {
+                continue;
+            }
+            let flags = Flags {
+                clusters,
+                tracks,
+                scrollback: Scrollback::scrolled(watcher.back, scrollback)
+                    .expect("a watcher's scrollback offset fits within the terminal's scrollback"),
+            };
+            let change = if let Some((before, flags_before)) = watcher.fresh_back() {
+                assert_eq!(
+                    before.size(),
+                    size,
+                    "a fresh look back is the screen's size"
+                );
+                if flags_before == flags {
+                    None
+                } else {
+                    Some((Since::Changed(Vec::new()), Arc::clone(before)))
+                }
             } else {
-                let flags = Flags {
-                    clusters,
-                    tracks,
-                    scrollback: Scrollback::scrolled(watcher.back, scrollback).expect(
-                        "a watcher's scrollback offset fits within the terminal's scrollback",
-                    ),
-                };
-                let view = &views
+                let view = views
                     .iter()
                     .find(|(back, _)| *back == watcher.back)
-                    .expect("a view from where the client looks, drawn above")
-                    .1;
-                let change =
-                    back_since(shown, flags, view).map(|since| (since, At::Back(view.clone())));
-                (flags, view, change)
+                    .map(|(_, view)| Arc::clone(view))
+                    .expect("a view from where the client looks, drawn above");
+                back_since(watcher.shown.as_ref(), flags, &view).map(|since| (since, view))
             };
-            let Some((since, at)) = change else {
+            let Some((since, view)) = change else {
+                watcher.freshen_back();
                 watcher.owed = false;
                 continue;
             };
-            let said = frame::said(self.key, view, &since, flags);
-            match sent(&watcher.viewer.frames, said) {
-                Sent::Taken => {
-                    watcher.shown = Some(Shown { at, flags });
-                    watcher.owed = false;
-                }
-                Sent::Full => watcher.owed = true,
-                Sent::Closed => watcher.owed = false,
+            if ready.len() == 1 {
+                let frame = frame::said(self.key, &view, &since, flags);
+                watcher.deliver(
+                    frame,
+                    Shown {
+                        at: At::Back { view, fresh: true },
+                        flags,
+                    },
+                );
+            } else if let Some(batch) = batches
+                .iter_mut()
+                .find(|batch| Arc::ptr_eq(&batch.view, &view) && batch.flags == flags)
+            {
+                push_since_group(&mut batch.groups, index, since);
+            } else {
+                batches.push(ScrolledBatch {
+                    view,
+                    flags,
+                    groups: vec![SinceGroup::new(index, since)],
+                });
             }
+        }
+        for batch in batches {
+            let shown = Shown {
+                at: At::Back {
+                    view: Arc::clone(&batch.view),
+                    fresh: true,
+                },
+                flags: batch.flags,
+            };
+            deliver_view_groups(
+                self.key,
+                &mut self.watchers,
+                &batch.view,
+                &shown,
+                &batch.groups,
+            );
         }
         assert!(views.len() <= self.watchers.len());
         Ok(())
+    }
+
+    fn advance_watchers(&mut self, pushed: Pushed, resized: bool) {
+        let scrollback = self.screen.scrollback();
+        let rows = usize::from(self.screen.size().get().1);
+        for watcher in &mut self.watchers {
+            let back_before = watcher.back;
+            let back_after = pushed.moved(back_before, scrollback);
+            assert!(back_after <= scrollback);
+            watcher.back = back_after;
+            if back_before == 0 {
+                assert_eq!(back_after, 0, "a watcher at the bottom stays there");
+                continue;
+            }
+            let pinned = match pushed {
+                Pushed::Rows(_) if resized => false,
+                Pushed::Rows(_) if back_before < rows => false,
+                Pushed::Rows(rows_pushed) => {
+                    back_before.checked_add(rows_pushed) == Some(back_after)
+                }
+                Pushed::Lost => false,
+            };
+            if pinned {
+                assert!(
+                    back_after >= rows,
+                    "a pinned look back shows only scrollback"
+                );
+            } else {
+                watcher.stale_back();
+            }
+        }
+    }
+}
+
+impl Watcher {
+    fn deliver(&mut self, frame: api::Frame, shown: Shown) {
+        match sent(&self.viewer.frames, frame) {
+            Sent::Taken => {
+                self.shown = Some(shown);
+                self.owed = false;
+            }
+            Sent::Full => self.owed = true,
+            Sent::Closed => self.owed = false,
+        }
+    }
+
+    fn fresh_back(&self) -> Option<(&Arc<View>, Flags)> {
+        match &self.shown {
+            Some(Shown {
+                at: At::Back { view, fresh: true },
+                flags,
+            }) => Some((view, *flags)),
+            _ => None,
+        }
+    }
+
+    fn stale_back(&mut self) {
+        if let Some(Shown {
+            at: At::Back { fresh, .. },
+            ..
+        }) = &mut self.shown
+        {
+            *fresh = false;
+        }
+    }
+
+    fn freshen_back(&mut self) {
+        let Some(Shown {
+            at: At::Back { fresh, .. },
+            ..
+        }) = &mut self.shown
+        else {
+            unreachable!("a look back that needs no frame was shown from back");
+        };
+        *fresh = true;
+    }
+}
+
+struct SinceGroup {
+    since: Since,
+    last: usize,
+    others: Vec<usize>,
+}
+
+impl SinceGroup {
+    fn new(index: usize, since: Since) -> Self {
+        Self {
+            since,
+            last: index,
+            others: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, index: usize) {
+        assert!(self.last < index);
+        self.others.push(self.last);
+        self.last = index;
+    }
+}
+
+struct ScrolledBatch {
+    view: Arc<View>,
+    flags: Flags,
+    groups: Vec<SinceGroup>,
+}
+
+fn push_since_group(groups: &mut Vec<SinceGroup>, watcher_index: usize, since: Since) {
+    if let Some(group) = groups.iter_mut().find(|group| group.since == since) {
+        group.push(watcher_index);
+    } else {
+        groups.push(SinceGroup::new(watcher_index, since));
+    }
+}
+
+fn deliver_view_groups(
+    key: TerminalKey,
+    watchers: &mut [Watcher],
+    view: &View,
+    shown: &Shown,
+    groups: &[SinceGroup],
+) {
+    let frames = frame::batch(
+        key,
+        view,
+        groups.iter().map(|group| &group.since),
+        shown.flags,
+    );
+    for (group, frame) in groups.iter().zip(frames) {
+        for &index in &group.others {
+            watchers[index].deliver(frame.clone(), shown.clone());
+        }
+        watchers[group.last].deliver(frame, shown.clone());
+    }
+}
+
+struct Drained {
+    total: usize,
+    marks: Vec<Mark>,
+    resume_reports: VecDeque<Vec<u8>>,
+    copied: Option<ClipboardOp>,
+    pushed: Pushed,
+    any_resized: bool,
+    too_long: usize,
+    oldest: Oldest,
+}
+
+impl Drained {
+    fn new() -> Drained {
+        Drained {
+            total: 0,
+            marks: Vec::new(),
+            resume_reports: VecDeque::new(),
+            copied: None,
+            pushed: Pushed::Rows(0),
+            any_resized: false,
+            too_long: 0,
+            oldest: Oldest::Kept,
+        }
+    }
+
+    fn read_once(
+        &mut self,
+        source: &mut impl io::Read,
+        buffer: &mut [u8],
+        screen: &mut Screen,
+        unread: &mut Unread,
+        most: usize,
+    ) -> io::Result<usize> {
+        assert!(most > 0);
+        assert_ne!(buffer.len(), 0);
+        let mut drained = 0;
+        while drained < most {
+            let cap = buffer.len().min(most - drained);
+            match source.read(&mut buffer[..cap]) {
+                Ok(0) => break,
+                Ok(read) => {
+                    drained += read;
+                    let written = screen.write(&buffer[..read]).map_err(io::Error::other)?;
+                    let kept = unread.answer(&written.answers);
+                    self.too_long += kept.too_long;
+                    if kept.oldest == Oldest::Lost {
+                        self.oldest = Oldest::Lost;
+                    }
+                    self.marks.extend(written.marks);
+                    for body in written.resume_reports {
+                        push_bounded_resume_report(&mut self.resume_reports, body);
+                    }
+                    if let Some(op) = written.copied {
+                        self.copied = Some(op);
+                    }
+                    self.any_resized |= written.resized;
+                    self.pushed = self.pushed.then(written.pushed);
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        assert!(drained <= most);
+        self.total += drained;
+        Ok(drained)
+    }
+
+    fn settle_marks(
+        &mut self,
+        source: &mut impl io::Read,
+        buffer: &mut [u8],
+        screen: &mut Screen,
+        unread: &mut Unread,
+        most: usize,
+        mut is_in_front: impl FnMut() -> bool,
+    ) -> io::Result<bool> {
+        assert_ne!(self.marks.len(), 0);
+        let mut in_front = is_in_front();
+        for _ in 0..FRONT_SETTLE_PASSES_MAX {
+            if in_front || matches!(self.marks.last(), Some(Mark::Command(_))) {
+                break;
+            }
+            let extra = self.read_once(source, buffer, screen, unread, most)?;
+            if extra == 0 {
+                break;
+            }
+            in_front = is_in_front();
+        }
+        Ok(in_front)
     }
 }
 
@@ -1822,7 +2104,7 @@ fn bottom_since(shown: Option<&Shown>, flags: Flags, drawn: &Drawn<'_>) -> Optio
             }
             Some(drawn.since(*draw))
         }
-        At::Back(before) => Some(drawn.view().since(before)),
+        At::Back { view: before, .. } => Some(drawn.view().since(before)),
     }
 }
 
@@ -1832,8 +2114,8 @@ fn back_since(shown: Option<&Shown>, flags: Flags, view: &View) -> Option<Since>
         return Some(Since::Whole);
     };
     match &shown.at {
-        At::Back(before) => {
-            if shown.flags == flags && before == view {
+        At::Back { view: before, .. } => {
+            if shown.flags == flags && before.as_ref() == view {
                 return None;
             }
             Some(view.since(before))
@@ -2240,6 +2522,653 @@ mod tests {
             "copies never consume FOR_WORDS control headroom"
         );
     }
+
+    fn test_thread(size: Size, scrollback_bytes: usize) -> Thread {
+        let (_, inbox) = mpsc::channel(MESSAGES_MAX);
+        let (_, wants) = watch::channel(Wanted {
+            size,
+            viewers: Arc::from(Vec::new()),
+        });
+        let (_exit_tx, exits) = std_mpsc::channel();
+        let (_wake, woken) = UnixStream::pair().unwrap();
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+        Thread {
+            key: TerminalKey::parse(
+                "terminal",
+                Some(api::TerminalKey {
+                    id: 1,
+                    made_at: Some(prost_types::Timestamp {
+                        seconds: 60,
+                        nanos: 0,
+                    }),
+                }),
+            )
+            .unwrap(),
+            mux: Mux::new(),
+            inbox,
+            wants,
+            exits,
+            closed: Arc::new(AtomicBool::new(false)),
+            woken,
+            screen: Screen::new(size, scrollback_bytes).unwrap(),
+            program: Program::Gone,
+            buffer: vec![0; READ_BYTES].into_boxed_slice(),
+            watchers: Vec::new(),
+            dirty: true,
+            framed: past,
+            copied_at: None,
+            synced: None,
+            titles: Titles::default(),
+            host: String::from("test"),
+            statuses_version: 0,
+            resumes: Resumes::new(ProgramResumes::new(
+                ResumeToken::generate().unwrap(),
+                1,
+                None,
+            )),
+            last_input_told: None,
+        }
+    }
+
+    fn add_watcher(thread: &mut Thread, client: ClientId, back: usize) -> ViewerGoing {
+        let (out, rx) = viewer_channel();
+        thread.watchers.push(Watcher {
+            viewer: Viewer {
+                client,
+                frames: out,
+                colours: Colours::default(),
+                came: Arrival::next(&mut None),
+            },
+            back,
+            shown: None,
+            owed: false,
+            copied: None,
+        });
+        rx
+    }
+
+    fn take_frame(rx: &mut ViewerGoing) -> api::Frame {
+        let outgoing = rx.try_recv().unwrap();
+        let event = outgoing.into_message().unwrap().event.unwrap();
+        let api::to_viewer::Event::Frame(frame) = event else {
+            panic!("expected a frame event");
+        };
+        frame
+    }
+
+    fn cached_back(watcher: &Watcher) -> Arc<View> {
+        let Some(Shown {
+            at: At::Back { view, .. },
+            ..
+        }) = watcher.shown.as_ref()
+        else {
+            panic!("expected cached At::Back view");
+        };
+        Arc::clone(view)
+    }
+
+    fn fresh(watcher: &Watcher) -> bool {
+        watcher.fresh_back().is_some()
+    }
+
+    #[test]
+    fn pinned_scrolled_watcher_reuses_cached_view_during_streaming() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..12 {
+            thread
+                .screen
+                .write(format!("seed-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let mut live_rx = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut scrolled_rx = add_watcher(&mut thread, ClientId::next(&mut clients), 6);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut live_rx);
+        let initial_scrolled = take_frame(&mut scrolled_rx);
+        assert!(matches!(
+            initial_scrolled.rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+        let cached = cached_back(&thread.watchers[1]);
+        assert!(fresh(&thread.watchers[1]));
+
+        for index in 0..3 {
+            let before_back = thread.watchers[1].back;
+            let written = thread
+                .screen
+                .write(format!("stream-{index:02}\r\n").as_bytes())
+                .unwrap();
+            thread.advance_watchers(written.pushed, written.resized);
+            assert!(thread.watchers[1].back > before_back);
+            assert!(fresh(&thread.watchers[1]));
+            thread.dirty = true;
+            thread.framed = past;
+            thread.frame().unwrap();
+
+            let _ = take_frame(&mut live_rx);
+            let frame = take_frame(&mut scrolled_rx);
+            let Some(api::frame::Rows::Changed(changed)) = frame.rows else {
+                panic!("expected Changed rows for pinned scrolled viewer");
+            };
+            assert_eq!(changed.rows, []);
+            assert_eq!(
+                usize::try_from(frame.scrolled_back).unwrap(),
+                thread.watchers[1].back
+            );
+            assert_eq!(
+                usize::try_from(frame.scrollback).unwrap(),
+                thread.screen.scrollback()
+            );
+            assert!(Arc::ptr_eq(&cached, &cached_back(&thread.watchers[1])));
+            let back = thread.watchers[1].back;
+            assert_eq!(*cached, thread.screen.scrolled(back).unwrap());
+        }
+
+        let written = thread.screen.write(b"\ractive-only").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        assert!(fresh(&thread.watchers[1]));
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let live_frame = take_frame(&mut live_rx);
+        assert!(matches!(
+            live_frame.rows,
+            Some(api::frame::Rows::Changed(changed)) if changed.rows.len() == 1
+        ));
+        assert!(scrolled_rx.try_recv().is_err());
+        assert!(Arc::ptr_eq(&cached, &cached_back(&thread.watchers[1])));
+        let back = thread.watchers[1].back;
+        assert_eq!(*cached, thread.screen.scrolled(back).unwrap());
+    }
+
+    #[test]
+    fn partial_overlap_scrolled_watcher_rereads_active_screen_changes() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..8 {
+            thread
+                .screen
+                .write(format!("seed-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let mut scrolled_rx = add_watcher(&mut thread, ClientId::next(&mut clients), 2);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        let before = cached_back(&thread.watchers[0]);
+        assert!(fresh(&thread.watchers[0]));
+
+        let written = thread.screen.write(b"\x1b[1;1HCHANGED").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        assert!(!fresh(&thread.watchers[0]));
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let frame = take_frame(&mut scrolled_rx);
+        let Some(api::frame::Rows::Changed(changed)) = frame.rows else {
+            panic!("expected Changed rows on partial overlap update");
+        };
+        assert_ne!(changed.rows, []);
+        assert!(fresh(&thread.watchers[0]));
+        assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
+    }
+
+    #[test]
+    fn scrollback_cap_clamping_invalidates_cached_scrolled_view() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..16 {
+            thread
+                .screen
+                .write(format!("cap-{index:04}\r\n").as_bytes())
+                .unwrap();
+        }
+        let scrollback = thread.screen.scrollback();
+        assert!(scrollback >= 8);
+        let mut clients = None;
+        let mut scrolled_rx =
+            add_watcher(&mut thread, ClientId::next(&mut clients), scrollback - 2);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        let before = cached_back(&thread.watchers[0]);
+        assert!(fresh(&thread.watchers[0]));
+
+        thread.advance_watchers(Pushed::Rows(5), false);
+        assert_eq!(thread.watchers[0].back, scrollback);
+        assert!(!fresh(&thread.watchers[0]));
+
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+        let frame = take_frame(&mut scrolled_rx);
+        assert_eq!(usize::try_from(frame.scrolled_back).unwrap(), scrollback);
+        assert!(fresh(&thread.watchers[0]));
+        assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
+    }
+
+    #[test]
+    fn pushed_lost_resizes_and_offset_changes_invalidate_cached_scrolled_view() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..16 {
+            thread
+                .screen
+                .write(format!("line-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let client = ClientId::next(&mut clients);
+        let mut scrolled_rx = add_watcher(&mut thread, client, 8);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert!(fresh(&thread.watchers[0]));
+
+        let written = thread.screen.write(b"\x1b[?40h\x1b[?3hwide").unwrap();
+        assert!(written.resized);
+        thread.advance_watchers(written.pushed, written.resized);
+        assert!(!fresh(&thread.watchers[0]));
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+        while scrolled_rx.try_recv().is_ok() {}
+        assert!(fresh(&thread.watchers[0]));
+
+        thread.resized(Size::new(24, 4).unwrap()).unwrap();
+        assert!(!fresh(&thread.watchers[0]));
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert!(fresh(&thread.watchers[0]));
+
+        thread.back(client, Some(1));
+        assert!(!fresh(&thread.watchers[0]));
+        thread.framed = past;
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        assert!(fresh(&thread.watchers[0]));
+
+        thread.advance_watchers(Pushed::Lost, false);
+        assert!(!fresh(&thread.watchers[0]));
+    }
+
+    #[test]
+    fn backpressure_keeps_the_shown_view_stale_until_retry() {
+        let size = Size::new(20, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..16 {
+            thread
+                .screen
+                .write(format!("line-{index:02}\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let client = ClientId::next(&mut clients);
+        let mut scrolled_rx = add_watcher(&mut thread, client, 6);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let _ = take_frame(&mut scrolled_rx);
+        let before = cached_back(&thread.watchers[0]);
+        assert!(fresh(&thread.watchers[0]));
+
+        thread.back(client, Some(2));
+        assert!(!fresh(&thread.watchers[0]));
+
+        let out = thread.watchers[0].viewer.frames.clone();
+        while out.capacity() > FOR_WORDS {
+            out.try_send(Ok(api::ToViewer { event: None })).unwrap();
+        }
+        thread.framed = past;
+        thread.frame().unwrap();
+        assert!(thread.watchers[0].owed);
+        assert!(!fresh(&thread.watchers[0]));
+        assert!(Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
+
+        while scrolled_rx.try_recv().is_ok() {}
+        thread.framed = past;
+        thread.frame().unwrap();
+        let frame = take_frame(&mut scrolled_rx);
+        assert_eq!(frame.scrolled_back, 8);
+        assert!(!thread.watchers[0].owed);
+        assert!(fresh(&thread.watchers[0]));
+        assert!(!Arc::ptr_eq(&before, &cached_back(&thread.watchers[0])));
+    }
+
+    #[test]
+    fn grouped_delivery_only_advances_viewers_that_take_the_frame() {
+        let mut thread = test_thread(Size::new(8, 2).unwrap(), SCROLLBACK_BYTES);
+        let mut clients = None;
+        let mut first = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let _full = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut last = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let closed = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut groups = Vec::new();
+        for index in 0..thread.watchers.len() {
+            push_since_group(&mut groups, index, Since::Whole);
+        }
+        assert_eq!(groups.len(), 1);
+        let out = &thread.watchers[1].viewer.frames;
+        for _ in 0..out.capacity() {
+            out.try_send(Ok(api::ToViewer { event: None })).unwrap();
+        }
+        drop(closed);
+        thread.watchers[3].owed = true;
+        let drawn = thread.screen.drawn().unwrap();
+        let shown = Shown {
+            at: At::Bottom(drawn.draw()),
+            flags: Flags {
+                clusters: false,
+                tracks: false,
+                scrollback: Scrollback::at_bottom(0).unwrap(),
+            },
+        };
+        deliver_view_groups(
+            thread.key,
+            &mut thread.watchers,
+            drawn.view(),
+            &shown,
+            &groups,
+        );
+        assert_eq!(take_frame(&mut first), take_frame(&mut last));
+        assert!(thread.watchers[0].shown.is_some());
+        assert!(thread.watchers[1].shown.is_none());
+        assert!(thread.watchers[1].owed);
+        assert!(thread.watchers[2].shown.is_some());
+        assert!(thread.watchers[3].shown.is_none());
+        assert!(!thread.watchers[3].owed);
+    }
+
+    #[test]
+    fn multi_viewer_bottom_and_scrolled_broadcasts_match_and_preserve_backpressure() {
+        let size = Size::new(24, 4).unwrap();
+        let mut thread = test_thread(size, SCROLLBACK_BYTES);
+        for index in 0..10 {
+            thread
+                .screen
+                .write(format!("seed-{index:02} 中👍🏽\r\n").as_bytes())
+                .unwrap();
+        }
+        let mut clients = None;
+        let mut bottom_a = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut bottom_b = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let mut scrolled_a = add_watcher(&mut thread, ClientId::next(&mut clients), 2);
+        let mut scrolled_b = add_watcher(&mut thread, ClientId::next(&mut clients), 2);
+        let past = Instant::now()
+            .checked_sub(FRAME_GAP)
+            .unwrap_or_else(Instant::now);
+
+        thread.frame().unwrap();
+        let bottom_whole_a = take_frame(&mut bottom_a);
+        let bottom_whole_b = take_frame(&mut bottom_b);
+        assert_eq!(bottom_whole_a, bottom_whole_b);
+        assert!(matches!(
+            bottom_whole_a.rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+
+        let scrolled_whole_a = take_frame(&mut scrolled_a);
+        let scrolled_whole_b = take_frame(&mut scrolled_b);
+        assert_eq!(scrolled_whole_a, scrolled_whole_b);
+        assert!(Arc::ptr_eq(
+            &cached_back(&thread.watchers[2]),
+            &cached_back(&thread.watchers[3])
+        ));
+
+        let mut bottom_late = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        let bottom_closed = add_watcher(&mut thread, ClientId::next(&mut clients), 0);
+        drop(bottom_closed);
+
+        let full_out = thread.watchers[1].viewer.frames.clone();
+        while full_out.capacity() > FOR_WORDS {
+            full_out
+                .try_send(Ok(api::ToViewer { event: None }))
+                .unwrap();
+        }
+
+        let written = thread.screen.write(b"\x1b[1;1HEDIT-ROW-0").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let bottom_diff_a = take_frame(&mut bottom_a);
+        assert!(matches!(
+            bottom_diff_a.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if changed.rows.len() == 1
+        ));
+        let bottom_late_frame = take_frame(&mut bottom_late);
+        assert!(matches!(
+            bottom_late_frame.rows,
+            Some(api::frame::Rows::Whole(_))
+        ));
+        assert!(thread.watchers[1].owed);
+
+        let scrolled_diff_a = take_frame(&mut scrolled_a);
+        let scrolled_diff_b = take_frame(&mut scrolled_b);
+        assert_eq!(scrolled_diff_a, scrolled_diff_b);
+        assert!(matches!(
+            scrolled_diff_a.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if !changed.rows.is_empty()
+        ));
+        assert!(Arc::ptr_eq(
+            &cached_back(&thread.watchers[2]),
+            &cached_back(&thread.watchers[3])
+        ));
+
+        while bottom_b.try_recv().is_ok() {}
+        let written = thread.screen.write(b"\x1b[2;1HEDIT-ROW-1").unwrap();
+        thread.advance_watchers(written.pushed, written.resized);
+        thread.dirty = true;
+        thread.framed = past;
+        thread.frame().unwrap();
+
+        let a_row1 = take_frame(&mut bottom_a);
+        let late_row1 = take_frame(&mut bottom_late);
+        assert_eq!(a_row1, late_row1);
+        assert!(matches!(
+            a_row1.rows,
+            Some(api::frame::Rows::Changed(ref changed)) if changed.rows.len() == 1
+        ));
+
+        let b_rows01 = take_frame(&mut bottom_b);
+        assert!(!thread.watchers[1].owed);
+        let Some(api::frame::Rows::Changed(changed)) = b_rows01.rows else {
+            panic!("expected Changed rows after backpressure recovery");
+        };
+        assert_eq!(changed.rows.len(), 2);
+        assert_eq!(changed.rows[0].index, 0);
+        assert_eq!(changed.rows[1].index, 1);
+    }
+
+    struct ChunkedReader(VecDeque<io::Result<Vec<u8>>>);
+
+    impl io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(next) = self.0.pop_front() else {
+                return Err(io::Error::from(ErrorKind::WouldBlock));
+            };
+            let chunk = next?;
+            let count = chunk.len().min(buf.len());
+            buf[..count].copy_from_slice(&chunk[..count]);
+            if count < chunk.len() {
+                self.0.push_front(Ok(chunk[count..].to_vec()));
+            }
+            Ok(count)
+        }
+    }
+
+    #[test]
+    fn settle_marks_drains_following_command_or_shell_return_across_front_change() {
+        let size = Size::new(40, 10).unwrap();
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES).unwrap();
+        let mut unread = Unread::default();
+        let mut buffer = vec![0; 1024];
+        let mut shell = Shell::default();
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;C;cmdline_url=sleep%2030\x07".to_vec()),
+        ]));
+
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        assert_eq!(drained.marks, [Mark::Prompt]);
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert!(!in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Going { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("sleep 30")
+        ));
+
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;D;0\x07\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;C;cmdline_url=vim\x07".to_vec()),
+        ]));
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Going { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("vim")
+        ));
+
+        let mut reader = ChunkedReader(VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+            Ok(b"\x1b]133;D;0\x07".to_vec()),
+        ]));
+        let mut checks = VecDeque::from([false, true]);
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || checks.pop_front().unwrap_or(true),
+            )
+            .unwrap();
+        assert!(in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert!(matches!(
+            shell.said(),
+            Some(Doing::Ended { command, .. })
+                if command.as_ref().map(lune_protocol::said::Said::as_str) == Some("vim")
+        ));
+    }
+
+    #[test]
+    fn settle_marks_ignores_child_prompt_and_bounds_passes() {
+        let size = Size::new(40, 10).unwrap();
+        let mut screen = Screen::new(size, SCROLLBACK_BYTES).unwrap();
+        let mut unread = Unread::default();
+        let mut buffer = vec![0; 1024];
+        let mut shell = Shell::default();
+        let mut reader = ChunkedReader(VecDeque::from([Ok(b"\x1b]133;A\x07".to_vec())]));
+
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert!(!in_front);
+        shell.read(drained.marks, Now::current(), in_front, |_| None);
+        assert_eq!(shell.said(), None);
+
+        let mut chunks = VecDeque::from([
+            Ok(b"\x1b]133;A\x07".to_vec()),
+            Err(io::Error::from(ErrorKind::WouldBlock)),
+        ]);
+        for _ in 0..(FRONT_SETTLE_PASSES_MAX + 3) {
+            chunks.push_back(Ok(b"x".to_vec()));
+            chunks.push_back(Err(io::Error::from(ErrorKind::WouldBlock)));
+        }
+        let mut reader = ChunkedReader(chunks);
+        let mut checks = 0;
+        let mut drained = Drained::new();
+        drained
+            .read_once(&mut reader, &mut buffer, &mut screen, &mut unread, 1024)
+            .unwrap();
+        let in_front = drained
+            .settle_marks(
+                &mut reader,
+                &mut buffer,
+                &mut screen,
+                &mut unread,
+                1024,
+                || {
+                    checks += 1;
+                    false
+                },
+            )
+            .unwrap();
+        assert!(!in_front);
+        assert_eq!(checks, FRONT_SETTLE_PASSES_MAX + 1);
+    }
 }
 
 #[cfg(test)]
@@ -2323,6 +3252,12 @@ impl StandIn {
 
     pub(crate) fn wanted(&self) -> Wanted {
         self.wants.borrow().clone()
+    }
+
+    pub(crate) fn take_wanted_changed(&mut self) -> bool {
+        let changed = self.wants.has_changed().unwrap_or(false);
+        let _ = self.wants.borrow_and_update();
+        changed
     }
 
     pub(crate) fn matches_sender(&self, sender: &TerminalSender) -> bool {

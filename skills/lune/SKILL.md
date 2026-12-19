@@ -32,9 +32,12 @@ gh pr view          # the pull request of the branch you run on
 - "here", "this worktree", "this branch": the worktree you run in. "that PR":
   its pull request, or the one you were just talking about.
 - `lune agents` writes `terminal <id>` for an agent in a terminal of
-  lune-mux, and `-` for one in no terminal of lune's. No command takes the
-  id: it tells the agents apart, and yours is `$LUNE_MUX_TERMINAL`. It lists
-  this machine's agents alone: the sidebar shows the other machines'.
+  lune-mux, and `-` for one in no terminal of lune's. `lune term list` prints
+  every open terminal's `<id>@<made_at>` key, which `lune term` subcommands
+  accept via `--to <id>` or `--to <id>@<made_at>` (defaulting to
+  `$LUNE_MUX_TERMINAL` when run inside a lune terminal). `lune agents` lists
+  this machine's agents alone; pass `--on <machine>` to `lune term` to target
+  another machine watched by luned.
 - `lune agents` needs luned, which lune starts. Where none runs, it says
   so and exits 5.
 
@@ -43,23 +46,41 @@ gh pr view          # the pull request of the branch you run on
 ```sh
 lune ask claude [--chrome] [--timeout-secs <secs>] ["<brief>"]
 lune ask --to <key> ["<follow-up>"] | --wait
-lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
-lune review [--harness <claude|pi|agy>] [--skills <list>] <PR link>
+lune start [--ship] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] <folder|branch|'#issue'|issue or PR link>
+lune review [--harness <claude|pi|agy|codex>] [--skills <list>] <PR link>
 lune review --ack <PR link>
 lune review --post <PR link>
-lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>]
+lune flow [status|list|start|advance|auto|pause|resume|retry|skip|takeover|dismiss|limit|report|abort] [--dir <dir>] [--prompt <text>] [--flow <name>] [--interactive] [--harness <claude|pi|agy|codex>] [--effort <level>] [--skills <list>] [--timeout-secs <secs>] [--idle-secs <secs>] [--project <name>] [--from <claude|pi|agy|codex>]
 lune agents
 lune prune [--repo <dir>] [--yes <plan>]
 lune rebase [<dir>]
 lune ssh <destination>
 lune forward <open|ls|ports|close> ...
+lune term list [--on <machine>]
+lune term new [--name <name>] [--dir <dir>] [--on <machine>] [-- <command>...]
+lune term split [--right|--down] [--to <key>|--dir <dir>] [--name <name>] [--on <machine>] [-- <command>...]
+lune term close [--to <key>] [<key>] [--on <machine>]
+lune term rename <name> [--to <key>] [--on <machine>]
+lune term focus [--to <key>] [<key>] [--on <machine>]
+lune term send [--to <key>] [--key <key>...] [--enter] [--on <machine>] [<text>]
+lune term read [--to <key>] [<key>] [--full] [--on <machine>]
 lune journal [--since <30m|2h|1d|RFC3339>] [--kind <kind>...] [--json] [--on <machine>]
+lune journal note "<text>"
+lune needs ["<what>" --do "<exact action>"] [--done <id>] [--json] [--on <machine>]
 lune say [--now] [<text>]
 lune say --stop
 lune talk [--briefed]
+lune talk queue
+lune talk queue add --repo <absolute-main-worktree> <number>...
+lune talk queue remove <issue-url>
 lune talk --open
 lune talk --new
 lune talk --answered
+lune talk --asked
+lune orchestrate <project> [--harness <claude|pi|agy|codex>]
+lune orchestrate --main [--harness <claude|pi|agy|codex>]
+lune orchestrate --list
+lune orchestrate --stop <project>|--main
 lune resume [--rules] [--reload] [--terminal <id>]
 lune terminate [--yes <plan>]
 lune info
@@ -69,16 +90,20 @@ lune update [--mux]
 - `ask` hands a task to Claude Code in a view beside you, and prints its
   answer: see [Hand a task to Claude Code](#hand-a-task-to-claude-code).
 - `start` starts a worktree, with an agent on an issue (or a worktree flow with
-  `--ship`), and takes the user there: see [Start a worktree](#start-a-worktree).
+  `--ship`, which leaves focus where it was), and otherwise takes the user
+  there: see [Start a worktree](#start-a-worktree).
 - `review` opens a pull request's worktree synced to its head, takes the user
   there, and runs one audit step per picked skill (defaulting to
-  `/make-illegal-states-unrepresentable` and `/thermo-nuclear-review`, or a
-  comma-separated list via `--skills`) followed by a triage pass unattended,
-  saving `audit-<skill>.md`, `findings.md`, and `review.json` under lune's
-  state directory (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own
-  PRs, triage skips `/my-voice` and writes fix instructions tagged `fix`,
-  `follow-up`, or `drop`; on others' PRs, triage runs `/my-voice` and writes PR
-  comments tagged `comment`, `follow-up`, or `drop`. When the review finishes,
+  `[review].skills` in `config.toml` or the built-in `correctness-review` and
+  `state-invariants-review` rubrics, or a comma-separated list via `--skills`)
+  followed by a triage pass unattended, saving `audit-<skill>.md`,
+  `findings.md`, and `review.json` under lune's state directory
+  (`reviews/<owner>/<repo>/<number>/<head sha>/`). On your own PRs, triage
+  writes fix instructions tagged `fix`, `follow-up`, or `drop`; on others' PRs,
+  triage writes PR comments tagged `comment`, `follow-up`, or `drop` (using
+  `[review].voice_skill` from `config.toml` when set). Lune selects the audits
+  when the review starts and reads the voice setting when triage starts.
+  When the review finishes,
   lune opens a dedicated `Findings` view on that worktree (without stealing
   focus) and notifies you to press `o` to jump straight to it. It refuses an
   empty `--skills` list and never edits the worktree, commits, pushes, or posts
@@ -104,14 +129,29 @@ lune update [--mux]
   review on someone else's PR, luned watches it (stop with **Review => Unwatch**,
   `r u`) and runs follow-up review cycles after author activity: it checks each
   thread you started (`addressed`, `answered`, `ignored`, or `open`), drafts
-  `/my-voice` replies or an ACK, and surfaces them in the `Findings` view.
+  replies or an ACK (using `[review].voice_skill` when set), and surfaces them
+  in the `Findings` view.
 - `flow` starts, inspects, or controls worktree flows (implement, review skills,
   CI fixes, rebases, and PR merge). Pass `--skills <s1,s2,...>` on `flow start`
   (or `start --ship`) to replace the flow's review skills for that run only
-  (passing `--skills ""` skips the review stage). Without an action it prints the flow on the
+  (passing `--skills ""` skips the review stage). Both start commands accept
+  `--effort <level>` to override each stage's reasoning effort for this run.
+  Otherwise each stage uses its `effort` in `config.toml` or the harness default.
+  `flow status` shows the current setting, which survives resume and retry.
+  Without an action it prints the flow on the
   current worktree or lists all active flows; it exits 5 where no luned runs.
   A flow never starts on the default branch, and one without `--prompt` needs
-  the branch's pull request open. A control the flow does not offer at that moment (its `controls:` line) is
+  the branch's pull request open. An unattended `--prompt` flow on a branch
+  with no pull request yet asks for it as a draft (`gh pr create --draft`) and
+  marks it ready for review once its review stages pass and land begins; land
+  still pauses on a draft the flow did not open. `[running_flows]` in `config.toml` caps the
+  flows that run at once: `machine_max` on this machine and `project_max` in
+  one project (each unlimited unless set). `flow start` and `start --ship` past either cap queue the flow, which
+  shows as `queued` with its place in the queue and runs no agent; luned starts
+  the oldest queued flow that fits once a running flow lands, is aborted, or has
+  its pause dismissed. A paused flow keeps its place until then, and one whose
+  notice was dismissed is refused `resume`, `retry`, `skip` and `takeover` while
+  the caps are full. A control the flow does not offer at that moment (its `controls:` line) is
   refused. `pause`, `takeover` and `abort` stop an unattended step that is
   running; `resume`, `retry` and `skip` refuse while a stopped step is still
   ending, so run them again once its view says it ended. `dismiss` clears a
@@ -121,14 +161,26 @@ lune update [--mux]
   (or `--timeout-secs <secs>` / `--idle-secs <secs>`) changes a paused flow's
   step limits without aborting it, and `resume` uses the new limits. After a
   timeout with a captured session, `resume` continues the same session while
-  `retry` starts the stage over. After `takeover`, `resume` checks the stage and
+  `retry` starts the stage over. `resume --harness <h>` and `retry --harness <h>`
+  switch a paused or failed flow to another harness and rerun its step there,
+  keeping its stage, pull request, review files and counters; the new agent
+  cannot resume the old one's session, so it starts fresh, told why the last
+  step stopped and to read the worktree's diff first. A running flow switches
+  at its next step and shows `agy → claude at its next step`. `--project <name>`
+  or `--from <h>` (without `--dir`) switch every unfinished flow of a project or
+  on a harness at once, leaving out flows you took over. An effort level the new harness lacks is refused and
+  nothing changes. A step that failed on its agent's quota says `out of quota`
+  and offers `retry`, to run with `--harness`. After `takeover`, `resume` checks the stage and
   moves on instead of rerunning it. Inside an unattended step, `lune flow report "<why>"`
-  records why the step is blocked so the flow pauses with that reason when the step ends.
+  records a blocker the agent cannot fix and pauses the flow when the step ends.
+  In the final message, mention any check deferred to CI because it needs another platform.
+  If the rebase helper reports a blocker, finish the rebase and use `resume` to verify
+  and push it. A paused land stage cannot be skipped.
   Each step runs in a
   view of its own, which closes once the step passes, so a flow shows one view
   at a time; the step that paused the flow keeps its view until the flow moves
   on. `past steps:` lists how to resume each passed step's agent session from
-  the worktree's folder.
+  the worktree's folder, with the harness that ran it.
 - `agents` lists the agents that run on this machine.
 - `prune` deletes the worktrees of a repository's merged pull requests: see
   [Merged worktrees](#merged-worktrees).
@@ -146,28 +198,85 @@ lune update [--mux]
   `lune forward ports [machine]` lists listening TCP ports detected inside remote
   terminals; `lune forward close <port|all>` stops forwards. In the TUI, `Forward`
   (`f`) opens the unified ports and forwards picker.
+- `term` controls any terminal managed by luned, locally or on a watched remote
+  machine with `--on <machine>`, without changing `lune ask`'s prompt checks.
+  `lune term list` prints each open terminal's `<id>@<made_at>` key, status,
+  `project/worktree`, and name. `lune term new` opens a new tab and `lune term
+  split` opens a `--right` (default) or `--down` split pane beside `--to` (or
+  `$LUNE_MUX_TERMINAL`), optionally naming it with `--name` and running a
+  command after `--`, and prints the new `<id>@<made_at>` key. Use `--dir` to
+  select a worktree by directory. With `--on`, give an absolute path on that
+  machine. Splitting requires an existing pane. `lune term rename`, `lune term
+  focus`, and `lune term close` update the canonical layout and sidebar.
+  `lune term send` accepts up to 64 events and 64 KiB of text. It sends text
+  first, then repeated `--key` values (such as `Enter`, `Escape`, `Ctrl+C`,
+  `Tab`, `Up`, `Down`, `Left`, `Right`), then an optional `--enter`. It reads
+  piped stdin when given no text, keys, or `--enter`. `lune term read` prints
+  the visible screen (or full scrollback with `--full`). Stale `<id>@<made_at>`
+  keys whose terminal was recreated are refused. Exits 5 where no luned runs.
 - `journal` says what happened, oldest first, from luned's journal on this machine
   and every other one reached (`--on` reads one): flows started, steps started,
-  paused (with why), resumed, retried, taken over, aborted, landed and done, step
+  paused (with why), resumed, retried, switched to another harness, taken over,
+  aborted, landed and done, step
   reports, pull requests opened, merged and closed, checks failing and passing,
   agents waiting on the user, no longer waiting and ended, reviews and ACKs posted,
-  and issues filed. `--kind` takes `flow_started`, `step_started`, `flow_paused`,
-  `flow_resumed`, `flow_retried`, `flow_taken_over`, `flow_aborted`, `flow_landed`,
+  issues filed, a `lune start --ship` that started no flow (with why),
+  orchestrators' notes, and needs opened and done.
+  `--kind` takes `flow_started`, `flow_not_started`, `step_started`, `flow_paused`,
+  `flow_resumed`, `flow_retried`, `flow_switched`, `flow_taken_over`, `flow_aborted`,
+  `flow_landed`,
   `flow_done`, `step_reported`, `pr_opened`, `checks_failing`, `checks_passing`,
   `pr_merged`, `pr_closed`, `agent_waiting`, `agent_stopped_waiting`,
-  `agent_ended`, `review_posted`, `ack_posted` or `issue_filed`, again for more.
+  `agent_ended`, `review_posted`, `ack_posted`, `issue_filed`,
+  `orchestrator_note`, `needs_you`, `needs_you_done`, `restart_resumed` or
+  `talk_queue`, again for more.
   `--json` prints one object a line. It exits 5 where no luned runs.
+  `lune journal note "<text>"` writes an `orchestrator_note` for the project of
+  the folder it runs in (`main` in any other folder): what a pass started,
+  resumed, filed, landed and is blocked on, in at most 1024 bytes.
+- `needs` asks the user for what only they can do: `lune needs "<what>" --do
+  "<exact action>"` opens a need for the project of the folder it runs in
+  (`main` elsewhere), journals it as `needs_you`, and reads "<project> needs
+  you: <what>" aloud once. The same words for the same project again, on any
+  later pass, find it open and say nothing. lune shows the open ones in the
+  Dashboard's Needs you and the tray until `lune needs --done <id>` clears
+  one (`needs_you_done`; ids are per machine, so `--on <machine>` clears one
+  that machine keeps). `lune needs` alone lists the open ones, with ids, on
+  this machine and every other one reached (`--on` reads one, `--json` prints
+  one object a line). It exits 5 where no luned runs.
 - `say` reads text aloud on the machine the user sits at: see the `say` skill.
 - `talk` says when the user last had a brief in lune's Talk view, its Claude
-  Code session, whether it speaks its answers, and its folder; `--briefed`
-  keeps now as the last brief, which
+  Code session, whether it speaks its answers, whether speaking over a reading
+  interrupts it (**Talk** => "Interrupt reading", `k i`: on by default where
+  echo cancellation is available), and its folder (session-scoped hands-free is
+  toggled in the TUI with **Talk** => "Hands-free", `k h`: lune listens, sends
+  what was said when the user stops, and listens again once the answer is read);
+  `--briefed` keeps now as the last brief, which
   Talk's own agent does, as the `lune-talk` skill says. `--open` opens the Talk
   view, resuming its one session, and takes the user there, as **Talk** =>
   "Open" (`k o`) does; `--new` opens it on a fresh session, seeded with the
   last, and closes the last one's view. `--answered` is Talk's Stop hook: it
   reads the answer in the hook's JSON on stdin aloud, without links and long
-  ids, where **Talk** => "Speak answers" (`k s`) is on, and does nothing where
-  it is off. Don't run it yourself.
+  ids and only up to about 55 seconds, then "the rest is on screen", where
+  **Talk** => "Speak answers" (`k s`) is on, and does nothing where it is off.
+  `--asked` is Talk's UserPromptSubmit hook: where Talk speaks, it tells
+  Talk's agent to answer for listening. Don't run either yourself.
+- `talk queue` lists overnight ship orders on this machine and the local
+  window for starting them. On the user's request, `add` queues GitHub
+  issue numbers in a wt clone for tonight. It needs a running luned.
+  Talk checks both quota windows and free disk before starting a flow.
+  `remove` cancels a pending order or clears one left for review. It leaves
+  running flows alone. Read `lune journal --kind talk_queue --json` for
+  decisions and the full journal for the resulting flows.
+- `orchestrate` starts or shows a project's orchestrator (`lune orchestrate <project>`)
+  in a view of its main worktree, or the main orchestrator (`lune orchestrate --main`)
+  in its own state folder (`--harness` picks the harness; Claude Code by default). Its
+  brief comes from `~/.config/lune/orchestrators/common.md` and `<project>.md` or
+  `main.md`, and tells it to follow the `lune-orchestrator` skill. luned paces
+  passes on `orchestrators.pass_secs` in `config.toml`
+  (600s by default) and sooner when a flow pauses, lands, or fails. `--list` lists
+  orchestrators with each one's last pass; `--stop <project>|--main` stops passes and
+  leaves the view open.
 - `resume` inspects per-terminal program resume records and trust rules, validates
   local resume config with `--rules`, or reloads `config.toml` in luned with
   `--reload`.
@@ -175,7 +284,10 @@ lune update [--mux]
   [Reset lune](#reset-lune).
 - `info` says which luned, lune-mux and lune run, each one's build and
   protocol level, whether luned is too old or too new for this lune, and which
-  of them runs older than the build installed on PATH.
+  of them runs older than the build installed on PATH, and GitHub's GraphQL or
+  REST quota once under a tenth of it is left. A flow that GitHub refuses for
+  its rate limit waits for the reset and goes on by itself; `lune flow list`
+  shows "waiting for GitHub's rate limit until HH:MM UTC".
 - `update` restarts luned onto the build installed on PATH where it runs an
   older one; terminals live in lune-mux, so they keep running, and where the
   lune-mux that runs cannot work with the new luned it refuses. `--mux` restarts
@@ -189,9 +301,10 @@ terminal instead.
 
 ## What the user does in lune
 
-Past what `start`, `review`, and `rebase` open, the worktrees `prune` deletes, and what
-`terminate` ends and forgets, no command opens, closes, moves or renames a terminal,
-a worktree's row or a project, and only `start` and `review` take the user anywhere.
+Past what `start`, `review`, `rebase`, and `term` open, rename, focus, or close,
+the worktrees `prune` deletes, and what `terminate` ends and forgets, no command
+moves a terminal or renames or closes a worktree's row or a project, and only
+`start`, `review`, and `term focus` change what the TUI shows.
 The user does those in lune, whose which-key menu (`Space` in the sidebar —
 where `Esc` from Insert lands, opening the sidebar if collapsed — or in Normal
 on a view, review, diff panel or log) and two-step command palette (`Super k`)
@@ -219,9 +332,12 @@ them, and so do a click on a tab and `Space l w`, `Space l f`, `Space l r`
 and `Space l d`. When they ask you for one, tell them which:
 
 - **Project** => "Open" (`Super o`, or `p o`) lists their projects, used last
-  first, then the clones `wt clone` made that are no project yet, and takes a
-  folder's path typed in it. Enter goes to a project, or makes one of the clone
-  or the folder, and Ctrl+r renames the highlighted project.
+  first, then the clones `wt clone` made that are no project yet, then their
+  GitHub repositories. Type a folder's path to open it as a project,
+  `owner/repo` or a GitHub link to clone it under `~/lune`, or a plain name to
+  make an empty project with `wt new` in `~/lune/<name>`. Enter on a clone or
+  new project row opens the default branch with the agent picked last.
+  Ctrl+r renames the highlighted project.
 - **Terminal** => "Rename…" (`t r`), **Worktree** => "Rename…" (`w r`) and
   **Project** => "Rename…" (`p r`) rename the current terminal, worktree or
   project (Ctrl+r also renames the highlighted row in `Super j` and `Super o`).
@@ -271,10 +387,14 @@ and `Space l d`. When they ask you for one, tell them which:
   every terminal, asks first and can wait until no agent works. The status bar
   shows `⇡ update <count>` while anything is behind, red when two builds
   cannot work together, and a toast says each new build found.
-- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view showing what
-  needs you, agents, flows and pull requests across every watched machine,
-  hardware gauges and sparklines, usage windows and session spend, with `Enter`
-  jumping to any view, worktree or machine.
+- **Layout** => "Dashboard" (`Space l d`) opens the Dashboard view with six
+  urgency-ranked sections (Needs you, Flows, Agents, Pull requests, Usage with
+  quota pace markers and project spend bars, and Machines) showing each item in
+  one place; `Tab` and `Shift Tab` switch sections, `PgUp` and `PgDn` scroll
+  the focused section, and `Enter` opens a view, worktree or machine or unfolds
+  a `+ N` row. **Layout** => "Widen sidebar" (`Space l ]`) and "Narrow sidebar"
+  (`Space l [`) step the sidebar width (`Alt =` and `Alt -` also resize the
+  sidebar when focused, or split views on the right).
 - A link pasted in lune's sidebar offers `t` to tackle an issue or `r` to start
   a review flow on a pull request, `s` to ship it, and `w` for its worktree. A
   pull request's link goes straight to its worktree when the sidebar has one row
@@ -309,10 +429,9 @@ lune start https://github.com/o/app/pull/7   # a pull request, checked out in a 
 - An issue's agent (or a `--ship` flow) defaults to the harness the user picked
   last in lune's menu (`Tab` there picks another). Pass `--harness
   <claude|pi|agy|codex>` to override it for that run only without changing the
-  kept harness: `--ship` accepts `claude`, `pi`, or `agy` (flows do not run on
-  `codex`), and `--harness` without `--ship` applies only to an issue. An
-  issue's agent is told `Tackle <the issue's link>`. Don't start another agent
-  on it: `start` already has. Started again while its worktree has views, it
+  kept harness. All four can run flows. Without `--ship`, `--harness` applies
+  only to an issue. An issue's agent is told `Tackle <the issue's link>`.
+  Don't start another agent on it: `start` already has. Started again while its worktree has views, it
   starts no second agent; with none, the agent starts in it. If the worktree
   is on another branch than the issue's, no agent starts there. A pull request
   without `--ship` gets no agent; where its worktree is on another branch than
@@ -331,10 +450,10 @@ makes none at `~/lune`, where lune keeps clones, or in a folder holding it.
 The worktree gets a row in that project, and a view, which runs the issue's agent
 where `start` starts one, and a shell otherwise.
 
-Run in a terminal of lune-mux, `start` takes each lune whose focus is on
-your view to the worktree. If none's is, it exits 0, and stderr says no lune
-is on this terminal: the user stays where they are. Elsewhere it takes nobody
-anywhere.
+Run in a terminal of lune-mux without `--ship`, `start` takes each lune whose
+focus is on your view to the worktree. If none's is, it exits 0, and stderr says
+no lune is on this terminal: the user stays where they are. With `--ship`, or
+elsewhere, it takes nobody anywhere.
 
 ### Several at once, one per issue
 

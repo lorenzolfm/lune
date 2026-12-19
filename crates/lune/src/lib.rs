@@ -30,11 +30,13 @@ mod forward_cli;
 mod forwards;
 mod fuzzy;
 mod handoff;
+mod hands_free;
 mod hardware;
 mod home;
 mod host;
 mod icons;
 mod images;
+mod indicators;
 mod input;
 mod issue;
 mod jobs;
@@ -50,6 +52,7 @@ mod moonlight;
 mod named;
 mod news;
 mod notices;
+mod orchestrate;
 mod peers;
 mod picker;
 mod printed;
@@ -78,8 +81,9 @@ pub mod step;
 mod subscriptions;
 mod sweep;
 mod talk;
+mod term_cli;
+mod terminal;
 mod terminate;
-mod toasts;
 mod told;
 mod tray;
 mod update;
@@ -368,9 +372,18 @@ mod tests {
                 unlisted.push(format!("lune {verb}"));
                 continue;
             };
+            let mut path = vec![command];
+            let mut current = command;
+            for word in said.split_whitespace().skip(2) {
+                let Some(sub) = listed(current).find(|sub| sub.get_name() == word) else {
+                    break;
+                };
+                path.push(sub);
+                current = sub;
+            }
             for flag in said.split_whitespace().skip(2).filter_map(long) {
-                let on_command =
-                    lists(command, flag) || listed(command).any(|sub| lists(sub, flag));
+                let on_command = path.iter().any(|part| lists(part, flag))
+                    || (path.len() == 1 && listed(command).any(|sub| lists(sub, flag)));
                 if !on_command {
                     unlisted.push(format!("lune {verb} --{flag}"));
                 }
@@ -493,6 +506,7 @@ mod tests {
             .chain(&menu::MENU_MOVES)
             .chain(&menu::SECTION_KEYS)
             .chain(&menu::VISUAL_KEYS)
+            .chain(&menu::DASHBOARD_KEYS)
             .map(|(label, _)| label.to_string());
         let bound: Vec<String> = spelled
             .chain(domains)
@@ -540,6 +554,12 @@ mod tests {
         let why = "a verb gone, in a comment or past the span's start, a flag it lacks, a hidden \
                    flag, and a flag no command lists";
         assert_eq!(unlisted(stale), said, "{why}");
+        assert_eq!(
+            unlisted(
+                "Run `lune talk queue add --repo /repo 1` or `lune talk queue remove --repo /repo`."
+            ),
+            ["lune talk --repo"]
+        );
         assert!(
             unnamed(stale).contains(&"lune agents".to_owned()),
             "{:?}",

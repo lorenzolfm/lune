@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -78,9 +79,15 @@ impl<'a> Vars<'a> {
             "XDG_STATE_HOME",
             "TMPDIR",
             "HOME",
+            "ZDOTDIR",
             "CLAUDE_CONFIG_DIR",
+            "GH_CONFIG_DIR",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
             "PI_CODING_AGENT_DIR",
             "CODEX_HOME",
+            "CODEX_EXEC_SERVER_URL",
+            "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
             "DBUS_SESSION_BUS_ADDRESS",
             "SSH_CONNECTION",
             "SSH_TTY",
@@ -108,9 +115,7 @@ impl<'a> Vars<'a> {
             }
         }
         if let Some(bin) = self.bin {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
-            command.env("PATH", std::env::join_paths(paths).unwrap());
+            command.env("PATH", path_with(bin));
         }
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -122,6 +127,33 @@ impl<'a> Vars<'a> {
         }
         command.env("GIT_CONFIG_COUNT", GIT_CONFIG_OVERRIDES.len().to_string());
         command
+    }
+}
+
+fn path_with(bin: &Path) -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path));
+    std::env::join_paths(paths).unwrap()
+}
+
+fn shells_keep_path(home: &Path, bin: &Path) {
+    let path = path_with(bin);
+    let path = path.to_str().expect("the tests run with a UTF-8 PATH");
+    assert!(
+        !path.contains('\''),
+        "a PATH with a quote cannot be written in shell rc files: {path}"
+    );
+    let posix = format!("export PATH='{path}'\n");
+    let fish = format!("set -gx PATH (string split : '{path}')\n");
+    let fish_folder = home.join(".config/fish");
+    fs::create_dir_all(&fish_folder).unwrap();
+    let rcs = [
+        (home.join(".bashrc"), &posix),
+        (home.join(".zshrc"), &posix),
+        (fish_folder.join("config.fish"), &fish),
+    ];
+    for (rc, text) in rcs {
+        fs::write(rc, text).unwrap();
     }
 }
 
@@ -140,6 +172,14 @@ pub fn install(from: &Path, to: &Path) {
         to.display()
     );
 }
+
+static PATH_SH: LazyLock<PathBuf> = LazyLock::new(|| {
+    let path = std::env::var_os("PATH").expect("the tests run with a PATH");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("sh"))
+        .find(|sh| sh.is_file())
+        .expect("sh is on the PATH")
+});
 
 pub fn script(path: &Path, text: &str) {
     assert!(
@@ -160,7 +200,7 @@ pub fn script(path: &Path, text: &str) {
         .prefix(".script-")
         .tempfile_in(parent)
         .unwrap();
-    write!(source, "#!/bin/sh\n{text}").unwrap();
+    write!(source, "#!{}\n{text}", PATH_SH.display()).unwrap();
     let stage = tempfile::Builder::new()
         .prefix(".script-")
         .tempdir_in(parent)
@@ -178,6 +218,7 @@ pub fn shared_script(path: &Path, text: &str) {
 
 fn shared_copy(text: &str) -> PathBuf {
     let mut hasher = DefaultHasher::new();
+    PATH_SH.hash(&mut hasher);
     text.hash(&mut hasher);
     let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tools");
     let copy = tools.join(format!("{:016x}", hasher.finish()));
@@ -204,6 +245,10 @@ impl FakeGh {
         };
         fs::create_dir(&gh.pulls).unwrap();
         let text = r#"pulls="${0%/*}/pulls"
+if [ -f "$pulls/every-ask-limited" ] && [ "$*" != "api rate_limit" ]; then
+    echo "GraphQL: API rate limit already exceeded for user ID 1." >&2
+    exit 1
+fi
 if [ "$1 $2" = "event listen" ]; then
     resource=
     for arg; do
@@ -333,6 +378,30 @@ if [ "$1 $2" = "api --hostname" ] && case "$4" in repos/*/commits/*/check-suites
     echo '{"total_count":0,"check_suites":[]}'
     exit 0
 fi
+if [ "$*" = "api rate_limit" ]; then
+    echo "$*" >> "$pulls/quotas-read"
+    [ -f "$pulls/rate_limit" ] && exec cat "$pulls/rate_limit"
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+fi
+if [ "$1 $2" = "pr ready" ]; then
+    echo "$3" >> "$pulls/readied"
+    for said in "$pulls"/*.json; do
+        [ -f "$said" ] || continue
+        grep -q "\"url\":\"$3\"" "$said" || continue
+        sed 's/"isDraft":true/"isDraft":false/' "$said" > "$said.readying"
+        mv "$said.readying" "$said"
+    done
+    exit 0
+fi
+if [ "$1 $2" = "pr merge" ]; then
+    echo "$*" >> "$pulls/merges"
+    if [ -f "$pulls/merges-limited" ]; then
+        echo "GraphQL: API rate limit already exceeded for user ID 1." >&2
+        exit 1
+    fi
+    exit 0
+fi
 if [ "$1" = api ]; then
     [ -f "$pulls/api" ] && exec cat "$pulls/api"
     echo "gh: Not Found (HTTP 404)" >&2
@@ -358,7 +427,7 @@ if [ "$#" = 4 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$
     fi
     branch=$(git symbolic-ref --quiet HEAD) || exit 1
     branch=${branch#refs/heads/}
-elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && [ "$4" = "$viewed" ] && [ "$5" = -- ] && [ -n "$6" ]; then
+elif [ "$#" = 6 ] && [ "$1" = pr ] && [ "$2" = view ] && [ "$3" = --json ] && { [ "$4" = "$viewed" ] || [ "$4" = state,url,headRefOid ]; } && [ "$5" = -- ] && [ -n "$6" ]; then
     if [ -f "$pulls/switch" ]; then
         git switch -q "$(cat "$pulls/switch")" || exit 1
         rm "$pulls/switch"
@@ -370,9 +439,13 @@ else
 fi
 echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/asked"
 while [ -f "$pulls/$branch.hung" ]; do sleep 0.05; done
+finish_pr_view() {
+    echo "${GH_REPO:+$GH_REPO }$branch" >> "$pulls/answered"
+    exit "$1"
+}
 if [ -f "$pulls/$branch.fails" ]; then
     echo "HTTP 401: Requires authentication (https://api.github.com/graphql)" >&2
-    exit 1
+    finish_pr_view 1
 fi
 said="$pulls/${GH_REPO:+$GH_REPO/}$branch.json"
 if [ ! -f "$said" ]; then
@@ -381,13 +454,14 @@ if [ ! -f "$said" ]; then
     refs/pull/*/head)
         number=${merge#refs/pull/}
         echo "GraphQL: Could not resolve to a PullRequest with the number of ${number%/head}." >&2
-        exit 1
+        finish_pr_view 1
         ;;
     esac
     echo "no pull requests found for branch \"$branch\"" >&2
-    exit 1
+    finish_pr_view 1
 fi
-exec cat "$said"
+cat "$said"
+finish_pr_view "$?"
 "#;
         shared_script(&bin.join("gh"), text);
         gh
@@ -418,6 +492,14 @@ exec cat "$said"
             Ok(asked) => asked.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
+    pub fn answered(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("answered")) {
+            Ok(answered) => answered.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh answered does not read: {error}"),
         }
     }
 
@@ -615,6 +697,51 @@ exec cat "$said"
         }
     }
 
+    pub fn limit_every_ask(&self) {
+        fs::write(self.pulls.join("every-ask-limited"), "").unwrap();
+    }
+
+    pub fn limit_merges(&self) {
+        fs::write(self.pulls.join("merges-limited"), "").unwrap();
+    }
+
+    pub fn lift_merge_limit(&self) {
+        fs::remove_file(self.pulls.join("merges-limited")).unwrap();
+    }
+
+    pub fn readied(&self) -> Vec<String> {
+        match fs::read_to_string(self.pulls.join("readied")) {
+            Ok(asked) => asked.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("what gh was asked to mark ready does not read: {error}"),
+        }
+    }
+
+    pub fn merges(&self) -> usize {
+        match fs::read_to_string(self.pulls.join("merges")) {
+            Ok(asked) => asked.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("what gh was asked to merge does not read: {error}"),
+        }
+    }
+
+    pub fn graphql_resets_at(&self, reset: u64) {
+        let quota = |remaining: u64| serde_json::json!({ "limit": 5000, "used": 5000 - remaining, "remaining": remaining, "reset": reset });
+        let said = serde_json::json!({
+            "resources": { "core": quota(4990), "graphql": quota(0) },
+            "rate": quota(4990),
+        });
+        fs::write(self.pulls.join("rate_limit"), said.to_string()).unwrap();
+    }
+
+    pub fn quotas_read(&self) -> usize {
+        match fs::read_to_string(self.pulls.join("quotas-read")) {
+            Ok(asked) => asked.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("what gh was asked does not read: {error}"),
+        }
+    }
+
     pub fn api(&self, said: &str) {
         fs::write(self.pulls.join("api"), said).unwrap();
     }
@@ -758,9 +885,11 @@ impl Host {
         lune_protocol::stamp!();
         let bin = tempfile::tempdir().unwrap();
         let gh = FakeGh::new(bin.path());
+        let home = tempfile::tempdir().unwrap();
+        shells_keep_path(home.path(), bin.path());
         Host {
             runtime: tempfile::tempdir().unwrap(),
-            home: tempfile::tempdir().unwrap(),
+            home,
             bin,
             gh,
         }

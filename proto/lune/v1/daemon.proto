@@ -19,6 +19,7 @@ service Daemon {
   rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
   rpc ListGithubRepositories(ListGithubRepositoriesRequest) returns (stream ListGithubRepositoriesResponse);
   rpc CloneRepository(CloneRepositoryRequest) returns (stream CloneRepositoryResponse);
+  rpc NewProject(NewProjectRequest) returns (stream NewProjectResponse);
   rpc ListContents(ListContentsRequest) returns (ListContentsResponse);
   rpc TranscriptEnds(TranscriptEndsRequest) returns (TranscriptEndsResponse);
   rpc Ask(AskRequest) returns (stream AskResponse);
@@ -66,6 +67,19 @@ service Daemon {
   rpc PostReviewComments(PostReviewCommentsRequest) returns (stream PostReviewCommentsResponse);
   rpc WatchReview(WatchReviewRequest) returns (google.protobuf.Empty);
   rpc UnwatchReview(UnwatchReviewRequest) returns (UnwatchReviewResponse);
+  rpc StartOrchestrator(StartOrchestratorRequest) returns (StartOrchestratorResponse);
+  rpc StopOrchestrator(StopOrchestratorRequest) returns (StopOrchestratorResponse);
+  rpc ListOrchestrators(ListOrchestratorsRequest) returns (ListOrchestratorsResponse);
+  rpc NoteJournal(NoteJournalRequest) returns (NoteJournalResponse);
+  rpc NeedYou(NeedYouRequest) returns (NeedYouResponse);
+  rpc NeedDone(NeedDoneRequest) returns (NeedDoneResponse);
+  rpc ListNeeds(ListNeedsRequest) returns (ListNeedsResponse);
+  rpc TalkBrief(TalkBriefRequest) returns (TalkBriefResponse);
+  rpc NoteInput(NoteInputRequest) returns (google.protobuf.Empty);
+  rpc OpenTerminal(OpenTerminalRequest) returns (OpenTerminalResponse);
+  rpc FocusView(FocusViewRequest) returns (google.protobuf.Empty);
+  rpc SendInput(SendInputRequest) returns (google.protobuf.Empty);
+  rpc DumpTerminal(DumpTerminalRequest) returns (DumpTerminalResponse);
 }
 
 message On {
@@ -169,6 +183,7 @@ message CloneRepositoryRequest {
   On on = 1;
   string owner = 2;
   string name = 3;
+  Opens opens = 4;
 }
 
 message CloneRepositoryResponse {
@@ -176,6 +191,16 @@ message CloneRepositoryResponse {
     uint64 worktree = 1;
     uint64 project = 2;
   }
+}
+
+message NewProjectRequest {
+  On on = 1;
+  string name = 2;
+  Opens opens = 3;
+}
+
+message NewProjectResponse {
+  uint64 worktree = 1;
 }
 
 message ListContentsRequest {
@@ -216,6 +241,8 @@ message AskRequest {
   repeated uint32 marked_pulls = 9;
   bool review_only = 10;
   optional Harness harness = 11;
+  bool talk = 12;
+  optional string chat_words = 13;
 }
 
 message AskReviewRequest {
@@ -391,6 +418,16 @@ message Host {
   repeated Issue issues = 12;
   repeated ActiveForward forwards = 13;
   repeated WatchedReview watched_reviews = 14;
+  optional GitHubBudget github_budget = 15;
+  repeated Need needs = 16;
+  optional RestartNotice restart_notice = 17;
+}
+
+message RestartNotice {
+  uint32 pid = 1;
+  uint64 number = 2;
+  string text = 3;
+  bool warn = 4;
 }
 
 message Say {
@@ -435,6 +472,8 @@ message Remote {
     fixed64 id = 8;
     repeated Issue issues = 9;
     repeated WatchedReview watched_reviews = 10;
+    repeated Need needs = 11;
+    optional RestartNotice restart_notice = 12;
   }
 
   message Unreached {
@@ -683,6 +722,7 @@ message Agent {
   optional StatusRung status_rung = 23;
   repeated Subagent subagents = 24;
   optional AgentTelemetry telemetry = 25;
+  optional string custom_harness = 26;
 }
 
 message AgentTelemetry {
@@ -715,6 +755,7 @@ enum Harness {
   HARNESS_PI = 2;
   HARNESS_ANTIGRAVITY = 3;
   HARNESS_CODEX = 4;
+  HARNESS_CUSTOM = 5;
 }
 
 enum Status {
@@ -1050,6 +1091,8 @@ message Terminal {
     google.protobuf.Empty state_looking = 15;
     Sleeping sleeping = 16;
   }
+  optional TerminalRole role = 17;
+  optional OrchestratorStatus orchestrator = 18;
 
   message Running {
     TerminalKey key = 1;
@@ -1124,6 +1167,7 @@ message ChangeProjectsRequest {
     SleepView sleep_view = 20;
     WakeView wake_view = 21;
     ReorderTerminals reorder_terminals = 22;
+    RenameByKey rename_by_key = 23;
   }
   reserved 17, 19;
   reserved "open_browser", "close_browser";
@@ -1143,17 +1187,20 @@ message ChangeProjectsRequest {
   message Start {
     string folder = 1;
     optional string name = 2;
+    bool prepare_ship = 3;
   }
 
   message Join {
     string folder = 1;
     Opens opens = 2;
+    bool prepare_ship = 3;
   }
 
   message Pull {
     string folder = 1;
     string name = 2;
     Argv agent = 3;
+    bool prepare_ship = 4;
   }
 
   message RenameProject {
@@ -1163,6 +1210,11 @@ message ChangeProjectsRequest {
 
   message RenameWorktree {
     fixed64 worktree = 1;
+    optional string to = 2;
+  }
+
+  message RenameByKey {
+    TerminalKey terminal = 1;
     optional string to = 2;
   }
 
@@ -1711,16 +1763,6 @@ enum FlowControl {
   FLOW_CONTROL_DISMISS_NOTICE = 9;
 }
 
-enum FlowBadgeKind {
-  FLOW_BADGE_KIND_UNSPECIFIED = 0;
-  FLOW_BADGE_KIND_RUNNING = 1;
-  FLOW_BADGE_KIND_WAITING_INTERACTIVE = 2;
-  FLOW_BADGE_KIND_PAUSED = 3;
-  FLOW_BADGE_KIND_MERGED = 4;
-  FLOW_BADGE_KIND_READY_TO_MERGE = 5;
-  FLOW_BADGE_KIND_CONFIRM_MERGE = 6;
-}
-
 enum FlowPauseReason {
   FLOW_PAUSE_REASON_UNSPECIFIED = 0;
   FLOW_PAUSE_REASON_USER_PAUSED = 1;
@@ -1745,6 +1787,10 @@ enum FlowPauseReason {
   FLOW_PAUSE_REASON_MERGE_FAILED = 20;
   FLOW_PAUSE_REASON_CHECKS_NEVER_STARTED = 21;
   FLOW_PAUSE_REASON_AUTH_FAILED = 22;
+  FLOW_PAUSE_REASON_GITHUB_RATE_LIMITED = 23;
+  FLOW_PAUSE_REASON_TRUST_PROMPT = 24;
+  FLOW_PAUSE_REASON_NETWORK_FAILED = 25;
+  FLOW_PAUSE_REASON_DAEMON_RESTART_ATTEMPTS_EXHAUSTED = 26;
 }
 
 message FlowPausedStatus {
@@ -1767,16 +1813,12 @@ message FlowSummary {
   uint32 step_total = 6;
   string stage_label = 7;
   string badge = 8;
-  FlowBadgeKind badge_kind = 9;
-  optional FlowPauseReason pause_reason = 10;
   optional string detail = 11;
   optional fixed64 active_view = 12;
   optional string resume_session = 13;
   repeated FlowControl controls = 14;
   repeated FlowPastStep past_steps = 15;
   optional string stage_skill = 16;
-  bool taken_over = 17;
-  bool notice_dismissed = 18;
   oneof status {
     google.protobuf.Empty running = 19;
     google.protobuf.Empty waiting_interactive = 20;
@@ -1786,17 +1828,22 @@ message FlowSummary {
     google.protobuf.Empty ready_to_merge = 24;
     google.protobuf.Empty stopping_take_over = 27;
     google.protobuf.Empty reviewed = 28;
+    google.protobuf.Empty queued = 32;
   }
   optional FlowStepLimits step_limits = 25;
-  bool stopping_for_take_over = 26;
   repeated string stage_skills = 29;
   bool landing = 30;
   optional uint64 since_secs = 31;
+  optional string effort = 33;
+  optional Harness harness_next = 34;
+  reserved 9, 10, 17, 18, 26;
+  reserved "badge_kind", "pause_reason", "taken_over", "notice_dismissed", "stopping_for_take_over";
 }
 
 message FlowPastStep {
   string name = 1;
   string session_id = 2;
+  optional Harness harness = 3;
 }
 
 message ReviewSkillSelection {
@@ -1805,6 +1852,7 @@ message ReviewSkillSelection {
 
 message FlowDefaults {
   repeated string ship_review_skills = 1;
+  optional ReviewSkillSelection review_skills = 2;
 }
 
 message StartFlowRequest {
@@ -1816,8 +1864,14 @@ message StartFlowRequest {
   oneof entry {
     string implement_prompt = 6;
     google.protobuf.Empty pull_request = 7;
+    ImplementWithEffort implement_with_effort = 9;
+    string pull_request_with_effort = 10;
   }
   optional ReviewSkillSelection review_skills = 8;
+  message ImplementWithEffort {
+    string prompt = 1;
+    string effort = 2;
+  }
 }
 
 message StartReviewFlowRequest {
@@ -1843,6 +1897,7 @@ message ControlFlowRequest {
   On on = 1;
   fixed64 worktree = 2;
   FlowControl control = 3;
+  optional Harness harness = 4;
 }
 
 message SetFlowLimitsRequest {
@@ -1877,11 +1932,30 @@ message ListFlowsRequest {
   On on = 1;
 }
 
+message GitHubQuota {
+  uint32 limit = 1;
+  uint32 remaining = 2;
+  uint64 reset_secs = 3;
+}
+
+message GitHubBudget {
+  optional GitHubQuota rest = 1;
+  optional GitHubQuota graphql = 2;
+  uint32 in_flight = 3;
+  uint32 concurrent_max = 4;
+  optional uint64 backoff_until_secs = 5;
+  uint64 rate_limit_hits = 6;
+  uint64 requests_total = 7;
+  uint64 cache_hits = 8;
+  uint64 etag_304s = 9;
+}
+
 message ListFlowsResponse {
   repeated FlowSummary flows = 1;
   repeated string defined_flows = 2;
   repeated string config_warnings = 3;
   optional FlowDefaults flow_defaults = 4;
+  optional GitHubBudget github_budget = 5;
 }
 
 message HardwareRequest {
@@ -1952,6 +2026,8 @@ message JournalEvent {
   optional string pr = 10;
   optional string reason = 11;
   optional string detail = 12;
+  optional string need = 13;
+  optional string action = 14;
 }
 
 message JournalResponse {
@@ -1979,6 +2055,13 @@ message ListeningPort {
   optional string terminal_name = 8;
 }
 
+enum ForwardHealth {
+  FORWARD_HEALTH_UNSPECIFIED = 0;
+  FORWARD_HEALTH_HEALTHY = 1;
+  FORWARD_HEALTH_DISCONNECTED = 2;
+  FORWARD_HEALTH_ERROR = 3;
+}
+
 message ActiveForward {
   fixed64 id = 1;
   string destination = 2;
@@ -1988,6 +2071,8 @@ message ActiveForward {
   uint32 remote_port = 6;
   optional string process_name = 7;
   optional TerminalKey terminal = 8;
+  optional ForwardHealth health = 9;
+  optional string error = 10;
 }
 
 message OpenForwardRequest {
@@ -2253,4 +2338,172 @@ message UnwatchReviewRequest {
 
 message UnwatchReviewResponse {
   bool removed = 1;
+}
+
+enum TerminalRole {
+  TERMINAL_ROLE_UNSPECIFIED = 0;
+  TERMINAL_ROLE_PROJECT_ORCHESTRATOR = 1;
+  TERMINAL_ROLE_MAIN_ORCHESTRATOR = 2;
+}
+
+message OrchestratorStatus {
+  bool pacing = 1;
+  optional google.protobuf.Timestamp last_pass = 2;
+}
+
+message OrchestratorTarget {
+  oneof target {
+    string project = 1;
+    google.protobuf.Empty main = 2;
+  }
+}
+
+message StartOrchestratorRequest {
+  On on = 1;
+  OrchestratorTarget target = 2;
+  optional Harness harness = 3;
+}
+
+message StartOrchestratorResponse {
+  fixed64 project = 1;
+  fixed64 worktree = 2;
+  fixed64 view = 3;
+  bool created = 4;
+  bool pacing = 5;
+  optional google.protobuf.Timestamp last_pass = 6;
+}
+
+message StopOrchestratorRequest {
+  On on = 1;
+  OrchestratorTarget target = 2;
+}
+
+message StopOrchestratorResponse {
+  fixed64 view = 1;
+  bool was_pacing = 2;
+}
+
+message ListOrchestratorsRequest {
+  On on = 1;
+}
+
+message ListOrchestratorsResponse {
+  repeated OrchestratorEntry orchestrators = 1;
+  uint64 pass_secs = 2;
+  repeated string config_warnings = 3;
+}
+
+message OrchestratorEntry {
+  TerminalRole role = 1;
+  optional string project = 2;
+  fixed64 project_id = 3;
+  fixed64 worktree_id = 4;
+  fixed64 view_id = 5;
+  bool pacing = 6;
+  optional google.protobuf.Timestamp last_pass = 7;
+  optional Harness harness = 8;
+  optional Status agent_status = 9;
+}
+
+message NoteJournalRequest {
+  string folder = 1;
+  string text = 2;
+}
+
+message NoteJournalResponse {
+  string project = 1;
+}
+
+message Need {
+  uint32 id = 1;
+  string project = 2;
+  string what = 3;
+  string action = 4;
+  google.protobuf.Timestamp since = 5;
+}
+
+message NeedYouRequest {
+  string folder = 1;
+  string what = 2;
+  string action = 3;
+}
+
+message NeedYouResponse {
+  Need need = 1;
+  bool opened = 2;
+}
+
+message NeedDoneRequest {
+  uint32 id = 1;
+  On on = 2;
+}
+
+message NeedDoneResponse {
+  Need need = 1;
+}
+
+message ListNeedsRequest {
+  On on = 1;
+}
+
+message ListNeedsResponse {
+  repeated Need needs = 1;
+}
+
+message TalkBriefRequest {
+  On on = 1;
+  bool retry_failed = 2;
+}
+
+message TalkBriefResponse {
+  optional string session = 1;
+  optional google.protobuf.Timestamp briefed_at = 2;
+  optional string brief = 3;
+  bool preparing = 4;
+  optional string error = 5;
+}
+
+message NoteInputRequest {}
+
+message OpenTerminalRequest {
+  On on = 1;
+  fixed64 worktree = 2;
+  Placement placement = 3;
+  TerminalKey beside_terminal = 4;
+  Opens opens = 5;
+  optional string name = 6;
+
+  enum Placement {
+    PLACEMENT_UNSPECIFIED = 0;
+    PLACEMENT_TAB = 1;
+    PLACEMENT_SPLIT_RIGHT = 2;
+    PLACEMENT_SPLIT_DOWN = 3;
+  }
+}
+
+message OpenTerminalResponse {
+  fixed64 view = 1;
+  TerminalKey terminal = 2;
+}
+
+message FocusViewRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+}
+
+message SendInputRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  repeated lune.mux.v1.Pressed pressed = 3;
+}
+
+message DumpTerminalRequest {
+  On on = 1;
+  TerminalKey terminal = 2;
+  lune.mux.v1.Dumped dumped = 3;
+}
+
+message DumpTerminalResponse {
+  string text = 1;
+  lune.mux.v1.Size size = 2;
 }

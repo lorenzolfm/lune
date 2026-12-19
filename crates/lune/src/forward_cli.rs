@@ -8,7 +8,7 @@ use lune_protocol::forwards::{
 };
 use luned::api::remote::Reached;
 use luned::api::{ListForwardsRequest, ListListeningPortsRequest, On};
-use luned::forwards::{CloseTarget, ForwardEntry, OpenSpec, OpenedForward};
+use luned::forwards::{CloseTarget, ForwardEntry, ForwardHealth, OpenSpec, OpenedForward};
 use luned::log::causes;
 use luned::ports::ListeningPort;
 use luned::{Destination, HOSTS_MAX, LocalWatch, Shared};
@@ -441,7 +441,7 @@ pub(crate) async fn reached_remotes(daemon: &Shared) -> Result<Vec<Destination>,
 fn format_active_row(forward: &ForwardEntry) -> String {
     let url = forward.url();
     let target = forward.remote_label();
-    match forward.process_name.as_ref() {
+    let base = match forward.process_name.as_ref() {
         Some(process_name) => {
             format!(
                 "{}  {url} -> {target}  ({process_name})",
@@ -449,6 +449,17 @@ fn format_active_row(forward: &ForwardEntry) -> String {
             )
         }
         None => format!("{}  {url} -> {target}", forward.destination),
+    };
+    match &forward.health {
+        ForwardHealth::Healthy => base,
+        ForwardHealth::Disconnected(reason) => match reason {
+            Some(why) => format!("{base}  [disconnected: {why}]"),
+            None => format!("{base}  [disconnected]"),
+        },
+        ForwardHealth::Error(reason) => match reason {
+            Some(why) => format!("{base}  [error: {why}]"),
+            None => format!("{base}  [error]"),
+        },
     }
 }
 
@@ -524,10 +535,33 @@ mod tests {
             remote_port: Port::new(3000).unwrap(),
             process_name: SafeLabel::clean("node"),
             terminal: None,
+            health: ForwardHealth::Healthy,
         };
         assert_eq!(
             format_active_row(&forward),
             "vps  http://localhost:3000 -> :3000  (node)"
+        );
+
+        let disconnected = ForwardEntry {
+            health: ForwardHealth::Disconnected(luned::forwards::ForwardReason::clean(
+                "tunnel stream closed",
+            )),
+            ..forward.clone()
+        };
+        assert_eq!(
+            format_active_row(&disconnected),
+            "vps  http://localhost:3000 -> :3000  (node)  [disconnected: tunnel stream closed]"
+        );
+
+        let errored = ForwardEntry {
+            health: ForwardHealth::Error(luned::forwards::ForwardReason::clean(
+                "connection refused",
+            )),
+            ..forward.clone()
+        };
+        assert_eq!(
+            format_active_row(&errored),
+            "vps  http://localhost:3000 -> :3000  (node)  [error: connection refused]"
         );
 
         let port = ListeningPort {

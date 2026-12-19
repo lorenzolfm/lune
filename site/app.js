@@ -3,18 +3,22 @@
 
   const COPY_RESET_DELAY_MS = 1800;
   const MODE_TAB_COUNT = 4;
+  const STORY_CHAPTER_COUNT = 4;
 
   const COPY_STATES = Object.freeze({
     idle: Object.freeze({
       label: "Copy",
+      ariaLabel: "Copy Nix install command",
       announcement: ""
     }),
     copied: Object.freeze({
       label: "Copied",
+      ariaLabel: "Copied Nix install command",
       announcement: "Copied install command to clipboard."
     }),
     failed: Object.freeze({
       label: "Failed",
+      ariaLabel: "Failed to copy Nix install command",
       announcement: "Select and copy the command manually."
     })
   });
@@ -45,8 +49,11 @@
     }
 
     control.button.textContent = state.label;
+    control.button.setAttribute("aria-label", state.ariaLabel);
     control.status.textContent = state.announcement;
     assert(control.button.textContent === state.label, "copy button label mismatch");
+    assert(control.button.getAttribute("aria-label") === state.ariaLabel, "copy button aria-label mismatch");
+    assert(control.button.getAttribute("aria-label").startsWith(state.label), "copy button aria-label must start with visible label");
 
     if (stateName === "idle") {
       assert(control.resetTimerId === null, "idle copy state must not hold a timer");
@@ -126,6 +133,7 @@
 
     assert(control.command.textContent.trim().length > 0, "install command text must be non-empty");
     assert(control.button.textContent === COPY_STATES.idle.label, "copy button must start in idle state");
+    assert(control.button.getAttribute("aria-label") === COPY_STATES.idle.ariaLabel, "copy button aria-label must start in idle state");
 
     control.button.addEventListener("click", function () {
       copyInstallCommand(control);
@@ -239,6 +247,130 @@
     }
   }
 
+  function supportsCssScrollTimelines() {
+    return Boolean(
+      window.CSS &&
+      typeof window.CSS.supports === "function" &&
+      window.CSS.supports("animation-timeline", "view()")
+    );
+  }
+
+  function resolveStoryChapters() {
+    const chapters = Array.prototype.slice.call(document.querySelectorAll(".story-chapter"));
+    const navLinks = Array.prototype.slice.call(document.querySelectorAll(".chapter-nav-link"));
+    assert(chapters.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " story chapters");
+    assert(navLinks.length === STORY_CHAPTER_COUNT, "expected " + STORY_CHAPTER_COUNT + " chapter nav links");
+
+    const chapterIds = new Set();
+    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
+      const chapter = chapters[index];
+      assert(chapter.id.length > 0, "story chapter must have a non-empty id");
+      assert(!chapterIds.has(chapter.id), "duplicate story chapter id: " + chapter.id);
+      chapterIds.add(chapter.id);
+    }
+
+    const linkedChapterIds = new Set();
+    for (let index = 0; index < STORY_CHAPTER_COUNT; index += 1) {
+      const link = navLinks[index];
+      const targetId = link.getAttribute("data-chapter");
+      assert(targetId !== null && chapterIds.has(targetId), "chapter nav link must target an existing chapter");
+      assert(!linkedChapterIds.has(targetId), "duplicate chapter nav link target: " + targetId);
+      linkedChapterIds.add(targetId);
+    }
+
+    return Object.freeze({
+      chapters: Object.freeze(chapters),
+      navLinks: Object.freeze(navLinks)
+    });
+  }
+
+  function setActiveChapter(navLinks, targetId) {
+    assert(typeof targetId === "string" && targetId.length > 0, "targetId must be a non-empty string");
+    let activeCount = 0;
+    for (let index = 0; index < navLinks.length; index += 1) {
+      const link = navLinks[index];
+      const isCurrent = link.getAttribute("data-chapter") === targetId;
+      if (isCurrent) {
+        link.setAttribute("aria-current", "true");
+        activeCount += 1;
+      } else {
+        link.setAttribute("aria-current", "false");
+      }
+    }
+    assert(activeCount === 1, "exactly one chapter nav link must be active");
+  }
+
+  function revealChapters(chapters) {
+    const observer = new window.IntersectionObserver(function (entries) {
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
+        if (entry.isIntersecting) {
+          entry.target.setAttribute("data-visible", "true");
+          observer.unobserve(entry.target);
+        }
+      }
+    }, {
+      rootMargin: "0px 0px -12% 0px",
+      threshold: 0
+    });
+
+    for (let index = 0; index < chapters.length; index += 1) {
+      observer.observe(chapters[index]);
+    }
+  }
+
+  function trackActiveChapter(story) {
+    const chaptersAtCenter = new Set();
+    const observer = new window.IntersectionObserver(function (entries) {
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
+        if (entry.isIntersecting) {
+          chaptersAtCenter.add(entry.target);
+        } else {
+          chaptersAtCenter.delete(entry.target);
+        }
+      }
+
+      for (let index = story.chapters.length - 1; index >= 0; index -= 1) {
+        const chapter = story.chapters[index];
+        if (chaptersAtCenter.has(chapter)) {
+          setActiveChapter(story.navLinks, chapter.id);
+          break;
+        }
+      }
+    }, {
+      rootMargin: "-50% 0px -50% 0px",
+      threshold: 0
+    });
+
+    for (let index = 0; index < story.chapters.length; index += 1) {
+      observer.observe(story.chapters[index]);
+    }
+  }
+
+  function bindScrollChapters() {
+    const story = resolveStoryChapters();
+
+    for (let index = 0; index < story.navLinks.length; index += 1) {
+      const link = story.navLinks[index];
+      const targetId = link.getAttribute("data-chapter");
+      link.addEventListener("click", function () {
+        setActiveChapter(story.navLinks, targetId);
+      });
+    }
+
+    if (typeof window.IntersectionObserver !== "function") {
+      return;
+    }
+
+    trackActiveChapter(story);
+    if (!supportsCssScrollTimelines()) {
+      document.body.setAttribute("data-scroll-fallback", "true");
+      revealChapters(story.chapters);
+    }
+  }
+
   bindCopyControl();
   bindModeTabs();
+  bindScrollChapters();
 })();

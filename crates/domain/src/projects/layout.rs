@@ -16,11 +16,6 @@ pub const SIDE_MAX: u16 = 1000;
 
 pub const SHARES: u32 = 1_000_000;
 
-pub const SIZE_MAX: Size = Size {
-    columns: Side::MAX,
-    rows: Side::MAX,
-};
-
 const STEP_PERCENT: u32 = 5;
 
 pub const NODES_MAX: usize = 2 * LAYOUT_VIEWS_MAX - 1;
@@ -540,15 +535,6 @@ impl<L: Leaf> Tree<L> {
         match &mut self.nodes[node] {
             Node::View(leaf) => Some(leaf),
             Node::Split(_) => unreachable!("node {node} is a view's leaf"),
-        }
-    }
-
-    #[must_use]
-    pub fn into_lone(mut self) -> L {
-        assert_eq!(self.nodes.len(), 1, "a lone view's tree holds only it");
-        match self.nodes.pop() {
-            Some(Node::View(leaf)) => leaf,
-            Some(Node::Split(_)) | None => unreachable!("the root of a tree of one is a view"),
         }
     }
 
@@ -1296,7 +1282,7 @@ mod tests {
         assert_eq!(tree, Tree::one(view(1)));
         assert_eq!(tree.heir(view(1)), None);
         assert_eq!(tree.remove(view(1)), Removed::Last);
-        assert_eq!(tree.into_lone(), view(1));
+        assert_eq!(tree, Tree::one(view(1)));
         let mut tree = three(at);
         assert_eq!(
             tree.remove(view(1)),

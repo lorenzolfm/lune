@@ -485,6 +485,7 @@ mod tests {
                 session: Said::new(SESSION_ID.to_owned()).unwrap(),
                 name: None,
                 telemetry: None,
+                status: None,
             },
         )])))
         .unwrap();

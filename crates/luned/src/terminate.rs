@@ -215,6 +215,21 @@ mod tests {
 
     use super::*;
 
+    struct Reaped(Child);
+
+    impl Reaped {
+        fn spawned(command: &mut Command) -> Self {
+            Self(command.spawn().unwrap())
+        }
+    }
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     fn id_of(child: &Child) -> Id {
         Id {
             pid: child.id(),
@@ -224,44 +239,42 @@ mod tests {
 
     #[test]
     fn a_process_ends_at_its_term_and_one_that_holds_out_at_its_kill() {
-        let mut ends = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut ends = Reaped::spawned(Command::new("sleep").arg("60"));
         let script = "trap '' TERM; echo held; while :; do sleep 0.05; done";
-        let mut holds = Command::new("sh")
-            .args(["-c", script])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut holds = Reaped::spawned(
+            Command::new("sh")
+                .args(["-c", script])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null()),
+        );
         let mut held = String::new();
-        BufReader::new(holds.stdout.take().unwrap())
+        BufReader::new(holds.0.stdout.take().unwrap())
             .read_line(&mut held)
             .unwrap();
         assert_eq!(held, "held\n");
         let started = Began::now();
-        let (ends_id, holds_id) = (id_of(&ends), id_of(&holds));
+        let (ends_id, holds_id) = (id_of(&ends.0), id_of(&holds.0));
         assert_eq!(end(&[ends_id.clone(), holds_id]), []);
         started
             .lasted()
             .at_least(GRACE, "the one that holds out has its grace");
-        assert!(ends.wait().unwrap().code().is_none());
-        assert!(holds.wait().unwrap().code().is_none());
+        assert!(ends.0.wait().unwrap().code().is_none());
+        assert!(holds.0.wait().unwrap().code().is_none());
         assert_eq!(end(&[ends_id]), [], "one that has ended is left alone");
     }
 
     #[test]
     fn a_process_that_took_an_ended_one_s_pid_is_left_alone() {
-        let mut runs = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut runs = Reaped::spawned(Command::new("sleep").arg("60"));
         let earlier = Id {
-            pid: runs.id(),
+            pid: runs.0.id(),
             start: Start::spelled("0".to_owned()).unwrap(),
         };
         assert_eq!(end(&[earlier]), []);
         assert!(
-            runs.try_wait().unwrap().is_none(),
+            runs.0.try_wait().unwrap().is_none(),
             "another process of its pid was ended"
         );
-        runs.kill().unwrap();
-        runs.wait().unwrap();
     }
 
     fn mine(found: Vec<process::Found<Program>>) -> process::Mine<Program> {

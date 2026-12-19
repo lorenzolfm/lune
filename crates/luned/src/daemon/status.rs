@@ -18,7 +18,7 @@ use crate::mux::own::viewer::Unrelayed;
 use crate::projects::Failed;
 use crate::rebases::Unrebased;
 use crate::remote::{self, Destination};
-use crate::repositories::CloneError;
+use crate::repositories::{CloneError, Unmade};
 use crate::review_post::Unposted as ReviewUnposted;
 use crate::{client, daemon};
 
@@ -45,6 +45,8 @@ pub(crate) enum DaemonError {
     WorktreeUnopened(WorktreeUnopened),
     Clone(CloneError),
     CloneUnopened(CloneUnopened),
+    New(Unmade),
+    NewUnopened(NewUnopened),
     Unrebased(Unrebased),
     Unfiled(Unfiled),
     Unposted(Unposted),
@@ -79,6 +81,7 @@ impl DaemonError {
             | DaemonError::Projects(Failed::NotKept(_) | Failed::Unwritten(_))
             | DaemonError::Unready(Unready::Failed(_))
             | DaemonError::Clone(CloneError::Failed(_))
+            | DaemonError::New(Unmade::Failed(_))
             | DaemonError::Unrebased(Unrebased::Refused(_))
             | DaemonError::Unfiled(Unfiled::Refused(_))
             | DaemonError::Unposted(Unposted::Refused(_))
@@ -96,12 +99,15 @@ impl DaemonError {
             | DaemonError::Unready(Unready::Nowhere(_)) => ErrorCode::NotFound,
 
             DaemonError::Projects(Failed::Nests(_))
-            | DaemonError::Clone(CloneError::AlreadyCloned(_)) => ErrorCode::AlreadyExists,
+            | DaemonError::Clone(CloneError::AlreadyCloned(_))
+            | DaemonError::New(Unmade::Present(_)) => ErrorCode::AlreadyExists,
 
             DaemonError::Projects(Failed::Stale(_))
             | DaemonError::Unready(Unready::InDoubt(_))
             | DaemonError::WorktreeUnopened(_)
             | DaemonError::CloneUnopened(_)
+            | DaemonError::New(Unmade::InDoubt(_))
+            | DaemonError::NewUnopened(_)
             | DaemonError::Unrebased(Unrebased::InDoubt(_))
             | DaemonError::Unfiled(Unfiled::InDoubt(_))
             | DaemonError::Unposted(Unposted::InDoubt(_))
@@ -181,6 +187,8 @@ impl fmt::Display for DaemonError {
             DaemonError::WorktreeUnopened(error) => write!(f, "{error}"),
             DaemonError::Clone(error) => write!(f, "{error}"),
             DaemonError::CloneUnopened(error) => write!(f, "{error}"),
+            DaemonError::New(error) => write!(f, "{error}"),
+            DaemonError::NewUnopened(error) => write!(f, "{error}"),
             DaemonError::Unrebased(error) => write!(f, "{error}"),
             DaemonError::Unfiled(error) => write!(f, "{error}"),
             DaemonError::Unposted(error) => write!(f, "{error}"),
@@ -611,6 +619,21 @@ impl fmt::Display for CloneUnopened {
 
 impl std::error::Error for CloneUnopened {}
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NewUnopened {
+    pub(crate) folder: Dir,
+    pub(crate) error: StartError,
+}
+
+impl fmt::Display for NewUnopened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let NewUnopened { folder, error } = self;
+        write!(f, "{folder} is made, and it is not opened: {error}")
+    }
+}
+
+impl std::error::Error for NewUnopened {}
+
 impl From<TailnetOpensError> for DaemonError {
     fn from(error: TailnetOpensError) -> DaemonError {
         match error {
@@ -704,6 +727,8 @@ daemon_error_from! {
     WorktreeUnopened => WorktreeUnopened,
     CloneError => Clone,
     CloneUnopened => CloneUnopened,
+    Unmade => New,
+    NewUnopened => NewUnopened,
     Unrebased => Unrebased,
     Unfiled => Unfiled,
     Unposted => Unposted,
@@ -753,7 +778,7 @@ impl From<Failure> for Status {
 #[cfg(test)]
 mod tests {
     use lune_domain::projects::{ProjectId, WorktreeId};
-    use lune_phone::{Refusals as PhoneRefusals, Unanswered as PhoneUnanswered};
+    use lune_phone::{Explained, Refusals as PhoneRefusals, Unanswered as PhoneUnanswered};
 
     use super::*;
     use crate::changes::{Unadded, Unchanged};
@@ -1226,7 +1251,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Changes),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1241,7 +1266,7 @@ mod tests {
         assert_eq!(
             PhoneUnanswered::of(&nests, PhoneRefusals::Changes),
             PhoneUnanswered::Refused {
-                why: "inside".to_owned(),
+                why: Explained::plain("inside"),
             }
         );
 
@@ -1261,7 +1286,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Changes),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1283,7 +1308,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1309,7 +1334,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1330,7 +1355,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1354,7 +1379,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1374,7 +1399,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::InDoubt {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );
@@ -1395,13 +1420,6 @@ mod tests {
                 Unfiled::Refused(status.message().to_owned()),
                 "{status:?}"
             );
-            assert_eq!(
-                PhoneUnanswered::of(&status, PhoneRefusals::Filings),
-                PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
-                },
-                "{status:?}"
-            );
         }
         let filed_in_doubt = Status::from(Unfiled::InDoubt("lost".to_owned()));
         assert_eq!(
@@ -1410,12 +1428,6 @@ mod tests {
                 Some(filed_in_doubt.code())
             ),
             Unfiled::InDoubt("lost".to_owned())
-        );
-        assert_eq!(
-            PhoneUnanswered::of(&filed_in_doubt, PhoneRefusals::Filings),
-            PhoneUnanswered::InDoubt {
-                why: "lost".to_owned(),
-            }
         );
 
         let posted_refused = Status::from(Unposted::Refused("no gh".to_owned()));
@@ -1467,7 +1479,7 @@ mod tests {
             assert_eq!(
                 PhoneUnanswered::of(&status, PhoneRefusals::Others),
                 PhoneUnanswered::Refused {
-                    why: status.message().to_owned(),
+                    why: Explained::plain(status.message()),
                 },
                 "{status:?}"
             );

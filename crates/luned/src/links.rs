@@ -235,6 +235,48 @@ impl Link {
     }
 }
 
+#[must_use]
+pub fn repository_typed(text: &str) -> Option<NameWithOwner> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest) = text
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains('/'))
+        .map_or((None, text), |(scheme, rest)| (Some(scheme), rest));
+    if let Some(scheme) = scheme {
+        if scheme.eq_ignore_ascii_case("ssh") {
+            return github_repository_of(text, |_| None);
+        }
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.eq_ignore_ascii_case(GITHUB) || host.eq_ignore_ascii_case("www.github.com") {
+        let path = path.split(['?', '#']).next()?;
+        let mut parts = path.split('/');
+        let (owner, name) = (parts.next()?, parts.next()?);
+        let parent = |part: &str| {
+            ["..", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|up| part.eq_ignore_ascii_case(up))
+        };
+        if path.contains('\\') || parts.any(parent) {
+            return None;
+        }
+        return NameWithOwner::parse(owner, name.strip_suffix(".git").unwrap_or(name)).ok();
+    }
+    if scheme.is_some() {
+        return None;
+    }
+    if host.contains(':') {
+        return github_repository_of(text, |_| None);
+    }
+    NameWithOwner::parse(host, path).ok()
+}
+
 pub(crate) fn remote_is_of(url: &str, repository: (&str, &str, &str)) -> bool {
     url_is_of(url, repository, ssh_host)
 }
@@ -1880,11 +1922,33 @@ pub(crate) fn remotes_gh_reads(dir: &Dir) -> Remotes {
     remote_keys_in(dir, r"^remote\..*\.(url|gh-resolved)$")
 }
 
+pub(crate) const REPOSITORY_CONFIG_KEYS: &str =
+    r"^(remote\..*\.url|include(if\..*)?\.path|extensions\.worktreeconfig)$";
+
+pub(crate) fn repository_config(dir: &Dir) -> Remotes {
+    read_remotes(dir, |mut git| {
+        git.args(["--null", "--get-regexp", REPOSITORY_CONFIG_KEYS]);
+        match Remotes::of(git.run(ANSWER)) {
+            Remotes::Listed(text)
+                if !text
+                    .split_terminator('\0')
+                    .any(|entry| entry.starts_with("remote.")) =>
+            {
+                Remotes::Unlisted
+            }
+            other => other,
+        }
+    })
+}
+
 fn remote_keys_in(dir: &Dir, keys: &'static str) -> Remotes {
-    let listed = |mut git: Git| {
+    read_remotes(dir, |mut git| {
         git.args(["--get-regexp", keys]);
         Remotes::of(git.run(ANSWER))
-    };
+    })
+}
+
+fn read_remotes(dir: &Dir, listed: impl Fn(Git) -> Remotes) -> Remotes {
     match listed(Git::at(dir, "config")) {
         Remotes::Unlisted if dir.as_path().is_dir() => match git::common_within(dir, ANSWER) {
             Common::BareUnread(bare) => match listed(Git::of(&bare, "config")) {
@@ -2313,7 +2377,87 @@ pub enum Taken<P> {
 }
 
 pub fn worktree(dir: &Dir, of: &Of) -> Result<Dir, Unready> {
-    match worktree_said(ran_worktree(dir, of, &[])?)? {
+    on_branch(dir, of, &[])
+}
+
+pub(crate) fn overnight_clone(dir: &Dir) -> Result<Dir, String> {
+    let root = wt_made(dir)?;
+    reaches_as_the_user_does(dir)?;
+    Ok(root)
+}
+
+fn create_issue_branch(asked: Asked<'_>) -> Result<GitOid, String> {
+    let Asked {
+        dir,
+        remote,
+        branch,
+        head,
+        until,
+        base,
+        ..
+    } = asked;
+    assert_eq!(remote, ORIGIN);
+    let _based = BASING.taken(until)?;
+    let (default, at) = match base {
+        Base::Pushed { .. } => {
+            return Err(format!(
+                "{branch} already exists on origin, check it before shipping"
+            ));
+        }
+        Base::Tracked { default, at } => (default, at),
+        Base::Untracked { default } => {
+            let tracked = tracking(remote, &default);
+            fetch_all_or_none(dir, &[remote, &tracked], basing_left(until)?)?;
+            let at = tracked_at(dir, remote, &default)
+                .ok_or_else(|| format!("cannot read {remote}/{default}"))?;
+            (default, at)
+        }
+    };
+    made_at(dir, remote, &default, &head, &at)?;
+    Ok(at)
+}
+
+pub(crate) fn fresh_issue(dir: &Dir, issue: &GitHubIssuePage) -> Result<(Dir, GitOid), Unready> {
+    let link =
+        Link::of_github_issue(issue).ok_or_else(|| "expected a github.com issue".to_owned())?;
+    let branch = link.branch().expect("an issue has a branch");
+    let page = IssuePage::GitHub(issue.clone());
+    let root = overnight_clone(dir)?;
+    let expected = wt_makes(&root, branch.as_str())?;
+    if expected.as_path().try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("{expected} already exists locally, check it before shipping").into());
+    }
+    check_branch_issue(dir, &branch, &page)?;
+    let quiet = Doings::quiet();
+    let until = Instant::now() + BASING_MOST;
+    let base = asked(
+        dir,
+        ORIGIN,
+        branch.as_str(),
+        until,
+        &Refusal::default(),
+        &quiet,
+    )?
+    .ok_or_else(|| format!("{branch} already exists locally, check it before shipping"))?;
+    let head = create_issue_branch(base)?;
+    let folder = on_branch(dir, &Of::Branch(branch.clone()), &["--fresh"])?;
+    if folder != expected || git::head_oid(&folder)? != head {
+        return Err(format!("worktree changed while creating {branch}").into());
+    }
+    check_branch_issue(&folder, &branch, &page)?;
+    github::remember_issue(&folder, branch.as_str(), &page)?;
+    Ok((folder, head))
+}
+
+pub(crate) fn issue_pushed(dir: &Dir, branch: &str) -> Result<bool, String> {
+    reaches_as_the_user_does(dir)?;
+    let head = format!("refs/heads/{branch}");
+    let said = advertised(dir, ORIGIN, &[&head], ASKING)?;
+    Ok(!said.trim().is_empty())
+}
+
+fn on_branch(dir: &Dir, of: &Of, flags: &[&str]) -> Result<Dir, Unready> {
+    match worktree_said(ran_worktree(dir, of, flags)?)? {
         Taken::OnBranch(folder) => Ok(folder),
         Taken::MovedOff(folder) => Err(Unready::InDoubt(format!(
             "luned worktree said {folder} moved off the branch, which luned did not ask of it"
@@ -2344,8 +2488,25 @@ impl Taken<Dir> {
     }
 }
 
-pub(crate) fn worktree_made(repo: &Dir, of: &Of, moved_off: bool) -> Result<String, String> {
-    let made = if moved_off {
+pub(crate) fn worktree_made(
+    repo: &Dir,
+    of: &Of,
+    moved_off: bool,
+    fresh: bool,
+) -> Result<String, String> {
+    let made = if fresh {
+        let (found, plan) = planned(repo, of, |_| Ok(()))?;
+        match add::make(&found, &plan).map_err(wt_add)? {
+            add::Outcome::Made(path) => Taken::OnBranch(directory_checked(&path)?),
+            add::Outcome::Present(path) => {
+                return Err(format!(
+                    "{} already has a worktree at {}",
+                    plan.branch(),
+                    path.display()
+                ));
+            }
+        }
+    } else if moved_off {
         made_or_moved_off(repo, of)?
     } else {
         Taken::OnBranch(made(repo, of)?)
@@ -3355,6 +3516,30 @@ mod tests {
     }
 
     #[test]
+    fn an_overnight_branch_cannot_adopt_a_branch_created_during_fetch() {
+        let quiet = Doings::quiet();
+        let scratch = tempfile::tempdir().unwrap();
+        let (_, clone) = moved_clone(scratch.path());
+        let base = asked(
+            &clone,
+            ORIGIN,
+            "issue-1",
+            Instant::now() + BASING_MOST,
+            &Refusal::default(),
+            &quiet,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(git(&clone, &["branch", "issue-1", "HEAD"]).is_some());
+        let existing = git(&clone, &["rev-parse", "refs/heads/issue-1"]).unwrap();
+        assert!(create_issue_branch(base).is_err());
+        assert_eq!(
+            git(&clone, &["rev-parse", "refs/heads/issue-1"]),
+            Some(existing)
+        );
+    }
+
+    #[test]
     fn a_branch_two_pastes_ask_for_before_either_makes_it_is_made_once() {
         let quiet = Doings::quiet();
         let scratch = tempfile::tempdir().unwrap();
@@ -4200,6 +4385,44 @@ mod tests {
         );
         assert_eq!(ready(At::There(2)).placed(&views), Err(2));
         assert_eq!(ready(At::Unopened).placed(&views), Ok(ready(At::Unopened)));
+    }
+
+    #[test]
+    fn a_repository_is_typed_as_owner_and_name_or_as_a_link_to_github() {
+        let cdk = NameWithOwner::parse("cashubtc", "cdk").unwrap();
+        for typed in [
+            "cashubtc/cdk",
+            " cashubtc/cdk ",
+            "https://github.com/cashubtc/cdk",
+            "https://www.github.com/cashubtc/cdk.git",
+            "HTTPS://GitHub.com/CashuBTC/cdk/tree/main",
+            "GitHub.com/cashubtc/cdk?link=https://example.com",
+            "github.com/cashubtc/cdk/pull/12",
+            "http://github.com/cashubtc/cdk?tab=readme",
+            "git@github.com:cashubtc/cdk.git",
+            "ssh://git@github.com/cashubtc/cdk",
+        ] {
+            assert_eq!(repository_typed(typed), Some(cdk.clone()), "{typed}");
+        }
+        for typed in [
+            "",
+            "cdk",
+            "~/code/cdk",
+            "/srv/cdk",
+            "code/app/src",
+            "cashubtc/cdk extra",
+            "-flag/cdk",
+            "https://gitlab.com/cashubtc/cdk",
+            "git@gitlab.com:cashubtc/cdk.git",
+            "https://github.com/cashubtc",
+            "file://github.com/cashubtc/cdk",
+            "https://github.com.example.org/cashubtc/cdk",
+            "https://github.com/cashubtc/cdk/../../other/repo",
+            "https://github.com/cashubtc/cdk/%2E%2e/other",
+            r"https://github.com/cashubtc/cdk/tree\..\..\other",
+        ] {
+            assert_eq!(repository_typed(typed), None, "{typed}");
+        }
     }
 
     #[test]

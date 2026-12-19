@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lune_domain::mux::TerminalKey;
-use lune_domain::projects::{ProjectId, ViewId, WorktreeId};
+use lune_domain::projects::{ProjectId, Role, ViewId, WorktreeId};
 use lune_domain::rows::{self, Project, Worktree};
 
 use luned::Destination;
@@ -164,7 +164,7 @@ impl Projected {
 
     #[must_use]
     pub fn tabs(&self, on: &Machine, worktree: WorktreeId) -> Option<WorktreeTabs> {
-        let (project, _) = self.holding(on, worktree)?;
+        let (project, held) = self.holding(on, worktree)?;
         let tab = |it: &Worktree| Tab {
             worktree: it.id,
             name: it.name.as_str().to_owned(),
@@ -175,6 +175,7 @@ impl Projected {
             "the tabs hold the worktree held"
         );
         Some(WorktreeTabs {
+            active_agent: held.flow.as_ref().and_then(|flow| flow.active_agent()),
             project: project.id,
             tabs,
         })
@@ -202,6 +203,29 @@ impl Projected {
         }
         out
     }
+}
+
+pub fn orchestrator<'a>(
+    projects: &'a [Project],
+    name: &str,
+) -> Option<(&'a Project, &'a Worktree, ViewId)> {
+    let role = if name == luned::needs::MAIN {
+        Role::MainOrchestrator
+    } else {
+        Role::ProjectOrchestrator
+    };
+    projects.iter().find_map(|project| {
+        if role == Role::ProjectOrchestrator && project.name.as_str() != name {
+            return None;
+        }
+        project.worktrees().iter().find_map(|worktree| {
+            let terminal = worktree.terminals().find(|terminal| {
+                terminal.orchestrator.is_some_and(|orch| orch.role == role)
+                    && matches!(terminal.found, rows::Found::Running { .. })
+            })?;
+            Some((project, worktree, terminal.id))
+        })
+    })
 }
 
 fn held(projects: Option<&api::Projects>) -> Result<Holding, String> {

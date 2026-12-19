@@ -1,0 +1,14 @@
+{
+  "recorded": {
+    "agent": "codex codex-cli 0.172.0",
+    "by": "codex rollout jsonl",
+    "on": "2026-12-13"
+  },
+  "steps": {
+    "error": "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n{\"timestamp\":\"2026-12-13T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n{\"timestamp\":\"2026-12-13T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"error\",\"message\":\"rate limit\"}}\n",
+    "finish": "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n{\"timestamp\":\"2026-12-13T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n{\"timestamp\":\"2026-12-13T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+    "interrupt": "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n{\"timestamp\":\"2026-12-13T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n{\"timestamp\":\"2026-12-13T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\"}}\n",
+    "prompt": "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n{\"timestamp\":\"2026-12-13T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+    "start": "{\"timestamp\":\"2026-12-13T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"019a0000-0000-7000-8000-000000000001\"}}\n"
+  }
+}

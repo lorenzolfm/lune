@@ -354,13 +354,8 @@ fn tabs_of(laid: &Laid) -> Vec<Vec<u64>> {
 
 fn kept_grouped(owned: &Owned, worktree: u64) -> Option<Grouped> {
     let persisted = fs::read_to_string(kept(&owned.host)).ok()?;
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .ok()?;
-    let (_, held) = parsed.projects.find(WorktreeId::of(worktree)?)?;
+    let parsed = lune_domain::projects::parse(&persisted).ok()?;
+    let (_, held) = parsed.find(WorktreeId::of(worktree)?)?;
     held.layout().grouped()
 }
 
@@ -1445,7 +1440,7 @@ fn a_layout_comes_back_with_its_terminals_when_luned_starts_again() {
             .then_some(())
     });
     let file = fs::read_to_string(kept(&owned.host)).unwrap();
-    assert!(file.starts_with("{\n  \"version\": 17,"), "{file}");
+    assert!(file.starts_with("{\n  \"version\": 18,"), "{file}");
     assert!(file.contains(r#""command": "sleep 600""#), "{file}");
 
     owned.stop_daemon();
@@ -2141,7 +2136,7 @@ fn a_project_closes_with_each_worktree_s_terminals_and_one_with_none_is_forgotte
 
 #[test]
 fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
-    let changed = "{\"version\": 10, \"projects\": []}\n";
+    let changed = "{\"version\": 17, \"projects\": []}\n";
     for closing in ["view", "worktree", "project"] {
         let owned = Owned::new();
         let (project, worktree, other) = two_in_a_clone(&owned, "clone");
@@ -2227,6 +2222,131 @@ fn a_close_luned_cannot_keep_is_in_doubt_only_once_the_mux_closed_a_terminal() {
         "{}",
         refused.message()
     );
+}
+
+#[test]
+fn term_cli_routes_commands_to_the_watched_machine() {
+    let far = Owned::new();
+    let tree = worktree_in_home(&far);
+    let here = Host::new();
+    FakeSsh::new(here.bin()).reaches("far", far.host.vars());
+    hosts(&here, "far\n");
+    let _here = start(here.vars()).unwrap();
+    reached(&here, "far", |_| true);
+    let term = |action: &str, args: &[&str]| {
+        let output = answered(
+            here.vars()
+                .command(&LUNE)
+                .args(["term", action, "--on", "far"])
+                .args(args),
+        );
+        assert!(
+            output.status.success(),
+            "{action}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    let folder = work_folder(&far);
+    let first = term("new", &["--dir", folder.to_str().unwrap(), "--", "cat"]);
+    assert!(first.contains('@'));
+    eventually("the remote key reaches the list", || {
+        term("list", &[]).contains(&first).then_some(())
+    });
+    term("rename", &["remote", "--to", &first]);
+    let terminals = watched(&far, tree);
+    assert_eq!(terminals.len(), 1);
+    assert_eq!(terminals[0].name.as_deref(), Some("remote"));
+    term("send", &["--to", &first, "hello", "--key", "Enter"]);
+    eventually("the remote pane receives input", || {
+        term("read", &[&first]).contains("hello").then_some(())
+    });
+    term("close", &[&first]);
+    assert_eq!(watched(&far, tree).len(), 0);
+}
+
+#[test]
+fn term_cli_uses_live_keys_and_updates_the_showing_client() {
+    let owned = Owned::new();
+    let project = project_in_home(&owned);
+    let folder = work_folder(&owned);
+    let tree = worktree(&owned.host, project, &folder);
+    let run = |args: &[&str]| {
+        answered(
+            owned
+                .host
+                .vars()
+                .command(&LUNE)
+                .current_dir(&folder)
+                .env_remove("LUNE_MUX_TERMINAL")
+                .env_remove("LUNE_MUX_TERMINAL_MADE")
+                .arg("term")
+                .args(args),
+        )
+    };
+    let empty_split = run(&["split"]);
+    assert!(!empty_split.status.success());
+    assert!(String::from_utf8_lossy(&empty_split.stderr).contains("no view to split"));
+    assert_eq!(watched(&owned, tree).len(), 0);
+    let term = |args: &[&str]| {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    let first = term(&["new", "--name", "input", "--", "cat"]);
+    assert!(first.contains('@'));
+    let mut shown = Shown::new(&owned, tree, 100, 40);
+    let view = focused_of(&shown.until("one pane", |laid| laid.views.len() == 1)).unwrap();
+    let second = term(&["split", "--down", "--to", &first, "--", "sleep", "600"]);
+    assert_ne!(first, second);
+    shown.until("two panes", |laid| {
+        laid.views.len() == 2 && focused_of(laid) != Some(view)
+    });
+    let listed = term(&["list"]);
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with(&first) && line.ends_with("input")),
+        "{listed}"
+    );
+    term(&["rename", "reader", "--to", &first]);
+    assert!(
+        term(&["list"])
+            .lines()
+            .any(|line| line.starts_with(&first) && line.ends_with("reader"))
+    );
+    term(&["focus", &first]);
+    shown.until("focus returns to the first pane", |laid| {
+        focused_of(laid) == Some(view)
+    });
+    term(&["send", "--to", &first, "hello", "--enter"]);
+    eventually("the first pane receives the paste", || {
+        term(&["read", &first, "--full"])
+            .contains("hello")
+            .then_some(())
+    });
+    let mut key = shown.key_of(view);
+    key.made_at.as_mut().unwrap().seconds -= 1;
+    let stale = Change::RenameByKey(luned::api::change_projects_request::RenameByKey {
+        terminal: Some(key),
+        to: Some("stale".to_owned()),
+    });
+    assert!(asked(&owned.host, stale).is_err());
+    assert!(!term(&["list"]).contains("stale"));
+    term(&["close", &second]);
+    shown.until("the second pane closes", |laid| {
+        laid.views.len() == 1 && focused_of(laid) == Some(view)
+    });
 }
 
 #[test]
@@ -4667,16 +4787,8 @@ fn revive_view_persists_its_one_view_when_reopening_an_empty_plain_folder() {
 
     let projects_file = owned.host.home.path().join(".local/state/lune/projects");
     let persisted = fs::read_to_string(&projects_file).unwrap();
-    let parsed = lune_domain::projects::parse(
-        &persisted,
-        &mut |_| unreachable!("current projects file needs no migration"),
-        &mut || unreachable!("current projects file needs no new ids"),
-    )
-    .unwrap();
-    let (_, persisted_worktree) = parsed
-        .projects
-        .find(WorktreeId::of(worktree).unwrap())
-        .unwrap();
+    let parsed = lune_domain::projects::parse(&persisted).unwrap();
+    let (_, persisted_worktree) = parsed.find(WorktreeId::of(worktree).unwrap()).unwrap();
     assert_eq!(
         persisted_worktree.layout().grouped(),
         Some(lune_domain::projects::Grouped::Lone),

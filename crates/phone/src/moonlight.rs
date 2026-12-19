@@ -1,8 +1,63 @@
 use lune_domain::flows::FlowBadgeKind;
-use lune_protocol::moonlight;
+use lune_protocol::moonlight::{ColorScheme, Contrast, Hue, Theme};
 
 use crate::model::FlowState;
 use crate::terminal::Rgb;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum MoonlightScheme {
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum MoonlightContrast {
+    Standard,
+    Increased,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum MoonlightHue {
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Mauve,
+    Cyan,
+    Peach,
+    Mute,
+    Accent,
+}
+
+impl From<Hue> for MoonlightHue {
+    fn from(hue: Hue) -> MoonlightHue {
+        match hue {
+            Hue::Red => MoonlightHue::Red,
+            Hue::Green => MoonlightHue::Green,
+            Hue::Yellow => MoonlightHue::Yellow,
+            Hue::Blue => MoonlightHue::Blue,
+            Hue::Mauve => MoonlightHue::Mauve,
+            Hue::Cyan => MoonlightHue::Cyan,
+            Hue::Peach => MoonlightHue::Peach,
+            Hue::Mute => MoonlightHue::Mute,
+            Hue::Accent => MoonlightHue::Accent,
+        }
+    }
+}
+
+const fn scheme_of(scheme: MoonlightScheme) -> ColorScheme {
+    match scheme {
+        MoonlightScheme::Dark => ColorScheme::Dark,
+        MoonlightScheme::Light => ColorScheme::Light,
+    }
+}
+
+const fn contrast_of(contrast: MoonlightContrast) -> Contrast {
+    match contrast {
+        MoonlightContrast::Standard => Contrast::Standard,
+        MoonlightContrast::Increased => Contrast::High,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct Moonlight {
@@ -22,47 +77,58 @@ pub struct Moonlight {
     pub accent: Rgb,
 }
 
-#[uniffi::export]
-#[must_use]
-pub fn moonlight() -> Moonlight {
-    Moonlight {
-        ink: moonlight::INK.into(),
-        text: moonlight::TEXT.into(),
-        surface: moonlight::SURFACE.into(),
-        lifted: moonlight::LIFTED.into(),
-        raised: moonlight::RAISED.into(),
-        red: moonlight::RED.into(),
-        green: moonlight::GREEN.into(),
-        yellow: moonlight::YELLOW.into(),
-        blue: moonlight::BLUE.into(),
-        mauve: moonlight::MAUVE.into(),
-        cyan: moonlight::CYAN.into(),
-        peach: moonlight::PEACH.into(),
-        mute: moonlight::MUTE.into(),
-        accent: moonlight::ACCENT.into(),
+impl From<Theme> for Moonlight {
+    fn from(theme: Theme) -> Moonlight {
+        Moonlight {
+            ink: theme.ink.into(),
+            text: theme.text.into(),
+            surface: theme.surface.into(),
+            lifted: theme.lifted.into(),
+            raised: theme.raised.into(),
+            red: theme.red.into(),
+            green: theme.green.into(),
+            yellow: theme.yellow.into(),
+            blue: theme.blue.into(),
+            mauve: theme.mauve.into(),
+            cyan: theme.cyan.into(),
+            peach: theme.peach.into(),
+            mute: theme.mute.into(),
+            accent: theme.accent().into(),
+        }
     }
 }
 
 #[uniffi::export]
 #[must_use]
-pub fn flow_hue(state: FlowState) -> Rgb {
-    match state {
-        FlowState::Running => FlowBadgeKind::Running.hue().into(),
-        FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue().into(),
-        FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue().into(),
+pub fn moonlight(scheme: MoonlightScheme, contrast: MoonlightContrast) -> Moonlight {
+    Theme::of(scheme_of(scheme), contrast_of(contrast)).into()
+}
+
+#[uniffi::export]
+#[must_use]
+pub fn flow_hue(state: FlowState) -> MoonlightHue {
+    let hue = match state {
+        FlowState::Queued => FlowBadgeKind::Queued.hue(),
+        FlowState::Running | FlowState::Landing => FlowBadgeKind::Running.hue(),
+        FlowState::WaitingInteractive => FlowBadgeKind::WaitingInteractive.hue(),
+        FlowState::ConfirmMerge => FlowBadgeKind::ConfirmMerge.hue(),
         FlowState::Paused {
             notice_dismissed: false,
-        } => FlowBadgeKind::Paused.hue().into(),
+        } => FlowBadgeKind::Paused.hue(),
         FlowState::Paused {
             notice_dismissed: true,
-        } => moonlight::MUTE.into(),
-        FlowState::Merged => FlowBadgeKind::Merged.hue().into(),
-        FlowState::ReadyToMerge | FlowState::Reviewed => FlowBadgeKind::ReadyToMerge.hue().into(),
-    }
+        }
+        | FlowState::WaitingForGithub => Hue::Mute,
+        FlowState::Merged => FlowBadgeKind::Merged.hue(),
+        FlowState::ReadyToMerge | FlowState::Reviewed => FlowBadgeKind::ReadyToMerge.hue(),
+    };
+    hue.into()
 }
 
 #[cfg(test)]
 mod tests {
+    use lune_protocol::moonlight;
+
     use super::*;
 
     #[test]
@@ -82,11 +148,59 @@ mod tests {
             peach,
             mute,
             accent,
-        } = moonlight();
+        } = moonlight(MoonlightScheme::Dark, MoonlightContrast::Standard);
         let named = [
             ink, text, surface, lifted, raised, red, green, yellow, blue, mauve, cyan, peach, mute,
         ];
         assert_eq!(named, moonlight::ALL.map(Rgb::from));
         assert_eq!(accent, Rgb::from(moonlight::ACCENT));
+    }
+
+    #[test]
+    fn the_phone_asks_for_each_theme_by_appearance_and_contrast() {
+        let asked = [
+            (
+                MoonlightScheme::Dark,
+                MoonlightContrast::Standard,
+                moonlight::DARK,
+            ),
+            (
+                MoonlightScheme::Light,
+                MoonlightContrast::Standard,
+                moonlight::LIGHT,
+            ),
+            (
+                MoonlightScheme::Dark,
+                MoonlightContrast::Increased,
+                moonlight::HIGH_CONTRAST_DARK,
+            ),
+            (
+                MoonlightScheme::Light,
+                MoonlightContrast::Increased,
+                moonlight::HIGH_CONTRAST_LIGHT,
+            ),
+        ];
+        for (scheme, contrast, theme) in asked {
+            assert_eq!(moonlight(scheme, contrast), Moonlight::from(theme));
+            assert_eq!(moonlight(scheme, contrast).accent, Rgb::from(theme.mauve));
+        }
+    }
+
+    #[test]
+    fn a_flow_wears_the_hue_of_its_badge() {
+        assert_eq!(flow_hue(FlowState::Running), MoonlightHue::Cyan);
+        assert_eq!(
+            flow_hue(FlowState::WaitingInteractive),
+            MoonlightHue::Accent
+        );
+        assert_eq!(
+            flow_hue(FlowState::Paused {
+                notice_dismissed: true
+            }),
+            MoonlightHue::Mute
+        );
+        assert_eq!(flow_hue(FlowState::WaitingForGithub), MoonlightHue::Mute);
+        assert_eq!(flow_hue(FlowState::Landing), MoonlightHue::Cyan);
+        assert_eq!(flow_hue(FlowState::Reviewed), MoonlightHue::Green);
     }
 }

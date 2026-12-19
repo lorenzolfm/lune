@@ -1,0 +1,14 @@
+[package]
+name = "lune-macos-proc"
+version.workspace = true
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared macOS libproc and sysctl process inspection wrappers for lune-mux and luned"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.189"
+
+[lints]
+workspace = true

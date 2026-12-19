@@ -66,6 +66,11 @@ impl Colours {
         }
     }
 
+    pub fn background(self) -> Option<lune_protocol::moonlight::Rgb> {
+        self.background
+            .map(|colour| lune_protocol::moonlight::Rgb::new(colour.r, colour.g, colour.b))
+    }
+
     pub fn both(self) -> (Option<[u8; 3]>, Option<[u8; 3]>) {
         let rgb = |colour: Rgb| [colour.r, colour.g, colour.b];
         (self.foreground.map(rgb), self.background.map(rgb))

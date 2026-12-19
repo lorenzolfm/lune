@@ -570,45 +570,6 @@ fn a_folder_s_project_becomes_its_clone_s_when_wt_clones_into_its_folder() {
 }
 
 #[test]
-fn an_old_file_forgets_the_worktrees_it_kept_with_no_view_and_is_written_again() {
-    let host = Host::new();
-    let scratch = tempfile::tempdir().unwrap();
-    let scratch = fs::canonicalize(scratch.path()).unwrap();
-    let clone = text(&scratch.join("n"));
-    let file = kept(&host);
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let laid = r#""layout": {"tree": [{"terminal": {"id": "0000000000000004", "folder": "/n/main",
-        "runs": {"command": "sleep 600"}}}]}"#;
-    let old = format!(
-        r#"{{"version": 8, "projects": [{{"id": "0000000000000001", "name": "n", "dir": "{clone}",
-        "holds": {{"clone": [{{"id": "0000000000000002", "worktree": "old"}},
-        {{"id": "0000000000000003", "worktree": "main", {laid}}}]}}}}]}}"#
-    );
-    fs::write(&file, old).unwrap();
-    let _daemon = start(host.vars()).unwrap();
-    let Held::Kept(Kept { projects, .. }) = held(&host) else {
-        panic!("the old file is read")
-    };
-    let rows: Vec<u64> = projects[0]
-        .worktrees()
-        .unwrap()
-        .iter()
-        .map(|it| it.id)
-        .collect();
-    assert_eq!(
-        rows,
-        [3],
-        "the worktree kept with no view goes, and the one with a view stays"
-    );
-    let written = fs::read_to_string(&file).unwrap();
-    assert!(
-        written.starts_with("{\n  \"version\": 17,"),
-        "written at once: {written}"
-    );
-    assert!(!written.contains("\"old\""), "{written}");
-}
-
-#[test]
 fn a_worktree_whose_first_terminal_does_not_start_is_not_made_nor_a_project_made_with_it() {
     let mut owned = crate::own::Owned::new();
     let scratch = tempfile::tempdir().unwrap();
@@ -639,6 +600,7 @@ fn a_worktree_whose_first_terminal_does_not_start_is_not_made_nor_a_project_made
     };
     let start = |folder: &Path| {
         Change::Start(Start {
+            prepare_ship: false,
             folder: text(folder),
             name: None,
         })
@@ -729,6 +691,7 @@ fn a_pull_that_finds_its_worktree_runs_its_command_there_or_says_why_it_does_not
     let pull = |agent: Option<&[&str]>| {
         let agent = agent.map(|words| argv(words).to_api());
         Change::Pull(Pull {
+            prepare_ship: false,
             folder: text(&clone.join("main")),
             name: "main".to_owned(),
             agent,
@@ -795,11 +758,11 @@ fn a_projects_file_luned_cannot_read_is_left_as_it_is_and_no_change_is_kept() {
     let host = Host::new();
     let file = kept(&host);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let newer = "{\"version\": 18, \"projects\": [], \"views\": []}\n";
+    let newer = "{\"version\": 19, \"projects\": [], \"views\": []}\n";
     fs::write(&file, newer).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let mut daemon = start(host.vars()).unwrap();
-    let unread = "of version 18, and this luned reads only 1 to 17";
+    let unread = "of version 19, and this luned reads only 15 to 18";
     daemon.says("luned says it cannot read the file", |line| {
         line.contains(unread)
     });
@@ -1069,6 +1032,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     let asked = |change| answered_on(&here, Some("far"), change).unwrap().made;
     let start = |at: &str| {
         let start = Start {
+            prepare_ship: false,
             folder: text(&link.join(at)),
             name: None,
         };
@@ -1106,6 +1070,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     worktree_added(&real.join("lune"), "pr-7");
 
     let pull = Pull {
+        prepare_ship: false,
         folder: text(&link.join("lune/pr-7")),
         name: "pr-7".to_owned(),
         agent: Some(argv(&FIRST).to_api()),
@@ -1120,6 +1085,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     cloned_as_wt(&real, &real.join("up-cdk"), &real.join("cdk"));
     worktree_added(&real.join("cdk"), "fix");
     let into_unheld_clone = Pull {
+        prepare_ship: false,
         folder: text(&link.join("cdk/fix")),
         name: "fix".to_owned(),
         agent: Some(argv(&FIRST).to_api()),
@@ -1152,6 +1118,7 @@ fn a_start_or_a_pull_on_another_machine_finds_its_project_through_a_link_there()
     let made = kept.projects.iter().find(held_in).expect("far keeps elo");
     assert_eq!(made.dir, text(&real.join("elo")));
     let holds = Start {
+        prepare_ship: false,
         folder: text(&link),
         name: None,
     };

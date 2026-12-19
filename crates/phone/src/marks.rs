@@ -305,8 +305,14 @@ pub(crate) fn read_agent(mut agent: Agent, visited: &Visited<'_>) -> Agent {
 }
 
 pub(crate) fn read_machine(mut machine: Machine, visited: &Visited<'_>) -> Machine {
+    if let Some(orch) = &mut machine.main_orchestrator {
+        read_view(&mut orch.view, visited);
+    }
     if let Held::Kept { projects } = &mut machine.held {
         for project in projects {
+            if let Some(orch) = &mut project.orchestrator {
+                read_view(&mut orch.view, visited);
+            }
             for worktree in project.holds.worktrees_mut() {
                 for view in &mut worktree.views {
                     read_view(view, visited);
@@ -329,18 +335,33 @@ fn read_view(view: &mut View, visited: &Visited<'_>) {
     }
 }
 
+fn view_tally(view: &View) -> Tally {
+    Tally::of(view.stamp.iter().map(|stamp| stamp.mark.clone()))
+}
+
 pub(crate) fn tallied(machine: &mut Machine) {
+    let main_tally = machine
+        .main_orchestrator
+        .as_ref()
+        .map_or_else(Tally::default, |orch| view_tally(&orch.view));
     let Held::Kept { projects } = &mut machine.held else {
-        machine.tally = Tally::default();
+        machine.tally = main_tally;
         return;
     };
     for project in projects.iter_mut() {
         for worktree in project.holds.worktrees_mut() {
             worktree.tally = worktree_tally(worktree);
         }
-        project.tally = Tally::sum(project.holds.worktrees().iter().map(|it| it.tally));
+        let orch_tally = project
+            .orchestrator
+            .as_ref()
+            .map_or_else(Tally::default, |orch| view_tally(&orch.view));
+        project.tally = Tally::sum(
+            std::iter::once(orch_tally).chain(project.holds.worktrees().iter().map(|it| it.tally)),
+        );
     }
-    machine.tally = Tally::sum(projects.iter().map(|it| it.tally));
+    machine.tally =
+        Tally::sum(std::iter::once(main_tally).chain(projects.iter().map(|it| it.tally)));
 }
 
 fn worktree_tally(worktree: &Worktree) -> Tally {

@@ -12,6 +12,7 @@ use lune_domain::mux::TerminalKey;
 use lune_domain::names::SessionName;
 use lune_domain::projects::{self, Dir, OwnedFolder, ProjectId, ProjectName, Used, WorktreeId};
 use lune_domain::rows::Unopened;
+use lune_protocol::github::NameWithOwner;
 use lune_protocol::said::Said;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -20,11 +21,11 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use luned::Destination;
-use luned::links::{Branch, Work, WorkFrom};
+use luned::links::{self, Branch, Work, WorkFrom};
 use luned::mux::own::frames::{SIDE_MAX, Side, Size};
 use luned::prunes;
 use luned::rebases::{Rebased, Unrebased};
-use luned::repositories::{self, GitHubRepository, Repository};
+use luned::repositories::{self, GitHubRepository, NewFolder, Repository};
 use luned::screens::{self, ScreenDump};
 use luned::transcripts::SessionId;
 
@@ -52,8 +53,8 @@ use crate::projected::{self, Projected};
 use crate::reach::{self, Luned};
 use crate::screen;
 use crate::sidebar::{
-    self, ACCENT, ERROR, Finder, Fit, Keep, LIT, Listed, Mark, NAME, Place, ProjectRow,
-    SpinnerFrame, TerminalPlace, ViewKey, ViewPlace, WaitFull, WaitSlot, WorktreePlace,
+    self, ACCENT, ERROR, Finder, Fit, Keep, Listed, Mark, NAME, Place, ProjectRow, SpinnerFrame,
+    TerminalPlace, ViewKey, ViewPlace, WaitFull, WaitSlot, WorktreePlace,
 };
 use crate::skills;
 use crate::spots::{Drawn, Spots};
@@ -356,7 +357,6 @@ impl Mode {
         matches!(self, Mode::Browse { .. })
     }
 
-    #[cfg(test)]
     fn list(&self) -> List {
         match self {
             Mode::Commands { .. } => List::Actions,
@@ -379,6 +379,10 @@ impl Mode {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Picked {
     Nothing,
+    FilterProject {
+        on: Machine,
+        project: ProjectId,
+    },
     Close,
     KeepAgent(agents::Harness),
     Go {
@@ -397,6 +401,10 @@ pub enum Picked {
     Clone {
         on: Machine,
         repository: GitHubRepository,
+    },
+    New {
+        on: Machine,
+        folder: NewFolder,
     },
     Plan {
         on: Machine,
@@ -464,7 +472,7 @@ pub enum Heard {
         agent: agents::Harness,
         ask: skills::AskId,
         skills: Result<Vec<skills::Skill>, String>,
-        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
+        default_skills: Result<Option<Vec<SkillName>>, String>,
     },
 }
 
@@ -498,7 +506,7 @@ pub enum Ask {
         dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
-        wants_defaults: bool,
+        kind: FlowSkillsKind,
     },
 }
 
@@ -534,7 +542,7 @@ pub(crate) fn refused_heard(ask: Ask, why: String) -> Heard {
             agent,
             ask,
             skills: Err(why),
-            default_ship_skills: Ok(None),
+            default_skills: Ok(None),
         },
     }
 }
@@ -630,18 +638,20 @@ pub fn ask(
             dir,
             agent,
             ask: ask_id,
-            wants_defaults,
+            kind,
         } => {
             let luned = luned
                 .expect("flow skills ask requires a luned folder")
                 .to_owned();
             Box::new(move || {
-                let mut default_ship_skills = Ok(None);
+                let mut default_skills = Ok(None);
                 let skills = match Luned::at(&luned, &on, reach::ANSWER) {
                     Ok(mut client) => {
-                        if wants_defaults {
-                            default_ship_skills = client.default_ship_skills();
-                        }
+                        default_skills = client.list_flows().and_then(|listed| {
+                            listed
+                                .flow_defaults
+                                .map_or(Ok(None), |defaults| kind.defaults(defaults))
+                        });
                         client.skills(&dir, agent)
                     }
                     Err(why) => Err(why),
@@ -650,7 +660,7 @@ pub fn ask(
                     agent,
                     ask: ask_id,
                     skills,
-                    default_ship_skills,
+                    default_skills,
                 }
             })
         }
@@ -1003,6 +1013,24 @@ pub enum ProjectKey {
         on: Machine,
         repository: GitHubRepository,
     },
+    New {
+        on: Machine,
+        folder: NewFolder,
+    },
+}
+
+enum TypedProject {
+    Clone(NameWithOwner),
+    New(NewFolder),
+}
+
+impl TypedProject {
+    fn parse(term: &str) -> Option<Self> {
+        if term.contains('/') {
+            return links::repository_typed(term).map(Self::Clone);
+        }
+        NewFolder::parse(term).ok().map(Self::New)
+    }
 }
 
 impl ProjectKey {
@@ -1024,7 +1052,7 @@ impl ProjectKey {
                     ..
                 } if on == other_on && repository == other_repository
             ),
-            ProjectKey::Folder { .. } => self == other,
+            ProjectKey::Folder { .. } | ProjectKey::New { .. } => self == other,
             ProjectKey::GitHub { on, repository } => matches!(
                 other,
                 ProjectKey::GitHub {
@@ -1294,9 +1322,27 @@ enum CommandStage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlowSkillsKind {
+pub enum FlowSkillsKind {
     Ship,
     Review,
+}
+
+impl FlowSkillsKind {
+    fn defaults(
+        self,
+        defaults: luned::api::FlowDefaults,
+    ) -> Result<Option<Vec<SkillName>>, String> {
+        match self {
+            Self::Ship => flows::parse_skill_selection(&defaults.ship_review_skills).map(Some),
+            Self::Review => defaults
+                .review_skills
+                .map(|selection| {
+                    ReviewSkills::parse_selection(&selection.skills)
+                        .map(|skills| skills.iter().cloned().collect())
+                })
+                .transpose(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1414,35 +1460,45 @@ impl FlowSkillsState {
         ask: skills::AskId,
         agent: agents::Harness,
         skills: Result<Vec<skills::Skill>, String>,
-        default_ship_skills: Result<Option<Vec<SkillName>>, String>,
+        default_skills: Result<Option<Vec<SkillName>>, String>,
     ) {
         if !self.search.expects(ask, agent) {
             return;
         }
-        if self.kind() == FlowSkillsKind::Ship {
-            match default_ship_skills {
-                Ok(Some(configured)) => {
-                    assert!(configured.len() <= flows::STAGE_SKILLS_MAX);
-                    self.defaults = configured;
-                    if !self.touched {
-                        self.checked = self.defaults.clone();
-                    }
+        match default_skills {
+            Ok(Some(configured)) => {
+                assert!(configured.len() <= flows::STAGE_SKILLS_MAX);
+                self.defaults = configured;
+                if !self.touched {
+                    self.checked = self.defaults.clone();
                 }
-                Ok(None) => {}
-                Err(why) => {
-                    if skills.is_ok() {
-                        self.error = Some(format!("using built-in defaults: {why}"));
-                    }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                if skills.is_ok() {
+                    self.error = Some(format!("using built-in defaults: {why}"));
                 }
             }
         }
         assert!(self.defaults.len() <= flows::STAGE_SKILLS_MAX);
         assert!(self.checked.len() <= flows::STAGE_SKILLS_MAX);
         let ordered = skills.map(|listed| {
-            let valid: Vec<skills::Skill> = listed
+            let mut valid: Vec<skills::Skill> = listed
                 .into_iter()
                 .filter(|skill| SkillName::parse(skill.name.as_str()).is_ok())
+                .filter(|skill| flows::builtin_review_prompt(skill.name.as_str()).is_none())
                 .collect();
+            for builtin in flows::default_review_skills().iter() {
+                valid.push(skills::Skill {
+                    name: skills::Name::new(builtin.as_str().to_owned())
+                        .expect("valid built-in skill name"),
+                    description: flows::builtin_review_prompt(builtin.as_str())
+                        .expect("built-in review has a prompt")
+                        .description
+                        .to_owned(),
+                    runs: skills::Runs::ForAnyone,
+                });
+            }
             let mut out = Vec::with_capacity(valid.len() + self.checked.len());
             for picked in &self.checked {
                 if let Some(found) = valid
@@ -2199,7 +2255,7 @@ impl Picker {
                 agent,
                 ask,
                 skills,
-                default_ship_skills,
+                default_skills,
             } => {
                 assert!(
                     self.skills_asked.is_some_and(|last| ask <= last),
@@ -2214,7 +2270,7 @@ impl Picker {
                     ..
                 } = &mut self.mode
                 {
-                    state.found(ask, agent, skills, default_ship_skills);
+                    state.found(ask, agent, skills, default_skills);
                 }
             }
         }
@@ -3003,9 +3059,9 @@ impl Picker {
             .unwrap_or_else(|| Dir::parse("/").expect("root dir is valid"));
         let harness = self.palette.agent.harness();
         let on = target.machine().clone();
-        let wants_defaults = target.kind() == FlowSkillsKind::Ship;
+        let kind = target.kind();
         let ask = self.next_skills_ask();
-        self.enqueue_flow_skills(on, dir.clone(), harness, ask, wants_defaults);
+        self.enqueue_flow_skills(on, dir.clone(), harness, ask, kind);
         let state = FlowSkillsState::new(target, dir, ask, harness, back);
         self.set_command_stage(CommandStage::FlowSkills(Box::new(state)));
     }
@@ -3020,8 +3076,8 @@ impl Picker {
             skills.search.refind(ask, harness);
             let on = skills.target.machine().clone();
             let dir = skills.search.dir().clone();
-            let wants_defaults = skills.kind() == FlowSkillsKind::Ship;
-            self.enqueue_flow_skills(on, dir, harness, ask, wants_defaults);
+            let kind = skills.kind();
+            self.enqueue_flow_skills(on, dir, harness, ask, kind);
             self.set_command_stage(CommandStage::FlowSkills(skills));
             return Picked::KeepAgent(harness);
         }
@@ -3164,7 +3220,7 @@ impl Picker {
         dir: Dir,
         agent: agents::Harness,
         ask: skills::AskId,
-        wants_defaults: bool,
+        kind: FlowSkillsKind,
     ) {
         assert_eq!(self.skills_asked, Some(ask));
         self.cancel_skills_ask();
@@ -3173,7 +3229,7 @@ impl Picker {
             dir,
             agent,
             ask,
-            wants_defaults,
+            kind,
         });
         let queued = self
             .asking
@@ -4198,6 +4254,12 @@ impl Picker {
                 self.switch_browse(BrowseKind::Projects);
                 Picked::Nothing
             }
+            KeyCode::Char('f') if control && self.mode.list() == List::Projects => self
+                .selected_open_project()
+                .map_or(Picked::Nothing, |(on, project)| Picked::FilterProject {
+                    on: on.clone(),
+                    project: project.id(),
+                }),
             KeyCode::Char('r') if control => {
                 if let Some(stage) = self.rename_stage() {
                     self.set_browse_stage(stage);
@@ -4296,6 +4358,13 @@ impl Picker {
         Picked::Nothing
     }
 
+    fn selected_open_project(&self) -> Option<(&Machine, &ProjectRow)> {
+        match &self.projects.selected()?.key {
+            ProjectKey::Housed { on, goes, .. } => Some((on, goes.project())),
+            _ => None,
+        }
+    }
+
     fn enter_project(&self) -> Picked {
         let Some(row) = self.projects.selected() else {
             return Picked::Nothing;
@@ -4327,6 +4396,10 @@ impl Picker {
             ProjectKey::GitHub { on, repository } => Picked::Clone {
                 on: on.clone(),
                 repository: repository.clone(),
+            },
+            ProjectKey::New { on, folder } => Picked::New {
+                on: on.clone(),
+                folder: folder.clone(),
             },
         }
     }
@@ -4629,7 +4702,7 @@ impl Picker {
             .context
             .fitting_in(domain)
             .into_iter()
-            .filter_map(|action| match_action(finder, action))
+            .filter_map(|action| match_action(finder, action, &self.palette.context))
             .min_by_key(|(tier, fit)| (*tier, Reverse(*fit)))?;
         Some((
             DomainHit::Sub(by_sub),
@@ -4643,14 +4716,16 @@ impl Picker {
         let Some(finder) = finder else {
             return fitting
                 .into_iter()
-                .map(|action| Row::plain(Key::Action(action), titled(action)))
+                .map(|action| {
+                    Row::plain(Key::Action(action), titled(action, &self.palette.context))
+                })
                 .collect();
         };
-        let mut found: Vec<(Tier, Fit, Row)> = fitting
+        let mut found: Vec<(Tier, HitKind, Fit, Row)> = fitting
             .into_iter()
-            .filter_map(|action| found_action(finder, action))
+            .filter_map(|action| found_action(finder, action, &self.palette.context))
             .collect();
-        found.sort_by_key(|(tier, fit, _)| (*tier, Reverse(*fit)));
+        found.sort_by_key(|(tier, kind, fit, _)| (*tier, *kind, Reverse(*fit)));
         found.into_iter().map(|(.., row)| row).collect()
     }
 
@@ -4663,7 +4738,11 @@ impl Picker {
             },
         )?;
         let row = |(pull, pasted): (Pull, Pasted)| {
-            let name = format!("{} {}", titled(pasted.action()), work.tab());
+            let name = format!(
+                "{} {}",
+                titled(pasted.action(), &self.palette.context),
+                work.tab()
+            );
             Row::plain(
                 Key::Pasted {
                     work: work.clone(),
@@ -4844,17 +4923,9 @@ impl Picker {
             Mode::Browse {
                 browse: Browse::Projects,
                 ..
-            } => match self.projects.selected().map(|row| &row.key) {
-                Some(ProjectKey::Housed { on, goes, .. }) => {
-                    Some(RenameRow::Project(on, goes.project()))
-                }
-                Some(
-                    ProjectKey::Repository { .. }
-                    | ProjectKey::Folder { .. }
-                    | ProjectKey::GitHub { .. },
-                )
-                | None => None,
-            },
+            } => self
+                .selected_open_project()
+                .map(|(on, project)| RenameRow::Project(on, project)),
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
                 ..
@@ -5172,6 +5243,7 @@ impl Picker {
         map_existing: impl Fn(IssueProjectKey) -> K,
         map_home: impl Fn(Machine, projects::Below) -> Option<K>,
         append_github: impl Fn(&Fuzzy, &str, &Machine, &mut Vec<Row<K>>),
+        typed_row: impl Fn(&Machine, &[Row<K>]) -> Option<Row<K>>,
     ) -> (Vec<Row<K>>, Option<usize>) {
         let mut machines = self.machines();
         if let Some((focused_on, _)) = focused
@@ -5251,13 +5323,22 @@ impl Picker {
             });
             per_machine.collect()
         });
+        let mut matches = per_machine.into_iter().peekable();
         let (mut rows, mut aimed) = (Vec::new(), None);
-        for (on, found) in per_machine {
+        for on in &machines {
+            let mut found = matches
+                .next_if(|(machine, _)| *machine == on)
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            if let Some(row) = typed_row(on, &found) {
+                found.push(row);
+            }
             let first = grouped(&mut rows, found, ruled.then(|| self.machine_name(on)));
             if self.aim == *on {
                 aimed = first;
             }
         }
+        assert!(matches.next().is_none(), "matches follow the machine order");
         if let Some(aimed) = aimed {
             assert!(aimed < rows.len(), "the aimed machine's first row is a row");
         }
@@ -5276,6 +5357,7 @@ impl Picker {
             |key| key,
             |_, _| None,
             |_, _, _, _| {},
+            |_, _| None,
         )
     }
 
@@ -5286,11 +5368,13 @@ impl Picker {
             WorktreeProjectKey::Existing,
             |on, below| Some(WorktreeProjectKey::Home { on, below }),
             |_, _, _, _| {},
+            |_, _| None,
         )
     }
 
     fn project_rows(&self) -> (Vec<Row<ProjectKey>>, Option<usize>) {
         let term = self.term.as_str();
+        let typed = TypedProject::parse(term);
         self.collect_project_rows(
             term,
             None,
@@ -5306,7 +5390,34 @@ impl Picker {
                     rows.extend(github_rows(fuzzy, term, on, found));
                 }
             },
+            |on, rows| match typed.as_ref()? {
+                TypedProject::Clone(repository) => {
+                    typed_clone_row(repository, on, self.github_found_on(on), rows)
+                }
+                TypedProject::New(folder) => self.typed_new_row(folder, on),
+            },
         )
+    }
+
+    fn typed_new_row(&self, folder: &NewFolder, on: &Machine) -> Option<Row<ProjectKey>> {
+        let named = |name: &str| name.eq_ignore_ascii_case(folder.as_str());
+        let kept = self
+            .projects_on(on)
+            .iter()
+            .any(|housed| named(housed.project.listed().name().as_str()));
+        let found = self
+            .found_on(on)
+            .iter()
+            .any(|repository| named(repository.name().as_str()));
+        if kept || found {
+            return None;
+        }
+        let name = folder.as_str().to_owned();
+        let key = ProjectKey::New {
+            on: on.clone(),
+            folder: folder.clone(),
+        };
+        Some(Row::plain(key, name))
     }
 
     fn machine_name(&self, on: &Machine) -> String {
@@ -5333,7 +5444,10 @@ impl Picker {
                 Some(ProjectKey::Repository { on, repository, .. }) => {
                     Some(Preview::Dir((on.clone(), repository.path().clone())))
                 }
-                Some(ProjectKey::Folder { .. } | ProjectKey::GitHub { .. }) | None => None,
+                Some(
+                    ProjectKey::Folder { .. } | ProjectKey::GitHub { .. } | ProjectKey::New { .. },
+                )
+                | None => None,
             },
             Mode::Browse {
                 browse: Browse::Worktrees { .. },
@@ -5634,7 +5748,7 @@ impl Picker {
                 spots.add(lines.len(), 0..width, pick);
             }
             lines.push(if lit {
-                line.patch_style(Style::new().bg(LIT))
+                moonlight::line_on(line, menu::BOX_HIGHLIGHT)
             } else {
                 line
             });
@@ -5698,6 +5812,7 @@ impl Picker {
                 place_line(row, path, Style::new().fg(moonlight::TEXT), width)
             }
             ProjectKey::Folder { .. } => folder_row_line(row, width),
+            ProjectKey::New { .. } => new_row_line(row, width),
             ProjectKey::GitHub { repository, .. } => {
                 let fixed = 1 + Fill::Blank.least() + 1;
                 let usable = width.saturating_sub(fixed);
@@ -6055,12 +6170,25 @@ impl Picker {
                             lines.push(Line::default());
                         }
                         let words = format!(
-                            "Enter clones {} into {} and opens its default branch",
+                            "Enter clones {} into {} and opens its default branch, with the \
+                             agent you picked last running in it",
                             repository.name_with_owner(),
                             repository.target(),
                         );
                         lines.extend(menu::wrap(&words, inner, grey));
                         framed(buffer, area, row.shown(), "", lines);
+                    }
+                    ProjectKey::New { on, folder } => {
+                        let mut caption = vec![Span::raw(" ")];
+                        caption.extend(machined(on, inner));
+                        caption.push(Span::styled(format!("make {}", folder.target()), grey));
+                        let words = format!(
+                            "Enter makes an empty repository at {} with wt new, with one empty \
+                             commit on its default branch, and opens that branch as the \
+                             project {folder}, with the agent you picked last running in it",
+                            folder.target(),
+                        );
+                        framed(buffer, area, row.shown(), "", said(caption, &words));
                     }
                 }
                 return cadence;
@@ -6304,6 +6432,10 @@ impl Picker {
                         ProjectKey::GitHub { on, repository } => PromptRight::Enter(Cow::Owned(
                             there(&format!("Clone into {}", repository.target()), on),
                         )),
+                        ProjectKey::New { on, folder } => PromptRight::Enter(Cow::Owned(there(
+                            &format!("Make {}", folder.target()),
+                            on,
+                        ))),
                     },
                     None => PromptRight::None,
                 };
@@ -6502,7 +6634,8 @@ impl Picker {
                             (Hint::Enter, "Open"),
                             (Hint::Tab, BrowseKind::Projects.next().title()),
                         ];
-                        if self.rename_row().is_some() {
+                        if self.selected_open_project().is_some() {
+                            hints.push((Hint::Ctrl('f'), "Filter sidebar"));
                             hints.push((Hint::Ctrl('r'), "Rename"));
                         }
                         hints.push((Hint::Esc, "Close"));
@@ -6528,12 +6661,15 @@ enum DomainHit {
     Sub(Tier),
 }
 
-fn titled(action: Action) -> String {
-    let name = action.name();
+fn titled_name(name: &str) -> String {
     let mut chars = name.chars();
     chars
         .next()
         .map_or_default(|first| first.to_uppercase().chain(chars).collect())
+}
+
+fn titled(action: Action, context: &menu::Context) -> String {
+    titled_name(context.action_label(action))
 }
 
 fn tier(finder: &Finder, text: &str, own: Option<&str>) -> Option<(Tier, Fit, Vec<usize>)> {
@@ -6560,6 +6696,12 @@ fn tier_of(finder: &Finder, text: &str, own: Option<&str>) -> Tier {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum HitKind {
+    Name,
+    Keyword,
+}
+
 enum ActionHit {
     Name {
         title: String,
@@ -6572,10 +6714,41 @@ enum ActionHit {
     },
 }
 
-fn best_action_match(finder: &Finder, action: Action) -> Option<(Tier, Fit, ActionHit)> {
+impl ActionHit {
+    const fn kind(&self) -> HitKind {
+        match self {
+            ActionHit::Name { .. } => HitKind::Name,
+            ActionHit::Keyword { .. } => HitKind::Keyword,
+        }
+    }
+}
+
+fn best_action_match(
+    finder: &Finder,
+    action: Action,
+    context: &menu::Context,
+) -> Option<(Tier, Fit, ActionHit)> {
     let Spec { keywords, .. } = action.spec();
-    let title = titled(action);
-    let named = tier(finder, &title, Some(title.trim_start_matches('/')));
+    let title = titled(action, context);
+    let mut named = tier(finder, &title, Some(title.trim_start_matches('/')));
+    let label = context.action_label(action);
+    if label != action.name() {
+        let base = titled_name(action.name());
+        assert!(
+            title.starts_with(&base),
+            "dynamic action label extends canonical name"
+        );
+        if let Some(canonical) = tier(finder, &base, Some(base.trim_start_matches('/'))) {
+            named = match named {
+                Some(existing)
+                    if (existing.0, Reverse(existing.1)) <= (canonical.0, Reverse(canonical.1)) =>
+                {
+                    Some(existing)
+                }
+                _ => Some(canonical),
+            };
+        }
+    }
     let keyword = keywords
         .iter()
         .filter_map(|it| Some((tier(finder, it, None)?, *it)))
@@ -6598,12 +6771,17 @@ fn best_action_match(finder: &Finder, action: Action) -> Option<(Tier, Fit, Acti
     }
 }
 
-fn match_action(finder: &Finder, action: Action) -> Option<(Tier, Fit)> {
-    best_action_match(finder, action).map(|(tier, fit, _)| (tier, fit))
+fn match_action(finder: &Finder, action: Action, context: &menu::Context) -> Option<(Tier, Fit)> {
+    best_action_match(finder, action, context).map(|(tier, fit, _)| (tier, fit))
 }
 
-fn found_action(finder: &Finder, action: Action) -> Option<(Tier, Fit, Row)> {
-    let (tier, fit, hit) = best_action_match(finder, action)?;
+fn found_action(
+    finder: &Finder,
+    action: Action,
+    context: &menu::Context,
+) -> Option<(Tier, HitKind, Fit, Row)> {
+    let (tier, fit, hit) = best_action_match(finder, action, context)?;
+    let kind = hit.kind();
     let key = Key::Action(action);
     let row = match hit {
         ActionHit::Name { title, hits } => Row::named(key, label::Named::whole(title), hits),
@@ -6618,7 +6796,7 @@ fn found_action(finder: &Finder, action: Action) -> Option<(Tier, Fit, Row)> {
             Row::named(key, label::Named::whole(format!("{lead}{keyword})")), hits)
         }
     };
-    Some((tier, fit, row))
+    Some((tier, kind, fit, row))
 }
 
 fn plain(key: &KeyEvent) -> bool {
@@ -6864,11 +7042,50 @@ fn domain_line(row: &Row, summary: &str, right: &str, width: usize) -> Line<'sta
     Line::from(spans)
 }
 
+fn typed_clone_row(
+    typed: &NameWithOwner,
+    on: &Machine,
+    found: Option<&repositories::FoundGitHub>,
+    rows: &[Row<ProjectKey>],
+) -> Option<Row<ProjectKey>> {
+    let shown = rows.iter().any(|row| {
+        matches!(&row.key, ProjectKey::GitHub { repository, .. } if repository.name_with_owner() == typed)
+    });
+    if shown {
+        return None;
+    }
+    let listed = found.and_then(|found| {
+        found
+            .repositories()
+            .iter()
+            .find(|it| it.name_with_owner() == typed)
+    });
+    let repository = match listed {
+        Some(listed) => listed.clone(),
+        None => GitHubRepository::typed(typed.clone())?,
+    };
+    let name = repository.name_with_owner().to_string();
+    let key = ProjectKey::GitHub {
+        on: on.clone(),
+        repository,
+    };
+    Some(Row::plain(key, name))
+}
+
+fn new_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    let tag = format!("new project in ~/{}", repositories::OWNED_FOLDER);
+    typed_row_line(row, tag, width)
+}
+
 fn folder_row_line<K>(row: &Row<K>, width: usize) -> Line<'static> {
+    typed_row_line(row, "new project".to_owned(), width)
+}
+
+fn typed_row_line<K>(row: &Row<K>, tag: String, width: usize) -> Line<'static> {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let grey = Style::new().fg(moonlight::MUTE);
     let lead = Span::styled("+", Style::new().fg(moonlight::GREEN));
-    let right = Span::styled("new project", grey);
+    let right = Span::styled(tag, grey);
     let right_width = right.content.width();
     let lead_width = lead.content.width() + 1;
     let room = width.saturating_sub(1 + lead_width + Fill::Blank.least() + 1 + right_width);
@@ -7415,7 +7632,8 @@ mod tests {
         let results = Layout::of(inside).full.unwrap();
         let results = results.inner(Margin::new(1, 1));
         let lines = text(&buffer, results);
-        let lit = (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == LIT);
+        let lit = (results.y..results.bottom())
+            .position(|y| buffer[(results.x, y)].bg == menu::BOX_HIGHLIGHT);
         let lit = lit.map(|at| lines[at].clone());
         (
             lines.into_iter().filter(|line| !line.is_empty()).collect(),
@@ -7467,7 +7685,7 @@ mod tests {
     }
 
     fn retyped(picker: &mut Picker, text: &str) {
-        for _ in 0..20 {
+        for _ in 0..picker.term.as_str().chars().count() {
             press(picker, KeyCode::Backspace);
         }
         typed(picker, text);
@@ -7505,7 +7723,8 @@ mod tests {
         let buffer = drawn(picker);
         let (results, _) = parts();
         let lines = text(&buffer, results);
-        let lit = (results.y..results.bottom()).position(|y| buffer[(results.x, y)].bg == LIT);
+        let lit = (results.y..results.bottom())
+            .position(|y| buffer[(results.x, y)].bg == menu::BOX_HIGHLIGHT);
         let lit = lit.map(|at| lines[at].clone());
         (
             lines.into_iter().filter(|line| !line.is_empty()).collect(),
@@ -8261,11 +8480,16 @@ mod tests {
             text(&buffer, rule)[0].starts_with(&format!("╭─ {title} ─"))
         };
         assert!(titled(&picker, "Worktrees"));
-        for title in ["Agents", "Projects"] {
-            press(&mut picker, KeyCode::Tab);
-            assert!(titled(&picker, title), "{title}");
-            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
-        }
+        press(&mut picker, KeyCode::Tab);
+        assert!(titled(&picker, "Agents"));
+        assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+        press(&mut picker, KeyCode::Tab);
+        assert!(titled(&picker, "Projects"));
+        let zzz = Picked::New {
+            on: Machine::Local,
+            folder: NewFolder::parse("zzz").unwrap(),
+        };
+        assert_eq!(press(&mut picker, KeyCode::Enter), zzz);
         for title in ["Agents", "Worktrees", "Projects"] {
             press(&mut picker, KeyCode::BackTab);
             assert!(titled(&picker, title), "{title}");
@@ -9245,10 +9469,10 @@ mod tests {
         let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
         picker.heard(heard_here(Ok(vec![repository("/home/you/lune")])));
         picker.heard(heard_there(2, Ok(Vec::new())));
-        typed(&mut picker, "code/app");
+        typed(&mut picker, "code/app/src");
         assert_eq!(
             list(&picker).0,
-            ["no match for \"code/app\""],
+            ["no match for \"code/app/src\""],
             "no path, no folder to make"
         );
         retyped(&mut picker, "~/code/app");
@@ -9332,12 +9556,12 @@ mod tests {
         typed(&mut picker, "lune");
         assert_eq!(names(&picker), ["lune", "lune-main"]);
         typed(&mut picker, "-m");
-        assert_eq!(names(&picker), ["lune-main"]);
+        assert_eq!(names(&picker), ["lune-main", "+"]);
         retyped(&mut picker, "down/l");
         let buffer = drawn(&picker);
         let (results, _) = parts();
         let y = (results.y..results.bottom())
-            .find(|y| buffer[(results.x, *y)].bg == LIT)
+            .find(|y| buffer[(results.x, *y)].bg == menu::BOX_HIGHLIGHT)
             .unwrap();
         let cells: Vec<_> = (results.x..results.right())
             .map(|x| &buffer[(x, y)])
@@ -9357,8 +9581,8 @@ mod tests {
         retyped(&mut picker, "lnue");
         assert_eq!(
             names(&picker),
-            ["lune-main", "lune"],
-            "a typo is forgiven where none fits"
+            ["lune-main", "lune", "+"],
+            "a typo is forgiven where none fits, above the new project typed"
         );
     }
 
@@ -9697,7 +9921,10 @@ mod tests {
         );
 
         typed(&mut picker, "cdk");
-        assert_eq!(rows(&picker), ["cdk-local", "cashubtc/cdk", "other/cdk"]);
+        assert_eq!(
+            rows(&picker),
+            ["cdk-local", "cashubtc/cdk", "other/cdk", "+ cdk"]
+        );
         let (lines, _) = list(&picker);
         assert!(
             lines[1].contains("cashubtc/cdk") && lines[1].contains("clone into ~/lune/cdk"),
@@ -9729,6 +9956,121 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_repository_or_its_link_offers_its_clone_on_each_machine() {
+        let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(Vec::new())));
+        picker.heard(heard_there(2, Ok(Vec::new())));
+        let cdk = lune_protocol::github::NameWithOwner::parse("cashubtc", "cdk").unwrap();
+        let typed_cdk = GitHubRepository::typed(cdk).unwrap();
+        for spelled in [
+            "cashubtc/cdk",
+            "https://github.com/cashubtc/cdk",
+            "github.com/cashubtc/cdk/tree/main",
+            "git@github.com:cashubtc/cdk.git",
+        ] {
+            retyped(&mut picker, spelled);
+            assert_eq!(
+                grouped(&picker),
+                ["── desk", "cashubtc/cdk", "── nixos", "cashubtc/cdk"],
+                "{spelled}"
+            );
+        }
+        assert!(
+            said(&picker).contains("<ENTER> Clone into ~/lune/cdk"),
+            "{}",
+            said(&picker)
+        );
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: Machine::Local,
+                repository: typed_cdk,
+            }
+        );
+
+        let listed = gh_repo("cashubtc", "cdk", "cdk-cashubtc", "Cashu Development Kit");
+        picker.heard(Heard::GitHubRepositories {
+            on: Machine::Local,
+            ask: 1,
+            found: Ok(repositories::FoundGitHub::new(
+                vec![listed.clone()],
+                Vec::new(),
+            )),
+        });
+        retyped(&mut picker, "cashubtc/cdk");
+        assert_eq!(
+            grouped(&picker),
+            ["── desk", "cashubtc/cdk", "── nixos", "cashubtc/cdk"],
+            "a listed repository is not offered twice"
+        );
+        retyped(&mut picker, "https://github.com/CashuBTC/CDK");
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::Clone {
+                on: Machine::Local,
+                repository: listed,
+            },
+            "a link to a listed repository clones where the list says"
+        );
+    }
+
+    #[test]
+    fn a_typed_name_offers_a_new_project_in_lune_unless_one_is_named_so() {
+        let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
+        picker.asks();
+        picker.heard(heard_here(Ok(vec![repository("/home/you/lune/app")])));
+        picker.heard(heard_there(2, Ok(Vec::new())));
+        typed(&mut picker, "notes");
+        assert_eq!(grouped(&picker), ["── desk", "+", "── nixos", "+"]);
+        let (lines, _) = list(&picker);
+        assert!(
+            lines[1].contains("+ notes") && lines[1].contains("new project in ~/lune"),
+            "{lines:?}"
+        );
+        assert!(
+            said(&picker).contains("<ENTER> Make ~/lune/notes"),
+            "{}",
+            said(&picker)
+        );
+        let (_, preview) = parts();
+        let shown = text(&drawn(&picker), preview).join(" ");
+        assert!(shown.contains("make ~/lune/notes"), "{shown}");
+        assert!(shown.contains("wt new"), "{shown}");
+        let notes = NewFolder::parse("notes").unwrap();
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::New {
+                on: Machine::Local,
+                folder: notes.clone(),
+            }
+        );
+        press(&mut picker, KeyCode::Down);
+        assert_eq!(
+            press(&mut picker, KeyCode::Enter),
+            Picked::New {
+                on: nixos(),
+                folder: notes,
+            }
+        );
+
+        retyped(&mut picker, "app");
+        assert_eq!(
+            grouped(&picker),
+            ["── desk", "app", "── nixos", "+"],
+            "a name a clone here has makes no new project here"
+        );
+        for unmade in [".hidden", "-flag", "~x", "a/b/c", "two words "] {
+            retyped(&mut picker, unmade);
+            assert!(
+                !grouped(&picker).contains(&"+".to_owned()),
+                "{unmade}: {:?}",
+                grouped(&picker)
+            );
+        }
+    }
+
+    #[test]
     fn github_rows_on_another_machine_show_under_its_rule_and_deduplicate_errors() {
         let mut picker = Picker::open(1, List::Projects, two_machines(), Machine::Local, at_host());
         picker.asks();
@@ -9756,6 +10098,12 @@ mod tests {
         );
 
         typed(&mut picker, "cdk");
+        assert_eq!(
+            grouped(&picker)[1..],
+            ["── desk", "+", "── nixos", "cashubtc/cdk", "+"]
+        );
+        assert_eq!(lit(&picker), "+ cdk", "this machine's row comes first");
+        press(&mut picker, KeyCode::Down);
         assert_eq!(lit(&picker), "cashubtc/cdk");
         assert!(
             said(&picker).contains("<ENTER> Clone into ~/lune/cdk on nixos"),
@@ -10380,6 +10728,27 @@ mod tests {
                     action: expected,
                     agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn the_voice_palette_runs_playback_controls() {
+        for (word, action) in [
+            ("pause", Action::PauseAloud),
+            ("resume", Action::PauseAloud),
+            ("faster", Action::ReadFaster),
+            ("slower", Action::ReadSlower),
+            ("normal", Action::NormalSpeed),
+        ] {
+            let mut picker = palette(Origin::Views);
+            typed(&mut picker, "voice");
+            assert_eq!(press(&mut picker, KeyCode::Enter), Picked::Nothing);
+            assert_eq!(picker.active_domain(), Some(Domain::Voice));
+            typed(&mut picker, word);
+            assert_eq!(
+                press(&mut picker, KeyCode::Enter),
+                Picked::Shortcut(action.shortcut().unwrap())
             );
         }
     }
@@ -12316,15 +12685,12 @@ mod tests {
         let asks = picker.asks();
         assert_eq!(asks.len(), 1);
         let Ask::FlowSkills {
-            ask,
-            agent,
-            wants_defaults,
-            ..
+            ask, agent, kind, ..
         } = &asks[0]
         else {
             panic!("expected Ask::FlowSkills, got {:?}", asks[0]);
         };
-        assert!(*wants_defaults);
+        assert_eq!(*kind, FlowSkillsKind::Ship);
         assert_eq!(*agent, agents::Harness::ClaudeCode);
         let ask_id = *ask;
 
@@ -12349,7 +12715,7 @@ mod tests {
                 skill("thermo-nuclear-review", "Deep review"),
                 skill("security-audit", "Security check"),
             ]),
-            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
+            default_skills: Ok(Some(vec![skill_name("tigerstyle")])),
         });
         let shown = said(&picker);
         assert!(shown.contains("[x] /tigerstyle"), "{shown}");
@@ -12449,6 +12815,40 @@ mod tests {
     }
 
     #[test]
+    fn review_picker_uses_daemon_defaults_and_can_add_uninstalled_builtins() {
+        let defaults = luned::api::FlowDefaults {
+            ship_review_skills: vec!["ship-only".to_owned()],
+            review_skills: Some(luned::api::ReviewSkillSelection {
+                skills: vec!["team-review".to_owned()],
+            }),
+        };
+        let mut picker = palette(Origin::Views);
+        typed(&mut picker, "https://github.com/lorenzolfm/lune/pull/650");
+        press(&mut picker, KeyCode::Enter);
+        let asks = picker.asks();
+        let Ask::FlowSkills { ask, kind, .. } = &asks[0] else {
+            panic!("expected Ask::FlowSkills");
+        };
+        let _ = picker.heard(Heard::FlowSkills {
+            agent: agents::Harness::ClaudeCode,
+            ask: *ask,
+            skills: Ok(Vec::new()),
+            default_skills: kind.defaults(defaults),
+        });
+        let shown = said(&picker);
+        assert!(shown.contains("[x] /team-review"), "{shown}");
+        assert!(shown.contains("[ ] /correctness-review"), "{shown}");
+        assert!(!shown.contains("ship-only"), "{shown}");
+        typed(&mut picker, "correctness");
+        press(&mut picker, KeyCode::Char(' '));
+        assert!(said(&picker).contains("2 selected"));
+        assert_eq!(
+            FlowSkillsKind::Review.defaults(luned::api::FlowDefaults::default()),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn review_skills_step_defaults_to_two_skills_refuses_zero_and_reloads_on_tab() {
         let skill = |name: &str, desc: &str| skills::Skill {
             name: skills::Name::new(name.to_owned()).unwrap(),
@@ -12464,31 +12864,23 @@ mod tests {
         assert!(said(&picker).contains("─ Review skills ─"));
         let asks = picker.asks();
         assert_eq!(asks.len(), 1);
-        let Ask::FlowSkills {
-            ask,
-            wants_defaults,
-            ..
-        } = &asks[0]
-        else {
+        let Ask::FlowSkills { ask, kind, .. } = &asks[0] else {
             panic!("expected Ask::FlowSkills");
         };
-        assert!(!*wants_defaults);
+        assert_eq!(*kind, FlowSkillsKind::Review);
         let _ = picker.heard(Heard::FlowSkills {
             agent: agents::Harness::ClaudeCode,
             ask: *ask,
             skills: Ok(vec![
-                skill("make-illegal-states-unrepresentable", "Illegal states"),
-                skill("thermo-nuclear-review", "Deep review"),
+                skill("correctness-review", "Correctness review"),
+                skill("state-invariants-review", "State invariants review"),
                 skill("tigerstyle", "TigerStyle"),
             ]),
-            default_ship_skills: Ok(None),
+            default_skills: Ok(None),
         });
         let shown = said(&picker);
-        assert!(
-            shown.contains("[x] /make-illegal-states-unrepresentable"),
-            "{shown}"
-        );
-        assert!(shown.contains("[x] /thermo-nuclear-review"), "{shown}");
+        assert!(shown.contains("[x] /correctness-review"), "{shown}");
+        assert!(shown.contains("[x] /state-invariants-review"), "{shown}");
         assert!(shown.contains("[ ] /tigerstyle"), "{shown}");
         assert!(shown.contains("2 selected"), "{shown}");
 
@@ -12511,7 +12903,7 @@ mod tests {
             asks.as_slice(),
             [Ask::FlowSkills {
                 agent: agents::Harness::Pi,
-                wants_defaults: false,
+                kind: FlowSkillsKind::Review,
                 ..
             }]
         ));
@@ -12551,7 +12943,7 @@ mod tests {
             agent: agents::Harness::ClaudeCode,
             ask: *ask,
             skills: Ok(vec![skill("claude-only", "Only on Claude")]),
-            default_ship_skills: Err("daemon timed out".to_owned()),
+            default_skills: Err("daemon timed out".to_owned()),
         });
         let shown = said(&picker);
         assert!(
@@ -12575,7 +12967,7 @@ mod tests {
             agent: agents::Harness::Pi,
             ask: *ask_pi,
             skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
-            default_ship_skills: Ok(Some(vec![skill_name("tigerstyle")])),
+            default_skills: Ok(Some(vec![skill_name("tigerstyle")])),
         });
         let shown = said(&picker);
         assert!(shown.contains("(not found for this harness)"), "{shown}");
@@ -12594,7 +12986,7 @@ mod tests {
             agent: agents::Harness::ClaudeCode,
             ask: *ask,
             skills: Ok(vec![skill("tigerstyle", "TigerStyle")]),
-            default_ship_skills: Ok(Some(Vec::new())),
+            default_skills: Ok(Some(Vec::new())),
         });
         assert!(said(&picker).contains("skip review"));
         assert!(said(&picker).contains("Skip review"));
@@ -12605,5 +12997,37 @@ mod tests {
         let shown = said(&picker);
         assert!(shown.contains("skip review"), "{shown}");
         assert!(shown.contains("Skip review"), "{shown}");
+    }
+
+    #[test]
+    fn talk_hands_free_palette_title_shows_toggle_state() {
+        for (on, expected) in [(false, "Hands-free (off)"), (true, "Hands-free (on)")] {
+            let context =
+                menu::Context::of_machine(Machine::Local, Origin::Views).with_hands_free(on);
+            assert_eq!(titled(Action::TalkHandsFree, &context), expected);
+            let mut picker = palette_on(
+                works(),
+                Palette {
+                    context: context.clone(),
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
+            typed(&mut picker, "talk");
+            press(&mut picker, KeyCode::Enter);
+            let shown = said(&picker);
+            assert!(shown.contains(expected), "{shown}");
+
+            let mut search = palette_on(
+                works(),
+                Palette {
+                    context,
+                    agent: agents::Picked::ByYou(agents::Harness::ClaudeCode),
+                },
+            );
+            typed(&mut search, "talk");
+            press(&mut search, KeyCode::Enter);
+            typed(&mut search, "hands-free");
+            assert_eq!(lit_in_palette(&search), expected);
+        }
     }
 }

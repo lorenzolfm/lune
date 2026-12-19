@@ -384,6 +384,7 @@ enum HarnessGuard {
     Claude { disallowed_tools: String },
     Agy { settings_json: String },
     Pi { extension_path: PathBuf },
+    Codex,
 }
 
 impl Drop for ReviewGuard {
@@ -421,6 +422,7 @@ impl ReviewGuard {
                         .map_err(|error| format!("{}: {error}", extension_path.display()))?;
                     HarnessGuard::Pi { extension_path }
                 }
+                StepHarness::Codex => HarnessGuard::Codex,
             };
             Ok((shim_path, harness_guard))
         })();
@@ -450,6 +452,7 @@ impl ReviewGuard {
             HarnessGuard::Claude { .. } => StepHarness::Claude,
             HarnessGuard::Agy { .. } => StepHarness::Agy,
             HarnessGuard::Pi { .. } => StepHarness::Pi,
+            HarnessGuard::Codex => StepHarness::Codex,
         }
     }
 
@@ -462,7 +465,13 @@ impl ReviewGuard {
         match &self.harness {
             HarnessGuard::Claude { disallowed_tools } => {
                 assert_ne!(disallowed_tools, "");
-                command.args(["--disallowedTools", disallowed_tools.as_str()]);
+                command.args([
+                    "--disallowedTools",
+                    disallowed_tools.as_str(),
+                    "--strict-mcp-config",
+                    "--setting-sources",
+                    "user",
+                ]);
             }
             HarnessGuard::Agy { settings_json } => {
                 assert_ne!(settings_json, "");
@@ -472,6 +481,9 @@ impl ReviewGuard {
                 assert!(extension_path.starts_with(self.guard_dir.as_path()));
                 command.args(["--exclude-tools", "edit", "--extension"]);
                 command.arg(extension_path);
+            }
+            HarnessGuard::Codex => {
+                command.args(["--sandbox", "read-only"]);
             }
         }
     }
