@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         Err(refusal) => {
             log::say(&refusal.to_string());
             return match refusal {
-                Refusal::Running(_) => ExitCode::from(folder::ANOTHER_RUNS),
+                Refusal::Running { .. } => ExitCode::from(folder::ANOTHER_RUNS),
                 Refusal::NotYours(_) | Refusal::Open(_) | Refusal::Io(..) => ExitCode::FAILURE,
             };
         }

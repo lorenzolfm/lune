@@ -700,7 +700,9 @@ fn a_lune_whose_terminal_variables_name_no_terminal_opens_nothing() {
 
 #[test]
 fn a_named_lune_says_why_luned_keeps_no_more_projects_rather_than_go_to_another() {
-    let owned = Owned::new();
+    let mut owned = Owned::new();
+    owned.spawn_mux(|_| {});
+    owned.new_terminal(b"keeps luned while the projects are added");
     let kept = directory("kept");
     for at in 0..lune_domain::projects::PROJECTS_MAX {
         let dir = kept.path.join(format!("p{at}"));
