@@ -169,6 +169,16 @@ impl TerminalProvider {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliTerminal {
+    Ghostty,
+    Kitty,
+    WezTerm,
+    Alacritty,
+    #[cfg(any(not(target_os = "macos"), test))]
+    Foot,
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinuxTerminal {
@@ -199,6 +209,16 @@ impl LinuxTerminal {
             Self::WezTerm => "wezterm",
             Self::Alacritty => "alacritty",
             Self::Foot => "foot",
+        }
+    }
+
+    const fn cli_terminal(self) -> CliTerminal {
+        match self {
+            Self::Ghostty => CliTerminal::Ghostty,
+            Self::Kitty => CliTerminal::Kitty,
+            Self::WezTerm => CliTerminal::WezTerm,
+            Self::Alacritty => CliTerminal::Alacritty,
+            Self::Foot => CliTerminal::Foot,
         }
     }
 }
@@ -548,6 +568,115 @@ fn working_directory_flag(dir: &Path) -> OsString {
     flag
 }
 
+fn push_login_shell_tail(args: &mut Vec<OsString>, shell: &OsStr, quoted_lune: &str) {
+    args.push(shell.to_owned());
+    args.push(OsString::from("-l"));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(quoted_lune));
+}
+
+fn cli_terminal_args(
+    terminal: CliTerminal,
+    shell: &OsStr,
+    quoted_lune: &str,
+    folder: Option<&Path>,
+) -> Vec<OsString> {
+    let mut args = Vec::new();
+    match terminal {
+        CliTerminal::Ghostty => {
+            if let Some(dir) = folder {
+                args.push(working_directory_flag(dir));
+            }
+            args.push(OsString::from("-e"));
+        }
+        CliTerminal::Kitty => {
+            if let Some(dir) = folder {
+                args.push(OsString::from("--directory"));
+                args.push(dir.as_os_str().to_owned());
+            }
+        }
+        CliTerminal::WezTerm => {
+            args.push(OsString::from("start"));
+            if let Some(dir) = folder {
+                args.push(OsString::from("--cwd"));
+                args.push(dir.as_os_str().to_owned());
+            }
+            args.push(OsString::from("--"));
+        }
+        CliTerminal::Alacritty => {
+            if let Some(dir) = folder {
+                args.push(OsString::from("--working-directory"));
+                args.push(dir.as_os_str().to_owned());
+            }
+            args.push(OsString::from("-e"));
+        }
+        #[cfg(any(not(target_os = "macos"), test))]
+        CliTerminal::Foot => {
+            if let Some(dir) = folder {
+                args.push(working_directory_flag(dir));
+            }
+        }
+    }
+    push_login_shell_tail(&mut args, shell, quoted_lune);
+    args
+}
+
+fn custom_terminal_args(shell: &OsStr, quoted_lune: &str) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-e")];
+    push_login_shell_tail(&mut args, shell, quoted_lune);
+    args
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_open_spec(bundle: &str, terminal_args: Vec<OsString>, display_name: String) -> LaunchSpec {
+    let mut args = Vec::with_capacity(4 + terminal_args.len());
+    args.push(OsString::from("-n"));
+    args.push(OsString::from("-b"));
+    args.push(OsString::from(bundle));
+    args.push(OsString::from("--args"));
+    args.extend(terminal_args);
+    LaunchSpec {
+        program: OsString::from("open"),
+        args,
+        cwd: None,
+        env: Vec::new(),
+        env_remove: Vec::new(),
+        display_name,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_osascript_spec(
+    app_bundle_id: &str,
+    launch_statement: &str,
+    command: String,
+    display_name: String,
+) -> LaunchSpec {
+    LaunchSpec {
+        program: OsString::from("osascript"),
+        args: vec![
+            OsString::from("-e"),
+            OsString::from("on run argv"),
+            OsString::from("-e"),
+            OsString::from(format!(r#"tell application id "{app_bundle_id}""#)),
+            OsString::from("-e"),
+            OsString::from("activate"),
+            OsString::from("-e"),
+            OsString::from(launch_statement),
+            OsString::from("-e"),
+            OsString::from("end tell"),
+            OsString::from("-e"),
+            OsString::from("end run"),
+            OsString::from("--"),
+            OsString::from(command),
+        ],
+        cwd: None,
+        env: Vec::new(),
+        env_remove: Vec::new(),
+        display_name,
+    }
+}
+
 #[cfg(any(not(target_os = "macos"), test))]
 fn build_linux_spec(
     provider: &TerminalProvider,
@@ -560,8 +689,7 @@ fn build_linux_spec(
         !quoted_lune.is_empty(),
         "quoted lune command must be non-empty"
     );
-    let mut args: Vec<OsString> = Vec::new();
-    let (program, cwd) = match provider {
+    let (program, args, cwd) = match provider {
         TerminalProvider::Builtin { kind, executable } => {
             let terminal = LinuxTerminal::from_kind(*kind)
                 .expect("resolve_provider only returns Linux terminals on Linux");
@@ -569,73 +697,14 @@ fn build_linux_spec(
                 || OsString::from(terminal.executable()),
                 |path| path.as_os_str().to_owned(),
             );
-            match terminal {
-                LinuxTerminal::Ghostty => {
-                    if let Some(dir) = folder {
-                        args.push(working_directory_flag(dir));
-                    }
-                    args.push(OsString::from("-e"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                }
-                LinuxTerminal::Kitty => {
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--directory"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                }
-                LinuxTerminal::WezTerm => {
-                    args.push(OsString::from("start"));
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--cwd"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(OsString::from("--"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                }
-                LinuxTerminal::Alacritty => {
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--working-directory"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(OsString::from("-e"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                }
-                LinuxTerminal::Foot => {
-                    if let Some(dir) = folder {
-                        args.push(working_directory_flag(dir));
-                    }
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                }
-            }
-            (program, None)
+            let args = cli_terminal_args(terminal.cli_terminal(), shell, quoted_lune, folder);
+            (program, args, None)
         }
-        TerminalProvider::Custom { program } => {
-            args.push(OsString::from("-e"));
-            args.push(shell.to_owned());
-            args.push(OsString::from("-l"));
-            args.push(OsString::from("-c"));
-            args.push(OsString::from(quoted_lune));
-            (
-                program.as_os_str().to_owned(),
-                folder.map(Path::to_path_buf),
-            )
-        }
+        TerminalProvider::Custom { program } => (
+            program.as_os_str().to_owned(),
+            custom_terminal_args(shell, quoted_lune),
+            folder.map(Path::to_path_buf),
+        ),
     };
 
     LaunchSpec {
@@ -667,191 +736,48 @@ fn build_macos_spec(
                 .expect("resolve_provider only returns macOS terminals on macOS");
             let bundle = bundle_override.unwrap_or_else(|| terminal.bundle_id());
             match terminal {
-                MacOsTerminal::Ghostty => {
-                    let mut args = vec![
-                        OsString::from("-n"),
-                        OsString::from("-b"),
-                        OsString::from(bundle),
-                        OsString::from("--args"),
-                    ];
-                    if let Some(dir) = folder {
-                        args.push(working_directory_flag(dir));
-                    }
-                    args.push(OsString::from("-e"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                    LaunchSpec {
-                        program: OsString::from("open"),
-                        args,
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
-                MacOsTerminal::Kitty => {
-                    let mut args = vec![
-                        OsString::from("-n"),
-                        OsString::from("-b"),
-                        OsString::from(bundle),
-                        OsString::from("--args"),
-                    ];
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--directory"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                    LaunchSpec {
-                        program: OsString::from("open"),
-                        args,
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
-                MacOsTerminal::WezTerm => {
-                    let mut args = vec![
-                        OsString::from("-n"),
-                        OsString::from("-b"),
-                        OsString::from(bundle),
-                        OsString::from("--args"),
-                        OsString::from("start"),
-                    ];
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--cwd"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(OsString::from("--"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                    LaunchSpec {
-                        program: OsString::from("open"),
-                        args,
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
-                MacOsTerminal::Alacritty => {
-                    let mut args = vec![
-                        OsString::from("-n"),
-                        OsString::from("-b"),
-                        OsString::from(bundle),
-                        OsString::from("--args"),
-                    ];
-                    if let Some(dir) = folder {
-                        args.push(OsString::from("--working-directory"));
-                        args.push(dir.as_os_str().to_owned());
-                    }
-                    args.push(OsString::from("-e"));
-                    args.push(shell.to_owned());
-                    args.push(OsString::from("-l"));
-                    args.push(OsString::from("-c"));
-                    args.push(OsString::from(quoted_lune));
-                    LaunchSpec {
-                        program: OsString::from("open"),
-                        args,
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
-                MacOsTerminal::ITerm2 => {
-                    let command = iterm2_command(shell, quoted_lune, folder);
-                    LaunchSpec {
-                        program: OsString::from("osascript"),
-                        args: vec![
-                            OsString::from("-e"),
-                            OsString::from("on run argv"),
-                            OsString::from("-e"),
-                            OsString::from(r#"tell application id "com.googlecode.iterm2""#),
-                            OsString::from("-e"),
-                            OsString::from("activate"),
-                            OsString::from("-e"),
-                            OsString::from(
-                                "create window with default profile command (item 1 of argv)",
-                            ),
-                            OsString::from("-e"),
-                            OsString::from("end tell"),
-                            OsString::from("-e"),
-                            OsString::from("end run"),
-                            OsString::from("--"),
-                            OsString::from(command),
-                        ],
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
-                MacOsTerminal::TerminalApp => {
-                    let command = terminal_app_command(shell, quoted_lune, folder);
-                    LaunchSpec {
-                        program: OsString::from("osascript"),
-                        args: vec![
-                            OsString::from("-e"),
-                            OsString::from("on run argv"),
-                            OsString::from("-e"),
-                            OsString::from(r#"tell application id "com.apple.Terminal""#),
-                            OsString::from("-e"),
-                            OsString::from("activate"),
-                            OsString::from("-e"),
-                            OsString::from("do script (item 1 of argv)"),
-                            OsString::from("-e"),
-                            OsString::from("end tell"),
-                            OsString::from("-e"),
-                            OsString::from("end run"),
-                            OsString::from("--"),
-                            OsString::from(command),
-                        ],
-                        cwd: None,
-                        env: Vec::new(),
-                        env_remove: Vec::new(),
-                        display_name: provider.display_name(),
-                    }
-                }
+                MacOsTerminal::Ghostty => macos_open_spec(
+                    bundle,
+                    cli_terminal_args(CliTerminal::Ghostty, shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
+                MacOsTerminal::Kitty => macos_open_spec(
+                    bundle,
+                    cli_terminal_args(CliTerminal::Kitty, shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
+                MacOsTerminal::WezTerm => macos_open_spec(
+                    bundle,
+                    cli_terminal_args(CliTerminal::WezTerm, shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
+                MacOsTerminal::Alacritty => macos_open_spec(
+                    bundle,
+                    cli_terminal_args(CliTerminal::Alacritty, shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
+                MacOsTerminal::ITerm2 => macos_osascript_spec(
+                    terminal.bundle_id(),
+                    "create window with default profile command (item 1 of argv)",
+                    iterm2_command(shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
+                MacOsTerminal::TerminalApp => macos_osascript_spec(
+                    terminal.bundle_id(),
+                    "do script (item 1 of argv)",
+                    terminal_app_command(shell, quoted_lune, folder),
+                    provider.display_name(),
+                ),
             }
         }
         TerminalProvider::Custom { program } => {
+            let args = custom_terminal_args(shell, quoted_lune);
             if let Some(bundle) = bundle_override {
-                LaunchSpec {
-                    program: OsString::from("open"),
-                    args: vec![
-                        OsString::from("-n"),
-                        OsString::from("-b"),
-                        OsString::from(bundle),
-                        OsString::from("--args"),
-                        OsString::from("-e"),
-                        shell.to_owned(),
-                        OsString::from("-l"),
-                        OsString::from("-c"),
-                        OsString::from(quoted_lune),
-                    ],
-                    cwd: None,
-                    env: Vec::new(),
-                    env_remove: Vec::new(),
-                    display_name: provider.display_name(),
-                }
+                macos_open_spec(bundle, args, provider.display_name())
             } else {
                 LaunchSpec {
                     program: program.as_os_str().to_owned(),
-                    args: vec![
-                        OsString::from("-e"),
-                        shell.to_owned(),
-                        OsString::from("-l"),
-                        OsString::from("-c"),
-                        OsString::from(quoted_lune),
-                    ],
+                    args,
                     cwd: folder.map(Path::to_path_buf),
                     env: Vec::new(),
                     env_remove: Vec::new(),
@@ -1140,6 +1066,253 @@ mod tests {
                 kind == TerminalKind::ITerm2
             });
         assert_eq!(auto_bundle, "com.googlecode.iterm2");
+
+        let ghostty_override = build_launch_spec(
+            Platform::MacOs,
+            &TrayConfig {
+                terminal: Some(said("ghostty")),
+                macos_bundle_id: Some(said("com.custom.ghostty")),
+                ..TrayConfig::default()
+            },
+            None,
+            None,
+            lune,
+            shell,
+            Some(dir),
+            |_| true,
+        )
+        .expect("ghostty with bundle override");
+        assert_eq!(ghostty_override.program, OsStr::new("open"));
+        assert_eq!(ghostty_override.cwd, None);
+        assert_eq!(
+            args_str(&ghostty_override),
+            [
+                "-n",
+                "-b",
+                "com.custom.ghostty",
+                "--args",
+                "--working-directory=/Users/me/work",
+                "-e",
+                "/bin/zsh",
+                "-l",
+                "-c",
+                "exec '/opt/bin/lune'",
+            ]
+        );
+
+        for (name, expected_bundle) in [
+            ("iterm2", "com.googlecode.iterm2"),
+            ("terminal", "com.apple.Terminal"),
+        ] {
+            let spec = build_launch_spec(
+                Platform::MacOs,
+                &TrayConfig {
+                    terminal: Some(said(name)),
+                    macos_bundle_id: Some(said("com.custom.override")),
+                    ..TrayConfig::default()
+                },
+                None,
+                None,
+                lune,
+                shell,
+                None,
+                |_| true,
+            )
+            .expect("osascript spec ignores bundle override");
+            assert_eq!(spec.program, OsStr::new("osascript"));
+            assert_eq!(spec.cwd, None);
+            let args = args_str(&spec);
+            assert_eq!(args.len(), 14);
+            assert_eq!(
+                args[3],
+                format!(r#"tell application id "{expected_bundle}""#)
+            );
+            let command = args.last().expect("argv command");
+            assert!(!command.contains("cd "), "{name}: {command}");
+        }
+    }
+
+    #[test]
+    fn launch_specs_omit_working_directory_flags_when_folder_is_none() {
+        let lune = Path::new("/usr/bin/lune");
+        let shell = OsStr::new("/bin/zsh");
+
+        for (name, expected_args) in [
+            (
+                "ghostty",
+                vec!["-e", "/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"],
+            ),
+            (
+                "kitty",
+                vec!["/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"],
+            ),
+            (
+                "wezterm",
+                vec![
+                    "start",
+                    "--",
+                    "/bin/zsh",
+                    "-l",
+                    "-c",
+                    "exec '/usr/bin/lune'",
+                ],
+            ),
+            (
+                "alacritty",
+                vec!["-e", "/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"],
+            ),
+            ("foot", vec!["/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"]),
+        ] {
+            let config = TrayConfig {
+                terminal: Some(said(name)),
+                ..TrayConfig::default()
+            };
+            let spec = build_launch_spec(
+                Platform::Linux,
+                &config,
+                None,
+                None,
+                lune,
+                shell,
+                None,
+                |_| true,
+            )
+            .expect("linux spec without folder");
+            assert_eq!(spec.cwd, None);
+            assert_eq!(args_str(&spec), expected_args);
+        }
+
+        let mac_ghostty = build_launch_spec(
+            Platform::MacOs,
+            &TrayConfig {
+                terminal: Some(said("ghostty")),
+                ..TrayConfig::default()
+            },
+            None,
+            None,
+            lune,
+            shell,
+            None,
+            |_| true,
+        )
+        .expect("macos ghostty without folder");
+        assert_eq!(mac_ghostty.program, OsStr::new("open"));
+        assert_eq!(mac_ghostty.cwd, None);
+        assert_eq!(
+            args_str(&mac_ghostty),
+            [
+                "-n",
+                "-b",
+                "com.mitchellh.ghostty",
+                "--args",
+                "-e",
+                "/bin/zsh",
+                "-l",
+                "-c",
+                "exec '/usr/bin/lune'",
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_terminal_launch_specs_cover_linux_and_macos_with_and_without_bundle_override() {
+        let lune = Path::new("/usr/bin/lune");
+        let shell = OsStr::new("/bin/zsh");
+        let dir = Path::new("/tmp/work");
+
+        let custom_config = TrayConfig {
+            terminal: Some(said("/usr/local/bin/my-term")),
+            ..TrayConfig::default()
+        };
+
+        let linux_spec = build_launch_spec(
+            Platform::Linux,
+            &custom_config,
+            None,
+            None,
+            lune,
+            shell,
+            Some(dir),
+            |_| false,
+        )
+        .expect("linux custom spec");
+        assert_eq!(linux_spec.program, OsStr::new("/usr/local/bin/my-term"));
+        assert_eq!(
+            args_str(&linux_spec),
+            ["-e", "/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"]
+        );
+        assert_eq!(linux_spec.cwd.as_deref(), Some(dir));
+
+        let linux_no_folder = build_launch_spec(
+            Platform::Linux,
+            &custom_config,
+            None,
+            None,
+            lune,
+            shell,
+            None,
+            |_| false,
+        )
+        .expect("linux custom spec without folder");
+        assert_eq!(
+            linux_no_folder.program,
+            OsStr::new("/usr/local/bin/my-term")
+        );
+        assert_eq!(
+            args_str(&linux_no_folder),
+            ["-e", "/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"]
+        );
+        assert_eq!(linux_no_folder.cwd, None);
+
+        let macos_direct = build_launch_spec(
+            Platform::MacOs,
+            &custom_config,
+            None,
+            None,
+            lune,
+            shell,
+            Some(dir),
+            |_| false,
+        )
+        .expect("macos custom spec without bundle override");
+        assert_eq!(macos_direct.program, OsStr::new("/usr/local/bin/my-term"));
+        assert_eq!(
+            args_str(&macos_direct),
+            ["-e", "/bin/zsh", "-l", "-c", "exec '/usr/bin/lune'"]
+        );
+        assert_eq!(macos_direct.cwd.as_deref(), Some(dir));
+
+        let macos_bundled = build_launch_spec(
+            Platform::MacOs,
+            &TrayConfig {
+                terminal: Some(said("/usr/local/bin/my-term")),
+                macos_bundle_id: Some(said("com.custom.term")),
+                ..TrayConfig::default()
+            },
+            None,
+            None,
+            lune,
+            shell,
+            Some(dir),
+            |_| false,
+        )
+        .expect("macos custom spec with bundle override");
+        assert_eq!(macos_bundled.program, OsStr::new("open"));
+        assert_eq!(
+            args_str(&macos_bundled),
+            [
+                "-n",
+                "-b",
+                "com.custom.term",
+                "--args",
+                "-e",
+                "/bin/zsh",
+                "-l",
+                "-c",
+                "exec '/usr/bin/lune'",
+            ]
+        );
+        assert_eq!(macos_bundled.cwd, None);
     }
 
     #[test]

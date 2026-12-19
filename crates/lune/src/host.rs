@@ -44,12 +44,14 @@ use luned::issues::{DraftIssue, Filed, ListedRemotes, OnGitHub, Unfiled};
 use luned::links::Branch;
 use luned::log::{self, Process};
 use luned::mux::own::viewer::{Greeting, Seen};
+use luned::orchestrators::Target;
 use luned::prunes::{self, Unpruned};
 use luned::rebases::{Rebased, Unrebased};
 use luned::repositories::NewFolder;
 use luned::review_post::{
     InspectedReviewPost, PostOutcome as ReviewPostOutcome, Unposted as ReviewUnposted,
 };
+use luned::sayings::STALE;
 use luned::tasks::AbortOnDrop;
 use luned::work;
 use luned::{Destination, Direction, Growth};
@@ -75,6 +77,7 @@ use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
+use crate::clipboard::Copier;
 use crate::clock::Moment;
 use crate::close::Act;
 use crate::copied::{self, Clip, Copies, Excerpt};
@@ -102,10 +105,11 @@ use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
 use crate::notices::{Level, NOTHING_TO_YANK, Standing};
+use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
 use crate::printed::{self, Printed};
-use crate::projected::{self, Projected, TerminalPresence};
+use crate::projected::{self, OrchestratorEnd, Projected, TerminalPresence};
 use crate::prune;
 use crate::pull::{self, Found};
 use crate::reach::{self, Luned};
@@ -118,9 +122,9 @@ use crate::review_findings::{
 use crate::review_post::{self, ReviewPost, ReviewPostId};
 use crate::sections::{self, Showing};
 use crate::sidebar::{
-    self, Asked, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst, MakingFocus,
-    Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar, SidebarDisplay,
-    SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
+    self, Asked, FilterToggled, Floating, HereAgent, Holding, Keys, MakingDisplay, MakingFirst,
+    MakingFocus, Place, Reorder, RightTarget, Room, Seat, SeatedLayout, SeatedView, Sidebar,
+    SidebarDisplay, SidebarView, Sitting, SpinnerFrame, ViewKey, WorktreeAgent,
 };
 use crate::skills::{self, Skill, Skills};
 use crate::speech::{self, Listening, Speech, Spoken};
@@ -208,6 +212,8 @@ const DIFF_PANICKED: &str = "lune could not ask luned for the changes: asking pa
 
 const FLOW_PANICKED: &str = "lune could not ask luned for the flow: asking panicked";
 const SLEEP_PANICKED: &str = "lune could not ask luned to sleep the view: asking panicked";
+const ORCHESTRATOR_PANICKED: &str =
+    "lune could not ask luned to start the orchestrator: asking panicked";
 const WAKE_PANICKED: &str = "lune could not ask luned to wake the view: asking panicked";
 
 const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
@@ -215,6 +221,8 @@ const EXPLAIN_PROMPT: &str = "Explain why this is built this way.";
 pub const NOT_YET: &str = "lune does not do that to a worktree yet";
 
 const UNSHOWN_HEADING: &str = "No worktree to show yet.";
+
+const NO_PROJECTS_HEADING: &str = "No projects yet.";
 
 const ASKED_TO_QUIT: &str = "asked to quit";
 
@@ -267,6 +275,10 @@ pub enum Event {
     Revived {
         on: Machine,
         revived: Result<worktrees::Revived, Unchanged>,
+    },
+    OrchestratorStarted {
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
     },
     Unclosed {
         on: Machine,
@@ -2533,6 +2545,7 @@ impl TerminalWrite {
 #[derive(Debug)]
 enum Effect {
     WriteTerminal(TerminalWrite),
+    CopyClipboard(String),
     Pull {
         menu: MenuId,
         asking: pull::Asking,
@@ -2659,6 +2672,10 @@ enum Effect {
     WakeView {
         on: Machine,
         view: ViewId,
+    },
+    StartOrchestrator {
+        on: Machine,
+        target: Target,
     },
     Close {
         on: Machine,
@@ -3083,6 +3100,7 @@ pub struct App {
     alerts: Alerts,
     desktop: Desktop,
     seen_restart_notices: HashMap<Machine, (u32, u64)>,
+    heard_orchestrator_ends: HashMap<(Machine, ViewId), SystemTime>,
     flow_states: Option<FlowStates>,
     watched_review_ready: Option<WatchedReviewStates>,
     last_reviewed_worktree: Option<(Machine, WorktreeId)>,
@@ -3434,6 +3452,7 @@ struct Runner {
     renamers: Renamers,
     changes: Vec<Job>,
     browser: Browser,
+    copier: Copier,
     brief: Option<(BriefId, Asking)>,
     asks: HashMap<ask::TurnId, Asking>,
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
@@ -3466,6 +3485,7 @@ impl Runner {
             renamers: Renamers::default(),
             changes: Vec::new(),
             browser: Browser::default(),
+            copier: Copier::default(),
             brief: None,
             asks: HashMap::new(),
             issue_draft: None,
@@ -3613,6 +3633,17 @@ impl Runner {
             Effect::WriteTerminal(write) => {
                 terminal.write_all(write.as_bytes())?;
                 terminal.flush()?;
+            }
+            Effect::CopyClipboard(text) => {
+                if !desktop::elsewhere() {
+                    match self.copier.copy(text) {
+                        Ok(Some(copying)) => self.keep_change(copying),
+                        Ok(None) => {}
+                        Err(busy) => {
+                            log::say(&format!("clipboard: skipped native copy: {busy}"));
+                        }
+                    }
+                }
             }
             Effect::Pull { menu, asking } => {
                 let luned = match self.luned() {
@@ -4232,6 +4263,9 @@ impl Runner {
             Effect::Revive { on } => self.perform_revive(app, on),
             Effect::SleepView { on, view } => self.perform_sleep_view(app, on, view, now),
             Effect::WakeView { on, view } => self.perform_wake_view(app, on, view, now),
+            Effect::StartOrchestrator { on, target } => {
+                self.perform_start_orchestrator(app, on, target, now);
+            }
             Effect::Close { on, act, ticket } => self.perform_close(app, on, act, ticket, now),
             Effect::Make(asked) => self.perform_make(app, asked),
             Effect::StartFlow {
@@ -5125,6 +5159,40 @@ impl Runner {
         }));
     }
 
+    fn perform_start_orchestrator(
+        &mut self,
+        app: &mut App,
+        on: Machine,
+        target: Target,
+        now: Moment,
+    ) {
+        let luned = match self.luned() {
+            Ok(luned) => luned.to_owned(),
+            Err(why) => {
+                app.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        let slot = match jobs::try_slot() {
+            Ok(slot) => slot,
+            Err(busy) => {
+                app.notice_at(Level::Error, unstarted(&busy.to_string()), now);
+                return;
+            }
+        };
+        let events = self.events.to_loop();
+        self.keep_change(slot.run(move || {
+            let started = caught(ORCHESTRATOR_PANICKED, || {
+                let started =
+                    Luned::at(&luned, &on, orchestrate::ASKING)?.start_orchestrator(&target)?;
+                let worktree = WorktreeId::of(started.worktree).ok_or("luned said no worktree")?;
+                let view = ViewId::of(started.view).ok_or("luned said no view")?;
+                Ok((worktree, view))
+            });
+            events.deliver(Event::OrchestratorStarted { on, started });
+        }));
+    }
+
     fn perform_wake_view(&mut self, app: &mut App, on: Machine, view: ViewId, now: Moment) {
         let luned = match self.luned() {
             Ok(luned) => luned.to_owned(),
@@ -5376,6 +5444,7 @@ impl App {
             alerts: Alerts::new(focused),
             desktop,
             seen_restart_notices: HashMap::new(),
+            heard_orchestrator_ends: HashMap::new(),
             flow_states: None,
             watched_review_ready: None,
             last_reviewed_worktree: None,
@@ -5630,7 +5699,7 @@ impl App {
 
     fn refuse_effect(&mut self, effect: Effect, why: String, now: Moment) {
         match effect {
-            Effect::WriteTerminal(_) | Effect::RaiseWindow(_) => {
+            Effect::WriteTerminal(_) | Effect::CopyClipboard(_) | Effect::RaiseWindow(_) => {
                 log::say(&format!("lune dropped a queued effect: {why}"));
             }
             Effect::ReadAlert(due) => {
@@ -5799,6 +5868,9 @@ impl App {
             Effect::WakeView { .. } => {
                 self.notice_at(Level::Error, format!("wake: {why}"), now);
             }
+            Effect::StartOrchestrator { .. } => {
+                self.notice_at(Level::Error, unstarted(&why), now);
+            }
             Effect::Move { ticket, order, .. } => {
                 self.sidebar.unsent(ticket, &order, &why, now.system);
                 self.pacing.mark_dirty();
@@ -5892,6 +5964,10 @@ fn doubted<T>(
 ) -> Result<T, Unchanged> {
     panic::catch_unwind(AssertUnwindSafe(asked))
         .unwrap_or_else(|_| Err(Unchanged::InDoubt(panicked.to_owned())))
+}
+
+fn unstarted(why: &str) -> String {
+    format!("orchestrator not started: {why}")
 }
 
 fn unrenamed(rename: &Rename, unchanged: Unchanged) -> String {
@@ -6609,6 +6685,7 @@ impl App {
                 let mut reviewed_worktrees = self.check_flow_transitions();
                 self.sidebar.heard(host, now.system);
                 changed |= self.hear_restart_notices(restart_notices);
+                changed |= self.hear_orchestrator_ends(now.system);
                 reviewed_worktrees.extend(self.check_watched_review_transitions());
                 if matches!(self.over, Some(Over::Forwards(_))) {
                     let remotes = self.watched_remote_destinations();
@@ -6713,6 +6790,10 @@ impl App {
             }
             Event::Clicked(key) => self.clicked(&key, now.system),
             Event::Goes(going) => self.goes(going, now.system),
+            Event::OrchestratorStarted { on, started } => {
+                self.orchestrator_started(on, started, now);
+                true
+            }
             #[cfg(not(target_os = "macos"))]
             Event::IssueClicked(desktop::Came::Filed(link)) => {
                 self.queue_effect(Effect::BrowseLink(link.into()));
@@ -8937,6 +9018,11 @@ impl App {
             Shortcut::Shrink => self.resize_view(Growth::Shrink, wall),
             Shortcut::WidenSidebar => self.resize_sidebar(Growth::Grow, wall),
             Shortcut::NarrowSidebar => self.resize_sidebar(Growth::Shrink, wall),
+            Shortcut::FilterProject => {
+                if self.sidebar.toggle_project_filter(wall) == FilterToggled::NeedsProject {
+                    self.open_picker(List::Projects, wall);
+                }
+            }
         }
     }
 
@@ -9595,7 +9681,7 @@ impl App {
             log::say("lune refused an effect because pending effects are at EFFECTS_MAX");
             return false;
         }
-        let (bytes, copied) = self.copies.prepare(clip);
+        let (bytes, text, copied) = self.copies.prepare(clip);
         let pushed = self
             .effects
             .try_push(Effect::WriteTerminal(TerminalWrite::Osc52(bytes)));
@@ -9603,6 +9689,7 @@ impl App {
             pushed.is_ok(),
             "checked effects room accepts the clip write"
         );
+        self.queue_effect(Effect::CopyClipboard(text));
         if let Some(copied) = copied {
             self.sidebar.copied(&copied);
             return true;
@@ -9809,6 +9896,68 @@ impl App {
         if let Some(notice) = Said::new(notice) {
             self.apply_at(Event::Notice(level, notice), now);
         }
+    }
+
+    fn orchestrator_started(
+        &mut self,
+        on: Machine,
+        started: Result<(WorktreeId, ViewId), String>,
+        now: Moment,
+    ) {
+        let (worktree, view) = match started {
+            Ok(started) => started,
+            Err(why) => {
+                self.notice_at(Level::Error, unstarted(&why), now);
+                return;
+            }
+        };
+        match self.holder() {
+            Holder::Sidebar(Holding::Nothing)
+            | Holder::Log(Beneath::Sidebar)
+            | Holder::DiffPanel(Beneath::Sidebar) => {}
+            Holder::Sidebar(
+                Holding::Chord
+                | Holding::Search
+                | Holding::Flash
+                | Holding::Reorder
+                | Holding::Menu
+                | Holding::Afloat
+                | Holding::Press,
+            )
+            | Holder::Terminal(_)
+            | Holder::Log(Beneath::Terminal)
+            | Holder::DiffPanel(Beneath::Terminal)
+            | Holder::Box(_) => return,
+        }
+        let mode = flash::LandMode::Insert;
+        let landing = Asked::FocusTile {
+            on,
+            worktree,
+            view,
+            mode,
+        };
+        self.follow(landing, now);
+    }
+
+    fn hear_orchestrator_ends(&mut self, now: SystemTime) -> bool {
+        let fresh = |at: SystemTime| now.duration_since(at).map_or(true, |age| age <= STALE);
+        self.heard_orchestrator_ends.retain(|_, at| fresh(*at));
+        let unheard: Vec<OrchestratorEnd> = self
+            .projected
+            .orchestrator_ends()
+            .into_iter()
+            .filter(|end| fresh(end.at))
+            .filter(|end| {
+                let key = (end.on.clone(), end.view);
+                self.heard_orchestrator_ends.get(&key) != Some(&end.at)
+            })
+            .collect();
+        for end in &unheard {
+            self.heard_orchestrator_ends
+                .insert((end.on.clone(), end.view), end.at);
+            self.sidebar.notify(Level::Warn, end.said());
+        }
+        !unheard.is_empty()
     }
 
     fn revive_refused(&mut self, why: String) {
@@ -10282,6 +10431,9 @@ impl App {
             }
             Asked::WakeView { on, view } => {
                 self.queue_effect(Effect::WakeView { on, view });
+            }
+            Asked::StartOrchestrator { on, target } => {
+                self.queue_effect(Effect::StartOrchestrator { on, target });
             }
             Asked::Take => {
                 assert!(
@@ -14623,7 +14775,9 @@ impl App {
                                 let frame = SpinnerFrame::at(now.system);
                                 cadence.merge(making.draw(buffer, views, frame));
                             }
-                            None => draw_unshown(buffer, views),
+                            None => {
+                                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
+                            }
                         }
                         (None, Vec::new())
                     }
@@ -14634,7 +14788,7 @@ impl App {
                     .take()
                     .expect("draw uses views_clean once")
                     .into_buffer();
-                draw_unshown(buffer, views);
+                draw_unshown(buffer, views, self.sidebar.knows_of_no_projects());
                 (None, Vec::new())
             });
         self.ribbons.set_pending(overlays);
@@ -14821,7 +14975,7 @@ fn pastes(written: &named::Written, harness: agents::Harness) -> Vec<String> {
     command.chain(text).collect()
 }
 
-fn draw_unshown(buffer: &mut Buffer, area: Rect) {
+fn draw_unshown(buffer: &mut Buffer, area: Rect, no_projects: bool) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
@@ -14830,12 +14984,31 @@ fn draw_unshown(buffer: &mut Buffer, area: Rect) {
         }
     }
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let hint = format!(
-        "{} or {} on a project's row opens one.",
-        menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
-        menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
-    );
-    let lines = [UNSHOWN_HEADING, hint.as_str()];
+    let (heading, hint) = if no_projects {
+        let (code, modifiers) = crate::actions::LEADER;
+        let leader = menu::Label::Key(code, modifiers);
+        let path = match crate::actions::Action::Projects.placement() {
+            crate::actions::Placement::Sub { domain, key, .. } => {
+                format!("{leader} {} {key}", domain.key())
+            }
+            _ => unreachable!("Action::Projects is placed under Domain::Project"),
+        };
+        let chord = menu::spelled(crate::actions::Action::Projects, Origin::Sidebar);
+        (
+            NO_PROJECTS_HEADING,
+            format!("Press {path} or {chord} to open a project."),
+        )
+    } else {
+        (
+            UNSHOWN_HEADING,
+            format!(
+                "{} or {} on a project's row opens one.",
+                menu::spelled(crate::actions::Action::Palette, Origin::Sidebar),
+                menu::spelled(crate::actions::Action::OpenWorktree, Origin::Sidebar),
+            ),
+        )
+    };
+    let lines = [heading, hint.as_str()];
     let rows = u16::try_from(lines.len()).expect("a few rows");
     let top = area.y + area.height.saturating_sub(rows) / 2;
     for (line, y) in lines.iter().zip(top..area.bottom()) {
@@ -19982,6 +20155,18 @@ mod tests {
         assert!(
             written[0].starts_with(b"\x1b]52;c;"),
             "copy emits OSC 52 bytes"
+        );
+        let copied_native: Vec<&str> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::CopyClipboard(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            copied_native,
+            vec!["headless copy"],
+            "copy also emits a native clipboard effect: {effects:?}"
         );
         assert_eq!(app.copies.excerpt(), Some("headless copy"));
 
@@ -30615,6 +30800,115 @@ diff --git a/src/lib.rs b/src/lib.rs
         );
     }
 
+    fn ended_orchestrator_host(noted: Option<SystemTime>) -> Host {
+        let mut host = busy_host(1, "work");
+        let Some(luned::api::projects::Held::Kept(kept)) =
+            host.projects.as_mut().unwrap().held.as_mut()
+        else {
+            panic!("kept projects");
+        };
+        let Some(luned::api::project::Holds::Clone(clone)) = &mut kept.projects[0].holds else {
+            panic!("a clone");
+        };
+        let terminal = &mut clone.worktrees[0].terminals[0];
+        terminal.role = Some(luned::api::TerminalRole::ProjectOrchestrator.into());
+        terminal.orchestrator = Some(luned::api::OrchestratorStatus {
+            pacing: true,
+            last_pass: None,
+            state: luned::api::OrchestratorState::Ended.into(),
+            end_noted_at: noted.map(Into::into),
+        });
+        host.agents.clear();
+        host
+    }
+
+    #[test]
+    fn an_orchestrator_that_ends_is_told_once_per_end_while_it_is_fresh() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let told = |app: &App| -> Vec<(Level, String)> {
+            let toasts = app.sidebar.notices().toasts();
+            toasts
+                .map(|notice| (notice.level(), notice.text().to_owned()))
+                .filter(|(_, text)| text.contains("orchestrator"))
+                .collect()
+        };
+        let stale = now.system - STALE - Duration::from_secs(1);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(None))), now);
+        app.handle_at(Event::Daemon(Ok(ended_orchestrator_host(Some(stale)))), now);
+        assert_eq!(told(&app), [], "an end unpaced or long past is not told");
+
+        let first = now.system - Duration::from_secs(2);
+        for _ in 0..2 {
+            let host = ended_orchestrator_host(Some(first));
+            app.handle_at(Event::Daemon(Ok(host)), now);
+        }
+        let here = (
+            Level::Warn,
+            "lune's orchestrator ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), std::slice::from_ref(&here));
+
+        let mut host = ended_orchestrator_host(Some(first));
+        host.remotes.push(luned::api::Remote {
+            destination: "nixos".to_owned(),
+            reached: Some(luned::api::remote::Reached::Host(
+                luned::api::remote::Host {
+                    projects: host.projects.clone(),
+                    ..luned::api::remote::Host::default()
+                },
+            )),
+        });
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let there = (
+            Level::Warn,
+            "lune's orchestrator on nixos ended: Enter on its row starts it again".to_owned(),
+        );
+        assert_eq!(told(&app), [there, here]);
+    }
+
+    #[test]
+    fn an_orchestrator_started_again_takes_the_keys_only_from_a_resting_sidebar() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let now = Moment::now();
+        let host = ended_orchestrator_host(None);
+        app.handle_at(Event::Daemon(Ok(host)), now);
+        let worktree = WorktreeId::of(100).unwrap();
+        let view = ViewId::of(200).unwrap();
+        let started = || Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Ok((worktree, view)),
+        };
+        assert!(app.key(&KeyEvent::from(KeyCode::Char('/')), now));
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        app.handle_at(started(), now);
+        assert_eq!(app.sidebar.holding(), Holding::Search);
+        assert!(app.pane.is_sidebar(), "a search being typed keeps the keys");
+        assert!(app.pane.right().is_none());
+
+        assert!(app.key(&KeyEvent::from(KeyCode::Esc), now));
+        assert_eq!(app.sidebar.holding(), Holding::Nothing);
+        app.handle_at(started(), now);
+        assert_eq!(app.viewed().map(Viewed::worktree), Some(worktree));
+        assert_eq!(app.pane.side(), SplitSide::Session(ViewMode::Insert));
+    }
+
+    #[test]
+    fn an_orchestrator_not_started_again_says_why() {
+        let (mut app, _inbox, _state) = test_app(120, 30);
+        let started = Event::OrchestratorStarted {
+            on: Machine::Local,
+            started: Err("claude is not installed".to_owned()),
+        };
+        app.handle_at(started, Moment::now());
+        let newest = app.sidebar.notices().toasts().next().unwrap();
+        assert_eq!(newest.level(), Level::Error);
+        assert_eq!(
+            newest.text(),
+            "orchestrator not started: claude is not installed"
+        );
+    }
+
     #[test]
     fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
         let mut app = App::new(120, 30);
@@ -30687,6 +30981,52 @@ diff --git a/src/lib.rs b/src/lib.rs
         };
         app.handle_at(Event::Daemon(Ok(zero_number)), now);
         assert_eq!(app.sidebar.notices().toasts().len(), 2);
+    }
+
+    #[test]
+    fn draw_unshown_shows_project_keys_when_no_projects_exist() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, true);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains("No projects yet."), "{screen}");
+        assert!(
+            screen.contains("Press Space p o or Super o to open a project."),
+            "{screen}"
+        );
+        assert!(!screen.contains(UNSHOWN_HEADING), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_keeps_worktree_hint_unless_no_projects_are_known() {
+        let area = Rect::new(0, 0, 80, 10);
+        let mut buffer = Buffer::empty(area);
+        draw_unshown(&mut buffer, area, false);
+        let screen = painted_text(&buffer).join("\n");
+        assert!(screen.contains(UNSHOWN_HEADING), "{screen}");
+        assert!(screen.contains("on a project's row opens one."), "{screen}");
+        assert!(!screen.contains("No projects yet."), "{screen}");
+    }
+
+    #[test]
+    fn draw_unshown_clamps_to_narrow_area_without_overflow() {
+        let full = Rect::new(0, 0, 30, 6);
+        let area = Rect::new(5, 1, 20, 4);
+        let mut buffer = Buffer::empty(full);
+        draw_unshown(&mut buffer, area, true);
+        for y in full.top()..full.bottom() {
+            for x in full.left()..full.right() {
+                let inside =
+                    x >= area.left() && x < area.right() && y >= area.top() && y < area.bottom();
+                if !inside {
+                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                }
+            }
+        }
+        let lines = painted_text(&buffer);
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("No projects yet."), "{rendered}");
+        assert!(rendered.contains("Press Space p o"), "{rendered}");
     }
 
     fn host_with_worktree_agents(agent_count: u32) -> Host {
@@ -31341,6 +31681,28 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(sidebar_text(&mut app, now).contains("Filter · lune"));
         assert!(app.key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT), now));
         assert!(!sidebar_text(&mut app, now).contains("Filter ·"));
+    }
+
+    #[test]
+    fn the_space_menu_clears_the_project_filter_as_its_banner_says() {
+        let mut app = App::new(80, 24);
+        let now = Moment::now();
+        app.handle_at(Event::Daemon(Ok(two_project_host())), now);
+        app.sidebar
+            .set_single_key_shortcuts(SingleKeyShortcuts::Disabled);
+        app.sidebar
+            .filter_project(Machine::Local, ProjectId::of(1).unwrap(), now.system);
+        let filtered = sidebar_text(&mut app, now);
+        assert!(filtered.contains("Filter ·"), "{filtered}");
+        assert!(filtered.contains("Space p f clears"), "{filtered}");
+
+        for key in [' ', 'p', 'f'] {
+            let _ = app.key(&KeyEvent::from(KeyCode::Char(key)), now);
+        }
+
+        let cleared = sidebar_text(&mut app, now);
+        assert!(!cleared.contains("Filter ·"), "{cleared}");
+        assert!(app.over.is_none(), "clearing opens nothing");
     }
 
     #[test]

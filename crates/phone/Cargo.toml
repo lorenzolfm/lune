@@ -26,5 +26,8 @@ uniffi = { version = "0.32.2", default-features = false }
 [build-dependencies]
 tonic-prost-build = "0.14.6"
 
+[dev-dependencies]
+lune-waits = { path = "../waits" }
+
 [lints]
 workspace = true

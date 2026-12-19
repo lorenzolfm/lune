@@ -37,7 +37,7 @@ pub fn clean_topic(raw: &str) -> Option<Said> {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum DiskHarness {
+pub(crate) enum DiskHarness {
     ClaudeCode,
     Pi,
     Antigravity,

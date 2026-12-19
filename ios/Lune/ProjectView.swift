@@ -6,10 +6,11 @@ struct ProjectView: View {
     @Environment(Luned.self) private var luned
     @State private var asking: AskPlace?
     @State private var startingAgent = false
+    @State private var openedDestination: NewAgentDestination?
     @State private var tackling = false
     @State private var closing: Worktree?
     @State private var closings: Set<UInt64> = []
-    @State private var flowBusy: Set<UInt64> = []
+    @State private var flowCoordinator = FlowControlCoordinator()
     @State private var alert: ProjectAlert?
     @State private var sensory = SensoryCue()
 
@@ -49,13 +50,15 @@ struct ProjectView: View {
                                         machine: seat.machine, target: .folder(worktree.folder),
                                         title: worktree.name)
                                 },
-                                flowEnabled: !flowBusy.contains(worktree.id),
+                                flowBusy: flowCoordinator.isBusy(
+                                    WorktreeSeat(machine: seat.machine, worktree: worktree.id)),
                                 performFlow: { performFlow($0, in: worktree) },
                                 closes: !closings.contains(worktree.id),
                                 close: { closing = worktree })
                         }
                     }
                 }
+                .refreshable { await luned.refresh() }
             } else {
                 ContentUnavailableView(
                     "Project unavailable",
@@ -79,8 +82,16 @@ struct ProjectView: View {
         }
         .sheet(isPresented: $startingAgent) {
             if let project {
-                NavigationStack { NewAgentView(machine: seat.machine, project: project) }
+                NavigationStack {
+                    NewAgentView(machine: seat.machine, project: project) { destination in
+                        startingAgent = false
+                        openedDestination = destination
+                    }
+                }
             }
+        }
+        .navigationDestination(item: $openedDestination) {
+            NewAgentDestinationView(destination: $0)
         }
         .sheet(isPresented: $tackling) {
             if let project {
@@ -105,6 +116,11 @@ struct ProjectView: View {
                 }
             }
         }
+        .flowAbortConfirmation(
+            flowCoordinator,
+            onSensory: { sensory.fire($0) },
+            onFailure: { alert = .failed($0) }
+        )
         .alert(alert?.title ?? "", isPresented: alertShown, presenting: alert) { _ in
             Button("OK") {}
         } message: { shown in
@@ -114,38 +130,32 @@ struct ProjectView: View {
     }
 
     private func performFlow(_ action: ProjectFlowAction, in worktree: Worktree) {
-        let id = worktree.id
-        guard flowBusy.insert(id).inserted else { return }
         switch action {
-        case .start:
+        case .start(let interactive):
             assert(worktree.flow.canStartNew, "the worktree must offer a new flow")
-            sensory.fire(.impact(weight: .light))
-        case .control(let control):
-            assert(
-                worktree.flow.active?.controls.contains(control) == true,
-                "the worktree must offer this control")
-            sensory.fire(control.isDestructive ? .warning : .impact(weight: .light))
-        }
-        Task {
-            defer {
-                let removed = flowBusy.remove(id)
-                assert(
-                    removed != nil, "the worktree must stay busy until the flow request finishes")
-            }
-            do {
-                switch action {
-                case .start(let interactive):
+            let worktreeSeat = WorktreeSeat(machine: seat.machine, worktree: worktree.id)
+            flowCoordinator.runBusy(
+                on: worktreeSeat,
+                sensory: .impact(weight: .light),
+                onSensory: { sensory.fire($0) },
+                onFailure: { alert = .failed($0) },
+                operation: {
                     let flow = try await luned.startFlow(
-                        on: seat.machine, worktree: id, interactive: interactive)
+                        on: seat.machine, worktree: worktree.id, interactive: interactive)
                     if case .queued = flow.state {
                         alert = .queued(flow.detail ?? "Flow queued until a running flow ends.")
                     }
-                case .control(let control):
-                    try await luned.controlFlow(on: seat.machine, worktree: id, control: control)
                 }
-            } catch {
-                fail(reason(error))
-            }
+            )
+        case .control(let control, let flow):
+            let target = FlowControlTarget(seat: seat, worktree: worktree, flow: flow)
+            flowCoordinator.request(
+                control,
+                on: target,
+                in: luned,
+                onSensory: { sensory.fire($0) },
+                onFailure: { alert = .failed($0) }
+            )
         }
     }
 
@@ -199,22 +209,25 @@ private enum ProjectAlert {
 
 private enum ProjectFlowAction {
     case start(interactive: Bool)
-    case control(FlowControl)
+    case control(FlowControl, flow: Flow)
 }
 
 private struct WorktreeHeader: View {
     let worktree: Worktree
     let ask: () -> Void
-    let flowEnabled: Bool
+    let flowBusy: Bool
     let performFlow: (ProjectFlowAction) -> Void
     let closes: Bool
     let close: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
+                AdaptiveStack(spacing: Palette.Spacing.inline) {
                     Text(worktree.name)
+                        .font(Palette.Typography.rowTitle)
+                        .textCase(nil)
                     if let badge = badgeOf(tally: worktree.tally, folded: false) {
                         BadgeMark(badge: badge)
                     }
@@ -224,35 +237,36 @@ private struct WorktreeHeader: View {
                 }
                 let caption = [worktree.checkout?.words, worktree.seen.words].compactMap { $0 }
                 if !caption.isEmpty {
-                    Text(caption.joined(separator: " · ")).font(.caption2).textCase(nil)
+                    Text(caption.joined(separator: " · "))
+                        .font(Palette.Typography.metadata)
+                        .textCase(nil)
                 }
                 if let flow = worktree.flow.active, flow.showsDetail, let detail = flow.detail {
                     Text(detail)
-                        .font(.caption2)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.flow(flow.state))
                         .textCase(nil)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 } else if let why = worktree.flow.unread {
                     Label(why, systemImage: "exclamationmark.triangle")
-                        .font(.caption2)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .textCase(nil)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 }
             }
             Spacer()
+            if flowBusy {
+                Text("Updating…")
+                    .font(.caption)
+                    .foregroundStyle(Palette.mute)
+                    .textCase(nil)
+            }
             Menu {
                 if let flow = worktree.flow.active, !flow.controls.isEmpty {
                     Section("Flow") {
-                        ForEach(flow.controls, id: \.self) { control in
-                            Button(
-                                control.title,
-                                systemImage: control.systemImage,
-                                role: control.isDestructive ? .destructive : nil
-                            ) {
-                                performFlow(.control(control))
-                            }
-                            .disabled(!flowEnabled)
+                        FlowControlButtons(controls: flow.controls, disabled: flowBusy) { control in
+                            performFlow(.control(control, flow: flow))
                         }
                     }
                 }
@@ -261,11 +275,11 @@ private struct WorktreeHeader: View {
                         Button("Start PR flow (auto)", systemImage: "bolt") {
                             performFlow(.start(interactive: false))
                         }
-                        .disabled(!flowEnabled)
+                        .disabled(flowBusy)
                         Button("Start PR flow (interactive)", systemImage: "play.circle") {
                             performFlow(.start(interactive: true))
                         }
-                        .disabled(!flowEnabled)
+                        .disabled(flowBusy)
                     }
                 }
                 Button("Ask here", systemImage: "bubble.left", action: ask)
@@ -349,18 +363,19 @@ struct ViewRow: View {
             Image(systemName: view.orchestrator != nil ? "safari" : symbol)
                 .foregroundStyle(Palette.mute)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: Palette.Spacing.inline) {
                 AdaptiveRowHeader {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.inline) {
                         if mark?.isNews == true { NewDot() }
                         Text(view.title)
+                            .font(Palette.Typography.rowTitle)
                             .fontWeight(waits ? .bold : .regular)
                             .foregroundStyle(waits ? Palette.accent : Palette.text)
                     }
                 } trailing: {
                     if let lastPass = view.orchestrator?.lastPass {
                         Text(lastPass, style: .relative)
-                            .font(.caption)
+                            .font(Palette.Typography.metadata)
                             .foregroundStyle(Palette.mute)
                             .monospacedDigit()
                     }
@@ -372,7 +387,7 @@ struct ViewRow: View {
                     }
                     if let label = status ?? mark?.words {
                         Text(label)
-                            .font(.subheadline)
+                            .font(Palette.Typography.rowSubtitle)
                             .foregroundStyle(Palette.status(waits: waits))
                     }
                 }
