@@ -7853,6 +7853,15 @@ impl FlowRun {
 
     #[must_use]
     pub fn available_controls(&self) -> Vec<FlowControl> {
+        if self.network_wait.is_some() {
+            let controls = vec![
+                FlowControl::RetryStep,
+                FlowControl::Pause,
+                FlowControl::Abort,
+            ];
+            assert!(controls.len() <= FlowControl::ALL.len());
+            return controls;
+        }
         let controls = match &self.phase {
             FlowPhase::Done(_) => Vec::new(),
             FlowPhase::WaitingInteractive { .. } => vec![
@@ -8461,6 +8470,7 @@ impl FlowRun {
         self.assert_invariants();
         self.available(control)?;
         let before = self.phase.clone();
+        let network_retry = control == FlowControl::RetryStep && self.network_wait.is_some();
         let shown = self.shown_step();
         let mut effects = Vec::new();
         self.on_control(control, now_secs, turn_access, &mut effects);
@@ -8474,7 +8484,13 @@ impl FlowRun {
             });
         }
         self.retire_shown(shown, &mut effects);
-        if !matches!(control, FlowControl::TakeOver | FlowControl::Abort) {
+        if network_retry {
+            assert_eq!(
+                self.phase, before,
+                "a network retry keeps the current phase"
+            );
+            assert_eq!(effects.len(), 1, "a network retry emits its retry effect");
+        } else if !matches!(control, FlowControl::TakeOver | FlowControl::Abort) {
             assert_ne!(self.phase, before, "an available control moves the flow");
         }
         self.settle_harness();
@@ -10334,6 +10350,16 @@ impl FlowRun {
                 }
             }
             FlowControl::RetryStep => {
+                if let Some(wait) = &mut self.network_wait {
+                    let deadline = wait.started_at_secs.saturating_add(NETWORK_WAIT_MAX_SECS);
+                    let retry_at = now_secs.clamp(wait.started_at_secs, deadline);
+                    wait.retry_at_secs = retry_at;
+                    let effect = self
+                        .network_retry_effect(retry_at)
+                        .expect("a network wait due now emits its retry effect");
+                    effects.push(effect);
+                    return;
+                }
                 self.daemon_restart_attempts = 0;
                 if self.landing() {
                     self.rebase_attempts = 0;
@@ -10464,9 +10490,53 @@ impl FlowRun {
             FlowPhase::Landing(LandState::WaitingTurn { resumes, .. }) => {
                 resumes.clone().into_pause(reason, detail)
             }
+            FlowPhase::CheckingStage(step) if self.network_wait.is_some() => {
+                step.clone().paused_check_stage(reason, detail)
+            }
+            FlowPhase::Landing(LandState::PushingRebase { expected_head, .. })
+                if self.network_wait.is_some() =>
+            {
+                PauseState::stopped(
+                    reason,
+                    detail,
+                    StoppedResumes::PushRebase {
+                        expected_head: expected_head.clone(),
+                    },
+                )
+            }
+            FlowPhase::Landing(LandState::Rebasing { .. }) if self.network_wait.is_some() => {
+                PauseState::stopped(reason, detail, StoppedResumes::Rebase)
+            }
+            FlowPhase::Landing(LandState::CheckingFixChecks { step, .. })
+                if self.network_wait.is_some() =>
+            {
+                step.clone().paused_restart(reason, detail)
+            }
+            FlowPhase::Landing(
+                LandState::Pushing { .. }
+                | LandState::ReconcilingRemoteHead { .. }
+                | LandState::StackingBatch { .. }
+                | LandState::FetchingChecks { .. }
+                | LandState::Merging { .. }
+                | LandState::MergingBatch {
+                    riders: BatchMergeRiders::Intact(_),
+                    ..
+                },
+            ) if self.network_wait.is_some() => PauseState::bare_restart(reason, detail),
             _ => unreachable!("Pause is only available while a step runs or a PR is awaited"),
         };
         self.stop_running_step(effects);
+        if matches!(
+            self.phase,
+            FlowPhase::Landing(LandState::FetchingChecks { .. })
+        ) {
+            assert!(
+                self.fix_checks_attempts > 0,
+                "a check fetch counted its attempt"
+            );
+            self.fix_checks_attempts -= 1;
+        }
+        self.network_wait = None;
         self.phase = FlowPhase::Paused(paused);
     }
 
@@ -23583,5 +23653,839 @@ mod tests {
         bad_detached["flows"][0]["phase"]["Landing"]["MergingBatch"]["riders"] =
             serde_json::json!({ "Detached": { "remaining": riders_val } });
         assert!(serde_json::from_value::<FlowRegistry>(bad_detached).is_err());
+    }
+
+    #[test]
+    fn network_wait_exposes_retry_and_pause_and_retries_without_restarting_across_phases() {
+        let net_err = "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host";
+        let git_net_err = "git push: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.";
+        let wait_controls = vec![
+            FlowControl::RetryStep,
+            FlowControl::Pause,
+            FlowControl::Abort,
+        ];
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/owner/widget/pull/{id}")).unwrap()
+        };
+
+        let mut implement_run = {
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
+                },
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(1) });
+            run.handle(FlowEvent::TerminalExited {
+                view: view(1),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            });
+            run
+        };
+        assert_eq!(implement_run.available_controls(), vec![FlowControl::Abort]);
+        implement_run.handle_at(
+            FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
+                net_err.to_owned(),
+            ))),
+            1000,
+        );
+        assert_eq!(implement_run.available_controls(), wait_controls);
+        assert_eq!(implement_run.summary().controls, wait_controls);
+        assert_eq!(implement_run.network_retry_effect(1002), None);
+        let check_effects = implement_run
+            .control_at(FlowControl::RetryStep, 1002, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            check_effects,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: true,
+            }]
+        );
+        assert!(matches!(implement_run.phase(), FlowPhase::CheckingStage(_)));
+        assert_eq!(implement_run.network_wait().unwrap().retry_at_secs(), 1002);
+        assert_eq!(implement_run.current_step().number(), 1);
+        let clamped_late = implement_run
+            .control_at(
+                FlowControl::RetryStep,
+                1000 + NETWORK_WAIT_MAX_SECS + 50,
+                TurnAccess::Free,
+            )
+            .unwrap();
+        assert_eq!(clamped_late, check_effects);
+        assert_eq!(
+            implement_run.network_wait().unwrap().retry_at_secs(),
+            1000 + NETWORK_WAIT_MAX_SECS
+        );
+        let clamped_early = implement_run
+            .control_at(FlowControl::RetryStep, 900, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(clamped_early, check_effects);
+        assert_eq!(implement_run.network_wait().unwrap().retry_at_secs(), 1000);
+        let saved_check = serde_json::to_string(&implement_run).unwrap();
+        let reloaded_check: FlowRun = serde_json::from_str(&saved_check).unwrap();
+        assert_eq!(reloaded_check.network_wait().unwrap().retry_at_secs(), 1000);
+
+        let land_only = || {
+            let mut spec = FlowSpec::default_spec();
+            spec.stages = vec![StageSpec {
+                effort: None,
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }];
+            spec
+        };
+
+        let (mut push_run, _) = FlowRun::start(
+            wt(2),
+            land_only(),
+            FlowMode::Unattended,
+            FlowHarness::ClaudeCode,
+            FlowEntry::PullRequest,
+        )
+        .unwrap();
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::PushFinished {
+                result: Err(git_net_err.to_owned()),
+                now_secs: 2000,
+            },
+            2000,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        let push_effects = push_run
+            .control_at(FlowControl::RetryStep, 2001, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            push_effects,
+            vec![FlowEffect::PushIfAhead {
+                worktree: wt(2),
+                mark_ready: None,
+            }]
+        );
+        assert_eq!(push_run.network_wait().unwrap().retry_at_secs(), 2001);
+
+        push_run.handle_at(
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 2002,
+            },
+            2002,
+        );
+        let mut mismatch_snap = pr(
+            'b',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        mismatch_snap.url = pr_url(2);
+        push_run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: mismatch_snap,
+                now_secs: 2005,
+            },
+            2005,
+        );
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::RemoteHeadReconciled {
+                outcome: RemoteHeadOutcome::Failed(git_net_err.to_owned()),
+                now_secs: 2006,
+            },
+            2006,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        let reconcile_effects = push_run
+            .control_at(FlowControl::RetryStep, 2007, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            reconcile_effects,
+            vec![FlowEffect::ReconcileRemoteHead {
+                worktree: wt(2),
+                expected_head: oid('a'),
+                base_name: "main".to_owned(),
+            }]
+        );
+
+        push_run.handle_at(
+            FlowEvent::RemoteHeadReconciled {
+                outcome: RemoteHeadOutcome::MatchesLocal,
+                now_secs: 2008,
+            },
+            2008,
+        );
+        let mut behind_snap = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Behind,
+            0,
+            0,
+            1,
+        );
+        behind_snap.url = pr_url(2);
+        push_run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: behind_snap,
+                now_secs: 2010,
+            },
+            2010,
+        );
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::RebaseFinished(RebaseOutcome::Failed(git_net_err.to_owned())),
+            2011,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        assert_eq!(push_run.rebase_attempts, 1);
+        let rebase_effects = push_run
+            .control_at(FlowControl::RetryStep, 2012, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            rebase_effects,
+            vec![FlowEffect::RunRebase { worktree: wt(2) }]
+        );
+        assert_eq!(push_run.rebase_attempts, 1);
+
+        push_run.handle_at(
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('c') }),
+            2013,
+        );
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::LeasePushFinished {
+                result: Err(git_net_err.to_owned()),
+                now_secs: 2014,
+            },
+            2014,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        let lease_effects = push_run
+            .control_at(FlowControl::RetryStep, 2015, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            lease_effects,
+            vec![FlowEffect::PushForceWithLease {
+                worktree: wt(2),
+                expected_head: oid('c'),
+            }]
+        );
+        assert_eq!(push_run.rebase_attempts, 1);
+
+        push_run.handle_at(
+            FlowEvent::LeasePushFinished {
+                result: Ok(pushed(oid('c'))),
+                now_secs: 2016,
+            },
+            2016,
+        );
+        let mut failed_checks_snap = pr(
+            'c',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            1,
+            0,
+        );
+        failed_checks_snap.url = pr_url(2);
+        push_run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: failed_checks_snap,
+                now_secs: 2017,
+            },
+            2017,
+        );
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(FlowEvent::ChecksFetched(Err(net_err.to_owned())), 2018);
+        assert_eq!(push_run.available_controls(), wait_controls);
+        assert_eq!(push_run.fix_checks_attempts, 1);
+        let fetch_effects = push_run
+            .control_at(FlowControl::RetryStep, 2019, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            fetch_effects,
+            vec![FlowEffect::KeepChecks {
+                worktree: wt(2),
+                pr_url: pr_url(2),
+            }]
+        );
+        assert_eq!(push_run.fix_checks_attempts, 1);
+
+        push_run.handle_at(
+            FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+                prompt: said("fix ci"),
+            })),
+            2020,
+        );
+        push_run.handle(FlowEvent::ViewOpened { view: view(2) });
+        push_run.handle(FlowEvent::TerminalExited {
+            view: view(2),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::FixChecksPostConditionsChecked(Err(FixChecksGateFailure::Failed(
+                net_err.to_owned(),
+            ))),
+            2021,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        let fix_gate_effects = push_run
+            .control_at(FlowControl::RetryStep, 2022, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            fix_gate_effects,
+            vec![FlowEffect::CheckFixChecksPostConditions {
+                worktree: wt(2),
+                previous_head: oid('c'),
+            }]
+        );
+
+        push_run.handle_at(
+            FlowEvent::FixChecksPostConditionsChecked(Ok(FixedChecks::Committed {
+                new_head: oid('d'),
+            })),
+            2023,
+        );
+        push_run.handle_at(
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('d'))),
+                now_secs: 2024,
+            },
+            2024,
+        );
+        let mut clean_snap = pr(
+            'd',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        clean_snap.url = pr_url(2);
+        push_run.handle_at(
+            FlowEvent::PrSnapshot {
+                snapshot: clean_snap,
+                now_secs: 2025,
+            },
+            2025,
+        );
+        assert_eq!(push_run.available_controls(), vec![FlowControl::Abort]);
+        push_run.handle_at(
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(net_err.to_owned()),
+                now_secs: 2026,
+            },
+            2026,
+        );
+        assert_eq!(push_run.available_controls(), wait_controls);
+        let merge_effects = push_run
+            .control_at(FlowControl::RetryStep, 2027, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            merge_effects,
+            vec![FlowEffect::MergePr {
+                worktree: wt(2),
+                pr_url: pr_url(2),
+                merge_method: MergeMethod::Squash,
+                expected_head: oid('d'),
+            }]
+        );
+
+        let project = ProjectId::of(9).unwrap();
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(10), project), (wt(11), project)]));
+        registry
+            .start_at(
+                wt(10),
+                land_only(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                3000,
+            )
+            .unwrap();
+        registry.handle(
+            wt(10),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 3001,
+            },
+            3001,
+        );
+        registry
+            .start_at(
+                wt(11),
+                land_only(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                3002,
+            )
+            .unwrap();
+        let mut leader_behind = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Behind,
+            0,
+            0,
+            1,
+        );
+        leader_behind.url = pr_url(10);
+        registry.handle(
+            wt(10),
+            FlowEvent::PrSnapshot {
+                snapshot: leader_behind,
+                now_secs: 3005,
+            },
+            3005,
+        );
+        assert_eq!(
+            registry.get(wt(10)).unwrap().available_controls(),
+            vec![FlowControl::Abort]
+        );
+        registry.handle(
+            wt(10),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Failed(git_net_err.to_owned()),
+                now_secs: 3006,
+            },
+            3006,
+        );
+        assert_eq!(
+            registry.get(wt(10)).unwrap().available_controls(),
+            wait_controls
+        );
+        let stack_retry = registry
+            .control(wt(10), FlowControl::RetryStep, 3007)
+            .unwrap();
+        assert!(matches!(
+            stack_retry.as_slice(),
+            [FlowEffect::StackBatch { worktree, .. }] if *worktree == wt(10)
+        ));
+
+        registry.handle(
+            wt(10),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Stacked {
+                    leader_checkout: pushed(oid('a')),
+                    stack_head: oid('e'),
+                    included: vec![stacked(11, pr_url(11))],
+                    excluded: Vec::new(),
+                },
+                now_secs: 3010,
+            },
+            3010,
+        );
+        let mut leader_clean = pr(
+            'e',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Clean,
+            0,
+            0,
+            1,
+        );
+        leader_clean.url = pr_url(10);
+        registry.handle(
+            wt(10),
+            FlowEvent::PrSnapshot {
+                snapshot: leader_clean,
+                now_secs: 3011,
+            },
+            3011,
+        );
+        assert_eq!(
+            registry.get(wt(10)).unwrap().available_controls(),
+            vec![FlowControl::Abort]
+        );
+        registry.handle(
+            wt(10),
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(net_err.to_owned()),
+                now_secs: 3012,
+            },
+            3012,
+        );
+        assert_eq!(
+            registry.get(wt(10)).unwrap().available_controls(),
+            wait_controls
+        );
+        let merge_batch_retry = registry
+            .control(wt(10), FlowControl::RetryStep, 3013)
+            .unwrap();
+        assert!(matches!(
+            merge_batch_retry.as_slice(),
+            [FlowEffect::MergeBatch { worktree, .. }] if *worktree == wt(10)
+        ));
+        registry.control(wt(10), FlowControl::Pause, 3014).unwrap();
+        let leader = registry.get(wt(10)).unwrap();
+        assert_eq!(leader.network_wait(), None);
+        assert!(matches!(
+            leader.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        assert!(
+            !matches!(
+                registry.get(wt(11)).unwrap().phase(),
+                FlowPhase::Landing(LandState::InBatch { .. })
+            ),
+            "pausing a merging batch leader must release its rider"
+        );
+    }
+
+    #[test]
+    fn pause_during_a_landing_network_wait_resumes_at_the_push_and_keeps_fix_attempts() {
+        let net_err = "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host";
+        let git_net_err = "git push: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.";
+        let open_pr = |head| FlowEvent::PrSnapshot {
+            snapshot: pr(
+                head,
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Clean,
+                0,
+                0,
+                1,
+            ),
+            now_secs: 1100,
+        };
+        let pushed_at_c = || {
+            let mut run = land_only(FlowMode::Unattended);
+            run.handle(FlowEvent::PushFinished {
+                result: Ok(pushed(oid('c'))),
+                now_secs: 1000,
+            });
+            run
+        };
+
+        let pushing = (
+            land_only(FlowMode::Unattended),
+            FlowEvent::PushFinished {
+                result: Err(git_net_err.to_owned()),
+                now_secs: 1200,
+            },
+            0,
+        );
+        let mut reconciling = pushed_at_c();
+        reconciling.handle(open_pr('b'));
+        let reconciling = (
+            reconciling,
+            FlowEvent::RemoteHeadReconciled {
+                outcome: RemoteHeadOutcome::Failed(git_net_err.to_owned()),
+                now_secs: 1200,
+            },
+            0,
+        );
+        let fetching = (
+            fixing_failed_checks(),
+            FlowEvent::ChecksFetched(Err(net_err.to_owned())),
+            0,
+        );
+        let mut checking_fix = fixing_failed_checks();
+        checking_fix.handle(FlowEvent::ChecksFetched(Ok(FetchedChecks::Fixable {
+            prompt: said("fix ci"),
+        })));
+        checking_fix.handle(FlowEvent::ViewOpened { view: view(2) });
+        checking_fix.handle(FlowEvent::TerminalExited {
+            view: view(2),
+            exit: TerminalExit::Code(0),
+            failure: None,
+        });
+        let checking_fix = (
+            checking_fix,
+            FlowEvent::FixChecksPostConditionsChecked(Err(FixChecksGateFailure::Failed(
+                net_err.to_owned(),
+            ))),
+            1,
+        );
+        let mut merging = pushed_at_c();
+        merging.handle(open_pr('c'));
+        let merging = (
+            merging,
+            FlowEvent::MergeFinished {
+                outcome: MergeOutcome::Failed(net_err.to_owned()),
+                now_secs: 1200,
+            },
+            0,
+        );
+
+        for (mut run, failed, fix_attempts) in
+            [pushing, reconciling, fetching, checking_fix, merging]
+        {
+            let waiting_in = run.phase().clone();
+            run.handle_at(failed, 1200);
+            assert!(run.is_waiting_for_network(), "{waiting_in:?}");
+            run.control_at(FlowControl::Pause, 1201, TurnAccess::Free)
+                .unwrap();
+            assert_eq!(run.network_wait(), None, "{waiting_in:?}");
+            assert!(
+                matches!(
+                    run.phase(),
+                    FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+                ),
+                "{waiting_in:?}"
+            );
+            assert_eq!(run.fix_checks_attempts, fix_attempts, "{waiting_in:?}");
+            let saved = serde_json::to_string(&run).unwrap();
+            assert_eq!(serde_json::from_str::<FlowRun>(&saved).unwrap(), run);
+            let resumed = run
+                .control_at(FlowControl::Resume, 1202, TurnAccess::Free)
+                .unwrap();
+            assert!(
+                resumed.contains(&FlowEffect::PushIfAhead {
+                    worktree: wt(9),
+                    mark_ready: None,
+                }),
+                "{waiting_in:?} resumed with {resumed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_during_network_wait_clears_wait_and_resumes_cleanly_across_phases() {
+        let net_err = "Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host";
+        let git_net_err = "git push: ssh: connect to host github.com port 22: Connection timed out; fatal: Could not read from remote repository.";
+        let pr_url = |id: u64| {
+            PullPage::parse(&format!("https://github.com/owner/widget/pull/{id}")).unwrap()
+        };
+        let land_only = || {
+            let mut spec = FlowSpec::default_spec();
+            spec.stages = vec![StageSpec {
+                effort: None,
+                label: "land".to_owned(),
+                kind: StageKind::Land,
+            }];
+            spec
+        };
+
+        let mut check_run = {
+            let (mut run, _) = FlowRun::start(
+                wt(1),
+                FlowSpec::default_spec(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::Implement {
+                    prompt: "build it".to_owned(),
+                    pr: PrOpening::Ready,
+                },
+            )
+            .unwrap();
+            run.handle(FlowEvent::ViewOpened { view: view(1) });
+            run.handle(FlowEvent::TerminalExited {
+                view: view(1),
+                exit: TerminalExit::Code(0),
+                failure: None,
+            });
+            run.handle_at(
+                FlowEvent::StagePostConditionsChecked(Err(StageGateFailure::Failed(
+                    net_err.to_owned(),
+                ))),
+                1000,
+            );
+            run
+        };
+        check_run
+            .control_at(FlowControl::Pause, 1001, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(check_run.network_wait(), None);
+        assert!(matches!(
+            check_run.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        let resumed_check = check_run
+            .control_at(FlowControl::Resume, 1002, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            resumed_check,
+            vec![FlowEffect::CheckStagePostConditions {
+                worktree: wt(1),
+                require_open_pr: true,
+            }]
+        );
+        assert!(matches!(check_run.phase(), FlowPhase::CheckingStage(_)));
+
+        let mut rebase_run = {
+            let (mut run, _) = FlowRun::start(
+                wt(2),
+                land_only(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+            )
+            .unwrap();
+            run.handle_at(
+                FlowEvent::PushFinished {
+                    result: Ok(pushed(oid('a'))),
+                    now_secs: 2000,
+                },
+                2000,
+            );
+            let mut behind = pr(
+                'a',
+                PrState::Open,
+                Mergeable::Mergeable,
+                MergeStateStatus::Behind,
+                0,
+                0,
+                1,
+            );
+            behind.url = pr_url(2);
+            run.handle_at(
+                FlowEvent::PrSnapshot {
+                    snapshot: behind,
+                    now_secs: 2001,
+                },
+                2001,
+            );
+            run.handle_at(
+                FlowEvent::RebaseFinished(RebaseOutcome::Failed(git_net_err.to_owned())),
+                2002,
+            );
+            run
+        };
+        rebase_run
+            .control_at(FlowControl::Pause, 2003, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(rebase_run.network_wait(), None);
+        assert!(matches!(
+            rebase_run.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        let resumed_rebase = rebase_run
+            .control_at(FlowControl::Resume, 2004, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            resumed_rebase,
+            vec![FlowEffect::RunRebase { worktree: wt(2) }]
+        );
+        assert!(matches!(
+            rebase_run.phase(),
+            FlowPhase::Landing(LandState::Rebasing { .. })
+        ));
+
+        rebase_run.handle_at(
+            FlowEvent::RebaseFinished(RebaseOutcome::Clean { new_head: oid('c') }),
+            2005,
+        );
+        rebase_run.handle_at(
+            FlowEvent::LeasePushFinished {
+                result: Err(git_net_err.to_owned()),
+                now_secs: 2006,
+            },
+            2006,
+        );
+        rebase_run
+            .control_at(FlowControl::Pause, 2007, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(rebase_run.network_wait(), None);
+        assert!(matches!(
+            rebase_run.phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        let resumed_lease = rebase_run
+            .control_at(FlowControl::Resume, 2008, TurnAccess::Free)
+            .unwrap();
+        assert_eq!(
+            resumed_lease,
+            vec![FlowEffect::PushForceWithLease {
+                worktree: wt(2),
+                expected_head: oid('c'),
+            }]
+        );
+        assert!(matches!(
+            rebase_run.phase(),
+            FlowPhase::Landing(LandState::PushingRebase { .. })
+        ));
+
+        let project = ProjectId::of(9).unwrap();
+        let mut registry = FlowRegistry::default();
+        registry.place(BTreeMap::from([(wt(3), project), (wt(4), project)]));
+        registry
+            .start_at(
+                wt(3),
+                land_only(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                3000,
+            )
+            .unwrap();
+        registry.handle(
+            wt(3),
+            FlowEvent::PushFinished {
+                result: Ok(pushed(oid('a'))),
+                now_secs: 3001,
+            },
+            3001,
+        );
+        registry
+            .start_at(
+                wt(4),
+                land_only(),
+                FlowMode::Unattended,
+                FlowHarness::ClaudeCode,
+                FlowEntry::PullRequest,
+                3002,
+            )
+            .unwrap();
+        let mut leader_behind = pr(
+            'a',
+            PrState::Open,
+            Mergeable::Mergeable,
+            MergeStateStatus::Behind,
+            0,
+            0,
+            1,
+        );
+        leader_behind.url = pr_url(3);
+        registry.handle(
+            wt(3),
+            FlowEvent::PrSnapshot {
+                snapshot: leader_behind,
+                now_secs: 3003,
+            },
+            3003,
+        );
+        registry.handle(
+            wt(3),
+            FlowEvent::BatchStacked {
+                outcome: BatchStackOutcome::Failed(git_net_err.to_owned()),
+                now_secs: 3004,
+            },
+            3004,
+        );
+        registry.control(wt(3), FlowControl::Pause, 3005).unwrap();
+        assert_eq!(registry.get(wt(3)).unwrap().network_wait(), None);
+        assert!(matches!(
+            registry.get(wt(3)).unwrap().phase(),
+            FlowPhase::Paused(paused) if paused.reason() == PauseReason::UserPaused
+        ));
+        assert!(
+            !matches!(
+                registry.get(wt(4)).unwrap().phase(),
+                FlowPhase::Landing(LandState::InBatch { .. })
+            ),
+            "pausing a stacking batch leader must release its rider"
+        );
+        let resumed_batch = registry.control(wt(3), FlowControl::Resume, 3006).unwrap();
+        assert_eq!(resumed_batch, []);
+        assert!(matches!(
+            registry.get(wt(3)).unwrap().phase(),
+            FlowPhase::Landing(LandState::WaitingPush { .. })
+        ));
     }
 }
