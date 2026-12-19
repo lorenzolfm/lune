@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 #[cfg(test)]
@@ -34,6 +35,7 @@ use lune_protocol::said::Said;
 use lune_protocol::shell::{Doing, Ending, Front};
 use lune_protocol::telemetry::{AgentTelemetry, AgentUsage};
 use lune_protocol::unread;
+use luned::accessibility::ToastTiming;
 #[cfg(test)]
 use luned::api::Status;
 #[cfg(test)]
@@ -93,7 +95,7 @@ use crate::menu::{
 };
 use crate::moonlight;
 use crate::news::{Dwell, Forgot, News};
-use crate::notices::{Level, NOTHING_TO_DISMISS, Notices, Standing};
+use crate::notices::{Fading, Level, NOTHING_TO_DISMISS, Notices, Standing};
 use crate::peers::Goes;
 use crate::picker::{Here, Holds, Housed, Listing, Runs, Seated, Shelved, Worktree};
 use crate::printed::Printed;
@@ -791,6 +793,29 @@ impl Spot {
     }
 }
 
+thread_local! {
+    static REDUCED_MOTION: Cell<bool> = const { Cell::new(false) };
+}
+
+struct MotionGuard(bool);
+
+impl Drop for MotionGuard {
+    fn drop(&mut self) {
+        REDUCED_MOTION.set(self.0);
+    }
+}
+
+#[must_use]
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.get()
+}
+
+pub fn with_reduced_motion<R>(reduced: bool, run: impl FnOnce() -> R) -> R {
+    let previous = REDUCED_MOTION.replace(reduced);
+    let _guard = MotionGuard(previous);
+    run()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpinnerFrame {
     F0,
@@ -823,6 +848,9 @@ impl SpinnerFrame {
 
     #[must_use]
     pub fn at(wall: SystemTime) -> Self {
+        if reduced_motion() {
+            return Self::REST;
+        }
         let since = wall
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or(Duration::ZERO);
@@ -3043,6 +3071,7 @@ pub enum Asked {
         on: Machine,
         worktree: Option<WorktreeId>,
     },
+    ToggleMotion,
     Talk(crate::talk::Asked),
     TalkSpeaks,
     TalkHandsFree,
@@ -5204,6 +5233,15 @@ impl Sidebar {
 
     pub fn dismiss_notice(&mut self) {
         self.edit_without_layout(SidebarState::dismiss_notice);
+    }
+
+    pub fn set_toast_timing(&mut self, timing: ToastTiming) {
+        self.edit_without_layout(|state| state.notices.set_timing(timing));
+    }
+
+    #[must_use]
+    pub fn toggle_toasts_paused(&mut self) -> Fading {
+        self.edit_without_layout(|state| state.notices.toggle_pause())
     }
 
     #[must_use]
@@ -10881,6 +10919,7 @@ impl SidebarState {
             Done::ReviewCommand(command) => Asked::ReviewCommand(command),
             Done::DiffPanel { on, worktree } => Asked::DiffPanel { on, worktree },
             Done::Dashboard { on, worktree } => Asked::Dashboard { on, worktree },
+            Done::ToggleMotion => Asked::ToggleMotion,
             Done::Talk(asked) => Asked::Talk(asked),
             Done::TalkSpeaks => Asked::TalkSpeaks,
             Done::TalkHandsFree => Asked::TalkHandsFree,
@@ -21600,7 +21639,7 @@ mod tests {
         let here = sidebar.lit_spot().cloned();
         let now = moment(160_000);
         assert_eq!(sidebar.key(&char('?'), now), Asked::Nothing);
-        let every = screen(&mut sidebar, true, 56, 230);
+        let every = screen(&mut sidebar, true, 56, 250);
         let start = every
             .iter()
             .position(|line| line.starts_with("─ All keys ─"))
@@ -31554,6 +31593,38 @@ mod tests {
             assert_eq!(cell_of(watch, 5).0, icons::REVIEW);
             assert_eq!(cell_of(watch, LABEL).0, "3");
         }
+    }
+
+    #[test]
+    fn reduced_motion_freezes_spinner_frames_at_rest_and_restores_on_exit() {
+        let wall = moment(160_300).system;
+        assert_eq!(SpinnerFrame::at(wall), SpinnerFrame::F3);
+        assert_eq!(frame(wall), SpinnerFrame::F3);
+
+        with_reduced_motion(true, || {
+            assert!(reduced_motion());
+            assert_eq!(SpinnerFrame::at(wall), SpinnerFrame::REST);
+            assert_eq!(frame(wall), SpinnerFrame::REST);
+        });
+
+        assert!(!reduced_motion());
+        assert_eq!(SpinnerFrame::at(wall), SpinnerFrame::F3);
+    }
+
+    #[test]
+    fn leader_menu_reaches_reduced_motion_and_pause_toasts_toggles() {
+        let mut sidebar = two_sessions();
+        sidebar.focus(Keys::Sidebar, test_wall());
+        let now = moment(160_000);
+
+        type_in(&mut sidebar, " l");
+        assert_eq!(sidebar.key(&char('m'), now), Asked::ToggleMotion);
+
+        type_in(&mut sidebar, " n");
+        assert_eq!(
+            sidebar.key(&char('p'), now),
+            Asked::Log(LogCommand::TogglePause)
+        );
     }
 
     #[test]

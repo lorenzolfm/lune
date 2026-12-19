@@ -12,7 +12,7 @@ pub struct Cadence {
 
 impl Cadence {
     pub fn spin(&mut self) {
-        self.spinning = true;
+        self.spinning |= !sidebar::reduced_motion();
     }
 
     #[must_use]
@@ -205,5 +205,39 @@ mod tests {
 
         turning.merge(Cadence::default());
         assert!(turning.spinning());
+    }
+
+    #[test]
+    fn reduced_motion_suppresses_spinner_wakeups_while_keeping_clock_ticks() {
+        let start = Instant::now();
+        let system = SystemTime::UNIX_EPOCH + Duration::from_millis(160_050);
+        let drawn = Moment {
+            steady: start,
+            system,
+        };
+        let next_frame = Moment {
+            steady: start + Duration::from_millis(100),
+            system: system + Duration::from_millis(100),
+        };
+
+        let mut still = Cadence::default();
+        sidebar::with_reduced_motion(true, || still.spin());
+        assert!(!still.spinning());
+        assert_eq!(still.wait(drawn, drawn), None);
+        assert!(!still.due(drawn, next_frame));
+
+        still.clock_at(system + Duration::from_secs(5), system);
+        let at_clock = Moment {
+            steady: start + Duration::from_secs(5),
+            system: system + Duration::from_secs(5),
+        };
+        assert_eq!(still.wait(drawn, drawn), Some(Duration::from_secs(5)));
+        assert!(!still.due(drawn, next_frame));
+        assert!(still.due(drawn, at_clock));
+
+        let mut turning = Cadence::default();
+        turning.spin();
+        assert!(turning.spinning());
+        assert!(turning.due(drawn, next_frame));
     }
 }

@@ -105,7 +105,7 @@ use crate::models::Fetched;
 use crate::moonlight;
 use crate::named;
 use crate::news::{self, News};
-use crate::notices::{Level, NOTHING_TO_YANK, Standing};
+use crate::notices::{Fading, Level, NOTHING_TO_YANK, Standing};
 use crate::orchestrate;
 use crate::peers;
 use crate::picker::{self, List, Palette, Picked, Picker};
@@ -507,11 +507,6 @@ const UNSENT_TO_TALK: &str = "talk: hands-free heard you, but Talk has no Claude
     to send it to: open Talk with Space k o";
 
 const TICK: Duration = Duration::from_secs(1);
-
-const ESC_AGAIN: Duration = Duration::from_millis(300);
-
-const _: () = assert!(ESC_AGAIN.as_millis() > 0);
-const _: () = assert!(ESC_AGAIN.as_millis() < 1000);
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -3215,6 +3210,8 @@ pub struct App {
     aloud_repeats: dictation::Repeats,
     toggle_repeats: dictation::Repeats,
     left_insert: Option<LeftInsert>,
+    esc_again: luned::accessibility::EscAgainPolicy,
+    motion: Motion,
     aloud: Option<Aloud>,
     echo: voiced::Echo,
     copies: Copies,
@@ -3327,6 +3324,7 @@ pub fn run(named: Option<&str>, folder: Result<PathBuf, Said>) -> ExitCode {
             unkept,
             colours: answers.colours,
             theme: luned::theme::load(),
+            accessibility: luned::accessibility::load(),
             keys: luned::keys::load(),
             releases: answers.kitty,
             graphics: Graphics::of(answers.graphics),
@@ -3540,10 +3538,36 @@ struct Arriving {
     unkept: Option<String>,
     colours: Colours,
     theme: luned::theme::Setting,
+    accessibility: luned::accessibility::Setting,
     keys: luned::keys::Setting,
     releases: bool,
     graphics: Graphics,
     desktop: Desktop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Motion {
+    #[default]
+    Full,
+    Reduced,
+}
+
+impl Motion {
+    const fn of_reduced(reduced: bool) -> Self {
+        if reduced { Self::Reduced } else { Self::Full }
+    }
+
+    const fn is_reduced(self) -> bool {
+        matches!(self, Self::Reduced)
+    }
+
+    fn toggle(&mut self) -> bool {
+        *self = match *self {
+            Self::Full => Self::Reduced,
+            Self::Reduced => Self::Full,
+        };
+        self.is_reduced()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -5578,6 +5602,8 @@ impl App {
             aloud_repeats: dictation::Repeats::of(aloud::KEY),
             toggle_repeats: dictation::Repeats::of(aloud::TOGGLE),
             left_insert: None,
+            esc_again: luned::accessibility::EscAgainPolicy::DEFAULT,
+            motion: Motion::Full,
             aloud: voiced::VOICE
                 .ok()
                 .map(|voiced| Aloud::new(voiced, echo.clone(), events.clone())),
@@ -5638,6 +5664,7 @@ impl App {
             unkept,
             colours,
             theme,
+            accessibility,
             keys,
             releases,
             graphics,
@@ -5691,6 +5718,7 @@ impl App {
         if let Some(why) = theme.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
         }
+        app.apply_accessibility(&accessibility);
         app.sidebar.set_single_key_shortcuts(keys.mode());
         if let Some(why) = keys.warning() {
             app.sidebar.notify(Level::Warn, why.to_owned());
@@ -10048,6 +10076,24 @@ impl App {
                 self.yank(text);
             }
             LogCommand::Dismiss => self.sidebar.dismiss_notice(),
+            LogCommand::TogglePause => {
+                let text = match self.sidebar.toggle_toasts_paused() {
+                    Fading::Never => "toasts: auto-fade is off in config.toml",
+                    Fading::After(_) => "toasts: auto-fade resumed",
+                    Fading::Paused(_) => "toasts: auto-fade paused",
+                };
+                self.sidebar.notify(Level::Info, text.to_owned());
+            }
+        }
+    }
+
+    fn apply_accessibility(&mut self, setting: &luned::accessibility::Setting) {
+        let config = setting.config();
+        self.esc_again = config.esc_again;
+        self.motion = Motion::of_reduced(config.reduced_motion);
+        self.sidebar.set_toast_timing(config.toast_timing);
+        if let Some(why) = setting.warning() {
+            self.sidebar.notify(Level::Warn, why.to_owned());
         }
     }
 
@@ -10755,6 +10801,16 @@ impl App {
             }
             Asked::Dashboard { on, worktree } => {
                 self.open_dashboard(&on, worktree, wall);
+            }
+            Asked::ToggleMotion => {
+                let reduced = self.motion.toggle();
+                self.pacing.mark_dirty();
+                let text = if reduced {
+                    "reduced motion: on"
+                } else {
+                    "reduced motion: off"
+                };
+                self.sidebar.notify(Level::Info, text.to_owned());
             }
             Asked::Talk(asked) => self.open_talk(asked, wall),
             Asked::TalkHandsFree => self.toggle_hands_free(now),
@@ -13917,7 +13973,7 @@ impl App {
         let Some(since) = now.steady.checked_duration_since(left.at) else {
             return false;
         };
-        if since > ESC_AGAIN {
+        if !self.esc_again.allows(since) {
             return false;
         }
         if !matches!(self.holder(), Holder::Sidebar(Holding::Nothing)) {
@@ -14954,6 +15010,14 @@ impl App {
         frame: &mut Frame<'_>,
         now: Moment,
     ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
+        sidebar::with_reduced_motion(self.motion.is_reduced(), || self.paint_at_inner(frame, now))
+    }
+
+    fn paint_at_inner(
+        &mut self,
+        frame: &mut Frame<'_>,
+        now: Moment,
+    ) -> (Painted, Option<Position>, Spots<aloud::Button>) {
         let mut cadence = Cadence::default();
         let frame_area = frame.area();
         assert_eq!(
@@ -15792,6 +15856,9 @@ mod tests {
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            accessibility: luned::accessibility::Setting::Read(
+                luned::accessibility::AccessibilityConfig::default(),
+            ),
             keys: luned::keys::Setting::Read(SingleKeyShortcuts::Enabled),
             releases: false,
             graphics: Graphics::Plain,
@@ -23699,8 +23766,9 @@ diff --git a/src/two.rs b/src/two.rs\n\
         };
         let _ = app.shown().take_unsent_keys();
         let esc = crate::attached::key_said(&KeyEvent::new(NORMAL.0, NORMAL.1)).unwrap();
-        let soon = start + ESC_AGAIN / 2;
-        let late = start + ESC_AGAIN + Duration::from_millis(1);
+        let window = luned::accessibility::EscAgainPolicy::DEFAULT_WINDOW;
+        let soon = start + window / 2;
+        let late = start + window + Duration::from_millis(1);
 
         press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
         assert_eq!(app.pane.side(), SplitSide::Sidebar(SidebarSide::Pinned));
@@ -31260,6 +31328,118 @@ diff --git a/src/lib.rs b/src/lib.rs
     }
 
     #[test]
+    fn esc_again_respects_extended_and_unlimited_accessibility_policies() {
+        let (mut terminal, _writes) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let start = Moment::now();
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), start);
+        let worktree = WorktreeId::of(100).unwrap();
+        app.go_worktree(&Machine::Local, worktree, None, start.system);
+        let shown_number = app.viewed().unwrap().number();
+        app.handle_at(
+            Event::Shown(
+                shown_number,
+                luned::Heard::Laid {
+                    laid: terminal_laid(&[(1, 11), (2, 12)], 2),
+                    heard: luned::Echoed::Unnumbered,
+                },
+            ),
+            start,
+        );
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                esc_again: luned::accessibility::EscAgainPolicy::Window(Duration::from_millis(
+                    3_000,
+                )),
+                toast_timing: luned::accessibility::ToastTiming::DEFAULT,
+                reduced_motion: false,
+            },
+        ));
+        app.give(SplitSide::Session(ViewMode::Insert), None, start.system);
+        let _ = app.shown().take_unsent_keys();
+        let esc = crate::attached::key_said(&KeyEvent::new(NORMAL.0, NORMAL.1)).unwrap();
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, start);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        let extended = start + Duration::from_millis(2_500);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, extended);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc.clone()],
+            "second Esc within 3000 ms forwards Escape"
+        );
+
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, extended);
+        let too_late = extended + Duration::from_millis(3_001);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, too_late);
+        assert_eq!(app.mode(), statusbar::Mode::Normal);
+        assert_eq!(app.shown().take_unsent_keys(), []);
+
+        app.apply_accessibility(&luned::accessibility::Setting::Read(
+            luned::accessibility::AccessibilityConfig {
+                esc_again: luned::accessibility::EscAgainPolicy::Unlimited,
+                toast_timing: luned::accessibility::ToastTiming::DEFAULT,
+                reduced_motion: false,
+            },
+        ));
+        app.give(SplitSide::Session(ViewMode::Insert), None, too_late.system);
+        let _ = app.shown().take_unsent_keys();
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, too_late);
+        let much_later = too_late + Duration::from_secs(30);
+        press_key(&mut app, &mut terminal, NORMAL.0, NORMAL.1, much_later);
+        assert_eq!(app.mode(), statusbar::Mode::Insert);
+        assert_eq!(
+            app.shown().take_unsent_keys(),
+            vec![esc],
+            "unlimited esc_again forwards Escape after 30 s"
+        );
+    }
+
+    #[test]
+    fn runtime_toggles_control_reduced_motion_and_toast_pausing() {
+        let (mut terminal, written) = test_terminal(120, 24);
+        let (mut app, _inbox, _state) = test_app(120, 24);
+        let start = Moment {
+            steady: Moment::now().steady,
+            system: SystemTime::UNIX_EPOCH + Duration::from_millis(160_300),
+        };
+        app.handle_at(Event::Daemon(Ok(busy_host(2, "work"))), start);
+        app.tick(start);
+        assert!(drew(&mut app, &mut terminal, &written, start));
+        assert_eq!(app.wait(start), sidebar::SPIN);
+
+        let toggled = start + FRAME_INTERVAL;
+        app.follow(Asked::ToggleMotion, toggled);
+        assert!(app.motion.is_reduced());
+        app.tick(toggled);
+        assert!(drew(&mut app, &mut terminal, &written, toggled));
+        let after_motion_notice = toggled + Duration::from_secs(5);
+        app.tick(after_motion_notice);
+        assert!(drew(&mut app, &mut terminal, &written, after_motion_notice));
+        assert_eq!(
+            app.wait(after_motion_notice),
+            TICK,
+            "reduced motion suppresses 100 ms spinner wakeups"
+        );
+
+        app.follow(Asked::Log(LogCommand::TogglePause), after_motion_notice);
+        assert_eq!(app.sidebar.notices().due(), None);
+        let much_later = after_motion_notice + Duration::from_secs(60);
+        app.tick(much_later);
+        assert!(
+            app.sidebar
+                .notices()
+                .toasts()
+                .any(|toast| toast.text() == "toasts: auto-fade paused"),
+            "paused toasts remain visible without auto-fading"
+        );
+
+        app.follow(Asked::Log(LogCommand::TogglePause), much_later);
+        assert!(app.sidebar.notices().due().is_some());
+    }
+
+    #[test]
     fn restart_notice_from_host_displays_once_and_warns_when_items_failed() {
         let mut app = App::new(120, 30);
         let now = Moment::now();
@@ -32675,6 +32855,9 @@ diff --git a/src/lib.rs b/src/lib.rs
             unkept: None,
             colours: Colours::default(),
             theme: luned::theme::Setting::Read(luned::theme::Chosen::Auto),
+            accessibility: luned::accessibility::Setting::Read(
+                luned::accessibility::AccessibilityConfig::default(),
+            ),
             keys: luned::keys::parse_config_toml("[keys]\nsingle_key_shortcuts = \"bogus\"\n"),
             releases: false,
             graphics: Graphics::Plain,
