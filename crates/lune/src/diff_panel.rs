@@ -28,7 +28,8 @@ use crate::host::{Event, ToLoop};
 use crate::moonlight;
 use crate::review::LoadedDiff;
 use crate::review_findings::{
-    CommentDialog, CommentOutcome, LocalDraft, sanitize_display, wrap_box_text,
+    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, LocalDraft,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, wrap_box_text,
 };
 use crate::sidebar::ACCENT;
 
@@ -103,6 +104,7 @@ pub enum DiffPanelAction {
     Close,
     Reload,
     SendComments(CommentBatch),
+    Info(&'static str),
     Notice(String),
 }
 
@@ -1232,8 +1234,13 @@ impl DiffPanel {
             KeyCode::Char('i') if bare => {
                 self.open_edit_comment_at_cursor();
             }
-            KeyCode::Char('d') | KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
-                self.delete_comment_at_cursor();
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                if bare && key.kind == KeyEventKind::Press =>
+            {
+                return self.delete_comment_at_cursor();
+            }
+            KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                return self.undo_delete_comment(has_capacity);
             }
             _ => {}
         }
@@ -1243,21 +1250,32 @@ impl DiffPanel {
     fn modal_key(&mut self, key: &KeyEvent, has_capacity: bool) -> DiffPanelAction {
         let editor = self.editor.as_mut().expect("editor holds keys");
         match editor.key(key, &mut self.comments, has_capacity) {
-            CommentOutcome::Continue => {}
-            CommentOutcome::Cancel => self.editor = None,
+            CommentOutcome::Continue => DiffPanelAction::None,
+            CommentOutcome::Cancel => {
+                self.editor = None;
+                DiffPanelAction::None
+            }
             CommentOutcome::Changed => {
                 self.editor = None;
                 self.keep_visible();
+                DiffPanelAction::None
             }
+            CommentOutcome::Deleted => {
+                self.editor = None;
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+            }
+            CommentOutcome::Restored => {
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+            }
+            CommentOutcome::Notice(message) => DiffPanelAction::Notice(message),
         }
-        DiffPanelAction::None
     }
 
     fn open_new_comment_editor(&mut self) -> DiffPanelAction {
         if self.comments.len() >= LOCAL_COMMENTS_MAX {
-            return DiffPanelAction::Notice(format!(
-                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
-            ));
+            return DiffPanelAction::Notice(comment_buffer_full_notice());
         }
         let PanelState::Loaded(loaded) = &mut self.state else {
             return DiffPanelAction::None;
@@ -1302,12 +1320,31 @@ impl DiffPanel {
         self.editor = Some(CommentDialog::draft(LocalDraft::Edit(comment.clone())));
     }
 
-    fn delete_comment_at_cursor(&mut self) {
+    fn delete_comment_at_cursor(&mut self) -> DiffPanelAction {
         let Some(id) = self.current_comment_id() else {
-            return;
+            return DiffPanelAction::None;
         };
         if self.comments.delete(id) {
             self.keep_visible();
+            return DiffPanelAction::Info(COMMENT_DELETED_NOTICE);
+        }
+        DiffPanelAction::None
+    }
+
+    fn undo_delete_comment(&mut self, has_capacity: bool) -> DiffPanelAction {
+        if !self.comments.can_undo() {
+            return DiffPanelAction::None;
+        }
+        if self.comments.is_empty() && !has_capacity {
+            return DiffPanelAction::Notice(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
+        }
+        match self.comments.undo_delete() {
+            Ok(Some(_)) => {
+                self.keep_visible();
+                DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+            }
+            Ok(None) => DiffPanelAction::None,
+            Err(err) => DiffPanelAction::Notice(err.to_string()),
         }
     }
 
@@ -4606,9 +4643,24 @@ new mode 100755\n";
         let (_, lines) = render_lines(&mut panel, 72, 16);
         assert!(lines.join("\n").contains("Pending comments"));
         press(&mut panel, KeyCode::Down);
-        press(&mut panel, KeyCode::Delete);
+        assert_eq!(
+            panel.key(&key(KeyCode::Delete)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         assert_eq!(panel.comments().len(), 1);
         assert_eq!(panel.comments().comments()[0].body(), "first");
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('u'))),
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 2);
+        press(&mut panel, KeyCode::Char('C'));
+        press(&mut panel, KeyCode::Down);
+        assert_eq!(
+            panel.key(&key(KeyCode::Backspace)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 1);
         press(&mut panel, KeyCode::Char('C'));
         press(&mut panel, KeyCode::Enter);
         assert!(panel.paste(" updated"));
@@ -4690,7 +4742,20 @@ new mode 100755\n";
         assert!(batch.prompt().contains("src/app.rs"));
         assert!(batch.prompt().contains("Combine these two calls now"));
 
-        assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('d'))),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert!(panel.comments().is_empty());
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('u'))),
+            DiffPanelAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(panel.comments().len(), 1);
+        assert_eq!(
+            panel.key(&key(KeyCode::Backspace)),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         assert!(panel.comments().is_empty());
     }
 
@@ -5007,7 +5072,10 @@ new mode 100755\n";
         assert!(edited_lines.join("\n").contains("edited"));
 
         let rebuilds_before_delete = panel.comment_cache_rebuilds;
-        assert_eq!(panel.key(&key(KeyCode::Char('d'))), DiffPanelAction::None);
+        assert_eq!(
+            panel.key(&key(KeyCode::Char('d'))),
+            DiffPanelAction::Info(COMMENT_DELETED_NOTICE)
+        );
         let (_, deleted_lines) = render_lines(&mut panel, 60, 24);
         assert!(panel.comment_cache_rebuilds > rebuilds_before_delete);
         assert!(!deleted_lines.join("\n").contains("[C1]"));
