@@ -299,6 +299,7 @@ pub(crate) fn render_script(
     let dir_sh = shell_quote(dir);
     let chain_sh = shell_quote(chain.unwrap_or(""));
     let body = SCRIPT_BODY.replace(DEPTH_VAR_PLACEHOLDER, depth_var);
+    assert!(!body.contains(DEPTH_VAR_PLACEHOLDER));
     let rendered = format!(
         "#!/bin/sh\n{CHAIN_PREFIX}{chain_json}\nset -f\ndir={dir_sh}\nchain={chain_sh}\n{body}"
     );
@@ -308,7 +309,6 @@ pub(crate) fn render_script(
             .nth(1)
             .is_some_and(|line| line.starts_with(CHAIN_PREFIX))
     );
-    assert!(!rendered.contains(DEPTH_VAR_PLACEHOLDER));
     Ok(rendered)
 }
 
@@ -742,6 +742,28 @@ mod tests {
         );
         assert!(!claude_script.contains("LUNE_AGY_TITLE_DEPTH"));
         assert!(!claude_script.contains(DEPTH_VAR_PLACEHOLDER));
+    }
+
+    #[test]
+    fn render_script_keeps_a_chain_that_holds_the_depth_placeholder() {
+        let scratch = tempfile::tempdir().unwrap();
+        let script_path = Path::new("/tmp/lune-title.sh");
+        let script_file = "lune-title.sh";
+        let ours = "exec '/tmp/lune-title.sh'";
+        let raw = format!("echo {DEPTH_VAR_PLACEHOLDER}");
+        let chain = ExternalCommand::parse(&raw, script_path, script_file, ours)
+            .unwrap()
+            .unwrap();
+
+        let script =
+            render_script(scratch.path(), "agy", "LUNE_AGY_TITLE_DEPTH", Some(&chain)).unwrap();
+
+        assert!(script.contains("LUNE_AGY_TITLE_DEPTH=1\n"));
+        assert!(script.contains(&format!("\nchain='{raw}'\n")));
+        assert_eq!(
+            parse_chain(script.as_bytes(), script_path, script_file, ours).unwrap(),
+            Some(chain)
+        );
     }
 
     #[test]
