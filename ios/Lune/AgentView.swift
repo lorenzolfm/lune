@@ -311,11 +311,12 @@ private struct AgentStatusHeader: View {
             }
         } else {
             Section {
+                let unavailable = copyText(key: .agentUnavailable)
                 ContentUnavailableView(
-                    "Agent unavailable",
+                    unavailable.summary,
                     systemImage: "person.crop.circle.badge.questionmark",
-                    description: Text("Lune can’t find this agent on \(machine).")
-                )
+                    description: Text(
+                        "Lune can’t find this agent on \(machine). \(unavailable.hint)"))
             }
         }
     }

@@ -1,6 +1,7 @@
 use std::io::Write as _;
 use std::process::{Output, Stdio};
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use luned::api::say::Does;
 use luned::api::{self, Saying};
 
@@ -111,7 +112,8 @@ fn with_no_luned_it_fails_at_once_and_starts_none() {
     let failed = lune(&host, &["say", "anyone there"]);
     assert!(!failed.status.success());
     let why = String::from_utf8_lossy(&failed.stderr);
-    assert!(why.contains("luned"), "{why}");
+    let expected = copy_format(CatalogEntry::Service(ServiceState::NotRunning)).render();
+    assert!(why.contains(&expected), "{why}");
     assert!(
         folder_in(host.runtime.path()).is_none(),
         "it started a daemon"

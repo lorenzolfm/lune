@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
+use lune_protocol::copy::ServiceState;
 use lune_protocol::turn::{SessionId, Turn};
 use lune_protocol::watch::{HostVersion, WatchedAfter};
 use tokio::net::UnixStream;
@@ -412,10 +413,6 @@ fn tailnet(named: &str) -> Result<Endpoint, Unanswered> {
         .keep_alive_while_idle(false))
 }
 
-fn unreadable(why: &str) -> Explained {
-    Explained::plain(format!("{why}, which the core does not read"))
-}
-
 async fn watch_at<T>(
     deadline: Instant,
     within: NonZeroDuration,
@@ -496,8 +493,8 @@ impl Core {
         match self.handle.spawn(work).await {
             Ok(done) => done,
             Err(ended) if ended.is_panic() => panic::resume_unwind(ended.into_panic()),
-            Err(ended) => Err(Unanswered::InDoubt {
-                why: Explained::plain(format!("the core's call ended: {ended}")),
+            Err(_) => Err(Unanswered::InDoubt {
+                why: Explained::service(ServiceState::ConnectionLost),
             }),
         }
     }
@@ -929,7 +926,7 @@ async fn poll_watch(
         None => response.read_host().map(WatchedAfter::Host),
         Some(after) => response.read_after(after),
     }
-    .map_err(unreadable)
+    .map_err(Explained::unread)
 }
 
 async fn watched(
@@ -1295,14 +1292,13 @@ impl Asking {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => {
                 listening.told.close();
-                format!("the phone stopped the turn before {until}")
+                Explained::plain(format!("the phone stopped the turn before {until}"))
             }
             told = listening.told.recv() => match told {
                 Some(told) => return told,
-                None => format!("the core's talk ended before {until}"),
+                None => Explained::service(ServiceState::ConnectionLost),
             },
         };
-        let why = Explained::plain(why);
         Told::Failed(Unanswered::InDoubt { why })
     }
 }
@@ -1319,7 +1315,7 @@ impl Asking {
             return Ok(());
         }
         if listening.over {
-            let why = Explained::plain("the turn ended before luned took the words");
+            let why = Explained::service(ServiceState::ConnectionLost);
             return Err(Unanswered::InDoubt { why });
         }
         let failed = match self.told(&mut listening, "luned took the words").await {

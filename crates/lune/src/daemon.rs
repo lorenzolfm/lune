@@ -8,11 +8,13 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::said::Said;
 use luned::api::{BuildsRequest, BuildsResponse, InfoResponse};
 use luned::builds::Installed;
@@ -68,6 +70,59 @@ pub const VERSION_LIMIT: Duration = Duration::from_secs(2);
 
 pub const NONE_RUNS: u8 = 5;
 
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_verbose(verbose: bool) {
+    VERBOSE.store(verbose, Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn is_verbose() -> bool {
+    VERBOSE.load(Ordering::Relaxed)
+}
+
+static DIAGNOSED: Mutex<Option<String>> = Mutex::new(None);
+
+fn is_news(diagnosed: &mut Option<String>, diagnostic: &str) -> bool {
+    if diagnosed.as_deref() == Some(diagnostic) {
+        return false;
+    }
+    *diagnosed = Some(diagnostic.to_owned());
+    true
+}
+
+fn log_diagnostic(diagnostic: &str) {
+    let mut diagnosed = DIAGNOSED.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_news(&mut diagnosed, diagnostic) {
+        log::say(diagnostic);
+    }
+}
+
+fn incompatible_state(incompatible: &luned::Incompatible) -> ServiceState {
+    match incompatible.build().side() {
+        Side::Behind => ServiceState::VersionMismatch,
+        Side::Ahead => ServiceState::VersionAhead,
+    }
+}
+
+fn format_daemon_error(state: ServiceState, diagnostic: &str) -> String {
+    log_diagnostic(diagnostic);
+    format_daemon_error_with_verbosity(state, diagnostic, is_verbose())
+}
+
+fn format_daemon_error_with_verbosity(
+    state: ServiceState,
+    diagnostic: &str,
+    verbose: bool,
+) -> String {
+    let plain = copy_format(CatalogEntry::Service(state)).render();
+    if verbose && !diagnostic.trim().is_empty() {
+        format!("{plain} ({diagnostic})")
+    } else {
+        plain
+    }
+}
+
 pub struct Current {
     pub folder: Folder,
     pub daemon: Shared,
@@ -90,7 +145,14 @@ impl Unreached {
 impl fmt::Display for Unreached {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unreached::NoneRuns(path) => write!(f, "no luned runs in {}", path.display()),
+            Unreached::NoneRuns(path) => {
+                let diagnostic = format!("no luned runs in {}", path.display());
+                f.write_str(&format_daemon_error_with_verbosity(
+                    ServiceState::NotRunning,
+                    &diagnostic,
+                    is_verbose(),
+                ))
+            }
             Unreached::Failed(why) => f.write_str(why),
         }
     }
@@ -114,29 +176,38 @@ pub async fn running(path: &Path) -> Result<Shared, Unreached> {
     let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()))?;
     match luned::reach(&folder).await {
         Ok(luned::Reached::Matched(daemon)) => Ok(daemon),
-        Ok(luned::Reached::Incompatible(incompatible)) => {
-            Err(Unreached::Failed(incompatible.to_string()))
-        }
-        Err(luned::Unreached::Busy) => Err(Unreached::Failed(luned::Unreached::Busy.to_string())),
+        Ok(luned::Reached::Incompatible(incompatible)) => Err(Unreached::Failed(
+            format_daemon_error(incompatible_state(&incompatible), &incompatible.to_string()),
+        )),
+        Err(luned::Unreached::Busy) => Err(Unreached::Failed(format_daemon_error(
+            ServiceState::Unreachable,
+            &luned::Unreached::Busy.to_string(),
+        ))),
         Err(luned::Unreached::Changed) => {
             if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
-                Err(Unreached::Failed(luned::Unreached::Changed.to_string()))
+                Err(Unreached::Failed(format_daemon_error(
+                    ServiceState::Unreachable,
+                    &luned::Unreached::Changed.to_string(),
+                )))
             } else {
                 Err(Unreached::NoneRuns(path.to_owned()))
             }
         }
         Err(luned::Unreached::Connect(error)) => {
             if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
-                Err(Unreached::Failed(format!(
-                    "{}: {}",
-                    folder.socket().display(),
-                    causes(&error)
+                let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
+                Err(Unreached::Failed(format_daemon_error(
+                    ServiceState::Unreachable,
+                    &diagnostic,
                 )))
             } else {
                 Err(Unreached::NoneRuns(path.to_owned()))
             }
         }
-        Err(luned::Unreached::Asked(status)) => Err(Unreached::Failed(causes(&status))),
+        Err(luned::Unreached::Asked(status)) => Err(Unreached::Failed(format_daemon_error(
+            ServiceState::Unreachable,
+            &causes(&status),
+        ))),
     }
 }
 
@@ -148,16 +219,19 @@ pub async fn info(path: &Path) -> Result<InfoResponse, Unreached> {
         Ok(info) => Ok(info),
         Err(luned::Unreached::Connect(error)) => {
             if folder::claimed(&folder).map_err(refused)? == Claimed::Held {
-                Err(Unreached::Failed(format!(
-                    "{}: {}",
-                    folder.socket().display(),
-                    causes(&error)
+                let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
+                Err(Unreached::Failed(format_daemon_error(
+                    ServiceState::Unreachable,
+                    &diagnostic,
                 )))
             } else {
                 Err(Unreached::NoneRuns(path.to_owned()))
             }
         }
-        Err(error) => Err(Unreached::Failed(causes(&error))),
+        Err(error) => Err(Unreached::Failed(format_daemon_error(
+            ServiceState::Unreachable,
+            &causes(&error),
+        ))),
     }
 }
 
@@ -166,14 +240,27 @@ pub async fn builds(path: &Path) -> Result<Option<BuildsResponse>, String> {
     let folder = folder.ok_or_else(|| Unreached::NoneRuns(path.to_owned()).to_string())?;
     let mut daemon = luned::connect(&folder, luned::ANSWER)
         .await
-        .map_err(|error| format!("{}: {}", folder.socket().display(), causes(&error)))?;
+        .map_err(|error| {
+            let diagnostic = format!("{}: {}", folder.socket().display(), causes(&error));
+            format_daemon_error(ServiceState::Unreachable, &diagnostic)
+        })?;
     let wait = luned::ANSWER.waits();
     let asked = tokio::time::timeout(wait, daemon.builds(BuildsRequest::default())).await;
-    let answered = asked.map_err(|_| luned::unanswered(wait))?;
+    let answered = asked.map_err(|_| {
+        format_daemon_error(
+            ServiceState::TimedOut {
+                secs: wait.as_secs(),
+            },
+            &luned::unanswered(wait),
+        )
+    })?;
     match answered {
         Ok(said) => Ok(Some(said.into_inner())),
         Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
-        Err(status) => Err(causes(&status)),
+        Err(status) => Err(format_daemon_error(
+            ServiceState::Unreachable,
+            &causes(&status),
+        )),
     }
 }
 
@@ -252,10 +339,13 @@ async fn probe(
             } else if let Some(pid) = pid {
                 match listener(folder, pid).await {
                     Listener::Other if *doubted == Some(pid) => {
-                        return Err(format!(
-                            "{}, but the kernel says another process listens on its socket, \
-                             so lune stops none",
+                        let diagnostic = format!(
+                            "{}, kernel reports another process listens on its socket",
                             incompatible.said()
+                        );
+                        return Err(format_daemon_error(
+                            ServiceState::VersionMismatch,
+                            &diagnostic,
                         ));
                     }
                     Listener::Other => {
@@ -281,13 +371,19 @@ async fn probe(
                     },
                 }
             } else {
-                return Err(format!(
-                    "{}, but says no valid pid, so lune stops none",
-                    incompatible.said()
+                let diagnostic = format!("{}, reported no valid pid", incompatible.said());
+                return Err(format_daemon_error(
+                    ServiceState::VersionMismatch,
+                    &diagnostic,
                 ));
             }
         }
-        Err(luned::Unreached::Busy) => return Err(luned::Unreached::Busy.to_string()),
+        Err(luned::Unreached::Busy) => {
+            return Err(format_daemon_error(
+                ServiceState::Unreachable,
+                &luned::Unreached::Busy.to_string(),
+            ));
+        }
         Err(luned::Unreached::Changed) => luned::Unreached::Changed.to_string(),
         Err(luned::Unreached::Asked(status)) => {
             format!("{}: {}", socket.display(), causes(&status))
@@ -430,14 +526,13 @@ async fn reach(path: &Path) -> Result<Current, String> {
     if matches!(started, Starting::Replacing(_) | Starting::Stopped) {
         assert!(stops > 0);
     }
-    let why = match &started {
+    let diagnostic = match &started {
         Starting::Started(daemon) if stops == 0 => format!(
-            "the luned lune started did not answer in {secs}s, and {} may say why: {last_why}",
+            "the luned lune started did not answer in {secs}s, log {}: {last_why}",
             daemon.log.display()
         ),
         Starting::Started(daemon) => format!(
-            "the luned lune started was stopped, and the one it started in its place did not \
-             answer in {secs}s, and {} may say why: {last_why}",
+            "the luned lune started was stopped, and replacement did not answer in {secs}s, log {}: {last_why}",
             daemon.log.display()
         ),
         Starting::NotYet if stops == 0 => format!("no luned answered in {secs}s: {last_why}"),
@@ -445,6 +540,7 @@ async fn reach(path: &Path) -> Result<Current, String> {
             "the luned lune started was stopped, and no other answered in {secs}s: {last_why}"
         ),
     };
+    let why = format_daemon_error(ServiceState::TimedOut { secs }, &diagnostic);
     reap(started);
     Err(why)
 }
@@ -518,21 +614,37 @@ async fn wait_for_event(
 }
 
 fn kept(incompatible: &luned::Incompatible, starting: Option<Build>) -> String {
+    kept_with_verbosity(incompatible, starting, is_verbose())
+}
+
+fn kept_with_verbosity(
+    incompatible: &luned::Incompatible,
+    starting: Option<Build>,
+    verbose: bool,
+) -> String {
     let pid = incompatible.pid();
     if incompatible.build().side() == Side::Ahead {
         let end = pid.map_or_else(
             || "end it".to_owned(),
             |pid| format!("end it (`kill {pid}`)"),
         );
-        return format!("{incompatible}, or {end} for this one to start its own");
+        let diagnostic = format!("{incompatible}, or {end} for this one to start its own");
+        log_diagnostic(&diagnostic);
+        return format_daemon_error_with_verbosity(
+            ServiceState::VersionAhead,
+            &diagnostic,
+            verbose,
+        );
     }
     let program = luned();
     let says = starting.map_or_else(|| "says no build".to_owned(), |it| format!("is {it}"));
-    format!(
-        "{}, but {} {says}, no newer, so lune leaves it be",
+    let diagnostic = format!(
+        "{}, {} {says}, not newer",
         incompatible.said(),
         program.display()
-    )
+    );
+    log_diagnostic(&diagnostic);
+    format_daemon_error_with_verbosity(ServiceState::VersionMismatch, &diagnostic, verbose)
 }
 
 fn reap(started: Starting) {
@@ -570,13 +682,14 @@ struct Started {
 impl Started {
     fn failed(&self, ended: ExitStatus) -> String {
         let said = self.said().unwrap_or_default();
-        match said.lines().map(str::trim).find(|line| !line.is_empty()) {
+        let diagnostic = match said.lines().map(str::trim).find(|line| !line.is_empty()) {
             Some(line) => format!("{LUNED} did not start: {line}"),
             None => format!(
                 "{LUNED} did not start ({ended}), and wrote nothing in {}",
                 self.log.display()
             ),
-        }
+        };
+        format_daemon_error(ServiceState::StartFailed, &diagnostic)
     }
 
     fn said(&self) -> io::Result<String> {
@@ -824,14 +937,75 @@ mod tests {
 
     #[test]
     fn a_newer_daemon_with_no_valid_pid_suggests_no_kill_command() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
         lune_protocol::stamp!();
         let ahead = Some(lune_protocol::PROTOCOL + 1);
         let release::Of::Incompatible(newer) = release::of("99.0.0", None, ahead, ahead) else {
             panic!("a build of a newer protocol is incompatible");
         };
-        let without_pid = kept(&luned::Incompatible::of(newer.clone(), None), None);
-        assert!(!without_pid.contains("kill "), "{without_pid}");
-        let with_pid = kept(&luned::Incompatible::of(newer, PeerPid::new(4242)), None);
-        assert!(with_pid.contains("`kill 4242`"), "{with_pid}");
+        let default_without_pid =
+            kept_with_verbosity(&luned::Incompatible::of(newer.clone(), None), None, false);
+        assert_eq!(has_banned_term(&default_without_pid), None);
+        assert!(!has_debug_braces(&default_without_pid));
+        assert!(
+            !default_without_pid.contains("kill "),
+            "{default_without_pid}"
+        );
+        let default_with_pid = kept_with_verbosity(
+            &luned::Incompatible::of(newer.clone(), PeerPid::new(4242)),
+            None,
+            false,
+        );
+        assert_eq!(has_banned_term(&default_with_pid), None);
+        assert!(!default_with_pid.contains("4242"), "{default_with_pid}");
+
+        let verbose_without_pid =
+            kept_with_verbosity(&luned::Incompatible::of(newer.clone(), None), None, true);
+        assert!(
+            !verbose_without_pid.contains("kill "),
+            "{verbose_without_pid}"
+        );
+        let verbose_with_pid = kept_with_verbosity(
+            &luned::Incompatible::of(newer, PeerPid::new(4242)),
+            None,
+            true,
+        );
+        assert!(
+            verbose_with_pid.contains("`kill 4242`"),
+            "{verbose_with_pid}"
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_that_repeats_is_news_once_so_a_retrying_window_does_not_fill_the_log() {
+        let mut diagnosed = None;
+        assert!(is_news(&mut diagnosed, "connection refused"));
+        assert!(!is_news(&mut diagnosed, "connection refused"));
+        assert!(is_news(&mut diagnosed, "no answer in 5s"));
+        assert!(is_news(&mut diagnosed, "connection refused"));
+    }
+
+    #[test]
+    fn default_daemon_errors_hide_paths_pids_and_jargon_while_verbose_shows_diagnostics() {
+        use lune_protocol::copy::{has_banned_term, has_debug_braces};
+
+        let diagnostic = "/tmp/lune.sock: Connection refused (pid 9999)";
+        let plain =
+            format_daemon_error_with_verbosity(ServiceState::Unreachable, diagnostic, false);
+        assert_eq!(has_banned_term(&plain), None, "{plain}");
+        assert!(!has_debug_braces(&plain), "{plain}");
+        assert!(!plain.contains("/tmp/lune.sock"), "{plain}");
+        assert!(!plain.contains("9999"), "{plain}");
+
+        let verbose =
+            format_daemon_error_with_verbosity(ServiceState::Unreachable, diagnostic, true);
+        assert!(verbose.contains("/tmp/lune.sock"), "{verbose}");
+        assert!(verbose.contains("9999"), "{verbose}");
+
+        let none_runs = Unreached::NoneRuns(PathBuf::from("/tmp/lune-dir"));
+        assert_eq!(none_runs.exit_code(), ExitCode::from(NONE_RUNS));
+        let failed = Unreached::Failed(plain);
+        assert_eq!(failed.exit_code(), ExitCode::FAILURE);
     }
 }

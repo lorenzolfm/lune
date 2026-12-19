@@ -64,10 +64,12 @@ struct ProjectView: View {
                 }
                 .refreshable { await luned.refresh() }
             } else {
+                let unavailable = copyText(key: .projectUnavailable)
                 ContentUnavailableView(
-                    "Project unavailable",
+                    unavailable.summary,
                     systemImage: "folder.badge.questionmark",
-                    description: Text("Lune can’t find this project on \(seat.machine).")
+                    description: Text(
+                        "Lune can’t find this project on \(seat.machine). \(unavailable.hint)")
                 )
                 .moonlit()
             }
@@ -198,7 +200,7 @@ private enum ProjectAlert {
 
     var title: String {
         switch self {
-        case .failed: "luned did not do it"
+        case .failed: copyText(key: .actionFailedTitle).summary
         case .queued: "Flow queued"
         }
     }

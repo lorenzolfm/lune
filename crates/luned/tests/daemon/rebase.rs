@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use lune_domain::projects::Dir;
+use lune_protocol::copy::{CatalogEntry, ServiceState, format as copy_format};
 use lune_protocol::git::{GitStatus, Head};
 use lune_protocol::said::Said;
 use lune_waits::eventually;
@@ -320,10 +321,11 @@ fn lune_rebase_with_no_luned_moves_nothing() {
     let refused = rebased(&host, fix);
     let why = stderr(&refused);
     assert_eq!(refused.status.code(), Some(1), "{why}");
-    assert!(
-        why.starts_with("lune: no rebase: no luned runs in "),
-        "{why}"
+    let expected = format!(
+        "lune: no rebase: {}",
+        copy_format(CatalogEntry::Service(ServiceState::NotRunning)).render()
     );
+    assert!(why.starts_with(&expected), "{why}");
     assert_eq!(tip(fix), before, "the branch stays where it was");
 }
 
