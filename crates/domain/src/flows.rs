@@ -12042,13 +12042,12 @@ impl FlowRegistry {
         Ok(self.admit_impl(now_secs))
     }
 
-    pub fn start_review(
+    fn start_review_impl<T>(
         &mut self,
         worktree: WorktreeId,
-        policy: FlowPolicy,
-        harness: FlowHarness,
-        review: ReviewContext,
-        skills: &ReviewSkills,
+        context: T,
+        dedup_key: impl FnOnce(&T) -> ((String, u32, String), &GitHubPullPage, &GitOid),
+        build: impl FnOnce(T, u64) -> Result<FlowRun, String>,
     ) -> Result<Vec<FlowEffect>, String> {
         if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
             return Err("worktree already has an active flow".to_owned());
@@ -12056,7 +12055,7 @@ impl FlowRegistry {
         if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
             return Err(format!("active flow limit of {FLOWS_MAX} reached"));
         }
-        let dedup = review.dedup_key();
+        let (dedup, pr, head_sha) = dedup_key(&context);
         if let Some((&other, _)) = self.flows.iter().find(|&(&id, existing)| {
             id != worktree
                 && existing.is_active()
@@ -12066,17 +12065,34 @@ impl FlowRegistry {
                     .is_some_and(|(key, _, _)| key == dedup)
         }) {
             return Err(format!(
-                "worktree {other} already has an active review or fix flow for {} at {}",
-                review.pr().url(),
-                review.head_sha()
+                "worktree {other} already has an active review or fix flow for {} at {head_sha}",
+                pr.url()
             ));
         }
         let order = self.next_queue_order();
-        let run = FlowRun::queued_review(worktree, policy, harness, review, skills, order)?;
+        let run = build(context, order)?;
         self.flows.insert(worktree, run);
         assert!(self.flows.len() <= FLOWS_MAX);
         assert_eq!(self.validate_active_reviews(), Ok(()));
         Ok(self.admit())
+    }
+
+    pub fn start_review(
+        &mut self,
+        worktree: WorktreeId,
+        policy: FlowPolicy,
+        harness: FlowHarness,
+        review: ReviewContext,
+        skills: &ReviewSkills,
+    ) -> Result<Vec<FlowEffect>, String> {
+        self.start_review_impl(
+            worktree,
+            review,
+            |review| (review.dedup_key(), review.pr(), review.head_sha()),
+            |review, order| {
+                FlowRun::queued_review(worktree, policy, harness, review, skills, order)
+            },
+        )
     }
 
     pub fn start_review_fix(
@@ -12086,33 +12102,12 @@ impl FlowRegistry {
         harness: FlowHarness,
         fix: ReviewFixContext,
     ) -> Result<Vec<FlowEffect>, String> {
-        if self.flows.get(&worktree).is_some_and(FlowRun::is_active) {
-            return Err("worktree already has an active flow".to_owned());
-        }
-        if !self.flows.contains_key(&worktree) && self.flows.len() >= FLOWS_MAX {
-            return Err(format!("active flow limit of {FLOWS_MAX} reached"));
-        }
-        let dedup = fix.dedup_key();
-        if let Some((&other, _)) = self.flows.iter().find(|&(&id, existing)| {
-            id != worktree
-                && existing.is_active()
-                && existing
-                    .context
-                    .review_dir_dedup_key()
-                    .is_some_and(|(key, _, _)| key == dedup)
-        }) {
-            return Err(format!(
-                "worktree {other} already has an active review or fix flow for {} at {}",
-                fix.pr().url(),
-                fix.reviewed_head_sha()
-            ));
-        }
-        let order = self.next_queue_order();
-        let run = FlowRun::queued_review_fix(worktree, policy, harness, fix, order)?;
-        self.flows.insert(worktree, run);
-        assert!(self.flows.len() <= FLOWS_MAX);
-        assert_eq!(self.validate_active_reviews(), Ok(()));
-        Ok(self.admit())
+        self.start_review_impl(
+            worktree,
+            fix,
+            |fix| (fix.dedup_key(), fix.pr(), fix.reviewed_head_sha()),
+            |fix, order| FlowRun::queued_review_fix(worktree, policy, harness, fix, order),
+        )
     }
 
     #[must_use]
@@ -21492,6 +21487,113 @@ mod tests {
             serde_json::from_value::<FlowRun>(raw).is_err(),
             "FlowRun on disk with both review and review_fix must be rejected"
         );
+    }
+
+    #[test]
+    fn start_review_and_start_review_fix_preserve_error_precedence_and_no_mutation_on_build_error()
+    {
+        let pr = GitHubPullPage::parse("https://github.com/acme/widget/pull/42").unwrap();
+        let head = oid('a');
+        let f1 = crate::reviews::FindingId::parse("f1").unwrap();
+        let fix = ReviewFixContext::new(pr.clone(), head.clone(), vec![f1]).unwrap();
+        let review = ReviewContext::new(pr, head);
+        let default_skills = default_review_skills();
+        let invalid_policy = FlowPolicy {
+            rebase_attempts_max: RETRY_ATTEMPTS_MAX + 1,
+            ..FlowPolicy::default_policy()
+        };
+
+        let mut registry = FlowRegistry::default();
+        assert!(
+            registry
+                .start_review(
+                    wt(1),
+                    invalid_policy.clone(),
+                    FlowHarness::ClaudeCode,
+                    review.clone(),
+                    &default_skills,
+                )
+                .is_err()
+        );
+        assert!(registry.get(wt(1)).is_none());
+        assert!(
+            registry
+                .start_review_fix(
+                    wt(1),
+                    invalid_policy.clone(),
+                    FlowHarness::ClaudeCode,
+                    fix.clone(),
+                )
+                .is_err()
+        );
+        assert!(registry.get(wt(1)).is_none());
+
+        registry
+            .start_review(
+                wt(1),
+                FlowPolicy::default_policy(),
+                FlowHarness::ClaudeCode,
+                review.clone(),
+                &default_skills,
+            )
+            .unwrap();
+        assert_eq!(
+            registry
+                .start_review(
+                    wt(1),
+                    invalid_policy.clone(),
+                    FlowHarness::ClaudeCode,
+                    review.clone(),
+                    &default_skills,
+                )
+                .unwrap_err(),
+            "worktree already has an active flow"
+        );
+        assert_eq!(
+            registry
+                .start_review_fix(
+                    wt(1),
+                    invalid_policy.clone(),
+                    FlowHarness::ClaudeCode,
+                    fix.clone(),
+                )
+                .unwrap_err(),
+            "worktree already has an active flow"
+        );
+
+        let spec = FlowSpec::default_spec();
+        for id in 2..=FLOWS_MAX as u64 {
+            registry
+                .start(
+                    wt(id),
+                    spec.clone(),
+                    FlowMode::Unattended,
+                    FlowHarness::ClaudeCode,
+                    FlowEntry::PullRequest,
+                )
+                .unwrap();
+        }
+        let overflow_wt = wt(FLOWS_MAX as u64 + 1);
+        let limit_err = format!("active flow limit of {FLOWS_MAX} reached");
+        assert_eq!(
+            registry
+                .start_review(
+                    overflow_wt,
+                    invalid_policy.clone(),
+                    FlowHarness::ClaudeCode,
+                    review,
+                    &default_skills,
+                )
+                .unwrap_err(),
+            limit_err
+        );
+        assert_eq!(
+            registry
+                .start_review_fix(overflow_wt, invalid_policy, FlowHarness::ClaudeCode, fix)
+                .unwrap_err(),
+            limit_err
+        );
+        assert!(registry.get(overflow_wt).is_none());
     }
 
     #[test]
