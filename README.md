@@ -74,6 +74,9 @@ and on the others you watch, and what the agent in each terminal is doing.
 - **Ship flows**: `Ship` (`Space s`), `lune start --ship` and `lune flow` run
   worktree flows through implement, review, CI-fix, rebase and merge stages,
   unattended or interactive, with pause, takeover, retry and skip controls.
+  A ship shows its log from start to landing: what each step prints, and
+  between steps its place in line, CI, rebases and pauses. The log stays in one
+  view and comes back with what it said after a restart.
   An unattended flow that implements a prompt on a branch without a pull
   request opens it as a draft, so CI waits for the review, and marks it ready
   for review once land starts. A draft the flow did not open still pauses land.

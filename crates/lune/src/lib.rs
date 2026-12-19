@@ -72,6 +72,7 @@ mod review_post;
 mod review_post_cli;
 mod screen;
 mod sections;
+mod ship;
 mod sidebar;
 mod skills;
 mod speech;
@@ -151,6 +152,12 @@ enum Command {
     )]
     Step(step::StepArgs),
     #[command(
+        name = "_ship",
+        hide = true,
+        about = "Show the log of one ship inside a lune-mux terminal, and run its steps there"
+    )]
+    Ship(ship::ShipArgs),
+    #[command(
         name = "_review-guard",
         hide = true,
         disable_help_flag = true,
@@ -185,6 +192,7 @@ pub fn main() -> ExitCode {
             };
         }
         Command::Step(args) => return step::run(&args),
+        Command::Ship(args) => return ship::run(&args),
         Command::ReviewGuard {
             shim_dir,
             tool,

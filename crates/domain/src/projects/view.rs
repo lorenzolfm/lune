@@ -9,6 +9,8 @@ use crate::agent::Harness;
 
 pub const LINE_BYTES_MAX: usize = 1024;
 
+const SHIP_LOG_NAME: &str = "Ship log";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TerminalViewId(ViewId);
 
@@ -73,6 +75,17 @@ impl Terminal {
             name: None,
             role: None,
         }
+    }
+
+    #[must_use]
+    pub fn ship_log(id: TerminalViewId, folder: Dir) -> Terminal {
+        let name = Name::parse(SHIP_LOG_NAME).expect("the name of a ship's log is a name");
+        Terminal::new(id, folder, Runs::ShipLog).named(Some(name))
+    }
+
+    #[must_use]
+    pub fn is_ship_log(&self) -> bool {
+        self.runs == Runs::ShipLog
     }
 
     #[must_use]
@@ -157,6 +170,7 @@ pub enum Runs {
     Shell,
     Command(Line),
     Unrun(Line),
+    ShipLog,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -839,6 +853,14 @@ impl Laid {
         self.clone().resized(view, sides, growth, size).is_ok()
     }
 
+    pub(super) fn turned(&mut self, view: View) {
+        let id = view.id();
+        let tab = self.tab_mut(id).expect("its layout holds the view turned");
+        let held = tab.tree.get_mut(id).expect("its tab holds the view turned");
+        *held = view;
+        self.assert_held();
+    }
+
     pub(super) fn terminal_mut(&mut self, terminal: TerminalViewId) -> &mut Terminal {
         let tab = self
             .tab_mut(terminal.view())
@@ -1140,6 +1162,11 @@ impl<'a> LayoutRef<'a> {
 
     pub fn terminals(self) -> impl Iterator<Item = &'a Terminal> {
         self.views().filter_map(View::terminal)
+    }
+
+    #[must_use]
+    pub fn ship_log(self) -> Option<&'a Terminal> {
+        self.terminals().find(|terminal| terminal.is_ship_log())
     }
 
     #[must_use]
