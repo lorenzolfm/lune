@@ -49,7 +49,7 @@ docker build site
 ## Repository Lint Rules
 
 - Run `nix build .#checks.x86_64-linux.ci-cache` to verify GitHub Actions cache write policies across `.github/workflows/`.
-- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
+- Run `nix build .#checks.x86_64-linux.workflows` to validate workflow files with `actionlint` and `shellcheck`, and `install.sh` with `shellcheck`. It also checks that `.github/workflows/advisories.yml` extracts the pinned base image from `site/Dockerfile`, so run it or `dev lint` when modifying either file.
 - Run `nix build .#checks.x86_64-linux.comments` to verify comment and script rules enforced by `nix/comments.nix`.
 
 ## Platform Validation
@@ -68,7 +68,7 @@ No pull request check builds for macOS or iOS, and no CI runs the `aarch64-linux
 `dev lint` and CI (`nix build .#checks.x86_64-linux.comments`) enforce strict `ast-grep` rules defined in `nix/comments.nix` and `.config/ast-grep/`:
 
 - **No comments in source files**: Comments are forbidden in Rust (including `#[doc = ...]`), Nix (including `#` comments inside indented `'' ... ''` bash strings), Swift, TypeScript, JavaScript, Proto, TOML, YAML (including workflow `run:` blocks), Dockerfile, Fish, TLA+, CSS, HTML, JSON, and VHS tapes. Express intent through names, types, and tests.
-- **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected. Shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
+- **No standalone shell scripts**: Standalone `*.sh` and `*.bash` files are rejected, except the root `install.sh`, which must run without Nix. Other shell scripts must live inline in `.nix` files via `pkgs.writeShellApplication`.
 - **No rule suppressions**: `ast-grep-ignore` directives anywhere in checked files fail the check.
 - **Every tracked non-skipped file must have a matching rule**: Only `LICENSE`, `*.lock`, `*.md`, `*.png`, `*.svg`, and `*.webp` are skipped.
 - **Flake input parity**: Do not add new inputs to `flake.nix` without keeping exact 1:1 parity between `flake.lock` nodes and direct `flake.nix` inputs.

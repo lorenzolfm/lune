@@ -19,13 +19,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             system: x86_64-linux
-            ggml_cpu: -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON
           - runner: ubuntu-24.04-arm
             system: aarch64-linux
-            ggml_cpu: -DGGML_NATIVE=OFF
           - runner: macos-latest
             system: aarch64-darwin
-            ggml_cpu: -DGGML_NATIVE=OFF
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -92,6 +89,19 @@ jobs:
             extra-substituters = ${{ steps.nix-caches.outputs.extra_substituters }}
             accept-flake-config = false
 
+      - name: Read the flake's native build settings
+        id: native-settings
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          ggml_cpu="$(nix eval --raw ".#packages.${SYSTEM}.luned.TRANSCRIBE_CMAKE_ARGS")"
+          if [[ $ggml_cpu != *-DGGML_NATIVE=OFF* ]]; then
+            echo "::error::the flake's GGML flags for ${SYSTEM} build for the runner's own CPU: ${ggml_cpu}" >&2
+            exit 1
+          fi
+          echo "ggml_cpu=${ggml_cpu}" >> "$GITHUB_OUTPUT"
+
       - name: Build and stage pinned libghostty-vt static archive
         env:
           SYSTEM: ${{ matrix.system }}
@@ -103,18 +113,16 @@ jobs:
           mkdir -p "$stage/lib/pkgconfig" "$stage/include"
           cp "${ghostty_dev}/lib/libghostty-vt.a" "${stage}/lib/libghostty-vt.a"
           cp -R "${ghostty_dev}/include/." "${stage}/include/"
-          python3 - "$ghostty_dev" "$stage" "${ghostty_dev}/lib/pkgconfig/libghostty-vt.pc" "${stage}/lib/pkgconfig/libghostty-vt.pc" <<'PY'
-          import sys
-          old_prefix, new_prefix, src_path, dst_path = sys.argv[1:5]
-          with open(src_path, "r", encoding="utf-8") as fh:
-              content = fh.read()
-          rewritten = content.replace(old_prefix, new_prefix)
-          if "/nix/store" in rewritten:
-              sys.stderr.write(f"libghostty-vt.pc still references /nix/store:\n{rewritten}\n")
-              sys.exit(1)
-          with open(dst_path, "w", encoding="utf-8") as fh:
-              fh.write(rewritten)
-          PY
+          staged_pc="${stage}/lib/pkgconfig/libghostty-vt-static.pc"
+          sed \
+            -e "s|^prefix=.*|prefix=${stage}|" \
+            -e "s|^includedir=.*|includedir=${stage}/include|" \
+            -e "s|^libdir=.*|libdir=${stage}/lib|" \
+            "${ghostty_dev}/lib/pkgconfig/libghostty-vt-static.pc" > "$staged_pc"
+          if grep '/nix/store' "$staged_pc" >&2; then
+            echo "::error::the staged libghostty-vt-static.pc still references /nix/store" >&2
+            exit 1
+          fi
 
       - name: Install Linux host build dependencies
         if: runner.os == 'Linux'
@@ -126,6 +134,7 @@ jobs:
             build-essential \
             cmake \
             libasound2-dev \
+            libprotobuf-dev \
             pkg-config \
             protobuf-compiler
 
@@ -150,7 +159,8 @@ jobs:
 
       - name: Build portable release binaries
         env:
-          TRANSCRIBE_CMAKE_ARGS: ${{ matrix.ggml_cpu }}
+          TRANSCRIBE_CMAKE_ARGS: ${{ steps.native-settings.outputs.ggml_cpu }}
+          MACOSX_DEPLOYMENT_TARGET: '14.0'
           PKG_CONFIG_PATH: ${{ runner.temp }}/libghostty-vt/lib/pkgconfig
         run: |
           set -euo pipefail
@@ -162,6 +172,11 @@ jobs:
               exit 1
             fi
           done
+          staged_lib_dir="$(pkg-config --variable=libdir libghostty-vt-static)"
+          if [[ $staged_lib_dir != "${RUNNER_TEMP}/libghostty-vt/lib" ]]; then
+            echo "::error::pkg-config found libghostty-vt-static in '${staged_lib_dir}', not the staged one" >&2
+            exit 1
+          fi
           export LUNE_BUILT
           LUNE_BUILT="$(git show -s --format=%ct HEAD)"
           cargo build --release --locked -p lune -p luned -p lune-mux
@@ -221,8 +236,14 @@ jobs:
           SYSTEM: ${{ matrix.system }}
         run: |
           set -euo pipefail
-          for bin in target/release/lune target/release/luned target/release/lune-mux; do
-            "$bin" --version
+          built="$(git show -s --format=%ct HEAD)"
+          for name in lune luned lune-mux; do
+            said="$("target/release/${name}" --version)"
+            expected="${name} ${TAG#v}+${built}"
+            if [[ $said != "$expected" ]]; then
+              echo "::error::${name} --version said '${said}', expected '${expected}'" >&2
+              exit 1
+            fi
           done
           pkg_name="lune-${TAG}-${SYSTEM}"
           stage="${RUNNER_TEMP}/pkg/${pkg_name}"
@@ -249,6 +270,8 @@ jobs:
     permissions:
       actions: read
       contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
 
     steps:
       - name: Download build artifacts and generate SHA256SUMS
@@ -295,6 +318,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
 
     steps:
       - name: Verify Homebrew tap token is configured
@@ -352,14 +377,28 @@ jobs:
           attempts_max=3
           for (( attempt = 1; attempt <= attempts_max; attempt++ )); do
             mkdir -p Formula
+            if [[ -e Formula/lune.rb ]]; then
+              current="$(sed -nE 's/^  version "([^"]*)"$/\1/p' Formula/lune.rb)"
+              if [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::cannot read the version Formula/lune.rb holds: '${current}'" >&2
+                exit 1
+              fi
+              newest="$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)"
+              if [[ $newest != "$version" ]]; then
+                echo "::notice::Formula/lune.rb already holds ${current}, which is newer than ${version}"
+                exit 0
+              fi
+            fi
             cat > Formula/lune.rb <<EOF
           class Lune < Formula
-            desc "The terminals of a worktree beside a sidebar of every project"
+            desc "Terminals of a worktree beside a sidebar of every project"
             homepage "https://lune.lorenzo.sh"
             version "${version}"
             license "MIT"
 
             on_macos do
+              depends_on macos: :sonoma
+
               on_arm do
                 url "https://github.com/lorenzolfm/lune/releases/download/${TAG}/lune-${TAG}-aarch64-darwin.tar.gz"
                 sha256 "${darwin_arm64_sha}"
@@ -379,7 +418,9 @@ jobs:
             end
 
             def install
-              bin.install "lune", "luned", "lune-mux"
+              programs = %w[lune luned lune-mux]
+              programs.each { |program| system "./#{program}", "--version" }
+              bin.install programs
             end
 
             test do
@@ -389,11 +430,11 @@ jobs:
             end
           end
           EOF
-            if git diff --quiet -- Formula/lune.rb && [[ -n "$(git ls-files Formula/lune.rb)" ]]; then
+            git add -- Formula/lune.rb
+            if git diff --cached --quiet -- Formula/lune.rb; then
               echo "Formula/lune.rb already up to date"
               exit 0
             fi
-            git add -- Formula/lune.rb
             git commit -m "lune ${version}"
             if git push origin HEAD:refs/heads/main; then
               exit 0

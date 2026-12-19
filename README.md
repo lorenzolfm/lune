@@ -131,7 +131,14 @@ and on the others you watch, and what the agent in each terminal is doing.
 ## Install
 
 Prebuilt binaries for `x86_64-linux`, `aarch64-linux` and `aarch64-darwin` ship
-`lune`, `luned` and `lune-mux` together.
+`lune`, `luned` and `lune-mux` together. They need:
+
+- **macOS**: macOS 14 or newer, on Apple silicon.
+- **Linux**: glibc 2.39 or newer (Ubuntu 24.04, Debian 13), `libstdc++` and
+  ALSA's `libasound.so.2` (`libasound2t64` on Ubuntu and Debian, `alsa-lib` on
+  Fedora and Arch).
+
+On NixOS, or a system older than these, install with [Nix](#nix).
 
 ### Homebrew (macOS and Linux)
 
@@ -145,10 +152,14 @@ brew install lorenzolfm/tap/lune
 curl -fsSL https://raw.githubusercontent.com/lorenzolfm/lune/main/install.sh | sh
 ```
 
-This verifies the release archive against `SHA256SUMS` and installs `lune`,
-`luned` and `lune-mux` into `~/.local/bin`. Pass `--prefix <dir>` (or set
-`LUNE_INSTALL_DIR`) to install elsewhere, or `--version vX.Y.Z` to pin a
-release.
+This verifies the release archive against `SHA256SUMS`, checks that the binaries
+run on your system, and installs `lune`, `luned` and `lune-mux` into
+`~/.local/bin`. Pass `--prefix <dir>` or `--bin-dir <dir>` to install elsewhere,
+or `--version vX.Y.Z` to pin a release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/lorenzolfm/lune/main/install.sh | sh -s -- --prefix /opt/lune
+```
 
 ### GitHub Releases
 
@@ -160,6 +171,8 @@ the checksum, and place `lune`, `luned` and `lune-mux` on your `PATH`:
 sha256sum -c --ignore-missing SHA256SUMS
 tar -xzf lune-<version>-<target>.tar.gz
 ```
+
+On macOS without `sha256sum`, use `shasum -a 256` in its place.
 
 ### Nix
 
