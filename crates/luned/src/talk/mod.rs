@@ -8,6 +8,7 @@ pub mod tz;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -37,7 +38,7 @@ use crate::watch::Troubles;
 use config::CachedConfig;
 use push::{NoopTransport, PushDeduper, PushTransport};
 use schedule::{BriefFinish, BriefTrigger, Now, Scheduler};
-use store::{PreparedBrief, ProactiveStore, StoredProactive, load_brief, save_brief};
+use store::{PreparedBrief, ProactiveStore, load_brief, save_brief};
 
 pub use schedule::AWAY;
 
@@ -711,8 +712,9 @@ impl TalkHandle {
                 }
                 let stored = store.state().clone();
                 let mut scheduler = Scheduler::new(stored.scheduler, SystemTime::now());
+                let mut last_talk = CachedLastTalk::default();
                 if let Some(root) = talk_root.as_deref()
-                    && let Ok(last) = Folder::at(root.to_owned()).last_talk()
+                    && let LastTalkSync::Changed(last) = last_talk.sync(root)
                 {
                     scheduler.sync_last_brief(last);
                 }
@@ -726,6 +728,7 @@ impl TalkHandle {
                     ask_sessions,
                     projects_kept,
                     talk_root,
+                    last_talk,
                     store,
                     scheduler,
                     deduper,
@@ -828,6 +831,78 @@ const fn is_push_journal_kind(kind: Kind) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LastTalkStamp {
+    dev: u64,
+    ino: u64,
+    uid: u32,
+    mode: u32,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum LastTalkState {
+    #[default]
+    Unchecked,
+    Missing,
+    Present(LastTalkStamp),
+}
+
+#[derive(Default)]
+struct CachedLastTalk {
+    root: Option<PathBuf>,
+    path: PathBuf,
+    stamp: LastTalkState,
+}
+
+enum LastTalkSync {
+    Unchanged,
+    Changed(Option<SystemTime>),
+}
+
+impl CachedLastTalk {
+    fn sync(&mut self, root: &Path) -> LastTalkSync {
+        if self.root.as_deref() != Some(root) {
+            self.root = Some(root.to_path_buf());
+            self.path = root.join(LAST_TALK);
+            self.stamp = LastTalkState::Unchecked;
+        }
+        let next = match fs::metadata(&self.path) {
+            Ok(meta) => LastTalkState::Present(LastTalkStamp {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                uid: meta.uid(),
+                mode: meta.mode(),
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => LastTalkState::Missing,
+            Err(_) => {
+                self.stamp = LastTalkState::Unchecked;
+                return match Folder::at(root.to_path_buf()).last_talk() {
+                    Ok(last) => LastTalkSync::Changed(last),
+                    Err(_) => LastTalkSync::Unchanged,
+                };
+            }
+        };
+        if next == self.stamp {
+            return LastTalkSync::Unchanged;
+        }
+        if next == LastTalkState::Missing {
+            self.stamp = LastTalkState::Missing;
+            return LastTalkSync::Changed(None);
+        }
+        if let Ok(last) = Folder::at(root.to_path_buf()).last_talk() {
+            self.stamp = next;
+            LastTalkSync::Changed(last)
+        } else {
+            self.stamp = LastTalkState::Unchecked;
+            LastTalkSync::Unchanged
+        }
+    }
+}
+
 struct Actor {
     core: SyncSender<core::Command>,
     self_tx: SyncSender<Command>,
@@ -837,6 +912,7 @@ struct Actor {
     ask_sessions: Arc<SessionModes>,
     projects_kept: bool,
     talk_root: Option<PathBuf>,
+    last_talk: CachedLastTalk,
     store: ProactiveStore,
     scheduler: Scheduler,
     deduper: PushDeduper,
@@ -965,26 +1041,34 @@ impl Actor {
         if !self.projects_kept {
             return;
         }
-        let cfg = self.config.current().clone();
-        for warning in &cfg.warnings {
-            self.troubles.say(format!("talk config: {warning}"));
-        }
+        let brief_at = {
+            let cfg = self.config.current();
+            for warning in &cfg.warnings {
+                self.troubles.say(format!("talk config: {warning}"));
+            }
+            cfg.brief_at
+        };
         self.sync_external_last_talk();
         let now = wall_now(SystemTime::now());
-        if let Some(trigger) = self.scheduler.tick(now, cfg.brief_at) {
+        if let Some(trigger) = self.scheduler.tick(now, brief_at) {
             self.start_brief(trigger);
         }
         self.persist();
         self.troubles.done();
     }
 
-    fn sync_external_last_talk(&mut self) {
-        let root = self.talk_root.clone().or_else(|| folder().ok());
-        if let Some(root) = root
-            && let Ok(last) = Folder::at(root).last_talk()
-        {
-            self.scheduler.sync_last_brief(last);
+    fn sync_external_last_talk(&mut self) -> bool {
+        if self.talk_root.is_none() {
+            self.talk_root = folder().ok();
         }
+        let Some(root) = self.talk_root.as_deref() else {
+            return false;
+        };
+        if let LastTalkSync::Changed(last) = self.last_talk.sync(root) {
+            self.scheduler.sync_last_brief(last);
+            return true;
+        }
+        false
     }
 
     fn start_brief(&mut self, trigger: BriefTrigger) {
@@ -1005,11 +1089,10 @@ impl Actor {
     }
 
     fn persist(&mut self) {
-        let next = StoredProactive {
-            scheduler: self.scheduler.state().clone(),
-            notified_causes: self.deduper.notified().clone(),
-        };
-        if let Err(why) = self.store.save(next) {
+        if let Err(why) = self
+            .store
+            .save(self.scheduler.state(), self.deduper.notified())
+        {
             self.troubles
                 .say(format!("talk proactive state not saved: {why}"));
         }
@@ -1380,5 +1463,115 @@ mod tests {
         let snapshot = read_brief_snapshot_in(dir.path(), false);
         assert_eq!(snapshot.brief, Some(saved.text));
         assert_eq!(snapshot.briefed_at, Some(saved.at));
+    }
+
+    #[test]
+    fn sync_external_last_talk_stats_unchanged_file_and_reloads_on_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let first_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        folder.briefed(first_at).unwrap();
+
+        let (core_tx, _core_rx) = mpsc::sync_channel(4);
+        let (self_tx, _self_rx) = mpsc::sync_channel(4);
+        let (store, warning) = ProactiveStore::open(Some(dir.path()), true);
+        assert_eq!(warning, None);
+        let mut actor = Actor {
+            core: core_tx,
+            self_tx,
+            turn_gate: Arc::new(TurnGate::default()),
+            preparing: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            projects_kept: true,
+            talk_root: Some(dir.path().to_owned()),
+            last_talk: CachedLastTalk::default(),
+            store,
+            scheduler: Scheduler::new(schedule::SchedulerState::default(), first_at),
+            deduper: PushDeduper::default(),
+            transport: Arc::new(NoopTransport),
+            config: CachedConfig::default(),
+            troubles: Troubles::default(),
+        };
+
+        assert!(actor.sync_external_last_talk());
+        assert_eq!(actor.scheduler.state().last_briefed_at, Some(first_at));
+
+        for _ in 0..32 {
+            assert!(!actor.sync_external_last_talk());
+        }
+
+        let second_at = first_at + Duration::from_secs(90);
+        folder.briefed(second_at).unwrap();
+        let file = File::options()
+            .write(true)
+            .open(dir.path().join(LAST_TALK))
+            .unwrap();
+        file.set_modified(second_at).unwrap();
+        drop(file);
+
+        assert!(actor.sync_external_last_talk());
+        assert_eq!(actor.scheduler.state().last_briefed_at, Some(second_at));
+        assert!(!actor.sync_external_last_talk());
+    }
+
+    #[test]
+    fn actor_idle_tick_with_512_causes_skips_reloads_and_re_serialization() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path().to_owned());
+        let started_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        folder.briefed(started_at).unwrap();
+
+        let mut causes = BTreeSet::new();
+        for i in 0..push::CAUSES_MAX {
+            causes.insert(push::CauseKey::Worktree {
+                worktree: format!("/w/lune/feat-{i:03}"),
+                reason: "uncommitted changes".to_owned(),
+            });
+        }
+
+        let (core_tx, _core_rx) = mpsc::sync_channel(4);
+        let (self_tx, _self_rx) = mpsc::sync_channel(4);
+        let (store, warning) = ProactiveStore::open(Some(dir.path()), true);
+        assert_eq!(warning, None);
+        let mut actor = Actor {
+            core: core_tx,
+            self_tx,
+            turn_gate: Arc::new(TurnGate::default()),
+            preparing: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
+            ask_sessions: Arc::new(SessionModes::in_memory()),
+            projects_kept: true,
+            talk_root: Some(dir.path().to_owned()),
+            last_talk: CachedLastTalk::default(),
+            store,
+            scheduler: Scheduler::new(schedule::SchedulerState::default(), started_at),
+            deduper: PushDeduper::from_notified(causes),
+            transport: Arc::new(NoopTransport),
+            config: CachedConfig::default(),
+            troubles: Troubles::default(),
+        };
+
+        actor.tick();
+        let proactive_path = dir.path().join("proactive.json");
+        let initial_meta = fs::metadata(&proactive_path).unwrap();
+
+        for _ in 0..64 {
+            assert!(!actor.sync_external_last_talk());
+            let save = actor
+                .store
+                .save_with_outcome(actor.scheduler.state(), actor.deduper.notified())
+                .unwrap();
+            assert!(!save.serialized);
+            assert!(!save.wrote_disk);
+            actor.tick();
+        }
+
+        let final_meta = fs::metadata(&proactive_path).unwrap();
+        assert_eq!(final_meta.ino(), initial_meta.ino());
+        assert_eq!(actor.deduper.notified().len(), push::CAUSES_MAX);
     }
 }
