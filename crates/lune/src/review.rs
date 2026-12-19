@@ -1985,7 +1985,7 @@ impl ReviewPane {
                     draw_tree(buffer, tree_area, viewer, self.tree_scroll, focused);
                     let separator_x = tree_area.right();
                     if separator_x < area.right() {
-                        let separator_style = Style::new().fg(moonlight::LIFTED);
+                        let separator_style = Style::new().fg(moonlight::RULE);
                         for y in tree_area.top()..tree_area.bottom() {
                             buffer.set_string(separator_x, y, "│", separator_style);
                         }
@@ -4450,6 +4450,11 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         let row1: String = (0..28).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(row1.contains('▾'), "{row1}");
         assert!(row1.contains("+2 -1"), "{row1}");
+        assert_eq!(
+            (buf[(28, 1)].symbol(), buf[(28, 1)].fg),
+            ("│", moonlight::RULE)
+        );
+        moonlight::assert_buffer_contrast(&buf, "review tree and diff");
         let split_row: String = (29..120).map(|x| buf[(x, 3)].symbol()).collect();
         assert!(split_row.contains("10000"), "{split_row}");
 
