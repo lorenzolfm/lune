@@ -5,7 +5,7 @@ import Testing
 
 @testable import Lune
 
-nonisolated private final class FakeTerminalKey: TerminalKey, @unchecked Sendable {
+nonisolated final class FakeTerminalKey: TerminalKey, @unchecked Sendable {
     private let hostName: String
     private let keyValue: String
 
@@ -25,7 +25,7 @@ nonisolated private final class FakeTerminalKey: TerminalKey, @unchecked Sendabl
     override func visitKey() -> String { keyValue }
 }
 
-nonisolated private final class FakeVisits: Visits, @unchecked Sendable {
+nonisolated final class FakeVisits: Visits, @unchecked Sendable {
     private let items: [Visit]
 
     init(items: [Visit] = []) {
