@@ -73,27 +73,27 @@ struct NeedRow: View {
         VStack(alignment: .leading, spacing: 2) {
             AdaptiveRowHeader {
                 Text(need.project)
-                    .font(.headline)
+                    .font(Palette.Typography.rowTitle)
                     .foregroundStyle(Palette.accent)
             } trailing: {
                 if let since = need.since {
                     Text(since, style: .relative)
-                        .font(.caption)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
             }
-            HStack {
+            AdaptiveStack {
                 MachineChip(name: need.machine)
                 Text("need \(need.id)")
             }
-            .font(.caption)
+            .font(Palette.Typography.metadata)
             .foregroundStyle(Palette.mute)
             Text(need.what)
-                .font(.subheadline)
+                .font(Palette.Typography.rowSubtitle)
                 .foregroundStyle(Palette.text)
             Text("Do: \(need.action)")
-                .font(.subheadline)
+                .font(Palette.Typography.rowSubtitle)
                 .foregroundStyle(Palette.mute)
         }
     }
@@ -144,6 +144,7 @@ struct AgentRow: View {
     let askPlace: AskPlace?
     let onOpenTerminal: (TerminalPlace) -> Void
     let onAsk: (AskPlace) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Group {
@@ -189,11 +190,11 @@ struct AgentRow: View {
                     systemImage: agent.waits
                         ? "bubble.left.and.exclamationmark.bubble.right" : "bubble.left"
                 )
-                .font(.headline)
+                .font(Palette.Typography.rowTitle)
             } trailing: {
                 if let since = agent.since {
                     Text(since, style: .relative)
-                        .font(.caption)
+                        .font(Palette.Typography.metadata)
                         .foregroundStyle(Palette.mute)
                         .monospacedDigit()
                 }
@@ -201,12 +202,13 @@ struct AgentRow: View {
             HStack(spacing: 7) {
                 StatusDot(tint: agent.mark.tint, status: agent.mark.words)
                     .accessibilityHidden(agent.mark.words == agent.status.words)
-                Text(agent.status.words).lineLimit(2)
+                Text(agent.status.words)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                 if agent.mark.isNews { NewDot() }
             }
-            .font(.subheadline)
+            .font(Palette.Typography.rowSubtitle)
             .foregroundStyle(Palette.status(waits: agent.waits))
-            HStack {
+            AdaptiveStack {
                 if showProject { MachineChip(name: agent.machine) }
                 if let placed = agent.placed {
                     Text(
@@ -215,7 +217,7 @@ struct AgentRow: View {
                             : placed.worktreeName)
                 }
             }
-            .font(.caption)
+            .font(Palette.Typography.metadata)
             .foregroundStyle(Palette.mute)
         }
     }

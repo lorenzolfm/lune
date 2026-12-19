@@ -1,8 +1,4 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use lune_domain::flows::{
@@ -15,7 +11,8 @@ use lune_domain::flows::{
 use serde::Deserialize;
 use toml::Value;
 
-const CONFIG_BYTES_MAX: usize = 1024 * 1024;
+pub use crate::config_file::ConfigStamp;
+use crate::config_file::{OwnerPolicy, read_config_file_with_stamp};
 
 const FLOWS_DEFINED_MAX: usize = 64;
 
@@ -27,7 +24,6 @@ const RUNNING_FLOWS_KEYS: [&str; 2] = ["machine_max", "project_max"];
 
 const REVIEW_KEYS: [&str; 2] = ["skills", "voice_skill"];
 
-const _: () = assert!(CONFIG_BYTES_MAX > 0);
 const _: () = assert!(FLOWS_DEFINED_MAX > 0);
 const _: () = assert!(FLOWS_TABLE_ENTRIES_MAX >= FLOWS_DEFINED_MAX);
 const _: () = assert!(CONFIG_WARNINGS_MAX > 0);
@@ -126,43 +122,7 @@ impl LoadedFlows {
 
 #[must_use]
 pub fn config_path() -> Option<PathBuf> {
-    let set = |name: &str| {
-        env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|value| value.is_absolute())
-    };
-    set("XDG_CONFIG_HOME")
-        .map(|dir| dir.join("lune").join("config.toml"))
-        .or_else(|| set("HOME").map(|home| home.join(".config").join("lune").join("config.toml")))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConfigStamp {
-    dev: u64,
-    ino: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-    len: u64,
-    mode: u32,
-    uid: u32,
-}
-
-impl ConfigStamp {
-    fn from_metadata(meta: &fs::Metadata) -> ConfigStamp {
-        ConfigStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-            len: meta.len(),
-            mode: meta.mode(),
-            uid: meta.uid(),
-        }
-    }
+    crate::config_file::config_path()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,8 +133,7 @@ pub struct StampedConfig {
 
 #[must_use]
 pub fn stamp_of(path: &Path) -> Option<ConfigStamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(ConfigStamp::from_metadata(&meta))
+    crate::config_file::stamp_of(path)
 }
 
 #[must_use]
@@ -198,36 +157,28 @@ pub fn load_from(path: &Path) -> LoadedFlows {
     load_from_with_stamp(path).loaded
 }
 
-enum ReadConfig {
-    Found {
-        content: String,
-        stamp: ConfigStamp,
-    },
-    Missing,
-    Failed {
-        why: String,
-        stamp: Option<ConfigStamp>,
-    },
-}
-
 #[must_use]
 pub fn load_from_with_stamp(path: &Path) -> StampedConfig {
-    match read_config_file(path) {
-        ReadConfig::Found { content, stamp } => StampedConfig {
-            loaded: parse_flows_toml(&content),
-            stamp: Some(stamp),
+    match read_config_file_with_stamp(path, OwnerPolicy::CurrentUserOnly) {
+        Ok(Some(read)) => StampedConfig {
+            loaded: parse_flows_toml(&read.content),
+            stamp: Some(read.stamp),
         },
-        ReadConfig::Missing => StampedConfig {
+        Ok(None) => StampedConfig {
             loaded: LoadedFlows::default(),
             stamp: None,
         },
-        ReadConfig::Failed { why, stamp } => StampedConfig {
+        Err(failed) => StampedConfig {
             loaded: LoadedFlows {
                 slots: LoadedSlots::Fallback,
-                warnings: vec![format!("{}: {why}", path.display())],
+                warnings: vec![format!(
+                    "{}: {}",
+                    path.display(),
+                    failed.error.format_reason()
+                )],
                 ..LoadedFlows::default()
             },
-            stamp,
+            stamp: failed.stamp,
         },
     }
 }
@@ -600,72 +551,10 @@ fn read_bool(
         .ok_or_else(|| format!("{key} must be a boolean"))
 }
 
-fn read_config_file(path: &Path) -> ReadConfig {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return ReadConfig::Missing,
-        Err(error) => {
-            return ReadConfig::Failed {
-                why: format!("could not open: {error}"),
-                stamp: stamp_of(path),
-            };
-        }
-    };
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(error) => {
-            return ReadConfig::Failed {
-                why: format!("could not stat: {error}"),
-                stamp: None,
-            };
-        }
-    };
-    let stamp = ConfigStamp::from_metadata(&meta);
-    if !meta.file_type().is_file() {
-        return ReadConfig::Failed {
-            why: "config path is not a regular file".to_owned(),
-            stamp: Some(stamp),
-        };
-    }
-    let our_uid = rustix::process::getuid().as_raw();
-    if meta.uid() != our_uid {
-        return ReadConfig::Failed {
-            why: "config file is not owned by the current user".to_owned(),
-            stamp: Some(stamp),
-        };
-    }
-    if meta.mode() & 0o022 != 0 {
-        return ReadConfig::Failed {
-            why: "config file must not be group- or world-writable".to_owned(),
-            stamp: Some(stamp),
-        };
-    }
-    let limit = u64::try_from(CONFIG_BYTES_MAX).expect("usize fits u64");
-    let mut bytes = Vec::new();
-    if let Err(error) = file.take(limit + 1).read_to_end(&mut bytes) {
-        return ReadConfig::Failed {
-            why: format!("could not read: {error}"),
-            stamp: Some(stamp),
-        };
-    }
-    if bytes.len() > CONFIG_BYTES_MAX {
-        return ReadConfig::Failed {
-            why: format!("exceeds {CONFIG_BYTES_MAX} bytes"),
-            stamp: Some(stamp),
-        };
-    }
-    assert!(bytes.len() <= CONFIG_BYTES_MAX);
-    match String::from_utf8(bytes) {
-        Ok(content) => ReadConfig::Found { content, stamp },
-        Err(error) => ReadConfig::Failed {
-            why: format!("not valid UTF-8: {error}"),
-            stamp: Some(stamp),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

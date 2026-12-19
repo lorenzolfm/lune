@@ -639,6 +639,64 @@ let
       }
   '';
 
+  workflowCacheWritesAuditJq = pkgs.writeText "ci-cache-workflows-audit.jq" ''
+    def strip_expr:
+      (. // "")
+      | tostring
+      | gsub("^[[:space:]]+|[[:space:]]+$"; "")
+      | if startswith("''${{") and endswith("}}") then
+          .[3:-2] | gsub("^[[:space:]]+|[[:space:]]+$"; "")
+        else
+          .
+        end;
+
+    def has_main_guard:
+      strip_expr
+      | if contains("||") or contains("''${{") or contains("}}") then
+          false
+        else
+          split("&&") as $terms
+          | any(
+              range($terms | length) as $i
+              | ($terms[$i] | test("^[[:space:]]*github\\.ref[[:space:]]*==[[:space:]]*'refs/heads/main'[[:space:]]*$"))
+                and ($terms[:$i] | join("") | (split("(") | length) == (split(")") | length));
+              .
+            )
+        end;
+
+    def cache_to_uses_gha:
+      (.with."cache-to" // "")
+      | (if type == "array" then join("\n") else tostring end)
+      | test("(^|[^[:alnum:]_-])type=gha([^[:alnum:]_-]|$)");
+
+    [
+      (.jobs // {}) | to_entries[]
+      | .key as $job
+      | .value as $config
+      | ($config.if | has_main_guard) as $job_guarded
+      | (($config.steps // []) | to_entries[])
+      | .key as $step_idx
+      | .value as $step
+      | ($step.name // "step-\($step_idx)") as $step_name
+      | ($step.uses // "") as $uses
+      | ($job_guarded or ($step.if | has_main_guard)) as $guarded
+      | (
+          if ($uses | startswith("docker/build-push-action@")) and ($step | cache_to_uses_gha) and ($guarded | not) then
+            ["\($path): \($job) / \($step_name): docker/build-push-action cache-to type=gha must require github.ref == 'refs/heads/main'"]
+          else
+            []
+          end
+        )
+        + (
+          if $path != $ciPath and ($uses | test("^actions/cache(@|/save@)")) and ($guarded | not) then
+            ["\($path): \($job) / \($step_name): GitHub Actions cache write must require github.ref == 'refs/heads/main'"]
+          else
+            []
+          end
+        )
+    ] | flatten
+  '';
+
   check =
     pkgs.runCommand "lune-ci-cache"
       {
@@ -659,12 +717,32 @@ let
             audit_workflow() {
               jq -c --argjson groupsBySystem ${lib.escapeShellArg groupsBySystemJson} --argjson sharedGroups ${lib.escapeShellArg sharedGroupsJson} -f ${workflowAuditJq}
             }
+            audit_workflow_cache_writes() {
+              jq -c --arg path "$1" --arg ciPath ${lib.escapeShellArg ciPath} -f ${workflowCacheWritesAuditJq}
+            }
             audit="$(audit_workflow <<<"$ci_json")"
             error_count="$(jq -r '.errors | length' <<<"$audit")"
             if (( error_count > 0 )); then
               jq -r '.errors[]' <<<"$audit" >&2
               exit 1
             fi
+
+            shopt -s nullglob
+            workflow_files=(${lib.escapeShellArg "${root}/.github/workflows"}/*.yml ${lib.escapeShellArg "${root}/.github/workflows"}/*.yaml)
+            if (( ''${#workflow_files[@]} == 0 )); then
+              echo ".github/workflows: no workflow files found" >&2
+              exit 1
+            fi
+            for workflow_file in "''${workflow_files[@]}"; do
+              rel_path=".github/workflows/$(basename "$workflow_file")"
+              wf_json="$(remarshal -if yaml -of json "$workflow_file")"
+              wf_errors="$(audit_workflow_cache_writes "$rel_path" <<<"$wf_json")"
+              wf_error_count="$(jq -r 'length' <<<"$wf_errors")"
+              if (( wf_error_count > 0 )); then
+                jq -r '.[]' <<<"$wf_errors" >&2
+                exit 1
+              fi
+            done
 
             invalid_writes="$(jq '
               (.jobs.ios.steps[] | select(.id == "export-caches").if) += " || true"
@@ -678,6 +756,70 @@ let
               any(.errors[]; contains("save step if must guard on steps.export-caches.outputs.save_inputs")) and
               any(.errors[]; endswith("restore prefix must match the cache group, version and system"))
             ' <<<"$invalid_writes" >/dev/null
+
+            site_json="$(remarshal -if yaml -of json ${lib.escapeShellArg "${root}/.github/workflows/site.yml"})"
+            invalid_site_writes="$(jq '
+              (.jobs.validate.steps[] | select((.uses // "") | startswith("docker/build-push-action@")).with."cache-to") = "type=gha,mode=max"
+            ' <<<"$site_json" | audit_workflow_cache_writes ".github/workflows/site.yml")"
+            jq -e '
+              any(.[]; endswith("docker/build-push-action cache-to type=gha must require github.ref == \u0027refs/heads/main\u0027"))
+            ' <<<"$invalid_site_writes" >/dev/null
+
+            invalid_other_writes="$(audit_workflow_cache_writes ".github/workflows/other.yml" <<'JSON'
+            {"jobs":{"check":{"steps":[{"name":"Save cache","uses":"actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v1","path":"tmp"}},{"name":"Combined cache","uses":"actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9","with":{"key":"other-v2","path":"tmp2"}}]}}}
+            JSON
+            )"
+            jq -e '
+              length == 2 and
+              any(.[]; contains("check / Save cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027")) and
+              any(.[]; contains("check / Combined cache") and endswith("GitHub Actions cache write must require github.ref == \u0027refs/heads/main\u0027"))
+            ' <<<"$invalid_other_writes" >/dev/null
+
+            docker_cache_errors() {
+              jq -cn --arg if "$1" --arg cacheTo "$2" '
+                {jobs: {build: {steps: [{name: "Build", if: $if, uses: "docker/build-push-action@v7", with: {"cache-to": $cacheTo}}]}}}
+              ' | audit_workflow_cache_writes ".github/workflows/other.yml" | jq -r 'length'
+            }
+            main_ref="github.ref == 'refs/heads/main'"
+            gha_cache="type=gha,mode=max"
+            for guard in \
+              "$main_ref" \
+              "\''${{ $main_ref }}" \
+              "always() && $main_ref" \
+              "$main_ref && (github.actor == 'a')"
+            do
+              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 0 ]]; then
+                echo "cache write audit rejected a main guard: $guard" >&2
+                exit 1
+              fi
+            done
+            for guard in \
+              "" \
+              "github.ref != 'refs/heads/main'" \
+              "$main_ref || always()" \
+              "!(always() && $main_ref && success())" \
+              "\''${{ always() }} && $main_ref" \
+              "\''${{ always() }} && $main_ref && \''${{ success() }}"
+            do
+              if [[ "$(docker_cache_errors "$guard" "$gha_cache")" != 1 ]]; then
+                echo "cache write audit accepted a condition that admits other refs: $guard" >&2
+                exit 1
+              fi
+            done
+            for cache_to in \
+              "mode=max,type=gha" \
+              '"type=gha",mode=max' \
+              "\''${{ github.event_name == 'pull_request' && 'type=gha,mode=max' || ''' }}"
+            do
+              if [[ "$(docker_cache_errors "" "$cache_to")" != 1 ]]; then
+                echo "cache write audit missed an unguarded cache-to: $cache_to" >&2
+                exit 1
+              fi
+            done
+            if [[ "$(docker_cache_errors "" "type=registry,ref=ghcr.io/a/b:cache")" != 0 ]]; then
+              echo "cache write audit rejected a registry cache-to" >&2
+              exit 1
+            fi
 
             mapfile -t hash_patterns < <(jq -r '.hash_patterns[]' <<<"$audit")
             if (( ''${#hash_patterns[@]} == 0 )); then

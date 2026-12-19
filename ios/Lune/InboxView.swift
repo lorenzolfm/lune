@@ -111,10 +111,11 @@ private struct InboxList: View {
             if !away.isEmpty {
                 Section {
                     ForEach(away, id: \.name) { machine in
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: Palette.Spacing.rowStack) {
                             Label(machine.name, systemImage: "wifi.exclamationmark")
+                                .font(Palette.Typography.rowTitle)
                             ReachWords(reached: machine.reached, via: machine.at.via)
-                                .font(.subheadline)
+                                .font(Palette.Typography.rowSubtitle)
                         }
                     }
                 }

@@ -1,14 +1,18 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{self, DirBuilder, File, TryLockError};
-use std::io::{self, ErrorKind};
+use std::fs::{File, TryLockError};
+#[cfg(target_os = "macos")]
+use std::io;
+use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub const SOCKET: &str = "luned.sock";
+use lune_protocol::folder::Claimant;
+pub use lune_protocol::folder::{ANOTHER_RUNS, Refusal};
 
-pub const LOCK: &str = "luned.lock";
+pub const SOCKET: &str = Claimant::Luned.socket();
+
+pub const LOCK: &str = Claimant::Luned.lock();
 
 pub const LOG: &str = "luned.log";
 
@@ -140,33 +144,6 @@ pub(crate) fn user_temp() -> Result<OsString, io::Error> {
     Ok(OsStr::from_bytes(root).to_owned())
 }
 
-pub const ANOTHER_RUNS: u8 = 3;
-
-#[derive(Debug)]
-pub enum Refusal {
-    NotYours(PathBuf),
-    Open(PathBuf),
-    Running(PathBuf),
-    Io(PathBuf, io::Error),
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Refusal::NotYours(folder) => {
-                write!(f, "{} is not a folder of yours alone", folder.display())
-            }
-            Refusal::Open(folder) => write!(f, "{} is open to other users", folder.display()),
-            Refusal::Running(folder) => {
-                write!(f, "another luned already runs in {}", folder.display())
-            }
-            Refusal::Io(path, error) => write!(f, "{}: {error}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for Refusal {}
-
 #[derive(Clone, Debug)]
 pub struct Folder(PathBuf);
 
@@ -183,7 +160,8 @@ impl Folder {
 }
 
 pub fn open(path: &Path) -> Result<Option<Folder>, Refusal> {
-    match check(path) {
+    let uid = rustix::process::getuid().as_raw();
+    match lune_protocol::folder::check(path, uid) {
         Ok(real) => Ok(Some(Folder(real))),
         Err(Refusal::Io(_, error)) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(refusal) => Err(refusal),
@@ -191,12 +169,8 @@ pub fn open(path: &Path) -> Result<Option<Folder>, Refusal> {
 }
 
 pub fn make(path: &Path) -> Result<Folder, Refusal> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(Refusal::Io(path.to_owned(), error)),
-    }
-    Ok(Folder(check(path)?))
+    let uid = rustix::process::getuid().as_raw();
+    lune_protocol::folder::make(path, uid).map(Folder)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,39 +194,10 @@ pub fn claimed(folder: &Folder) -> Result<Claimed, Refusal> {
     }
 }
 
-fn check(folder: &Path) -> Result<PathBuf, Refusal> {
-    let found = fs::symlink_metadata(folder);
-    let found = found.map_err(|error| Refusal::Io(folder.to_owned(), error))?;
-    if !found.is_dir() {
-        return Err(Refusal::NotYours(folder.to_owned()));
-    }
-    let uid = rustix::process::getuid().as_raw();
-    if found.uid() != uid {
-        return Err(Refusal::NotYours(folder.to_owned()));
-    }
-    if found.mode() & 0o077 != 0 {
-        return Err(Refusal::Open(folder.to_owned()));
-    }
-    let real = fs::canonicalize(folder).map_err(|error| Refusal::Io(folder.to_owned(), error))?;
-    let checked = fs::symlink_metadata(&real).map_err(|error| Refusal::Io(real.clone(), error))?;
-    if !checked.is_dir()
-        || checked.dev() != found.dev()
-        || checked.ino() != found.ino()
-        || checked.uid() != uid
-        || checked.mode() & 0o077 != 0
-    {
-        return Err(Refusal::NotYours(folder.to_owned()));
-    }
-    assert!(
-        real.is_absolute(),
-        "a checked folder is absolute: {}",
-        real.display()
-    );
-    Ok(real)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

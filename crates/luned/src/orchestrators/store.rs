@@ -6,21 +6,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lune_domain::agent::Harness;
 use lune_domain::projects::{VIEWS_MAX, ViewId};
 use rustix::fs::{FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
+use crate::sleep::store::DiskHarness;
 use crate::state;
 
 const FILE_NAME: &str = "orchestrators.json";
 
-const STORE_VERSION: u32 = 1;
+const STORE_VERSION: u32 = 2;
+
+const STORE_VERSION_MIN: u32 = 1;
 
 const STORE_BYTES_MAX: usize = 512 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const _: () = assert!(STORE_BYTES_MAX > 0);
+const _: () = assert!(STORE_VERSION_MIN <= STORE_VERSION);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BriefState {
@@ -42,6 +47,8 @@ impl BriefState {
 pub struct StoredOrchestrator {
     pub pacing: bool,
     pub brief: BriefState,
+    pub harness: Option<Harness>,
+    pub end_noted_at: Option<SystemTime>,
 }
 
 impl Default for StoredOrchestrator {
@@ -49,6 +56,8 @@ impl Default for StoredOrchestrator {
         StoredOrchestrator {
             pacing: true,
             brief: BriefState::Pending,
+            harness: None,
+            end_noted_at: None,
         }
     }
 }
@@ -67,6 +76,10 @@ struct DiskEntry {
     brief_sent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_pass_millis: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<DiskHarness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_noted_millis: Option<u64>,
 }
 
 enum StoreBacking {
@@ -183,21 +196,21 @@ fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, Str
         let (brief_sent, last_pass_millis) = match entry.brief {
             BriefState::Pending => (false, None),
             BriefState::Sent { last_pass } => {
-                let dur = last_pass.duration_since(UNIX_EPOCH).map_err(|_| {
-                    format!("orchestrator view {view} last_pass is before UNIX_EPOCH")
-                })?;
-                let millis = u64::try_from(dur.as_millis()).map_err(|_| {
-                    format!("orchestrator view {view} last_pass exceeds u64 millis")
-                })?;
-                (true, Some(millis))
+                (true, Some(to_millis(view, "last_pass", last_pass)?))
             }
         };
+        let end_noted_millis = entry
+            .end_noted_at
+            .map(|at| to_millis(view, "end_noted_at", at))
+            .transpose()?;
         views.insert(
             view.to_string(),
             DiskEntry {
                 pacing: entry.pacing,
                 brief_sent,
                 last_pass_millis,
+                harness: entry.harness.map(DiskHarness::from),
+                end_noted_millis,
             },
         );
     }
@@ -214,6 +227,14 @@ fn encode(entries: &BTreeMap<ViewId, StoredOrchestrator>) -> Result<Vec<u8>, Str
     }
     assert!(bytes.len() <= STORE_BYTES_MAX);
     Ok(bytes)
+}
+
+fn to_millis(view: ViewId, what: &str, at: SystemTime) -> Result<u64, String> {
+    let since = at
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| format!("orchestrator view {view} {what} is before UNIX_EPOCH"))?;
+    u64::try_from(since.as_millis())
+        .map_err(|_| format!("orchestrator view {view} {what} exceeds u64 millis"))
 }
 
 type LoadedEntries = (BTreeMap<ViewId, StoredOrchestrator>, Option<Vec<u8>>);
@@ -256,9 +277,9 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
     assert!(bytes.len() <= STORE_BYTES_MAX);
     let parsed: DiskFile =
         serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    if parsed.version != STORE_VERSION {
+    if !(STORE_VERSION_MIN..=STORE_VERSION).contains(&parsed.version) {
         return Err(format!(
-            "{} has version {}, expected {STORE_VERSION}",
+            "{} has version {}, expected {STORE_VERSION_MIN} to {STORE_VERSION}",
             path.display(),
             parsed.version
         ));
@@ -274,19 +295,21 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
         let view: ViewId = raw_id
             .parse()
             .map_err(|why| format!("{}: view {raw_id:?}: {why}", path.display()))?;
+        let at = |what: &str, millis: u64| {
+            UNIX_EPOCH
+                .checked_add(Duration::from_millis(millis))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: view {raw_id:?}: {what} {millis} overflows SystemTime",
+                        path.display()
+                    )
+                })
+        };
         let brief = match (entry.brief_sent, entry.last_pass_millis) {
             (false, None) => BriefState::Pending,
-            (true, Some(millis)) => {
-                let last_pass = UNIX_EPOCH
-                    .checked_add(Duration::from_millis(millis))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: view {raw_id:?}: last_pass_millis {millis} overflows SystemTime",
-                            path.display()
-                        )
-                    })?;
-                BriefState::Sent { last_pass }
-            }
+            (true, Some(millis)) => BriefState::Sent {
+                last_pass: at("last_pass_millis", millis)?,
+            },
             (false, Some(_)) => {
                 return Err(format!(
                     "{}: view {raw_id:?} has last_pass_millis without brief_sent",
@@ -305,6 +328,11 @@ fn load_file(path: &Path) -> Result<LoadedEntries, String> {
             StoredOrchestrator {
                 pacing: entry.pacing,
                 brief,
+                harness: entry.harness.map(Harness::from),
+                end_noted_at: entry
+                    .end_noted_millis
+                    .map(|millis| at("end_noted_millis", millis))
+                    .transpose()?,
             },
         );
     }
@@ -360,6 +388,8 @@ mod tests {
             StoredOrchestrator {
                 pacing: false,
                 brief: BriefState::Sent { last_pass: at },
+                harness: Some(Harness::Antigravity),
+                end_noted_at: Some(at + Duration::from_secs(9)),
             },
         );
         store.save(entries.clone()).unwrap();
@@ -370,10 +400,33 @@ mod tests {
     }
 
     #[test]
+    fn a_store_of_the_first_version_loads_with_no_end_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestrators.json");
+        let first = r#"{"version": 1, "views": {"000000000000002a": {"pacing": true, "brief_sent": true, "last_pass_millis": 1000}}}"#;
+        fs::write(&path, first).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (store, warning) = OrchestratorStore::open_at(path);
+        assert_eq!(warning, None);
+        let last_pass = UNIX_EPOCH + Duration::from_secs(1);
+        let expected = StoredOrchestrator {
+            pacing: true,
+            brief: BriefState::Sent { last_pass },
+            harness: None,
+            end_noted_at: None,
+        };
+        assert_eq!(
+            store.entries(),
+            &BTreeMap::from([(ViewId::of(42).unwrap(), expected)])
+        );
+    }
+
+    #[test]
     fn unreadable_or_newer_version_store_is_not_overwritten_on_save() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orchestrators.json");
-        let future = r#"{"version": 2, "views": {}}"#;
+        let future = r#"{"version": 3, "views": {}}"#;
         fs::write(&path, future).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 

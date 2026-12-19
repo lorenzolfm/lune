@@ -34,10 +34,10 @@ struct StatusPill: View {
         let tint = Palette.hue(hue)
         let foreground = hue == .mute ? Palette.text : tint
         let pill = Text(text)
-            .font(.caption.weight(.semibold))
+            .font(Palette.Typography.badge)
             .textCase(nil)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.horizontal, Palette.Spacing.chipHorizontal)
+            .padding(.vertical, Palette.Spacing.chipVertical)
             .foregroundStyle(foreground)
             .background(tint.opacity(0.16), in: Capsule())
         if monospacedDigit {
@@ -53,7 +53,7 @@ struct FlowBadge: View {
     @ScaledMetric(relativeTo: .caption) private var iconSize: CGFloat = 14
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+        HStack(alignment: .firstTextBaseline, spacing: Palette.Spacing.detailStack) {
             if let harness = flow.harness {
                 Image("harness-\(harness.program)")
                     .resizable()
