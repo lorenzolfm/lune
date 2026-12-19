@@ -77,7 +77,7 @@ use crate::brief::{self, Asking, BriefId, Briefing, ReadAloud, Written};
 use crate::browser::Browser;
 use crate::cadence::Cadence;
 use crate::checks;
-use crate::clipboard;
+use crate::clipboard::Copier;
 use crate::clock::Moment;
 use crate::close::Act;
 use crate::copied::{self, Clip, Copies, Excerpt};
@@ -3442,6 +3442,7 @@ struct Runner {
     renamers: Renamers,
     changes: Vec<Job>,
     browser: Browser,
+    copier: Copier,
     brief: Option<(BriefId, Asking)>,
     asks: HashMap<ask::TurnId, Asking>,
     issue_draft: Option<(IssueId, issue::DraftId, Asking)>,
@@ -3474,6 +3475,7 @@ impl Runner {
             renamers: Renamers::default(),
             changes: Vec::new(),
             browser: Browser::default(),
+            copier: Copier::default(),
             brief: None,
             asks: HashMap::new(),
             issue_draft: None,
@@ -3624,12 +3626,9 @@ impl Runner {
             }
             Effect::CopyClipboard(text) => {
                 if !desktop::elsewhere() {
-                    match jobs::try_slot() {
-                        Ok(slot) => {
-                            self.keep_change(slot.run(move || {
-                                clipboard::copy(&text);
-                            }));
-                        }
+                    match self.copier.copy(text) {
+                        Ok(Some(copying)) => self.keep_change(copying),
+                        Ok(None) => {}
                         Err(busy) => {
                             log::say(&format!("clipboard: skipped native copy: {busy}"));
                         }
