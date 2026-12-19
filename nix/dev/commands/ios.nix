@@ -65,6 +65,10 @@ let
   toolchainFor = targets: toolchain.override { inherit targets; };
   xcode = import ../../ios.nix { inherit pkgs; };
   swift = import ../../swift.nix { inherit pkgs; };
+  iosChanged = import ../../ios-changed.nix {
+    inherit pkgs;
+    iosInputs = import ../../ios-inputs.nix { root = ../../..; };
+  };
   noXcode = label: ''
     printf '%s: the app is built with Xcode, which only a Mac has\n' ${lib.escapeShellArg label} >&2
     exit 2
@@ -110,7 +114,7 @@ let
       xcodebuild -create-xcframework -library "$library" -headers "$out/headers" \
         -output "$out/LunePhone.xcframework" >/dev/null
 
-      xcodegen generate --quiet --spec ios/project.yml
+      USER="''${USER:-$(id -un)}" xcodegen generate --quiet --spec ios/project.yml
 
       xcodebuild_args=(${lib.concatStringsSep " " p.xcodebuildArgs})
       xcodebuild-logged ${lib.escapeShellArg mode} build -project ios/Lune.xcodeproj -scheme Lune \
@@ -246,7 +250,13 @@ in
   '';
   build = {
     name = "ios-build";
-    tools = lib.optionals onMac ([ (toolchainFor [ platforms.simulator.target ]) ] ++ buildKit);
+    tools = lib.optionals onMac (
+      [
+        (toolchainFor [ platforms.simulator.target ])
+        iosChanged.command
+      ]
+      ++ buildKit
+    );
     text = ''
       if [ "$#" -ne 0 ]; then
         echo "usage: dev-ios-build" >&2
@@ -255,6 +265,15 @@ in
       ${
         if onMac then
           ''
+            base="''${GARIMPO_BASE_SHA:-}"
+            if [ -n "$base" ]; then
+              changed="$(ios-inputs-changed "$base")"
+              if [ -z "$changed" ]; then
+                echo "dev-ios-build: nothing the app is built from changed since $base, so there is nothing to build" >&2
+                exit 0
+              fi
+              printf 'dev-ios-build: changed since %s:\n%s\n' "$base" "$changed" >&2
+            fi
             require-xcode
             ${buildApp {
               label = "dev-ios-build";

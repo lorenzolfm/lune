@@ -120,9 +120,7 @@ let
       shift
       mkdir -p ios/build/logs
       flags=(--disable-logging)
-      if [ "''${GITHUB_ACTIONS:-}" = true ]; then
-        flags+=(--renderer github-actions)
-      elif [ ! -t 1 ] || [ -n "''${NO_COLOR:-}" ]; then
+      if [ ! -t 1 ] || [ -n "''${NO_COLOR:-}" ]; then
         flags+=(--disable-colored-output)
       fi
       status=0
@@ -149,7 +147,6 @@ let
 in
 {
   inherit
-    xcodeVersion
     xcodeRequirement
     buildTools
     runTools

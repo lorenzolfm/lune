@@ -20,7 +20,7 @@ pkgs.writeShellApplication {
           printf '%s\0' "$path"
         fi
       done |
-      xargs -0 -r actionlint -config-file .github/actionlint.yaml -shellcheck shellcheck
+      xargs -0 -r actionlint -shellcheck shellcheck
 
     platform="$(yq eval '.jobs.container.env.TRIVY_PLATFORM // ""' .github/workflows/advisories.yml)"
     extract_step="$(yq eval '.jobs.container.steps[] | select(.name == "Extract pinned base image from site/Dockerfile") | .run // ""' .github/workflows/advisories.yml)"

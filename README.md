@@ -365,21 +365,22 @@ commands, and is the best tour of what they do.
 
 ## Develop
 
-Garimpo runs the `x86_64-linux` pull request checks (`garimpo / all`), and
-GitHub Actions (`.github/workflows/ci.yml`) runs the `daemon` checks on
-`ubuntu-24.04-arm` (`aarch64-linux`) and `macos-latest` (`aarch64-darwin`),
-plus the `ios` simulator build on `xcode-27` when iOS inputs change on
-in-repository pull requests, summarized by `platforms`. For a contribution
-from a fork, a maintainer needs to review the changes, push them to a branch
-in this repository, and open a pull request from that branch so Garimpo and
-the `ios` job can run. Draft pull requests skip the platform jobs and report
-`platforms (draft)` instead of `platforms` until marked ready for review;
-marking a draft ready triggers the GitHub Actions run automatically, while for
-Garimpo, if `garimpo / all` is missing after marking ready, push another commit
-or close and reopen the pull request. Docs-only pull requests skip `daemon` and
-`ios` and pass `platforms` immediately. Merging to `main` requires passing
-`garimpo / all` and `platforms`. Pushes to `main` also run the full lint suite
-and build the release packages.
+Garimpo runs lune's checks, as [`ci.toml`](ci.toml) sets them up. Every
+ready-for-review pull request runs the `x86_64-linux` ones, and merging to
+`main` requires `garimpo / all`. Pushes to `main` run them again, plus two steps
+on a Mac that takes work only while it is idle: `macos` builds and tests the
+daemon for `aarch64-darwin`, and `ios` builds the simulator app when something
+it is built from changed. No CI runs the `aarch64-linux` tests.
+
+GitHub Actions (`.github/workflows/ci.yml`) builds, checksums and attests the
+release packages for all three systems on every push to `main` that changes more
+than docs. It runs alongside Garimpo, so a release can be attested before the
+Mac has tested its commit.
+
+Garimpo doesn't run pull requests from forks: a maintainer needs to review the
+changes, push them to a branch in this repository, and open a pull request from
+that branch. It doesn't run drafts either. If `garimpo / all` is missing after
+marking a draft ready, push another commit or close and reopen the pull request.
 
 ```sh
 nix develop          # the pinned toolchain, `dev`, and automatic pre-commit hooks
@@ -390,7 +391,7 @@ dev test             # the tests, on nextest
 dev clippy && dev lint
 nix build .#checks.<system>.luned  # build and test the daemon for your platform
 dev ios              # build the iOS simulator app on macOS
-dev ci               # check both `garimpo / all` and the GitHub Actions PR run
+dev ci               # check `garimpo / all`, and the release build on main
 ```
 
 Entering `nix develop` (or `direnv` via `.envrc`) runs `dev hooks install`, setting
