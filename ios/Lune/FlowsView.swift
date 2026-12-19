@@ -85,7 +85,7 @@ struct FlowsView: View {
                         } header: {
                             InboxSectionHeader(
                                 title: group.rawValue, count: rows.count,
-                                tint: group == .needsYou ? Palette.accent : Palette.mute)
+                                hue: group == .needsYou ? .accent : .mute)
                         }
                     }
                 }
@@ -143,7 +143,7 @@ private struct FlowRow: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             ForEach(swipeControls, id: \.self) { control in
                 Button(control.title, systemImage: control.systemImage) { perform(control) }
-                    .tint(control == .takeOver ? Palette.blue : Palette.accent)
+                    .tint(control == .takeOver ? Palette.fillBlue : Palette.fillAccent)
                     .disabled(busy)
             }
         }

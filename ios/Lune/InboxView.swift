@@ -103,7 +103,7 @@ private struct InboxList: View {
                         NeedRow(need: need, failed: $failed)
                     }
                 } header: {
-                    InboxSectionHeader(title: "Needs you", count: needs.count, tint: Palette.accent)
+                    InboxSectionHeader(title: "Needs you", count: needs.count, hue: .accent)
                 }
             }
             Section {
@@ -136,7 +136,7 @@ private struct InboxList: View {
                 InboxSectionHeader(
                     title: "Waiting",
                     count: waiting.count,
-                    tint: waiting.isEmpty ? Palette.mute : Palette.accent
+                    hue: waiting.isEmpty ? .mute : .accent
                 )
             }
             ProjectSections(agents: others) { agent in
