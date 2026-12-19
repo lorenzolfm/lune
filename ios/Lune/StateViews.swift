@@ -3,15 +3,18 @@ import SwiftUI
 struct ErrorNotice: View {
     let message: String
     let retry: (() -> Void)?
+    let retryEnabled: Bool
     let dismiss: (() -> Void)?
 
     init(
         _ message: String,
         retry: (() -> Void)? = nil,
+        retryEnabled: Bool = true,
         dismiss: (() -> Void)? = nil
     ) {
         self.message = message
         self.retry = retry
+        self.retryEnabled = retryEnabled
         self.dismiss = dismiss
     }
 
@@ -27,10 +30,11 @@ struct ErrorNotice: View {
                         Button(action: retry) {
                             Label("Retry", systemImage: "arrow.clockwise")
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Palette.accent)
+                                .foregroundStyle(retryEnabled ? Palette.accent : Palette.mute)
                                 .touchTarget()
                         }
                         .buttonStyle(.borderless)
+                        .disabled(!retryEnabled)
                     }
                     if let dismiss {
                         Button(action: dismiss) {
