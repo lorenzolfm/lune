@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_diff::viewer::{
-    CommentAnchor, CommentBuffer, InlineComment, LOCAL_COMMENT_BODY_BYTES_MAX,
+    CommentAnchor, CommentBuffer, InlineComment, LOCAL_COMMENT_BODY_BYTES_MAX, LOCAL_COMMENTS_MAX,
 };
 use lune_domain::flows::GitOid;
 use lune_domain::reviews::{
@@ -319,6 +319,18 @@ fn sanitize_draft_input(raw: &str, bytes_budget: usize, scan_bytes_max: usize) -
     (out, truncated)
 }
 
+pub const COMMENT_DELETED_NOTICE: &str = "comment deleted — press u to undo";
+pub const COMMENT_RESTORED_NOTICE: &str = "comment restored";
+pub const WORKTREE_COMMENTS_LIMIT_NOTICE: &str =
+    "Worktree limit reached. Send or delete notes in another worktree first.";
+
+#[must_use]
+pub fn comment_buffer_full_notice() -> String {
+    format!(
+        "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or d to delete"
+    )
+}
+
 #[derive(Debug)]
 pub enum CommentDialog {
     Browse {
@@ -332,6 +344,9 @@ pub enum CommentOutcome {
     Continue,
     Cancel,
     Changed,
+    Deleted,
+    Restored,
+    Notice(String),
 }
 
 impl CommentDialog {
@@ -379,10 +394,27 @@ impl CommentDialog {
                     KeyCode::Enter | KeyCode::Char('i') => {
                         *self = Self::draft(LocalDraft::Edit(selected.clone()));
                     }
-                    KeyCode::Delete if key.kind == KeyEventKind::Press => {
+                    KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                        if key.kind == KeyEventKind::Press =>
+                    {
                         let removed = comments.delete(selected.id());
                         assert!(removed);
-                        return CommentOutcome::Changed;
+                        return CommentOutcome::Deleted;
+                    }
+                    KeyCode::Char('u') if key.kind == KeyEventKind::Press => {
+                        match comments.undo_delete() {
+                            Ok(Some(id)) => {
+                                *snapshot = comments.clone();
+                                *cursor = snapshot
+                                    .comments()
+                                    .iter()
+                                    .position(|comment| comment.id() == id)
+                                    .expect("a restored comment is in the buffer");
+                                return CommentOutcome::Restored;
+                            }
+                            Ok(None) => {}
+                            Err(err) => return CommentOutcome::Notice(err.to_string()),
+                        }
                     }
                     _ => {}
                 }
@@ -416,8 +448,7 @@ impl CommentDialog {
                         Style::new().fg(moonlight::TEXT)
                     };
                     let label = format!(
-                        "{marker} {} {} · {}",
-                        note.id(),
+                        "{marker} {} · {}",
                         note.anchor().location_label(),
                         note.body()
                     );
@@ -426,14 +457,21 @@ impl CommentDialog {
                         style,
                     ));
                 }
-                lines.push(menu::keys_line(
-                    room.inner(),
+                let hints: &[(Hint, &str)] = if snapshot.can_undo() {
                     &[
                         (Hint::Enter, "Edit"),
-                        (Hint::Delete, "Delete"),
+                        (Hint::Char('d'), "Delete"),
+                        (Hint::Char('u'), "Undo"),
                         (Hint::Esc, "Cancel"),
-                    ],
-                ));
+                    ]
+                } else {
+                    &[
+                        (Hint::Enter, "Edit"),
+                        (Hint::Char('d'), "Delete"),
+                        (Hint::Esc, "Cancel"),
+                    ]
+                };
+                lines.push(menu::keys_line(room.inner(), hints));
                 room.draw(
                     buffer,
                     "Pending comments",
@@ -510,10 +548,7 @@ impl DraftEditor {
             EditorOutcome::Save(body) => body,
         };
         if !has_capacity {
-            self.error = Some(
-                "Worktree limit reached. Send or delete notes in another worktree first."
-                    .to_owned(),
-            );
+            self.error = Some(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
             return CommentOutcome::Continue;
         }
         let DraftTarget::LocalComment(draft) = &self.target else {
@@ -3760,5 +3795,73 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         pane.draw(&mut buffer, area);
         moonlight::assert_buffer_contrast(&buffer, "review_findings loaded pane");
+    }
+
+    #[test]
+    fn comment_dialog_browse_supports_delete_keys_undo_and_omits_raw_note_ids() {
+        use lune_diff::patch::FilePath;
+        use lune_diff::viewer::{CommentSide, ExcerptText, LineRange};
+
+        let mut comments = CommentBuffer::new();
+        for (line, body) in [(10, "first note"), (20, "second note"), (30, "third note")] {
+            let anchor = CommentAnchor::new(
+                FilePath::parse("src/lib.rs").unwrap(),
+                LineRange::single(line),
+                CommentSide::Right,
+                ExcerptText::new(format!("let x = {line};")).unwrap(),
+            );
+            comments.add(anchor, body).unwrap();
+        }
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buffer = Buffer::empty(area);
+        dialog.draw(&mut buffer, area);
+        let screen: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("src/lib.rs:10 · first note"), "{screen}");
+        assert!(
+            !screen.contains("C1"),
+            "raw note id must not appear:\n{screen}"
+        );
+        assert!(
+            !screen.contains("C2"),
+            "raw note id must not appear:\n{screen}"
+        );
+
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Char('d')), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 2);
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Backspace), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 1);
+
+        let mut dialog = CommentDialog::browse(&comments).unwrap();
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Char('u')), &mut comments, true),
+            CommentOutcome::Restored
+        ));
+        assert_eq!(comments.len(), 2);
+        assert!(
+            matches!(dialog, CommentDialog::Browse { cursor: 0, .. }),
+            "the cursor lands on the restored comment"
+        );
+        assert!(matches!(
+            dialog.key(&KeyEvent::from(KeyCode::Delete), &mut comments, true),
+            CommentOutcome::Deleted
+        ));
+        assert_eq!(comments.len(), 1);
     }
 }

@@ -2,8 +2,7 @@ import LunePhone
 
 extension Luned {
     func agent(at terminal: TerminalKey) -> Agent? {
-        let target = terminal.terminalID
-        return model?.inbox.first { $0.seatedTerminal?.terminalID == target }
+        indexed?.agent(at: terminal)
     }
 
     func project(at seat: ProjectSeat) -> Project? {
@@ -11,7 +10,7 @@ extension Luned {
     }
 
     func worktree(_ id: UInt64, on machine: String) -> Worktree? {
-        projects(on: machine).lazy.flatMap(\.holds.worktrees).first { $0.id == id }
+        indexed?.worktree(id, on: machine)
     }
 
     func converse(on machine: String?, in cwd: String?) throws -> Conversation {
@@ -114,5 +113,13 @@ extension Luned {
     func holdSize(_ terminal: TerminalKey, size: TerminalSize) throws -> SizeHold {
         let (core, far) = try route(to: terminal.machine())
         return core.holdSize(on: far, terminal: terminal, size: size)
+    }
+
+    func reachedRoute(to terminal: TerminalKey) -> At? {
+        let name = terminal.machine()
+        guard let machine = model?.machines.first(where: { $0.name == name }),
+            machine.reached.isReached
+        else { return nil }
+        return machine.at
     }
 }

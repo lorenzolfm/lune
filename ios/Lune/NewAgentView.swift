@@ -60,6 +60,7 @@ struct NewAgentView: View {
                 formSections
             }
         }
+        .announce(landed.map { Spoken($0.words) })
         .scrollDismissesKeyboard(.immediately)
         .navigationTitle("New agent in \(project.tag.name)")
         .navigationBarTitleDisplayMode(.inline)

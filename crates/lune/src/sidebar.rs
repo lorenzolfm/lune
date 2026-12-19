@@ -402,7 +402,28 @@ pub struct WorktreeAgent {
     pub pid: u32,
     pub key: TerminalKey,
     pub label: String,
-    pub status: String,
+    pub status: AgentStatus,
+}
+
+impl WorktreeAgent {
+    #[must_use]
+    pub const fn send_warning(&self) -> Option<&'static str> {
+        match self.status {
+            AgentStatus::Working => {
+                Some("Selected agent is busy — sending will write to its active terminal.")
+            }
+            AgentStatus::Blocked { .. } => {
+                Some("Selected agent is waiting on you — sending may answer what it asked.")
+            }
+            AgentStatus::Idle
+            | AgentStatus::Stopped
+            | AgentStatus::Done { .. }
+            | AgentStatus::Error { .. }
+            | AgentStatus::Shell
+            | AgentStatus::Other(_)
+            | AgentStatus::Unreported => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2139,6 +2160,7 @@ impl KnownTerminal {
             } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: command.as_ref().map(|said| said.as_str().to_owned()),
                 topic: titled
@@ -2152,6 +2174,7 @@ impl KnownTerminal {
             rows::Found::Ended { key, titled } => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: None,
                 topic: titled
@@ -2165,6 +2188,7 @@ impl KnownTerminal {
             rows::Found::Unlisted(key) => KnownTerminal::Found(Box::new(FoundTerminal {
                 id: terminal.id,
                 key: *key,
+                name: terminal.name.clone(),
                 cwd: terminal.cwd.clone(),
                 command: None,
                 topic: None,
@@ -2279,6 +2303,7 @@ impl SleepingTerminal {
 struct FoundTerminal {
     id: ViewId,
     key: TerminalKey,
+    name: Option<Said>,
     cwd: Dir,
     command: Option<String>,
     topic: Option<String>,
@@ -3932,7 +3957,7 @@ struct SectionShown {
     showing: Showing,
     counts: sections::Counts,
     top: usize,
-    lit: Option<usize>,
+    lit: Option<Range<usize>>,
     lines: Vec<String>,
 }
 
@@ -6751,7 +6776,7 @@ impl SidebarState {
                     pid: agent.pid,
                     key: view.key,
                     label: label(Some(agent), view),
-                    status: status_word(agent),
+                    status: AgentStatus::of_api(agent),
                 });
             }
         }
@@ -7084,18 +7109,18 @@ impl SidebarState {
             flash: self.flash().map(flash::Session::view),
             title: self.seat_name.clone(),
             notes: note_lines,
-            section: self.section_shown(width),
+            section: self.section_shown(width, laid.room),
         }))
     }
 
-    fn section_shown(&self, width: usize) -> SectionShown {
-        let sheet = self.sheet_laid(width, SystemTime::UNIX_EPOCH);
+    fn section_shown(&self, width: usize, room: usize) -> SectionShown {
+        let sheet = self.sheet_viewport(width, room, SystemTime::UNIX_EPOCH);
         let (top, lit, lines, sinces) = match sheet {
-            Some((laid, top, lit)) => (
-                top,
-                lit,
-                laid.lines.iter().map(ToString::to_string).collect(),
-                laid.sinces,
+            Some(viewport) => (
+                viewport.top,
+                viewport.lit,
+                viewport.lines.iter().map(ToString::to_string).collect(),
+                viewport.sinces,
             ),
             None => (0, None, Vec::new(), Vec::new()),
         };
@@ -7470,53 +7495,45 @@ impl SidebarState {
         }
     }
 
-    fn sheet_laid(
+    fn sheet_viewport(
         &self,
         width: usize,
+        room: usize,
         wall: SystemTime,
-    ) -> Option<(sections::Laid, usize, Option<usize>)> {
+    ) -> Option<sections::Viewport> {
         let width = width.saturating_sub(TRAILING);
         let filtered = self.project_filter.is_some();
         match self.showing {
             Showing::Work => None,
-            Showing::Flows => Some((
-                self.flows.laid(
-                    width,
-                    wall,
-                    if filtered {
-                        NO_FILTERED_FLOWS
-                    } else {
-                        NO_FLOWS
-                    },
-                ),
-                self.flows.top(),
-                self.flows.lit_index(),
+            Showing::Flows => Some(self.flows.render_viewport(
+                width,
+                room,
+                wall,
+                if filtered {
+                    NO_FILTERED_FLOWS
+                } else {
+                    NO_FLOWS
+                },
             )),
-            Showing::Orchestrators => Some((
-                self.orchestrators.laid(
-                    width,
-                    wall,
-                    if filtered {
-                        NO_FILTERED_ORCHESTRATORS
-                    } else {
-                        NO_ORCHESTRATORS
-                    },
-                ),
-                self.orchestrators.top(),
-                self.orchestrators.lit_index(),
+            Showing::Orchestrators => Some(self.orchestrators.render_viewport(
+                width,
+                room,
+                wall,
+                if filtered {
+                    NO_FILTERED_ORCHESTRATORS
+                } else {
+                    NO_ORCHESTRATORS
+                },
             )),
-            Showing::Reviews => Some((
-                self.reviews.laid(
-                    width,
-                    wall,
-                    if filtered {
-                        NO_FILTERED_REVIEWS
-                    } else {
-                        NO_REVIEWS
-                    },
-                ),
-                self.reviews.top(),
-                self.reviews.lit_index(),
+            Showing::Reviews => Some(self.reviews.render_viewport(
+                width,
+                room,
+                wall,
+                if filtered {
+                    NO_FILTERED_REVIEWS
+                } else {
+                    NO_REVIEWS
+                },
             )),
         }
     }
@@ -11386,6 +11403,7 @@ impl SidebarState {
                         session: listed.name.session().clone(),
                         view: view.key,
                         name: label(Some(agent), view),
+                        harness: agents::of(agent),
                         status: status_word(agent),
                         since: parse_status_since(agent).ok().flatten(),
                         branch,
@@ -12540,90 +12558,6 @@ impl SidebarState {
             laid.room, room,
             "the sidebar's laid-out room matches its state before drawing"
         );
-        let shown = top..top + room;
-        let mut drawn: Vec<Line<'static>> = Vec::with_capacity(room);
-        let mut numbers = Vec::new();
-        let mut cuts = Vec::new();
-        let mut marks = Vec::with_capacity(count);
-        let mut end = 0;
-        for placed in self.rows.placed_in(landed.as_deref()) {
-            let at = placed.at;
-            let row = placed.row;
-            let (laid_spot, laid_height) = &laid.rows[placed.index];
-            assert!(
-                row.is_spot(laid_spot),
-                "each rendered row matches its laid-out spot"
-            );
-            assert_eq!(
-                *laid_height,
-                placed.height(),
-                "each rendered row matches its laid-out height"
-            );
-            let first = placed.first;
-            end = placed.end;
-            if end <= shown.start {
-                continue;
-            }
-            if first >= shown.end {
-                continue;
-            }
-            let lights = |(rows, home, _): &&(Range<usize>, Option<usize>, Color)| {
-                rows.contains(&at) || *home == Some(at)
-            };
-            let on = lit.as_ref().filter(lights);
-            let background = on.map(|(_, _, background)| *background);
-            let row_flash = self.flash().map(|session| match FlashRow::of(row) {
-                Some(flash_row) => session.row_lookup(&flash_row.id()),
-                None => flash::RowLookup::Dimmed,
-            });
-            let RowLines {
-                lines: row_drawn,
-                numbers: row_numbers,
-                cuts: row_cuts,
-                spinner_visible,
-            } = row_lines(row, width, spinner_frame, wall, row_flash);
-            assert_eq!(row_drawn.len(), row.own(), "a row draws the lines it takes");
-            if !lifted {
-                numbers.extend(row_numbers.into_iter().map(|number| NumberAt {
-                    line: first + number.line,
-                    ..number
-                }));
-            }
-            let since = row.since();
-            if spinner_visible || since.is_some() {
-                marks.push(RowMark {
-                    line: first,
-                    spinning: spinner_visible,
-                    since,
-                });
-            }
-            cuts.extend(row_cuts.into_iter().map(|cut| CutAt {
-                line: first + cut.line,
-                ..cut
-            }));
-            let from = first.max(shown.start);
-            assert!(
-                drawn.len() <= from - shown.start,
-                "rows are drawn top to bottom"
-            );
-            drawn.resize(from - shown.start, Line::default());
-            let on_screen = row_drawn
-                .into_iter()
-                .skip(from - first)
-                .take(shown.end - from);
-            for mut drawn_line in on_screen {
-                if let Some(background) = background {
-                    drawn_line = moonlight::line_on(drawn_line, background);
-                }
-                drawn.push(drawn_line);
-            }
-            assert!(drawn.len() <= room, "only the lines in room are drawn");
-        }
-        assert_eq!(
-            top,
-            top.min(end.saturating_sub(1)),
-            "the scroll offset is clamped before drawing"
-        );
         assert_eq!(
             laid.notes_y, geometry.notes_y,
             "the sidebar's laid-out notes row matches its state before drawing"
@@ -12642,43 +12576,131 @@ impl SidebarState {
             !matches!(moving, Moving::Swept(sweep, under) if !under.keeps(*sweep, laid)),
             "a stale sweep is cleared before drawing"
         );
-        let sheet = self.host.as_ref().and(self.sheet_laid(width, wall));
-        let shown = match sheet {
-            Some((sheet, sheet_top, lit_at)) => {
-                numbers.clear();
-                cuts.clear();
-                let background = if self.keys.held() { LIT } else { RESTING };
-                let lit_lines = lit_at.map(|at| sheet.entries[at].clone());
-                drawn = sheet
-                    .lines
+        let (drawn, numbers, cuts, marks, shown) = if let Some(sheet) = self
+            .host
+            .as_ref()
+            .and_then(|_| self.sheet_viewport(width, room, wall))
+        {
+            let background = if self.keys.held() { LIT } else { RESTING };
+            let filled = width.saturating_sub(TRAILING);
+            let drawn = sheet
+                .lines
+                .into_iter()
+                .enumerate()
+                .map(|(offset, mut drawn_line)| {
+                    let line = sheet.top + offset;
+                    if !sheet.lit.as_ref().is_some_and(|lit| lit.contains(&line)) {
+                        return drawn_line;
+                    }
+                    let pad = filled.saturating_sub(drawn_line.width());
+                    if pad > 0 {
+                        drawn_line.spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    moonlight::line_on(drawn_line, background)
+                })
+                .collect();
+            let marks = sheet
+                .sinces
+                .into_iter()
+                .map(|(line, since)| RowMark {
+                    line,
+                    spinning: false,
+                    since: Some(since),
+                })
+                .collect();
+            (
+                drawn,
+                Vec::new(),
+                Vec::new(),
+                marks,
+                sheet.top..sheet.top + room,
+            )
+        } else {
+            let shown = top..top + room;
+            let mut drawn: Vec<Line<'static>> = Vec::with_capacity(room);
+            let mut numbers = Vec::new();
+            let mut cuts = Vec::new();
+            let mut marks = Vec::with_capacity(count);
+            let mut end = 0;
+            for placed in self.rows.placed_in(landed.as_deref()) {
+                let at = placed.at;
+                let row = placed.row;
+                let (laid_spot, laid_height) = &laid.rows[placed.index];
+                assert!(
+                    row.is_spot(laid_spot),
+                    "each rendered row matches its laid-out spot"
+                );
+                assert_eq!(
+                    *laid_height,
+                    placed.height(),
+                    "each rendered row matches its laid-out height"
+                );
+                let first = placed.first;
+                end = placed.end;
+                if end <= shown.start {
+                    continue;
+                }
+                if first >= shown.end {
+                    continue;
+                }
+                let lights = |(rows, home, _): &&(Range<usize>, Option<usize>, Color)| {
+                    rows.contains(&at) || *home == Some(at)
+                };
+                let on = lit.as_ref().filter(lights);
+                let background = on.map(|(_, _, background)| *background);
+                let row_flash = self.flash().map(|session| match FlashRow::of(row) {
+                    Some(flash_row) => session.row_lookup(&flash_row.id()),
+                    None => flash::RowLookup::Dimmed,
+                });
+                let RowLines {
+                    lines: row_drawn,
+                    numbers: row_numbers,
+                    cuts: row_cuts,
+                    spinner_visible,
+                } = row_lines(row, width, spinner_frame, wall, row_flash);
+                assert_eq!(row_drawn.len(), row.own(), "a row draws the lines it takes");
+                if !lifted {
+                    numbers.extend(row_numbers.into_iter().map(|number| NumberAt {
+                        line: first + number.line,
+                        ..number
+                    }));
+                }
+                let since = row.since();
+                if spinner_visible || since.is_some() {
+                    marks.push(RowMark {
+                        line: first,
+                        spinning: spinner_visible,
+                        since,
+                    });
+                }
+                cuts.extend(row_cuts.into_iter().map(|cut| CutAt {
+                    line: first + cut.line,
+                    ..cut
+                }));
+                let from = first.max(shown.start);
+                assert!(
+                    drawn.len() <= from - shown.start,
+                    "rows are drawn top to bottom"
+                );
+                drawn.resize(from - shown.start, Line::default());
+                let on_screen = row_drawn
                     .into_iter()
-                    .enumerate()
-                    .skip(sheet_top)
-                    .take(room)
-                    .map(|(line, mut drawn_line)| {
-                        if !lit_lines.as_ref().is_some_and(|lit| lit.contains(&line)) {
-                            return drawn_line;
-                        }
-                        let filled = width.saturating_sub(TRAILING);
-                        let pad = filled.saturating_sub(drawn_line.width());
-                        if pad > 0 {
-                            drawn_line.spans.push(Span::raw(" ".repeat(pad)));
-                        }
-                        moonlight::line_on(drawn_line, background)
-                    })
-                    .collect();
-                marks = sheet
-                    .sinces
-                    .into_iter()
-                    .map(|(line, since)| RowMark {
-                        line,
-                        spinning: false,
-                        since: Some(since),
-                    })
-                    .collect();
-                sheet_top..sheet_top + room
+                    .skip(from - first)
+                    .take(shown.end - from);
+                for mut drawn_line in on_screen {
+                    if let Some(background) = background {
+                        drawn_line = moonlight::line_on(drawn_line, background);
+                    }
+                    drawn.push(drawn_line);
+                }
+                assert!(drawn.len() <= room, "only the lines in room are drawn");
             }
-            None => shown,
+            assert_eq!(
+                top,
+                top.min(end.saturating_sub(1)),
+                "the scroll offset is clamped before drawing"
+            );
+            (drawn, numbers, cuts, marks, shown)
         };
         let notes_visible = height - geometry.notes_from;
         let cadence = if width == 0 {
@@ -12842,7 +12864,7 @@ impl SidebarState {
         if self.has_keys() {
             Style::new().fg(ACCENT)
         } else {
-            Style::new().fg(moonlight::LIFTED)
+            Style::new().fg(moonlight::RULE)
         }
     }
 
@@ -13576,9 +13598,9 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
             .or(view_topic)
             .or_else(|| auto_name(agent));
         let name = given_name(agent).or(topic);
-        name.map_or_else(|| cwd_label(&view.cwd), str::to_owned)
+        name.map_or_else(|| standing_label(view), str::to_owned)
     } else if view.ended {
-        view_topic.map_or_else(|| cwd_label(&view.cwd), str::to_owned)
+        view_topic.map_or_else(|| standing_label(view), str::to_owned)
     } else {
         let mut words = view
             .command
@@ -13603,12 +13625,19 @@ fn label(agent: Option<&Agent>, view: &FoundTerminal) -> String {
                     .chain(words)
                     .collect::<Vec<_>>()
                     .join(" "),
-                _ => cwd_label(&view.cwd),
+                _ => standing_label(view),
             }
         }
     };
     assert!(!label.trim().is_empty(), "a view label is non-empty");
     label
+}
+
+fn standing_label(view: &FoundTerminal) -> String {
+    match &view.name {
+        Some(name) => name.as_str().to_owned(),
+        None => cwd_label(&view.cwd),
+    }
 }
 
 fn cwd_label(cwd: &Dir) -> String {
@@ -15315,6 +15344,7 @@ mod tests {
         FoundTerminal {
             id: ViewId::of(u64::from(view.id)).unwrap(),
             key: TerminalKey::of(&key_in(1, view.id)).unwrap(),
+            name: None,
             cwd: Dir::parse(&view.cwd).unwrap(),
             command: view.command.clone(),
             topic: view.titled.as_ref().and_then(|titled| titled.topic.clone()),
@@ -16813,7 +16843,7 @@ mod tests {
         let accent = ("│".to_owned(), ACCENT, Color::Reset, Modifier::empty());
         let dim = (
             "│".to_owned(),
-            moonlight::LIFTED,
+            moonlight::RULE,
             Color::Reset,
             Modifier::empty(),
         );
@@ -16826,6 +16856,7 @@ mod tests {
         sidebar.place_rows(area);
         sidebar.draw_rows(&mut lent, area, test_wall());
         assert_eq!(edge(&lent), vec![dim.clone(); 10]);
+        moonlight::assert_buffer_contrast(&lent, "sidebar without the keys");
         assert_eq!(
             edge(&drawn(&mut sidebar, false, COLUMNS, 10)),
             vec![dim.clone(); 10]
@@ -17543,6 +17574,17 @@ mod tests {
             named("/nix/store/a1p5-neovim/bin/nvim --clean"),
             "nvim --clean"
         );
+    }
+
+    #[test]
+    fn a_ship_s_log_goes_by_its_name_whether_or_not_a_step_s_agent_runs_in_it() {
+        let log = FoundTerminal {
+            name: Said::new("Ship log".to_owned()),
+            ..known(&view(3, 0, "/w/lune/issue-1", "fish"))
+        };
+        assert_eq!(label(None, &log), "Ship log");
+        let step = agent("s", 1, Status::Idle, None);
+        assert_eq!(label(Some(&step), &log), "Ship log");
     }
 
     #[test]
@@ -23895,6 +23937,7 @@ mod tests {
             session: older(),
             view: terminal_key(10, 1),
             name: "fold".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: Some("feat/brief".to_owned()),
@@ -24034,27 +24077,31 @@ mod tests {
 
         sidebar.light(Spot::Local(view_of("both", 10, 1)));
         type_in(&mut sidebar, " b");
-        let told = |id: u32, name: &str, cwd: &str, transcript| Note {
-            on: Machine::Local,
-            session: SessionName::parse("both").unwrap(),
-            view: terminal_key(10, id),
-            name: name.to_owned(),
-            status: "idle".to_owned(),
-            since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
-            branch: None,
-            cwd: cwd.to_owned(),
-            transcript,
-        };
+        let told =
+            |id: u32, name: &str, harness: Option<agents::Harness>, cwd: &str, transcript| Note {
+                on: Machine::Local,
+                session: SessionName::parse("both").unwrap(),
+                view: terminal_key(10, id),
+                name: name.to_owned(),
+                harness,
+                status: "idle".to_owned(),
+                since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
+                branch: None,
+                cwd: cwd.to_owned(),
+                transcript,
+            };
         let notes = vec![
             told(
                 1,
                 "other",
+                None,
                 "/w/a",
                 Transcript::NotRead("it runs in a harness this lune does not know"),
             ),
             told(
                 2,
                 "codex",
+                Some(agents::Harness::Codex),
                 "/w/b",
                 Transcript::Named(SessionId::parse(of_codex_id).unwrap()),
             ),
@@ -24085,6 +24132,7 @@ mod tests {
             session: name("main"),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -24110,6 +24158,7 @@ mod tests {
             session: main(),
             view: terminal_key(20, 1),
             name: "fix".to_owned(),
+            harness: Some(agents::Harness::ClaudeCode),
             status: "waiting".to_owned(),
             since: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(100)),
             branch: None,
@@ -32730,5 +32779,50 @@ mod tests {
             0,
             "Alt+x dismissed notice"
         );
+    }
+
+    #[test]
+    fn rendered_skips_work_row_loop_for_active_sheets() {
+        let mut sidebar = fresh();
+        sidebar.hear(orchestrator_host());
+        sidebar.focus(Keys::Sidebar, test_wall());
+        sidebar.place_rows(Rect::new(0, 0, 40, 14));
+
+        let corrupted_layout = |sidebar: &Sidebar| -> Layout {
+            let Viewport::Expanded { laid, .. } = &sidebar.state().viewport else {
+                panic!("sidebar must be expanded");
+            };
+            assert!(
+                !laid.rows.is_empty(),
+                "test requires populated work rows to guard the Work loop"
+            );
+            let mut corrupted = laid.clone();
+            corrupted.rows[0].1 += 99;
+            corrupted
+        };
+
+        let work_laid = corrupted_layout(&sidebar);
+        let work_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = sidebar
+                .state()
+                .rendered(&work_laid, &Moving::Still, test_wall());
+        }))
+        .is_err();
+        assert!(
+            work_panicked,
+            "corrupted laid row height must fail when the Work row loop runs"
+        );
+
+        for showing in [Showing::Flows, Showing::Reviews, Showing::Orchestrators] {
+            sidebar.show_section(showing, test_wall());
+            let sheet_laid = corrupted_layout(&sidebar);
+            let rendered = sidebar
+                .state()
+                .rendered(&sheet_laid, &Moving::Still, test_wall());
+            assert!(
+                !rendered.lines.is_empty(),
+                "{showing:?} renders without entering the Work row loop"
+            );
+        }
     }
 }

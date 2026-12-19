@@ -11,7 +11,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use lune_diff::highlight::{SyntaxRole, TokenSpan};
-use lune_diff::layout::{LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
+use lune_diff::layout::{ContextRef, LeftRow, Ribbon, RightRow, SplitLine, UnifiedRow};
 use lune_diff::patch::{FilePath, PATCH_BYTES_MAX, Patch};
 use lune_diff::ribbon::{
     GUTTER_COLS, Rgb, RibbonCell, RibbonImage, RibbonPalette, rasterize_cells, rasterize_rgba,
@@ -37,9 +37,10 @@ use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::moonlight;
 use crate::review_findings::{
-    CommentDialog, CommentOutcome, DraftEditor, DraftPurpose, EditorOutcome,
-    FindingsUnavailableReason, LoadOutcome, LoadedFindings, LocalDraft, ReviewMutation,
-    ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin, sanitize_display, short_sha,
+    COMMENT_DELETED_NOTICE, COMMENT_RESTORED_NOTICE, CommentDialog, CommentOutcome, DraftEditor,
+    DraftPurpose, EditorOutcome, FindingsUnavailableReason, LoadOutcome, LoadedFindings,
+    LocalDraft, ReviewMutation, ReviewMutationErrorKind, ReviewMutationOp, ReviewMutationOrigin,
+    WORKTREE_COMMENTS_LIMIT_NOTICE, comment_buffer_full_notice, sanitize_display, short_sha,
     tag_color, wrap_box_text,
 };
 use crate::sidebar::{self, ACCENT};
@@ -152,6 +153,7 @@ pub enum ReviewAction {
     Reload,
     Explain(SelectionExcerpt),
     Ask(SelectionExcerpt),
+    Info(&'static str),
     Notice(String),
     MutateFindings(Box<ReviewMutation>),
     OpenFindings {
@@ -907,9 +909,13 @@ impl ReviewPane {
                     }
                     return self.open_edit_for_current();
                 }
-                KeyCode::Delete if bare && key.kind == KeyEventKind::Press => {
-                    self.delete_local_comment_at_cursor(body);
-                    return ReviewAction::None;
+                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace
+                    if bare && key.kind == KeyEventKind::Press =>
+                {
+                    return self.delete_local_comment_at_cursor(body);
+                }
+                KeyCode::Char('u') if bare && key.kind == KeyEventKind::Press => {
+                    return self.undo_delete_local_comment(body, has_capacity);
                 }
                 KeyCode::Char('x') if bare => {
                     return self.toggle_pick_for_current();
@@ -1082,18 +1088,37 @@ impl ReviewPane {
 
     fn modal_key(&mut self, key: &KeyEvent, body: Rect, has_capacity: bool) -> ReviewAction {
         if let Some(local) = &mut self.local_editor {
-            match local.key(key, &mut self.local_comments, has_capacity) {
-                CommentOutcome::Continue => {}
-                CommentOutcome::Cancel => self.local_editor = None,
+            return match local.key(key, &mut self.local_comments, has_capacity) {
+                CommentOutcome::Continue => ReviewAction::None,
+                CommentOutcome::Cancel => {
+                    self.local_editor = None;
+                    ReviewAction::None
+                }
                 CommentOutcome::Changed => {
                     self.local_editor = None;
                     self.invalidate_local_comments();
                     if !body.is_empty() {
                         self.keep_display_visible(body, None);
                     }
+                    ReviewAction::None
                 }
-            }
-            return ReviewAction::None;
+                CommentOutcome::Deleted => {
+                    self.local_editor = None;
+                    self.invalidate_local_comments();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
+                    }
+                    ReviewAction::Info(COMMENT_DELETED_NOTICE)
+                }
+                CommentOutcome::Restored => {
+                    self.invalidate_local_comments();
+                    if !body.is_empty() {
+                        self.keep_display_visible(body, None);
+                    }
+                    ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+                }
+                CommentOutcome::Notice(message) => ReviewAction::Notice(message),
+            };
         }
         let mut editor = {
             let FindingsState::Loaded(state) = &mut self.findings else {
@@ -1275,9 +1300,7 @@ impl ReviewPane {
 
     fn open_new_local_comment_editor(&mut self) -> ReviewAction {
         if self.local_comments.len() >= LOCAL_COMMENTS_MAX {
-            return ReviewAction::Notice(format!(
-                "comment buffer reached {LOCAL_COMMENTS_MAX} comment limit — press S to send or Delete to delete"
-            ));
+            return ReviewAction::Notice(comment_buffer_full_notice());
         }
         let PaneState::Loaded { viewer, .. } = &mut self.state else {
             return ReviewAction::None;
@@ -1344,18 +1367,38 @@ impl ReviewPane {
         true
     }
 
-    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> bool {
+    fn delete_local_comment_at_cursor(&mut self, body: Rect) -> ReviewAction {
         let Some(id) = self.current_local_comment_id() else {
-            return false;
+            return ReviewAction::None;
         };
         if !self.local_comments.delete(id) {
-            return false;
+            return ReviewAction::None;
         }
         self.invalidate_local_comments();
         if !body.is_empty() {
             self.keep_display_visible(body, None);
         }
-        true
+        ReviewAction::Info(COMMENT_DELETED_NOTICE)
+    }
+
+    fn undo_delete_local_comment(&mut self, body: Rect, has_capacity: bool) -> ReviewAction {
+        if !self.local_comments.can_undo() {
+            return ReviewAction::None;
+        }
+        if self.local_comments.is_empty() && !has_capacity {
+            return ReviewAction::Notice(WORKTREE_COMMENTS_LIMIT_NOTICE.to_owned());
+        }
+        match self.local_comments.undo_delete() {
+            Ok(Some(_)) => {
+                self.invalidate_local_comments();
+                if !body.is_empty() {
+                    self.keep_display_visible(body, None);
+                }
+                ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+            }
+            Ok(None) => ReviewAction::None,
+            Err(err) => ReviewAction::Notice(err.to_string()),
+        }
     }
 
     fn send_local_comments(&self) -> ReviewAction {
@@ -1942,7 +1985,7 @@ impl ReviewPane {
                     draw_tree(buffer, tree_area, viewer, self.tree_scroll, focused);
                     let separator_x = tree_area.right();
                     if separator_x < area.right() {
-                        let separator_style = Style::new().fg(moonlight::LIFTED);
+                        let separator_style = Style::new().fg(moonlight::RULE);
                         for y in tree_area.top()..tree_area.bottom() {
                             buffer.set_string(separator_x, y, "│", separator_style);
                         }
@@ -3167,27 +3210,26 @@ fn draw_split_single_row(
             );
         }
         SplitLine::Pair(pair) => {
+            let patch = viewer.patch();
             if let Some(left) = pair.left() {
-                draw_left_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.left_x, y, columns.left_width, 1),
                     columns.old_number_x,
                     columns.old_mark_x,
-                    left,
-                    viewer,
+                    SplitPaneRow::from_left(left, patch),
                     is_cursor,
                     is_selected,
                     search,
                 );
             }
             if let Some(right) = pair.right() {
-                draw_right_row(
+                draw_split_pane_row(
                     buffer,
                     Rect::new(columns.right_x, y, columns.right_width, 1),
                     columns.new_number_x,
                     columns.new_mark_x,
-                    right,
-                    viewer,
+                    SplitPaneRow::from_right(right, patch),
                     is_cursor,
                     is_selected,
                     search,
@@ -3798,160 +3840,112 @@ fn blank_line_number() -> String {
     " ".repeat(usize::from(LINE_NUMBER_COLS))
 }
 
-fn draw_left_row(
-    buffer: &mut Buffer,
-    code_rect: Rect,
-    number_x: u16,
-    mark_x: u16,
-    row: &LeftRow,
-    viewer: &Viewer,
-    is_cursor: bool,
-    is_selected: bool,
-    search: Option<&SearchMatcher>,
-) {
-    match row {
-        LeftRow::Deleted { line, at } => {
-            let base_bg = row_bg(DEL_BG, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::RED,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
-                base_bg,
-                Some(DEL_EMPH_BG),
-                search,
-            );
+#[derive(Clone, Copy)]
+enum SplitPaneRow<'a> {
+    Code {
+        line: u32,
+        text: &'a str,
+        syntax: &'a [TokenSpan],
+        emphasis: &'a [ByteSpan],
+        base_bg: Color,
+        number_fg: Color,
+        emphasis_bg: Option<Color>,
+    },
+    HunkHeader {
+        text: &'a str,
+    },
+}
+
+impl<'a> SplitPaneRow<'a> {
+    fn from_left(row: &'a LeftRow, patch: &'a Patch) -> Self {
+        match row {
+            LeftRow::Deleted { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: DEL_BG,
+                number_fg: moonlight::RED,
+                emphasis_bg: Some(DEL_EMPH_BG),
+            },
+            LeftRow::Context { line, at } => Self::context(*line, *at, patch),
+            LeftRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
+    }
+
+    fn from_right(row: &'a RightRow, patch: &'a Patch) -> Self {
+        match row {
+            RightRow::Added { line, at } => Self::Code {
+                line: *line,
+                text: &at.get(patch).text,
+                syntax: at.syntax(patch),
+                emphasis: at.emphasis(patch),
+                base_bg: ADD_BG,
+                number_fg: moonlight::GREEN,
+                emphasis_bg: Some(ADD_EMPH_BG),
+            },
+            RightRow::Context { line, at } => Self::context(*line, *at, patch),
+            RightRow::HunkHeader { text, .. } => Self::HunkHeader { text },
         }
-        LeftRow::HunkHeader { text, .. } => {
-            let base_bg = moonlight::SURFACE;
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::CYAN,
-                None,
-                is_cursor,
-                is_selected,
-            );
-            let shown = sidebar::cut(text, usize::from(code_rect.width));
-            buffer.set_stringn(
-                code_rect.x,
-                code_rect.y,
-                &shown,
-                usize::from(code_rect.width),
-                Style::new().fg(moonlight::CYAN).bg(base_bg),
-            );
+    }
+
+    fn context(line: u32, at: ContextRef, patch: &'a Patch) -> Self {
+        Self::Code {
+            line,
+            text: &at.get(patch).text,
+            syntax: at.syntax(patch),
+            emphasis: &[],
+            base_bg: Color::Reset,
+            number_fg: moonlight::MUTE,
+            emphasis_bg: None,
         }
     }
 }
 
-fn draw_right_row(
+fn draw_split_pane_row(
     buffer: &mut Buffer,
     code_rect: Rect,
     number_x: u16,
     mark_x: u16,
-    row: &RightRow,
-    viewer: &Viewer,
+    row: SplitPaneRow<'_>,
     is_cursor: bool,
     is_selected: bool,
     search: Option<&SearchMatcher>,
 ) {
     match row {
-        RightRow::Added { line, at } => {
-            let base_bg = row_bg(ADD_BG, is_cursor, is_selected);
+        SplitPaneRow::Code {
+            line,
+            text,
+            syntax,
+            emphasis,
+            base_bg,
+            number_fg,
+            emphasis_bg,
+        } => {
+            let base_bg = row_bg(base_bg, is_cursor, is_selected);
             draw_line_number_and_bg(
                 buffer,
                 code_rect,
                 number_x,
                 mark_x,
                 base_bg,
-                moonlight::GREEN,
-                Some(*line),
+                number_fg,
+                Some(line),
                 is_cursor,
                 is_selected,
             );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
             draw_styled_code(
                 buffer,
                 code_rect,
-                &entry.text,
-                at.syntax(patch),
-                at.emphasis(patch),
+                text,
+                syntax,
+                emphasis,
                 base_bg,
-                Some(ADD_EMPH_BG),
+                emphasis_bg,
                 search,
             );
         }
-        RightRow::Context { line, at } => {
-            let base_bg = row_bg(Color::Reset, is_cursor, is_selected);
-            draw_line_number_and_bg(
-                buffer,
-                code_rect,
-                number_x,
-                mark_x,
-                base_bg,
-                moonlight::MUTE,
-                Some(*line),
-                is_cursor,
-                is_selected,
-            );
-            let patch = viewer.patch();
-            let entry = at.get(patch);
-            draw_styled_code(
-                buffer,
-                code_rect,
-                &entry.text,
-                at.syntax(patch),
-                &[],
-                base_bg,
-                None,
-                search,
-            );
-        }
-        RightRow::HunkHeader { text, .. } => {
+        SplitPaneRow::HunkHeader { text } => {
             let base_bg = moonlight::SURFACE;
             draw_line_number_and_bg(
                 buffer,
@@ -4456,6 +4450,11 @@ diff --git a/crates/a/two.rs b/crates/a/two.rs
         let row1: String = (0..28).map(|x| buf[(x, 1)].symbol()).collect();
         assert!(row1.contains('▾'), "{row1}");
         assert!(row1.contains("+2 -1"), "{row1}");
+        assert_eq!(
+            (buf[(28, 1)].symbol(), buf[(28, 1)].fg),
+            ("│", moonlight::RULE)
+        );
+        moonlight::assert_buffer_contrast(&buf, "review tree and diff");
         let split_row: String = (29..120).map(|x| buf[(x, 3)].symbol()).collect();
         assert!(split_row.contains("10000"), "{split_row}");
 
@@ -5281,9 +5280,29 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(batch.prompt().contains("src/lib.rs"));
         assert!(batch.prompt().contains("Handle error path here please"));
 
-        pane.key(&press(KeyCode::Char('d')));
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('d'))),
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('u'))),
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+        );
         assert_eq!(pane.local_comments().len(), 1);
-        pane.key(&press(KeyCode::Delete));
+        assert_eq!(
+            pane.key(&press(KeyCode::Backspace)),
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
+        );
+        assert!(pane.local_comments().is_empty());
+        assert_eq!(
+            pane.key(&press(KeyCode::Char('u'))),
+            ReviewAction::Info(COMMENT_RESTORED_NOTICE)
+        );
+        assert_eq!(
+            pane.key(&press(KeyCode::Delete)),
+            ReviewAction::Info(COMMENT_DELETED_NOTICE)
+        );
         assert!(pane.local_comments().is_empty());
     }
 

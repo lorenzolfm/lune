@@ -9,9 +9,10 @@ final class Luned {
     private static let hostKey = "host"
     private static let reachedKey = "reached"
     private static let idsKey = "ids"
+    private static let refreshTimeout: Duration = .seconds(10)
 
     private(set) var reaches: [Reach] = []
-    private(set) var model: Model?
+    private(set) var indexed: IndexedModel?
     private(set) var hasModel = false
     private(set) var waitingBadgeCount = 0
     private(set) var flowsBadgeCount = 0
@@ -26,12 +27,7 @@ final class Luned {
     private var made: UInt64 = 0
     private var watches: UInt64 = 0
     private var watching = false
-    @ObservationIgnored private var refreshPending: Refresh?
-
-    private struct Refresh {
-        var remaining: Set<UInt64>
-        let completion: CheckedContinuation<Void, Never>
-    }
+    @ObservationIgnored private let refreshGate = RefreshGate()
 
     convenience init() {
         self.init(
@@ -75,6 +71,8 @@ final class Luned {
         input.watched.isEmpty ? nil : gathered(watched: input.watched, visits: input.visits)
     }
 
+    var model: Model? { indexed?.model }
+
     var hosts: [String] { reaches.map(\.host) }
 
     func add(_ named: String) throws {
@@ -90,16 +88,11 @@ final class Luned {
         guard let index = reaches.firstIndex(where: { $0.host == host }) else { return }
         if case .watching(let core, _) = reaches[index].wire { core.stop() }
         let removed = reaches.remove(at: index)
-        refreshed(removed.id)
+        refreshGate.complete(removed.id)
         lastReached[host] = nil
         ids[host] = nil
         keep()
-        if reaches.isEmpty {
-            gatherer?.cancel()
-            applyModel(nil)
-        } else {
-            gatherNow()
-        }
+        gatherNow()
     }
 
     func order(_ hosts: [String]) {
@@ -144,7 +137,7 @@ final class Luned {
     }
 
     func refresh() async {
-        guard watching, refreshPending == nil, !Task.isCancelled else { return }
+        guard watching, !refreshGate.isPending, !Task.isCancelled else { return }
         let allReached = reaches.allSatisfy { $0.reached.isReached }
         if allReached { watches += 1 }
         var remaining: Set<UInt64> = []
@@ -165,30 +158,13 @@ final class Luned {
         if !allReached { gatherNow() }
         guard !remaining.isEmpty else { return }
         assert(remaining.count <= reaches.count)
-        await withCheckedContinuation { completion in
-            precondition(refreshPending == nil)
-            refreshPending = Refresh(remaining: remaining, completion: completion)
-        }
-    }
-
-    private func refreshed(_ id: UInt64) {
-        guard refreshPending?.remaining.remove(id) != nil,
-            refreshPending?.remaining.isEmpty == true
-        else { return }
-        finishRefresh()
-    }
-
-    private func finishRefresh() {
-        guard let pending = refreshPending else { return }
-        if watching { precondition(pending.remaining.isEmpty) }
-        refreshPending = nil
-        pending.completion.resume()
+        await refreshGate.wait(for: remaining, timeout: Luned.refreshTimeout)
     }
 
     func unwatch() {
         watching = false
         watches += 1
-        finishRefresh()
+        refreshGate.finish()
         for index in reaches.indices {
             guard case .watching(let core, let heard) = reaches[index].wire else { continue }
             core.stop()
@@ -276,9 +252,7 @@ extension Luned {
     }
 
     private func applyModel(_ next: Model?) {
-        if !sameModel(model, next) {
-            model = next
-        }
+        indexed = next.map(IndexedModel.init)
         assignIfChanged(&hasModel, next != nil)
         assignIfChanged(
             &waitingBadgeCount, (next?.needs.count ?? 0) + (next?.inbox.count { $0.waits } ?? 0))
@@ -289,7 +263,7 @@ extension Luned {
     private func gatherNow() {
         if reaches.isEmpty {
             gatherer?.cancel()
-            applyModel(nil)
+            if indexed != nil { applyModel(nil) }
             return
         }
         gatherer?.runNow(makeGatherInput())
@@ -336,7 +310,7 @@ extension Luned {
         else { return }
         reaches[index].wire = .watching(core: core, heard: hearing(reaches[index].host, heard))
         regather()
-        refreshed(reach)
+        refreshGate.complete(reach)
     }
 }
 

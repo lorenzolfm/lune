@@ -158,6 +158,7 @@ private struct ChatTranscript: View {
     @State private var dictation = VoiceDictation()
     @FocusState private var typing: Bool
     @State private var awayFromEnd = false
+    @State private var pendingEdit: String?
 
     var body: some View {
         ScrollViewReader { reader in
@@ -168,9 +169,14 @@ private struct ChatTranscript: View {
                             .font(.footnote).foregroundStyle(Palette.mute)
                     }
                     ForEach(thread.turns) { turn in
-                        ChatExchange(turn: turn, harness: thread.harness)
+                        ChatExchange(
+                            turn: turn,
+                            harness: thread.harness,
+                            retry: thread.busy ? nil : { retry(turn) },
+                            edit: thread.busy ? nil : { edit(turn.words) }
+                        )
                     }
-                    if thread.busy && !thread.outbox.locked {
+                    if waiting {
                         LabeledProgressView("Waiting for \(thread.harness.title)")
                             .foregroundStyle(Palette.mute)
                     }
@@ -222,9 +228,13 @@ private struct ChatTranscript: View {
                 toggleDictation: {
                     typing = false
                     dictation.toggle(into: thread.outbox)
-                }
+                },
+                stop: thread.busy ? { thread.cancel() } : nil
             )
         }
+        .draftReplaceAlert(pending: $pendingEdit, outbox: thread.outbox, typing: $typing)
+        .announce(waiting ? Spoken("Waiting for \(thread.harness.title)", .low) : nil)
+        .announceNews(of: thread.turns.last)
         .onDisappear {
             typing = false
             dictation.stop()
@@ -236,6 +246,26 @@ private struct ChatTranscript: View {
             if now == .background || (now == .inactive && dictation.isListening) {
                 dictation.stop()
             }
+        }
+    }
+
+    private var waiting: Bool { thread.busy && !thread.outbox.locked }
+
+    private func retry(_ turn: AskTurn) {
+        dictation.stop()
+        dictation.clearNotice()
+        if GCKeyboard.coalesced == nil { typing = false }
+        thread.retry(turn, using: luned)
+    }
+
+    private func edit(_ words: String) {
+        guard !thread.busy else { return }
+        dictation.stop()
+        dictation.clearNotice()
+        if thread.outbox.loadDraft(words) {
+            typing = true
+        } else {
+            pendingEdit = words
         }
     }
 
@@ -286,6 +316,8 @@ private struct ChatTranscript: View {
 private struct ChatExchange: View {
     let turn: AskTurn
     let harness: Harness
+    let retry: (() -> Void)?
+    let edit: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -305,8 +337,8 @@ private struct ChatExchange: View {
                     StepRow(step: step).lineSpacing(4)
                 }
             }
-            if let failed = turn.failed {
-                ErrorNotice(failed)
+            if let stopped = turn.stopped {
+                TurnStopNotice(stopped: stopped, retry: retry, edit: edit)
             }
         }
     }

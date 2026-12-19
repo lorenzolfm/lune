@@ -2,6 +2,32 @@ import Foundation
 import LunePhone
 import SwiftUI
 
+enum AskTarget: Hashable {
+    case talk
+    case folder(String)
+}
+
+struct AskPlace: Identifiable, Hashable {
+    let machine: String?
+    let target: AskTarget
+    let title: String
+
+    var id: Self { self }
+
+    var isTalk: Bool { target == .talk }
+
+    var cwd: String? {
+        switch target {
+        case .talk: nil
+        case .folder(let path): path
+        }
+    }
+}
+
+enum Opening {
+    case tackle(marked: Marked, asked: String)
+}
+
 struct LoadedBrief: Equatable {
     let session: String?
     let text: String
@@ -39,6 +65,10 @@ enum BriefStatus: Equatable {
     var isPreparing: Bool {
         if case .preparing = self { return true }
         return false
+    }
+
+    var failure: String? {
+        if case .failed(_, let message, _) = self { message } else { nil }
     }
 
     var isEmpty: Bool {
@@ -99,47 +129,6 @@ struct TalkBriefContent: View {
     }
 }
 
-struct AskTurn: Identifiable {
-    let id = UUID()
-    let words: String
-    var steps: [Step] = []
-    var failed: String?
-}
-
-struct TurnSection: View {
-    let turn: AskTurn
-
-    var body: some View {
-        Section {
-            ForEach(Array(turn.steps.enumerated()), id: \.offset) { _, step in
-                StepRow(step: step)
-            }
-            if let failed = turn.failed {
-                ErrorNotice(failed)
-            }
-        } header: {
-            Text(turn.words).textCase(nil).font(.body.bold()).foregroundStyle(.primary)
-        }
-    }
-}
-
-struct StepRow: View {
-    let step: Step
-
-    var body: some View {
-        switch step {
-        case .said(let text):
-            Text(LocalizedStringKey(text)).textSelection(.enabled)
-        case .ran(_, let command):
-            Text("$ \(command)")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(Palette.mute)
-        case .denied:
-            ErrorNotice("A command was denied").font(.caption)
-        }
-    }
-}
-
 struct TalkHostMenu: View {
     let machines: [String]
     let current: String
@@ -191,6 +180,7 @@ struct AskComposer: View {
     let typing: FocusState<Bool>.Binding
     let send: () -> Void
     let toggleDictation: () -> Void
+    var stop: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -221,12 +211,22 @@ struct AskComposer: View {
                 .typed(into: outbox)
                 DictationButton(
                     dictation: dictation, outbox: outbox, enabled: enabled, start: toggleDictation)
-                SendButton(
-                    title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
-                    enabled: enabled, touchTarget: true, action: send
-                )
-                .labelStyle(.iconOnly)
-                .font(.title)
+                if let stop {
+                    Button(action: stop) {
+                        Label("Stop", systemImage: "stop.circle.fill")
+                            .labelStyle(.iconOnly)
+                            .font(.title)
+                            .foregroundStyle(Palette.red)
+                            .touchTarget()
+                    }
+                } else {
+                    SendButton(
+                        title: "Send", systemImage: "arrow.up.circle.fill", outbox: outbox,
+                        enabled: enabled, touchTarget: true, action: send
+                    )
+                    .labelStyle(.iconOnly)
+                    .font(.title)
+                }
             }
             .padding(.horizontal, 5)
             .padding(.vertical, 4)

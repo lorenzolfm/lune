@@ -1,5 +1,6 @@
 import LunePhone
 import SwiftUI
+import UIKit
 
 struct TerminalPlace: Hashable {
     let terminal: TerminalKey
@@ -10,8 +11,24 @@ private enum Seeing {
     case opening
     case shown(TerminalGrid, through: TerminalView)
     case paused(TerminalGrid)
+    case reopening(TerminalGrid)
     case closed
-    case ended(String)
+    case ended(String, last: TerminalGrid?)
+
+    var grid: TerminalGrid? {
+        switch self {
+        case .shown(let grid, _), .paused(let grid), .reopening(let grid): grid
+        case .ended(_, let last): last
+        case .opening, .closed: nil
+        }
+    }
+
+    var awaitsFrames: Bool {
+        switch self {
+        case .opening, .paused, .reopening, .ended: true
+        case .shown, .closed: false
+        }
+    }
 
     mutating func apply(_ delta: GridDelta, from view: TerminalView) {
         guard case .shown(var grid, let shownBy) = self, shownBy === view else {
@@ -74,32 +91,6 @@ private struct SizeHolding: Equatable {
     let ready: Bool
 }
 
-private struct SizeNotice: View {
-    let notice: String
-    let fitPhone: () -> Void
-
-    init(_ notice: String, fitPhone: @escaping () -> Void) {
-        self.notice = notice
-        self.fitPhone = fitPhone
-    }
-
-    var body: some View {
-        HStack {
-            Text(notice)
-                .font(.caption)
-                .foregroundStyle(Palette.mute)
-            Spacer()
-            Button(action: fitPhone) {
-                Text("Fit phone")
-                    .font(.caption.bold())
-                    .touchTarget()
-            }
-        }
-        .padding(.horizontal)
-        .background(Palette.surface)
-    }
-}
-
 struct TerminalPage: View {
     let place: TerminalPlace
     @Environment(Luned.self) private var luned
@@ -149,18 +140,9 @@ struct TerminalContent: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .top) {
-                VStack(spacing: 0) {
-                    if let failed {
-                        ErrorBanner(failed) {
-                            self.failed = nil
-                        }
-                    }
-                    if let notice = sizeMode.notice {
-                        SizeNotice(notice) { sizeMode = .wantPhone }
-                    }
-                }
-            }
+            .safeAreaInset(edge: .top) { topBanner }
+            .announce(isActive ? status : nil)
+            .announce(isActive ? sizeMode.notice.map { Spoken($0) } : nil)
             .safeAreaInset(edge: .bottom) {
                 if case .shown(_, let view) = seeing {
                     KeyBar(
@@ -183,6 +165,11 @@ struct TerminalContent: View {
                 guard let updated, case .holding(let hold) = sizeMode else { return }
                 resizeHold(hold, to: updated)
             }
+            .onChange(of: luned.reachedRoute(to: terminal)) { _, route in
+                if route != nil, phase == .active, seeing.awaitsFrames {
+                    retry()
+                }
+            }
             .task(id: Viewing(opens: opens, active: phase == .active)) { await show() }
             .task(
                 id: SizeHolding(
@@ -201,7 +188,7 @@ struct TerminalContent: View {
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
                 holdingSize: sizeMode.isHolding, isActive: isActive, input: input(into: view))
-        case .paused(let grid):
+        case .paused(let grid), .reopening(let grid), .ended(_, let grid?):
             TerminalScreen(
                 grid: grid, font: font, textSize: $textSize,
                 typing: $typing, viewport: $viewport,
@@ -210,18 +197,51 @@ struct TerminalContent: View {
             ContentUnavailableView(
                 "The terminal closed", systemImage: "terminal",
                 description: Text("Its program ended, or the desktop closed it."))
-        case .ended(let why):
+        case .ended(let why, nil):
             ContentUnavailableView {
                 Label("The terminal is not shown", systemImage: "terminal")
             } description: {
                 Text(why)
             } actions: {
-                Button("Retry") {
-                    sizeMode = sizeMode.retried
-                    opens += 1
-                }
+                Button("Retry", action: retry)
             }
         }
+    }
+
+    private var status: Spoken? {
+        switch seeing {
+        case .ended(let why, _): Spoken("Disconnected: \(why)", .high)
+        case .reopening: Spoken("Reconnecting to the terminal")
+        case .closed: Spoken("The terminal closed")
+        case .opening, .shown, .paused: failed.map(Spoken.error)
+        }
+    }
+
+    @ViewBuilder
+    private var topBanner: some View {
+        VStack(spacing: 0) {
+            switch seeing {
+            case .ended(let why, .some):
+                ReconnectNotice(why, retry: retry)
+            case .reopening:
+                ReopeningNotice()
+            case .opening, .shown, .paused, .closed, .ended(_, nil):
+                if let failed {
+                    ErrorBanner(failed) { self.failed = nil }
+                }
+            }
+            if let notice = sizeMode.notice {
+                SizeNotice(notice) { sizeMode = .wantPhone }
+            }
+        }
+    }
+}
+
+extension TerminalContent {
+    private func retry() {
+        seeing = seeing.grid.map(Seeing.reopening) ?? .opening
+        sizeMode = sizeMode.retried
+        opens += 1
     }
 
     private func forgetHiddenViewport() {
@@ -302,7 +322,7 @@ struct TerminalContent: View {
         do {
             view = try luned.terminal(terminal)
         } catch {
-            seeing = .ended(reason(error))
+            seeing = .ended(reason(error), last: seeing.grid)
             return
         }
         failed = nil
@@ -326,7 +346,7 @@ struct TerminalContent: View {
                 seeing = .closed
                 return
             case .lost(let why), .refused(let why):
-                seeing = .ended(why)
+                seeing = .ended(why, last: seeing.grid)
                 return
             }
         }
@@ -335,6 +355,7 @@ struct TerminalContent: View {
     private func input(into view: TerminalView) -> TerminalInput {
         TerminalInput(
             typed: { type($0, into: view) },
+            pasted: { paste(into: view) },
             deleted: { press(.backspace, into: view) },
             scroll: { back in said { try view.scroll(back: back) } },
             keystrokes: keystrokes)
@@ -342,6 +363,13 @@ struct TerminalContent: View {
 
     private func type(_ text: String, into view: TerminalView) {
         send { try view.typed(text: text, ctrl: ctrl) }
+    }
+
+    private func paste(into view: TerminalView) {
+        let text = UIPasteboard.general.string ?? ""
+        if said({ try view.pasted(text: text) }) {
+            keystrokes &+= 1
+        }
     }
 
     private func press(_ key: KeyName, into view: TerminalView) {

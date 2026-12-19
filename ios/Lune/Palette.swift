@@ -47,6 +47,8 @@ enum Palette {
     static let cyan = adapting(\.cyan)
     static let peach = adapting(\.peach)
     static let mute = adapting(\.mute)
+    static let rule = adapting(\.rule)
+    static let edge = adapting(\.edge)
     static let accent = adapting(\.accent)
     static let fillAccent = adapting(\.fillAccent)
     static let fillBlue = adapting(\.fillBlue)
