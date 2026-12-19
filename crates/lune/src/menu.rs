@@ -3077,19 +3077,19 @@ impl Context {
             Action::Swap => Offer::Shortcut(Shortcut::Swap),
             Action::Grow => Offer::Shortcut(Shortcut::Grow),
             Action::Shrink => Offer::Shortcut(Shortcut::Shrink),
-            Action::ZoomPane => Offer::Shortcut(Shortcut::ZoomPane),
-            Action::SwapLeft => Offer::Shortcut(Shortcut::SwapLeft),
-            Action::SwapDown => Offer::Shortcut(Shortcut::SwapDown),
-            Action::SwapUp => Offer::Shortcut(Shortcut::SwapUp),
-            Action::SwapRight => Offer::Shortcut(Shortcut::SwapRight),
-            Action::GrowLeft => Offer::Shortcut(Shortcut::GrowLeft),
-            Action::GrowDown => Offer::Shortcut(Shortcut::GrowDown),
-            Action::GrowUp => Offer::Shortcut(Shortcut::GrowUp),
-            Action::GrowRight => Offer::Shortcut(Shortcut::GrowRight),
-            Action::ShrinkLeft => Offer::Shortcut(Shortcut::ShrinkLeft),
-            Action::ShrinkDown => Offer::Shortcut(Shortcut::ShrinkDown),
-            Action::ShrinkUp => Offer::Shortcut(Shortcut::ShrinkUp),
-            Action::ShrinkRight => Offer::Shortcut(Shortcut::ShrinkRight),
+            Action::ZoomPane
+            | Action::SwapLeft
+            | Action::SwapDown
+            | Action::SwapUp
+            | Action::SwapRight
+            | Action::GrowLeft
+            | Action::GrowDown
+            | Action::GrowUp
+            | Action::GrowRight
+            | Action::ShrinkLeft
+            | Action::ShrinkDown
+            | Action::ShrinkUp
+            | Action::ShrinkRight => Offer::Shortcut(action.shortcut()?),
             Action::WidenSidebar => Offer::Shortcut(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Offer::Shortcut(Shortcut::NarrowSidebar),
             Action::Dashboard => Offer::Dashboard(self.worktree_id()),
@@ -6394,6 +6394,10 @@ impl AllKeys {
             SingleKeyShortcuts::Alt => "Alt i / Alt a / Enter",
         };
         let window_prefix = Label::Key(actions::WINDOW.0, actions::WINDOW.1);
+        let window_row = |then: &str, does: &str| KeysRow {
+            keys: format!("{window_prefix} {then}"),
+            does: does.to_owned(),
+        };
         let modes = vec![
             chord_row(actions::NORMAL, "Normal in sidebar"),
             KeysRow {
@@ -6409,10 +6413,13 @@ impl AllKeys {
                 keys: insert_keys.to_owned(),
                 does: "Sidebar row to Insert (or Locked)".to_owned(),
             },
-            KeysRow {
-                keys: format!("{window_prefix} h/j/k/l"),
-                does: "Move views or sidebar (Normal)".to_owned(),
-            },
+            window_row("h/j/k/l", "Move views or sidebar (Normal)"),
+            window_row("z", "Zoom the pane, or back (Normal)"),
+            window_row("v/s", "Split right, or down (Normal)"),
+            window_row("H/J/K/L", "Swap panes that way (Normal)"),
+            window_row(">/<", "Wider, or narrower pane (Normal)"),
+            window_row("+/-", "Taller, or shorter pane (Normal)"),
+            window_row("Shift ←", "Grow that way, any arrow (Normal)"),
             KeysRow {
                 keys: "Ctrl h/j/k/l".to_owned(),
                 does: "Move views or sidebar (Normal)".to_owned(),
@@ -6934,6 +6941,7 @@ mod tests {
 
     use lune_domain::flows::StepAt;
     use lune_domain::projects::Dir;
+    use luned::{Direction, Growth};
     use ratatui::layout::Position;
 
     use super::*;
@@ -11278,18 +11286,66 @@ mod tests {
             ('+', Shortcut::Grow),
             ('-', Shortcut::Shrink),
             ('z', Shortcut::ZoomPane),
-            ('H', Shortcut::SwapLeft),
-            ('J', Shortcut::SwapDown),
-            ('K', Shortcut::SwapUp),
-            ('L', Shortcut::SwapRight),
-            ('h', Shortcut::GrowLeft),
-            ('j', Shortcut::GrowDown),
-            ('k', Shortcut::GrowUp),
-            ('l', Shortcut::GrowRight),
-            ('<', Shortcut::ShrinkLeft),
-            ('v', Shortcut::ShrinkDown),
-            ('^', Shortcut::ShrinkUp),
-            ('>', Shortcut::ShrinkRight),
+            ('H', Shortcut::SwapPane(Direction::Left)),
+            ('J', Shortcut::SwapPane(Direction::Down)),
+            ('K', Shortcut::SwapPane(Direction::Up)),
+            ('L', Shortcut::SwapPane(Direction::Right)),
+            (
+                'h',
+                Shortcut::ResizePane {
+                    side: Direction::Left,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'j',
+                Shortcut::ResizePane {
+                    side: Direction::Down,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'k',
+                Shortcut::ResizePane {
+                    side: Direction::Up,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                'l',
+                Shortcut::ResizePane {
+                    side: Direction::Right,
+                    growth: Growth::Grow,
+                },
+            ),
+            (
+                '<',
+                Shortcut::ResizePane {
+                    side: Direction::Left,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                'v',
+                Shortcut::ResizePane {
+                    side: Direction::Down,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                '^',
+                Shortcut::ResizePane {
+                    side: Direction::Up,
+                    growth: Growth::Shrink,
+                },
+            ),
+            (
+                '>',
+                Shortcut::ResizePane {
+                    side: Direction::Right,
+                    growth: Growth::Shrink,
+                },
+            ),
         ] {
             let (menu, _) = stays(opened(own_view(), Some('l')));
             assert_eq!(

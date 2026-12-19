@@ -1,6 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lune_domain::flows::FlowControl;
 use luned::skills::NameRef;
+use luned::{Direction, Growth};
 
 use crate::aloud;
 use crate::dictation;
@@ -294,18 +295,8 @@ pub enum Shortcut {
     Grow,
     Shrink,
     ZoomPane,
-    SwapLeft,
-    SwapDown,
-    SwapUp,
-    SwapRight,
-    GrowLeft,
-    GrowDown,
-    GrowUp,
-    GrowRight,
-    ShrinkLeft,
-    ShrinkDown,
-    ShrinkUp,
-    ShrinkRight,
+    SwapPane(Direction),
+    ResizePane { side: Direction, growth: Growth },
     WidenSidebar,
     NarrowSidebar,
     FilterProject,
@@ -1505,18 +1496,42 @@ impl Action {
             Action::Grow => Some(Shortcut::Grow),
             Action::Shrink => Some(Shortcut::Shrink),
             Action::ZoomPane => Some(Shortcut::ZoomPane),
-            Action::SwapLeft => Some(Shortcut::SwapLeft),
-            Action::SwapDown => Some(Shortcut::SwapDown),
-            Action::SwapUp => Some(Shortcut::SwapUp),
-            Action::SwapRight => Some(Shortcut::SwapRight),
-            Action::GrowLeft => Some(Shortcut::GrowLeft),
-            Action::GrowDown => Some(Shortcut::GrowDown),
-            Action::GrowUp => Some(Shortcut::GrowUp),
-            Action::GrowRight => Some(Shortcut::GrowRight),
-            Action::ShrinkLeft => Some(Shortcut::ShrinkLeft),
-            Action::ShrinkDown => Some(Shortcut::ShrinkDown),
-            Action::ShrinkUp => Some(Shortcut::ShrinkUp),
-            Action::ShrinkRight => Some(Shortcut::ShrinkRight),
+            Action::SwapLeft => Some(Shortcut::SwapPane(Direction::Left)),
+            Action::SwapDown => Some(Shortcut::SwapPane(Direction::Down)),
+            Action::SwapUp => Some(Shortcut::SwapPane(Direction::Up)),
+            Action::SwapRight => Some(Shortcut::SwapPane(Direction::Right)),
+            Action::GrowLeft => Some(Shortcut::ResizePane {
+                side: Direction::Left,
+                growth: Growth::Grow,
+            }),
+            Action::GrowDown => Some(Shortcut::ResizePane {
+                side: Direction::Down,
+                growth: Growth::Grow,
+            }),
+            Action::GrowUp => Some(Shortcut::ResizePane {
+                side: Direction::Up,
+                growth: Growth::Grow,
+            }),
+            Action::GrowRight => Some(Shortcut::ResizePane {
+                side: Direction::Right,
+                growth: Growth::Grow,
+            }),
+            Action::ShrinkLeft => Some(Shortcut::ResizePane {
+                side: Direction::Left,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkDown => Some(Shortcut::ResizePane {
+                side: Direction::Down,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkUp => Some(Shortcut::ResizePane {
+                side: Direction::Up,
+                growth: Growth::Shrink,
+            }),
+            Action::ShrinkRight => Some(Shortcut::ResizePane {
+                side: Direction::Right,
+                growth: Growth::Shrink,
+            }),
             Action::WidenSidebar => Some(Shortcut::WidenSidebar),
             Action::NarrowSidebar => Some(Shortcut::NarrowSidebar),
             Action::FilterProject => Some(Shortcut::FilterProject),
