@@ -951,6 +951,7 @@
                     root = ./.;
                     fileset = pkgs.lib.fileset.unions [
                       ./.github/workflows
+                      ./install.sh
                       ./site/Dockerfile
                       (pkgs.lib.fileset.fileFilter (file: file.name == "action.yml" || file.name == "action.yaml") ./.)
                     ];
@@ -1109,6 +1110,7 @@
         {
           inherit
             dev
+            libghosttyVt
             luned
             checks
             cachedPaths
@@ -1150,6 +1152,7 @@
           dev
           luned
           ;
+        libghostty-vt = built.libghosttyVt.dev;
         default = built.luned;
       }) bySystem;
 

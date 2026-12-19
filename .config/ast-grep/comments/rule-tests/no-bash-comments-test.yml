@@ -3,10 +3,12 @@ valid:
   - 'echo "# a"'
   - 'echo "${#a[@]}"'
   - "echo a#b"
+  - "#!/bin/sh\necho"
+  - "#!/usr/bin/env bash"
   - "''\n  #!/bin/sh\n  echo\n''"
 invalid:
   - "# a\necho"
   - "echo a # b"
-  - "#!/usr/bin/env bash"
+  - "echo\n#!/bin/sh"
   - "''\n  echo\n  #!/bin/sh\n''"
   - "''\n  #! a\n''"

@@ -21,6 +21,7 @@ pkgs.writeShellApplication {
         fi
       done |
       xargs -0 -r actionlint -shellcheck shellcheck
+    shellcheck install.sh
 
     platform="$(yq eval '.jobs.container.env.TRIVY_PLATFORM // ""' .github/workflows/advisories.yml)"
     extract_step="$(yq eval '.jobs.container.steps[] | select(.name == "Extract pinned base image from site/Dockerfile") | .run // ""' .github/workflows/advisories.yml)"
