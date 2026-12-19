@@ -1,11 +1,8 @@
 use std::collections::HashMap;
-use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
-use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::num::NonZeroU64;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::ops::Range;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lune_protocol::said::Said;
@@ -16,64 +13,16 @@ use lune_protocol::telemetry::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::agent::{FILE_BYTES_MAX, named_pid};
-use crate::log;
-use crate::process::{self, AgentId};
-use crate::statuses::SOURCE_AGENTS_MAX;
+use crate::agent::FILE_BYTES_MAX;
+use crate::hook::{
+    self, ChainSource, ExternalCommand, FileLock, FileStamp, HookAction, HookScanner, ScanRead,
+    atomic_write_if, dated_since, decide_hook_action, file_stamp, parse_nonneg_secs,
+    read_bounded_file, read_settings, render_script, shell_quote, write_script,
+};
+use crate::process::AgentId;
 use crate::watch::{self, Troubles};
 
-const SCRIPT_BODY: &str = r#"if [ -n "$LUNE_CLAUDE_STATUS_DEPTH" ]; then
-    exit 0
-fi
-LUNE_CLAUDE_STATUS_DEPTH=1
-export LUNE_CLAUDE_STATUS_DEPTH
-wrote=0
-size=0
-buf=""
-if [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ]; then
-    tmp="$dir/.$$.tmp"
-    buf="$dir/.$$.in"
-    if if [ -n "$chain" ]; then dd ibs=1 obs=4096 count=65001; else head -c 65001; fi > "$buf" 2>/dev/null; then
-        wrote=1
-        set -- $(wc -c < "$buf" 2>/dev/null)
-        size=$1
-        case $size in ''|*[!0-9]*) size=65001 ;; esac
-        if [ "$size" -gt 0 ] && [ "$size" -le 65000 ]; then
-            start=""
-            if [ -r "/proc/$PPID/stat" ] && IFS= read -r line < "/proc/$PPID/stat" 2>/dev/null; then
-                rest=${line##*)}
-                set -- $rest
-                shift 19 2>/dev/null && start=$1
-                case $start in ''|*[!0-9]*) start="" ;; esac
-            fi
-            if [ -n "$start" ]; then
-                printf '{"procStart":"%s","state":' "$start" > "$tmp" 2>/dev/null
-            else
-                printf '{"procStart":null,"state":' > "$tmp" 2>/dev/null
-            fi && cat "$buf" >> "$tmp" 2>/dev/null && printf '}\n' >> "$tmp" 2>/dev/null && mv -f "$tmp" "$dir/$PPID.json" 2>/dev/null
-            rm -f "$tmp" 2>/dev/null
-        fi
-    else
-        rm -f "$buf" 2>/dev/null
-        buf=""
-    fi
-fi
-if [ -n "$chain" ]; then
-    if [ "$wrote" = 1 ]; then
-        if [ "$size" -gt 65000 ]; then
-            { cat "$buf"; cat; } | sh -c "$chain"
-        else
-            sh -c "$chain" < "$buf"
-        fi
-        code=$?
-        rm -f "$buf" 2>/dev/null
-        exit "$code"
-    fi
-    exec sh -c "$chain"
-fi
-[ -n "$buf" ] && rm -f "$buf" 2>/dev/null
-exit 0
-"#;
+const DEPTH_VAR: &str = "LUNE_CLAUDE_STATUS_DEPTH";
 
 const SCRIPT_FILE: &str = "lune-statusline.sh";
 
@@ -83,28 +32,10 @@ pub(crate) const WATCHED_FILES: &[&str] = &[SETTINGS_FILE, SCRIPT_FILE];
 
 const LOCK_FILE: &str = ".lune-statusline.lock";
 
-const CHAIN_PREFIX: &str = "# lune-chain: ";
-
 const FOLDER: &str = "claude";
-
-const DATED_LATE: Duration = Duration::from_secs(1);
-
-const TORN: Duration = Duration::from_secs(1);
-
-const STATUS_FILES_MAX: usize = SOURCE_AGENTS_MAX;
-
-const SCRIPT_BYTES_MAX: u64 = 64 * 1024;
-
-const SETTINGS_BYTES_MAX: u64 = 1024 * 1024;
 
 const MODEL_EFFORTS_MAX: usize = 64;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-const _: () = assert!(STATUS_FILES_MAX > 0);
-const _: () = assert!(SCRIPT_BYTES_MAX <= SETTINGS_BYTES_MAX);
-const _: () = assert!(DATED_LATE.as_secs() > 0);
-const _: () = assert!(TORN.as_secs() > 0);
 const _: () = assert!(MODEL_EFFORTS_MAX > 0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,21 +110,6 @@ impl EffortSettings {
     }
 }
 
-#[derive(Clone)]
-struct Process {
-    started: SystemTime,
-    entry: ClaudeTelemetry,
-    torn_since: Option<Instant>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileStamp {
-    ino: u64,
-    len: u64,
-    mode: u32,
-    modified: Option<SystemTime>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InstalledStamp {
     settings: Option<FileStamp>,
@@ -217,13 +133,12 @@ enum InstallOutcome {
 
 pub struct StatusFiles {
     lune: PathBuf,
-    dir: PathBuf,
     claude: Option<PathBuf>,
     repairs: watch::Repairs,
     installed: Option<InstalledStamp>,
     install_note: Option<String>,
     efforts: EffortSettings,
-    processes: HashMap<AgentId, Process>,
+    scanner: HookScanner<ClaudeTelemetry>,
     last_saved_usage: Vec<UsageWindow>,
     troubles: Troubles,
 }
@@ -231,21 +146,14 @@ pub struct StatusFiles {
 impl StatusFiles {
     #[must_use]
     pub fn new(lune: &Path, claude: Option<PathBuf>) -> Self {
-        let dir = lune.join(FOLDER);
-        if let Err(error) = fs::create_dir(&dir)
-            && error.kind() != ErrorKind::AlreadyExists
-        {
-            log::say(&format!("{}: {error}", dir.display()));
-        }
         Self {
             lune: lune.to_owned(),
-            dir,
             claude,
             repairs: watch::Repairs::default(),
             installed: None,
             install_note: None,
             efforts: EffortSettings::default(),
-            processes: HashMap::new(),
+            scanner: HookScanner::new(lune.join(FOLDER)),
             last_saved_usage: Vec::new(),
             troubles: Troubles::default(),
         }
@@ -253,13 +161,7 @@ impl StatusFiles {
 
     #[must_use]
     pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    fn has_torn(&self) -> bool {
-        self.processes
-            .values()
-            .any(|process| process.torn_since.is_some())
+        self.scanner.dir()
     }
 
     fn ensure_installed(&mut self) -> bool {
@@ -319,99 +221,24 @@ impl StatusFiles {
         false
     }
 
-    fn reap(&mut self, path: &Path) {
-        if let Err(error) = fs::remove_file(path)
-            && error.kind() != ErrorKind::NotFound
-        {
-            self.troubles.say(format!("{}: {error}", path.display()));
-        }
-    }
-
     pub fn scan(&mut self) -> (Vec<ClaudeTelemetry>, bool) {
-        let mut retry = self.ensure_installed();
-        let mut paths = match watch::listed(&self.dir) {
-            Ok(paths) => paths,
-            Err(error) => {
-                retry = true;
-                self.troubles
-                    .say(format!("{}: {error}", self.dir.display()));
-                Vec::new()
-            }
-        };
-        if paths.len() > STATUS_FILES_MAX {
-            self.troubles.say(format!(
-                "{}: {} files exceed the limit of {STATUS_FILES_MAX}",
-                self.dir.display(),
-                paths.len()
-            ));
-            paths.sort();
-            paths.truncate(STATUS_FILES_MAX);
-        }
-        assert!(paths.len() <= STATUS_FILES_MAX);
-        let paths_count = paths.len();
-        let mut processes = HashMap::with_capacity(paths_count);
-        let mut entries = Vec::with_capacity(paths_count);
-        for path in paths {
-            if let Some(temp_pid) = temp_file_pid(&path) {
-                if process::start(temp_pid).is_none() {
-                    self.reap(&path);
-                }
-                continue;
-            }
-            let Some(pid) = named_pid(&path) else {
-                continue;
-            };
-            let Some(start) = process::start(pid.get()) else {
-                self.reap(&path);
-                continue;
-            };
-            let id = AgentId::new(pid, start);
-            let cached = self.processes.remove(&id);
-            let Some(started) = cached
-                .as_ref()
-                .map(|it| it.started)
-                .or_else(|| process::started(pid.get()))
-            else {
-                continue;
-            };
-            match read(&path, id.start().as_str(), started, &self.efforts) {
-                Ok(ReadOutcome::Live(Some((session_id, telemetry)))) => {
-                    let entry = ClaudeTelemetry {
-                        agent: id.clone(),
-                        session_id,
-                        telemetry,
-                    };
-                    processes.insert(
-                        id,
-                        Process {
-                            started,
-                            entry: entry.clone(),
-                            torn_since: None,
-                        },
-                    );
-                    entries.push(entry);
-                }
-                Ok(ReadOutcome::Live(None)) => {}
-                Ok(ReadOutcome::Stale) => self.reap(&path),
-                Err(error) => {
-                    if error.kind() == ErrorKind::NotFound {
-                        continue;
-                    }
-                    if let Some(mut was) = cached {
-                        let since = *was.torn_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() < TORN {
-                            entries.push(was.entry.clone());
-                            processes.insert(id, was);
-                            continue;
+        let install_retry = self.ensure_installed();
+        let efforts = &self.efforts;
+        let (mut entries, scan_retry) =
+            self.scanner
+                .scan(&mut self.troubles, |path, id, started, _, _| {
+                    match read(path, id.start().as_str(), started, efforts)? {
+                        ReadOutcome::Live(Some((session_id, telemetry))) => {
+                            Ok(ScanRead::Live(ClaudeTelemetry {
+                                agent: id.clone(),
+                                session_id,
+                                telemetry,
+                            }))
                         }
+                        ReadOutcome::Live(None) => Ok(ScanRead::Skip),
+                        ReadOutcome::Stale => Ok(ScanRead::Stale),
                     }
-                    self.troubles.say(format!("{}: {error}", path.display()));
-                }
-            }
-        }
-        assert!(entries.len() <= paths_count);
-        assert_eq!(entries.len(), processes.len());
-        self.processes = processes;
+                });
         self.troubles.done();
         share_windows(entries.iter_mut().map(|entry| &mut entry.telemetry));
         let usages: Vec<AgentUsage> = entries
@@ -423,7 +250,7 @@ impl StatusFiles {
             crate::talk::queue::save_claude_usage(&usages);
             self.last_saved_usage = freshest;
         }
-        (entries, retry || self.has_torn())
+        (entries, install_retry || scan_retry)
     }
 }
 
@@ -512,17 +339,6 @@ fn effort_level(effort: &Value) -> Option<&str> {
         .or_else(|| effort.get("level").and_then(Value::as_str))
 }
 
-fn parse_nonneg_secs(value: &Value) -> Option<u64> {
-    if let Some(secs) = value.as_u64() {
-        return Some(secs);
-    }
-    let secs = value
-        .as_f64()
-        .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
-    let rounded = secs.round();
-    (rounded <= u64::MAX as f64).then_some(rounded as u64)
-}
-
 fn clean_claude_model<'a>(raw: &'a str, effort: Option<&str>) -> &'a str {
     let trimmed = raw.trim();
     let without_brand = trimmed
@@ -562,45 +378,7 @@ fn strip_context_suffix(model: &str) -> &str {
 }
 
 fn parse_context(raw: &Value) -> Option<ContextWindow> {
-    let raw = raw.as_object()?;
-    let window_tokens = raw
-        .get("context_window_size")
-        .and_then(Value::as_u64)
-        .and_then(NonZeroU64::new);
-    let unused = raw
-        .get("current_usage")
-        .is_some_and(Value::is_null)
-        .then_some(0);
-    let used_tokens = raw
-        .get("current_usage")
-        .and_then(Value::as_object)
-        .and_then(|usage| {
-            let input = usage.get("input_tokens").and_then(Value::as_u64);
-            let cache_creation = usage
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64);
-            let cache_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
-            if input.is_none() && cache_creation.is_none() && cache_read.is_none() {
-                return None;
-            }
-            Some(
-                input
-                    .unwrap_or(0)
-                    .saturating_add(cache_creation.unwrap_or(0))
-                    .saturating_add(cache_read.unwrap_or(0)),
-            )
-        })
-        .or(unused);
-    let used_permille = raw
-        .get("used_percentage")
-        .and_then(Value::as_f64)
-        .and_then(UsedPermille::of_percent)
-        .or_else(|| Some(UsedPermille::of_ratio(used_tokens?, window_tokens?)))?;
-    Some(ContextWindow {
-        used_permille,
-        window_tokens,
-        used_tokens,
-    })
+    hook::parse_context(raw, true)
 }
 
 fn parse_rate_limit(label: &str, raw: &Value) -> Option<UsageWindow> {
@@ -644,56 +422,6 @@ fn parse_usage(limits: Option<&Value>, cost: Option<&Value>) -> Option<AgentUsag
     AgentUsage::new(windows, session_cost_micro_usd)
 }
 
-fn dated_since(modified: SystemTime, started: SystemTime) -> bool {
-    modified
-        .checked_add(DATED_LATE)
-        .is_none_or(|late| started <= late)
-}
-
-fn temp_file_pid(path: &Path) -> Option<u32> {
-    let name = path.file_name()?.to_str()?;
-    let rest = name.strip_prefix('.')?;
-    let stem = rest
-        .strip_suffix(".tmp")
-        .or_else(|| rest.strip_suffix(".in"))?;
-    let pid = stem.parse::<u32>().ok()?;
-    if pid.to_string() != stem {
-        return None;
-    }
-    (pid > 1).then_some(pid)
-}
-
-fn read_bounded_file(file: File, bytes_max: u64) -> io::Result<Vec<u8>> {
-    assert!(bytes_max > 0);
-    let mut bytes = Vec::new();
-    file.take(bytes_max + 1).read_to_end(&mut bytes)?;
-    let len = u64::try_from(bytes.len()).expect("a length under a u64 limit fits a u64");
-    if len <= bytes_max {
-        Ok(bytes)
-    } else {
-        let why = format!("it holds more than {bytes_max} bytes");
-        Err(io::Error::new(ErrorKind::FileTooLarge, why))
-    }
-}
-
-fn read_bounded(path: &Path, bytes_max: u64) -> io::Result<Vec<u8>> {
-    read_bounded_file(File::open(path)?, bytes_max)
-}
-
-fn file_stamp_of(meta: &Metadata) -> FileStamp {
-    FileStamp {
-        ino: meta.ino(),
-        len: meta.len(),
-        mode: meta.permissions().mode() & 0o777,
-        modified: meta.modified().ok(),
-    }
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some(file_stamp_of(&meta))
-}
-
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
@@ -707,96 +435,15 @@ fn current_install_stamp(claude: &Path) -> InstalledStamp {
     }
 }
 
-fn shell_quote(text: &str) -> String {
-    let quoted = format!("'{}'", text.replace('\'', r"'\''"));
-    assert!(quoted.starts_with('\''));
-    assert!(quoted.ends_with('\''));
-    quoted
-}
-
-struct ExternalCommand(String);
-
-impl ExternalCommand {
-    fn parse(raw: &str, script_path: &Path, ours: &str) -> io::Result<Option<Self>> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        if is_own_command(trimmed, script_path, ours) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("{SCRIPT_FILE} chains back into itself"),
-            ));
-        }
-        Ok(Some(Self(trimmed.to_owned())))
-    }
-
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
 fn script(lune: &Path, chain: Option<&ExternalCommand>) -> io::Result<String> {
-    let dir = lune.join(FOLDER);
-    let Some(dir) = dir.to_str() else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "the daemon's folder is not UTF-8",
-        ));
-    };
-    assert_ne!(dir, "");
-    let chain = chain.map(ExternalCommand::as_str);
-    let chain_json = serde_json::to_string(&chain)?;
-    let dir_sh = shell_quote(dir);
-    let chain_sh = shell_quote(chain.unwrap_or(""));
-    let rendered = format!(
-        "#!/bin/sh\n{CHAIN_PREFIX}{chain_json}\nset -f\ndir={dir_sh}\nchain={chain_sh}\n{SCRIPT_BODY}"
-    );
-    assert!(
-        rendered
-            .lines()
-            .nth(1)
-            .is_some_and(|line| line.starts_with(CHAIN_PREFIX))
-    );
-    Ok(rendered)
-}
-
-fn parse_chain(
-    bytes: &[u8],
-    script_path: &Path,
-    ours: &str,
-) -> io::Result<Option<ExternalCommand>> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let Some(line) = text
-        .lines()
-        .take(4)
-        .find_map(|line| line.strip_prefix(CHAIN_PREFIX))
-    else {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("{SCRIPT_FILE} is missing its {CHAIN_PREFIX}header"),
-        ));
-    };
-    let raw = serde_json::from_str::<Option<String>>(line)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    match raw {
-        Some(command) => ExternalCommand::parse(&command, script_path, ours),
-        None => Ok(None),
-    }
+    render_script(lune, FOLDER, DEPTH_VAR, chain)
 }
 
 fn read_script_and_chain(
     script_path: &Path,
     ours: &str,
 ) -> io::Result<Option<(Vec<u8>, Option<ExternalCommand>)>> {
-    let bytes = match read_bounded(script_path, SCRIPT_BYTES_MAX) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let chain = parse_chain(&bytes, script_path, ours)?;
-    Ok(Some((bytes, chain)))
+    hook::read_script_and_chain(script_path, SCRIPT_FILE, ours)
 }
 
 fn home() -> Option<PathBuf> {
@@ -828,165 +475,6 @@ fn own_command_under(script_path: &Path, home: Option<&Path>) -> io::Result<Stri
     };
     assert!(command.starts_with("exec "));
     Ok(command)
-}
-
-fn is_own_command(command: &str, script_path: &Path, ours: &str) -> bool {
-    let Some(path) = script_path.to_str() else {
-        return false;
-    };
-    if command == ours
-        || command == path
-        || command == format!("exec {path}")
-        || command.contains(path)
-    {
-        return true;
-    }
-    let suffix = format!("/{SCRIPT_FILE}");
-    command
-        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|' | '(' | ')'))
-        .any(|token| token == SCRIPT_FILE || token.ends_with(&suffix))
-}
-
-fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<FileStamp> {
-    let written = atomic_write_if(path, bytes, mode, || Ok(true))?;
-    Ok(written.expect("a write that waits on nothing is made"))
-}
-
-fn atomic_write_if(
-    path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    holds: impl FnOnce() -> io::Result<bool>,
-) -> io::Result<Option<FileStamp>> {
-    assert_eq!(mode & !0o777, 0);
-    let dir = path
-        .parent()
-        .expect("atomic write target has a parent directory");
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("atomic write target has a UTF-8 file name");
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let new = dir.join(format!(".{file_name}.{}.{seq}.new", std::process::id()));
-    let write_and_rename = || -> io::Result<Option<FileStamp>> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&new)?;
-        file.write_all(bytes)?;
-        file.set_permissions(Permissions::from_mode(mode))?;
-        let stamp = file_stamp_of(&file.metadata()?);
-        drop(file);
-        if !holds()? {
-            return Ok(None);
-        }
-        fs::rename(&new, path)?;
-        Ok(Some(stamp))
-    };
-    let written = write_and_rename();
-    if !matches!(written, Ok(Some(_)))
-        && let Err(error) = fs::remove_file(&new)
-        && error.kind() != ErrorKind::NotFound
-    {
-        log::say(&format!("{}: {error}", new.display()));
-    }
-    written
-}
-
-fn write_script(script_path: &Path, text: &str, existing: Option<&[u8]>) -> io::Result<FileStamp> {
-    let matches = match existing {
-        Some(there) => there == text.as_bytes(),
-        None => match read_bounded(script_path, SCRIPT_BYTES_MAX) {
-            Ok(there) => there == text.as_bytes(),
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        },
-    };
-    if matches {
-        match fs::metadata(script_path) {
-            Ok(meta) if meta.permissions().mode() & 0o100 != 0 => {
-                return Ok(file_stamp_of(&meta));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    atomic_write(script_path, text.as_bytes(), 0o700)
-}
-
-enum SettingsSnapshot {
-    Missing,
-    Present {
-        map: Map<String, Value>,
-        text: String,
-        stamp: FileStamp,
-        mode: u32,
-    },
-}
-
-impl SettingsSnapshot {
-    fn map(&self) -> Option<&Map<String, Value>> {
-        match self {
-            SettingsSnapshot::Missing => None,
-            SettingsSnapshot::Present { map, .. } => Some(map),
-        }
-    }
-
-    fn into_map_and_text(self) -> (Map<String, Value>, Option<String>) {
-        match self {
-            SettingsSnapshot::Missing => (Map::new(), None),
-            SettingsSnapshot::Present { map, text, .. } => (map, Some(text)),
-        }
-    }
-
-    fn stamp(&self) -> Option<FileStamp> {
-        match self {
-            SettingsSnapshot::Missing => None,
-            SettingsSnapshot::Present { stamp, .. } => Some(*stamp),
-        }
-    }
-
-    fn mode(&self) -> u32 {
-        match self {
-            SettingsSnapshot::Missing => 0o600,
-            SettingsSnapshot::Present { mode, .. } => *mode,
-        }
-    }
-}
-
-fn read_settings(settings_path: &Path) -> io::Result<SettingsSnapshot> {
-    let file = match File::open(settings_path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SettingsSnapshot::Missing),
-        Err(error) => return Err(error),
-    };
-    let meta = file.metadata()?;
-    let stamp = file_stamp_of(&meta);
-    let mode = stamp.mode;
-    let bytes = read_bounded_file(file, SETTINGS_BYTES_MAX)?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
-    let map = if text.trim().is_empty() {
-        Map::new()
-    } else {
-        match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => {
-                let why = format!("{} is not a JSON object", settings_path.display());
-                return Err(io::Error::new(ErrorKind::InvalidData, why));
-            }
-            Err(error) => return Err(io::Error::new(ErrorKind::InvalidData, error)),
-        }
-    };
-    let text = text.to_owned();
-    Ok(SettingsSnapshot::Present {
-        map,
-        text,
-        stamp,
-        mode,
-    })
 }
 
 fn settings_target(settings_path: &Path) -> io::Result<Option<PathBuf>> {
@@ -1180,101 +668,6 @@ fn settings_text(
     Ok(text)
 }
 
-enum ChainSource {
-    None,
-    External(ExternalCommand),
-    FromExistingScript,
-}
-
-enum StatusLineAction {
-    LeaveUntouched,
-    RefreshScript,
-    Wire(ChainSource),
-}
-
-fn decide_status_line_action(
-    settings: Option<&Map<String, Value>>,
-    script_path: &Path,
-    ours: &str,
-) -> io::Result<StatusLineAction> {
-    match settings.and_then(|map| map.get("statusLine")) {
-        Some(Value::Bool(false)) => Ok(StatusLineAction::LeaveUntouched),
-        Some(Value::Bool(true) | Value::Null) | None => {
-            Ok(StatusLineAction::Wire(ChainSource::None))
-        }
-        Some(Value::Object(status_line)) => {
-            match status_line.get("enabled") {
-                None | Some(Value::Bool(true)) => {}
-                Some(Value::Bool(false)) => return Ok(StatusLineAction::LeaveUntouched),
-                Some(_) => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{SETTINGS_FILE}: statusLine.enabled is not a boolean"),
-                    ));
-                }
-            }
-            match status_line.get("type") {
-                None => {}
-                Some(Value::String(kind)) if kind == "command" => {}
-                Some(Value::String(_)) => return Ok(StatusLineAction::LeaveUntouched),
-                Some(_) => {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        format!("{SETTINGS_FILE}: statusLine.type is not a string"),
-                    ));
-                }
-            }
-            match status_line.get("command") {
-                None => Ok(StatusLineAction::Wire(ChainSource::None)),
-                Some(Value::String(raw)) => {
-                    let trimmed = raw.trim();
-                    if trimmed == ours {
-                        Ok(StatusLineAction::RefreshScript)
-                    } else if is_own_command(trimmed, script_path, ours) {
-                        Ok(StatusLineAction::Wire(ChainSource::FromExistingScript))
-                    } else {
-                        match ExternalCommand::parse(trimmed, script_path, ours)? {
-                            Some(cmd) => Ok(StatusLineAction::Wire(ChainSource::External(cmd))),
-                            None => Ok(StatusLineAction::Wire(ChainSource::None)),
-                        }
-                    }
-                }
-                Some(_) => Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{SETTINGS_FILE}: statusLine.command is not a string"),
-                )),
-            }
-        }
-        Some(_) => Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("{SETTINGS_FILE}: statusLine is neither an object nor a boolean"),
-        )),
-    }
-}
-
-struct FileLock(File);
-
-impl FileLock {
-    fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(FileLock(file))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
     let Some(_lock) = FileLock::try_acquire(&claude.join(LOCK_FILE))? else {
         return Ok(InstallOutcome::Retry);
@@ -1305,7 +698,15 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
         .map()
         .map(EffortSettings::from_map)
         .unwrap_or_default();
-    let action = match decide_status_line_action(snapshot.map(), &script_path, &ours) {
+    let action = match decide_hook_action(
+        snapshot.map(),
+        SETTINGS_FILE,
+        "statusLine",
+        &script_path,
+        SCRIPT_FILE,
+        &ours,
+        true,
+    ) {
         Ok(action) => action,
         Err(error) => {
             return Ok(InstallOutcome::Failed {
@@ -1316,7 +717,7 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
     };
 
     match action {
-        StatusLineAction::LeaveUntouched => Ok(InstallOutcome::Installed {
+        HookAction::LeaveUntouched => Ok(InstallOutcome::Installed {
             stamp: InstalledStamp {
                 settings: snapshot.stamp(),
                 settings_symlink,
@@ -1325,7 +726,7 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
             efforts,
             note: None,
         }),
-        StatusLineAction::RefreshScript => {
+        HookAction::RefreshScript => {
             if is_symlink(&script_path) {
                 return Ok(InstallOutcome::Failed {
                     efforts,
@@ -1356,7 +757,7 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
                 note: None,
             })
         }
-        StatusLineAction::Wire(source) => {
+        HookAction::Wire(source) => {
             let read_at = snapshot.stamp();
             let unwired = |efforts: EffortSettings| {
                 let refused = if settings_symlink {
@@ -1444,9 +845,15 @@ fn install(claude: &Path, lune: &Path) -> io::Result<InstallOutcome> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::io::Write as _;
+    use std::num::NonZeroU64;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::process::{Command, Stdio};
 
     use serde_json::json;
+
+    use crate::process;
 
     use super::*;
 
@@ -1789,11 +1196,16 @@ mod tests {
             named_whole
         );
         assert!(
-            is_own_command(&named_whole, &script_path, &ours),
+            hook::is_own_command(&named_whole, &script_path, SCRIPT_FILE, &ours),
             "a command that names the hook whole is still ours, and is written anew"
         );
         let another_machine = "exec '/Users/someone/.claude/lune-statusline.sh'";
-        assert!(is_own_command(another_machine, &script_path, &ours));
+        assert!(hook::is_own_command(
+            another_machine,
+            &script_path,
+            SCRIPT_FILE,
+            &ours
+        ));
 
         let text = script(&lune, None).unwrap();
         write_script(&script_path, &text, None).unwrap();

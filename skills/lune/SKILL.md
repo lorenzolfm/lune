@@ -319,7 +319,7 @@ locks or unlocks a terminal view so every key (including `Esc`) except `Alt l`
 and Super chords reaches the program, and `Space l c` collapses the sidebar. In
 Normal on a terminal view, `h/j/k/l`, `w/b`, `Ctrl u`/`Ctrl d`, `gg`/`G`, `/`
 (`n`/`N`) and `S` (text flash) move through scrollback, `v`/`V` enter Visual to
-select by character or line, `y` copies the selection over OSC52 back to Normal, `Esc` leaves Visual,
+select by character or line, `y` copies the selection over OSC52 and to the system clipboard (OSC52 alone over ssh) back to Normal, `Esc` leaves Visual,
 and `i`/`a`/`Enter` return to Insert at the bottom. In the sidebar, a click
 shows the row on the right and keeps the focus in the sidebar in Normal, while
 `Enter`, `i` or `a` shows it and enters Insert (or Locked). `s` opens flash
